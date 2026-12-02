@@ -1,9 +1,9 @@
 {
-  "mobile": {
-    "version": "0.1.379",
-    "url": "https://github.com/ttttdiva/AoiTalk/releases/download/v0.1.379/aoitalk-mobile.apk",
-    "notes": "v0.1.379 リリース",
-    "date": "2026-12-02",
-    "bytes": 43379868
-  }
+    "mobile":  {
+                   "version":  "0.1.380",
+                   "url":  "https://github.com/ttttdiva/AoiTalk/releases/download/v0.1.380/aoitalk-mobile.apk",
+                   "notes":  "AoiDotsに稼働タイムラインを追加。会話の下書きを保ったまま、JSTの実行時刻、利用モデル、担当、選択スコアを確認できます。",
+                   "date":  "2026-12-03",
+                   "bytes":  43392680
+               }
 }
