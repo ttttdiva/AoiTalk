@@ -1,9 +1,9 @@
 {
-    "mobile":  {
-                   "version":  "0.1.373",
-                   "url":  "https://github.com/ttttdiva/AoiTalk/releases/download/v0.1.373/aoitalk-mobile.apk",
-                   "notes":  "v0.1.373 リリース",
-                   "date":  "2026-12-01",
-                   "bytes":  43318072
-               }
+  "mobile": {
+    "version": "0.1.377",
+    "url": "https://github.com/ttttdiva/AoiTalk/releases/download/v0.1.377/aoitalk-mobile.apk",
+    "notes": "サイドバーからWebUIと共通の一時メモを利用できます。",
+    "date": "2026-12-02",
+    "bytes": 43369336
+  }
 }
