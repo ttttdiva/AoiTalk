@@ -1,9 +1,9 @@
 {
   "mobile": {
-    "version": "0.1.399",
-    "url": "https://github.com/ttttdiva/AoiTalk/releases/download/v0.1.399/aoitalk-mobile.apk",
-    "notes": "モバイルの背景色を従来の青紫系ダーク配色に復元",
-    "date": "2026-12-10",
-    "bytes": 65108168
+    "version": "0.1.403",
+    "url": "https://github.com/ttttdiva/AoiTalk/releases/download/v0.1.403/aoitalk-mobile.apk",
+    "notes": "AoiDotsのモデル選出・クォータ配分・監査ログを改善。正式ビルド。実機機能QAは未完了（利用者の明示指示により配布）。",
+    "date": "2026-12-12",
+    "bytes": 65191296
   }
 }
