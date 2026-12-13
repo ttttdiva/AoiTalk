@@ -1,9 +1,9 @@
 {
-  "mobile": {
-    "version": "0.1.403",
-    "url": "https://github.com/ttttdiva/AoiTalk/releases/download/v0.1.403/aoitalk-mobile.apk",
-    "notes": "AoiDotsのモデル選出・クォータ配分・監査ログを改善。正式ビルド。実機機能QAは未完了（利用者の明示指示により配布）。",
-    "date": "2026-12-12",
-    "bytes": 65191296
-  }
+    "mobile":  {
+                   "version":  "0.1.404",
+                   "url":  "https://github.com/ttttdiva/AoiTalk/releases/download/v0.1.404/aoitalk-mobile.apk",
+                   "notes":  "Android版をKotlinとJetpack Composeで再構築しました。会話、タスク、Docs、ファイル、写真、AoiDotsの画面とオフライン時の操作を更新しています。個人版では、設定の「声デザイン」で声を試聴し、候補から選んで保存できます。\r\n\r\nAndroid 9以降が対象です。0.1.403をお使いの方は、アプリを削除せずに上書き更新してください。アプリの署名鍵が変わります。以前のアカウントと同じサーバーで本人確認すると、端末だけに残っていた下書きや未送信の原稿を「設定」の「同期と端末データ」から確認できます。原稿は自動送信されません。更新前の端末内データを消去しないでください。\r\n\r\n写真の自動取得と端末通知は設定を確認してから有効にしてください。Android 7・8ではこの版をインストールできません。旧版を残したままデータを保全してください。",
+                   "date":  "2026-12-14",
+                   "bytes":  8966432
+               }
 }
