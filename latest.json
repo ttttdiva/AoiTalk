@@ -1,8 +1,8 @@
 {
     "mobile":  {
-                   "version":  "0.1.407",
-                   "url":  "https://github.com/ttttdiva/AoiTalk/releases/download/v0.1.407/aoitalk-mobile.apk",
-                   "notes":  "ファイルの履歴移動、上の階層への移動、ブックマークに対応しました。\nチャットのモデル選択とDocsの参照操作を改善しました。\nタスク、予定、端末通知の同期処理を見直しました。",
+                   "version":  "0.1.408",
+                   "url":  "https://github.com/ttttdiva/AoiTalk/releases/download/v0.1.408/aoitalk-mobile.apk",
+                   "notes":  "Docsの日付項目をカレンダーに表示するための共通API定義を更新しました。Androidアプリの画面と操作方法に変更はありません。",
                    "date":  "2026-12-14",
                    "bytes":  9081120
                }
