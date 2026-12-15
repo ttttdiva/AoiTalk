@@ -1,9 +1,9 @@
 {
     "mobile":  {
-                   "version":  "0.1.408",
-                   "url":  "https://github.com/ttttdiva/AoiTalk/releases/download/v0.1.408/aoitalk-mobile.apk",
-                   "notes":  "Docsの日付項目をカレンダーに表示するための共通API定義を更新しました。Androidアプリの画面と操作方法に変更はありません。",
-                   "date":  "2026-12-14",
-                   "bytes":  9081120
+                   "version":  "0.1.417",
+                   "url":  "https://github.com/ttttdiva/AoiTalk/releases/download/v0.1.417/aoitalk-mobile.apk",
+                   "notes":  "AIモデルの設定で日次無料枠と月次配布クレジットを区別し、実効上限・予約・残額・更新予定と停止理由を確認できるようにしました。未確認の配布額は利用可能額に含めません。",
+                   "date":  "2026-12-16",
+                   "bytes":  9670944
                }
 }
