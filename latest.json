@@ -1,9 +1,9 @@
 {
     "mobile":  {
-                   "version":  "0.1.419",
-                   "url":  "https://github.com/ttttdiva/AoiTalk/releases/download/v0.1.419/aoitalk-mobile.apk",
-                   "notes":  "自宅 LAN とポータルのどちらでログインしても、自宅の Wi-Fi 名と一致する時は LAN、外出先や Wi-Fi 名を取得できない時は DDNS に自動で接続します。自宅の Wi-Fi 名は「設定」の「サーバー / ネットワーク」で変更できます。",
+                   "version":  "0.1.420",
+                   "url":  "https://github.com/ttttdiva/AoiTalk/releases/download/v0.1.420/aoitalk-mobile.apk",
+                   "notes":  "設定の「ユーザー情報」から、本人とAIが会話で使う基本情報を追加・編集し、変更履歴を確認できるようになりました。別の端末で編集が重なったときは、入力内容を残して最新版と比較できます。「個人の記憶」と「家計」もここから開けます。\n\n基本情報の編集には対応するAoiTalkサーバーが必要です。家計を開くと再ログインを求められる場合も、サーバーを最新版に更新してください。",
                    "date":  "2026-12-16",
-                   "bytes":  9670944
+                   "bytes":  9720096
                }
 }
