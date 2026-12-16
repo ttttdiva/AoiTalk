@@ -1,8 +1,8 @@
 {
     "mobile":  {
-                   "version":  "0.1.417",
-                   "url":  "https://github.com/ttttdiva/AoiTalk/releases/download/v0.1.417/aoitalk-mobile.apk",
-                   "notes":  "AIモデルの設定で日次無料枠と月次配布クレジットを区別し、実効上限・予約・残額・更新予定と停止理由を確認できるようにしました。未確認の配布額は利用可能額に含めません。",
+                   "version":  "0.1.419",
+                   "url":  "https://github.com/ttttdiva/AoiTalk/releases/download/v0.1.419/aoitalk-mobile.apk",
+                   "notes":  "自宅 LAN とポータルのどちらでログインしても、自宅の Wi-Fi 名と一致する時は LAN、外出先や Wi-Fi 名を取得できない時は DDNS に自動で接続します。自宅の Wi-Fi 名は「設定」の「サーバー / ネットワーク」で変更できます。",
                    "date":  "2026-12-16",
                    "bytes":  9670944
                }
