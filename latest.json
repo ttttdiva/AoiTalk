@@ -1,8 +1,8 @@
 {
     "mobile":  {
-                   "version":  "0.1.420",
-                   "url":  "https://github.com/ttttdiva/AoiTalk/releases/download/v0.1.420/aoitalk-mobile.apk",
-                   "notes":  "設定の「ユーザー情報」から、本人とAIが会話で使う基本情報を追加・編集し、変更履歴を確認できるようになりました。別の端末で編集が重なったときは、入力内容を残して最新版と比較できます。「個人の記憶」と「家計」もここから開けます。\n\n基本情報の編集には対応するAoiTalkサーバーが必要です。家計を開くと再ログインを求められる場合も、サーバーを最新版に更新してください。",
+                   "version":  "0.1.421",
+                   "url":  "https://github.com/ttttdiva/AoiTalk/releases/download/v0.1.421/aoitalk-mobile.apk",
+                   "notes":  "「設定」の「サーバー / ネットワーク」で自宅への HTTPS 直結を選べるようになりました。初期設定は従来どおりです。直結を選ぶと、自宅の Wi-Fi では LAN を優先し、外出先では直結先に届かないときだけ連携済みのポータルを試します。",
                    "date":  "2026-12-16",
                    "bytes":  9720096
                }
