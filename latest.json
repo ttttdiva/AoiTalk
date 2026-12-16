@@ -1,8 +1,8 @@
 {
     "mobile":  {
-                   "version":  "0.1.421",
-                   "url":  "https://github.com/ttttdiva/AoiTalk/releases/download/v0.1.421/aoitalk-mobile.apk",
-                   "notes":  "「設定」の「サーバー / ネットワーク」で自宅への HTTPS 直結を選べるようになりました。初期設定は従来どおりです。直結を選ぶと、自宅の Wi-Fi では LAN を優先し、外出先では直結先に届かないときだけ連携済みのポータルを試します。",
+                   "version":  "0.1.422",
+                   "url":  "https://github.com/ttttdiva/AoiTalk/releases/download/v0.1.422/aoitalk-mobile.apk",
+                   "notes":  "v0.1.422 リリース",
                    "date":  "2026-12-16",
                    "bytes":  9720096
                }
