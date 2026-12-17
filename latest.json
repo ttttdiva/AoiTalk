@@ -1,8 +1,8 @@
 {
     "mobile":  {
-                   "version":  "0.1.430",
-                   "url":  "https://github.com/ttttdiva/AoiTalk/releases/download/v0.1.430/aoitalk-mobile.apk",
-                   "notes":  "AoiDots の仕事ごとに統括と担当を確認し、作業中の担当に追加指示を送れるようになりました。モデルの交代履歴や利用量、レビューの対象版と根拠も確認できます。",
+                   "version":  "0.1.431",
+                   "url":  "https://github.com/ttttdiva/AoiTalk/releases/download/v0.1.431/aoitalk-mobile.apk",
+                   "notes":  "AoiDots のモデル選出に「調査・情報収集」を追加しました。実装は性能点順で選び、無料モデルの優先は調査・情報収集と簡単な一般作業に限ります。独立レビューの方針も設定画面で確認できます。",
                    "date":  "2026-12-17",
                    "bytes":  9769248
                }
