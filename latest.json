@@ -1,8 +1,8 @@
 {
     "mobile":  {
-                   "version":  "0.1.428",
-                   "url":  "https://github.com/ttttdiva/AoiTalk/releases/download/v0.1.428/aoitalk-mobile.apk",
-                   "notes":  "Filesで管理者がプロジェクトから上の階層へ移動した後も、一般のフォルダやファイルを作成・編集・移動・削除できるようにしました。管理対象のフォルダや端末に下書きがあるフォルダは保護されます。",
+                   "version":  "0.1.429",
+                   "url":  "https://github.com/ttttdiva/AoiTalk/releases/download/v0.1.429/aoitalk-mobile.apk",
+                   "notes":  "Android版Docsで、子のある段落の左に開閉ボタンを追加しました。タップするとその場で子段落が表示され、複数の枝を個別に開閉できます。展開した段落も本文をタップして編集、ダブルタップで開けます。",
                    "date":  "2026-12-17",
                    "bytes":  9752864
                }
