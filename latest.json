@@ -1,9 +1,9 @@
 {
     "mobile":  {
-                   "version":  "0.1.429",
-                   "url":  "https://github.com/ttttdiva/AoiTalk/releases/download/v0.1.429/aoitalk-mobile.apk",
-                   "notes":  "Android版Docsで、子のある段落の左に開閉ボタンを追加しました。タップするとその場で子段落が表示され、複数の枝を個別に開閉できます。展開した段落も本文をタップして編集、ダブルタップで開けます。",
+                   "version":  "0.1.430",
+                   "url":  "https://github.com/ttttdiva/AoiTalk/releases/download/v0.1.430/aoitalk-mobile.apk",
+                   "notes":  "AoiDots の仕事ごとに統括と担当を確認し、作業中の担当に追加指示を送れるようになりました。モデルの交代履歴や利用量、レビューの対象版と根拠も確認できます。",
                    "date":  "2026-12-17",
-                   "bytes":  9752864
+                   "bytes":  9769248
                }
 }
