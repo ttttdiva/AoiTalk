@@ -1,8 +1,8 @@
 {
     "mobile":  {
-                   "version":  "0.1.425",
-                   "url":  "https://github.com/ttttdiva/AoiTalk/releases/download/v0.1.425/aoitalk-mobile.apk",
-                   "notes":  "v0.1.425 リリース",
+                   "version":  "0.1.426",
+                   "url":  "https://github.com/ttttdiva/AoiTalk/releases/download/v0.1.426/aoitalk-mobile.apk",
+                   "notes":  "Android版のDocsで、閲覧時も編集時も箇条書きの行間を詰め、記号を折り返しの先頭行に揃えました。説明文は保存したまま本文から非表示にし、「閲覧のみ」を上部に移しました。",
                    "date":  "2026-12-17",
                    "bytes":  9736480
                }
