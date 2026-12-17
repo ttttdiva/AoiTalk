@@ -1,9 +1,9 @@
 {
     "mobile":  {
-                   "version":  "0.1.427",
-                   "url":  "https://github.com/ttttdiva/AoiTalk/releases/download/v0.1.427/aoitalk-mobile.apk",
-                   "notes":  "Android版でチャット、タスク、予定、ファイル、Docsの切替時のフェードをなくしました。読み込み中も移動先がすぐに分かり、一覧に戻るとスクロール位置を引き継ぎます。",
+                   "version":  "0.1.428",
+                   "url":  "https://github.com/ttttdiva/AoiTalk/releases/download/v0.1.428/aoitalk-mobile.apk",
+                   "notes":  "Filesで管理者がプロジェクトから上の階層へ移動した後も、一般のフォルダやファイルを作成・編集・移動・削除できるようにしました。管理対象のフォルダや端末に下書きがあるフォルダは保護されます。",
                    "date":  "2026-12-17",
-                   "bytes":  9736480
+                   "bytes":  9752864
                }
 }
