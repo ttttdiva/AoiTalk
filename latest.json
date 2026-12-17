@@ -1,9 +1,9 @@
 {
     "mobile":  {
-                   "version":  "0.1.431",
-                   "url":  "https://github.com/ttttdiva/AoiTalk/releases/download/v0.1.431/aoitalk-mobile.apk",
-                   "notes":  "AoiDots のモデル選出に「調査・情報収集」を追加しました。実装は性能点順で選び、無料モデルの優先は調査・情報収集と簡単な一般作業に限ります。独立レビューの方針も設定画面で確認できます。",
+                   "version":  "0.1.432",
+                   "url":  "https://github.com/ttttdiva/AoiTalk/releases/download/v0.1.432/aoitalk-mobile.apk",
+                   "notes":  "AoiDots の一時優先設定を複数のモデル経路と用途にまとめて登録・編集・解除できます。確定前に対象、除外理由、既存設定との競合を確認できます。仕事の試行ごとにモデルを選んだ理由を表示し、旧方式の仕事は履歴と成果物を参照できるようにしました。",
                    "date":  "2026-12-17",
-                   "bytes":  9769248
+                   "bytes":  9802016
                }
 }
