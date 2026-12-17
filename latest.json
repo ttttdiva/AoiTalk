@@ -1,9 +1,9 @@
 {
     "mobile":  {
-                   "version":  "0.1.432",
-                   "url":  "https://github.com/ttttdiva/AoiTalk/releases/download/v0.1.432/aoitalk-mobile.apk",
-                   "notes":  "AoiDots の一時優先設定を複数のモデル経路と用途にまとめて登録・編集・解除できます。確定前に対象、除外理由、既存設定との競合を確認できます。仕事の試行ごとにモデルを選んだ理由を表示し、旧方式の仕事は履歴と成果物を参照できるようにしました。",
-                   "date":  "2026-12-17",
+                   "version":  "0.1.433",
+                   "url":  "https://github.com/ttttdiva/AoiTalk/releases/download/v0.1.433/aoitalk-mobile.apk",
+                   "notes":  "アプリの更新や再起動の際に、ログインをやり直す必要があった問題を修正しました。通信が一時的に途切れた場合も、保存済みのセッションで再接続できます。",
+                   "date":  "2026-12-18",
                    "bytes":  9802016
                }
 }
