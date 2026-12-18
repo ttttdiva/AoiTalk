@@ -1,9 +1,9 @@
 {
     "mobile":  {
-                   "version":  "0.1.433",
-                   "url":  "https://github.com/ttttdiva/AoiTalk/releases/download/v0.1.433/aoitalk-mobile.apk",
-                   "notes":  "アプリの更新や再起動の際に、ログインをやり直す必要があった問題を修正しました。通信が一時的に途切れた場合も、保存済みのセッションで再接続できます。",
+                   "version":  "0.1.434",
+                   "url":  "https://github.com/ttttdiva/AoiTalk/releases/download/v0.1.434/aoitalk-mobile.apk",
+                   "notes":  "v0.1.434 リリース",
                    "date":  "2026-12-18",
-                   "bytes":  9802016
+                   "bytes":  9822496
                }
 }
