@@ -1,9 +1,9 @@
 {
     "mobile":  {
-                   "version":  "0.1.476",
-                   "url":  "https://github.com/ttttdiva/AoiTalk/releases/download/v0.1.476/aoitalk-mobile.apk",
-                   "notes":  "v0.1.476 リリース",
+                   "version":  "0.1.479",
+                   "url":  "https://github.com/ttttdiva/AoiTalk/releases/download/v0.1.479/aoitalk-mobile.apk",
+                   "notes":  "v0.1.479 リリース",
                    "date":  "2026-12-24",
-                   "bytes":  31225700
+                   "bytes":  31258468
                }
 }
