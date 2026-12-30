@@ -1,9 +1,9 @@
 {
     "mobile":  {
-                   "version":  "0.1.501",
-                   "url":  "https://github.com/ttttdiva/AoiTalk/releases/download/v0.1.501/aoitalk-mobile.apk",
-                   "notes":  "v0.1.501 リリース",
+                   "version":  "0.1.502",
+                   "url":  "https://github.com/ttttdiva/AoiTalk/releases/download/v0.1.502/aoitalk-mobile.apk",
+                   "notes":  "キャラクターモードで3D・113の対面と生活を切り替えられるようになりました。表示範囲、ズーム、見上げ、頭を撫でる操作を改善し、マイクでの連続音声入力とヘッドホンでの読み上げ切替を追加しました。",
                    "date":  "2026-12-30",
-                   "bytes":  32390661
+                   "bytes":  32407045
                }
 }
