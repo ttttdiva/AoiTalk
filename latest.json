@@ -1,9 +1,9 @@
 {
     "mobile":  {
-                   "version":  "0.1.506",
-                   "url":  "https://github.com/ttttdiva/AoiTalk/releases/download/v0.1.506/aoitalk-mobile.apk",
-                   "notes":  "- チャット、タスク、Docs、ファイルの一番上に、今のスペースとプロジェクトが同じ形で出るようになりました。選んだ物は画面を移っても続きます。\r\n- 会話や仕事を開くと、ヘッダーがそのプロジェクトに変わります。会話の所属は「操作」の「所属プロジェクト」で変えられます。\r\n- 画面ごとに別々にあったプロジェクトの選択欄は、このヘッダーにまとめました。",
+                   "version":  "0.1.507",
+                   "url":  "https://github.com/ttttdiva/AoiTalk/releases/download/v0.1.507/aoitalk-mobile.apk",
+                   "notes":  "v0.1.507 リリース",
                    "date":  "2026-12-31",
-                   "bytes":  32538117
+                   "bytes":  32570885
                }
 }
