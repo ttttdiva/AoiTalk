@@ -2,7 +2,7 @@
     "mobile":  {
                    "version":  "0.1.504",
                    "url":  "https://github.com/ttttdiva/AoiTalk/releases/download/v0.1.504/aoitalk-mobile.apk",
-                   "notes":  "v0.1.504 リリース",
+                   "notes":  "DocsとDaily Noteのアウトライン編集で、行の入力中にEnter（次へ）で同じ段の新しい行をすぐ下に追加できるようになりました。編集中のキーボード上に表示されるボタンや物理キーボードのTab／Shift+Tabで、行の階層を1段下げる・1段上げる操作もでき、再読み込み後も階層構造がそのまま保たれます。",
                    "date":  "2026-12-30",
                    "bytes":  32488965
                }
