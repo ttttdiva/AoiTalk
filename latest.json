@@ -1,9 +1,9 @@
 {
     "mobile":  {
-                   "version":  "0.1.504",
-                   "url":  "https://github.com/ttttdiva/AoiTalk/releases/download/v0.1.504/aoitalk-mobile.apk",
-                   "notes":  "DocsとDaily Noteのアウトライン編集で、行の入力中にEnter（次へ）で同じ段の新しい行をすぐ下に追加できるようになりました。編集中のキーボード上に表示されるボタンや物理キーボードのTab／Shift+Tabで、行の階層を1段下げる・1段上げる操作もでき、再読み込み後も階層構造がそのまま保たれます。",
+                   "version":  "0.1.505",
+                   "url":  "https://github.com/ttttdiva/AoiTalk/releases/download/v0.1.505/aoitalk-mobile.apk",
+                   "notes":  "- AoiDotsの画面に、いま動いている仕事、タイムライン、ログが戻りました。担当の名前と状態の印はWebと同じです。\n- 担当とモデルの有効・無効が「実行経路ごと」と「モデルごと」の2つだけになりました。\n- 利用枠が尽きた、混んでいる、サーバーエラーなど、担当が動けない理由が分かるようになりました。",
                    "date":  "2026-12-30",
-                   "bytes":  32488965
+                   "bytes":  32554501
                }
 }
