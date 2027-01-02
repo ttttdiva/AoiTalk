@@ -19,8 +19,8 @@ it("pins a selected Files import and recovers from stale selection without chang
   fireEvent.click(screen.getByRole("button", { name: "Filesの配布物を更新" }));
   const button = await screen.findByRole("button", { name: "固定版として取り込む" });
   expect(api.list).toHaveBeenCalledWith("persona", expect.any(AbortSignal), "landscape");
-  api.import.mockRejectedValueOnce(new Error("Files selection changed")); fireEvent.click(button);
-  expect(await screen.findByRole("alert")).toHaveTextContent("changed"); expect(select).not.toHaveBeenCalled();
+  api.import.mockRejectedValueOnce(new Error("Filesの選択が変わりました")); fireEvent.click(button);
+  expect(await screen.findByRole("alert")).toHaveTextContent("選択が変わりました"); expect(select).not.toHaveBeenCalled();
   fireEvent.click(button); await waitFor(() => expect(select).toHaveBeenCalledWith("artifact:artifact"));
   expect(api.import).toHaveBeenCalledWith("persona", file, expect.any(AbortSignal));
 });

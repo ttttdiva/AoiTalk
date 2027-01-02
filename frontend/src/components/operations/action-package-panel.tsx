@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { HelpPopover } from "@/components/ui/help-popover";
 import { operationsApi, type MediaActionPackagePreview, type OperationsAction } from "@/lib/operations-api";
+import { describeSettingsSaveError } from "@/components/settings/settings-connection";
 
 const reasonLabels: Record<string, string> = {
   unsupported_artifact_reference: "商品実体への対応が未登録です",
@@ -16,7 +17,7 @@ const reasonLabels: Record<string, string> = {
 
 function packageError(error: unknown): string {
   const status = typeof error === "object" && error !== null && "status" in error ? error.status : null;
-  const detail = error instanceof Error ? error.message : "素材の取得に失敗しました";
+  const detail = describeSettingsSaveError(error, "素材の取得に失敗しました");
   if (status === 403) return `素材を閲覧する権限がありません。${detail}`;
   if (status === 409) return `Actionまたは素材が変更されました。Actionと素材を再読込してください。${detail}`;
   return detail;
@@ -58,7 +59,7 @@ function PackageSnapshotPanel({ action }: { action: OperationsAction }) {
         if (!active()) return;
         const binding = result.manifest.action;
         if (binding.id !== action.id || binding.action_version !== version || binding.payload_hash !== payloadHash) {
-          throw Object.assign(new Error("Package snapshot does not match the selected Action"), { status: 409 });
+          throw Object.assign(new Error("Packageのスナップショットが選択中のActionと一致しません"), { status: 409 });
         }
         setPreview(result);
       } else if (preview) {

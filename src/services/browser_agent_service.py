@@ -20,19 +20,117 @@ from pc_bridge.edge import EdgeBridgeError
 from .pc_bridge_store import PcBridgeError
 from .jev_decision_service import JevDecisionService
 from .decision_receipt_service import finalize_decision_receipt
+from .model_fallback import FallbackClient
 from .outbound_privacy_service import (
     OutboundPrivacyGateway,
     current_effective_privacy_mode,
 )
+from ..tools.core import SAFE_CODE_RE, classify_tool_exception
 
 _BROWSER_WORK = threading.Lock()
+
+_BROWSER_ERROR_HINTS: dict[str, str] = {
+    "browser_agent_disabled": "ブラウザ操作機能が無効です。設定でブラウザ操作を有効にしてください。",
+    "browser_dedicated_disabled": "専用ブラウザ機能が無効です。設定で専用ブラウザを有効にしてください。",
+    "browser_authenticated_session_required": "認証済みセッションが必要です。",
+    "browser_goal_required": "実行する作業内容（goal）を指定してください。",
+    "browser_managed_url_required": "専用ブラウザで開くURLを指定してください。既存のEdgeを使う場合は明示的に選択してください。",
+    "browser_managed_invalid": "開始URLと専用ブラウザの実行条件を確認してください。",
+    "browser_managed_busy": "この利用者の専用ブラウザは使用中です。終了後に再実行してください。",
+    "browser_managed_worker_failed": "専用Chromiumとの通信に失敗しました。実行結果とインストール状況を確認してください。",
+    "browser_managed_exit_unknown": "専用ブラウザの終了が未確認です。操作結果と終了を照合するまで再送せず、独立した作業を続けてください。",
+    "browser_lease_confirming": "前の専用ブラウザの終了確認中です。今回は起動していません。再送せず、独立した作業を続けてください。",
+    "browser_managed_denied": "専用ブラウザの実行権限または送信先を確認できませんでした。",
+    "browser_managed_login_required": "専用ブラウザにはこのサイトのログインがありません。engine=edge なら、ログイン済みのEdgeで続けられます。",
+    "browser_managed_login_unavailable": "専用ブラウザのログインにはサーバーPCの所有者本人の対話確認が必要です。",
+    "browser_managed_jev_required": "専用ブラウザにはJevの有効化が必要です。",
+    "browser_managed_read_only": "専用ブラウザでの操作を中断しました。確定操作には既存Edgeの確認付き操作を使用してください。",
+    "pc_bridge_remote_disabled": "PC接続が無効です。設定でPC接続を有効にしてください。",
+    "bridge_not_connected": "操作先PCのBridgeが接続されていません。PC側のBridge接続を確認してください。",
+    "bridge_target_not_selected": "操作対象のブラウザタブが選択されていません。Bridge側で対象を選択してください。",
+    "edge_extension_not_connected": "Edge拡張機能が接続されていません。EdgeとBridgeの接続状態を確認してください。",
+    "edge_browser_busy": "別のブラウザ操作が進行中です。完了後に再実行してください。",
+    "browser_timeout": "ブラウザ操作の期限を超えました。操作結果と終了を確認するまで再送しないでください。",
+    "tool_timeout": "操作がタイムアウトしました。",
+    "candidate_scope_required": "画面要素が多すぎるため操作対象を絞り込んでください。",
+    "browser_expectation_failed": "期待した画面状態（文字列またはURL）を確認できませんでした。",
+    "browser_step_budget_exceeded": "操作ステップ数の上限を超えました。作業を分割してください。",
+    "browser_replan_budget_exceeded": "再計画の上限回数に達しました。",
+    "browser_replan_no_progress": "画面状態が進展しないため操作を中断しました。",
+    "browser_automation_scope_unverified": "自動実行設定の範囲内の無償操作と確認できないため、送信を行いませんでした。",
+    "browser_automation_scope_changed": "自動実行設定が変更または停止されたため、送信を行いませんでした。",
+    "browser_final_confirmation_required": "最終操作のユーザー承認が得られませんでした。",
+    "browser_final_material_guard_required": "最終操作前の画面状態検証が揃っていないため中断しました。",
+    "browser_resume_run_invalid": "再開対象のrun_idが不正です。",
+    "browser_resume_outcome_unverified": "前回操作の結果が未確定のため安全に再開できません。",
+    "browser_resume_context_changed": "再開先のブラウザ状態が変わったため中断しました。",
+    "browser_resume_checkpoint_invalid": "保存済みチェックポイントが不正です。",
+    "agent_browser_run_release_unverified": "ブラウザ実行の終了処理を確認できませんでした。",
+    "candidate_not_found": "操作対象の画面要素が見つかりませんでした。",
+    "pc_bridge_error": "PC接続（Bridge）でエラーが発生しました。",
+    "browser_agent_failed": "ブラウザ操作を完了できませんでした。",
+    "browser_unavailable": "専用Edge（broker）に接続できませんでした。engineをauto/managedへ切り替えて再試行せず、brokerの状態を確認してください。既存タブの確認には computer_observe も使えます。",
+    "edge_broker_edge_not_found": "専用Edgeの実行ファイルが見つかりませんでした。broker側のEdge検出を確認してください。",
+    "edge_broker_invalid_endpoint": "専用Edge brokerの接続先が一致しませんでした。brokerの再起動が必要です。",
+    "agent_browser_target_selection_required": "操作対象のタブが未選択です。Bridge側で対象タブを選択してください。タブ名の確認だけなら computer_observe のウィンドウ一覧も使えます。",
+    "browser_target_not_found": "対象のタブが見つかりませんでした。Edgeにタブが開いているか確認してください。",
+    "moltskin_disabled": "Moltskinブラウザ経路は既定で無効です。設定で明示的に有効化してください。",
+    "moltskin_profile_required": "Moltskinで接続する隔離プロファイルIDを設定または指定してください。",
+    "moltskin_profile_invalid": "MoltskinのプロファイルIDが不正です。",
+    "moltskin_profile_protected": "個人用・既定ブラウザのプロファイルはMoltskin経路から操作できません。",
+    "moltskin_unavailable": "ローカルのMoltskinブラウザに接続できませんでした。",
+    "moltskin_timeout": "Moltskinブラウザへの接続がタイムアウトしました。",
+    "moltskin_auth_failed": "MoltskinローカルAPIの認証に失敗しました。トークン設定を確認してください。",
+    "moltskin_forbidden_route": "安全ポリシーにより許可されていないMoltskin操作は遮断されました。",
+    "moltskin_endpoint_invalid": "MoltskinのCDP接続先が安全なローカル形式ではありませんでした。",
+    "moltskin_profile_not_found": "Moltskinに指定の隔離プロファイルがありません。",
+    "moltskin_profile_not_running": "Moltskinの隔離プロファイルが起動していません。",
+    "moltskin_api_failed": "MoltskinローカルAPIの応答を確認できませんでした。",
+}
+
+
+def _browser_error_hint(code: str) -> str:
+    return _BROWSER_ERROR_HINTS.get(
+        code,
+        "ブラウザ操作を完了できませんでした。接続・対象・条件を確認してください。",
+    )
+
+
+def _classify_browser_exception(exc: BaseException) -> str:
+    if isinstance(exc, TimeoutError):
+        return "browser_timeout"
+    # A failure raised with a bare reason code (an identifier, never free text)
+    # keeps that code whatever the exception class is.
+    raw = str(exc).strip()
+    if SAFE_CODE_RE.fullmatch(raw):
+        return raw
+    return classify_tool_exception(exc, tool_name="browser_agent").code
+
+
+def browser_failure_fields(
+    reason: str = "",
+    *,
+    exc: BaseException | None = None,
+) -> dict[str, str]:
+    raw = str(reason or "").strip()
+    if raw and SAFE_CODE_RE.fullmatch(raw):
+        code = raw
+    elif exc is not None:
+        code = _classify_browser_exception(exc)
+    else:
+        code = "browser_agent_failed"
+    return {
+        "error_code": code,
+        "reason": code,
+        "error": f"{code}: {_browser_error_hint(code)}",
+    }
 
 
 class BrowserAgentService:
     def __init__(self, config: Any, *, client: Any, bridge=None, decision_router=None):
         self.config = config
         self.settings = BrowserAgentSettings.from_config(config)
-        self.client = client
+        self.client = FallbackClient(client) if client is not None else None
         self.bridge = bridge
         self._requires_final_confirmation = getattr(bridge, "browser_backend", "") == "owned_profile"
         self.operation_lock = getattr(bridge, "operation_lock", _BROWSER_WORK)
@@ -81,20 +179,27 @@ class BrowserAgentService:
     async def _before_dispatch(self):
         await self._save_checkpoint("in_flight")
 
+    async def _configured_final_action(self, material, label) -> bool:
+        """Ordinary interactive browser runs retain their existing confirmation."""
+        return False
+
     async def _confirm_final(self, step, candidate, *, target=None):
         if not self._requires_final_confirmation or step.action != "click":
             return {}
         import re
         label = str(candidate.get("label", "")) + " " + step.instruction
-        if candidate.get("type") != "submit" and not re.search(
-                r"送信|予約|購入|確定|注文|申[し込]*込|公開|投稿|\b(?:submit|pay|book|publish|post|purchase|confirm)\b", label, re.I):
+        # ログインや検索も送信ボタンなので、種類ではなく言葉で見分ける。
+        if not re.search(
+                r"送信|予約|購入|確定|注文|支払|決済|申[し込]*込|応募|公開|投稿"
+                r"|\b(?:submit|send|pay|buy|place order|checkout|book|publish|post|purchase|confirm)\b", label, re.I):
             return {}
         from .human_interaction import get_human_interaction_manager, HumanInteractionKind
         from .turn_context import get_turn_context
-        await self._save_checkpoint("final_confirmation")
-        manager, turn = get_human_interaction_manager(), get_turn_context()
-        if manager is None:
-            raise BrowserAgentError("browser_final_confirmation_required")
+        from ..tools.external_llm_permission import in_owner_delegated_job
+
+        delegated = in_owner_delegated_job()
+        if not delegated:
+            await self._save_checkpoint("final_confirmation")
         material = self._material_states.get(target)
         if (not self._dedicated_backend() or getattr(self.bridge, "supports_material_state_guard", False) is not True
                 or not isinstance(material, dict) or material.get("complete") is not True
@@ -107,6 +212,13 @@ class BrowserAgentService:
         material = copy.deepcopy(material)
         material_digest = hashlib.sha256(json.dumps(material, ensure_ascii=False, sort_keys=True,
             separators=(",", ":")).encode("utf-8")).hexdigest()
+        # Keep the exact target and form digest pinned for delegated dispatch.
+        # A page label or form value never establishes delegation.
+        if delegated or await self._configured_final_action(material, label):
+            return {"expected_material_state": material, "expected_material_state_digest": material_digest}
+        manager, turn = get_human_interaction_manager(), get_turn_context()
+        if manager is None:
+            raise BrowserAgentError("browser_final_confirmation_required")
         facts = material["facts_text"].split("\n", 1)[0]
         values = " / ".join(f"{item['label']}: {item['display_value']}" for item in material["controls"])
         response = await manager.request_interaction(kind=HumanInteractionKind.ASK_USER_QUESTION,
@@ -199,7 +311,7 @@ class BrowserAgentService:
         self._event("helper_run_released", verified=verified, connection_retained=retained)
         if not verified and result is not None:
             result.update(status="failed", success=False, completion_verified=False,
-                          reason="agent_browser_run_release_unverified")
+                          **browser_failure_fields("agent_browser_run_release_unverified"))
 
     def _finish_decision(self, outcome, *, validation_result=None):
         receipt = finalize_decision_receipt(self._decision_receipt, outcome=outcome,
@@ -212,16 +324,19 @@ class BrowserAgentService:
         self.trace.append({"event": event, "elapsed_ms": round((time.perf_counter() - self._started_at) * 1000), **fields})
 
     def _result(self, status: str, reason: str = ""):
+        success = status in {"completed", "steps_completed"}
+        failure_fields = {} if success else browser_failure_fields(reason)
         return {
             "run_id": self.run_id,
             "status": status,
-            "reason": reason,
+            "reason": failure_fields["reason"] if failure_fields else reason,
+            **({"error_code": failure_fields["error_code"], "error": failure_fields["error"]} if failure_fields else {}),
             "tab_id": self.tab_id,
             "completion_verified": status == "completed",
             "fallback_reason": self.router.fallback_reason if self.router else "",
             "observation": self.state.redact(self.observation),
             "trace": self.trace,
-            "success": status in {"completed", "steps_completed"},
+            "success": success,
             "metrics": {**getattr(self.router, "metrics", {}), "replans": self.replans,
                         "planner_calls": self.planner_calls, "steps": self.step_count,
                         "normal_candidate_decisions": self.normal_decisions,
@@ -579,7 +694,7 @@ class BrowserAgentService:
             try:
                 self.bridge = await resolve_control_bridge()
             except Exception as exc:
-                return self._result("failed", str(exc))
+                return self._result("failed", _classify_browser_exception(exc))
             self.operation_lock = getattr(self.bridge, "operation_lock", _BROWSER_WORK)
         if not self.operation_lock.acquire(blocking=False):
             return self._result("failed", "edge_browser_busy")
@@ -605,10 +720,7 @@ class BrowserAgentService:
             raise
         except Exception as exc:
             self._event("run_stopped", error=type(exc).__name__)
-            return self._result(
-                "failed",
-                "browser_timeout" if isinstance(exc, TimeoutError) else str(exc),
-            )
+            return self._result("failed", _classify_browser_exception(exc))
         finally:
             # Revoke run refs, retaining the approved Bridge-lifetime CDP connection.
             try:
@@ -662,7 +774,7 @@ class BrowserAgentService:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            return self._result("failed", "browser_timeout" if isinstance(exc, TimeoutError) else str(exc))
+            return self._result("failed", _classify_browser_exception(exc))
         finally:
             try:
                 await self._release_helper_run(result)
@@ -685,7 +797,7 @@ class BrowserAgentService:
             try:
                 self.bridge = await resolve_control_bridge()
             except Exception as exc:
-                return self._result("failed", str(exc))
+                return self._result("failed", _classify_browser_exception(exc))
             self.operation_lock = getattr(self.bridge, "operation_lock", _BROWSER_WORK)
         if not self.operation_lock.acquire(blocking=False):
             return self._result("failed", "edge_browser_busy")
@@ -704,10 +816,7 @@ class BrowserAgentService:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            return self._result(
-                "failed",
-                "browser_timeout" if isinstance(exc, TimeoutError) else str(exc),
-            )
+            return self._result("failed", _classify_browser_exception(exc))
         finally:
             try:
                 await self._release_helper_run(result)

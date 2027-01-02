@@ -1,36 +1,12 @@
-"""AoiTalk サービス起動オーケストレーション（責務分割パッケージ）。
+"""AoiTalk のサービス起動とプロセス管理。
 
-分割前は単一ファイル `src/service_manager.py`（約1500行）に、(a) プロセス追跡/kill、
-(b) ローカル LLM サーバー起動、(c) フロントエンドビルド指紋管理、(d) 起動
-オーケストレーション の 4 系統が同居していた。保守性のため以下へ分割した:
-
-- `._process_utils`      : プロセス追跡・ポート管理の低レベルユーティリティ
-- `._frontend_build`     : Next.js ビルド指紋・静的アセット検査
-- `._local_llm_servers`  : 各ローカル LLM エンジンの起動プラン
-- 本 `__init__`（ファサード）: オーケストレーション本体と、テストが
-  `service_manager.<名前>` を monkeypatch した状態で本体が実行される「hot core」
-  関数（ensure / validate / プロセス木停止 / start・kill_services 等）
-
-分割方式は「既存 import 利用のみ（スクリプトパス起動なし）」の調査結果に基づく
-パッケージ化 + 全公開 API 再エクスポート。分割前の公開シンボルはすべて本
-`__init__` から import 可能で、挙動は分割前と同一（機械的移設）。
-
-注意（hot core をファサードに残す理由）: 既存テストは `service_manager._IS_WINDOWS`
-や `service_manager._start_exo_server` などモジュール属性を rebind する monkeypatch
-を多用し、それらを参照する関数が同一名前空間で解決されることに依存する。関数の
-グローバル参照は「定義モジュール」の名前空間で解決されるため、patch 下で本体が
-実行される関数は本 `__init__` に定義する必要がある。独立したヘルパー群のみ
-サブモジュールへ移設し、ファサードへ import して再エクスポートしている。
-
-リポジトリルート算出: 分割前は `src/service_manager.py` から
-`Path(__file__).resolve().parent.parent` を用いた。本パッケージは 1 階層深い
-`src/service_manager/__init__.py` にあるため、同じ結果となる
-`Path(__file__).resolve().parents[2]` を用いる。
+Web と API は検証済みのネイティブ世代を使う。Caddy の起動待ちと、
+以前の起動記録に基づく残存プロセスの回収は別々に扱う。
+Gateway 85 が明示的に要求した場合だけ、旧 Web 版の生成機能を読み込む。
 """
 
 import hashlib
 import importlib.util
-import ipaddress
 import itertools
 import json
 import logging
@@ -49,15 +25,15 @@ import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from http.client import HTTPConnection
+from ipaddress import IPv4Address
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 from urllib.request import Request, urlopen
 
 import psutil
 
-from src.runtime_release_contract import persistent_path
+from src.runtime_paths import HOME_ROOT, SOURCE_ROOT
 
-from ._gateway_activation import restore_activation_secret as _restore_gateway_activation_secret
 from ._qdrant_server import (
     managed_qdrant_status,
     start_managed_qdrant_background,
@@ -95,19 +71,18 @@ _startup_timer = get_startup_timer()
 
 from ._process_utils import (
     _IS_WINDOWS,
-    _OwnedProcessIdentity,
-    _capture_owned_process_tree,
-    _canonical_process_path,
     _child_processes,
     _extract_port_from_netstat_address,
+    _find_owned_local_runtime_records,
+    _forget_owned_local_runtime_process,
     _is_port_open,
     _kill_existing_on_port,
     _listening_pid_for_netstat_line,
-    _owned_process_identity_matches,
     _openai_compatible_local_processes,
-    _read_owned_process_identity,
     _read_log_tail,
+    _record_owned_local_runtime_process,
     _remove_tracked_process,
+    _stop_persisted_owned_local_runtime_records,
     _service_log_dir,
     _models_log_dir,
     _web_log_dir,
@@ -117,34 +92,8 @@ from ._process_utils import (
     _wait_for_port_closed,
     _wait_for_process_port,
 )
-from ._frontend_build import (
-    _FRONTEND_BUILD_EXCLUDED_DIR_NAMES,
-    _FRONTEND_BUILD_EXCLUDED_FILE_NAMES,
-    _FRONTEND_BUILD_FINGERPRINT_REL_PATH,
-    _FRONTEND_BUILD_FINGERPRINT_VERSION,
-    _FRONTEND_BUILD_INPUT_SUFFIXES,
-    _FRONTEND_STATIC_ASSET_SUFFIXES,
-    _FRONTEND_STATIC_REF_PATTERN,
-    _collect_next_static_asset_refs,
-    _ensure_frontend_build,
-    _ensure_frontend_dependencies,
-    _frontend_build_fingerprint,
-    _frontend_build_fingerprint_path,
-    _frontend_build_rebuild_reason,
-    _frontend_static_build_invalid_reason,
-    _is_frontend_build_input,
-    _iter_frontend_build_input_files,
-    _iter_static_refs_from_json,
-    _iter_static_refs_from_text,
-    _missing_next_static_assets,
-    _next_bin_path,
-    _normalize_frontend_tsconfig_for_fingerprint,
-    _normalize_next_static_asset_ref,
-    _npm_command,
-    _read_frontend_build_fingerprint,
-    _validate_frontend_startup_artifacts,
-    _write_frontend_build_fingerprint,
-)
+from src.utils.frontend_launch import reap_stale_frontend as _reap_stale_frontend_launch
+from ._caddy_wait import wait_for_launched_listener as _wait_for_launched_listener
 from ._local_llm_servers import (
     _DEFAULT_AI_ROOT,
     _DEFAULT_DEV_ROOT,
@@ -169,7 +118,7 @@ from ._local_llm_servers import (
     resolve_freetoken_runtime,
     _exo_launch_plan,
     _is_openai_compatible_local_server_running,
-    _LLAMA_CPP_MIN_MUSE_BUILD,
+    _LLAMA_CPP_MIN_MUSE_GLIMMER_BUILD,
     _llama_cpp_base_url,
     _llama_cpp_launch_args as _build_llama_cpp_launch_args,
     _llama_cpp_launch_plan as _build_llama_cpp_launch_plan,
@@ -246,6 +195,19 @@ _LLAMA_CPP_DEFERRED_DRAIN_WORKER_TOKEN_SEQ = itertools.count(1)
 _LLAMA_CPP_DEFERRED_DRAIN_WORKER_TOKEN: int | None = None
 
 
+def __getattr__(name: str):
+    """Gateway 85 imports these three functions from Build-AoiTalk-Production.ps1."""
+    if name in {
+        "_ensure_frontend_build",
+        "_frontend_build_fingerprint",
+        "_frontend_build_rebuild_reason",
+    }:
+        from . import _frontend_build
+
+        return getattr(_frontend_build, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 class _LlamaCppGenerationLeaseBusy(Exception):
     """Internal: owned stop is blocked by an in-flight generation lease."""
 
@@ -299,6 +261,8 @@ def _llama_cpp_generation_lease_timeout(
         config,
         selected_model,
     )
+    if managed_runtime == "basalt":
+        return _BASALT_TIMEOUT
     if managed_runtime == "strata":
         return float(strata_settings(config, model=selected_model)["readiness_timeout"])
     if managed_runtime == "freetoken":
@@ -338,6 +302,10 @@ def _llama_cpp_generation_lease_identity(
         config,
         selected_model,
     )
+    if managed_runtime == "basalt":
+        from src.llm.basalt_profile import basalt_base_url
+
+        return basalt_base_url(selected_model), selected_model
     if managed_runtime == "strata":
         settings = strata_settings(config, model=selected_model)
         if not settings["auto_start"]:
@@ -499,6 +467,15 @@ def _llama_cpp_endpoints_requiring_lease_drain(
 def _check_local_startup_cancelled(cancel_event) -> None:
     if cancel_event is not None and cancel_event.is_set():
         raise RuntimeError("Managed local model startup was cancelled")
+
+
+def _report_local_phase(phase: str) -> None:
+    """Name the lifecycle step in progress for a coordinator-owned acquisition.
+
+    A no-op anywhere else, so direct (in-process) callers are unaffected."""
+    from src.shared_local_runtime.progress import report_phase
+
+    report_phase(phase)
 
 
 @contextmanager
@@ -986,25 +963,7 @@ def _stop_owned_openai_compatible_local_servers_if_unleased(endpoint: str) -> No
             _remove_tracked_process(process)
 
 
-_NEXT_PROCESS_TREE_ATTR = "_aoi_next_process_tree"
-_NEXT_CAPTURE_PENDING = object()
-_NEXT_CAPTURE_FAILED = object()
-
-
 def _terminate_process_tree(proc: subprocess.Popen) -> None:
-    next_tree = getattr(proc, "_aoi_next_process_tree", None)
-    if _IS_WINDOWS and next_tree is not None:
-        if next_tree is _NEXT_CAPTURE_PENDING or next_tree is _NEXT_CAPTURE_FAILED:
-            logger.warning(
-                "Next.js process-tree identity capture is incomplete; cleanup refused"
-            )
-            return
-        if not isinstance(next_tree, tuple) or not _terminate_validated_next_tree(next_tree):
-            logger.warning(
-                "Next.js process-tree identity changed; cleanup refused"
-            )
-        return
-
     # A Windows llama.cpp launch keeps stdout file-only for CUDA stability and
     # may have a separate visible PowerShell tail console.  Stop that console
     # with its worker so an engine switch never leaves an orphan window.
@@ -1058,167 +1017,6 @@ def _terminate_process_tree(proc: subprocess.Popen) -> None:
             pass
     except Exception:
         pass
-
-
-def _record_next_process_tree(
-    proc: subprocess.Popen,
-    *,
-    frontend_dir: Path,
-    next_port: int,
-    frontend_host: str,
-    require_descendants: bool = True,
-) -> None:
-    """Record exact Windows Next identities before and after readiness."""
-    # Unit tests use light-weight Popen doubles.  A real Windows Popen has a
-    # native handle; production capture is mandatory, while doubles keep the
-    # existing startup tests independent of the host process table.
-    if not _IS_WINDOWS or not hasattr(proc, "_handle"):
-        return
-    previous = getattr(proc, _NEXT_PROCESS_TREE_ATTR, None)
-    setattr(proc, _NEXT_PROCESS_TREE_ATTR, _NEXT_CAPTURE_PENDING)
-    try:
-        records = _capture_owned_process_tree(proc)
-        if not records:
-            raise RuntimeError("Next.js frontend process identityを取得できません")
-
-        expected_cwd = _canonical_process_path(frontend_dir)
-        if records[0].cwd != expected_cwd:
-            raise RuntimeError("Next.js frontend launcherのcwdを検証できません")
-
-        if isinstance(previous, tuple) and not _owned_process_identity_matches(
-            previous[0], records[0]
-        ):
-            raise RuntimeError("Next.js frontend launcherのidentityが起動後に変化しました")
-
-        host_marker = str(frontend_host).casefold()
-        port_marker = str(int(next_port))
-        descendants = records[1:]
-        if not descendants:
-            if require_descendants:
-                raise RuntimeError("Next.js frontend descendantを取得できません")
-            setattr(proc, _NEXT_PROCESS_TREE_ATTR, records)
-            return
-        for identity in descendants:
-            if Path(identity.executable).name.casefold() == "conhost.exe":
-                # CREATE_NEW_CONSOLE may add a Windows console host whose cwd
-                # and command line are unrelated to Next.  It is still
-                # recorded and revalidated by exact identity.
-                continue
-            command = " ".join(identity.command_line).casefold()
-            if (
-                identity.cwd != expected_cwd
-                or port_marker not in command
-                or host_marker not in command
-                or not any(token in command for token in ("next", "npm"))
-            ):
-                raise RuntimeError(
-                    "Next.js frontend descendantの実行identityを検証できません"
-                )
-        setattr(proc, _NEXT_PROCESS_TREE_ATTR, records)
-    except BaseException:
-        setattr(proc, _NEXT_PROCESS_TREE_ATTR, _NEXT_CAPTURE_FAILED)
-        raise
-
-
-def _validated_next_tree(
-    records: tuple[_OwnedProcessIdentity, ...],
-) -> dict[int, _OwnedProcessIdentity] | None:
-    """Return live members only when all recorded and current descendants agree."""
-    known_pids = {identity.pid for identity in records}
-    current: dict[int, _OwnedProcessIdentity] = {}
-    for expected in records:
-        observed = _read_owned_process_identity(expected.pid)
-        if observed is None:
-            try:
-                if psutil.pid_exists(expected.pid):
-                    return None
-            except (psutil.Error, OSError):
-                return None
-            continue
-        if not _owned_process_identity_matches(expected, observed):
-            return None
-        if observed.parent_pid != expected.parent_pid:
-            return None
-        current[expected.pid] = observed
-
-    # A tracked process may have spawned a child after the readiness snapshot.
-    # Refuse the whole operation instead of allowing an exact parent kill to
-    # take an unrecorded process with it.
-    for identity in current.values():
-        try:
-            descendants = psutil.Process(identity.pid).children(recursive=True)
-        except (psutil.Error, OSError):
-            return None
-        if any(int(child.pid) not in known_pids for child in descendants):
-            return None
-    return current
-
-
-def _next_identity_depth(
-    identity: _OwnedProcessIdentity,
-    by_pid: dict[int, _OwnedProcessIdentity],
-) -> int:
-    depth = 0
-    parent = identity.parent_pid
-    seen: set[int] = set()
-    while parent in by_pid and parent not in seen:
-        seen.add(parent)
-        depth += 1
-        parent = by_pid[parent].parent_pid
-    return depth
-
-
-def _terminate_exact_next_identity(identity: _OwnedProcessIdentity) -> bool:
-    """Terminate one already-validated PID without tree/name/port selection."""
-    observed = _read_owned_process_identity(identity.pid)
-    if observed is None:
-        try:
-            return not psutil.pid_exists(identity.pid)
-        except (psutil.Error, OSError):
-            return False
-    if not _owned_process_identity_matches(identity, observed):
-        return False
-    try:
-        subprocess.run(
-            ["taskkill", "/PID", str(identity.pid), "/F"],
-            capture_output=True,
-            timeout=5,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline:
-        observed = _read_owned_process_identity(identity.pid)
-        if observed is None:
-            try:
-                return not psutil.pid_exists(identity.pid)
-            except (psutil.Error, OSError):
-                return False
-        if not _owned_process_identity_matches(identity, observed):
-            return False
-        time.sleep(0.05)
-    return False
-
-
-def _terminate_validated_next_tree(
-    records: tuple[_OwnedProcessIdentity, ...],
-) -> bool:
-    """Clean a validated Next tree using exact leaf-to-root actions."""
-    current = _validated_next_tree(records)
-    if current is None:
-        return False
-    by_pid = {identity.pid: identity for identity in records}
-    live_members = list(current.values())
-    live_members.sort(
-        key=lambda identity: _next_identity_depth(identity, by_pid),
-        reverse=True,
-    )
-    for identity in live_members:
-        if not _terminate_exact_next_identity(identity):
-            return False
-    return _validated_next_tree(records) == {}
 
 
 def stop_openai_compatible_local_servers() -> int:
@@ -1795,7 +1593,7 @@ def _llama_cpp_runtime_conflict(
     )
     # Ownership is the process at this endpoint plus the alias it currently
     # serves.  Session TargetConfig already overlays openai_compatible_local.model
-    # to the target, so previous_model == target cannot detect an owned Muse
+    # to the target, so previous_model == target cannot detect an owned Muse Glimmer
     # that should hot-switch to Qwen.
     owned_serving_other = bool(
         owned_at_endpoint
@@ -1919,9 +1717,7 @@ def _wait_for_llama_cpp_startup_listener(
     )
     expected_alias = str(settings.get("model_alias") or "").strip()
     host, port = _base_url_host_port(base_url)
-    log_path = persistent_path(
-        "logs/models/llama_cpp.log", Path(__file__).resolve().parents[2]
-    )
+    log_path = HOME_ROOT / "logs/models/llama_cpp.log"
 
     try:
         if proc.poll() is not None:
@@ -1964,6 +1760,35 @@ def _wait_for_llama_cpp_startup_listener(
     )
 
 
+def _llama_cpp_progress_marker(proc: object, log_path: Path) -> tuple[int, int, float, int]:
+    """読み込みが進んでいるかを見るための軽量マーカー（ログサイズ・更新時刻・CPU・I/O）。"""
+    log_size = 0
+    log_mtime_ns = 0
+    try:
+        st = log_path.stat()
+        log_size = st.st_size
+        log_mtime_ns = st.st_mtime_ns
+    except OSError:
+        pass
+    cpu_total = 0.0
+    io_total = 0
+    pid = getattr(proc, "pid", None)
+    if pid:
+        try:
+            import psutil
+
+            ps = psutil.Process(pid)
+            cpu = ps.cpu_times()
+            cpu_total = round(float(cpu.user + cpu.system), 2)
+            io = getattr(ps, "io_counters", None)
+            if callable(io):
+                counters = io()
+                io_total = int(getattr(counters, "read_bytes", 0)) + int(getattr(counters, "write_bytes", 0))
+        except Exception:
+            pass
+    return (log_size, log_mtime_ns, cpu_total, io_total)
+
+
 def _wait_for_llama_cpp_readiness(
     proc: object,
     config: object | None,
@@ -1980,9 +1805,11 @@ def _wait_for_llama_cpp_readiness(
         is_windows=_IS_WINDOWS,
     )
     expected_alias = str(settings["model_alias"] or "").strip()
-    timeout_seconds = float(settings["readiness_timeout"])
-    deadline = time.monotonic() + timeout_seconds
-    while time.monotonic() < deadline:
+    idle_timeout_seconds = max(1.0, float(settings["readiness_timeout"]))
+    log_path = HOME_ROOT / "logs/models/llama_cpp.log"
+    last_marker = _llama_cpp_progress_marker(proc, log_path)
+    last_progress_at = time.monotonic()
+    while True:
         _check_local_startup_cancelled(cancel_event)
         try:
             if proc.poll() is not None:
@@ -2004,14 +1831,20 @@ def _wait_for_llama_cpp_readiness(
                 "llama-serverは起動しましたが、/v1/modelsのaliasが一致しません。"
                 f"期待={expected_alias!r}, 実際={sorted(served_ids)!r}。"
             )
+        marker = _llama_cpp_progress_marker(proc, log_path)
+        now = time.monotonic()
+        if marker != last_marker:
+            last_marker = marker
+            last_progress_at = now
+        elif now - last_progress_at >= idle_timeout_seconds:
+            raise RuntimeError(
+                "llama-serverのreadiness timeoutです。"
+                f"進捗がないまま{idle_timeout_seconds:g}秒経過し、/v1/modelsでalias {expected_alias!r}を確認できませんでした。"
+            )
         if cancel_event is not None:
             cancel_event.wait(0.25)
         else:
             time.sleep(0.25)
-    raise RuntimeError(
-        "llama-serverのreadiness timeoutです。"
-        f"{timeout_seconds:g}秒以内に/v1/modelsでalias {expected_alias!r}を確認できませんでした。"
-    )
 
 
 def _validate_llama_cpp_manual_connection(
@@ -2162,7 +1995,7 @@ def _ensure_llama_cpp_server_unlocked(
     wait_for_model_ready: bool = True,
     cancel_event=None,
 ) -> bool:
-    project_root = Path(__file__).resolve().parents[2]
+    project_root = HOME_ROOT
     proc = None
     started_here = False
     try:
@@ -2256,6 +2089,7 @@ def _ensure_llama_cpp_server_unlocked(
                 # tracked process must not survive the settings switch.
                 _stop_owned_openai_compatible_local_servers_if_unleased(_base_url)
         _check_local_startup_cancelled(cancel_event)
+        _release_basalt_gpu()
         proc = _start_llama_cpp_server(
             project_root,
             config=config,
@@ -2431,8 +2265,10 @@ def _wait_for_strata_model_readiness(
     budget,
     require_loaded: bool = False,
     force_restart: bool = False,
+    cancel_event=None,
 ) -> None:
     while True:
+        _check_local_startup_cancelled(cancel_event)
         readiness = strata_readiness(
             config,
             model=model,
@@ -2458,7 +2294,10 @@ def _wait_for_strata_model_readiness(
             raise RuntimeError("Strataが起動中に終了しました。logs/models/strata.logを確認してください")
         if time.monotonic() >= deadline:
             raise RuntimeError("Strataのhealth/model readinessがtimeoutしました")
-        time.sleep(0.5)
+        if cancel_event is not None:
+            cancel_event.wait(0.5)
+        else:
+            time.sleep(0.5)
 
 
 def _strata_load_boundary(proc: object) -> None:
@@ -2482,7 +2321,7 @@ def _strata_post_load(
     base = endpoint.rstrip("/")
     if base.endswith("/v1"):
         base = base[:-3]
-    key = strata_api_key(config)
+    key = strata_api_key(config, endpoint)
     headers = {"Content-Type": "application/json"}
     if key:
         headers["Authorization"] = f"Bearer {key}"
@@ -2594,8 +2433,10 @@ def _wait_for_strata_loader(
     *,
     deadline: float,
     budget,
+    cancel_event=None,
 ) -> None:
     while not event.is_set():
+        _check_local_startup_cancelled(cancel_event)
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError("Strata model load timed out")
@@ -2615,12 +2456,15 @@ def _ensure_strata_model_ready_for_generation(
     model: str,
     deadline: float,
     budget,
+    cancel_event=None,
 ) -> None:
     settings = strata_settings(config, model=model)
     endpoint = strata_base_url(config, model=model)
     readiness = strata_readiness(config, model=model)
     if readiness.get("ready") is True:
         return
+    _check_local_startup_cancelled(cancel_event)
+    _report_local_phase("loading")
     proc = _owned_strata_process_at(endpoint)
     if proc is None:
         raise RuntimeError("Strataのowned loading processが見つかりません")
@@ -2648,7 +2492,10 @@ def _ensure_strata_model_ready_for_generation(
             model,
             deadline=deadline,
         )
-        _wait_for_strata_loader(event, result, deadline=deadline, budget=budget)
+        _wait_for_strata_loader(
+            event, result, deadline=deadline, budget=budget,
+            **({"cancel_event": cancel_event} if cancel_event is not None else {}),
+        )
     _wait_for_strata_model_readiness(
         proc,
         config,
@@ -2656,6 +2503,7 @@ def _ensure_strata_model_ready_for_generation(
         deadline=deadline,
         budget=budget,
         require_loaded=True,
+        **({"cancel_event": cancel_event} if cancel_event is not None else {}),
     )
     proc._aoi_local_readiness_state = "ready"
     proc._aoi_strata_load_completed = True
@@ -2811,7 +2659,8 @@ def _ensure_freetoken_server(
                             base_url
                         )
 
-                    project_root = Path(__file__).resolve().parents[2]
+                    project_root = HOME_ROOT
+                    _release_basalt_gpu()
                     proc = _start_freetoken_server(
                         project_root,
                         config=config,
@@ -2972,6 +2821,7 @@ def _ensure_strata_server(
     lease_tickets: list | None = None,
     wait_for_model_ready: bool = True,
     deadline: float | None = None,
+    cancel_event=None,
 ) -> bool:
     from src.llm.generation_budget import current_generation_budget
 
@@ -2998,6 +2848,7 @@ def _ensure_strata_server(
                 timeout = min(timeout, remaining)
         deadline = time.monotonic() + timeout
     while True:
+        _check_local_startup_cancelled(cancel_event)
         if budget is not None:
             budget.checkpoint()
         # A generation lease protects a process from replacement; it is not
@@ -3006,7 +2857,7 @@ def _ensure_strata_server(
         # Keep probe + ticket acquisition under the lifecycle lock, so a
         # concurrent stop/restart cannot slip between these operations.
         if not force_restart:
-            with _LLAMA_CPP_ENSURE_LOCK:
+            with _llama_cpp_startup_lock(cancel_event):
                 active_alias, active_count = _peek_llama_cpp_lifecycle_lease(endpoint)
                 if active_count > 0 and active_alias == model:
                     loading = _owned_loading_local_process_at(
@@ -3038,8 +2889,11 @@ def _ensure_strata_server(
                         return False
         remaining = max(0.0, deadline - time.monotonic())
         for busy in _strata_endpoints_requiring_lease_drain(config, model=model, force_restart=force_restart):
-            _wait_for_llama_cpp_generation_lease_idle(busy, remaining)
-        with _LLAMA_CPP_ENSURE_LOCK:
+            _wait_for_llama_cpp_generation_lease_idle(
+                busy, remaining,
+                **({"cancel_event": cancel_event} if cancel_event is not None else {}),
+            )
+        with _llama_cpp_startup_lock(cancel_event):
             if _strata_endpoints_requiring_lease_drain(config, model=model, force_restart=force_restart):
                 if time.monotonic() >= deadline:
                     raise RuntimeError("Strataの起動待ち中にgeneration leaseが解放されませんでした")
@@ -3083,6 +2937,7 @@ def _ensure_strata_server(
                     # readiness is proven. A timeout leaves this old owner
                     # untouched and rolls back only a process started here.
                     stage = "readiness_wait"
+                    _report_local_phase("loading")
                     _wait_for_strata_model_readiness(
                         loading_proc,
                         config,
@@ -3090,6 +2945,7 @@ def _ensure_strata_server(
                         deadline=deadline,
                         budget=budget,
                         require_loaded=True,
+                        **({"cancel_event": cancel_event} if cancel_event is not None else {}),
                     )
                     stage = "readiness"
                     readiness = strata_readiness(
@@ -3104,6 +2960,7 @@ def _ensure_strata_server(
                     setattr(loading_proc, "_aoi_local_readiness_state", "ready")
                 if not available and loading_proc is not None:
                     stage = "readiness_wait"
+                    _report_local_phase("loading")
                     _wait_for_strata_model_readiness(
                         loading_proc,
                         config,
@@ -3112,6 +2969,7 @@ def _ensure_strata_server(
                         budget=budget,
                         require_loaded=vision_enabled and wait_for_model,
                         force_restart=force_restart,
+                        **({"cancel_event": cancel_event} if cancel_event is not None else {}),
                     )
                     # Reuse the exact process while weights load. Do not assign
                     # it to proc: rollback belongs only to this call's launch.
@@ -3137,7 +2995,14 @@ def _ensure_strata_server(
                     if budget is not None:
                         budget.checkpoint()
                     stage = "source_plan"
+                    # The one place a launch is verified: the pinned source tree
+                    # and engine version are checked right before a process is
+                    # spawned, never reused from an earlier lease or preflight.
+                    _report_local_phase("verifying")
                     args, cwd = strata_launch_plan(config, model=model)
+                    _release_basalt_gpu()
+                    # A cancelled acquisition must not go on to spawn a worker.
+                    _check_local_startup_cancelled(cancel_event)
                     stage = "replace_owned"
                     if owned is not None:
                         # Only this endpoint was drained. Never stop an owned
@@ -3146,9 +3011,7 @@ def _ensure_strata_server(
                             raise RuntimeError("Strataの対象endpointは応答生成中です")
                         _terminate_process_tree(owned)
                         _remove_tracked_process(owned)
-                    startup_log_path = persistent_path(
-                        "logs/models/strata.log", Path(__file__).resolve().parents[2]
-                    )
+                    startup_log_path = HOME_ROOT / "logs/models/strata.log"
                     try:
                         startup_log_offset = startup_log_path.stat().st_size
                     except OSError:
@@ -3156,6 +3019,7 @@ def _ensure_strata_server(
                     from src.utils.process_identity import strata_title_template
 
                     stage = "launch_process"
+                    _report_local_phase("starting")
                     proc = _start_logged_openai_compatible_process(
                         args, cwd=cwd,
                         log_path=startup_log_path,
@@ -3169,6 +3033,7 @@ def _ensure_strata_server(
                         mirror_to_parent_console=False,
                         create_new_console_on_windows=False,
                         console_title=strata_title_template(model),
+                        **({"env_overrides": settings["process_env"]} if settings.get("process_env") else {}),
                     )
                     try:
                         startup_log_offset = min(
@@ -3180,11 +3045,15 @@ def _ensure_strata_server(
                     proc._aoi_local_runtime = "strata"
                     proc._aoi_local_base_url = endpoint
                     proc._aoi_local_model_alias = model
+                    _record_owned_local_runtime_process(
+                        proc, runtime="strata", model=model, endpoint=endpoint
+                    )
                     proc._aoi_local_startup_log_path = str(startup_log_path)
                     proc._aoi_local_startup_log_offset = startup_log_offset
                     proc._aoi_local_startup_started_at = time.monotonic()
                     proc._aoi_local_readiness_state = "loading"
                     stage = "readiness_wait"
+                    _report_local_phase("loading")
                     if wait_for_model or raise_on_launch_error or force_restart or acquire_generation_lease:
                         _wait_for_strata_model_readiness(
                             proc,
@@ -3194,6 +3063,7 @@ def _ensure_strata_server(
                             budget=budget,
                             require_loaded=vision_enabled and wait_for_model,
                             force_restart=force_restart,
+                            **({"cancel_event": cancel_event} if cancel_event is not None else {}),
                         )
                     else:
                         _observe_local_provider_startup(
@@ -3213,6 +3083,7 @@ def _ensure_strata_server(
                         _remove_tracked_process(stale)
                     started = True
                 stage = "lease_acquire"
+                _report_local_phase("leasing")
                 if budget is not None:
                     budget.checkpoint()
                 if acquire_generation_lease:
@@ -3256,6 +3127,16 @@ def validate_openai_compatible_local_launch_selection(
         return
 
     selected_model_id = str(model or _openai_compatible_local_model_id(config)).strip()
+    from src.llm.basalt_profile import basalt_installed, is_basalt_model
+    if is_basalt_model(selected_model_id):
+        from src.llm.deployment_resolver import resolve_llm_deployment
+
+        deployment = resolve_llm_deployment(config)
+        if deployment is not None and deployment.backend == "external":
+            return
+        if not basalt_installed(selected_model_id):
+            raise RuntimeError("Basalt runtime or verified model is missing")
+        return
     managed_runtime = managed_local_runtime_for_model(
         config,
         selected_model_id,
@@ -3299,7 +3180,7 @@ def validate_openai_compatible_local_launch_selection(
         )
         return
 
-    project_root = Path(__file__).resolve().parents[2]
+    project_root = HOME_ROOT
     profile = local_server_profile_for_model(selected_model_id)
     if profile:
         resolved_base_url = _profile_base_url_for_model(
@@ -3399,6 +3280,157 @@ def validate_openai_compatible_local_launch_selection(
             )
 
 
+_BASALT_TIMEOUT = 900.0
+_basalt_states: dict[str, str] = {}
+
+
+def basalt_runtime_state(model: str) -> str:
+    from src.llm.basalt_profile import basalt_base_url, basalt_installed
+
+    state = _basalt_states.get(model, "stopped")
+    if state == "starting":
+        return state
+    if not basalt_installed(model):
+        return "not_installed"
+    if state == "ready" and _owned_processes_for_scope(runtime="basalt", model=model):
+        return "ready"
+    endpoint = basalt_base_url(model)
+    if _is_port_open(*_base_url_host_port(endpoint), timeout_seconds=0.05) and _basalt_ready(endpoint, model):
+        return "ready"
+    return "failed" if state == "failed" else "stopped"
+
+
+def _release_gpu_workers(workers: list) -> None:
+    # Called under the shared lifecycle lock. Never infer ownership from a port.
+    for proc in workers:
+        if _peek_llama_cpp_lifecycle_lease(proc._aoi_local_base_url)[1]:
+            raise RuntimeError("GPU runtime is in use by another consumer")
+    for proc in workers:
+        _terminate_process_tree(proc)
+        if proc.poll() is None:
+            proc.wait(timeout=10)
+        _remove_tracked_process(proc)
+        if proc._aoi_local_runtime == "basalt":
+            _basalt_states[proc._aoi_local_model_alias] = "stopped"
+
+
+def _release_basalt_gpu() -> None:
+    if not _IS_WINDOWS:
+        return
+    from src.llm.basalt_profile import BASALT_PACKS
+
+    _release_gpu_workers(_owned_processes_for_scope(runtime="basalt"))
+    for pack in BASALT_PACKS.values():
+        if _is_port_open("127.0.0.1", pack["port"], timeout_seconds=0.1):
+            raise RuntimeError("Basalt port is in use by an external process")
+
+
+def _basalt_ready(endpoint: str, model: str) -> bool:
+    try:
+        with urlopen(endpoint.removesuffix("/v1") + "/health", timeout=0.3) as response:
+            health = json.load(response)
+        return (
+            isinstance(health, dict) and bool(health.get("loaded"))
+            and model in _llama_cpp_model_ids_exact(endpoint)
+        )
+    except (OSError, ValueError):
+        return False
+
+
+def _start_basalt_server(config, model, endpoint, cancel_event):
+    from src.llm.basalt_profile import basalt_installation
+    from src.llm.openai_compatible_local_profiles import managed_windows_base_urls
+
+    _, port = _base_url_host_port(endpoint)
+    installation = basalt_installation(model)
+    if installation is None:
+        raise RuntimeError("Basalt runtime or verified model is missing")
+    from src.llm.basalt_profile import launch_arguments
+
+    runtime, path, pack = installation
+    args, cwd, env = launch_arguments(runtime, path, pack, pack["context_length"], 0)
+    workers = [
+        worker for worker in _owned_processes_for_scope()
+        if getattr(worker, "_aoi_local_runtime", "") in
+        {"llama_cpp", "strata", "freetoken", "basalt"}
+    ]
+    for url in managed_windows_base_urls(config):
+        other_host, other_port = _base_url_host_port(url)
+        if other_host not in {"127.0.0.1", "localhost", "::1"} or other_port == port:
+            continue
+        if not _owned_processes_for_scope(endpoint=url) and _is_port_open(
+            other_host, other_port, timeout_seconds=0.1
+        ):
+            raise RuntimeError(f"External local runtime is using port {other_port}")
+    _check_local_startup_cancelled(cancel_event)
+    _release_gpu_workers(workers)
+    _report_local_phase("starting")
+    proc = _start_logged_openai_compatible_process(
+        args, cwd=cwd,
+        log_path=HOME_ROOT / "logs/models/basalt.log",
+        create_new_console_on_windows=False, hide_window=True, env_overrides=env,
+    )
+    proc._aoi_local_runtime = "basalt"
+    proc._aoi_local_base_url = endpoint
+    proc._aoi_local_model_alias = model
+    proc._aoi_local_readiness_state = "loading"
+    _record_owned_local_runtime_process(
+        proc, runtime="basalt", model=model, endpoint=endpoint
+    )
+    return proc
+
+
+def _ensure_basalt_server(config, model, acquire_lease, holder, tickets, cancel_event) -> bool:
+    from src.llm.basalt_profile import basalt_base_url
+
+    endpoint = basalt_base_url(model)
+    host, port = _base_url_host_port(endpoint)
+    with _llama_cpp_startup_lock(cancel_event):
+        proc = None
+        try:
+            owned = _owned_processes_for_scope(runtime="basalt", endpoint=endpoint, model=model)
+            listening = _is_port_open(host, port, timeout_seconds=0.1)
+            if not (listening and _basalt_ready(endpoint, model)):
+                if listening and not owned:
+                    raise RuntimeError("External Basalt listener is not ready or serves another model")
+                _basalt_states[model] = "starting"
+                if owned:
+                    # A busy server may briefly miss a probe. Join its readiness
+                    # wait without taking ownership of its rollback.
+                    loading = owned[0]
+                else:
+                    proc = _start_basalt_server(config, model, endpoint, cancel_event)
+                    loading = proc
+                _report_local_phase("loading")
+                deadline = time.monotonic() + _BASALT_TIMEOUT
+                while time.monotonic() < deadline:
+                    _check_local_startup_cancelled(cancel_event)
+                    if loading.poll() is not None:
+                        raise RuntimeError("Basalt exited during startup. See logs/models/basalt.log")
+                    if _basalt_ready(endpoint, model) and loading.poll() is None:
+                        break
+                    time.sleep(0.5)
+                else:
+                    raise TimeoutError("Basalt startup timed out")
+                loading._aoi_local_readiness_state = "ready"
+            _check_local_startup_cancelled(cancel_event)
+            if acquire_lease:
+                ticket = _acquire_llama_cpp_generation_lease(endpoint, model, holder=holder)
+                if tickets is not None:
+                    tickets.append(ticket)
+                elif holder is None:
+                    ticket.release()
+            _basalt_states[model] = "ready"
+            return proc is not None
+        except Exception:
+            try:
+                if proc is not None:
+                    _release_gpu_workers([proc])
+            finally:
+                _basalt_states[model] = "failed"
+            raise
+
+
 def ensure_openai_compatible_local_server(
     config: object | None,
     *,
@@ -3435,11 +3467,25 @@ def ensure_openai_compatible_local_server(
         # the existing local-runtime path in that case.
         pass
 
-    project_root = Path(__file__).resolve().parents[2]
+    project_root = HOME_ROOT
     base_url = _openai_compatible_local_base_url(config)
     selected_model = str(
         model or _openai_compatible_local_model_id(config) or ""
     ).strip()
+    from src.llm.basalt_profile import is_basalt_model
+    if is_basalt_model(selected_model):
+        if not model and not acquire_generation_lease:
+            return False  # Restoring a preference must never trigger a launch.
+        try:
+            return _ensure_basalt_server(
+                config, selected_model, acquire_generation_lease, lease_holder,
+                lease_tickets, cancel_event,
+            )
+        except Exception:
+            if raise_on_launch_error or acquire_generation_lease or force_restart:
+                raise
+            logger.warning("Basalt startup failed", exc_info=True)
+            return False
     managed_runtime = managed_local_runtime_for_model(
         config,
         selected_model,
@@ -3468,6 +3514,7 @@ def ensure_openai_compatible_local_server(
                 lease_tickets=tracked_tickets,
                 wait_for_model_ready=wait_for_model_ready,
                 deadline=deadline,
+                **({"cancel_event": cancel_event} if cancel_event is not None else {}),
             )
             if acquire_generation_lease:
                 _ensure_strata_model_ready_for_generation(
@@ -3475,6 +3522,7 @@ def ensure_openai_compatible_local_server(
                     model=selected_model,
                     deadline=deadline,
                     budget=budget,
+                    **({"cancel_event": cancel_event} if cancel_event is not None else {}),
                 )
         except Exception:
             while len(tracked_tickets) > ticket_start:
@@ -3556,12 +3604,33 @@ def _should_skip_caddy() -> bool:
     return _env_bool("AOITALK_SKIP_CADDY")
 
 
+def _build_frontend_env(root: Path) -> dict[str, str]:
+    """Project only the server-side Web handoff settings supplied by Gateway 85.
+
+    Explicit process values, including an empty value that disables a supplier,
+    take precedence. The operator can still own a registry in frontend/.env.
+    None of these values is a browser build input.
+    """
+    keys = ("AOITALK_AUTH_HANDOFF_CLIENTS", "AOITALK_AUTH_HANDOFF_ISSUER")
+    selected = {name: os.environ[name] for name in keys if name in os.environ}
+    config = root / "frontend" / ".env"
+    if len(selected) != len(keys) and config.is_file():
+        from dotenv import dotenv_values
+        from ._native_runtime import _file
+
+        values = dotenv_values(_file(config), interpolate=False)
+        for name in keys:
+            if value := values.get(name):
+                selected.setdefault(name, value)
+    return selected
+
+
 def _frontend_bind_host() -> str:
-    """Resolve the Next.js bind address independently from the proxy address.
+    """Resolve the Web listener independently from the proxy address.
 
     Windows personal installations historically expose port 3002 to the LAN,
     where it is used directly by other PCs. Enterprise and Unix-native
-    installations keep the Next.js upstream on loopback so Caddy remains their
+    installations keep the Web listener on loopback so Caddy remains their
     only public boundary. Docker uses 0.0.0.0 because Caddy runs in a separate
     container on the same private network.
     """
@@ -3575,23 +3644,6 @@ def _frontend_bind_host() -> str:
     if _IS_WINDOWS and Features.profile_name() == "personal":
         return "0.0.0.0"
     return "127.0.0.1"
-
-
-def _should_trust_login_proxy(frontend_host: str, *, skip_caddy: bool) -> bool:
-    """Trust proxy IP headers only for a launcher-enforced private boundary."""
-    if _env_bool("AOITALK_DOCKER"):
-        # Compose owns this boundary: the application ports are not published,
-        # and its explicit setting is covered by the compose contract test.
-        return skip_caddy and _env_bool("AOITALK_LOGIN_TRUST_PROXY")
-    if skip_caddy:
-        return False
-    normalized_host = frontend_host.strip().lower().strip("[]")
-    if normalized_host == "localhost":
-        return True
-    try:
-        return ipaddress.ip_address(normalized_host).is_loopback
-    except ValueError:
-        return False
 
 
 def _service_port(
@@ -3612,7 +3664,7 @@ def _service_port(
     return port if 1 <= port <= 65535 else default
 
 
-def _listening_tcp_ports_by_pid() -> dict[int, set[int]]:
+def _listening_tcp_ports_by_pid(*, loopback_only: bool = False) -> dict[int, set[int]]:
     """Return a best-effort snapshot of TCP listeners grouped by process ID."""
     try:
         connections = psutil.net_connections(kind="tcp")
@@ -3624,6 +3676,16 @@ def _listening_tcp_ports_by_pid() -> dict[int, set[int]]:
         if connection.status != psutil.CONN_LISTEN or connection.pid is None:
             continue
         local_address = connection.laddr
+        if loopback_only:
+            # A separate LAN listener (e.g. Caddy) does not own 127.0.0.1.
+            # Keep wildcard, IPv6 and unknown bindings in the conflict check.
+            try:
+                address = IPv4Address(getattr(local_address, "ip", None))
+            except ValueError:
+                pass
+            else:
+                if not address.is_loopback and not address.is_unspecified:
+                    continue
         port = getattr(local_address, "port", None)
         if port is None:
             try:
@@ -3682,82 +3744,17 @@ class AoiTalkAlreadyRunning(RuntimeError):
         super().__init__(f"AoiTalk はすでに起動しています: {self.operator_url}")
 
 
-def _registered_aoi_talk_deployment_root(project_root: Path) -> Path | None:
-    """Read only the two public path bindings for this repo's Portal release."""
-
-    root = project_root.resolve()
-    registration = root.parent / "85_CaddyGateway" / "config" / "private" / "runtime.env"
-    allowed_keys = {"GATEWAY_AOITALK_ROOT", "GATEWAY_AOITALK_WORKING_DIRECTORY"}
-    bindings: dict[str, str] = {}
-    try:
-        with registration.open(encoding="utf-8-sig") as stream:
-            for line in stream:
-                key, separator, value = line.strip().partition("=")
-                key = key.strip().upper()
-                if not separator or key not in allowed_keys:
-                    continue
-                if key in bindings:
-                    return None
-                value = value.strip()
-                if len(value) >= 2 and value[0] in {"'", '"'} and value[-1] == value[0]:
-                    value = value[1:-1]
-                bindings[key] = value
-        if set(bindings) != allowed_keys:
-            return None
-        configured_root = Path(bindings["GATEWAY_AOITALK_ROOT"])
-        configured_cwd = Path(bindings["GATEWAY_AOITALK_WORKING_DIRECTORY"])
-        if not configured_root.is_absolute() or not configured_cwd.is_absolute():
-            return None
-        if Path(os.path.abspath(configured_cwd)) != root:
-            return None
-        deployment = Path(os.path.abspath(configured_root))
-        release_base = root / "artifacts" / "releases"
-        relative = deployment.relative_to(release_base)
-        if not relative.parts:
-            return None
-        # Never turn an arbitrary checkout, symlink, or junction into this
-        # repository merely because it exposes a health endpoint.
-        current = root
-        for component in (deployment / "main.py").relative_to(root).parts:
-            current /= component
-            info = current.lstat()
-            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
-                return None
-            if current != deployment / "main.py" and not stat.S_ISDIR(info.st_mode):
-                return None
-        if not stat.S_ISREG(info.st_mode):
-            return None
-        return deployment
-    except (OSError, UnicodeError, ValueError, RuntimeError):
-        return None
-
-
 def _strict_aoitalk_main_identity(
     listener_pid: int,
     project_root: Path,
 ) -> tuple[int, float] | None:
-    """Return a stable identity for this repo or its registered Portal release.
-
-    Port ownership is not enough to adopt a process: another checkout, an
-    unrelated service, or a recycled PID must remain protected. Require the
-    listener's AoiTalk ancestor to run this checkout's main script, or the
-    exact registered Portal deployment script from its registered root.
-    """
+    """Adopt only a healthy pair from this home running the selected source."""
 
     owner_pid = _aoitalk_main_owner_pid(listener_pid)
     if owner_pid is None:
         return None
     root = project_root.resolve()
-    expected_script_working_directories = {
-        (root / "main.py").resolve(): {root},
-    }
-    deployment_root = _registered_aoi_talk_deployment_root(root)
-    if deployment_root is not None:
-        deployment_root = deployment_root.resolve()
-        expected_script_working_directories[deployment_root / "main.py"] = {
-            root,
-            deployment_root,
-        }
+    expected_script = SOURCE_ROOT / "main.py"
     try:
         process = psutil.Process(owner_pid)
         if int(process.pid) != int(owner_pid) or not process.is_running():
@@ -3768,10 +3765,7 @@ def _strict_aoitalk_main_identity(
         if not math.isfinite(created_at) or created_at <= 0:
             return None
         working_directory = Path(process.cwd()).resolve()
-        if not any(
-            working_directory in allowed_directories
-            for allowed_directories in expected_script_working_directories.values()
-        ):
+        if working_directory != root:
             return None
         command_line = process.cmdline()
     except (psutil.Error, OSError, TypeError, ValueError):
@@ -3785,10 +3779,7 @@ def _strict_aoitalk_main_identity(
         if not candidate.is_absolute():
             candidate = working_directory / candidate
         try:
-            expected_working_directories = expected_script_working_directories.get(
-                candidate.resolve(),
-            )
-            if expected_working_directories and working_directory in expected_working_directories:
+            if candidate.resolve() == expected_script:
                 return int(owner_pid), created_at
         except (OSError, RuntimeError):
             continue
@@ -3810,7 +3801,7 @@ def _probe_loopback_http_status(port: int, path: str) -> bool:
 
 
 def _frontend_readiness_path() -> str:
-    """Return the canonical unauthenticated Next route for this base path."""
+    """Return the unauthenticated Web readiness route for this base path."""
 
     configured = os.getenv("AOITALK_PUBLIC_BASE_PATH", "").strip()
     if not configured:
@@ -3828,7 +3819,7 @@ def _startup_listener_pids(
 
 def _reject_existing_startup_listener(reason: str) -> None:
     raise RuntimeError(
-        "既存のFastAPI/Next.js listenerを安全にAoiTalkとして識別できないため、"
+        "既存のAPI/Web listenerを安全にAoiTalkとして識別できないため、"
         f"起動を中止しました（{reason}）。既存サービスは停止していません。"
         "既存プロセスを確認するか、別ポートを指定してください。"
     )
@@ -3847,7 +3838,10 @@ def _check_existing_aoi_talk_instance(
     occupancy fails closed so startup cannot kill a service it did not prove.
     """
 
-    listeners_by_pid = _listening_tcp_ports_by_pid()
+    # Only the supervised loopback pair is independent of LAN bindings.
+    loopback = (os.getenv("AOITALK_WEB_HOST") == "127.0.0.1"
+                and _frontend_bind_host() == "127.0.0.1")
+    listeners_by_pid = _listening_tcp_ports_by_pid(loopback_only=loopback)
     ports = (int(fastapi_port), int(next_port))
     listener_pids = {
         port: _startup_listener_pids(listeners_by_pid, port) for port in ports
@@ -3875,7 +3869,7 @@ def _check_existing_aoi_talk_instance(
     if any(len(listener_pids[port]) != 1 for port in ports):
         _reject_existing_startup_listener("listener所有者が一意ではありません")
 
-    project_root = Path(__file__).resolve().parents[2]
+    project_root = HOME_ROOT
     identities = {
         port: _strict_aoitalk_main_identity(listener_pids[port][0], project_root)
         for port in ports
@@ -3884,12 +3878,12 @@ def _check_existing_aoi_talk_instance(
         _reject_existing_startup_listener("所有者がこのrepositoryのmain.pyではありません")
     identity_values = set(identities.values())
     if len(identity_values) != 1:
-        _reject_existing_startup_listener("FastAPIとNext.jsのmain.py所有者が一致しません")
+        _reject_existing_startup_listener("APIとWebのmain.py所有者が一致しません")
 
     if not _probe_loopback_http_status(fastapi_port, "/health"):
-        _reject_existing_startup_listener("FastAPI healthがHTTP 200ではありません")
+        _reject_existing_startup_listener("API healthがHTTP 200ではありません")
     if not _probe_loopback_http_status(next_port, _frontend_readiness_path()):
-        _reject_existing_startup_listener("Next.jsがHTTP 200ではありません")
+        _reject_existing_startup_listener("WebがHTTP 200ではありません")
 
     if _supervised_startup_enabled():
         raise RuntimeError(
@@ -3902,7 +3896,7 @@ def _check_existing_aoi_talk_instance(
 def _assert_caddy_takeover_safe(*, caddy_port: int, fastapi_port: int) -> None:
     """Refuse to replace another live AoiTalk instance's public Caddy entry.
 
-    QA/development instances commonly select alternate FastAPI and Next.js
+    QA/development instances commonly select alternate API and Web
     ports.  Reusing the default Caddy port in that topology previously killed
     the production Caddy process first, then removed the replacement on exit,
     leaving the mobile application with no reachable API endpoint.  A normal
@@ -3992,7 +3986,7 @@ def _discover_windows_certificate_pair(
     if not _IS_WINDOWS:
         return None
     identity = _windows_certificate_identity(config)
-    root = project_root or Path(__file__).resolve().parents[2]
+    root = project_root or HOME_ROOT
     certificate_dir = root / "certs" / "certificates"
     now = datetime.now(timezone.utc)
     matches: list[tuple[Path, Path]] = []
@@ -4037,7 +4031,7 @@ def _discover_windows_certificate_pair(
 def get_caddy_public_url(config: object | None = None) -> str | None:
     """Return the operator-facing URL exposed by the managed Caddy process.
 
-    FastAPI reports its loopback listener URL, but native startup normally
+    The API reports its loopback URL. Native startup normally
     publishes the Web UI through Caddy on a different port/hostname.  Keep
     URL resolution next to the Caddy topology so the readiness callback can
     return the same effective endpoint that was configured for the process.
@@ -4138,9 +4132,7 @@ resolve_caddy_public_url = get_caddy_public_url
 def get_operator_web_url(config: object | None = None) -> str:
     """Return the URL an operator can use for the currently managed topology.
 
-    Caddy is the normal public boundary.  When it is explicitly skipped, the
-    Next.js listener is the browser-facing service and must be reported instead
-    of falling back to the FastAPI API port.
+    Report the Caddy endpoint when enabled, otherwise the Web listener.
     """
 
     if not _should_skip_caddy():
@@ -4158,62 +4150,6 @@ def get_operator_web_url(config: object | None = None) -> str:
     if ":" in host and not host.startswith("["):
         host = f"[{host}]"
     return f"http://{host}:{next_port}"
-
-
-def _read_env_value_from_dotenv(project_root: Path, key: str) -> str | None:
-    """`.env` から単一キーの値を読む（dotenv 未ロードの起動経路向けフォールバック）。"""
-    env_path = project_root / ".env"
-    try:
-        content = env_path.read_text(encoding="utf-8")
-    except OSError:
-        return None
-    for line in content.splitlines():
-        stripped = line.strip()
-        if stripped.startswith(f"{key}="):
-            return stripped.split("=", 1)[1].strip()
-    return None
-
-
-def _build_frontend_env(project_root: Path) -> dict[str, str]:
-    """Next.js 子プロセスへ渡す環境変数を構築する。
-
-    BFF の Python API proxy は `process.env.INTERNAL_API_KEY` を必須とする
-    （frontend/src/lib/server/python-api-proxy.ts）。ここで明示的に注入し、
-    フロント側での `.env` 手読みフォールバックを不要にする。
-    """
-    env = dict(os.environ)
-    # Startup always builds and serves the canonical production artifact.  A
-    # stale NEXT_DIST_DIR inherited from a verification/QA process would make
-    # Next write generated types into a custom `.next-*` directory instead.
-    env["NEXT_DIST_DIR"] = ".next"
-    # This process always launches the production Next server. Do not let a
-    # QA/dev shell's NODE_ENV select development behavior for the canonical
-    # artifact or make `next start` run in development mode.
-    env["NODE_ENV"] = "production"
-    # run.bat などGatewayを経由しない起動でも、公開経路のproof検証に使う
-    # activation secretをNextにだけ引き継ぐ。
-    logger.info(
-        "Gateway activation secret: %s",
-        _restore_gateway_activation_secret(project_root, env),
-    )
-    if not env.get("INTERNAL_API_KEY"):
-        value = _read_env_value_from_dotenv(project_root, "INTERNAL_API_KEY")
-        if value:
-            env["INTERNAL_API_KEY"] = value
-        else:
-            logger.warning(
-                "INTERNAL_API_KEY が環境変数にも .env にも見つかりません。"
-                "Next.js から Python API への内部委譲が失敗します。"
-            )
-    if not env.get("PYTHON_API_URL"):
-        fastapi_port = _service_port(
-            None,
-            env_names=("AOITALK_WEB_PORT", "AOITALK_FASTAPI_PORT"),
-            config_key="web_interface.port",
-            default=3000,
-        )
-        env["PYTHON_API_URL"] = f"http://127.0.0.1:{fastapi_port}"
-    return env
 
 
 def _is_reparse_point(path: Path) -> bool:
@@ -4427,7 +4363,7 @@ def start_caddy(
     *,
     ready_fastapi_port: int | None = None,
 ) -> subprocess.Popen | None:
-    """Start Caddy only after the FastAPI upstream is ready."""
+    """Start Caddy only after the API listener is ready."""
     if _should_skip_caddy():
         return None
 
@@ -4467,17 +4403,17 @@ def start_caddy(
         and ready_fastapi_port != caddy_fastapi_port
     ):
         raise RuntimeError(
-            "FastAPI の実ポートと Caddy の転送先が一致しません: "
+            "API の実ポートと Caddy の転送先が一致しません: "
             f"ready={ready_fastapi_port}, caddy={caddy_fastapi_port}"
         )
 
     if not _is_port_open("127.0.0.1", caddy_fastapi_port):
         raise RuntimeError(
-            "FastAPI の起動完了前に Caddy を開始しようとしました: "
+            "API の起動完了前に Caddy を開始しようとしました: "
             f"127.0.0.1:{caddy_fastapi_port}"
         )
 
-    project_root = Path(__file__).resolve().parents[2]
+    project_root = HOME_ROOT
     from src.utils.log_layout import get_log_layout
 
     layout = get_log_layout(project_root)
@@ -4584,7 +4520,7 @@ def start_caddy(
         "env": caddy_env,
     }
     if _IS_WINDOWS:
-        popen_kwargs["creationflags"] = subprocess.CREATE_NEW_CONSOLE
+        popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     else:
         popen_kwargs["start_new_session"] = True
 
@@ -4600,16 +4536,17 @@ def start_caddy(
     if caddyfile_snapshot is not None:
         _write_caddyfile_snapshot(caddy_proc, caddyfile_snapshot)
     with _startup_timer.phase("startup.services.caddy.listener_ready"):
-        if not _wait_for_process_port(
+        outcome = _wait_for_launched_listener(
             caddy_proc,
-            "127.0.0.1",
             caddy_port,
-            timeout_seconds=10,
-        ):
+            log_paths=(caddy_runtime_log,),
+        )
+        if not outcome.ready:
             _terminate_process_tree(caddy_proc)
             _remove_tracked_process(caddy_proc)
             raise RuntimeError(
-                f"Caddy did not start listening on 127.0.0.1:{caddy_port}.\n"
+                f"Caddy did not start listening on 127.0.0.1:{caddy_port} "
+                f"[reason={outcome.reason}]: {outcome.describe()}.\n"
                 f"caddy-runtime.log tail:\n{_read_log_tail(caddy_runtime_log)}"
             )
 
@@ -4617,7 +4554,7 @@ def start_caddy(
     # details remain available in the application log for diagnostics.
     startup_console.stage("[OK] Caddy")
     logger.info(
-        "Started Caddy (PID %s) after FastAPI became ready (runtime log: %s)",
+        "Started Caddy (PID %s) after Axum became ready (runtime log: %s)",
         caddy_proc.pid,
         caddy_runtime_log,
         extra=FILE_ONLY_LOG_EXTRA,
@@ -4633,240 +4570,31 @@ def _rollback_tracked_processes(start_index: int) -> None:
 
 
 def _start_services(config: object | None = None) -> None:
-    """Start frontend and provider services; Caddy starts after FastAPI is ready."""
-    project_root = Path(__file__).resolve().parents[2]
+    """Prepare providers. The API and Web listeners start together in Axum."""
     from src.utils.log_layout import get_log_layout
-    from src.utils.log_housekeeping import (
-        rotate_frontend_log_if_exists,
-        run_log_housekeeping,
-    )
+    from src.utils.log_housekeeping import run_log_housekeeping
 
-    layout = get_log_layout(project_root)
+    root = HOME_ROOT
+    layout = get_log_layout(root)
     layout.migrate_legacy_paths()
-    active_log_path = os.getenv("AOITALK_APP_LOG_PATH", "").strip()
-    try:
-        active_paths = {Path(active_log_path).resolve()} if active_log_path else None
-    except Exception:
-        active_paths = None
-    run_log_housekeeping(layout, active_paths=active_paths)
-    skip_caddy = _should_skip_caddy()
-    fastapi_port = _service_port(
-        config,
-        env_names=("AOITALK_WEB_PORT", "AOITALK_FASTAPI_PORT"),
-        config_key="web_interface.port",
-        default=3000,
-    )
-    next_port = _service_port(
-        config,
-        env_names=("AOITALK_NEXT_PORT", "AOITALK_FRONTEND_PORT"),
-        config_key="frontend.port",
-        default=3002,
-    )
-    caddy_port = _service_port(
-        config,
-        env_names=("AOITALK_CADDY_PORT",),
-        config_key="caddy.port",
-        default=6002,
-    )
-    if not skip_caddy:
+    active = os.getenv("AOITALK_APP_LOG_PATH", "").strip()
+    run_log_housekeeping(layout, active_paths={Path(active).resolve()} if active else None)
+    if not _should_skip_caddy():
         with _startup_timer.phase("startup.services.caddy.takeover_guard"):
             _assert_caddy_takeover_safe(
-                caddy_port=caddy_port,
-                fastapi_port=fastapi_port,
-            )
-    # 起動できない条件は、稼働中のサービスを止める前に確定させる。
-    # 先に kill してから検証で落ちると、既に動いていたサーバーまで巻き添えで
-    # 停止したまま復旧されず、Web/API が無人のまま残る。
-    #
-    frontend_dir = project_root / "frontend"
-    with _startup_timer.phase("startup.services.frontend.rebuild_check"):
-        build_reason, _ = _frontend_build_rebuild_reason(frontend_dir)
-    if build_reason:
-        raise RuntimeError(
-            "通常起動を中止しました。既存のFrontend production buildが現在のsourceと一致しません。"
-            "通常起動ではnpm ci/buildを実行しません。"
-            "frontendディレクトリで、次のコマンドを別々に実行してください。\n"
-            "  cd frontend\n"
-            "  npm run build:production"
-            f" 詳細: {build_reason}"
-        )
-
-    frontend_log_path = layout.frontend_log_path()
-    rotate_frontend_log_if_exists(frontend_log_path)
-    with _startup_timer.phase("startup.services.frontend.dependencies"):
-        if not _next_bin_path(frontend_dir).exists():
-            raise RuntimeError(
-                "通常起動を中止しました。Frontend依存関係がありません。"
-                "通常起動ではnpm ciを実行しません。"
-                "frontendディレクトリで、次のコマンドを実行してください。\n"
-                "  cd frontend\n"
-                "  npm ci"
-            )
-    with _startup_timer.phase("startup.services.frontend.env_build"):
-        frontend_env = _build_frontend_env(project_root)
-    with _startup_timer.phase("startup.services.frontend.artifact_validation"):
-        try:
-            _validate_frontend_startup_artifacts(project_root)
-        except RuntimeError as exc:
-            raise RuntimeError(
-                "通常起動を中止しました。Frontend production artifactがありません。"
-                "通常起動ではbuildを実行しません。"
-                "frontendディレクトリで、次のコマンドを実行してください。\n"
-                "  cd frontend\n"
-                "  npm run build:production"
-                f" 詳細: {exc}"
-            ) from exc
-    frontend_ready_message = "[OK] Web UI (既存production build)"
-
-    with _startup_timer.phase("startup.services.port_cleanup"):
-        _kill_existing_on_port(fastapi_port)
-        if not skip_caddy:
-            _kill_existing_on_port(caddy_port)
-            _kill_existing_on_port(next_port)
-
-    with _startup_timer.phase("startup.services.next.reuse_probe"):
-        frontend_already_running = skip_caddy and _wait_for_port(
-            "127.0.0.1", next_port, timeout_seconds=0.5
-        )
-
-    with _startup_timer.phase("startup.services.topology.resolve"):
-        should_start_exo = _should_start_exo_server(config)
-        should_start_mlx_lm = _should_start_mlx_lm_server(config)
-        should_start_llama_cpp = _should_start_llama_cpp(config, is_windows=_IS_WINDOWS)
-    with _startup_timer.phase("startup.services.provider.ensure"):
-        startup_local_model = _openai_compatible_local_model_id(config)
-        startup_managed_runtime = managed_local_runtime_for_model(
-            config, startup_local_model
-        )
-        if startup_managed_runtime in {"strata", "llama_cpp", "freetoken"}:
-            # Managed model acquisition can wait on model loading or a shared
-            # runtime lease. Defer it until an explicit inference request so
-            # unavailable GPU capacity never blocks the Web/API startup.
-            local_server_launch_started = False
-        else:
-            local_server_launch_started = ensure_openai_compatible_local_server(config)
-
-    with _startup_timer.phase("startup.services.frontend.env_finalize"):
-        frontend_host = _frontend_bind_host()
-        frontend_env["AOITALK_LOGIN_TRUST_PROXY"] = (
-            "true"
-            if _should_trust_login_proxy(frontend_host, skip_caddy=skip_caddy)
-            else "false"
-        )
-
-    frontend_proc: subprocess.Popen | None = None
-    if frontend_already_running:
-        _startup_timer.mark("startup.services.next.listener_ready")
-    elif _IS_WINDOWS:
-        with _startup_timer.phase("startup.services.next.spawn"):
-            frontend_proc = subprocess.Popen(
-                [
-                    "powershell",
-                    "-NoProfile",
-                    "-Command",
-                    (
-                        "$OutputEncoding = [System.Text.Encoding]::UTF8; "
-                        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
-                        f"npm run start -- -p {next_port} -H {frontend_host} 2>&1 | "
-                        f"ForEach-Object {{ Write-Host $_; Add-Content -Path '{frontend_log_path}' -Value $_ -Encoding UTF8 }}"
-                    ),
-                ],
-                cwd=str(project_root / "frontend"),
-                env=frontend_env,
-                creationflags=(
-                    subprocess.CREATE_NO_WINDOW
-                    if str(frontend_env.get("AOITALK_HEADLESS", "")).strip().lower()
-                    in {"1", "true", "yes", "on"}
-                    else subprocess.CREATE_NEW_CONSOLE
+                caddy_port=_service_port(
+                    config, env_names=("AOITALK_CADDY_PORT",), config_key="caddy.port", default=6002
+                ),
+                fastapi_port=_service_port(
+                    config, env_names=("AOITALK_WEB_PORT", "AOITALK_FASTAPI_PORT"),
+                    config_key="web_interface.port", default=3000,
                 ),
             )
-            _track_child_process(frontend_proc)
-            _record_next_process_tree(
-                frontend_proc,
-                frontend_dir=project_root / "frontend",
-                next_port=next_port,
-                frontend_host=frontend_host,
-                require_descendants=False,
-            )
-
-        with _startup_timer.phase("startup.services.next.socket_poll"):
-            if not _wait_for_process_port(
-                frontend_proc,
-                "127.0.0.1",
-                next_port,
-                timeout_seconds=45,
-            ):
-                raise RuntimeError(
-                    f"Next.js frontend did not start listening on 127.0.0.1:{next_port}.\n"
-                    f"frontend.log tail:\n{_read_log_tail(frontend_log_path)}"
-                )
-        _record_next_process_tree(
-            frontend_proc,
-            frontend_dir=project_root / "frontend",
-            next_port=next_port,
-            frontend_host=frontend_host,
-        )
-        _startup_timer.mark("startup.services.next.listener_ready")
-    else:
-        frontend_cmd = (
-            f"set -o pipefail; npm run start -- -p {next_port} -H {frontend_host} 2>&1 | "
-            f"tee {str(frontend_log_path)!r}"
-        )
-        with _startup_timer.phase("startup.services.next.spawn"):
-            frontend_proc = subprocess.Popen(
-                ["bash", "-c", frontend_cmd],
-                cwd=str(project_root / "frontend"),
-                env=frontend_env,
-                start_new_session=True,
-            )
-            _track_child_process(frontend_proc)
-
-        with _startup_timer.phase("startup.services.next.socket_poll"):
-            if not _wait_for_process_port(
-                frontend_proc,
-                "127.0.0.1",
-                next_port,
-                timeout_seconds=45,
-            ):
-                raise RuntimeError(
-                    f"Next.js frontend did not start listening on 127.0.0.1:{next_port}.\n"
-                    f"frontend.log tail:\n{_read_log_tail(frontend_log_path)}"
-                )
-        _startup_timer.mark("startup.services.next.listener_ready")
-
-    # Only report the Web UI as ready after the Next.js listener has actually
-    # accepted connections. A successful build/artifact check alone is not a
-    # usable frontend and must not produce a premature [OK] line.
-    startup_console.stage(frontend_ready_message)
-
-    caddy_status = (
-        "Caddy skipped (AOITALK_SKIP_CADDY)"
-        if skip_caddy
-        else "Caddy waiting for FastAPI readiness"
-    )
-    frontend_status = (
-        f"Frontend (existing on 127.0.0.1:{next_port})"
-        if frontend_proc is None
-        else f"Frontend (PID {frontend_proc.pid})"
-    )
-
-    if should_start_exo and local_server_launch_started:
-        startup_console.stage(
-            f"Started {frontend_status} / "
-            f"{caddy_status} / exo server starting"
-        )
-    elif should_start_mlx_lm and local_server_launch_started:
-        startup_console.stage(
-            f"Started {frontend_status} / "
-            f"{caddy_status} / MLX LM server starting"
-        )
-    elif should_start_llama_cpp and local_server_launch_started:
-        startup_console.stage(
-            f"Started {frontend_status} / "
-            f"{caddy_status} / llama-server起動中"
-        )
-    else:
-        startup_console.stage(f"Started {frontend_status} / {caddy_status}")
+    with _startup_timer.phase("startup.services.provider.ensure"):
+        model = _openai_compatible_local_model_id(config)
+        if managed_local_runtime_for_model(config, model) not in {"strata", "llama_cpp", "freetoken", "basalt"}:
+            # Managed GPU providers load only on an explicit request.
+            ensure_openai_compatible_local_server(config)
 
 
 def start_services(config: object | None = None) -> None:
@@ -4886,6 +4614,18 @@ def start_services(config: object | None = None) -> None:
             config_key="frontend.port",
             default=3002,
         )
+        # A previous release can leave a recorded Next.js process on the
+        # Web port. Reap only proven leftovers before checking both ports.
+        try:
+            _reap_stale_frontend_launch(
+                HOME_ROOT, next_port, _frontend_bind_host()
+            )
+        except Exception:  # noqa: BLE001 - the existing-instance check below still fails closed
+            logger.warning(
+                "Could not remove the Next.js leftovers of an earlier boot",
+                exc_info=True,
+                extra=FILE_ONLY_LOG_EXTRA,
+            )
         existing_url = _check_existing_aoi_talk_instance(
             config,
             fastapi_port=fastapi_port,
@@ -4893,6 +4633,12 @@ def start_services(config: object | None = None) -> None:
         )
         if existing_url is not None:
             raise AoiTalkAlreadyRunning(existing_url)
+        # Neither port may be taken over by a stale or incomplete generation.
+        from ._native_runtime import select_web_runtime
+
+        runtime = select_web_runtime()
+        if runtime.address.rsplit(":", 1)[-1] != str(next_port) or fastapi_port == next_port:
+            raise RuntimeError("配信世代と待ち受けポートが一致しません")
         # main.py has already initialized DB/config; index clients start later.
         # Existing startup may clean these ports, so reject overlap before
         # creating a Qdrant container or touching any currently running service.
@@ -4904,9 +4650,10 @@ def start_services(config: object | None = None) -> None:
                 (("AOITALK_CADDY_PORT",), "caddy.port", 6002),
             )
         }
-        # Qdrant starts (and retries) in the background; FastAPI and Next.js
+        # Qdrant starts (and retries) in the background; the Web and API listeners
         # do not wait for it.  Its users report "preparing" until it is ready.
-        qdrant_started = not managed_qdrant_status().get("container_owned")
+        qdrant_status = managed_qdrant_status()
+        qdrant_started = not (qdrant_status.get("container_owned") or qdrant_status.get("native_running"))
         start_managed_qdrant_background(
             config, is_windows=_IS_WINDOWS, reserved_ports=reserved_ports,
         )

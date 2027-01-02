@@ -10,6 +10,7 @@ entries and can never be members, so unconfirmed data is never aggregated.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -92,6 +93,13 @@ class PersonalFinanceDatasetService:
     def __init__(self, session_factory: Any) -> None:
         self._session_factory = session_factory
 
+    async def _open(self) -> Any:
+        """本番の DatabaseManager.get_session() は coroutine を返すため、awaitable なら解決してから使う。"""
+        session = self._session_factory()
+        if inspect.isawaitable(session):
+            session = await session
+        return session
+
     @staticmethod
     def _models() -> tuple[Any, Any, Any]:
         from ..memory.models.personal_finance import (
@@ -122,7 +130,7 @@ class PersonalFinanceDatasetService:
         owner = actor.owner_user_id
         entry_model, dataset_model, member_model = self._models()
 
-        async with self._session_factory() as session:
+        async with await self._open() as session:
             result = await session.execute(
                 select(
                     entry_model.id,
@@ -188,7 +196,7 @@ class PersonalFinanceDatasetService:
             else:
                 return view
         # Lost the race: replay or conflict against the winner.
-        async with self._session_factory() as session:
+        async with await self._open() as session:
             existing = await self._get_by_key(session, dataset_model, owner, key)
             await run_personal_guard(guard)
         if existing is None:  # pragma: no cover - defensive
@@ -207,7 +215,7 @@ class PersonalFinanceDatasetService:
         if not isinstance(owner_user_id, UUID) or type(limit) is not int or not 1 <= limit <= 100:
             raise FinanceContractError("invalid finance dataset list request")
         _, dataset_model, _ = self._models()
-        async with self._session_factory() as session:
+        async with await self._open() as session:
             result = await session.execute(
                 select(dataset_model)
                 .where(dataset_model.owner_user_id == owner_user_id)
@@ -265,7 +273,7 @@ class PersonalFinanceDatasetService:
         entry_model, dataset_model, member_model = self._models()
         check = guard
 
-        async with self._session_factory() as session:
+        async with await self._open() as session:
             header_result = await session.execute(
                 select(dataset_model).where(
                     dataset_model.owner_user_id == owner_user_id,

@@ -10,6 +10,10 @@ from types import SimpleNamespace
 
 from ..external_llm_permission import check_permission_sync
 from ..external.x_search_mcp.api_client import (
+    XAI_DEFAULT_API_BASE,
+    XAI_DEFAULT_MODEL_NAME,
+    append_x_citations,
+    build_x_search_tool,
     normalize_usage,
     normalize_xai_response_usage,
     require_protected_x_payload,
@@ -22,18 +26,12 @@ from ...services.outbound_privacy_service import (
 from ...services.turn_context import get_turn_context
 from ...services.search_egress_policy import (
     SearchEgressPreconditionError,
-    assert_public_search_egress_approved,
     assert_search_egress_approved,
     is_enterprise_profile,
 )
 
 from ..core import tool
-from .x_search import (
-    format_yahoo_x_results,
-    search_yahoo_realtime_sync,
-    yahoo_posts,
-    yahoo_result_has_results,
-)
+
 
 
 def persist_usage_sync(*args, **kwargs):
@@ -54,8 +52,8 @@ def persist_xai_usage_sync(usage, *, requested_model, latency_ms=0):
         persistence_fn=persist_usage_sync,
     )
 
-XAI_API_BASE = os.getenv('XAI_API_BASE', 'https://api.x.ai/v1')
-XAI_DEFAULT_MODEL = os.getenv('XAI_GROK_MODEL', 'grok-4-0709')
+XAI_API_BASE = os.getenv('XAI_API_BASE', XAI_DEFAULT_API_BASE)
+XAI_DEFAULT_MODEL = os.getenv('XAI_GROK_MODEL', XAI_DEFAULT_MODEL_NAME)
 XAI_SYSTEM_PROMPT = (
     "あなたは速報性の高いニュースリサーチャーです。"
     "GrokのX検索ツールで取得した投稿の要点を2〜4個の箇条書きでまとめ、"
@@ -228,49 +226,6 @@ def _build_tool_config(
     return tool_config
 
 
-def _try_yahoo_x_search(
-    query: str,
-    *,
-    max_results: int,
-    timeout_seconds: int,
-    privacy_gateway=None,
-):
-    """Fetch canonical Yahoo posts before spending an xAI request.
-
-    This helper is deliberately patchable for tests and keeps Grok's existing
-    transport untouched.  A Yahoo error is a soft failure: the legacy Grok
-    path remains available when its key is configured.
-    """
-
-    # ``grok_x_search`` is itself an explicit X-search operation.  It must
-    # never bypass the canonical Yahoo first hop, even for terse keywords such
-    # as ``xAI``; the caller has already selected the X-specific tool.
-    try:
-        gateway = privacy_gateway
-        if gateway is None:
-            try:
-                gateway = _grok_privacy_gateway()
-            except Exception as exc:  # privacy failure is a soft Yahoo miss
-                print(f"[Tool] Yahoo X検索のプライバシー設定を解決できません: {exc}")
-                return None
-        return search_yahoo_realtime_sync(
-            query,
-            max_results=max_results,
-            timeout_seconds=max(1, min(int(timeout_seconds), 45)),
-            privacy_gateway=gateway,
-        )
-    except Exception as exc:  # noqa: BLE001 - supplement/fallback boundary
-        print(f"[Tool] Yahoo X検索をスキップしました: {exc}")
-        return None
-
-
-def _yahoo_is_sufficient(result, *, max_results: int) -> bool:
-    posts = yahoo_posts(result)
-    if not posts or not yahoo_result_has_results(result):
-        return False
-    return len(posts) >= max(1, min(int(max_results), 25))
-
-
 @tool
 def grok_x_search(
     query: str,
@@ -295,26 +250,6 @@ def grok_x_search(
         return "検索クエリを指定してください。"
 
     runtime_config = None
-    yahoo_allowed = True
-    if is_enterprise_profile():
-        try:
-            from ...config import Config
-
-            runtime_config = Config()
-            assert_public_search_egress_approved(
-                runtime_config,
-                engine="yahoo_realtime",
-                endpoint="https://search.yahoo.co.jp/realtime/search",
-            )
-        except SearchEgressPreconditionError:
-            # An operator may approve hosted Grok without approving the
-            # keyless public Yahoo shortcut.  Skip Yahoo in that case and let
-            # the separate hosted Grok gate below decide whether fallback is
-            # permitted.
-            yahoo_allowed = False
-        except Exception:
-            yahoo_allowed = False
-
     if max_results < 1 or max_results > 25:
         return "max_resultsは1〜25の範囲で指定してください。"
 
@@ -338,35 +273,12 @@ def grok_x_search(
     freshness = freshness.lower() if freshness else 'auto'
     search_mode = search_mode.lower() if search_mode else 'auto'
 
-    # Yahoo is the canonical, keyless backend.  Return it directly when it
-    # satisfies the requested count; otherwise retain it as context while
-    # optionally asking Grok for a supplement.  This call intentionally occurs
-    # before checking XAI_API_KEY so a Yahoo-only result never requires xAI.
-    yahoo_result = (
-        _try_yahoo_x_search(
-            query.strip(),
-            max_results=max_results,
-            timeout_seconds=timeout_seconds,
-        )
-        if yahoo_allowed
-        else None
-    )
-    yahoo_text = (
-        format_yahoo_x_results(query, yahoo_result, max_results=max_results)
-        if yahoo_result_has_results(yahoo_result)
-        else ""
-    )
-    if _yahoo_is_sufficient(yahoo_result, max_results=max_results):
-        return yahoo_text
-
     api_key = os.getenv('XAI_API_KEY') or os.getenv('GROK_API_KEY')
     if not api_key:
-        # A partial Yahoo response is still useful and should not be replaced
-        # by a missing-key error.  Preserve the old error for a true miss.
-        if yahoo_text:
-            return yahoo_text
         return "Grok X検索を使うにはXAI_API_KEY (またはGROK_API_KEY) を設定してください。"
     if is_enterprise_profile():
+        from ...config import Config
+        runtime_config = Config()
         try:
             assert_search_egress_approved(
                 runtime_config,
@@ -377,21 +289,10 @@ def grok_x_search(
         except SearchEgressPreconditionError:
             return _GROK_EGRESS_FAILURE
 
-    tool_entry = {
-        'type': 'x_search',
-        'x_search': _build_tool_config(
-            allowed_handles,
-            excluded_handles,
-            parsed_from_date,
-            parsed_to_date,
-            enable_image_understanding,
-            enable_video_understanding,
-            max_results,
-            freshness,
-            search_mode,
-            language,
-        )
-    }
+    tool_entry = build_x_search_tool(
+        allowed_handles, excluded_handles, parsed_from_date, parsed_to_date,
+        enable_image_understanding, enable_video_understanding,
+    )
 
     payload = {
         'model': XAI_DEFAULT_MODEL,
@@ -490,12 +391,9 @@ def grok_x_search(
             pass
 
     text = _extract_text_from_response(response_payload)
-    text = str(gateway.restore_aliases(text))
+    text = str(gateway.restore_aliases(append_x_citations(text, response_payload)))
     if not text:
         text = json.dumps(response_payload, ensure_ascii=False)
-
-    if yahoo_text:
-        return f"{yahoo_text}\n\nGrok補足:\n{text}"
 
     return text
 

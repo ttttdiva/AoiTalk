@@ -1,6 +1,7 @@
 """Authenticated search and page/time/text evidence in the common media index."""
 from __future__ import annotations
 
+import asyncio
 import io
 import math
 import hashlib
@@ -11,18 +12,21 @@ from typing import Any, Literal
 from urllib.parse import quote, unquote, urlencode, urlsplit, urlunsplit
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from fastapi.responses import StreamingResponse
+from src.api.operations import Operations, Depends
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import Response
+from starlette.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, model_validator
-from starlette.background import BackgroundTask
+from src.api.operations.connection import ResponseCleanup
 
-from .media_operations_routes import _actor, _principal_projection, _with_session
+from .request_principal import _actor, _principal_projection, _with_session
 from ..memory.models import Space
 from ..rag.index_io import run_index_io
 from ..rag.media_index import get_media_index_service
 from ..services.search_sources import SearchScope, SearchSourceResolver, SourceRef, SourceUnavailable
 from ..services.chat_search_sources import QuerySourceBudgetExceeded, EvidenceChanged
-from ..services.media_asset_storage import open_asset
+from ..services.pinned_storage import open_asset
 from ..services.storage_roots import StorageRoot
 from ..services.storage_io import StorageError
 from .routes.storage_stream import byte_range
@@ -374,7 +378,7 @@ def create_media_search_router(get_db_manager, get_user_from_request, require_au
                                unified_service_provider=None):
     def no_store(response: Response):
         response.headers['Cache-Control'] = 'no-store'
-    router = APIRouter(prefix='/api/search/media', tags=['search-media'], dependencies=[Depends(no_store)])
+    router = Operations(prefix='/api/search/media', tags=['search-media'], dependencies=[Depends(no_store)])
     get_service = service_provider or get_media_index_service
 
     async def call(request, project, space, operation):
@@ -485,7 +489,8 @@ def create_media_search_router(get_db_manager, get_user_from_request, require_au
                 queue = queue_provider()
             else:
                 from ..services.media_index_worker import MediaIndexQueue
-                queue = MediaIndexQueue()
+                # The constructor creates/validates SQLite tables; keep it off the loop.
+                queue = await asyncio.to_thread(MediaIndexQueue)
             return MediaIndexProgressResponse(**await queue.scoped_status(resolver))
         return await call(request, project_id, space_id, operation)
 
@@ -596,7 +601,7 @@ def create_media_search_router(get_db_manager, get_user_from_request, require_au
                         await run_index_io(close)
                         del retained
                 return StreamingResponse(stream(), media_type=mime, status_code=206 if partial else 200, headers=headers,
-                                         background=BackgroundTask(run_index_io, close))
+                                         background=ResponseCleanup(run_index_io, close))
             except BaseException:
                 await run_index_io(close)
                 raise

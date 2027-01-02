@@ -76,14 +76,15 @@ def require_complete_inspection(observation: Any) -> dict[str, Any]:
 class BridgeInspectionLease:
     """Keep the connection's shared task lock until verified run cleanup ends."""
 
-    def __init__(self, bridge, *, lock_timeout: float = 5, cleanup_timeout: float = 5,
+    def __init__(self, bridge, *, lock_timeout: float = 5, cleanup_timeout: float | None = None,
                  request_timeout: float = 45):
         self.bridge = bridge
         self.browser_backend = getattr(bridge, "browser_backend", "extension")
         self.helper_backend = self.browser_backend == "agent_browser"
         self.run_id = uuid4().hex
         self.lock_timeout = lock_timeout
-        self.cleanup_timeout = cleanup_timeout
+        self.cleanup_timeout = (getattr(bridge, "site_cleanup_timeout", 5)
+                                if cleanup_timeout is None else cleanup_timeout)
         self.request_timeout = request_timeout
         self._lock = None
 

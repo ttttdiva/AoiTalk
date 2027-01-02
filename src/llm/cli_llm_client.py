@@ -11,15 +11,49 @@ import inspect
 import json
 import logging
 import os
+import re
 import tempfile
 import threading
 import time
 import uuid
 from dataclasses import replace
+from enum import Enum
 from pathlib import Path
 from typing import Optional, List, Dict, Any, Union, Generator
+from src.llm.codex_models import CODEX_DEFAULT_MODEL
+from .generation_error import CLIExecutionFailed, cli_failure_code
+
+
+def _cli_model_not_supported(message: str) -> str | None:
+    match = re.search(r"The '([^']{1,160})' model is not supported when using Codex", message, re.IGNORECASE)
+    if match:
+        return match.group(1)
+    if re.search(r"model is not supported|model_not_found|unknown model", message, re.IGNORECASE):
+        match = re.search(r"(['\"])([^'\"]{1,160})\1", message)
+        if match:
+            return match.group(2)
+    return None
+
+
+def _frozen_cli_failure(message: str):
+    """Classify only known CLI failures before any framework tool runs."""
+    from ..jobs.executors.failure import classify_failure
+    from ..jobs.types import FailureClass
+    from ..services.agent_route_fallback_policy import RoutePreflightFailure
+    if _cli_model_not_supported(message):
+        failure = RoutePreflightFailure("model_unavailable")
+        failure.account_unsupported_model = True
+        return failure
+    kind = classify_failure(message)
+    code = {FailureClass.QUOTA_EXHAUSTED: "quota_exhausted",
+            FailureClass.RATE_LIMITED: "rate_limited",
+            FailureClass.AUTHENTICATION: "provider_unavailable",
+            FailureClass.UNAVAILABLE: "provider_unavailable",
+            FailureClass.TIMEOUT_PRE_EFFECT: "connect_timeout"}.get(kind)
+    return RoutePreflightFailure(code) if code else None
 
 from ..config import Config
+from ..persona_slot import current as persona
 from ..features import Features
 from ..services.project_context import (
     ProjectContextResolver,
@@ -32,17 +66,11 @@ from ..services.project_context import (
 )
 from ..services.context_builder import ContextBuilder, ContextBundle
 from ..services.agent_run_service import get_current_agent_run_id
-from ..services.agent_dialogue_workspace import (
-    AgentDialogueWorkspace,
-    AgentDialogueWorkspaceDenied,
-    bind_agent_dialogue_workspace,
-    reset_agent_dialogue_workspace,
-    get_current_agent_dialogue_workspace,
-)
 from .manager_parts.context_building import strip_project_context_bundle
 from ..services.turn_context import (
     AOITALK_HELP_ISOLATED_SYSTEM_PROMPT,
     get_turn_context,
+    usage_ledger_suppressed,
 )
 from ..services.outbound_privacy_service import (
     EgressDescriptor,
@@ -59,6 +87,9 @@ from .context_snapshot import (
     snapshot,
 )
 from .cli_backends.base import CLIBackendBase, CLISessionCapabilities
+from .cli_backends.claude import (
+    WINDOWS_TEXT_LANE_ARGS, claude_windows_text_lane, claude_windows_text_lane_for_client,
+)
 from .cli_sessions import (
     CLINativeSessionScope,
     CLISessionBusyError,
@@ -74,8 +105,6 @@ from .agent_runtime import (
     build_tool_hint_context_sync,
     combined_final_response_check,
     compose_tool_hint_user_message,
-    dialogue_provider_max_output_tokens,
-    dialogue_provider_tool_round_limit,
     guard_tool_execution_claims,
     project_context_required_read_tool_names,
 )
@@ -146,6 +175,35 @@ from ..services.user_settings_service import get_user_custom_instructions_sync
 
 logger = logging.getLogger(__name__)
 
+
+class _NativeGuardReason(Enum):
+    INITIAL_CONTROLS_UNAVAILABLE = "initial_controls_unavailable"
+    STRICT_MCP_CONTROLS_UNAVAILABLE = "strict_mcp_controls_unavailable"
+
+
+def _guard_native_invocation_controls(controls, ensure_strict):
+    from .cli_native_capabilities import _NativeGuardStage, _native_guard_run_id, _native_guard_stage_scope
+    if controls is None:
+        reason = _NativeGuardReason.INITIAL_CONTROLS_UNAVAILABLE
+        stage = _NativeGuardStage.INITIAL_CONTROLS
+    else:
+        with _native_guard_stage_scope(_NativeGuardStage.STRICT_CONTROLS):
+            controls = ensure_strict(controls)
+        if controls is not None:
+            return controls
+        reason = _NativeGuardReason.STRICT_MCP_CONTROLS_UNAVAILABLE
+        stage = _NativeGuardStage.STRICT_CONTROLS
+    run_id = _native_guard_run_id()
+    logger.warning("CLI native capability guard rejected: %s run_id=%s stage=%s", reason.value, run_id, stage.value,
+                   extra={"native_guard_run_id": run_id, "native_guard_stage": stage.value})
+    return None
+
+
+def _initial_native_invocation_controls(factory, *args, **kwargs):
+    from .cli_native_capabilities import _NativeGuardStage, _native_guard_stage_scope
+    with _native_guard_stage_scope(_NativeGuardStage.INITIAL_CONTROLS):
+        return factory(*args, **kwargs)
+
 _CLI_STAGE_STARTED_AT: contextvars.ContextVar[float | None] = contextvars.ContextVar(
     "cli_stage_started_at", default=None
 )
@@ -155,11 +213,11 @@ _CLI_STAGE_WORKER_ACTIVE: contextvars.ContextVar[bool] = contextvars.ContextVar(
 
 DEFAULT_CLI_TOOL_RESULT_MAX_CHARS = 8000
 MAX_CLI_TOOL_RESULT_MAX_CHARS = 16000
-# CLI-native tool loops need a bounded budget, but work profiles must be able
-# to inspect and update more than the short chat budget.  This is intentionally
-# far below the API/native runtime's 120-round work ceiling because every CLI
-# round starts another provider process/request.
-DEFAULT_CLI_TOOL_ROUND_LIMIT = 5
+# CLI-native tool loops need a bounded budget, but chat turns still need enough
+# rounds for context lookup -> search -> read -> write -> verify (plus retries).
+# Keeping the chat default at 8 stays within MAX_CLI_TOOL_ROUND_LIMIT (12) and
+# well below runtime.agent_run_max_tool_calls (24).
+DEFAULT_CLI_TOOL_ROUND_LIMIT = 8
 DEFAULT_CLI_WORK_TOOL_ROUND_LIMIT = 12
 MAX_CLI_TOOL_ROUND_LIMIT = 12
 CLI_PLAIN_TEXT_LOCK_POLL_SECONDS = 0.05
@@ -223,26 +281,6 @@ def _allowed_codex_mcp_server_names(extra_args: Any) -> tuple[str, ...]:
             continue
         enabled_by_name[server_name] = value.strip().casefold() == "true"
     return tuple(sorted(name for name, enabled in enabled_by_name.items() if enabled))
-
-
-def _log_cli_invocation_diagnostic(
-    *,
-    suppress_automatic_context: bool,
-    aoidots_agent_execution_validated: bool,
-    effective_extra_args: Any,
-) -> None:
-    """Log only safe invocation booleans and enabled Codex MCP server names."""
-
-    server_names = _allowed_codex_mcp_server_names(effective_extra_args)
-    logger.info(
-        "CLI invocation diagnostic: suppress_automatic_context=%s "
-        "aoidots_agent_execution_validated=%s allowed_mcp_server_names=%s "
-        "allowed_mcp_server_count=%d",
-        bool(suppress_automatic_context),
-        bool(aoidots_agent_execution_validated),
-        server_names,
-        len(server_names),
-    )
 
 
 def _is_codex_model_unavailable(value: Any) -> bool:
@@ -323,11 +361,13 @@ class CLILLMClient:
         logger.info(f"[CLILLMClient] Using {self.cli_backend.get_provider_name()}")
 
         # Character configuration
-        self.character_config = (
-            {}
-            if self._lightweight_ephemeral_client
-            else config.get_character_config(self.character_name)
-        )
+        if self._lightweight_ephemeral_client or not str(self.character_name or "").strip():
+            self.character_config = {}
+        else:
+            try:
+                self.character_config = config.get_character_config(self.character_name)
+            except FileNotFoundError:
+                self.character_config = {}
 
         # Session context
         self.session_user_id: str = "default_user"
@@ -338,6 +378,7 @@ class CLILLMClient:
         self.current_project_id: Optional[str] = None
         self.generation_policy = DEFAULT_GENERATION_POLICY
         self.current_edit_message_id: Optional[str] = None
+        self.current_assistant_message_id: Optional[str] = None
         self._current_context_bundle: Optional[ContextBundle] = None
         self._last_context_snapshots: list[dict[str, Any]] = []
         self._last_cli_usage: dict[str, Any] = {}
@@ -549,9 +590,9 @@ class CLILLMClient:
     def set_character(self, character_name: str):
         self.character_name = character_name
         self.character_config = self.config.get_character_config(character_name)
-        # キャラクター変更後に起動時の古いプロンプトを再利用しない。
+        # 担当の変更後に起動時の古いプロンプトを再利用しない。
         # _build_system_context は custom_system_prompt を最優先するため、
-        # ここを残すとヘッダーで選択したキャラクターが実生成へ反映されない。
+        # ここを残すとヘッダーで選択した担当が実生成へ反映されない。
         self.custom_system_prompt = None
         self._isolated_system_prompt_override = ""
         self._cli_native_session_reset_requested = True
@@ -564,14 +605,14 @@ class CLILLMClient:
                 self.character_name = new_config.get('name', yaml_filename)
                 self.character_config = new_config
                 # update_character はヘッダー切替からも呼ばれるため、
-                # set_character と同じく旧キャラクターのプロンプトを破棄する。
+                # set_character と同じく旧担当のプロンプトを破棄する。
                 self.custom_system_prompt = None
                 self._isolated_system_prompt_override = ""
                 self.clear_history()
                 self._cli_native_session_reset_requested = True
-                logger.info(f"[CLILLMClient] キャラクター更新: {self.character_name} (会話履歴クリア済み)")
+                logger.info(f"[CLILLMClient] 担当の更新: {self.character_name} (会話履歴クリア済み)")
             else:
-                logger.warning(f"[CLILLMClient] キャラクター設定が見つかりません: {yaml_filename}")
+                logger.warning(f"[CLILLMClient] 担当の設定が見つかりません: {yaml_filename}")
 
     def set_system_prompt(self, prompt: str):
         self._isolated_system_prompt_override = ""
@@ -676,100 +717,6 @@ class CLILLMClient:
         if isinstance(settings, dict) and settings.get("enabled") is False:
             return False
         return True
-
-    def _bind_fresh_native_provider_entry(self):
-        """Freshly revalidate the durable Agent proof before provider auth."""
-
-        if not self._agent_prompt_active():
-            return None
-        workspace = self._bound_agent_dialogue_workspace()
-        proof = getattr(self, "_agent_native_scope_proof", None)
-        if workspace is None or proof is None:
-            raise AgentDialogueWorkspaceDenied(
-                "native provider launch requires the issued Agent scope proof"
-            )
-        try:
-            from ..security.agent_run_scope import (
-                bind_run_scope,
-                get_current_run_scope,
-                reset_run_scope,
-            )
-            from ..security.harness_execution_scope import (
-                bind_harness_execution_scope,
-                reset_harness_execution_scope,
-            )
-            from ..services.agent_run_scope_service import (
-                revalidate_interactive_agent_run_scope,
-            )
-
-            current_scope = get_current_run_scope()
-            if current_scope is not proof.scope:
-                raise AgentDialogueWorkspaceDenied(
-                    "native provider launch scope is not the retained issued proof"
-                )
-            fresh = self._run_async_in_new_loop(
-                revalidate_interactive_agent_run_scope(
-                    proof,
-                    provider_id=str(workspace.provider_id),
-                    model_id=str(workspace.model_id),
-                    workspace_path=workspace.workspace_path,
-                    project_id=workspace.project_id,
-                    config=getattr(self, "config", None),
-                )
-            )
-            refreshed_workspace = replace(workspace, native_scope=fresh.scope)
-            previous_proof = proof
-            previous_workspace = workspace
-            run_token = None
-            harness_token = None
-            workspace_token = None
-            try:
-                run_token = bind_run_scope(fresh.scope)
-                harness_token = bind_harness_execution_scope(fresh.execution_scope)
-                workspace_token = bind_agent_dialogue_workspace(refreshed_workspace)
-            except Exception:
-                if workspace_token is not None:
-                    reset_agent_dialogue_workspace(workspace_token)
-                if harness_token is not None:
-                    reset_harness_execution_scope(harness_token)
-                if run_token is not None:
-                    reset_run_scope(run_token)
-                raise
-            # The fresh proof is active only for this launch. Cleanup restores
-            # the retained proof so the next launch repeats the DB re-read.
-            self._agent_native_scope_proof = fresh
-            self._agent_dialogue_workspace = refreshed_workspace
-            return (
-                reset_run_scope,
-                run_token,
-                reset_harness_execution_scope,
-                harness_token,
-                reset_agent_dialogue_workspace,
-                workspace_token,
-                previous_proof,
-                previous_workspace,
-            )
-        except Exception:
-            raise
-
-    def _reset_fresh_native_provider_entry(self, binding: Any) -> None:
-        if not binding:
-            return
-        (
-            reset_run,
-            run_token,
-            reset_harness,
-            harness_token,
-            reset_workspace,
-            workspace_token,
-            previous_proof,
-            previous_workspace,
-        ) = binding
-        reset_workspace(workspace_token)
-        reset_harness(harness_token)
-        reset_run(run_token)
-        self._agent_native_scope_proof = previous_proof
-        self._agent_dialogue_workspace = previous_workspace
 
     def _build_cli_session_scope(self, cwd: Path) -> CLINativeSessionScope:
         provider = self.cli_backend.get_provider_name().lower().replace(" ", "-")
@@ -1026,30 +973,25 @@ class CLILLMClient:
             agent_invocation = bool(getattr(self, "_agent_native_scope_required", False))
         if not agent_invocation:
             return controls
-        from .cli_native_capabilities import _codex_aoidots_agent_execution, _native_delegation_phase_proof
-
-        if getattr(self, "_agent_native_phase_required", False):
-            if _native_delegation_phase_proof(self) is None:
-                return None
-            return controls if controls == {"extra_args": self.cli_backend.native_delegation_phase_args()} else None
-
+        # Isolated chat lanes run in an ephemeral empty directory with
+        # caller extra_args dropped and backend-owned tool/permission restrictions.
         if (
-            _codex_aoidots_agent_execution(self)
-            and bool(
-                getattr(
-                    self.cli_backend,
-                    "supports_formal_agent_mcp_config_overrides",
-                    False,
-                )
-            )
+            controls.get("disable_native_tools") is True
+            and getattr(self.cli_backend, "supports_isolated_chat_lane", None) is True
         ):
             return controls
+        from .cli_native_capabilities import (
+            _NativeControlBranch,
+            _log_native_control_branch,
+        )
+
         supports_strict = getattr(
             self.cli_backend,
             "formal_mcp_configuration_supported",
             None,
         )
         if not callable(supports_strict) or not bool(supports_strict()):
+            _log_native_control_branch(_NativeControlBranch.STRICT_MCP_UNSUPPORTED)
             return None
         extra = [str(item) for item in (controls.get("extra_args") or [])]
         extra = self._clear_formal_mcp_provider_env(extra)
@@ -1079,10 +1021,15 @@ class CLILLMClient:
     def _clear_formal_mcp_provider_env(extra_args: list[str]) -> list[str]:
         """Make formal MCP children start with empty provider auth env names."""
 
+        from src.mcp_server_entry import bundled_args
+
         cleared_names = (
             "CLAUDE_CODE_OAUTH_TOKEN",
             "ANTHROPIC_API_KEY",
             "OPENAI_API_KEY",
+            # edition:personal begin personal-ai
+            "GPT_DOTS_SLACK_USER_TOKEN",
+            # edition:personal end personal-ai
             "GOOGLE_API_KEY",
             "GEMINI_API_KEY",
             "XAI_API_KEY",
@@ -1111,7 +1058,7 @@ class CLILLMClient:
                 if not isinstance(server, dict):
                     continue
                 args = server.get("args")
-                if args != ["-m", "src.mcp_server_entry", str(name)]:
+                if args != bundled_args(str(name)):
                     continue
                 env = dict(server.get("env") or {})
                 for env_name in cleared_names:
@@ -1140,6 +1087,9 @@ class CLILLMClient:
         current.extend(item for item in calls if isinstance(item, dict))
 
     def _execute_prompt_tracked_locked(self, *args: Any, **kwargs: Any):
+        return self._execute_prompt_tracked_bound(*args, **kwargs)
+
+    def _execute_prompt_tracked_bound(self, *args: Any, **kwargs: Any):
         """CLI実行と、その構造化usageの永続化を一体で行う。"""
         self._observe_cli_stage("privacy_transaction_start")
         suppress_automatic_context = bool(
@@ -1196,20 +1146,26 @@ class CLILLMClient:
         if callable(reset_scoped_provider_env):
             reset_scoped_provider_env()
 
-        controls = native_cli_invocation_controls(
-            self.cli_backend, getattr(self, "config", None),
-            self._native_feature_gate_args(self._disabled_native_features()),
-            kwargs.get("extra_args"),
-            client=self,
-        )
-        if controls is None:
-            return False, native_cli_capability_gate_error(
-                self.cli_backend,
-                getattr(self, "config", None),
+        text_lane = claude_windows_text_lane_for_client(self)
+        if text_lane:
+            controls = {"extra_args": list(WINDOWS_TEXT_LANE_ARGS)}
+        else:
+            controls = _initial_native_invocation_controls(
+                native_cli_invocation_controls,
+                self.cli_backend, getattr(self, "config", None),
+                self._native_feature_gate_args(self._disabled_native_features()),
+                kwargs.get("extra_args"),
                 client=self,
             )
-        controls = self._ensure_agent_strict_mcp_controls(controls)
+            controls = _guard_native_invocation_controls(controls, self._ensure_agent_strict_mcp_controls)
         if controls is None:
+            # No subprocess was started. A frozen Chat chain can safely try
+            # its next provider, while non-frozen callers retain the existing
+            # diagnostic. Never bypass the native authority boundary here.
+            from .frozen_candidate_transport import current_frozen_transport
+            if (current_frozen_transport() is not None and current_frozen_transport().chat):
+                from ..services.agent_route_fallback_policy import RoutePreflightFailure
+                raise RoutePreflightFailure("provider_unavailable")
             return False, native_cli_capability_gate_error(
                 self.cli_backend,
                 getattr(self, "config", None),
@@ -1353,35 +1309,10 @@ class CLILLMClient:
                     self.cli_backend, "_aoitalk_egress_transaction", False
                 )
                 setattr(self.cli_backend, "_aoitalk_egress_transaction", True)
-                fresh_entry = None
                 stage_observer_had_attr = False
                 stage_observer_previous = None
                 stage_observer_installed = False
                 try:
-                    fresh_entry = self._bind_fresh_native_provider_entry()
-                    if fresh_entry:
-                        reset_scoped_provider_env = getattr(
-                            self.cli_backend,
-                            "reset_scoped_provider_env",
-                            None,
-                        )
-                        if callable(reset_scoped_provider_env):
-                            reset_scoped_provider_env()
-                        refreshed_controls = native_cli_invocation_controls(
-                            self.cli_backend,
-                            getattr(self, "config", None),
-                            self._native_feature_gate_args(self._disabled_native_features()),
-                            call_kwargs.get("extra_args"),
-                            client=self,
-                        )
-                        refreshed_controls = self._ensure_agent_strict_mcp_controls(
-                            refreshed_controls
-                        )
-                        if refreshed_controls is None:
-                            raise AgentDialogueWorkspaceDenied(
-                                "native provider capabilities changed before launch"
-                            )
-                        call_kwargs.update(refreshed_controls)
                     if "grok" in provider_name:
                         stage_observer_had_attr = hasattr(
                             self.cli_backend, "_aoitalk_stage_observer"
@@ -1407,51 +1338,20 @@ class CLILLMClient:
                             if failure is not None:
                                 raise AgentRunBudgetStop(failure)
                         request_started = True
-                        from .cli_native_capabilities import (
-                            _codex_aoidots_agent_execution,
-                            _formal_agent_work_context,
-                        )
-
-                        aoidots_context = _codex_aoidots_agent_execution(self)
-                        context_builder = getattr(
-                            self.cli_backend,
-                            "formal_agent_mcp_context",
-                            None,
-                        )
                         self._observe_cli_stage("privacy_gate_passed")
 
                         def execute_backend_prompt():
-                            if "codex" in provider_name and self._agent_prompt_active():
-                                _log_cli_invocation_diagnostic(
-                                    suppress_automatic_context=bool(
-                                        getattr(
-                                            get_turn_context(),
-                                            "suppress_automatic_context",
-                                            False,
-                                        )
-                                    ),
-                                    aoidots_agent_execution_validated=bool(
-                                        aoidots_context
-                                    ),
-                                    effective_extra_args=call_kwargs.get("extra_args"),
-                                )
                             self._observe_cli_stage("backend_execute_entry")
                             try:
-                                return self.cli_backend.execute_prompt(
-                                    *call_args,
-                                    **call_kwargs,
-                                )
+                                with claude_windows_text_lane(text_lane):
+                                    return self.cli_backend.execute_prompt(
+                                        *call_args,
+                                        **call_kwargs,
+                                    )
                             finally:
                                 self._observe_cli_stage("backend_execute_exit")
 
-                        if getattr(self, "_agent_native_phase_required", False):
-                            with self.cli_backend.native_delegation_phase_context(self):
-                                result = execute_backend_prompt()
-                        elif aoidots_context and callable(context_builder):
-                            with context_builder(_formal_agent_work_context(self)):
-                                result = execute_backend_prompt()
-                        else:
-                            result = execute_backend_prompt()
+                        result = execute_backend_prompt()
                         self._collect_codex_native_tool_calls()
                         return result
                 finally:
@@ -1471,20 +1371,13 @@ class CLILLMClient:
                             type(exc).__name__,
                         )
                     finally:
-                        try:
-                            self._reset_fresh_native_provider_entry(fresh_entry)
-                        finally:
-                            if had_marker:
-                                setattr(
-                                    self.cli_backend,
-                                    "_aoitalk_egress_transaction",
-                                    previous_marker,
-                                )
-                            else:
-                                try:
-                                    delattr(self.cli_backend, "_aoitalk_egress_transaction")
-                                except AttributeError:
-                                    pass
+                        if had_marker:
+                            setattr(self.cli_backend, "_aoitalk_egress_transaction", previous_marker)
+                        else:
+                            try:
+                                delattr(self.cli_backend, "_aoitalk_egress_transaction")
+                            except AttributeError:
+                                pass
 
             if budget_timeout_supplier is not None:
                 budget_timeout_supplier()
@@ -1531,59 +1424,64 @@ class CLILLMClient:
                 )
                 usage = None
 
-            phase_usage_incomplete = bool(
-                getattr(self, "_agent_native_phase_required", False)
-                and getattr(self.cli_backend, "_native_phase_usage_incomplete", False)
-            )
-            if getattr(self, "_agent_native_phase_required", False):
-                self._agent_native_usage_incomplete = phase_usage_incomplete
-                if isinstance(usage, dict):
-                    usage = dict(usage)
-                    if getattr(self.cli_backend, "_native_phase_missing_input", False):
-                        usage.pop("input_tokens", None)
-                    if getattr(self.cli_backend, "_native_phase_missing_output", False):
-                        usage.pop("output_tokens", None)
-
             if request_started and run_budget is not None:
                 budget_failure = run_budget.record_provider_response(
                     usage,
                     token_usage_optional=token_usage_optional,
-                    usage_incomplete=phase_usage_incomplete,
+                    usage_incomplete=bool(getattr(self.cli_backend, "_native_tracking", False) and getattr(self.cli_backend, "_native_usage_incomplete", False)),
                 )
                 if budget_failure is not None:
                     self._last_generation_failure = budget_failure_generation_failure(
                         budget_failure
                     )
 
+            if (request_started and getattr(self.cli_backend, "_native_tracking", False)
+                    and (usage is None or getattr(self.cli_backend, "_native_usage_incomplete", False))):
+                self._agent_native_usage_unknown = True
             if not suppress_automatic_context:
                 self._last_cli_usage = dict(usage or {})
             if usage and not suppress_automatic_context:
-                if not self._agent_run_usage:
-                    self._agent_run_usage = {
-                        key: int(value)
-                        for key, value in usage.items()
-                        if key in {
+                if getattr(self.cli_backend, "_native_tracking", False):
+                    numeric = ("input_tokens", "output_tokens", "cached_tokens", "reasoning_tokens", "total_tokens")
+                    meta = ("output_includes_reasoning", "total_tokens_source")
+                    if not self._agent_run_usage:
+                        self._agent_run_usage = {k: usage[k] for k in numeric + meta if k in usage}
+                    else:
+                        for key in numeric:
+                            if key in self._agent_run_usage and key in usage:
+                                self._agent_run_usage[key] += usage[key]
+                            else:
+                                self._agent_run_usage.pop(key, None)
+                        for key in meta:
+                            if self._agent_run_usage.get(key) != usage.get(key):
+                                self._agent_run_usage.pop(key, None)
+                else:
+                    if not self._agent_run_usage:
+                        self._agent_run_usage = {
+                            key: int(value)
+                            for key, value in usage.items()
+                            if key in {
+                                "input_tokens",
+                                "output_tokens",
+                                "cached_tokens",
+                                "total_tokens",
+                            }
+                        }
+                    else:
+                        for key in (
                             "input_tokens",
                             "output_tokens",
                             "cached_tokens",
                             "total_tokens",
-                        }
-                    }
-                else:
-                    for key in (
-                        "input_tokens",
-                        "output_tokens",
-                        "cached_tokens",
-                        "total_tokens",
-                    ):
-                        self._agent_run_usage[key] = int(
-                            self._agent_run_usage.get(key, 0)
-                        ) + int(usage.get(key, 0))
+                        ):
+                            self._agent_run_usage[key] = int(
+                                self._agent_run_usage.get(key, 0)
+                            ) + int(usage.get(key, 0))
                 self._last_context_snapshots[-1] = reconcile_snapshot(
                     request_snapshot, usage.get("input_tokens")
                 )
 
-            if (success and usage and not suppress_automatic_context
+            if (success and usage and not usage_ledger_suppressed(suppressed=suppress_automatic_context)
                     and "input_tokens" in usage and "output_tokens" in usage):
                 try:
                     from ..services.token_tracking_service import get_token_tracking_service
@@ -1645,7 +1543,11 @@ class CLILLMClient:
                 metadata["context_snapshot"] = bounded_snapshot
         if self._last_cli_usage:
             metadata["cache_usage"] = dict(self._last_cli_usage)
-        if self._agent_run_usage:
+        if getattr(self, "_agent_native_usage_unknown", False):
+            metadata["agent_run_usage"] = {"usage_state": "unknown"}
+            if self._agent_run_usage:
+                metadata["agent_run_known_usage"] = dict(self._agent_run_usage)
+        elif self._agent_run_usage:
             metadata["agent_run_usage"] = dict(self._agent_run_usage)
         if self._cli_native_session_info:
             metadata["cli_native_session"] = dict(self._cli_native_session_info)
@@ -1700,7 +1602,6 @@ class CLILLMClient:
     ) -> Union[str, Generator[str, None, None]]:
         logger.info(f"[CLILLMClient] Generating response for: {user_input[:50]}...")
         stream_callback = kwargs.get("stream_callback")
-        max_tokens = dialogue_provider_max_output_tokens(self, max_tokens)
 
         try:
             response = self._generate_sync(
@@ -1716,13 +1617,17 @@ class CLILLMClient:
             # a steering interrupt into a fallback response here.
             raise
         except Exception as e:
+            if isinstance(e, CLIExecutionFailed):
+                raise
             logger.error(f"[CLILLMClient] Error: {e}", exc_info=True)
             if bool(getattr(get_turn_context(), "suppress_automatic_context", False)):
                 # Help answers must be grounded in the Guide; a character or
                 # CLI fallback would fabricate content after a provider error.
                 raise
+            # edition:personal begin free-team
             if self.config.get("free_team.propagate_errors", False):
                 raise
+            # edition:personal end free-team
             personality = self.character_config.get('personality', {}) if self.character_config else {}
             response = personality.get('fallbackReply', 'エラーが発生しました')
             self._emit_stream_event_sync(
@@ -1792,6 +1697,7 @@ class CLILLMClient:
                 "_last_cli_usage",
                 "_last_tool_calls",
                 "_agent_run_usage",
+                "_agent_native_usage_unknown",
                 "_last_turn_tool_rounds_exhausted",
                 "_last_turn_tool_loop_failed",
                 "_cli_native_session_info",
@@ -1809,10 +1715,14 @@ class CLILLMClient:
                 else:
                     isolated_generation_state[name] = value
         provider_name = str(self.cli_backend.get_provider_name() or "").strip().lower()
+        # Allocated below only for a reply that owns generated media. A stale
+        # identity would bind the next turn's reply to this one.
+        self.current_assistant_message_id = None
         self._last_context_snapshots = []
         self._last_cli_usage = {}
         self._last_tool_calls = []
         self._agent_run_usage = {}
+        self._agent_native_usage_unknown = False
         # A shared CLI client can serve consecutive sessions.  Never carry a
         # previous turn's exhaustion state into a successful new turn.
         self._last_turn_tool_rounds_exhausted = False
@@ -1878,6 +1788,8 @@ class CLILLMClient:
         native_active_session_id: Optional[str] = None
         native_usable = False
         native_recreated = False
+        native_usage_baseline = None
+        native_generation_complete = False
         no_progress_guard_scope = activate_tool_no_progress_guard(
             current_tool_no_progress_guard() or ToolNoProgressGuard()
         )
@@ -1967,6 +1879,7 @@ class CLILLMClient:
                     )
                     self._cli_native_session_reset_requested = False
                     native_active_session_id = native_lease.native_session_id
+                    native_usage_baseline = getattr(native_lease, "usage_baseline", None)
                     native_usable = True
                     native_recreated = native_lease.recreated
                     logger.info(
@@ -2135,7 +2048,7 @@ class CLILLMClient:
                 initial_invocation: bool = False,
             ) -> tuple[bool, str]:
                 nonlocal native_lease, native_scope, native_active_session_id
-                nonlocal native_usable, native_recreated
+                nonlocal native_usable, native_recreated, native_usage_baseline
                 native_action = "stateless"
                 native_mode = "stateless"
                 native_kwargs: dict[str, Any] = {}
@@ -2147,7 +2060,15 @@ class CLILLMClient:
                         "native_session_id": native_active_session_id,
                         "ephemeral": False,
                     }
-                success, output = self._execute_prompt_tracked(
+                configure = getattr(self.cli_backend, "configure_native_usage_baseline", None)
+                clear = getattr(self.cli_backend, "clear_native_usage_baseline", None)
+                take = getattr(self.cli_backend, "take_native_usage_baseline_result", None)
+                if native_action != "stateless" and callable(configure):
+                    checked_out = native_usage_baseline
+                    native_usage_baseline = None
+                    configure(native_action, native_active_session_id, checked_out)
+                try:
+                    success, output = self._execute_prompt_tracked(
                     prompt=invocation_prompt,
                     cwd=cli_cwd,
                     timeout=self._cli_execution_timeout(user_input),
@@ -2159,8 +2080,14 @@ class CLILLMClient:
                     _native_session_recreated=native_recreated,
                     _native_session_id_for_snapshot=native_active_session_id,
                     **native_kwargs,
-                )
+                    )
+                finally:
+                    if callable(clear):
+                        clear()
                 _record_native_result()
+                if native_action != "stateless" and callable(take):
+                    result = take()
+                    native_usage_baseline = result if success else None
                 self._cli_native_session_info = {
                     "provider": self.cli_backend.get_provider_name(),
                     "mode": native_mode,
@@ -2191,6 +2118,7 @@ class CLILLMClient:
                         native_store.acquire(native_scope, force_new=True)
                     )
                     native_active_session_id = None
+                    native_usage_baseline = None
                     native_recreated = True
                     native_usable = True
                 except Exception:
@@ -2213,7 +2141,10 @@ class CLILLMClient:
                         "native_session_id": None,
                         "ephemeral": False,
                     }
-                retry_success, retry_output = self._execute_prompt_tracked(
+                if native_usable and callable(configure):
+                    configure("start", None, None)
+                try:
+                    retry_success, retry_output = self._execute_prompt_tracked(
                     prompt=retry_prompt,
                     cwd=cli_cwd,
                     timeout=self._cli_execution_timeout(user_input),
@@ -2227,8 +2158,14 @@ class CLILLMClient:
                     _native_session_recreated=True,
                     _native_session_id_for_snapshot=None,
                     **retry_kwargs,
-                )
+                    )
+                finally:
+                    if callable(clear):
+                        clear()
                 _record_native_result()
+                if native_usable and callable(take):
+                    result = take()
+                    native_usage_baseline = result if retry_success else None
                 self._cli_native_session_info = {
                     "provider": self.cli_backend.get_provider_name(),
                     "mode": retry_mode,
@@ -2249,6 +2186,26 @@ class CLILLMClient:
             if cancellation_handle and cancellation_handle.cancel_requested.is_set():
                 raise GenerationCancelled("CLI generation cancelled")
             if not success:
+                from .frozen_candidate_transport import current_frozen_transport
+                if (current_frozen_transport() is not None and current_frozen_transport().chat):
+                    failure = _frozen_cli_failure(str(cli_output or ""))
+                    if failure is not None:
+                        raise failure
+                model = _cli_model_not_supported(str(cli_output or ""))
+                if model:
+                    from .generation_error import provider_label_for_id
+                    provider = self.cli_backend.get_provider_name()
+                    label = provider_label_for_id(provider) or provider
+                    text = f"選んだモデル（{label} · {model}）は、いまのアカウントでは使えません。モデルの選択で別のモデルを選んでください。"
+                    self._emit_stream_event_sync(stream_callback, "stream_end", {
+                        "content": text, "status": "failed", "message": text,
+                        "error": "model_not_supported",
+                    })
+                    # edition:personal begin free-team
+                    if self.config.get("free_team.propagate_errors", False):
+                        raise RuntimeError(text)
+                    # edition:personal end free-team
+                    return text
                 safe_cli_output = self._sanitize_cli_session_error(
                     cli_output,
                     [
@@ -2257,6 +2214,16 @@ class CLILLMClient:
                     ],
                 )
                 logger.error(f"[CLILLMClient] CLI execution failed: {safe_cli_output}")
+                if current_frozen_transport() is not None and current_frozen_transport().chat:
+                    self._emit_stream_event_sync(stream_callback, "stream_end", {
+                        "status": "failed", "message": "CLI execution failed", "error": safe_cli_output,
+                    })
+                    raise CLIExecutionFailed(
+                        safe_cli_output or "CLI execution failed",
+                        provider=self.cli_backend.get_provider_name(),
+                        model=str(getattr(self.cli_backend, "_model", None) or getattr(self, "model_name", "") or ""),
+                        code=cli_failure_code(safe_cli_output),
+                    )
                 self._emit_stream_event_sync(
                     stream_callback,
                     "stream_end",
@@ -2267,8 +2234,10 @@ class CLILLMClient:
                         "error": safe_cli_output,
                     },
                 )
+                # edition:personal begin free-team
                 if self.config.get("free_team.propagate_errors", False):
                     raise RuntimeError(safe_cli_output or "CLI execution failed")
+                # edition:personal end free-team
                 return f"エラーが発生しました: {safe_cli_output}"
 
             # Reserved controller turns (notably AoiTalk Help) are a single
@@ -2379,6 +2348,10 @@ class CLILLMClient:
                     turn_result.final_output,
                     tool_call_records,
                 )
+                if not suppress_automatic_context:
+                    response = persona().finalize_response(
+                        self, response, stream_callback, user_input
+                    )
             if event_callback:
                 event_callback(
                     "agentic_review",
@@ -2431,6 +2404,7 @@ class CLILLMClient:
             self._save_to_memory(user_input, response)
 
             logger.info(f"[CLILLMClient] Response generated: {len(response)} chars")
+            native_generation_complete = True
             return response
         finally:
             self._observe_cli_stage("generation_return")
@@ -2439,7 +2413,19 @@ class CLILLMClient:
             no_progress_guard_scope.__exit__(None, None, None)
             if native_store is not None and native_lease is not None:
                 try:
-                    self._run_async_in_new_loop(native_store.release(native_lease))
+                    release = native_store.release
+                    can_save = False
+                    if native_generation_complete and native_usage_baseline is not None and hasattr(native_lease, "usage_baseline"):
+                        try:
+                            inspect.signature(release).bind(native_lease, usage_baseline=native_usage_baseline)
+                            can_save = True
+                        except (TypeError, ValueError):
+                            # Unknown or legacy signature: release without a receipt.
+                            pass
+                    if can_save:
+                        self._run_async_in_new_loop(release(native_lease, usage_baseline=native_usage_baseline))
+                    else:
+                        self._run_async_in_new_loop(release(native_lease))
                 except Exception:
                     logger.warning(
                         "[CLILLMClient] CLI native session lease release failed",
@@ -2582,56 +2568,12 @@ class CLILLMClient:
             value = DEFAULT_CLI_TOOL_RESULT_MAX_CHARS
         return max(1000, min(value, MAX_CLI_TOOL_RESULT_MAX_CHARS))
 
-    def _bound_agent_dialogue_workspace(self) -> AgentDialogueWorkspace | None:
-        """Return the request-scoped workspace, never a raw path payload."""
-
-        selected = getattr(self, "_agent_dialogue_workspace", None)
-        if selected is None:
-            selected = get_current_agent_dialogue_workspace()
-        if selected is not None and not isinstance(selected, AgentDialogueWorkspace):
-            raise AgentDialogueWorkspaceDenied(
-                "invalid Agent Dialogue workspace binding"
-            )
-        if selected is not None:
-            selected.assert_provider_entry()
-        return selected
-
     def _agent_cli_execution_cwd(self, user_input: str | None) -> Path:
-        """Resolve the CLI cwd while preserving ordinary Chat behaviour.
-
-        An Agent client is always request-scoped.  If its workspace lease was
-        not bound, stop before launching a provider instead of falling back to
-        the process cwd or a shared temp directory.  Legacy Character clients
-        continue through the existing static helper below.
-        """
-
-        if getattr(self, "_agent_native_phase_required", False):
-            from .cli_native_capabilities import _native_delegation_phase_proof
-            proof = _native_delegation_phase_proof(self)
-            if proof is None:
-                raise AgentDialogueWorkspaceDenied("native delegation proof is unavailable")
-            return Path(proof.workspace.working_directory).resolve()
-        if self._agent_prompt_active():
-            workspace = self._bound_agent_dialogue_workspace()
-            if workspace is None:
-                raise AgentDialogueWorkspaceDenied(
-                    "Agent Dialogue provider execution requires a session workspace"
-                )
-            return Path(workspace.working_directory)
+        """Use the active run scope for CLI execution."""
         return self._cli_execution_cwd(user_input)
 
     def _agent_cli_plain_text_cwd(self) -> Path:
-        """Resolve the isolated cwd for a tool-free Agent generation."""
-
-        if getattr(self, "_agent_native_phase_required", False):
-            raise AgentDialogueWorkspaceDenied("native delegation requires its native generation entry")
-        if self._agent_prompt_active():
-            workspace = self._bound_agent_dialogue_workspace()
-            if workspace is None:
-                raise AgentDialogueWorkspaceDenied(
-                    "Agent Dialogue plain-text execution requires a session workspace"
-                )
-            return Path(workspace.runtime_cache_directory)
+        """Use the active run scope for tool-free CLI execution."""
         return self._cli_plain_text_cwd()
 
     @staticmethod
@@ -2768,9 +2710,6 @@ class CLILLMClient:
         except (TypeError, ValueError):
             value = default
         value = max(1, min(value, MAX_CLI_TOOL_ROUND_LIMIT))
-        projected = dialogue_provider_tool_round_limit(self)
-        if projected is not None:
-            value = min(value, projected)
         return max(1, value)
 
     def _should_include_cli_project_context(self, user_input: str | None) -> bool:
@@ -2983,6 +2922,16 @@ class CLILLMClient:
                 loop.close()
             asyncio.set_event_loop(None)
 
+    def _get_current_scene_state(self) -> Optional[dict]:
+        """現在のセッションのシーン状態（衣装・状態タグ等）を取得する。"""
+        session_id = getattr(self, "current_session_id", None)
+        if not session_id:
+            return None
+        try:
+            return self._run_async_in_new_loop(persona().load_scene_state(session_id))
+        except Exception:
+            return None
+
     def _make_stream_event_callback(self, stream_callback: Any):
         if stream_callback is None:
             return None
@@ -3075,6 +3024,7 @@ class CLILLMClient:
                         role="assistant",
                         content=response,
                         metadata=assistant_metadata or None,
+                        message_id=getattr(self, "current_assistant_message_id", None),
                     )
                 else:
                     await self.memory_manager.add_message(
@@ -3113,7 +3063,6 @@ class CLILLMClient:
         try:
             from ..services.session_llm_generation import run_session_aware_generation
 
-            max_tokens = dialogue_provider_max_output_tokens(self, max_tokens)
 
             return await run_session_aware_generation(
                 self,
@@ -3139,7 +3088,17 @@ class CLILLMClient:
         max_tokens: Optional[int] = None,
         **kwargs,
     ) -> str:
+        # edition:personal begin free-team
+        from ..services import aoidots_chat
+
+        own_session = aoidots_chat.cli_route(self, image=kwargs.get("image_data"))
+        if own_session is not None:
+            return await aoidots_chat.run_cli_turn(self, own_session, user_input, stream_callback=kwargs.get("stream_callback"),
+                                                   steering_callback=kwargs.get("steering_callback"))
+        # edition:personal end free-team
         self._observe_cli_stage("worker_submit")
+        # worker thread から、返信後の画像生成をこのループへ投入できるようにする。
+        self._reply_event_loop = asyncio.get_running_loop()
         worker_token = _CLI_STAGE_WORKER_ACTIVE.set(True)
         try:
             def run_worker() -> str:
@@ -3162,36 +3121,11 @@ class CLILLMClient:
     ) -> str:
         return await self._generate_isolated_cli_async(prompt, system_prompt=system_prompt)
 
-    async def generate_native_delegation_phase_async(
+    async def _generate_isolated_cli_async(
         self, prompt: str, *, system_prompt: Optional[str] = None,
     ) -> str:
-        from .cli_native_capabilities import _native_delegation_phase_proof
-        if (not getattr(self, "_agent_native_phase_required", False)
-                or _native_delegation_phase_proof(self) is None):
-            raise AgentDialogueWorkspaceDenied("native delegation proof is unavailable")
-        return await self._generate_isolated_cli_async(prompt, system_prompt=system_prompt, native_phase=True)
-
-    async def _generate_isolated_cli_async(
-        self, prompt: str, *, system_prompt: Optional[str] = None, native_phase: bool = False,
-    ) -> str:
-        """Generate one tool-free CLI response without the chat/tool loop.
-
-        Docs clip planning expects a machine-readable JSON response.  Sending
-        that prompt through ``generate_response_async`` adds chat history,
-        tool contracts, and the follow-up tool loop, which can wrap or replace
-        the JSON.  This path still uses the normal tracked CLI invocation so
-        usage/snapshots are preserved, but it supplies only a strict system
-        instruction and never runs tool-call parsing.
-        """
-        system = system_prompt or ((
-            "Follow the user instruction using the issued read-only workspace. "
-            "Return only the requested JSON object without Markdown fences."
-        ) if native_phase else (
-            "You are a machine-readable AoiTalk workflow helper. Follow the "
-            "user instruction exactly. Do not call tools, do not add an "
-            "explanation or Markdown fences, and return only the requested "
-            "JSON object."
-        ))
+        """Run one tracked CLI request without chat history or tool parsing."""
+        system = system_prompt or "Follow the requested format in plain text."
         if bool(getattr(get_turn_context(), "suppress_automatic_context", False)):
             # Low-level plain/title helpers can be called directly during a
             # trusted Help turn.  Do not let a caller-supplied instruction (or
@@ -3220,6 +3154,19 @@ class CLILLMClient:
         prompt_text = str(prompt or "")
         provider_name = str(self.cli_backend.get_provider_name() or "").lower()
         is_codex = "codex" in provider_name
+        isolated_antigravity = (
+            "antigravity" in provider_name
+            and getattr(self.cli_backend, "supports_isolated_chat_lane", False) is True
+        )
+        config = getattr(self, "config", None)
+        desk_plain = config is not None and config.get("runtime.aoidots_desk_text_only", False) is True
+        desk_disable_tools = False
+        if desk_plain and not claude_windows_text_lane_for_client(self):
+            if getattr(self.cli_backend, "supports_isolated_chat_lane", False) is not True:
+                raise RuntimeError("Desk text-only invocation unavailable")
+            # Some backends always launch without tools. Others opt into their
+            # isolated lane through the per-invocation disable_native_tools flag.
+            desk_disable_tools = not self.cli_backend.supports_isolated_tool_free_invocation()
         finite_budget = budget is not None and budget.timeout_seconds is not None
 
         def remaining_timeout(
@@ -3293,7 +3240,7 @@ class CLILLMClient:
                 get_client_generation_policy(self)
             )
             try:
-                cwd = self._agent_cli_execution_cwd(None) if native_phase else self._agent_cli_plain_text_cwd()
+                cwd = self._agent_cli_plain_text_cwd()
                 kwargs: dict[str, Any] = {
                     "prompt": prompt_text,
                     "cwd": cwd,
@@ -3309,12 +3256,8 @@ class CLILLMClient:
                 if model_override is not _PLAIN_TEXT_MODEL_OVERRIDE_UNSET:
                     # Only CodexCLIBackend implements this optional keyword.
                     kwargs["model_override"] = model_override
-                    if model_override is None:
-                        # The account default is intentionally different from
-                        # the configured model; avoid recording a false model
-                        # name in the request snapshot/usage record.
-                        kwargs["_snapshot_model"] = "codex-default"
-                if is_codex and not native_phase:
+                    kwargs["_snapshot_model"] = model_override
+                if is_codex or isolated_antigravity or desk_disable_tools:
                     kwargs["disable_native_tools"] = True
                 return self._execute_prompt_tracked(**kwargs)
             finally:
@@ -3325,9 +3268,7 @@ class CLILLMClient:
             self._last_context_snapshots = []
             self._last_cli_usage = {}
             self._agent_run_usage = {}
-            if native_phase:
-                self._agent_native_usage_incomplete = False
-                self.cli_backend._native_phase_usage_incomplete = False
+            self._agent_native_usage_unknown = False
             timeout_supplier = lambda: remaining_timeout(deadline, provider_timeout)
             success, output = invoke(
                 timeout_supplier=timeout_supplier
@@ -3337,13 +3278,15 @@ class CLILLMClient:
             # An explicit Team/Agent target must retain its exact model. An
             # account-default retry would make the pinned route audit false.
             explicit_target = bool(config is not None and config.get("runtime.target_model", ""))
-            if not success and is_codex and not native_phase and not explicit_target and _is_codex_model_unavailable(output):
+            if (not success and is_codex and not explicit_target
+                    and getattr(self.cli_backend, "_model", None) != CODEX_DEFAULT_MODEL
+                    and _is_codex_model_unavailable(output)):
                 logger.warning(
                     "[CLILLMClient] Codex model is unavailable for the current "
-                    "account; retrying plain generation with the CLI default"
+                    "account; retrying plain generation with %s", CODEX_DEFAULT_MODEL
                 )
                 success, output = invoke(
-                    None,
+                    CODEX_DEFAULT_MODEL,
                     timeout_supplier=timeout_supplier,
                 )
                 checkpoint_budget()
@@ -3532,6 +3475,7 @@ class CLILLMClient:
                 include_mcp_info=False,
                 include_static_tool_reference=False,
                 available_tool_names=self._cli_tool_registry().get_names(),
+                scene_state=self._get_current_scene_state(),
                 # Help is grounded only by the server-verified Guide. Do not
                 # read or inject mutable per-user custom instructions here.
                 custom_instructions=(
@@ -3541,6 +3485,16 @@ class CLILLMClient:
                 ),
             )
             parts.append(instructions)
+
+        if not suppress_automatic_context:
+            parts.append(
+                "External native CLI commands that use shared CPU or adb devices must run "
+                "through `python scripts/shared_resources.py run cpu:local -- <command>` "
+                "or `python scripts/shared_resources.py run device:<serial> -- adb -s <serial> ...` "
+                "with the appropriate resource and "
+                "the complete command; the wrapper owns acquisition until the process exits. "
+                "Do not rely on a separate manual release to guarantee completion."
+            )
 
         context_bundle = self._context_bundle_for_turn()
         context_builder_block = (
@@ -3589,7 +3543,7 @@ class CLILLMClient:
             )
         )
         if tool_prompt:
-            parts.append(f"\n利用可能なツール:\n{tool_prompt}")
+            parts.append(f"\n{tool_prompt}")
 
         # Final response instruction for the current user utterance.
         parts.append(
@@ -3597,7 +3551,7 @@ class CLILLMClient:
             + (
                 "以下のユーザー発話に、このAgentRevisionの職務と運用指示に従って直接答えてください。"
                 if agent_turn
-                else "以下のユーザー発話に、キャラクターとして直接答えてください。"
+                else f"以下のユーザー発話に、{persona().noun}として直接答えてください。"
             )
         )
 
@@ -3632,6 +3586,8 @@ class CLILLMClient:
         )
 
     def _current_native_duplicate_tool_names(self):
+        if claude_windows_text_lane_for_client(self):
+            return frozenset()
         disabled = self._disabled_native_features()
         if "filesystem" in disabled or self._native_feature_gate_args(disabled) is None:
             # A tool-free fallback cannot own native primitives. Keep enabled
@@ -3682,7 +3638,7 @@ class CLILLMClient:
         final_reminder = (
             "AgentRevisionの職務・運用指示と現在の権限範囲を維持してください。"
             if self._agent_prompt_active()
-            else f"キャラクターとしての応答を維持してください: {self.character_name}"
+            else f"{persona().noun}としての応答を維持してください: {self.character_name}"
         )
         parts.extend([
             "ツール結果を受け取った後は、まず元のユーザー要求がすでに満たされたかを判定してください。",
@@ -3764,3 +3720,4 @@ class CLILLMClient:
         if suppress_automatic_context:
             return []
         return filter_tools_for_client(self, self._tool_registry.get_names())
+

@@ -30,6 +30,10 @@ class DynamicRegistryRule:
     relative_package: str | None = None
     plain_values_are_relative: bool = False
     fixed_modules: tuple[str, ...] = ()
+    # The call only loads ``f"{__name__}.{name}"``, where the names come from
+    # listing the package's own directory. A removed subpackage is never listed,
+    # so there is no candidate that could be missing from the artifact.
+    own_subpackages: bool = False
 
 
 # Non-literal imports are rejected unless the exact call scope has a registry
@@ -47,6 +51,7 @@ DYNAMIC_IMPORT_REGISTRIES = {
         variable="_LAZY_IMPORTS", value_part="tuple_first", relative_package="src.bot"
     ),
     ("src.mcp_server_entry", "main"): DynamicRegistryRule(variable="SERVER_MODULES"),
+    ("src.feature_modules", "modules"): DynamicRegistryRule(own_subpackages=True),
     (
         "src.audio.manager",
         "SpeechRecognitionManager._load_engine_class",
@@ -58,9 +63,15 @@ DYNAMIC_IMPORT_REGISTRIES = {
     ("src.memory", "__getattr__"): DynamicRegistryRule(
         variable="_EXPORTS", value_part="tuple_first", relative_package="src.memory"
     ),
+    ("src.llm", "__getattr__"): DynamicRegistryRule(
+        variable="_EXPORTS", value_part="tuple_first", relative_package="src.llm"
+    ),
     ("src.tts", "__getattr__"): DynamicRegistryRule(
         variable="_LAZY_IMPORTS", value_part="tuple_first", relative_package="src.tts"
     ),
+    ("src.special_routes", "current"): DynamicRegistryRule(own_subpackages=True),
+    ("src.persona_slot", "_discover"): DynamicRegistryRule(own_subpackages=True),
+    ("src.services.model_lab.suites", "registry"): DynamicRegistryRule(own_subpackages=True),
     ("src.tools.file_explorer", "__getattr__"): DynamicRegistryRule(
         fixed_modules=("src.tools.file_explorer.file_explorer_tools",)
     ),
@@ -93,6 +104,11 @@ class ModuleIndex:
         return self.modules | self.package_initializers | self.namespace_prefixes
 
     def canonicalize_absolute(self, name: str) -> str | None:
+        # This runtime dependency is installed in the checkout root. “scripts”
+        # also exists under src/, so simply prefixing it would validate a
+        # different module from the one the service actually imports.
+        if name == "scripts.build_native_runtime":
+            return name
         if name == "src" or name.startswith("src."):
             return name
         first, separator, remainder = name.partition(".")
@@ -179,6 +195,25 @@ def _scan_python_files(root: Path, role: str) -> ScanResult:
         detail = "must be a regular directory (not a symlink/reparse point)"
         result.errors.add(CheckError("src", 1, f"{role} src {detail}"))
         result.valid = False
+        return result
+
+    # Only index the extra entrypoint that src/ imports. Missing root
+    # modules are reported at each importer by contains_required().
+    scripts = root / "scripts"
+    loader = scripts / "build_native_runtime.py"
+    try:
+        link, is_dir = _lstat_kind(scripts)
+        if link or not is_dir:
+            raise ValueError("scripts must be a regular directory")
+        link, _ = _lstat_kind(loader)
+        if link or not stat.S_ISREG(loader.lstat().st_mode):
+            raise ValueError("runtime loader must be a regular file")
+        result.files.append(loader)
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError) as error:
+        result.valid = False
+        result.errors.add(CheckError(_path_label(root, loader), 1, f"{role} {error}"))
         return result
 
     def on_walk_error(error: OSError) -> None:
@@ -294,7 +329,7 @@ def build_module_index(root: Path, files: Iterable[Path]) -> ModuleIndex:
         else:
             modules.add(module)
         parts = module.split(".")
-        if len(parts) > 1:
+        if parts[0] == "src" and len(parts) > 1:
             top_level_names.add(parts[1])
         for end in range(1, len(parts)):
             prefixes.add(".".join(parts[:end]))
@@ -1121,6 +1156,21 @@ def _strings_from_registry_value(node: ast.AST, value_part: str) -> set[str] | N
     return candidates
 
 
+def _is_own_submodule_name(node: ast.AST) -> bool:
+    """``f"{__name__}.{name}"`` の形か。"""
+    if not isinstance(node, ast.JoinedStr) or len(node.values) != 3:
+        return False
+    package, separator, child = node.values
+    return (
+        isinstance(package, ast.FormattedValue)
+        and isinstance(package.value, ast.Name)
+        and package.value.id == "__name__"
+        and isinstance(separator, ast.Constant)
+        and separator.value == "."
+        and isinstance(child, ast.FormattedValue)
+    )
+
+
 def _registry_candidates(
     module: str,
     qualname: str,
@@ -1151,6 +1201,8 @@ def _registry_candidates(
         if _static_module_expression(argument, module) not in rule.fixed_modules:
             return None
         candidates = set(rule.fixed_modules)
+    elif rule.own_subpackages:
+        return set() if _is_own_submodule_name(argument) else None
     else:
         return None
     resolved: set[str] = set()

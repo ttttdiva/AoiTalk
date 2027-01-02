@@ -11,6 +11,7 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Any
 
+from .model_context_registry import registered_context_window_tokens
 from .openai_model_context_registry import openai_model_context_window_tokens
 
 logger = logging.getLogger(__name__)
@@ -57,7 +58,70 @@ class ContextBudget:
     suppress_parent_tools_after_tool_hints: bool
 
 
+def gemini_pool_limits(config: Any, model: str) -> tuple[int | None, int | None]:
+    """Named pools pin a single row; the built-in caps and that row both apply."""
+    # edition:personal begin free-team
+    from .gemini_free_models import BY_MODEL
+    from ..services.free_team_service import free_team_profile
+    from ..memory import database
+    from ..memory.models.free_team import FreeTeamCandidateModel
+
+    spec = BY_MODEL.get(model)
+    if not spec:
+        return None, None
+    rows = [
+        free_team_profile()["candidates"][spec.candidate_id],
+    ]
+    manager = database._db_manager
+    if manager is not None and (manager.is_initialized() or manager._existing_only):
+        with manager.get_sync_session() as session:
+            row = session.get(FreeTeamCandidateModel, spec.candidate_id)
+            if row and row.provider == "gemini" and row.model == model:
+                rows.append({"max_input_tokens": row.max_input_tokens, "max_output_tokens": row.max_output_tokens})
+
+    def cap(key):
+        return min((n for row in rows if (n := _parse_int(row.get(key)))), default=None)
+
+    return cap("max_input_tokens"), cap("max_output_tokens")
+    # edition:personal end free-team
+    return None, None
+
+
 def resolve_context_budget(
+    *, config: Any, provider_key: str, base_url: str, model_name: str | None,
+    api_key: str | None = None, requested_max_tokens: int | None = None,
+    override_context_window_tokens: int | None = None, response_tokens_override: int | None = None,
+    pool_limits: tuple[int | None, int | None] | None = None,
+) -> ContextBudget:
+    model = str(model_name or "").removeprefix("models/")
+    caps = []
+    if provider_key == "routing-profile":
+        from .gemini_free_models import BY_MODEL
+        if model in BY_MODEL:
+            pool_cap, _ = pool_limits or gemini_pool_limits(config, model)
+            if pool_cap:
+                caps.append((pool_cap, "free-pool-candidate"))
+            if configured := _configured_context_window_tokens(config, provider_key):
+                caps.append((configured, "config"))
+            provider_key, model_name = "gemini", model
+    if override_context_window_tokens:
+        caps.append((override_context_window_tokens, "adaptive-overflow"))
+    if explicit := _configured_context_window_tokens(config, provider_key):
+        caps.append((explicit, "config"))
+    budget = _model_budget(config=config, provider_key=provider_key, base_url=base_url,
+                           model_name=model_name, api_key=api_key, requested_max_tokens=requested_max_tokens,
+                           response_tokens_override=response_tokens_override)
+    if not caps:
+        return budget
+    if budget.source not in {"fallback", "provider-default"}:
+        caps.append((budget.context_window_tokens, budget.source))
+    window, source = min(caps, key=lambda item: item[0])
+    return build_context_budget(context_window_tokens=window, source=source, config=config,
+                                provider_key=provider_key, requested_max_tokens=requested_max_tokens,
+                                response_tokens_override=response_tokens_override)
+
+
+def _model_budget(
     *,
     config: Any,
     provider_key: str,
@@ -65,33 +129,9 @@ def resolve_context_budget(
     model_name: str | None,
     api_key: str | None = None,
     requested_max_tokens: int | None = None,
-    override_context_window_tokens: int | None = None,
     response_tokens_override: int | None = None,
 ) -> ContextBudget:
     """Resolve the active context window and convert it to character budgets."""
-    if override_context_window_tokens:
-        return build_context_budget(
-            context_window_tokens=_bounded_context_tokens(
-                override_context_window_tokens
-            ),
-            source="adaptive-overflow",
-            config=config,
-            provider_key=provider_key,
-            requested_max_tokens=requested_max_tokens,
-            response_tokens_override=response_tokens_override,
-        )
-
-    explicit = _configured_context_window_tokens(config, provider_key)
-    if explicit:
-        return build_context_budget(
-            context_window_tokens=explicit,
-            source="config",
-            config=config,
-            provider_key=provider_key,
-            requested_max_tokens=requested_max_tokens,
-            response_tokens_override=response_tokens_override,
-        )
-
     managed_context = _managed_llama_cpp_context_window_tokens(
         config=config,
         provider_key=provider_key,
@@ -100,6 +140,20 @@ def resolve_context_budget(
     if managed_context:
         return build_context_budget(
             context_window_tokens=managed_context,
+            source="config",
+            config=config,
+            provider_key=provider_key,
+            requested_max_tokens=requested_max_tokens,
+            response_tokens_override=response_tokens_override,
+        )
+
+    basalt_context = _managed_basalt_context_window_tokens(
+        provider_key=provider_key,
+        model_name=model_name,
+    )
+    if basalt_context:
+        return build_context_budget(
+            context_window_tokens=basalt_context,
             source="config",
             config=config,
             provider_key=provider_key,
@@ -137,7 +191,77 @@ def resolve_context_budget(
                 response_tokens_override=response_tokens_override,
             )
 
-    if _probe_enabled(config, provider_key):
+    if provider_key == "gemini":
+        from .gemini_model_contract import GEMINI_INPUT_TOKEN_LIMITS
+
+        official = GEMINI_INPUT_TOKEN_LIMITS.get(str(model_name or "").removeprefix("models/"))
+        if official:
+            return build_context_budget(
+                context_window_tokens=official,
+                source="official-registry",
+                config=config,
+                provider_key=provider_key,
+                requested_max_tokens=requested_max_tokens,
+                response_tokens_override=response_tokens_override,
+            )
+
+    if provider_key == "openrouter":
+        catalog_window = _openrouter_catalog_context_window(config, base_url, model_name)
+        if catalog_window:
+            return build_context_budget(
+                context_window_tokens=catalog_window,
+                source="provider-catalog",
+                config=config,
+                provider_key=provider_key,
+                requested_max_tokens=requested_max_tokens,
+                response_tokens_override=response_tokens_override,
+            )
+
+    # edition:personal begin free-team
+    # The free-cloud allowlist already records exact model context limits.
+    # Do not replace known provider capacities with the generic 32k fallback.
+    from .provider_extensions import provider_spec
+    free_provider = provider_spec(provider_key)
+    free_model = next((item for item in free_provider.models if item.id == model_name), None) if free_provider else None
+    if free_model is not None:
+        return build_context_budget(
+            context_window_tokens=free_model.context, source="free-cloud-catalog",
+            config=config, provider_key=provider_key, requested_max_tokens=requested_max_tokens,
+            response_tokens_override=response_tokens_override,
+        )
+    # edition:personal end free-team
+
+    # Exact provider + endpoint + model entries only (see model_context_registry).
+    # A relay or proxy endpoint never inherits the vendor's value; it stays
+    # unknown and reaches the observed-limit path through the fallback source.
+    registered = registered_context_window_tokens(
+        provider_key, model_name,
+        base_url or _config_get(config, f"{provider_key}.base_url"),
+    )
+    if registered:
+        return build_context_budget(
+            context_window_tokens=registered, source="official-registry",
+            config=config, provider_key=provider_key, requested_max_tokens=requested_max_tokens,
+            response_tokens_override=response_tokens_override,
+        )
+
+    if model_name and provider_key not in {"routing-profile", "openai_compatible_local", "sglang"}:
+        from src.services.llm_model_catalog import STATIC_MODEL_CATALOG, cached_provider_models, load_model_catalog_cache
+
+        items = STATIC_MODEL_CATALOG.get(provider_key, []) if provider_key != "openrouter" else []
+        if provider_key != "openrouter" and (not base_url or base_url == _config_get(config, f"{provider_key}.base_url")):
+            items = [*cached_provider_models(provider_key, load_model_catalog_cache()), *items]
+        for item in items:
+            if item.get("id") == model_name:
+                limit = _parse_int(item.get("context_window_tokens")) or _parse_int(item.get("context_length"))
+                if limit:
+                    return build_context_budget(
+                        context_window_tokens=limit, source="provider-catalog", config=config,
+                        provider_key=provider_key, requested_max_tokens=requested_max_tokens,
+                        response_tokens_override=response_tokens_override,
+                    )
+
+    if _probe_enabled(config, provider_key) and base_url:
         probed_tokens, probed_source = _probe_context_window_tokens(
             base_url=base_url,
             model_name=model_name,
@@ -212,14 +336,14 @@ def build_context_budget(
     )
 
 
-TOOL_GENERATION_ALLOWANCE_TOKENS = 4096
+TOOL_GENERATION_ALLOWANCE_TOKENS = 16384
 
 
 def completion_allowance_tokens(
     budget: ContextBudget,
     prompt_tokens: int,
     *,
-    ceiling: int = TOOL_GENERATION_ALLOWANCE_TOKENS,
+    ceiling: int | None = None,
 ) -> int:
     """Completion tokens that fit after the actual prompt, bounded by ``ceiling``.
 
@@ -231,6 +355,13 @@ def completion_allowance_tokens(
     """
     safety_tokens = max(384, int(budget.context_window_tokens * 0.06))
     available = budget.context_window_tokens - safety_tokens - max(0, prompt_tokens)
+    if ceiling is None:
+        # Scale with the window: 4096 at 32k, up to 16384 on a 262k local
+        # model, instead of one fixed cap for every context size.
+        ceiling = min(
+            TOOL_GENERATION_ALLOWANCE_TOKENS,
+            max(4096, budget.context_window_tokens // 8),
+        )
     return max(0, min(ceiling, available))
 
 
@@ -271,6 +402,7 @@ def extract_context_window_tokens(
                 found = _find_context_field(model_payload)
                 if found:
                     return found
+            return None
         return _find_context_field(payload)
     if isinstance(payload, list):
         model_payload = _matching_model_payload(payload, model_name)
@@ -278,6 +410,22 @@ def extract_context_window_tokens(
             found = _find_context_field(model_payload)
             if found:
                 return found
+    return None
+
+
+def _openrouter_catalog_context_window(config: Any, base_url: str, model_name: str | None) -> int | None:
+    """Use the public catalog for the exact routed ID at the official endpoint."""
+    endpoint = (base_url or _config_get(config, "openrouter.base_url")
+                or _config_get(config, "openrouter_base_url") or os.getenv("OPENROUTER_BASE_URL")
+                or "https://openrouter.ai/api/v1")
+    if not model_name or str(endpoint).rstrip("/") != "https://openrouter.ai/api/v1":
+        return None
+
+    from src.services.llm_model_catalog import cached_provider_models, load_model_catalog_cache
+
+    for item in cached_provider_models("openrouter", load_model_catalog_cache()):
+        if item.get("id") == model_name:
+            return _parse_int(item.get("context_window_tokens")) or _parse_int(item.get("context_length"))
     return None
 
 
@@ -394,6 +542,33 @@ def _managed_llama_cpp_context_window_tokens(
     return _bounded_context_tokens(profile_default)
 
 
+def _managed_basalt_context_window_tokens(
+    *,
+    provider_key: str,
+    model_name: str | None,
+) -> int | None:
+    """Use the pinned Basalt pack context instead of probing a loading server.
+
+    Basalt packs are AoiTalk-managed loopback endpoints with a fixed
+    ``context_length`` in the pack definition.  Probing ``/props`` while the
+    model is still loading used to fall back to 8192 and silently shrink the
+    tool catalog for that turn (and, via the negative probe cache, the next
+    minute of turns).
+    """
+    if provider_key != "openai_compatible_local":
+        return None
+    selected_model = str(model_name or "").strip()
+    if not selected_model:
+        return None
+    from .basalt_profile import BASALT_PACKS, basalt_pack_key
+
+    key = basalt_pack_key(selected_model)
+    if key is None:
+        return None
+    context_length = _parse_int(BASALT_PACKS[key].get("context_length"))
+    return _bounded_context_tokens(context_length) if context_length else None
+
+
 def _managed_strata_context_window_tokens(
     *,
     config: Any,
@@ -416,13 +591,21 @@ def _managed_strata_context_window_tokens(
         strata_model_profile,
     )
 
-    if strata_model_profile(selected_model) is None:
+    profile = strata_model_profile(selected_model)
+    if profile is None:
         return None
     if managed_local_runtime_for_model(config, selected_model) != "strata":
         return None
-    raw = _config_get(config, "openai_compatible_local.strata", {})
+    config_key = "openai_compatible_local.strata"
+    default_context = 32768
+    if profile.get("offline_prepare"):
+        from src.services.strata_runtime import strata_config_key
+
+        config_key = strata_config_key(selected_model)
+        default_context = profile["default_context_size"]
+    raw = _config_get(config, config_key, {})
     configured = _parse_int(raw.get("context_size")) if isinstance(raw, dict) else None
-    return _bounded_context_tokens(configured or 32768)
+    return _bounded_context_tokens(configured or default_context)
 
 
 def _llama_cpp_auto_start_enabled(settings: dict[str, Any]) -> bool:
@@ -478,7 +661,9 @@ def _probe_context_window_tokens(
             _PROBE_CACHE[cache_key] = (now, result[0], result[1])
             return result
 
-    _PROBE_CACHE[cache_key] = (now, None, "server:unavailable")
+    # A loading local server must not pin the 8192 fallback for a minute:
+    # cache failures only briefly so the next turn re-probes.
+    _PROBE_CACHE[cache_key] = (now - PROBE_CACHE_TTL_SECONDS + 2.0, None, "server:unavailable")
     return None, "server:unavailable"
 
 
@@ -525,7 +710,11 @@ def _response_tokens(
         _config_get(config, f"{provider_key}.context_budget.response_reserve_tokens")
     )
     requested = _parse_int(requested_max_tokens)
-    raw = requested or configured or DEFAULT_RESPONSE_TOKENS
+    # The reserve is a prompt-planning value, not a reason to cap a
+    # 262k-context local model at 1024 output tokens.  Scale the floor with
+    # the window so tool-result listings can actually be written out.
+    window_floor = min(8192, max(DEFAULT_RESPONSE_TOKENS, context_window_tokens // 16))
+    raw = requested or max(configured or 0, window_floor)
     scoped_upper = _parse_int(response_tokens_override)
     upper = max(
         256,
@@ -575,7 +764,7 @@ def _matching_model_payload(items: list[Any], model_name: str | None) -> Any | N
         candidate = str(item.get("id") or item.get("name") or item.get("model") or "")
         if candidate.casefold() == normalized:
             return item
-    return items[0] if items else None
+    return None
 
 
 def _find_context_field(value: Any) -> int | None:

@@ -14,6 +14,7 @@ import type { ExternalModelPromptResponseInput } from "@/components/chat/chat-pe
 import { isWebSocketMessageForSession } from "@/lib/chat-websocket-events";
 import { chatAttachmentError } from "@/lib/chat-attachment-validation";
 import { buildWebSocketUrl } from "@/lib/websocket-url";
+import { WebSocketResumeTracker } from "@/lib/websocket-resume";
 import { toast } from "sonner";
 
 type WSMessage = {
@@ -313,6 +314,8 @@ export function useWebSocket(
   generationAgentRunId: string | null = null,
   expectedAgentId: string | null = null,
   contextProjectHintId: string | null | undefined = undefined,
+  collectMessages = false,
+  onResyncRequested?: (sessionId: string) => void,
 ) {
   const wsRef = useRef<WebSocket | null>(null);
   const sessionIdRef = useRef<string | null>(sessionId);
@@ -324,7 +327,36 @@ export function useWebSocket(
   const [connectionGeneration, setConnectionGeneration] = useState(0);
   const [isConnected, setIsConnected] = useState(false);
   const [lastMessage, setLastMessage] = useState<WSMessage | null>(null);
-  const streamBufferRef = useRef("");
+  const [pendingMessages, setPendingMessages] = useState<WSMessage[]>([]);
+  const resumeTrackerRef = useRef(new WebSocketResumeTracker());
+  const [resumeReady, setResumeReady] = useState(false);
+  const [resyncRevision, setResyncRevision] = useState(0);
+  const resyncRevisionRef = useRef(0);
+  const [lastEventAt, setLastEventAt] = useState<number | null>(null);
+  const requestResync = useCallback(() => {
+    if (sessionIdRef.current) onResyncRequested?.(sessionIdRef.current);
+    resyncRevisionRef.current += 1;
+    setResyncRevision(resyncRevisionRef.current);
+  }, [onResyncRequested]);
+  const completeResync = useCallback((revision: number) => {
+    if (revision !== resyncRevisionRef.current) return;
+    resumeTrackerRef.current.completeResync();
+    if (wsRef.current?.readyState === WebSocket.OPEN) setResumeReady(true);
+  }, []);
+  const acknowledgeMessages = useCallback((processed: WSMessage[]) => {
+    if (!processed.length) return;
+    for (const message of processed) {
+      if (message.__connection_session_id === sessionIdRef.current &&
+          message.__connection_generation === connectionGenerationRef.current &&
+          typeof message.stream_epoch === "string" && typeof message.session_seq === "number") {
+        resumeTrackerRef.current.acknowledge(message.stream_epoch, message.session_seq);
+      }
+    }
+    const done = new Set(processed);
+    setPendingMessages((pending) => pending.filter((message) => !done.has(message)));
+  }, []);
+  // Retries must send the identical attachment paths as the first frame.
+  const sentPayloadsRef = useRef(new Map<string, string>());
 
   useEffect(() => {
     contextProjectHintIdRef.current = contextProjectHintId;
@@ -332,20 +364,25 @@ export function useWebSocket(
 
   useEffect(() => {
     const currentSessionId = sessionId;
-    const currentConnectionGeneration = connectionGenerationRef.current + 1;
+    let currentConnectionGeneration = connectionGenerationRef.current + 1;
     connectionGenerationRef.current = currentConnectionGeneration;
     setConnectionGeneration(currentConnectionGeneration);
     let resetCancelled = false;
 
     sessionIdRef.current = currentSessionId;
-    streamBufferRef.current = "";
+    resyncRevisionRef.current += 1;
+    resumeTrackerRef.current = new WebSocketResumeTracker();
 
     // セッション切替直後に旧接続の onclose が新接続の状態を上書きしないよう、
     // 現在の session ref を確認してから表示状態をリセットする。
     queueMicrotask(() => {
       if (resetCancelled || sessionIdRef.current !== currentSessionId) return;
       setLastMessage(null);
+      setPendingMessages([]);
       setIsConnected(false);
+      setResumeReady(false);
+      setLastEventAt(null);
+      setResyncRevision(0);
     });
 
     if (!sessionId) {
@@ -354,7 +391,6 @@ export function useWebSocket(
       };
     }
 
-    const wsUrl = buildWebSocketUrl(sessionId);
     let cancelled = false;
     let reconnectAttempt = 0;
 
@@ -368,7 +404,7 @@ export function useWebSocket(
     const connect = () => {
       if (cancelled) return;
 
-      const ws = new WebSocket(wsUrl);
+      const ws = new WebSocket(buildWebSocketUrl(sessionId, resumeTrackerRef.current.getResume()));
       wsRef.current = ws;
 
       ws.onopen = () => {
@@ -379,6 +415,14 @@ export function useWebSocket(
       ws.onclose = () => {
         if (cancelled || wsRef.current !== ws) return;
         setIsConnected(false);
+        setResumeReady(false);
+        // A queued but not applied delivery must be replayed. Fence the old
+        // queue before resetting the delivery position to the applied cursor.
+        currentConnectionGeneration = ++connectionGenerationRef.current;
+        setConnectionGeneration(currentConnectionGeneration);
+        resumeTrackerRef.current.disconnect();
+        setPendingMessages([]);
+        setLastMessage(null);
         if (!cancelled) {
           const delay = Math.min(1000 * 2 ** reconnectAttempt, 5000);
           reconnectAttempt += 1;
@@ -400,17 +444,34 @@ export function useWebSocket(
           ) {
             return;
           }
-          setLastMessage({
+          if (data.type === "stream_resume") {
+            if (typeof data.stream_epoch !== "string" || typeof data.session_seq !== "number" ||
+                typeof data.status !== "string" || typeof data.replayed !== "number") return;
+            const result = resumeTrackerRef.current.resume(data.stream_epoch, data.session_seq, data.status);
+            if (result === "reset") {
+              requestResync();
+            }
+            setResumeReady(result === "ready");
+            setLastEventAt(Date.now());
+            return;
+          }
+          if (typeof data.stream_epoch === "string" && typeof data.session_seq === "number") {
+            const result = resumeTrackerRef.current.receive(data.stream_epoch, data.session_seq);
+            if (result === "gap" || result === "epoch") {
+              requestResync();
+            }
+            if (!resumeTrackerRef.current.isReplaying() && !resumeTrackerRef.current.isResyncPending()) setResumeReady(true);
+            if (result === "duplicate") return;
+            if (!collectMessages) resumeTrackerRef.current.acknowledge(data.stream_epoch, data.session_seq);
+          }
+          setLastEventAt(Date.now());
+          const received = {
             ...data,
             __connection_generation: currentConnectionGeneration,
             __connection_session_id: currentSessionId ?? undefined,
-          });
-          if (data.type === "stream_start") {
-            streamBufferRef.current = "";
-          }
-          if (data.type === "stream_token") {
-            streamBufferRef.current += data.content || "";
-          }
+          };
+          setLastMessage(received);
+          if (collectMessages) setPendingMessages((pending) => [...pending, received]);
         } catch {
           /* JSON以外のメッセージは無視 */
         }
@@ -424,14 +485,25 @@ export function useWebSocket(
 
     connect();
 
+    const reconnectNow = () => {
+      if (document.visibilityState === "hidden" || cancelled ||
+          wsRef.current?.readyState === WebSocket.OPEN || wsRef.current?.readyState === WebSocket.CONNECTING) return;
+      clearReconnectTimer();
+      connect();
+    };
+    document.addEventListener("visibilitychange", reconnectNow);
+    window.addEventListener("online", reconnectNow);
+
     return () => {
       resetCancelled = true;
       cancelled = true;
+      document.removeEventListener("visibilitychange", reconnectNow);
+      window.removeEventListener("online", reconnectNow);
       clearReconnectTimer();
       wsRef.current?.close();
       wsRef.current = null;
     };
-  }, [sessionId]);
+  }, [sessionId, collectMessages, requestResync]);
 
   const sendMessage = useCallback(
     (
@@ -450,9 +522,20 @@ export function useWebSocket(
       toolsRequired?: boolean,
       appContext?: { appId: string; targetId: string } | null,
       signal?: AbortSignal,
+      jobQuestionReply?: { job_id: string; step_id?: string | null } | null,
     ) => {
       const ws = wsRef.current;
       if (signal?.aborted || ws?.readyState !== WebSocket.OPEN) return Promise.resolve(false);
+      const payloadKey = clientMessageId ? `${targetSessionId ?? sessionIdRef.current ?? ""}\u0000${clientMessageId}` : null;
+      const cachedPayload = payloadKey ? sentPayloadsRef.current.get(payloadKey) : undefined;
+      if (cachedPayload) {
+        try {
+          ws.send(cachedPayload);
+          return Promise.resolve(true);
+        } catch (error) {
+          return Promise.reject(error);
+        }
+      }
       const attachmentError = chatAttachmentError(files ?? []);
       if (attachmentError) {
         toast.error(attachmentError);
@@ -526,11 +609,23 @@ export function useWebSocket(
         if (responseModel) {
           data.response_model = responseModel;
         }
+        // Only an explicit "この質問に回答" send answers a Job question.
+        if (jobQuestionReply?.job_id) {
+          data.job_question_reply = jobQuestionReply;
+        }
 
+        const serialized = JSON.stringify({ type: "user_message", data });
+        if (payloadKey) {
+          sentPayloadsRef.current.set(payloadKey, serialized);
+          if (sentPayloadsRef.current.size > 100) {
+            const oldest = sentPayloadsRef.current.keys().next().value;
+            if (oldest) sentPayloadsRef.current.delete(oldest);
+          }
+        }
         if (controller.signal.aborted || wsRef.current !== ws || ws.readyState !== WebSocket.OPEN) {
           return false;
         }
-        ws.send(JSON.stringify({ type: "user_message", data }));
+        ws.send(serialized);
         return true;
       };
 
@@ -742,7 +837,8 @@ export function useWebSocket(
   return {
     isConnected,
     lastMessage,
-    streamBuffer: streamBufferRef,
+    pendingMessages,
+    acknowledgeMessages,
     sendMessage,
     sendPermissionResponse,
     sendExternalModelPromptResponse,
@@ -750,5 +846,10 @@ export function useWebSocket(
     stopGeneration,
     sendSteering,
     connectionGeneration,
+    resumeReady,
+    resyncRevision,
+    completeResync,
+    requestResync,
+    lastEventAt,
   };
 }

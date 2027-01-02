@@ -1,0 +1,36 @@
+/* 人を選んで会話を作る画面と参加者の画面。幅を固定し、長い名前は折り返して横スクロールを出さない。 */
+.dialog { width: min(30rem, 94vw); overflow-x: hidden; }
+.header { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 12px; }
+.header h2 { margin: 0; }
+.form { display: grid; gap: 12px; grid-template-columns: minmax(0, 1fr); }
+.picker { display: grid; gap: 8px; grid-template-columns: minmax(0, 1fr); }
+.picker input[type="search"] { width: 100%; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.chips button { max-width: 100%; overflow-wrap: anywhere; }
+.users {
+  display: grid;
+  gap: 2px;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  min-height: 9rem;
+  max-height: 32dvh;
+  margin: 0;
+  padding: 4px;
+  overflow-y: auto;
+  list-style: none;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+/* ダイアログの label は縦並びの grid になるため、利用者の行は横並びに戻す。 */
+.dialog label.user { display: flex; align-items: center; gap: 10px; padding: 6px 8px; border-radius: var(--radius); cursor: pointer; }
+.dialog label.user:hover { background: var(--muted); }
+.dialog label.user:has(input:disabled) { cursor: default; color: var(--muted-foreground); }
+.member { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 10px; padding: 8px; }
+.names { display: grid; min-width: 0; overflow-wrap: anywhere; }
+.names small { color: var(--muted-foreground); font-size: var(--text-support); }
+.tags { display: flex; gap: 6px; color: var(--muted-foreground); font-size: var(--text-support); }
+.dialog label.field, .field { display: grid; gap: 6px; grid-template-columns: minmax(0, 1fr); }
+.note { margin: 0; color: var(--muted-foreground); font-size: var(--text-support); }
+.users .note { padding: 8px; }
+.actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.leave { margin-right: auto; color: var(--destructive); }

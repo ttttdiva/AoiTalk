@@ -6,8 +6,10 @@
 # 使用方法:
 #   fail-closed確認: docker compose up -d --build --wait
 #   正式起動:      docker compose -f docker-compose.yml -f docker-compose.sglang.yml --profile sglang up -d --build --wait
+# edition:personal begin voice
 #   VOICEVOX付き:  docker compose --profile voicevox up -d
 #   全サービス:    docker compose --profile voicevox --profile aivisspeech up -d
+# edition:personal end voice
 #   停止:          docker compose down
 #   ログ表示:      docker compose logs -f aoitalk
 #
@@ -38,7 +40,9 @@ services:
       - moonshot_api_key
       - gemini_api_key
       - xai_api_key
+      # edition:personal begin voice
       - nijivoice_api_key
+      # edition:personal end voice
       - openweather_api_key
       - webex_client_secret
       - webex_state_secret
@@ -48,7 +52,15 @@ services:
       # Enterprise/Dockerの責任境界。外部公開はcaddyサービスだけが担当する。
       - AIVTUBER_ENV=enterprise
       - AOITALK_PROFILE=enterprise
-      - AOITALK_DOCKER=true
+      - AOITALK_DOCKER=1
+      - AOITALK_PUBLIC_HOST=${AOITALK_PUBLIC_HOST:-${AOITALK_CADDY_SITE_ADDRESS:-localhost}}
+      - AOITALK_HTTPS_PORT=${AOITALK_HTTPS_PORT:-443}
+      - AOITALK_BOOTSTRAP_HTTPS_PORT=${AOITALK_BOOTSTRAP_HTTPS_PORT:-8443}
+      - AOITALK_WEB_PORT=3000
+      - AOITALK_NATIVE_LIBRARY=/opt/aoitalk-native/libaoitalk_native.so
+      - AOITALK_NATIVE_STATIC_DIR=/opt/aoitalk-native/client
+      - AOITALK_NATIVE_WEB_ADDR=0.0.0.0:3002
+      - AOITALK_PUBLIC_BASE_PATH=${AOITALK_PUBLIC_BASE_PATH:-/}
       - AOITALK_REQUIRE_DATABASE=true
       - AOITALK_REQUIRE_AUTH_SECRET=true
       - AOITALK_SKIP_CADDY=true
@@ -70,11 +82,13 @@ services:
       # Qdrant接続
       - QDRANT_HOST=qdrant
       - QDRANT_PORT=6333
+      # edition:personal begin voice
       # TTS設定 (docker-composeサービス名)
       - VOICEVOX_HOST=voicevox
       - VOICEVOX_PORT=50021
       - AIVISSPEECH_HOST=aivisspeech
       - AIVISSPEECH_PORT=10101
+      # edition:personal end voice
       # API Keys (ホストの.envから引き継ぎ)
       - OPENAI_API_KEY_FILE=/run/secrets/openai_api_key
       - OPENAI_ADMIN_KEY_FILE=/run/secrets/openai_admin_key
@@ -84,7 +98,9 @@ services:
       - MOONSHOT_BASE_URL=${MOONSHOT_BASE_URL:-}
       - GEMINI_API_KEY_FILE=/run/secrets/gemini_api_key
       - XAI_API_KEY_FILE=/run/secrets/xai_api_key
+      # edition:personal begin voice
       - NIJIVOICE_API_KEY_FILE=/run/secrets/nijivoice_api_key
+      # edition:personal end voice
       - OPENWEATHER_API_KEY_FILE=/run/secrets/openweather_api_key
       # Webex Messaging OAuth
       - WEBEX_CLIENT_ID=${WEBEX_CLIENT_ID:-}
@@ -100,7 +116,7 @@ services:
       - AOITALK_CADDY_GATE_KEY_FILE=/run/secrets/caddy_gate_key
       - AOITALK_BOOTSTRAP_ADMIN_USERNAME=${AOITALK_BOOTSTRAP_ADMIN_USERNAME:-admin}
       - AOITALK_BOOTSTRAP_ADMIN_PASSWORD_FILE=/run/secrets/bootstrap_admin_password
-      # Field encryption is used by both FastAPI and Next.js. Production Linux
+      # Field encryption is shared by the application services and Axum host. Production Linux
       # deployments should provide a keyring/KMS command; the local file is a
       # deliberately opt-in fallback for isolated verification only.
       - AOITALK_FIELD_CRYPTO_KEY_COMMAND=${AOITALK_FIELD_CRYPTO_KEY_COMMAND:-}
@@ -120,6 +136,8 @@ services:
       - ./config:/app/config:ro
       # 永続化ディレクトリ
       - ./workspaces:/app/workspaces
+      - ./data/agents:/app/data/agents
+      - ./data/clients:/app/data/clients
       - ./cache:/app/cache
       - ./logs:/app/logs
     depends_on:
@@ -163,10 +181,13 @@ services:
       - sh
       - -ec
       - >-
-        mkdir -p /logs /cache /workspaces /logs/web &&
+        mkdir -p /logs /cache /workspaces /logs/web /data/agents /data/clients &&
+        chown 1000:1000 /data/agents /data/clients &&
         chown -R 1000:1000 /logs /cache /workspaces
     volumes:
       - ./workspaces:/workspaces
+      - ./data/agents:/data/agents
+      - ./data/clients:/data/clients
       - ./cache:/cache
       - ./logs:/logs
     restart: "no"
@@ -178,7 +199,7 @@ services:
   caddy:
     image: caddy:2.11.2-alpine@sha256:834468128c7696cec0ceea6172f7d692daf645ae51983ca76e39da54a97c570d
     environment:
-      - AOITALK_CADDY_SITE_ADDRESS=${AOITALK_CADDY_SITE_ADDRESS:-localhost}
+      - AOITALK_CADDY_SITE_ADDRESS=${AOITALK_PUBLIC_HOST:-${AOITALK_CADDY_SITE_ADDRESS:-localhost}}
       - AOITALK_CADDY_PORT=${AOITALK_CADDY_PORT:-443}
       - AOITALK_CADDY_TLS_DIRECTIVE=${AOITALK_CADDY_TLS_DIRECTIVE:-}
       - AOITALK_BOOTSTRAP_CADDY_PORT=${AOITALK_BOOTSTRAP_CADDY_PORT:-8443}
@@ -429,6 +450,7 @@ services:
       - aoitalk-network
     restart: unless-stopped
 
+  # edition:personal begin voice
   # ==========================================================================
   # VOICEVOX Engine (TTS - オプション)
   # profileを指定して起動: docker compose --profile voicevox up -d
@@ -484,6 +506,7 @@ services:
   #   restart: unless-stopped
   #   profiles:
   #     - aivisspeech
+  # edition:personal end voice
 
 # =============================================================================
 # Networks
@@ -536,8 +559,10 @@ secrets:
     environment: GEMINI_API_KEY
   xai_api_key:
     environment: XAI_API_KEY
+  # edition:personal begin voice
   nijivoice_api_key:
     environment: NIJIVOICE_API_KEY
+  # edition:personal end voice
   openweather_api_key:
     environment: OPENWEATHER_API_KEY
   webex_client_secret:

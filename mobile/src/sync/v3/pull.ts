@@ -301,6 +301,61 @@ class SyncV3PullRunner {
     this.context.assertActive();
   }
 
+  /** Older clients could consume the server change without storing this column. */
+  private async refreshDefinitionRoles(): Promise<boolean> {
+    const required = getDb().select({ id: schema.appMigrations.id }).from(schema.appMigrations)
+      .where(eq(schema.appMigrations.id, "docs_definition_roles_refresh_v1")).get();
+    if (!required) return true;
+    for (const [scopeKey, scope] of Object.entries(this.state.scopes)) {
+      if (!scope.tables.includes("knowledge_supertags")) continue;
+      const key = `docs_definition_roles:v1:${JSON.stringify([this.authScope, scopeKey])}`;
+      const saved = getDb().select({ cursor: schema.syncState.cursor })
+        .from(schema.syncState).where(eq(schema.syncState.tableName, key)).get()?.cursor ?? null;
+      const checkpoint = saved ? JSON.parse(saved) as { done?: boolean; after?: string | null } : null;
+      if (checkpoint?.done) continue;
+      let progress = checkpoint?.after ?? null;
+      for (;;) {
+        this.context.assertActive();
+        this.nextPage();
+        let requestId: string | undefined;
+        let response;
+        try {
+          response = await getSyncV3Bootstrap(
+            { scopeKey, table: "knowledge_supertags", after: progress },
+            this.context.signal, this.authScope, (value) => { requestId = value; },
+          );
+        } catch (error) {
+          if (isApiHttpError(error) && error.status === 404) return false;
+          throw error;
+        }
+        // A server from before the role migration cannot complete this
+        // refresh. Leave its checkpoint pending until an upgraded server can.
+        if (response.rows.some((item) => typeof item.row.definition_role !== "string")) return true;
+        const entries: SyncV3ApplyEntry[] = response.rows.map((item) => ({
+          kind: "upsert", table: "knowledge_supertags", entityId: item.entity_id, row: item.row,
+        }));
+        const prep = entries.length
+          ? await prepareSyncV3Apply(this.authScope, entries)
+          : syncV3EvictionPrep(this.authScope);
+        const nextProgress = response.next_after;
+        if (response.next_after != null && response.next_after === progress) {
+          throw new Error("definition role refresh cursor did not advance");
+        }
+        await this.unit((w, tx, next) => {
+          const result = applySyncV3BootstrapInWriter(
+            w, tx, this.context_(prep, next), scopeKey, "knowledge_supertags", response.rows,
+          );
+          putSyncState(tx, key, JSON.stringify({ done: nextProgress == null, after: nextProgress }));
+          return result;
+        }, requestId);
+        progress = nextProgress;
+        if (progress == null) break;
+        await this.yieldBetweenUnits();
+      }
+    }
+    return true;
+  }
+
   private pendingScopeKeys(): string[] {
     return Object.keys(this.state.scopes)
       .filter((key) => this.state.scopes[key].bootstrap != null)
@@ -452,6 +507,10 @@ class SyncV3PullRunner {
         if (needScopes) await this.fetchAndReconcile();
         needScopes = false;
         if (!(await this.bootstrapPending())) {
+          needScopes = true;
+          continue;
+        }
+        if (!(await this.refreshDefinitionRoles())) {
           needScopes = true;
           continue;
         }

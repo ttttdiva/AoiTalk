@@ -34,6 +34,7 @@ import { getToken, getTokenAuthScope } from "../lib/auth";
 import { useSyncStatusStore } from "../stores/sync-status";
 import { useProjectStore } from "../stores/project";
 import { scheduleSyncAfterInteractions } from "../lib/background-sync";
+import { schedulePostStartupWork } from "../lib/startup-work";
 import { setSyncExecutionActive } from "../sync/engine";
 import { checkForUpdate, showUpdateAlert } from "../lib/update-service";
 import { configureNetworkEndpointRouting } from "../lib/connection-routing";
@@ -44,8 +45,15 @@ import {
   installLocalNotificationResponseHandler,
   rescheduleLocalTaskNotificationsFromCache,
 } from "../lib/local-notifications";
-import { AoiDotsProvider } from "../features/aoidots/AoiDotsOverlay";
 import { ReadOnlyDiagnosticsBadge } from "../components/read-only-diagnostics-badge";
+import { OnboardingGuideOverlay } from "../features/onboarding-guide";
+import { ServerPowerHoldBadge } from "../components/server-power/server-power-hold-badge";
+import {
+  ensureServerPowerHoldLoaded,
+  getServerPowerHold,
+  useServerPowerHoldStore,
+} from "../lib/server-power/hold";
+import { refreshServerPowerHold } from "../lib/server-power";
 import { SyncV3Lifecycle } from "../sync-v3/SyncV3Lifecycle";
 
 const theme = {
@@ -240,11 +248,19 @@ export default function RootLayout() {
     if (schemaState !== "ready" || !maintenanceReady) return;
 
     useNetworkStore.getState().start();
-    void initializeLocalNotifications()
-      .then((enabled) => {
-        if (enabled) void rescheduleLocalTaskNotificationsFromCache();
-      })
-      .catch(() => undefined);
+    let notificationsActive = true;
+    // Keep the notification tap handler immediate; defer the task-cache scan
+    // and OS notification reconciliation until after initial screen interaction.
+    const cancelNotificationStartup = schedulePostStartupWork(1500, () => {
+      void initializeLocalNotifications()
+        .then((enabled) => {
+          if (enabled && notificationsActive) {
+            return rescheduleLocalTaskNotificationsFromCache();
+          }
+          return undefined;
+        })
+        .catch(() => undefined);
+    });
     const removeNotificationResponseHandler =
       installLocalNotificationResponseHandler();
     let currentAppState = AppState.currentState;
@@ -310,6 +326,11 @@ export default function RootLayout() {
         return useProjectStore.getState().refreshProjects({ localOnly: true });
       }).catch(() => undefined);
     });
+    // このアプリから停止したサーバーは、読取専用の確認で別経路の起動を見つける。
+    const checkHeldServer = () => {
+      if (currentAppState !== "active" || !getServerPowerHold()) return;
+      void refreshServerPowerHold().catch(() => undefined);
+    };
     const appStateSubscription = AppState.addEventListener(
       "change",
       (nextAppState) => {
@@ -322,15 +343,31 @@ export default function RootLayout() {
           cancelScheduledSync = null;
           return;
         }
-        if (!wasActive) scheduleRootSync();
+        if (!wasActive) {
+          scheduleRootSync();
+          checkHeldServer();
+        }
       },
     );
+    const unsubscribeHold = useServerPowerHoldStore.subscribe((state, previous) => {
+      if (!previous.hold || state.hold) return;
+      // 停止ホールドの解除後は、直前の到達不能の記録を引きずらずに同期を再開する。
+      useNetworkStore.getState().resetServerReachability?.();
+      scheduleRootSync();
+    });
     const syncInterval = setInterval(() => {
       scheduleRootSync();
+      checkHeldServer();
     }, 60_000);
+    void ensureServerPowerHoldLoaded().then(() => {
+      if (rootActive) checkHeldServer();
+    });
     scheduleRootSync();
     return () => {
       rootActive = false;
+      notificationsActive = false;
+      cancelNotificationStartup();
+      unsubscribeHold();
       unsubscribeGeneral();
       removeNotificationResponseHandler();
       cancelScheduledSync?.();
@@ -344,11 +381,16 @@ export default function RootLayout() {
 
   useEffect(() => {
     if (schemaState !== "ready") return;
-    void checkForUpdate().then((result) => {
-      if (result.available) {
-        showUpdateAlert(result);
-      }
+    let active = true;
+    const cancel = schedulePostStartupWork(2500, () => {
+      void checkForUpdate().then((result) => {
+        if (active && result.available) showUpdateAlert(result);
+      }).catch(() => undefined);
     });
+    return () => {
+      active = false;
+      cancel();
+    };
   }, [schemaState]);
 
   const retrySchema = () => {
@@ -373,13 +415,13 @@ export default function RootLayout() {
                   <>
                     {maintenanceReady ? <SyncV3Lifecycle /> : null}
                     <ProjectProvider>
-                      <AoiDotsProvider>
                         <AppSidebar>
                           <Slot />
                           <ReadOnlyDiagnosticsBadge />
+                          <ServerPowerHoldBadge />
                         </AppSidebar>
                         <TaskCompletionUndoStack />
-                      </AoiDotsProvider>
+                        <OnboardingGuideOverlay />
                     </ProjectProvider>
                   </>
                 ) : (

@@ -5,10 +5,12 @@ manager.py から責務分割したもの。メソッド本体のロジックは
 
 import copy
 import dataclasses
+from datetime import datetime
 from typing import Any, Optional
 
 from ..conversation_context import PromptMessages, build_prompt_messages
 from ..multimodal import openai_content_parts
+from ...persona_slot import current as persona
 from ...services.context_builder import ContextBuilder, ContextBundle
 from ...services.project_context import (
     ProjectContextResolver,
@@ -17,6 +19,22 @@ from ...services.project_context import (
     get_runtime_project_context,
 )
 from ...services.turn_context import get_turn_context
+from ...utils.datetime_utils import resolve_timezone
+
+
+def current_datetime_context() -> str:
+    """Return turn-local wall time in the configured or server timezone."""
+    try:
+        zone = resolve_timezone()
+    except ValueError:
+        zone = None
+    now = datetime.now(zone).astimezone() if zone is None else datetime.now(zone)
+    name = str(zone) if zone is not None else (now.tzname() or "local time")
+    return (
+        f"{now:%Y-%m-%d %A %H:%M} {name} (UTC{now:%z}).\n"
+        "Resolve relative dates against this time; weeks run Monday through "
+        "Sunday unless the user specifies otherwise."
+    )
 
 
 # ContextBundle is intentionally shared by several providers, while provider
@@ -251,6 +269,8 @@ class ContextBuildingMixin:
         )
         stable: list[tuple[str, str]] = []
         dynamic: list[tuple[str, str]] = []
+        if not suppress_automatic_context:
+            dynamic.append(("Current date and time", current_datetime_context()))
         project_cache_revision = ""
         if not suppress_automatic_context and self._current_context_bundle:
             bundle = self._context_bundle_for_turn(include_project_context)
@@ -332,13 +352,11 @@ class ContextBuildingMixin:
         worldbook_block = ""
         if self.character_name:
             try:
-                from ...services.worldbook_service import get_matching_entries
-
                 recent_text = (
                     " ".join(msg["content"] for msg in history[-5:]) if history else ""
                 )
                 entries = self._run_sync(
-                    get_matching_entries(self.character_name, recent_text)
+                    persona().knowledge_entries(self.character_name, recent_text)
                 )
                 if entries:
                     lines = [

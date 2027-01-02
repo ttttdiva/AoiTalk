@@ -1,5 +1,8 @@
 export const DOCS_NAV_LABEL = "Docs";
 export const DOCS_ROUTE = "/docs";
+export const PROJECT_INFORMATION_HUB_TITLE = "プロジェクト";
+export const PROJECT_HUB_TITLES = [PROJECT_INFORMATION_HUB_TITLE, "案件情報"];
+export const PROJECT_LIST_TITLE = "プロジェクト一覧";
 
 export const DOCS_NODE_TYPES = ["node", "search", "day", "system"] as const;
 export type DocsNodeType = (typeof DOCS_NODE_TYPES)[number];
@@ -64,6 +67,7 @@ export type DefaultDocsSupertag = {
   templateJson: Record<string, unknown>;
   aiInstructions: string;
   configJson?: Record<string, unknown>;
+  parentSystemKey?: string;
 };
 
 function scaffold(blocks: Array<{ type: string; text: string }>) {
@@ -71,6 +75,139 @@ function scaffold(blocks: Array<{ type: string; text: string }>) {
 }
 
 export const DEFAULT_DOCS_SUPERTAGS: DefaultDocsSupertag[] = [
+  {
+    name: "アルバム",
+    systemKey: "album",
+    baseType: "record",
+    description: "写真とイベントの参加記録",
+    icon: "images",
+    color: "#0e7490",
+    pinnedFieldKeys: ["開催日", "場所"],
+    fields: [
+      { name: "関連イベント", systemKey: "album_event", fieldType: "reference" },
+      { name: "関連人物", systemKey: "album_person", fieldType: "reference" },
+      { name: "開催日", systemKey: "album_date", fieldType: "date" },
+      { name: "場所", systemKey: "album_place", fieldType: "text" },
+    ],
+    templateJson: {},
+    aiInstructions: "イベントや訪問の写真を1つのアルバムにまとめ、参加メモはDocs本文へ書く。イベントや人物は既存ノードを参照する。",
+  },
+  { name: "Card", systemKey: "card", baseType: "record", description: "", icon: "square", color: "#6366f1", pinnedFieldKeys: [], templateJson: {}, configJson: { default_layout: "cards", clip_eligible: true }, aiInstructions: "1 つの情報を 1 枚のカードにする。タイトルは短い名称、descriptionは1文のリード、要点は3行以内。", fields: [{ name: "出典", fieldType: "url" }] },
+  { name: "生成プロンプト", systemKey: "generation_prompt", parentSystemKey: "card", baseType: "record", description: "", icon: "square", color: "#6366f1", pinnedFieldKeys: [], templateJson: {}, configJson: { default_layout: "cards", clip_eligible: true }, aiInstructions: "画像・動画生成のプロンプトと作例を1ノードで管理する。プロンプトとネガティブは原文のまま。作例画像は子の画像行。ジャンルは短い名詞。", fields: [
+    { name: "用途", fieldType: "options", options: { values: ["画像", "動画"] } }, { name: "ツール", fieldType: "text" }, { name: "モデル", fieldType: "text" }, { name: "プロンプト", fieldType: "long_text", options: { verbatim: true } }, { name: "ネガティブ", fieldType: "long_text", options: { verbatim: true } }, { name: "パラメータ", fieldType: "long_text" }, { name: "ジャンル", fieldType: "options", options: { values: [] } }, { name: "LoRA", fieldType: "text" }
+  ] },
+
+  {
+    name: "モデルベンチマーク",
+    systemKey: "model_benchmark",
+    baseType: "record",
+    description: "モデル性能の計測1回=1レコード。数値は型付きフィールドで保持し表・グラフで比較する",
+    icon: "gauge",
+    color: "#8b5cf6",
+    templateJson: {},
+    pinnedFieldKeys: ["モデル名", "生成速度 (tok/s)", "応答完了時間 (秒)", "VRAM使用量 (GB)", "タスク所要時間 (秒)", "タスク成功率 (%)"],
+    configJson: {
+      default_layout: "dashboard",
+      accent_color: "#8b5cf6",
+      amount_field_key: "model_benchmark_tokens_per_second",
+      category_field_key: "model_benchmark_model_name",
+      date_field_key: "model_benchmark_measured_at",
+      dashboard_aggregation: "average",
+    },
+    fields: [
+      { name: "モデル名", systemKey: "model_benchmark_model_name", fieldType: "text", required: true },
+      { name: "生成速度 (tok/s)", systemKey: "model_benchmark_tokens_per_second", fieldType: "number" },
+      { name: "応答完了時間 (秒)", systemKey: "model_benchmark_completion_seconds", fieldType: "number" },
+      { name: "TTFT (秒)", systemKey: "model_benchmark_ttft_seconds", fieldType: "number" },
+      { name: "VRAM使用量 (GB)", systemKey: "model_benchmark_vram_gb", fieldType: "number" },
+      { name: "タスク所要時間 (秒)", systemKey: "model_benchmark_task_seconds", fieldType: "number" },
+      { name: "タスク成功率 (%)", systemKey: "model_benchmark_task_success_rate", fieldType: "number" },
+      { name: "ツール呼び出し数", systemKey: "model_benchmark_tool_calls", fieldType: "number" },
+      { name: "ツールエラー数", systemKey: "model_benchmark_tool_errors", fieldType: "number" },
+      { name: "計測日時", systemKey: "model_benchmark_measured_at", fieldType: "date" },
+    ],
+    aiInstructions: "モデル性能の計測は1回=1ノードで記録する。生Markdown（見出し・表）を本文へ貼らない。モデル名・生成速度・応答完了時間・VRAM使用量・TTFT・タスク所要時間・タスク成功率・ツール呼び出し数・ツールエラー数・計測日時は必ず型付きフィールドへ入れ、数値は単位なしの数値で保存する。",
+  },
+  {
+    name: "家計簿",
+    systemKey: "ledger_entry",
+    baseType: "record",
+    description: "日々の支出・収入とレシートを記録する家計簿レコード",
+    icon: "wallet",
+    color: "#10b981",
+    templateJson: {},
+    pinnedFieldKeys: ["取引日", "金額", "区分", "カテゴリ"],
+    configJson: {
+      default_layout: "dashboard",
+      accent_color: "#10b981",
+      theme_preset: "emerald",
+      date_field_key: "ledger_date",
+      amount_field_key: "ledger_amount",
+      category_field_key: "ledger_category",
+      kind_field_key: "ledger_kind",
+    },
+    fields: [
+      { name: "取引日", systemKey: "ledger_date", fieldType: "date", required: true, options: { default: "today" } },
+      { name: "金額", systemKey: "ledger_amount", fieldType: "number", required: true, options: { currency: "JPY", integer: true } },
+      { name: "区分", systemKey: "ledger_kind", fieldType: "options", required: true, options: { values: ["支出", "収入"] }, defaultValue: "支出" },
+      {
+        name: "カテゴリ",
+        systemKey: "ledger_category",
+        fieldType: "options",
+        options: {
+          values: [
+            "食費", "日用品", "交通費", "住居・光熱", "通信",
+            "趣味・娯楽", "交際費", "医療・健康", "衣服・美容",
+            "教育・書籍", "旅行・イベント", "給与・収入", "その他",
+          ],
+        },
+        defaultValue: "食費",
+      },
+      { name: "店舗・購入先", systemKey: "ledger_merchant", fieldType: "text" },
+      {
+        name: "支払い方法",
+        systemKey: "ledger_payment_method",
+        fieldType: "options",
+        options: { values: ["現金", "クレジットカード", "電子マネー", "QR決済", "口座振替", "その他"] },
+      },
+      { name: "関連ノード", systemKey: "ledger_related_node", fieldType: "reference" },
+      { name: "重複防止キー", systemKey: "ledger_dedupe_key", fieldType: "text" },
+    ],
+    aiInstructions: "1取引=1ノードとして家計簿に記録する。金額は必ず整数円（JPY）で保存し、不明な項目は推測せず空にする。",
+  },
+  {
+    name: "家計簿予算",
+    systemKey: "ledger_budget",
+    baseType: "record",
+    description: "月別・カテゴリ別の家計簿予算設定",
+    icon: "piggy-bank",
+    color: "#0ea5e9",
+    templateJson: {},
+    pinnedFieldKeys: ["対象月", "カテゴリ", "予算額"],
+    configJson: {
+      default_layout: "table",
+      accent_color: "#0ea5e9",
+    },
+    fields: [
+      { name: "対象月", systemKey: "ledger_budget_month", fieldType: "text", required: true },
+      {
+        name: "カテゴリ",
+        systemKey: "ledger_budget_category",
+        fieldType: "options",
+        required: true,
+        options: {
+          values: [
+            "全体", "食費", "日用品", "交通費", "住居・光熱", "通信",
+            "趣味・娯楽", "交際費", "医療・健康", "衣服・美容",
+            "教育・書籍", "旅行・イベント", "その他",
+          ],
+        },
+        defaultValue: "全体",
+      },
+      { name: "予算額", systemKey: "ledger_budget_amount", fieldType: "number", required: true, options: { currency: "JPY", integer: true } },
+    ],
+    aiInstructions: "月別・カテゴリ別の予算を1設定=1ノードで管理する。対象月はYYYY-MMまたはdefault。予算額は整数円。",
+  },
   {
     name: "案件情報",
     systemKey: "project_info",
@@ -229,6 +366,45 @@ export const DEFAULT_DOCS_SUPERTAGS: DefaultDocsSupertag[] = [
     ],
     templateJson: scaffold([{ type: "paragraph", text: "担当領域: " }]),
     aiInstructions: "人物情報は所属・連絡先・役割を区別して扱う。推測の個人情報は書かない。",
+  },
+  {
+    name: "Contact", systemKey: "contact", baseType: "person",
+    description: "知人連絡帳の人物", icon: "user", color: "#ec4899",
+    pinnedFieldKeys: ["関係", "所属"], templateJson: {},
+    fields: [
+      { name: "関係", systemKey: "contact_relationship", fieldType: "text" },
+      { name: "所属", systemKey: "contact_affiliation", fieldType: "text" },
+      { name: "連絡先", systemKey: "contact_details", fieldType: "text" },
+      { name: "知り合った経緯", systemKey: "contact_met", fieldType: "long_text" },
+    ],
+    aiInstructions: "知人を1人1ノードで管理する。推測で同一人物を結合せず、曖昧な候補は確認する。アカウントと交流は別ノードで人物を参照する。",
+  },
+  {
+    name: "ContactAccount", systemKey: "contact_account", baseType: "record",
+    description: "知人が共有したアカウント", icon: "at-sign", color: "#8b5cf6",
+    pinnedFieldKeys: ["人物", "サービス", "ID"], templateJson: {},
+    fields: [
+      { name: "人物", systemKey: "contact_account_person", fieldType: "reference" },
+      { name: "サービス", systemKey: "contact_account_platform", fieldType: "text" },
+      { name: "ID", systemKey: "contact_account_handle", fieldType: "text" },
+      { name: "URL", systemKey: "contact_account_url", fieldType: "url" },
+      { name: "役割", systemKey: "contact_account_role", fieldType: "text" },
+    ],
+    aiInstructions: "ユーザーが知るアカウントを1件1ノードで記録し人物を参照する。未公開の別名義を推測しない。",
+  },
+  {
+    name: "ContactInteraction", systemKey: "contact_interaction", baseType: "record",
+    description: "知人との交流・共有記録", icon: "message-circle", color: "#0ea5e9",
+    pinnedFieldKeys: ["人物", "日時"], templateJson: {},
+    fields: [
+      { name: "人物", systemKey: "contact_interaction_person", fieldType: "reference" },
+      { name: "日時", systemKey: "contact_interaction_date", fieldType: "date" },
+      { name: "出典URL", systemKey: "contact_interaction_source_url", fieldType: "url" },
+      { name: "出典", systemKey: "contact_interaction_source", fieldType: "reference" },
+      { name: "元の内容", systemKey: "contact_interaction_original", fieldType: "long_text" },
+      { name: "要約・メモ", systemKey: "contact_interaction_summary", fieldType: "long_text" },
+    ],
+    aiInstructions: "交流や共有を1件ずつ記録し、元の内容と要約を分ける。添付や出典を保持し、共有者を作者と決めつけない。",
   },
   {
     name: "Device",

@@ -6,6 +6,9 @@ state, and Docs mutations. Remaining tables are pull-only local caches on mobile
 
 from __future__ import annotations
 
+from src.runtime_paths import SOURCE_ROOT
+from ..services.project_docs_labels import PROJECT_HUB_TITLES
+
 import base64
 import binascii
 import hashlib
@@ -21,20 +24,29 @@ from time import perf_counter
 from typing import Any, Callable, Literal, Optional
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.encoders import jsonable_encoder
-from fastapi.responses import JSONResponse
+from src.api.operations import Operations, Depends
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from src.api.operations import jsonable_encoder
+from starlette.responses import JSONResponse
 from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy import and_, case, exists, func, literal, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased, selectinload
 
+from ..memory.conversation_repository import (
+    exclude_work_chats,
+    format_participant_timestamp,
+    parse_participant_timestamp,
+    participant_for_user,
+    project_session_dict_for_viewer,
+    viewer_last_read_at,
+    viewer_participant_updated_at,
+)
 from ..memory.models import (
     ConversationMessage,
     ConversationParticipant,
     ConversationSession,
-    AgentDialogue,
-    AgentDialogueInput,
     AgentRun,
     ContentDeletionEvent,
     KnowledgeNodeSupertag,
@@ -72,12 +84,6 @@ from ..services.task_management_service import TaskManagementError, TaskManageme
 from ..services.conversation_status import (
     ConversationStatusProjection,
     project_conversation_statuses,
-)
-from ..services.agent_root_lifecycle import (
-    AgentRootLifecycleError,
-    attach_private_root_metadata,
-    guard_private_root_operation,
-    project_private_root_metadata,
 )
 from ..services.docs_library_compat import read_docs_library_id
 from ..services.docs_library_compat import with_legacy_docs_library_aliases
@@ -144,7 +150,7 @@ _SYNC_REASON_CODE_ALLOWLIST = frozenset(
         "docs_business_conflict",
     }
 )
-_SYNC_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
+_SYNC_REPO_ROOT = str(SOURCE_ROOT)
 
 
 def _safe_sync_exception_diagnostics(error: BaseException) -> dict[str, str]:
@@ -791,7 +797,7 @@ async def _project_docs_scope_rows(
                     project_hub.root_page_id.is_(None),
                     project_hub.root_page_id == project_hub.id,
                 ),
-                func.btrim(project_hub.title) == "案件情報",
+                func.btrim(project_hub.title).in_(PROJECT_HUB_TITLES),
                 canonical_tag,
             )
         )
@@ -916,6 +922,24 @@ async def _docs_sync_scopes(
             )
         )
     return scopes
+
+
+def _visible_project_payload(project: dict[str, Any], user_id: UUID) -> dict[str, Any]:
+    metadata = project.get("metadata")
+    if str(project.get("owner_id")) != str(user_id) and isinstance(metadata, dict) and metadata.get("repository_id"):
+        project["metadata"] = {key: value for key, value in metadata.items() if key not in ("repository_id", "repo_path")}
+    return project
+
+
+def _merge_ordinary_project_metadata(current: Any, incoming: Any) -> dict[str, Any]:
+    existing = dict(current) if isinstance(current, dict) else {}
+    changes = dict(incoming) if isinstance(incoming, dict) else {}
+    if existing.get("repository_id") or "repository_id" in changes:
+        changes.pop("repo_path", None)
+    changes.pop("repository_id", None)
+    if existing.get("repository_id") or existing.get("repo_path"):
+        return {**existing, **changes}
+    return changes
 
 
 def _split_changes(rows: list[Any]) -> dict[str, Any]:
@@ -1308,24 +1332,34 @@ def _conversation_session_payload(
     row: ConversationSession,
     *,
     status_projection: ConversationStatusProjection | None = None,
+    viewer_user_id: Optional[str] = None,
 ) -> dict[str, Any]:
-    payload = project_private_root_metadata(
-        row.to_dict(),
-        getattr(row, "_private_agent_root_metadata", None),
-    )
+    payload = row.to_dict()
+    if viewer_user_id:
+        project_session_dict_for_viewer(payload, row, viewer_user_id)
     payload["history_status"] = "idle"
     payload["history_completed_at"] = None
     payload["is_unread"] = False
+    is_owner = not viewer_user_id or str(row.user_id) == str(viewer_user_id)
+    timestamp_sources: list[Any] = [
+        row.last_activity,
+        row.agent_binding_updated_at,
+        row.session_start,
+        getattr(row, _CONVERSATION_EVENT_ATTR, None),
+    ]
+    if is_owner:
+        timestamp_sources.extend((row.last_read_at, row.pin_updated_at))
+    else:
+        timestamp_sources.extend(
+            (
+                payload.get("last_read_at"),
+                payload.get("pin_updated_at"),
+                viewer_participant_updated_at(row, viewer_user_id),
+            )
+        )
     timestamps = [
         normalized
-        for value in (
-            row.last_activity,
-            row.last_read_at,
-            row.pin_updated_at,
-            row.agent_binding_updated_at,
-            row.session_start,
-            getattr(row, _CONVERSATION_EVENT_ATTR, None),
-        )
+        for value in timestamp_sources
         for normalized in (_normalize_sync_datetime(value),)
         if normalized is not None
     ]
@@ -1421,6 +1455,7 @@ def _conversation_visibility_filter(
         ConversationParticipant.status == "joined",
     )
     return and_(
+        exclude_work_chats(),
         or_(
             ConversationSession.user_id == actor_id,
             ConversationSession.id.in_(participant_session_ids),
@@ -1813,10 +1848,10 @@ async def _pull_time_entries(
     return _split_changes(rows)
 
 
-def _conversation_session_event_expression() -> Any:
+def _conversation_session_event_expression(user_id: UUID | None = None) -> Any:
     """Use the shared event expression for pulls and row manifests."""
 
-    return _shared_conversation_session_event_expression()
+    return _shared_conversation_session_event_expression(user_id=user_id)
 
 
 def _conversation_rows_with_event(result: Any) -> list[ConversationSession]:
@@ -1898,12 +1933,14 @@ async def _pull_conversation_sessions(
     visibility = _conversation_visibility_filter(user_id, project_ids or [])
 
     def build_statement() -> Any:
-        stmt = select(ConversationSession).where(visibility)
-        if include_participants or row_ids is not None:
-            stmt = stmt.options(selectinload(ConversationSession.participants))
+        stmt = (
+            select(ConversationSession)
+            .where(visibility)
+            .options(selectinload(ConversationSession.participants))
+        )
         if row_ids is not None:
             stmt = stmt.where(ConversationSession.id.in_(row_ids))
-        session_event = _conversation_session_event_expression()
+        session_event = _conversation_session_event_expression(user_id)
         if general_pagination:
             if general_snapshot_at is None:
                 raise ValueError("General sync snapshot is missing")
@@ -1929,15 +1966,15 @@ async def _pull_conversation_sessions(
 
     result = await session.execute(build_statement())
     rows = _conversation_rows_with_event(result)
-    await attach_private_root_metadata(session, rows)
 
+    actor_id = str(user_id)
     status_ids: list[str] = []
     last_read_at_by_session: dict[str, Any] = {}
     for row in rows:
         session_id = str(row.id)
         if row.deleted_at is None:
             status_ids.append(session_id)
-            last_read_at_by_session[session_id] = row.last_read_at
+            last_read_at_by_session[session_id] = viewer_last_read_at(row, actor_id)
     status_projections = await _project_sync_conversation_statuses(
         session,
         status_ids,
@@ -1949,6 +1986,7 @@ async def _pull_conversation_sessions(
         return _conversation_session_payload(
             row,
             status_projection=status_projections.get(session_id),
+            viewer_user_id=actor_id,
         )
 
     def split_page(page: list[ConversationSession]) -> dict[str, Any]:
@@ -2041,7 +2079,8 @@ async def _pull_conversation_messages(
     if general_pagination:
         if general_snapshot_at is None:
             raise ValueError("General sync snapshot is missing")
-        stmt = stmt.where(ConversationSession.deleted_at.is_(None))
+        stmt = stmt.where(or_(ConversationSession.deleted_at.is_(None),
+                              ConversationMessage.deleted_at.is_not(None)))
         stmt = _general_page_statement(
             stmt,
             ConversationMessage,
@@ -2089,8 +2128,35 @@ async def _pull_conversation_messages(
                 fingerprint = fingerprints.get(str(item.get("id")))
                 if isinstance(fingerprint, str):
                     item[GENERAL_MESSAGE_FINGERPRINT_FIELD] = fingerprint
-        return payload
-    return _split_changes(rows)
+    else:
+        payload = _split_changes(rows)
+    if payload.get("changes"):
+        from ..memory.conversation_repository import can_delete_message
+
+        session_ids = {
+            row.session_id
+            for row in rows
+            if getattr(row, "deleted_at", None) is None and getattr(row, "session_id", None) is not None
+        }
+        sessions_by_id: dict[str, ConversationSession] = {}
+        if session_ids:
+            sess_result = await session.execute(
+                select(ConversationSession).where(ConversationSession.id.in_(session_ids))
+            )
+            for s in sess_result.scalars().all():
+                sessions_by_id[str(s.id)] = s
+        role_result = await session.execute(
+            select(User.role).where(User.id == user_id)
+        )
+        viewer_role = role_result.scalar_one_or_none() or ""
+        viewer_info = {"id": str(user_id), "role": str(viewer_role)}
+        rows_by_id = {str(row.id): row for row in rows}
+        for item in payload["changes"]:
+            row = rows_by_id.get(str(item.get("id")))
+            sess = sessions_by_id.get(str(item.get("session_id"))) if row is not None else None
+            if row is not None and sess is not None:
+                item["can_delete"] = can_delete_message(sess, row, viewer_info)
+    return payload
 
 
 async def _pull_record_tables(
@@ -2292,6 +2358,7 @@ async def _pull_table(
             )
         }
         for project in payload["changes"]:
+            _visible_project_payload(project, user_id)
             project["is_participating"] = str(project["id"]) in participating_ids
         return payload
     if table == "tasks":
@@ -2794,7 +2861,7 @@ async def _apply_conversation_session_operation(
         await session.execute(
             select(ConversationSession)
             .options(selectinload(ConversationSession.participants))
-            .where(ConversationSession.id == conversation_id)
+            .where(ConversationSession.id == conversation_id, exclude_work_chats())
             .with_for_update()
         )
     ).scalar_one_or_none()
@@ -2808,74 +2875,100 @@ async def _apply_conversation_session_operation(
             }
         raise TaskManagementError("Conversation not found", status_code=404)
 
-    await attach_private_root_metadata(session, [existing])
 
     if operation.action == "update" and existing.deleted_at is not None:
         raise TaskManagementError("Conversation not found", status_code=404)
 
     actor_id = str(user_id)
+    is_owner = str(existing.user_id) == actor_id
+    viewer_participant = participant_for_user(existing, actor_id)
+    can_read = (
+        str(user_info.get("role") or "") == "admin"
+        or is_owner
+        or viewer_participant is not None
+    )
     can_manage = (
         str(user_info.get("role") or "") == "admin"
-        or str(existing.user_id) == actor_id
-        or any(
-            participant.participant_type == "user"
-            and str(participant.participant_id) == actor_id
-            and participant.status == "joined"
-            and participant.role in {"owner", "admin"}
-            for participant in (existing.participants or [])
-        )
+        or is_owner
+        or (viewer_participant is not None and viewer_participant.role in {"owner", "admin"})
     )
-    if not can_manage:
-        raise TaskManagementError("Conversation management denied", status_code=403)
+    if operation.action == "delete":
+        if not can_manage:
+            raise TaskManagementError("Conversation management denied", status_code=403)
+        if existing.project_id is not None:
+            allowed = await ProjectRepository.has_permission(
+                session,
+                existing.project_id,
+                user_id,
+                "write",
+            )
+            if not allowed:
+                raise TaskManagementError("Project permission denied", status_code=403)
+        if existing.deleted_at is None:
+            existing.deleted_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            if commit:
+                await session.commit()
+            else:
+                await session.flush()
+            refreshed = (
+                await session.execute(
+                    select(ConversationSession)
+                    .options(selectinload(ConversationSession.participants))
+                    .where(ConversationSession.id == conversation_id)
+                    .execution_options(populate_existing=True)
+                )
+            ).scalar_one_or_none()
+            existing = refreshed or existing
+        payload = _conversation_session_payload(existing, viewer_user_id=actor_id)
+        payload["idempotent"] = True
+        return payload
+
+    if not can_read:
+        raise TaskManagementError("Conversation pin denied", status_code=403)
     if existing.project_id is not None:
         allowed = await ProjectRepository.has_permission(
             session,
             existing.project_id,
             user_id,
-            "write",
+            "read",
         )
         if not allowed:
             raise TaskManagementError("Project permission denied", status_code=403)
 
-    if operation.action == "delete":
-        try:
-            await guard_private_root_operation(
-                session,
-                existing,
-                operation="delete",
-                actor_user_id=user_id,
-            )
-        except AgentRootLifecycleError as exc:
-            raise TaskManagementError(
-                str(exc),
-                status_code=exc.status_code,
-                detail={"code": exc.code, "message": str(exc)},
-            ) from exc
-
-    if operation.action == "delete":
-        if existing.deleted_at is None:
-            existing.deleted_at = datetime.now(timezone.utc).replace(tzinfo=None)
-            if commit:
-                await session.commit()
-                await session.refresh(existing)
-            else:
-                await session.flush()
-                await session.refresh(existing)
-        payload = _conversation_session_payload(existing)
-        payload["idempotent"] = True
-        return payload
-
-    _ensure_not_stale(existing.pin_updated_at, operation.base_updated_at)
     changed_at = datetime.utcnow()
-    existing.is_pinned = is_pinned
-    existing.pinned_at = changed_at if is_pinned else None
-    existing.pin_updated_at = changed_at
+    if is_owner:
+        _ensure_not_stale(existing.pin_updated_at, operation.base_updated_at)
+        existing.is_pinned = is_pinned
+        existing.pinned_at = changed_at if is_pinned else None
+        existing.pin_updated_at = changed_at
+    else:
+        if viewer_participant is None:
+            raise TaskManagementError("Conversation pin denied", status_code=403)
+        meta = (
+            dict(viewer_participant.participant_metadata or {})
+            if isinstance(viewer_participant.participant_metadata, dict)
+            else {}
+        )
+        current_pin_updated_at = parse_participant_timestamp(meta.get("pin_updated_at"))
+        _ensure_not_stale(current_pin_updated_at, operation.base_updated_at)
+        meta["is_pinned"] = is_pinned
+        meta["pinned_at"] = format_participant_timestamp(changed_at if is_pinned else None)
+        meta["pin_updated_at"] = format_participant_timestamp(changed_at)
+        viewer_participant.participant_metadata = meta
+        viewer_participant.updated_at = changed_at
     if commit:
         await session.commit()
     else:
         await session.flush()
-    await session.refresh(existing)
-    return _conversation_session_payload(existing)
+    refreshed = (
+        await session.execute(
+            select(ConversationSession)
+            .options(selectinload(ConversationSession.participants))
+            .where(ConversationSession.id == conversation_id)
+            .execution_options(populate_existing=True)
+        )
+    ).scalar_one_or_none()
+    return _conversation_session_payload(refreshed or existing, viewer_user_id=actor_id)
 
 
 async def _apply_time_entry_operation(
@@ -3082,6 +3175,10 @@ async def _apply_project_operation(
                 session, project_id=project_id, user_id=user_id, permission="write"
             )
             _ensure_not_stale(existing.updated_at, operation.base_updated_at)
+            if values.get("project_metadata") is not None:
+                values["project_metadata"] = _merge_ordinary_project_metadata(
+                    existing.project_metadata, values["project_metadata"]
+                )
             if (
                 "name" in values
                 and existing.is_completed
@@ -3130,7 +3227,7 @@ async def _apply_project_operation(
                     await session.commit()
                 else:
                     await session.flush()
-            return updated.to_dict() if updated else {"id": str(project_id)}
+            return _visible_project_payload(updated.to_dict(), user_id) if updated else {"id": str(project_id)}
         space_id = values.get("space_id")
         if space_id is not None:
             from ..services.space_access import can_write_space
@@ -3160,7 +3257,7 @@ async def _apply_project_operation(
                 else True
             ),
             storage_quota_mb=int(values["storage_quota_mb"] or 1000),
-            project_metadata=values["project_metadata"] or {},
+            project_metadata=_merge_ordinary_project_metadata(None, values["project_metadata"]),
             commit=False,
         )
         # Sync create is another Project creation path. Seed the canonical
@@ -3193,6 +3290,10 @@ async def _apply_project_operation(
         )
         _ensure_not_stale(existing.updated_at, operation.base_updated_at)
         update_values = {key: value for key, value in values.items() if value is not None}
+        if "project_metadata" in update_values:
+            update_values["project_metadata"] = _merge_ordinary_project_metadata(
+                existing.project_metadata, update_values["project_metadata"]
+            )
         if "space_id" in values:
             # Explicit null moves a project back to the unclassified bucket;
             # a non-null target still has to pass the canonical Space policy.
@@ -3243,7 +3344,7 @@ async def _apply_project_operation(
                 await session.commit()
             else:
                 await session.flush()
-        return updated.to_dict() if updated else {"id": str(project_id)}
+        return _visible_project_payload(updated.to_dict(), user_id) if updated else {"id": str(project_id)}
 
     raise TaskManagementError("Unsupported project sync action", status_code=400)
 
@@ -3440,14 +3541,14 @@ def create_sync_router(
     get_user_from_request,
     require_auth_dependency,
     workspace_root: str | os.PathLike[str] | None = None,
-) -> APIRouter:
+) -> Operations:
     """Mobile sync router。
 
     ``workspace_root`` は Project 削除のロック取得先と library 削除先、および
     Docs 経由の App README 書き戻し先を一致させるために透過する。``None`` なら
     ``AOITALK_WORKSPACES_DIR`` 由来の既定 root を使う。
     """
-    router = APIRouter(prefix="/api/sync", tags=["sync"])
+    router = Operations(prefix="/api/sync", tags=["sync"])
     service = TaskManagementService()
 
     async def _get_current_user(request: Request) -> tuple[UUID, dict[str, Any]]:
@@ -5072,14 +5173,17 @@ def create_sync_router(
                             elif operation.table == "conversation_sessions":
                                 conflict_row = (
                                     await session.execute(
-                                        select(ConversationSession).where(
-                                            ConversationSession.id == entity_id
+                                        select(ConversationSession)
+                                        .options(selectinload(ConversationSession.participants))
+                                        .where(
+                                            ConversationSession.id == entity_id, exclude_work_chats()
                                         )
                                     )
                                 ).scalar_one_or_none()
                                 if conflict_row is not None:
-                                    await attach_private_root_metadata(session, [conflict_row])
-                                    conflict_entity = _conversation_session_payload(conflict_row)
+                                    conflict_entity = _conversation_session_payload(
+                                        conflict_row, viewer_user_id=str(user_id)
+                                    )
                     except Exception as projection_error:
                         # A secondary snapshot loader can fail after the
                         # typed operation rollback.  Clear SQLAlchemy's
@@ -5170,4 +5274,3 @@ def create_sync_router(
             await session.close()
 
     return router
-

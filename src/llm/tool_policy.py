@@ -10,6 +10,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from contextvars import ContextVar, Token
 from dataclasses import dataclass
 from typing import Any, Optional
+from .. import feature_modules
 from ..utils.config_values import strict_config_bool as _policy_config_bool
 
 from .generation_policy import GenerationProfile, get_current_generation_policy
@@ -25,16 +26,8 @@ _current_user_input: ContextVar[Optional[str]] = ContextVar(
     "tool_policy_current_user_input",
     default=None,
 )
-_current_agent_team_role: ContextVar[Optional[str]] = ContextVar(
-    "tool_policy_current_agent_team_role",
-    default=None,
-)
 _current_agent_tool_scope: ContextVar[Optional[dict[str, Any]]] = ContextVar(
     "tool_policy_current_agent_tool_scope",
-    default=None,
-)
-_current_agent_dialogue_authority: ContextVar[Optional[dict[str, Any]]] = ContextVar(
-    "tool_policy_current_agent_dialogue_authority",
     default=None,
 )
 _current_agent_workspace_scope: ContextVar[Optional[dict[str, Any]]] = ContextVar(
@@ -52,40 +45,17 @@ _DELEGATE_POLICY_UNSET = object()
 # P2 ``AgentRevision.tool_ids`` accepts concrete catalog names and a small set
 # of server-owned groups.  Keep group expansion here, next to the existing
 # capability catalog, so presentation and execution use the same mapping.
-# The CrowdWorks Agent's tools run under the granted external_action_propose
-# authority; the ``crowdworks`` tool id only limits what the revision sees.
-_CROWDWORKS_AGENT_TOOL_NAMES = frozenset({
-    "crowdworks_list_jobs",
-    "crowdworks_candidates",
-    "crowdworks_read_job",
-    "crowdworks_profile",
-    "crowdworks_submit_proposal",
-})
-
+# 個人版だけの機能が足すグループは登録口から受け取る。
 _AGENT_REVISION_TOOL_GROUPS: dict[str, frozenset[str]] = {
-    "crowdworks": _CROWDWORKS_AGENT_TOOL_NAMES,
+    **feature_modules.revision_tool_groups(),
     "browser": frozenset(
         {"browser_agent", "browser_agent_dedicated"}
     ),
     "browser_qa": frozenset(
         {"browser_agent", "browser_agent_dedicated", "computer_observe", "computer_use"}
     ),
-    "delegate": frozenset(
-        {
-            "delegate",
-            "delegate_agent_work",
-            "delegate_plan",
-            "delegate_media",
-            "agent_team_delegate",
-            "list_agent_workers",
-            "get_agent_work_status",
-            "send_agent_work_message",
-            "answer_agent_work_question",
-            "escalate_agent_work_question",
-            "stop_agent_work",
-            "resume_agent_work",
-        }
-    ),
+    # Stored on existing revisions; it only marks a chat Agent that hands work on.
+    "delegate": frozenset(),
     "aoi_tools": frozenset(
         {
             "calculate",
@@ -93,17 +63,13 @@ _AGENT_REVISION_TOOL_GROUPS: dict[str, frozenset[str]] = {
             "get_weather",
             "get_weather_info",
             "agent_activity",
-            "list_agent_workers",
-            "delegate_agent_work",
-            "delegate_plan",
-            "delegate_media",
-            "get_agent_work_status",
-            "send_agent_work_message",
-            "answer_agent_work_question",
-            "escalate_agent_work_question",
-            "stop_agent_work",
-            "resume_agent_work",
             "ask_user_question",
+            # edition:personal begin personal
+            "personal_health_summary",
+            "personal_health_overview",
+            "personal_health_record",
+            "personal_intake_search",
+            # edition:personal end personal
         }
     ),
     "workspace": frozenset(
@@ -141,6 +107,14 @@ _AGENT_REVISION_TOOL_GROUPS: dict[str, frozenset[str]] = {
 # Conversation-control tools every Agent keeps regardless of its tool list:
 # asking the user and loading a deferred tool pack expose no capability.
 _AGENT_REVISION_ALWAYS_VISIBLE_TOOL_NAMES = frozenset({"ask_user_question", "load_tool_pack"})
+
+
+def _is_enterprise_profile() -> bool:
+    from ..features import Features
+
+    return Features.is_enterprise()
+
+
 # Shows every tool ordinary Chat would show, including tools added later; the
 # capability ceiling and the other exposure gates still apply.
 AGENT_REVISION_CHAT_DEFAULT_TOOL_ID = "chat_default"
@@ -172,6 +146,15 @@ COMMAND_CAPABILITY_LINE_PREFIX = "Command capabilities:"
 class ToolPolicyDecision:
     allowed: bool
     reason: str
+
+
+@dataclass(frozen=True)
+class RequestGate:
+    """個人版だけの道具が足す、依頼文の解釈の結果。"""
+
+    reason: str | None = None
+    ban_text: str = ""
+    ban_waived: bool = False
 
 
 PROJECT_MANAGEMENT_MUTATION_TOOL_NAMES: set[str] = {
@@ -220,95 +203,30 @@ PROJECT_MANAGEMENT_TOOL_NAMES: set[str] = (
     PROJECT_MANAGEMENT_READ_TOOL_NAMES | PROJECT_MANAGEMENT_MUTATION_TOOL_NAMES
 )
 
-# Engagement Operations is intentionally a small direct surface.  Keep the
-# read/mutation split explicit so review/read-only policy blocks only the four
-# state-changing commands and never hides safe state inspection.
+# Operations is intentionally a small direct surface.  Keep the read/mutation
+# split explicit so review/read-only policy blocks only the state-changing
+# commands and never hides safe state inspection.
 OPERATIONS_READ_TOOL_NAMES: set[str] = {
     "operations_list_connections",
-    "operations_get_opportunity",
     "operations_get_action",
 }
 OPERATIONS_MUTATION_TOOL_NAMES: set[str] = {
-    "operations_create_opportunity",
-    "operations_record_evaluation",
-    "operations_create_application_draft",
     "operations_propose_action",
 }
-MEDIA_OPERATIONS_READ_TOOL_NAMES: set[str] = {
-    "media_operations_get_adapter_status",
-    "media_operations_list_personas",
-    "media_operations_get_persona",
-    "media_operations_list_characters",
-    "media_operations_get_character",
-    "media_operations_get_character_dashboard",
-    "media_operations_get_character_context",
-    "media_operations_list_persona_resources",
-    "media_operations_list_platform_accounts",
-    "media_operations_get_platform_account",
-    "media_operations_list_research_routines",
-    "media_operations_list_due_research",
-    "media_operations_get_research_routine",
-    "media_operations_list_research_runs",
-    "media_operations_list_research_candidates",
-    "media_operations_list_character_candidates",
-    "media_operations_get_research_candidate",
-    "media_operations_list_research_candidate_decisions",
-    "media_operations_list_character_candidate_decisions",
-    "media_operations_list_editorial_programs",
-    "media_operations_list_due_editorial_programs",
-    "media_operations_list_content_items",
-    "media_operations_get_content_item",
-    "media_operations_list_content_variants",
-    "media_operations_get_content_variant",
-    "media_operations_get_variant_readiness",
-    "media_operations_list_creative_recipes",
-    "media_operations_get_creative_recipe",
-    "media_operations_list_generation_workspaces",
-    "media_operations_list_generation_plans",
-    "media_operations_get_generation_plan",
-    "media_operations_list_generation_runs",
-    "media_operations_get_generation_run",
-    "media_operations_list_actions",
-    "media_operations_list_metric_snapshots",
-    "media_operations_list_experiments",
-    "media_operations_get_experiment",
-    "media_operations_list_learning_proposals",
-    "media_operations_get_calendar",
-    "media_operations_get_results",
-    "media_operations_list_revenue_events",
-}
-MEDIA_OPERATIONS_MUTATION_TOOL_NAMES: set[str] = {
-    # MediaOps agent surface is proposal/read-only only.  Human approval,
-    # Generation Studio submission, reconciliation, output selection, and
-    # paid-generation acknowledgement are deliberately absent from this set
-    # and have no model-facing tool definitions.  ``create_generation_plan``
-    # records a semantic, cost-scoped intent only; it never executes a
-    # provider call.
-    "media_operations_propose_persona",
-    "media_operations_create_editorial_program",
-    "media_operations_start_research_run",
-    "media_operations_create_research_routine",
-    "media_operations_triage_research_candidate",
-    "media_operations_propose_candidate_triage",
-    "media_operations_create_content_item",
-    "media_operations_propose_content_promotion",
-    "media_operations_create_content_variant",
-    "media_operations_create_generation_plan",
-    "media_operations_propose_generation",
-    "media_operations_propose_qa",
-    "media_operations_propose_rights",
-    "media_operations_propose_action",
-    "media_operations_propose_publication",
-    "media_operations_propose_learning",
-}
-OPERATIONS_TOOL_NAMES: set[str] = (
-    OPERATIONS_READ_TOOL_NAMES
-    | OPERATIONS_MUTATION_TOOL_NAMES
-    | MEDIA_OPERATIONS_READ_TOOL_NAMES
-    | MEDIA_OPERATIONS_MUTATION_TOOL_NAMES
-)
+# 個人版だけの機能の読み取り・変更の道具は、同じ分類に足す。
+OPERATIONS_READ_TOOL_NAMES |= feature_modules.names("operations_read")
+OPERATIONS_MUTATION_TOOL_NAMES |= feature_modules.names("operations_mutation")
+OPERATIONS_TOOL_NAMES: set[str] = OPERATIONS_READ_TOOL_NAMES | OPERATIONS_MUTATION_TOOL_NAMES
 
 DOCS_MUTATION_TOOL_NAMES: set[str] = {
+    # edition:personal begin personal
+    "docs_ingest_personal_document",
+    # edition:personal end personal
+    # edition:personal begin integrations
+    "docs_save_contact_image",
+    "event_monitor_roster_mutate",
+    "event_monitor_roster_identity_mutate",
+    # edition:personal end integrations
     "docs_attach_workspace_file",
     "docs_place_workspace_file",
     "docs_create_nodes",
@@ -317,45 +235,40 @@ DOCS_MUTATION_TOOL_NAMES: set[str] = {
     "inbox_update_item",
     "docs_move_node",
     "docs_archive_node",
+    "docs_delete_node",
+    # edition:personal begin personal
+    "docs_ledger_record",
+    "docs_ledger_set_budget",
+    # edition:personal end personal
 }
 
 DOCS_READ_TOOL_NAMES: set[str] = {
+    # edition:personal begin integrations
+    "event_monitor_roster_read",
+    # edition:personal end integrations
     "inbox_search_items",
     "docs_search",
     "docs_read",
     "docs_query",
     "docs_overview",
+    # edition:personal begin personal
+    "docs_ledger_query",
+    # edition:personal end personal
 }
 
 DOCS_TOOL_NAMES: set[str] = DOCS_READ_TOOL_NAMES | DOCS_MUTATION_TOOL_NAMES
 
 # When the user explicitly names the Docs Subagent, the root/Main agent must
-# route the work through the Agent Team boundary instead of executing a direct
+# route the work through the Job boundary instead of executing a direct
 # Docs tool itself.  Keep this vocabulary user-facing; stable IDs are an
 # internal runtime detail.
-DOCS_AGENT_DELEGATION_TERMS: tuple[str, ...] = (
-    "docs操作エージェント",
-    "docs_operator",
-    "docs operator",
-    "docs specialist",
-    "docsエージェント",
-    "docs エージェント",
-)
-AGENT_TEAM_DELEGATION_TERMS: tuple[str, ...] = (
-    "agent team",
-    "agent_team",
-    "specialist role",
-    "aoiTalk操作team",
-    "専門エージェント",
-    "エージェントに委譲",
-    "エージェントを使って",
-    "エージェントを使い",
-)
-
 SEARCH_TOOL_NAMES: set[str] = {
     "web_search",
-    "x_search",
-    "grok_x_search",
+    "web_fetch",
+    "web_map",
+    "web_crawl",
+    "web_follow_links",
+    *feature_modules.names("search_tools"),
     "knowledge_search",
     "knowledge_query",
     "knowledge_read",
@@ -374,12 +287,14 @@ KNOWLEDGE_TOOL_NAMES: frozenset[str] = frozenset(
     }
 )
 
+# edition:personal begin personal
 _PERSONAL_DEADLINE_DRAFT_TOOL_NAME = "create_personal_deadline_candidate"
 _PERSONAL_DEADLINE_DRAFT_CAPABILITY = "personal_deadline_draft"
 _PERSONAL_DEADLINE_DRAFT_CONFIG_KEY = "personal.deadline_chat_draft.enabled"
 _PERSONAL_DEADLINE_DRAFT_AVAILABILITY_KEY = (
     "_personal_deadline_current_turn_availability_check"
 )
+# edition:personal end personal
 
 SEMANTIC_EMBEDDING_TOOL_NAMES: frozenset[str] = frozenset(
     {
@@ -420,6 +335,7 @@ FILESYSTEM_MUTATION_TOOL_NAMES: set[str] = {
     "upload_user_file",
     "delete_user_file",
     "create_file",
+    "write_file",
     "delete_file",
     "append_to_file",
     "edit_file",
@@ -431,18 +347,96 @@ FILESYSTEM_TOOL_NAMES: set[str] = (
     FILESYSTEM_READ_TOOL_NAMES | FILESYSTEM_MUTATION_TOOL_NAMES
 )
 
+# The owner's ordinary Chat operates outside a Job workspace as a single
+# model that uses its tools directly (no delegation to a background agent).
+# This is an explicit catalog, not a capability-family or side-effect
+# heuristic: adding a new tool or a deferred pack must not give it access to
+# the owner's desktop, shell, or external actions.  Browser use and file
+# create/edit/delete are granted explicitly (owner decision, 2026-12-19);
+# their existing approval gates still apply unchanged.
+# Tool packs only add schemas that pass the same gate below, and every call is
+# checked again on dispatch.  Namespaced/plugin aliases are not implicitly
+# trusted merely because their final segment resembles a built-in tool.
+# Each entry additionally pins the registration owner, its side-effect class,
+# and the implementation module. A plugin cannot acquire authority by using
+# an existing safe name, and a future state-changing replacement needs review.
+_CONSULTING_CHAT_GROUPS: tuple[tuple[str, str, tuple[str, ...], tuple[str, ...]], ...] = (
+    # edition:personal begin personal
+    ("health", "none", ("src.tools.personal_health_tools",), ("personal_health_summary", "personal_health_overview")),
+    ("health", "writes", ("src.tools.personal_health_tools",), ("personal_health_record",)),
+    ("personal_intake", "none", ("src.tools.personal_intake_tools",), ("personal_intake_search",)),
+    # edition:personal end personal
+    ("browser_agent", "writes", ("src.tools.browser_agent",), ("browser_agent", "browser_agent_dedicated")),
+    ("computer_use", "none", ("src.tools.computer_use",), ("computer_observe",)),
+    ("computer_use", "writes", ("src.tools.computer_use",), ("computer_use",)),
+    ("filesystem", "mutation", ("src.tools.os_operations.tools",), ("create_file", "edit_file", "delete_file", "execute_command")),
+    ("filesystem", "none", ("src.tools.os_operations.tools",), ("read_command_output", "write_command_input", "stop_command", "list_commands")),
+    ("planning", "none", ("src.services.planning_runtime",), ("ask_user_question",)),
+    # edition:personal begin personal
+    ("personal_deadline_draft", "writes", ("src.services.chat_execution_adapter",), ("create_personal_deadline_candidate",)),
+    # edition:personal end personal
+    ("tool_packs", "none", ("src.llm.tool_packs",), ("load_tool_pack",)),
+    ("utility", "none", ("src.tools.basic.",), ("calculate", "get_current_time", "get_weather_info")),
+    ("agent_activity", "none", ("src.tools.agent_activity",), ("agent_activity",)),
+    ("search", "none", ("src.llm.runtime_tool_registry", "src.tools.knowledge.", *sorted(feature_modules.names("search_modules"))), (
+        "web_search", "web_fetch", *sorted(feature_modules.names("search_tools")), "knowledge_search", "knowledge_query", "knowledge_read",
+        "knowledge_status", "media_search", "media_read", "chat_search_sources")),
+    ("sessions", "none", ("src.tools.sessions.session_tools", "src.tools.memory.scoped_memory_tools", "src.tools.memory.work_rule_tools"), (
+        "list_chat_sessions", "read_chat_session", "search_past_chats", "memory_search", "memory_get", "memory_explain", "list_work_rules")),
+    ("sessions", "writes", ("src.tools.memory.scoped_memory_tools", "src.tools.memory.work_rule_tools"), (
+        "memory_upsert", "memory_update", "memory_move_scope", "memory_promote_to_project_information",
+        "propose_work_rule", "undo_last_work_rule")),
+    ("filesystem", "none", ("src.tools.file_explorer.file_explorer_tools", "src.tools.os_operations.tools",
+                               "src.tools.repo_map.tools", "src.tools.workspaces.file_tools", "src.llm.runtime_tool_registry"), (
+        "read_file", "list_directory", "search_files", "bm25_search", "get_repo_map", "get_workspace_file_info",
+        "list_workspace_tree", "download_user_file", "list_user_files", "get_user_file_info")),
+    ("project_management", "none", ("src.agents.project_management.",), (
+        "get_project_context", "list_projects", "list_project_information", "render_project_diagram",
+        "list_project_tasks_changed_since", "list_tasks", "search_task_candidates", "get_task", "list_calendar",
+        "get_time_report", "get_project_issues", "get_project_progress", "get_upcoming_wbs_tasks",
+        "summarize_project_requests", "list_record_tables")),
+    ("project_management", "mutation", ("src.agents.project_management.",), (
+        "create_task", "update_task", "assign_task", "schedule_task", "start_timer", "stop_timer", "log_time",
+        "create_record_table", "append_record_rows", "update_record_row", "sync_issue_table", "sync_wbs_tasks",
+        "patch_project_information_doc", "upsert_project_qa_entry", "archive_project_qa_entry")),
+    ("docs", "none", ("src.tools.docs_direct",), (
+        "inbox_search_items", "docs_search", "docs_read", "docs_query", "docs_overview")),
+    ("docs", "mutation", ("src.tools.docs_direct",), (
+        "docs_ensure_inbox", "docs_create_nodes", "docs_attach_workspace_file",
+        # edition:personal begin personal
+        "docs_ingest_personal_document",
+        # edition:personal end personal
+        "docs_update_node", "docs_mutate",
+        "docs_move_node", "docs_archive_node", "docs_delete_node", "inbox_update_item")),
+)
+_CONSULTING_CHAT_IDENTITIES = {
+    name: (owner, effect, modules)
+    for owner, effect, modules, names in _CONSULTING_CHAT_GROUPS for name in names
+}
+CONSULTING_CHAT_TOOL_ALLOWLIST: frozenset[str] = frozenset(_CONSULTING_CHAT_IDENTITIES)
+
+
+def consulting_chat_tool_allowed(tool_name: str, tool_definition: Any = None) -> bool:
+    """Admit only explicitly reviewed built-ins; calls also pin their identity."""
+    name = str(tool_name or "").strip().casefold()
+    identity = _CONSULTING_CHAT_IDENTITIES.get(name)
+    if identity is None:
+        return False
+    # Name-only presentation/diagnostic callers do not carry a callable. The
+    # actual retained definition and execution are always checked with one.
+    if tool_definition is None or isinstance(tool_definition, str):
+        return True
+    if isinstance(tool_definition, Mapping):
+        owner, effect, function = (tool_definition.get("owner"), tool_definition.get("side_effect"), tool_definition.get("function"))
+    else:
+        owner, effect, function = (getattr(tool_definition, "owner", None), getattr(tool_definition, "side_effect", None), getattr(tool_definition, "function", None))
+    expected_owner, expected_effect, modules = identity
+    module = str(getattr(function, "__module__", "") or "")
+    return (str(owner or "").casefold() == expected_owner and str(effect or "").casefold() == expected_effect
+            and any(module == prefix or (prefix.endswith(".") and module.startswith(prefix)) for prefix in modules))
+
 
 def set_current_user_input(user_input: Optional[str]) -> Token:
-    # AgentDialogue worker prompts can contain a curated source-Agent request.
-    # It is input data, never a permission grant.  When the server has pinned
-    # the canonical human anchor for this turn, keep command-capability and
-    # mutation lexical checks on that anchor instead of trusting the source
-    # Agent prose.
-    authority = _current_agent_dialogue_authority.get()
-    if isinstance(authority, dict) and authority.get("role") in {"worker", "root"}:
-        anchor = authority.get("human_anchor")
-        if isinstance(anchor, str) and anchor.strip():
-            user_input = anchor
     return _current_user_input.set(user_input)
 
 
@@ -476,58 +470,7 @@ def append_current_user_input_update(instruction: str | None) -> Optional[str]:
     updated = f"{current}\n\n{marker}" if current else marker
     _current_user_input.set(updated)
 
-    # Agent Dialogue uses its own pinned human anchor for tool policy. Keep
-    # that anchor current too when the authenticated user steers the turn.
-    authority = _current_agent_dialogue_authority.get()
-    if (
-        isinstance(authority, dict)
-        and authority.get("role") in {"worker", "root"}
-        and isinstance(authority.get("human_anchor"), str)
-        and authority.get("human_anchor").strip()
-    ):
-        updated_authority = dict(authority)
-        anchor = str(authority["human_anchor"]).strip()
-        updated_authority["human_anchor"] = f"{anchor}\n\n{marker}"[:131_072]
-        _current_agent_dialogue_authority.set(updated_authority)
-
     return updated
-
-
-def set_current_agent_dialogue_authority(
-    *,
-    human_anchor: str | None,
-    role: str = "worker",
-    agent_id: str | None = None,
-    control_revision: int | None = None,
-) -> Token:
-    """Pin tool-policy input to the canonical human anchor for a dialogue.
-
-    The source Agent's instruction is intentionally absent from this scope.
-    Concrete capability and Human ACL checks still run through the ordinary
-    Agent authority guard on every tool call.
-    """
-
-    return _current_agent_dialogue_authority.set(
-        {
-            "role": str(role or "").strip().casefold(),
-            "human_anchor": str(human_anchor or "").strip()[:131_072] or None,
-            "agent_id": str(agent_id or "").strip() or None,
-            "control_revision": (
-                max(0, int(control_revision))
-                if control_revision is not None
-                else None
-            ),
-        }
-    )
-
-
-def reset_current_agent_dialogue_authority(token: Token) -> None:
-    _current_agent_dialogue_authority.reset(token)
-
-
-def get_current_agent_dialogue_authority() -> dict[str, Any] | None:
-    value = _current_agent_dialogue_authority.get()
-    return dict(value) if isinstance(value, dict) else None
 
 
 def set_current_agent_workspace_scope(
@@ -639,20 +582,6 @@ def get_current_shared_resource_scope() -> dict[str, Any] | None:
     return dict(value) if isinstance(value, dict) else None
 
 
-def set_current_agent_team_role(role: Optional[str]) -> Token:
-    """Mark a tool-policy scope as an Agent Team specialist child run."""
-
-    return _current_agent_team_role.set(str(role).strip() if role else None)
-
-
-def reset_current_agent_team_role(token: Token) -> None:
-    _current_agent_team_role.reset(token)
-
-
-def get_current_agent_team_role() -> Optional[str]:
-    return _current_agent_team_role.get()
-
-
 def set_current_agent_tool_scope(
     capabilities: Any,
     *,
@@ -660,6 +589,12 @@ def set_current_agent_tool_scope(
     revalidate: Any = None,
     tool_ids: Any = _TOOL_IDS_UNSET,
     delegate_policy: Any = _DELEGATE_POLICY_UNSET,
+    permission_controls_enabled: bool = True,
+    technical_capabilities: Any = _TOOL_IDS_UNSET,
+    technical_tool_ids: Any = _TOOL_IDS_UNSET,
+    technical_allowed_subagent_ids: Any = _TOOL_IDS_UNSET,
+    consulting_chat: bool = False,
+    default_chat_agent: bool = False,
 ) -> Token:
     """Bind the trusted AgentRevision capability ceiling for one turn.
 
@@ -691,10 +626,50 @@ def set_current_agent_tool_scope(
             tool_ids = bound_tool_ids
         if delegate_policy is _DELEGATE_POLICY_UNSET:
             delegate_policy = bound_delegate_policy
+    revision_capabilities = normalized
+    revision_subagents = frozenset(
+        str(item).strip().lower() for item in raw_subagents if str(item).strip()
+    )
+    revision_tool_ids = _normalize_revision_tool_ids(tool_ids)
+    revision_delegate_policy = (
+        dict(delegate_policy) if isinstance(delegate_policy, Mapping) else None
+    )
+    # Only a server-verified literal False disables revision restrictions.
+    # Missing separated technical inputs retain the original restrictive values.
+    controls_enabled = permission_controls_enabled is not False
+    separated_tools = not controls_enabled and technical_tool_ids is not _TOOL_IDS_UNSET
+    if not controls_enabled and technical_capabilities is not _TOOL_IDS_UNSET:
+        if isinstance(technical_capabilities, (list, tuple, set, frozenset)):
+            normalized = frozenset(
+                str(item).strip().lower()
+                for item in technical_capabilities if str(item).strip()
+            )
+        else:
+            normalized = frozenset()
+    if not controls_enabled and technical_allowed_subagent_ids is not _TOOL_IDS_UNSET:
+        raw_subagents = (
+            list(technical_allowed_subagent_ids)
+            if isinstance(technical_allowed_subagent_ids, (list, tuple, set, frozenset))
+            else []
+        )
+    if separated_tools:
+        tool_ids = (
+            technical_tool_ids
+            if technical_tool_ids is None
+            or isinstance(technical_tool_ids, (list, tuple, set, frozenset))
+            else ()
+        )
+        delegate_policy = None
     normalized_tool_ids = _normalize_revision_tool_ids(tool_ids)
     return _current_agent_tool_scope.set(
         {
             "capabilities": normalized,
+            "permission_controls_enabled": controls_enabled,
+            "revision_capabilities": revision_capabilities,
+            "revision_tool_ids": revision_tool_ids,
+            "revision_delegate_policy": revision_delegate_policy,
+            "revision_allowed_subagent_ids": revision_subagents,
+            "technical_tool_ids_separated": separated_tools,
             "allowed_subagent_ids": frozenset(
                 str(item).strip().lower()
                 for item in raw_subagents
@@ -713,8 +688,29 @@ def set_current_agent_tool_scope(
             # ``None`` means the legacy capability-only policy.  An empty
             # frozenset is an explicit v2 deny-all tool surface.
             "tool_ids": normalized_tool_ids,
+            # Capability families inside the ceiling that live authority
+            # (project grant, Space assignment, organization policy) already
+            # refuses for this turn.  Empty until probed; it only narrows the
+            # schemas offered to the model, never grants anything.
+            "denied_capabilities": frozenset(),
+            "consulting_chat": bool(consulting_chat),
+            "default_chat_agent": bool(default_chat_agent),
         }
     )
+
+
+def record_current_agent_tool_scope_denials(denied: Any) -> None:
+    """Record probed live-authority denials on the active Agent tool scope."""
+
+    scope = _current_agent_tool_scope.get()
+    if not isinstance(scope, dict):
+        return
+    if isinstance(denied, (set, frozenset, tuple, list)):
+        scope["denied_capabilities"] = frozenset(
+            str(item).strip().lower() for item in denied if str(item).strip()
+        )
+    else:
+        scope["denied_capabilities"] = frozenset()
 
 
 def reset_current_agent_tool_scope(token: Token) -> None:
@@ -813,23 +809,12 @@ def _revision_tool_id_matches(
     tool_ids: frozenset[str],
 ) -> bool:
     normalized_tool = str(tool_name or "").rsplit(".", 1)[-1].strip().casefold()
-    if normalized_tool == "delegate":
-        # The canonical ID is not borrowed from the alias alone, and a
-        # broad capability/tool group must not expose it either.
-        return "delegate" in tool_ids
-    if normalized_tool == "delegate_agent_work":
-        # Adopted synonymous-alias compatibility, matching
-        # agent_delegate_policy: a pinned canonical ``delegate`` also
-        # permits the alias, and a pinned alias permits only itself.
-        return bool({"delegate", "delegate_agent_work"} & tool_ids)
     if (
         normalized_tool in tool_ids
         or normalized_tool in _AGENT_REVISION_ALWAYS_VISIBLE_TOOL_NAMES
         or AGENT_REVISION_CHAT_DEFAULT_TOOL_ID in tool_ids
     ):
         return True
-    if normalized_tool == "delegate_worker":
-        return any(item.startswith("delegate_worker:") for item in tool_ids)
     owner = str(getattr(tool_definition, "owner", "") or "").strip().casefold()
     for requested in tool_ids:
         if requested in _AGENT_REVISION_TOOL_GROUPS and normalized_tool in _AGENT_REVISION_TOOL_GROUPS[requested]:
@@ -876,31 +861,9 @@ def agent_revision_tool_id_permits(
     return _revision_tool_id_matches(tool_name, tool_definition, tool_ids)
 
 
-def _worker_dialogue_tool_ids() -> list[str] | None:
-    """Read the parent/child tool intersection only on a worker turn."""
-
-    try:
-        from ..services.turn_context import get_turn_context
-
-        turn = get_turn_context()
-    except Exception:
-        return None
-    if (
-        str(getattr(turn, "agent_dialogue_role", "") or "").strip().casefold()
-        != "worker"
-        or not str(getattr(turn, "agent_dialogue_id", "") or "").strip()
-    ):
-        return None
-    config = getattr(turn, "agent_execution_config", None)
-    if not isinstance(config, Mapping) or "agent_dialogue_tool_ids" not in config:
-        return None
-    raw = config.get("agent_dialogue_tool_ids")
-    if not isinstance(raw, (list, tuple, set, frozenset)):
-        return []
-    return [str(item).strip().casefold() for item in raw if str(item).strip()]
 
 
-def _current_agent_delegation_projection() -> tuple[
+def _current_agent_revision_projection() -> tuple[
     list[str] | None, dict[str, Any] | None
 ]:
     """Return both revision projections from the active scope or pinned binding."""
@@ -920,65 +883,21 @@ def _current_agent_delegation_projection() -> tuple[
         else None
     )
     delegate_policy = dict(scoped_policy) if isinstance(scoped_policy, Mapping) else None
-    worker_ids = _worker_dialogue_tool_ids()
-    if tool_ids is not None and worker_ids is not None:
-        worker_set = set(worker_ids)
-        tool_ids = [item for item in tool_ids if item in worker_set]
     return tool_ids, delegate_policy
 
 
 def current_agent_revision_tool_ids() -> list[str] | None:
     """Return the pinned revision's explicit tool ids, or None for legacy."""
 
-    tool_ids, _delegate_policy = _current_agent_delegation_projection()
+    tool_ids, _delegate_policy = _current_agent_revision_projection()
     return tool_ids
 
 
 def current_agent_delegate_policy() -> dict[str, Any] | None:
     """Return the pinned revision's delegate policy, or None for legacy."""
 
-    _tool_ids, delegate_policy = _current_agent_delegation_projection()
+    _tool_ids, delegate_policy = _current_agent_revision_projection()
     return delegate_policy
-
-
-def current_agent_worker_kinds(
-    workspace_mode: str | None = None,
-) -> list[str] | None:
-    """Return kinds usable in the requested mode, or None for legacy turns."""
-
-    tool_ids, delegate_policy = _current_agent_delegation_projection()
-    if tool_ids is None:
-        return None
-    scope = get_current_agent_tool_scope()
-    if not isinstance(scope, Mapping):
-        return []
-    capabilities = {
-        str(item).strip().casefold()
-        for item in scope.get("capabilities", ())
-        if str(item).strip()
-    }
-    mode = str(workspace_mode or "").strip().casefold()
-    if mode and mode not in {"read", "write"}:
-        return []
-
-    from ..services.agent_delegate_policy import (
-        revision_allows_worker_delegate,
-        worker_delegate_required_capabilities,
-    )
-
-    revision = {"tool_ids": tool_ids, "delegate_policy": delegate_policy}
-    modes = (mode,) if mode else ("read", "write")
-    order = ("codex", "antigravity", "claude", "grok", "muse")
-    return [
-        kind
-        for kind in order
-        if revision_allows_worker_delegate(revision, kind)
-        and any(
-            (required := worker_delegate_required_capabilities(kind, candidate_mode))
-            and required <= capabilities
-            for candidate_mode in modes
-        )
-    ]
 
 
 def agent_revision_tool_permits_exposure(
@@ -987,41 +906,12 @@ def agent_revision_tool_permits_exposure(
 ) -> bool | None:
     """Apply P3's exact delegation ids on top of the P2 group matcher."""
 
-    tool_ids, delegate_policy = _current_agent_delegation_projection()
-    normalized = str(tool_name or "").rsplit(".", 1)[-1].strip().casefold()
-    if normalized in {"delegate_plan", "delegate_media"}:
-        return tool_ids is not None and normalized in tool_ids
+    tool_ids, delegate_policy = _current_agent_revision_projection()
     if tool_ids is None:
         return None
-    normalized_ids = {item.strip().casefold() for item in tool_ids}
-    if normalized in {"agent_team_delegate", "load_agent_team"}:
-        if delegate_policy is None:
-            return None
-        return False
-    if normalized == "delegate_worker":
-        return any(item.startswith("delegate_worker:") for item in normalized_ids)
     if delegate_policy is None:
         return None
-    if normalized in {"delegate", "delegate_agent_work", "delegate_plan"}:
-        return normalized in normalized_ids
     return agent_revision_tool_id_permits(tool_name, tool_definition)
-
-
-def agent_revision_delegation_tool_permits_exposure(tool_name: str) -> bool | None:
-    """Apply the P2 tool-id gate to the Agent delegation tool family."""
-
-    normalized = str(tool_name or "").rsplit(".", 1)[-1].strip().casefold()
-    if normalized not in {
-        "delegate",
-        "delegate_agent_work",
-        "delegate_plan",
-        "delegate_media",
-        "delegate_worker",
-        "agent_team_delegate",
-        "load_agent_team",
-    }:
-        return None
-    return agent_revision_tool_permits_exposure(tool_name)
 
 
 
@@ -1030,11 +920,14 @@ _AGENT_TOOL_CAPABILITY_FAMILIES: dict[str, frozenset[str]] = {
         {
             "read_file", "search_files", "list_directory", "get_repo_map",
             "get_repo_tree", "repo_map", "bm25_search", "search_workspace",
+            "list_app_repositories", "preview_app_repository_standard",
         }
     ),
     "workspace_write": frozenset(
         {
             "write_file", "create_file", "edit_file", "delete_file",
+            "register_app_repository", "unregister_app_repository", "report_app_external_work",
+            "link_app_external_work", "apply_app_repository_standard",
             "execute_command", "shell_command", "run_command",
         }
     ),
@@ -1052,7 +945,7 @@ _AGENT_TOOL_CAPABILITY_FAMILIES: dict[str, frozenset[str]] = {
     "docs_write": DOCS_MUTATION_TOOL_NAMES,
     "project_read": frozenset(
         set(PROJECT_MANAGEMENT_READ_TOOL_NAMES)
-        | {"memory_search", "memory_get", "memory_explain"}
+        | {"memory_search", "memory_get", "memory_explain", "list_work_rules"}
     ),
     "project_write": frozenset(
         set(PROJECT_MANAGEMENT_MUTATION_TOOL_NAMES)
@@ -1062,11 +955,24 @@ _AGENT_TOOL_CAPABILITY_FAMILIES: dict[str, frozenset[str]] = {
             "memory_forget",
             "memory_move_scope",
             "memory_promote_to_project_information",
+            "propose_work_rule",
+            "undo_last_work_rule",
         }
     ),
-    "web_read": frozenset({"web_search", "search_web", "x_search", "grok_x_search", "deep_research"}),
-    "media": frozenset(MEDIA_OPERATIONS_READ_TOOL_NAMES | MEDIA_OPERATIONS_MUTATION_TOOL_NAMES | {"media_assistant", "generate_image"}),
+    "web_read": frozenset({
+        "web_search",
+        "search_web",
+        "web_fetch",
+        "web_map",
+        "web_crawl",
+        "web_follow_links",
+        *feature_modules.names("search_tools"),
+        "deep_research",
+    }),
+    "media": feature_modules.names("operations_read") | feature_modules.names("operations_mutation") | {"media_assistant", "generate_image"},
+    # edition:personal begin media
     "spotify": frozenset({"spotify_assistant", "search_spotify_music", "play_spotify_track", "play_song_now"}),
+    # edition:personal end media
     "aoi_tools": frozenset(
         {
             "calculate",
@@ -1074,40 +980,24 @@ _AGENT_TOOL_CAPABILITY_FAMILIES: dict[str, frozenset[str]] = {
             "get_weather",
             "get_weather_info",
             "agent_activity",
-            # AgentDialogue tools are registered with the existing
-            # ``aoi_tools`` owner. Keep their names here as well so the
-            # provider/fake-registry lane, which may not carry a
-            # ToolDefinition, resolves the same capability family.
-            "list_agent_workers",
-            "delegate",
-            "delegate_agent_work",
-            "delegate_plan",
-            "delegate_media",
-            "get_agent_work_status",
-            "send_agent_work_message",
-            "answer_agent_work_question",
-            "escalate_agent_work_question",
-            "stop_agent_work",
-            "resume_agent_work",
             "ask_user_question",
-            "delegate_worker:codex",
-            "delegate_worker:antigravity",
-            "delegate_worker:claude",
-            "delegate_worker:grok",
+            # edition:personal begin personal
+            "personal_health_summary",
+            "personal_health_overview",
+            "personal_health_record",
+            "personal_intake_search",
+            # edition:personal end personal
         }
     ),
     "browser_qa": frozenset({"browser_agent", "browser_agent_dedicated", "computer_observe", "computer_use"}),
     "external_action_propose": frozenset(
-        {"propose_external_action", "execute_external_action"} | _CROWDWORKS_AGENT_TOOL_NAMES
-    ),
-    "remote_agent_delegate": frozenset(
-        {
-            "delegate_worker:muse",
-        }
-    ),
+        {"propose_external_action", "execute_external_action"}
+    ) | feature_modules.names("external_action_propose"),
+    # edition:personal begin personal
     _PERSONAL_DEADLINE_DRAFT_CAPABILITY: frozenset(
         {_PERSONAL_DEADLINE_DRAFT_TOOL_NAME}
     ),
+    # edition:personal end personal
 }
 
 
@@ -1123,43 +1013,13 @@ def agent_capability_ids_for_tool(
     """
 
     normalized_tool = str(tool_name or "").rsplit(".", 1)[-1].strip().lower()
-    if normalized_tool == "delegate_worker":
-        # The P3 tool has one wire name with a kind argument.  Static schema
-        # exposure is allowed when at least one pinned worker ID has its
-        # matching worker capability; dispatch validates the requested scope below.
-        scope = get_current_agent_tool_scope()
-        if not isinstance(scope, dict):
-            return frozenset()
-        requested = scope.get("tool_ids")
-        allowed = {
-            str(item).strip().casefold()
-            for item in (scope.get("capabilities") or ())
-            if str(item).strip()
-        }
-        ids = requested if isinstance(requested, (set, frozenset, tuple, list)) else ()
-        from ..services.agent_delegate_policy import worker_delegate_required_capabilities
-
-        return next(
-            (
-                required
-                for kind in ("codex", "antigravity", "claude", "grok", "muse")
-                if f"delegate_worker:{kind}" in ids
-                if (required := worker_delegate_required_capabilities(kind, ""))
-                if required <= allowed
-            ),
-            frozenset(),
-        )
     matches = {
         capability
         for capability, tools in _AGENT_TOOL_CAPABILITY_FAMILIES.items()
         if normalized_tool in tools or normalized_tool == capability
     }
     owner = str(getattr(tool_definition, "owner", "") or "").strip().lower()
-    if (
-        owner
-        and owner in _AGENT_TOOL_CAPABILITY_FAMILIES
-        and normalized_tool != "delegate_worker"
-    ):
+    if owner and owner in _AGENT_TOOL_CAPABILITY_FAMILIES:
         matches.add(owner)
     return frozenset(matches)
 
@@ -1202,6 +1062,8 @@ def agent_tool_scope_permits_exposure(
     if not isinstance(capabilities, (set, frozenset, tuple, list)):
         return False
     normalized_tool = str(tool_name or "").rsplit(".", 1)[-1].strip().lower()
+    if scope.get("consulting_chat") and not consulting_chat_tool_allowed(tool_name, tool_definition):
+        return False
     workspace = get_current_agent_workspace_scope()
     if (
         current_structured_task_mode() is not None
@@ -1209,7 +1071,7 @@ def agent_tool_scope_permits_exposure(
     ):
         return False
     if isinstance(workspace, dict):
-        if bool(workspace.get("readonly")) and normalized_tool in FILESYSTEM_MUTATION_TOOL_NAMES:
+        if bool(workspace.get("readonly")) and (normalized_tool in FILESYSTEM_MUTATION_TOOL_NAMES or normalized_tool == "apply_app_repository_standard"):
             return False
         if (
             normalized_tool in {"execute_command", "computer_use", "browser_agent", "browser_agent_dedicated"}
@@ -1222,29 +1084,26 @@ def agent_tool_scope_permits_exposure(
         return False
     if agent_revision_tool_permits_exposure(normalized_tool, tool_definition) is False:
         return False
-    if normalized_tool == "agent_team_delegate":
-        if tool_ids is not None and delegate_policy is not None:
-            return False
-        return bool(scope.get("allowed_subagent_ids"))
-    if normalized_tool == "load_agent_team" and tool_ids is not None and delegate_policy is not None:
-        return False
+    if normalized_tool in _AGENT_REVISION_ALWAYS_VISIBLE_TOOL_NAMES:
+        return True
     allowed = {str(item).strip().lower() for item in capabilities if str(item).strip()}
-    if normalized_tool == "delegate_worker":
-        revision_kinds = current_agent_worker_kinds()
-        if revision_kinds is not None:
-            return bool(revision_kinds)
-        from ..services.agent_delegate_policy import worker_delegate_required_capabilities
-
-        return any(
-            required <= allowed
-            for kind in ("codex", "antigravity", "claude", "grok", "muse")
-            if (required := worker_delegate_required_capabilities(kind, ""))
-        )
     # Mirror the execution guard: every authority family of the tool (for
     # example ``get_repo_map`` is both workspace_read and repo_map) must be
     # inside the ceiling, otherwise the model is shown a tool it cannot call.
     required = agent_capability_ids_for_tool(normalized_tool, tool_definition)
-    return bool(required) and required <= allowed
+    if not required:
+        return (normalized_tool in _AGENT_REVISION_ALWAYS_VISIBLE_TOOL_NAMES
+                or (scope.get("permission_controls_enabled") is False
+                    and not _is_enterprise_profile()))
+    if not required <= allowed:
+        return False
+    # Live authority can refuse a family that the static ceiling includes (for
+    # example no project grant on a Space project).  Such a tool is blocked on
+    # every call, so do not offer it to the model.
+    denied = scope.get("denied_capabilities")
+    if isinstance(denied, (set, frozenset)) and required & denied:
+        return False
+    return True
 
 
 def _agent_tool_scope_decision(
@@ -1255,7 +1114,6 @@ def _agent_tool_scope_decision(
 ) -> ToolPolicyDecision | None:
     scope = get_current_agent_tool_scope()
     normalized_tool = str(tool_name or "").rsplit(".", 1)[-1].strip().casefold()
-    tool_ids = current_agent_revision_tool_ids()
     if (
         agent_revision_tool_id_permits(normalized_tool, tool_definition) is False
         or agent_revision_tool_permits_exposure(normalized_tool, tool_definition) is False
@@ -1263,6 +1121,8 @@ def _agent_tool_scope_decision(
         return ToolPolicyDecision(False, "Tool is outside the AgentRevision tool allowlist")
     if not isinstance(scope, dict):
         return None
+    if scope.get("consulting_chat") and not consulting_chat_tool_allowed(tool_name, tool_definition):
+        return ToolPolicyDecision(False, "この会話ではこのツールを使えません")
     capabilities = scope.get("capabilities")
     if not isinstance(capabilities, (set, frozenset, tuple, list)):
         return ToolPolicyDecision(False, "Agent capability scope is invalid")
@@ -1271,42 +1131,6 @@ def _agent_tool_scope_decision(
         for item in capabilities
         if str(item).strip()
     }
-
-    worker_required_capabilities = frozenset()
-    if normalized_tool == "delegate_worker":
-        from ..services.agent_delegate_policy import worker_delegate_required_capabilities
-
-        requested_kind = str((tool_args or {}).get("kind") or "").strip().casefold()
-        workspace_scope = (tool_args or {}).get("workspace_scope")
-        mode = (
-            str(workspace_scope.get("mode") or "").strip().casefold()
-            if isinstance(workspace_scope, Mapping)
-            else ""
-        )
-        worker_required_capabilities = worker_delegate_required_capabilities(
-            requested_kind,
-            mode,
-        )
-        if not worker_required_capabilities:
-            return ToolPolicyDecision(
-                False,
-                "Agent worker kind and workspace mode must be supported",
-            )
-        revision_kinds = current_agent_worker_kinds(workspace_mode=mode)
-        if (
-            tool_ids is not None
-            and revision_kinds is not None
-            and requested_kind not in set(revision_kinds)
-        ):
-            return ToolPolicyDecision(
-                False,
-                "AgentRevision does not allow this worker kind",
-            )
-        if not worker_required_capabilities <= allowed:
-            return ToolPolicyDecision(
-                False,
-                "Agent capability ceiling does not allow this worker scope",
-            )
 
     workspace = get_current_agent_workspace_scope()
     if (
@@ -1318,7 +1142,7 @@ def _agent_tool_scope_decision(
             "bm25_search is unavailable for project-unbound Agent tasks; use search_files",
         )
     if isinstance(workspace, dict):
-        if bool(workspace.get("readonly")) and normalized_tool in FILESYSTEM_MUTATION_TOOL_NAMES:
+        if bool(workspace.get("readonly")) and (normalized_tool in FILESYSTEM_MUTATION_TOOL_NAMES or normalized_tool == "apply_app_repository_standard"):
             return ToolPolicyDecision(
                 False,
                 "Agent workspace is read-only for this turn",
@@ -1331,18 +1155,6 @@ def _agent_tool_scope_decision(
                 False,
                 "native execution is not authorized for this Agent workspace",
             )
-    if normalized_tool == "agent_team_delegate":
-        if tool_ids is not None and current_agent_delegate_policy() is not None:
-            return ToolPolicyDecision(
-                False,
-                "AgentRevision must use the delegate tool instead of legacy Team delegation",
-            )
-        requested = str((tool_args or {}).get("subagent") or "").strip().casefold()
-        allowed_subagents = scope.get("allowed_subagent_ids") or frozenset()
-        if requested and requested not in allowed_subagents:
-            return ToolPolicyDecision(False, "AgentRevision does not allow this Subagent")
-        if not requested:
-            return ToolPolicyDecision(False, "Subagent identity is required")
 
     is_pack_loader = normalized_tool == "load_tool_pack"
     if is_pack_loader:
@@ -1357,17 +1169,12 @@ def _agent_tool_scope_decision(
         if denial_code == "pack_not_allowed":
             return ToolPolicyDecision(False, "Agent tool pack is not available for this turn")
 
-    required = (
-        worker_required_capabilities
-        if normalized_tool == "delegate_worker"
-        else agent_capability_ids_for_tool(normalized_tool, tool_definition)
-    )
+    required = agent_capability_ids_for_tool(normalized_tool, tool_definition)
     matches = required if required <= allowed else set()
-    if not matches and normalized_tool not in {
-        "agent_team_delegate",
-        "delegate_worker",
-        "load_tool_pack",
-    }:
+    common_allowed = (normalized_tool in _AGENT_REVISION_ALWAYS_VISIBLE_TOOL_NAMES
+                      or (not required and scope.get("permission_controls_enabled") is False
+                          and not _is_enterprise_profile()))
+    if not matches and not common_allowed:
         return ToolPolicyDecision(False, "Tool is outside the AgentRevision capability ceiling")
     checker = scope.get("revalidate")
     if callable(checker):
@@ -1647,29 +1454,6 @@ def looks_like_docs_request(text: str) -> bool:
     )
 
 
-def looks_like_docs_agent_delegation_request(text: str) -> bool:
-    """Return whether the user explicitly requested the Docs specialist.
-
-    This is deliberately limited to an explicit role/delegation signal.  A
-    normal request to read or edit Docs must continue to use the direct Docs
-    tools when no specialist was requested; otherwise the policy would change
-    existing chat behaviour merely because the word ``Docs`` appeared.
-    """
-
-    normalized = str(text or "").casefold()
-    compact = re.sub(r"[\s\u3000]+", "", normalized)
-    if any(
-        term.casefold() in normalized or term.casefold().replace(" ", "") in compact
-        for term in DOCS_AGENT_DELEGATION_TERMS
-    ):
-        return True
-    # Also recognise a generic Agent Team/specialist role mention paired with
-    # Docs.  This keeps routing generic when a deployment uses a translated
-    # display label instead of the canonical ``docs_operator`` key.
-    return "docs" in compact and any(
-        term.casefold() in normalized or term.casefold().replace(" ", "") in compact
-        for term in AGENT_TEAM_DELEGATION_TERMS
-    )
 
 
 def looks_like_docs_mutation_request(text: str) -> bool:
@@ -1858,61 +1642,43 @@ def mutation_execution_forbidden(text: str | None) -> bool:
     policy_text = _extract_effective_user_request(str(text or ""))
     if not policy_text:
         return False
+    # A named directory excluded from an otherwise positive work request is
+    # not a global ban. Preserve its restriction in the prompt; do not convert
+    # it into a ban on operations on every other directory.
+    if re.search(r"(?:削除|作成|変更|移動|整理|書き込|修正)(?:して|する|せよ|を行)", policy_text):
+        policy_text = re.sub(
+            r"(?:[A-Za-z0-9_.:/\\-]+(?:\s*(?:と|、|and)\s*[A-Za-z0-9_.:/\\-]+)*)\s*(?:は|を)\s*(?:変更|更新|削除|書き込み)(?:は|を)?\s*(?:しないでください|しないで|しない|禁止|不可)",
+            "", policy_text, flags=re.IGNORECASE,
+        )
     return any(
         pattern.search(policy_text) is not None
         for pattern in _MUTATION_FORBIDDEN_PATTERNS
     )
 
 
-# Only named configuration subjects can scope this exception.  Mask the
-# smallest complete prohibition, leaving neighbouring restrictions visible.
-_CW_CONFIG_SUBJECT = r"(?:モデル|model|policy|ポリシー|権限|permissions?)(?:設定)?"
-_CW_SCOPED_CONFIG_BAN = re.compile(
-    r"(?<![A-Za-z0-9_])" + _CW_CONFIG_SUBJECT
-    + r"(?:\s*[/／・、,]\s*" + _CW_CONFIG_SUBJECT + r")*"
-    + r"(?:は|を)?\s*(?:変更|更新)(?:は|を)?(?:しないでください|しない|禁止|不可|せず)"
-    r"|\b(?:do\s+not|don't|dont|never)\s+(?:change|update|modify)\s+"
-    r"(?:the\s+)?" + _CW_CONFIG_SUBJECT
-    + r"(?:\s*(?:,|/|and)\s*(?:the\s+)?" + _CW_CONFIG_SUBJECT + r")*"
-    + r"(?=\s*(?:[.;；\n]|$))",
-    re.IGNORECASE,
-)
-_CW_INTERNAL_REQUEST = re.compile(r"内部|\binternal\b", re.IGNORECASE)
-_CW_DRAFT_REQUEST = re.compile(r"draft|ドラフト|下書き|proposed|承認待ち", re.IGNORECASE)
-_CW_PREPARE_REQUEST = re.compile(r"作成|準備|進め|\b(?:create|prepare)\b", re.IGNORECASE)
-_CW_QA_REQUEST = re.compile(r"(?<![A-Za-z0-9_])qa(?![A-Za-z0-9_])", re.IGNORECASE)
-_CW_OTHER_BAN = re.compile(
-    r"read[\s_-]*only|読み取り専用|停止|中止|止めて|実行しない|実行禁止"
-    r"|ツール.{0,12}(?:禁止|しない|不可)|crowdworks_\w+.{0,12}(?:禁止|しない|不可)"
-    r"|\b(?:stop|cancel)\b|\b(?:do not|don't|never)\s+(?:use|call)\b",
-    re.IGNORECASE,
-)
+def _trusted_user_request(text: str) -> str:
+    """Do not interpret a request marker embedded in supplied material."""
+    return re.sub(r"\A\s*(?:Current user request|User request):\s*\n", "", str(text or ""), count=1).strip()
 
 
-def _crowdworks_internal_proposal_with_scoped_policy_ban(text: str, tool_name: str) -> bool:
-    """Separate named configuration bans from an explicit internal CW request."""
-    if tool_name not in _CROWDWORKS_AGENT_TOOL_NAMES:
-        return False
-    request = _extract_effective_user_request(text)
-    # Steering may revoke the original request; do not infer permission from it.
-    if "Human steering update:" in request or "追加指示:" in request:
-        return False
-    remaining, count = _CW_SCOPED_CONFIG_BAN.subn(" ", request)
-    if not count or _CW_OTHER_BAN.search(remaining) or mutation_execution_forbidden(remaining):
-        return False
-    # Require a positive, bounded internal preparation instruction in one
-    # sentence. A prohibition mentioning a draft is not an authorization.
-    for sentence in re.split(r"[。;；\n]", remaining):
-        if (
-            _CW_INTERNAL_REQUEST.search(sentence)
-            and _CW_DRAFT_REQUEST.search(sentence)
-            and _CW_PREPARE_REQUEST.search(sentence)
-            and _CW_QA_REQUEST.search(sentence)
-            and not mutation_execution_forbidden(sentence)
-            and not re.search(r"(?:作成|準備|進め).{0,12}(?:禁止|しない|不可)|\b(?:do not|don't|never)\s+(?:create|prepare)\b", sentence, re.IGNORECASE)
-        ):
-            return True
-    return False
+# A complete, explicitly external-action restriction. Everything else stays in
+# the text for the normal mutation gate.
+_EXTERNAL_ACTION = r"(?:外部応募|応募|契約|顧客送信|送信|納品|外部実行|承認|権限変更|権限(?:の)?変更)"
+_EXTERNAL_BAN = re.compile(
+    r"(?:外部(?:への|の)?)?" + _EXTERNAL_ACTION
+    + r"(?:\s*[/／・、,]\s*(?:" + _EXTERNAL_ACTION + r"|実行))*"
+    + r"(?:だけ|のみ)?(?:は|を)?\s*(?:絶対に)?(?:禁止|許可しない|許可しません|しないでください|しない|行わないでください|行わない|不可)"
+    r"|前ターンの(?:変更なし指定|[『「]変更なし[』」])は(?:外部(?:への|の)?)?" + _EXTERNAL_ACTION
+    + r"(?:\s*[/／・、,]\s*" + _EXTERNAL_ACTION + r")*(?:だけ|のみ)",
+    re.IGNORECASE,
+)
+_EXTERNAL_TOOL_SUBJECTS = {
+    "send_message": ("送信",),
+    # Generic execution/approval tools can act on any external business action.
+    "execute_external_action": ("応募", "契約", "送信", "納品", "外部実行", "承認", "権限"),
+    "approve_action": ("応募", "契約", "送信", "納品", "外部実行", "承認", "権限"),
+    **feature_modules.external_action_subjects(),
+}
 
 
 # Workspace file tools whose target is a single ``path`` argument.  Under a
@@ -1930,36 +1696,9 @@ STRUCTURED_TASK_FILE_EDIT_TOOL_NAMES: frozenset[str] = frozenset(
         "undo_edit",
     }
 )
-# AgentDialogue controls only create or advance an internal Work/Dialogue.
-# Their worker-side authority separately fences external mutations.
-AGENT_DIALOGUE_COORDINATION_TOOL_NAMES: frozenset[str] = frozenset(
-    {
-        "list_agent_workers",
-        "delegate",
-        "delegate_agent_work",
-        "delegate_plan",
-        "delegate_media",
-        "get_agent_work_status",
-        "send_agent_work_message",
-        "answer_agent_work_question",
-        "escalate_agent_work_question",
-        "stop_agent_work",
-        "resume_agent_work",
-    }
-)
-# A Worker turn may only read its status, message the Root and ask a question.
-# The authority guard denies these, so showing them only wastes model requests.
-AGENT_DIALOGUE_ROOT_ONLY_TOOL_NAMES: frozenset[str] = frozenset(
-    {
-        "list_agent_workers",
-        "delegate",
-        "delegate_agent_work",
-        "answer_agent_work_question",
-        "escalate_agent_work_question",
-        "stop_agent_work",
-        "resume_agent_work",
-    }
-)
+# Chat delegation to a background agent was removed; no chat tool hands the
+# requested work to another agent, so this set is empty.
+JOB_COORDINATION_TOOL_NAMES: frozenset[str] = frozenset()
 # ``Inspect only relevant sections`` / ``Read only the relevant parts`` narrows
 # how much is read; it is not the read-only declaration ``inspect only.``.  The
 # qualifier is removed before the whole-task scan, so a restrictive clause in the
@@ -3336,7 +3075,7 @@ _SEARCH_CAPABILITY_VALUES = frozenset(
     {
         "search",
         "web_search",
-        "x_search",
+        *feature_modules.names("search_capabilities"),
         "public_search",
         "external_search",
         "search_capability",
@@ -3558,6 +3297,7 @@ def _runtime_capability_for_tool(
     name = str(tool_name or "").strip()
     owner = str(_tool_metadata_value(tool_definition, "owner", "") or "").strip().casefold()
 
+    # edition:personal begin personal
     # The private personal deadline seam is fail-closed even for callers that
     # do not otherwise carry a runtime config.  Only the literal boolean
     # ``True`` in the canonical dotted key can expose or execute it.
@@ -3589,6 +3329,7 @@ def _runtime_capability_for_tool(
         if current_availability is not None:
             return "personal deadline current-turn availability is unavailable"
 
+    # edition:personal end personal
     if config is None:
         return None
 
@@ -3618,11 +3359,8 @@ def _runtime_capability_for_tool(
         explicit_reader = name == "read_chat_session" and isinstance(availability, Mapping) and availability.get("explicit_chat_reference") is True
         if not discovery_enabled and not explicit_reader:
             return "past chat discovery is disabled in configuration"
-    if name == "grok_x_search" and not _policy_config_bool(
-        _policy_config_get(config, "search.x_enabled", _policy_config_get(config, "search.grok_x_enabled", False)),
-        default=False,
-    ):
-        return "Grok X search is disabled in configuration"
+    if blocked := feature_modules.tool_block_reason(name, config):
+        return blocked
 
     # An explicit search marker is authoritative even when a provider set a
     # generic owner such as ``mcp:<server>``.  This is the metadata path for
@@ -3642,8 +3380,7 @@ def _runtime_capability_for_tool(
             "media_assistant",
         }:
             owner = "media"
-        elif name == "agent_team_delegate" or name == "load_agent_team":
-            owner = "agent_team"
+        # edition:personal begin media
         elif name.startswith("search_spotify") or name.startswith("get_spotify") or name in {
             "spotify_assistant",
             "play_spotify_track",
@@ -3666,10 +3403,10 @@ def _runtime_capability_for_tool(
             "set_spotify_auth_code",
         }:
             owner = "spotify"
+        # edition:personal end media
         elif name in {
             "web_search",
-            "x_search",
-            "grok_x_search",
+            *feature_modules.names("search_tools"),
             "knowledge_search",
             "knowledge_query",
             "knowledge_read",
@@ -3739,7 +3476,7 @@ def _runtime_capability_for_tool(
         }:
             owner = "apps"
 
-    if name in {"browser_agent", "browser_agent_dedicated", "computer_observe", "computer_use", "run_skill"} or owner in {"browser_agent", "computer_use"}:
+    if name in {"browser_agent", "browser_agent_dedicated", "computer_observe", "computer_use"} or owner in {"browser_agent", "computer_use"}:
         from ..services.browser_agent_models import BrowserAgentSettings
         try:
             browser_settings = BrowserAgentSettings.from_config(config)
@@ -3754,6 +3491,7 @@ def _runtime_capability_for_tool(
         _policy_config_get(config, "apps.enabled", True), default=True
     ):
         return "apps capability is disabled in configuration"
+    # edition:personal begin media
     if owner == "spotify" and not _policy_config_bool(
         _policy_config_get(config, "integrations.spotify.enabled", False), default=False
     ):
@@ -3763,6 +3501,7 @@ def _runtime_capability_for_tool(
 
         if not Features.entertainment():
             return "entertainment capability is disabled by the feature profile"
+    # edition:personal end media
     if owner == "search" and not _policy_config_bool(
         _policy_config_get(config, "agents.search.enabled", True), default=True
     ):
@@ -3800,7 +3539,7 @@ def _runtime_capability_for_tool(
         default=True,
     ):
         return "project-management direct tools are disabled in configuration"
-    if (name in {"manage_skill", "run_skill"} or owner in {"skills", "skill"}) and not _policy_config_bool(
+    if owner == "skills" and not _policy_config_bool(
         _policy_config_get(config, "skills.enabled", True), default=True
     ):
         return "skills capability is disabled in configuration"
@@ -3813,33 +3552,6 @@ def _runtime_capability_for_tool(
             settings.get("enabled", False), default=False
         ):
             return "managed-tool promotion is disabled in configuration"
-    if owner == "agent_team":
-        try:
-            from ..services.agent_team_v3 import agent_team_v3_delegation_enabled
-
-            if not agent_team_v3_delegation_enabled(config):
-                return "Agent Team delegation is disabled in configuration"
-        except Exception:
-            return "Agent Team delegation capability could not be validated"
-    return None
-
-
-def agent_team_subagent_capability_reason(config: Any, subagent: Mapping[str, Any]) -> str | None:
-    """Apply application feature dependencies before advertising/delegating a role."""
-    required_tools = {
-        "workspace_read": "read_file", "workspace_write": "create_file",
-        "repo_map": "get_repo_map", "command_execute": "execute_command",
-        "docs_read": "docs_read", "docs_write": "docs_update_node",
-        "project_read": "get_project_progress", "project_write": "create_task",
-        "web_read": "web_search", "media": "media_assistant",
-        "spotify": "search_spotify_music",
-    }
-    for capability in subagent.get("capability_ids") or ():
-        tool_name = required_tools.get(str(capability))
-        if tool_name:
-            reason = _runtime_capability_for_tool(tool_name, config=config)
-            if reason:
-                return reason
     return None
 
 
@@ -3849,7 +3561,6 @@ def check_tool_call_allowed(
     user_input: Optional[str] = None,
     tool_args: Optional[dict[str, Any]] = None,
     config: Any = None,
-    agent_team_role: Optional[str] = None,
     tool_definition: Any = None,
     tool_metadata: Any = None,
     side_effect: str | None = None,
@@ -3863,61 +3574,19 @@ def check_tool_call_allowed(
     ``ToolDefinition`` so review/planning/no-mutation gates can use its
     side-effect metadata even when a custom tool has an unfamiliar name.
     """
-    dialogue_authority = get_current_agent_dialogue_authority()
     current_user_input = get_current_user_input()
-    steering_source = (
-        dialogue_authority.get("human_anchor")
-        if isinstance(dialogue_authority, dict)
-        and dialogue_authority.get("role") == "worker"
-        else current_user_input
-    )
+    steering_source = current_user_input
     steering_marker = "Human steering update:\nConstraints:\n"
-    _before_steering, has_steering, steering_history = str(
-        steering_source or ""
-    ).partition(steering_marker)
-    human_steering_history = (
-        "Constraints:\n" + steering_history if has_steering else None
-    )
-    human_steering_update = _latest_human_steering_update(
-        str(steering_source or "")
-    )
-    if (
-        isinstance(dialogue_authority, dict)
-        and dialogue_authority.get("role") == "worker"
-        and isinstance(dialogue_authority.get("human_anchor"), str)
-        and dialogue_authority.get("human_anchor").strip()
-    ):
-        # Keep tool arguments available for concrete resource validation while
-        # preventing source-Agent prose from becoming a command capability or
-        # a read-only/mutation override.
-        text = _combined_text(dialogue_authority["human_anchor"], tool_args)
-    else:
-        # Review and continuation prompts are generated inside the turn and
-        # can contain their own ``User request:`` section plus verifier prose.
-        # They are model input, not a new source of user authority. This
-        # ContextVar carries the human request and explicit human steering
-        # updates; use it for policy whenever present and retain the explicit
-        # argument only for legacy/direct callers outside a bound turn.
-        policy_user_input = (
-            current_user_input
-            if isinstance(current_user_input, str) and current_user_input.strip()
-            else user_input
-        )
-        text = _combined_text(policy_user_input, tool_args)
+    _before_steering, has_steering, steering_history = str(steering_source or "").partition(steering_marker)
+    human_steering_history = "Constraints:\n" + steering_history if has_steering else None
+    human_steering_update = _latest_human_steering_update(str(steering_source or ""))
+    policy_user_input = current_user_input if isinstance(current_user_input, str) and current_user_input.strip() else user_input
+    text = _combined_text(policy_user_input, tool_args)
     # Help is a hard provider boundary, not merely a prompt hint.  The normal
     # server path emits a trusted command preamble; the lexical fallback is
     # limited to the leading user token and protects direct/test callers that
     # invoke policy before the preamble has been rendered.
-    trusted_input = str(
-        (
-            dialogue_authority.get("human_anchor")
-            if isinstance(dialogue_authority, dict)
-            else None
-        )
-        or current_user_input
-        or user_input
-        or ""
-    )
+    trusted_input = str(current_user_input or user_input or "")
     trusted_help = "aoitalk_help" in command_capabilities_from_text(trusted_input)
     first_line = trusted_input.lstrip().splitlines()[0].strip().casefold() if trusted_input.lstrip() else ""
     if trusted_help or (first_line.split(None, 1)[0] if first_line else "") == "/help":
@@ -4012,16 +3681,6 @@ def check_tool_call_allowed(
                 "planning phase is read-only until the plan is approved",
             )
 
-    agent_role = str(agent_team_role or get_current_agent_team_role() or "").strip()
-    if agent_role and tool_name in {
-        "ask_user_question",
-        "submit_plan_for_approval",
-    }:
-        return ToolPolicyDecision(
-            False,
-            "subagents must escalate planning interactions to the root agent",
-        )
-
     if policy.profile == GenerationProfile.REVIEW and mutation:
         return ToolPolicyDecision(
             False,
@@ -4030,6 +3689,23 @@ def check_tool_call_allowed(
 
     task_mode = current_structured_task_mode()
     normalized_tool_name = str(tool_name or "").rsplit(".", 1)[-1].strip().lower()
+    read_request = _trusted_user_request(trusted_input)
+    external_subjects = _EXTERNAL_TOOL_SUBJECTS.get(normalized_tool_name, ())
+    if mutation and external_subjects and any(
+        any(subject in match.group() for subject in external_subjects)
+        for match in _EXTERNAL_BAN.finditer(read_request)
+    ):
+        return ToolPolicyDecision(False, "the user prohibited this external action")
+    # 個人版だけの道具が持つ、依頼文の解釈の特則。
+    request_gate = feature_modules.request_gate(
+        text=text,
+        request=read_request,
+        tool_name=normalized_tool_name,
+        mutation=mutation,
+        task_mode=task_mode,
+    )
+    if request_gate.reason:
+        return ToolPolicyDecision(False, request_gate.reason)
     if mutation and task_mode == "read_only":
         return ToolPolicyDecision(
             False,
@@ -4051,37 +3727,15 @@ def check_tool_call_allowed(
         if not structured_decision.allowed:
             return structured_decision
     elif (
-        mutation_execution_forbidden(text)
+        not (isinstance(get_current_agent_tool_scope(), dict) and get_current_agent_tool_scope().get("consulting_chat"))
+        and mutation_execution_forbidden(request_gate.ban_text)
         and mutation
-        and normalized_tool_name not in AGENT_DIALOGUE_COORDINATION_TOOL_NAMES
-        and not _crowdworks_internal_proposal_with_scoped_policy_ban(
-            text, normalized_tool_name
-        )
-        and not (
-            normalized_tool_name == "delegate_worker"
-            and isinstance(tool_args, Mapping)
-            and isinstance(tool_args.get("workspace_scope"), Mapping)
-            and str(
-                tool_args["workspace_scope"].get("mode") or ""
-            ).strip().casefold()
-            == "read"
-        )
+        and normalized_tool_name not in JOB_COORDINATION_TOOL_NAMES
+        and not request_gate.ban_waived
     ):
         return ToolPolicyDecision(
             False,
             "the user explicitly requested read-only or no-mutation handling",
-        )
-
-    if (
-        tool_name in DOCS_TOOL_NAMES
-        and looks_like_docs_agent_delegation_request(text)
-        and _docs_agent_delegation_available(config)
-        and not str(agent_team_role or get_current_agent_team_role() or "").strip()
-    ):
-        return ToolPolicyDecision(
-            False,
-            "the user explicitly requested the Docs Subagent; do not call direct Docs tools. "
-            "Call `agent_team_delegate` with the active Team and subagent=`docs_operator` and include the bounded Docs task",
         )
 
     if tool_name == "search_past_chats":
@@ -4130,32 +3784,6 @@ def _tool_args_text(tool_args: Optional[dict[str, Any]]) -> str:
             if isinstance(value, str):
                 parts.append(value)
     return "\n".join(parts).strip()
-
-
-def _docs_agent_delegation_available(config: Any) -> bool:
-    """Return whether the configured Agent Team exposes the Docs Subagent."""
-
-    if config is None:
-        return False
-    try:
-        from ..services.agent_team_v3 import (
-            agent_team_v3_delegation_enabled,
-            agent_team_v3_subagents,
-        )
-
-        return bool(
-            agent_team_v3_delegation_enabled(config)
-            and _runtime_capability_for_tool("docs_read", config=config) is None
-            and any(
-                item.get("subagent_id") == "docs_operator"
-                and item.get("enabled", True)
-                for item in agent_team_v3_subagents(config, include_disabled=False)
-            )
-        )
-    except Exception:
-        # Policy evaluation must never make an otherwise valid direct Docs
-        # call fail just because an optional Agent Team config is malformed.
-        return False
 
 
 def _contains_any(text: str, terms: tuple[str, ...]) -> bool:

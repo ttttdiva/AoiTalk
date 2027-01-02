@@ -1,0 +1,9 @@
+<!-- From apps/web/src/features/chat. See assets/provider-notices.txt. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp"
+    android:viewportWidth="100" android:viewportHeight="100">
+    <path android:fillColor="#000000" android:fillType="evenOdd"
+        android:pathData="M 44 16 H 71 A 18 18 0 0 1 89 34 V 66 A 18 18 0 0 1 71 84 H 44 A 18 18 0 0 1 26 66 V 34 A 18 18 0 0 1 44 16 Z M 44 24 A 10 10 0 0 0 34 34 V 66 A 10 10 0 0 0 44 76 H 71 A 10 10 0 0 0 81 66 V 34 A 10 10 0 0 0 71 24 Z" />
+    <path android:fillColor="#000000" android:fillType="evenOdd"
+        android:pathData="M 15 32 H 26 V 38 H 15 A 3 3 0 0 1 15 32 Z M 10 47 H 26 V 53 H 10 A 3 3 0 0 1 10 47 Z M 15 62 H 26 V 68 H 15 A 3 3 0 0 1 15 62 Z" />
+</vector>

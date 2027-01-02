@@ -1,0 +1,10 @@
+.field {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+.field > input { min-width: 0; width: 100%; }
+.field > button { width: auto; }
+.field > small { grid-column: 1 / -1; overflow-wrap: anywhere; }

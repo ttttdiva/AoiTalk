@@ -1,0 +1,10 @@
+.reply {
+  display:flex;
+  flex-wrap:wrap;
+  width:100%;
+  gap:6px;
+  align-items:start;
+}
+.reply > :is(label,small) { flex-basis:100%; }
+.reply > div { flex:1 1 16rem; }
+.reply > button { margin-inline-start:auto; }

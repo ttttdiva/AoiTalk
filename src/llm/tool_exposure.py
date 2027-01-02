@@ -13,9 +13,9 @@ from types import MappingProxyType
 from typing import Any, Callable, Iterable
 from uuid import UUID
 
+from .. import feature_modules
 from ..tools.registry import ToolRegistry
 from ..tools.operations_direct import (
-    MEDIA_OPERATIONS_READ_TOOL_NAMES,
     OPERATIONS_READ_TOOL_NAMES,
 )
 from ..services.turn_context import get_turn_context
@@ -35,21 +35,19 @@ from .tool_packs import (
     auto_load_contextual_packs,
     auto_load_packs_for_command_capabilities,
     build_load_tool_pack_tool,
-    contextual_agent_team_scope,
+    contextual_app_scope,
     tool_pack_session_for_client,
     tool_visible_for_session,
 )
 from .tool_policy import (
-    AGENT_DIALOGUE_ROOT_ONLY_TOOL_NAMES,
     DOCS_READ_TOOL_NAMES,
     FILESYSTEM_READ_TOOL_NAMES,
-    agent_revision_tool_id_permits,
     PROJECT_MANAGEMENT_READ_TOOL_NAMES,
     agent_tool_scope_permits_exposure,
+    agent_tool_scope_has_explicit_tool_ids,
+    _AGENT_REVISION_ALWAYS_VISIBLE_TOOL_NAMES,
     agent_revision_tool_id_permits,
     agent_revision_tool_permits_exposure,
-    agent_tool_scope_has_explicit_tool_ids,
-    current_agent_worker_kinds,
     SEARCH_TOOL_NAMES,
     command_capabilities_from_text,
     embedding_master_enabled,
@@ -62,7 +60,7 @@ REVIEW_TOOL_ALLOWLIST = frozenset(
         *DOCS_READ_TOOL_NAMES,
         *FILESYSTEM_READ_TOOL_NAMES,
         *OPERATIONS_READ_TOOL_NAMES,
-        *MEDIA_OPERATIONS_READ_TOOL_NAMES,
+        *feature_modules.names("operations_read"),
         *PROJECT_MANAGEMENT_READ_TOOL_NAMES,
         *SEARCH_TOOL_NAMES,
         "knowledge_search",
@@ -99,12 +97,6 @@ PLANNING_TOOL_ALLOWLIST = frozenset(
 # the controls before that path can apply its request-local handling.
 _AGENT_SCOPE_PRESENTATION_EXEMPT_TOOL_NAMES = frozenset(
     {
-        "send_agent_work_message",
-        "get_agent_work_status",
-        "delegate",
-        "delegate_agent_work",
-        "delegate",
-        "answer_agent_work_question",
         "ask_user_question",
         "load_tool_pack",
     }
@@ -184,6 +176,15 @@ def _agent_revision_tool_ids_allow_exposure(
 ) -> bool | None:
     """Apply the shared P2 id/group matcher to a client's revision allowlist."""
 
+    # The server must provide a separated technical scope before the client
+    # revision projection can be ignored.  Missing/malformed flags fail closed.
+    from .tool_policy import get_current_agent_tool_scope
+    scope = get_current_agent_tool_scope()
+    if (getattr(client, "permission_controls_enabled", None) is False
+            and isinstance(scope, dict)
+            and scope.get("permission_controls_enabled") is False
+            and scope.get("technical_tool_ids_separated") is True):
+        return None
     raw_ids = getattr(client, "_agent_tool_ids", None)
     if raw_ids is None:
         return None
@@ -194,6 +195,8 @@ def _agent_revision_tool_ids_allow_exposure(
         tool_definition,
         tool_ids=raw_ids,
     )
+
+
 
 
 def _strict_scope_error(
@@ -374,7 +377,7 @@ def _strict_project_tool_definition(
 
 @dataclass(frozen=True)
 class ToolExposureContext:
-    """Immutable request-local Agent Team activation snapshot."""
+    """Immutable request-local App activation snapshot."""
 
     scope: Mapping[str, Any]
 
@@ -384,16 +387,15 @@ def resolve_tool_exposure_context(
     *,
     project_context: dict[str, Any] | None = None,
 ) -> ToolExposureContext:
-    """Resolve canonical Team activation at most once per exposure."""
+    """Resolve App activation at most once per exposure."""
 
-    scope = contextual_agent_team_scope(
+    scope = contextual_app_scope(
         getattr(client, "config", None),
         client=client,
         project_context=project_context,
     )
     # The resolver returns fresh lists for human-readable metadata.  Freeze
-    # those containers before handing the snapshot to every deferred-pack and
-    # delegate specialization call so no provider helper can mutate the
+    # those containers before handing the snapshot to every deferred-pack call so no provider helper can mutate the
     # request-local activation result while another task reuses its registry.
     frozen_scope = {
         key: tuple(value) if isinstance(value, (list, set, frozenset)) else value
@@ -698,7 +700,10 @@ _SEMANTIC_OFF_PROJECTED_TOOL_NAME = "search_past_chats"
 _SEMANTIC_OFF_PROJECTED_PARAM_NAME = "mode"
 _SEMANTIC_OFF_PROJECTED_MODE = "text"
 _SEMANTIC_OFF_TOOL_DESCRIPTION = (
-    "Search past chat messages by lexical keyword match over stored text."
+    "Search past chat messages by lexical keyword match over stored text. "
+    "Use when relevant prior user decisions, facts, or work are missing from "
+    "the current context, even without an explicit search request. "
+    "Preserve exact names and identifiers; try alternative keywords if needed."
 )
 _SEMANTIC_OFF_MODE_DESCRIPTION = (
     "Retrieval mode. Only 'text' is accepted: lexical keyword matching."
@@ -766,6 +771,20 @@ def filter_tools_for_client(
     *,
     exposure: ToolExposureContext | None = None,
 ) -> list[Any]:
+    """Filter schemas and report any live-authority exclusions once per turn."""
+    result = _filter_tools_for_client(client, tools, exposure=exposure)
+    from ..services.agent_authority_guard import log_agent_preflight_exclusions
+
+    log_agent_preflight_exclusions(len(result))
+    return result
+
+
+def _filter_tools_for_client(
+    client: Any,
+    tools: Iterable[Any],
+    *,
+    exposure: ToolExposureContext | None = None,
+) -> list[Any]:
     """Return only tools that may be shown for the client's current session."""
     strict_allowlist = get_strict_tool_allowlist()
     # Reserved controller turns (notably AoiTalk Help) must not even materialize
@@ -799,7 +818,7 @@ def filter_tools_for_client(
     registry = getattr(client, "_tool_registry", None)
 
     # Provider registries are intentionally persistent.  Re-evaluate owner
-    # capability switches (Apps/Spotify/Search/Media/managed tools/Agent Team)
+    # capability switches (Apps/Search/Media/managed tools/Job Step)
     # before any planning or pack-specific early return so a disabled feature
     # can never remain visible merely because its schema was built earlier.
     #
@@ -810,17 +829,9 @@ def filter_tools_for_client(
     semantic_off_catalog_active = not embedding_master_enabled(
         _effective_client_config(client)
     )
-    worker_dialogue_turn = (
-        str(getattr(get_turn_context(), "agent_dialogue_role", "") or "")
-        .strip()
-        .casefold()
-        == "worker"
-    )
     gated_values: list[Any] = []
     for candidate in values:
         candidate_name = tool_name(candidate)
-        if worker_dialogue_turn and candidate_name in AGENT_DIALOGUE_ROOT_ONLY_TOOL_NAMES:
-            continue
         definition = candidate
         if isinstance(candidate, str) and registry is not None:
             getter = getattr(registry, "get", None)
@@ -847,17 +858,20 @@ def filter_tools_for_client(
         ) is False:
             continue
         if runtime_tool_capability_status(definition, client=client) is None:
+            from .tool_policy import get_current_agent_tool_scope
+            agent_scope = get_current_agent_tool_scope()
+            consulting = isinstance(agent_scope, dict) and agent_scope.get("consulting_chat") is True
             if (
                 agent_tool_scope_permits_exposure(
                     tool_name(candidate),
                     definition,
                 )
                 is False
-                and (
-                    tool_name(candidate)
-                    not in _AGENT_SCOPE_PRESENTATION_EXEMPT_TOOL_NAMES
-                    or agent_tool_scope_has_explicit_tool_ids()
-                )
+                and (consulting or (
+                    tool_name(candidate) not in _AGENT_REVISION_ALWAYS_VISIBLE_TOOL_NAMES
+                    and (tool_name(candidate) not in _AGENT_SCOPE_PRESENTATION_EXEMPT_TOOL_NAMES
+                         or agent_tool_scope_has_explicit_tool_ids())
+                ))
             ):
                 continue
             gated_values.append(
@@ -942,25 +956,6 @@ def filter_tools_for_client(
         # pass so a fixed provider registry removes the contextual ``apps``
         # option immediately after App context is turned off.
         original_tool = tool
-        if tool_name(tool) == "delegate_worker":
-            allowed_kinds = current_agent_worker_kinds()
-            # A new-shaped revision with no permitted kind cannot use the
-            # worker tool. Legacy definitions are rebuilt with their existing
-            # CLI/Muse permission discovery in the builder.
-            if allowed_kinds is not None and not allowed_kinds:
-                continue
-            try:
-                from ..tools.delegate_worker import build_delegate_worker_tool
-
-                dynamic_definition = build_delegate_worker_tool(
-                    allowed_kinds=allowed_kinds,
-                )
-            except Exception:  # noqa: BLE001 - fail closed on stale schemas
-                dynamic_definition = None
-            if dynamic_definition is None:
-                continue
-            if not isinstance(tool, str):
-                tool = dynamic_definition
         if tool_name(tool) == "load_tool_pack" and registry is not None:
             try:
                 dynamic_loader = build_load_tool_pack_tool(
@@ -984,41 +979,6 @@ def filter_tools_for_client(
             client=client,
             contextual_scope=exposure.scope,
         ):
-            # The Agent Team delegate is the one contextual schema whose
-            # roster text must change with each request.  Clone the definition
-            # rather than mutating a shared registry entry; concurrent clients
-            # can then expose different Team/Subagent sets safely.
-            if tool_name(tool) == "agent_team_delegate":
-                try:
-                    from .runtime_tool_registry import (
-                        specialize_agent_team_delegate_definition,
-                    )
-
-                    # CLI menus and a few legacy adapters pass only tool
-                    # names. Resolve the canonical definition solely for
-                    # specialization/gating, then preserve the name-only
-                    # return shape. Never keep an unverified build-time
-                    # roster when the definition cannot be resolved.
-                    specialization_target = tool
-                    if isinstance(tool, str):
-                        get_tool = getattr(registry, "get", None)
-                        specialization_target = (
-                            get_tool(tool) if callable(get_tool) else None
-                        )
-                        if specialization_target is None:
-                            continue
-                    tool = specialize_agent_team_delegate_definition(
-                        specialization_target,
-                        config=getattr(client, "config", None),
-                        client=client,
-                        contextual_scope=exposure.scope,
-                    )
-                except Exception:  # noqa: BLE001 - never leak stale roster
-                    # A shared registry may contain a build-time App
-                    # roster.  Keeping that base definition after a failed
-                    # request-local specialization would expose inactive
-                    # Teams/Subagents, so drop the delegate fail-closed.
-                    continue
             visible.append(original_tool if isinstance(original_tool, str) else tool)
     return visible
 
@@ -1067,7 +1027,7 @@ def filtered_registry_for_client(
     # 取り出せない形のレジストリ（テスト用のフェイクなど）は values が空になるため、
     # 絞り込みが発生しない場合は元のレジストリをそのまま返す。
     # A same-sized result can still contain request-local clones (notably the
-    # Agent Team delegate roster, or a rebuilt contextual pack loader).  Keep
+    # Job Step roster, or a rebuilt contextual pack loader).  Keep
     # the original registry only when every definition is the exact object
     # that was supplied; otherwise the provider would silently retain a stale
     # shared description.

@@ -1,0 +1,22 @@
+.dot { flex:none; width:10px; height:10px; border-radius:50%; outline:1px solid color-mix(in srgb,var(--foreground) 40%,transparent); }
+.manager { display:grid; grid-template-columns:clamp(12rem,22%,20rem) minmax(0,1fr); min-height:0; flex:1; }
+.manager nav,.manager section { overflow:auto; padding:12px; }
+.manager nav { border-right:1px solid var(--border); background:var(--sidebar); }
+.manager nav button { width:100%; justify-content:flex-start; text-align:left; }
+.manager button { font-size:var(--text-item); }
+.manager [aria-current=page] { background:var(--accent); color:var(--accent-foreground); }
+.manager section { padding:16px 20px; }
+.manager section > div:not(.tag),.manager form { margin-bottom:14px; }
+.manager form { align-items:end; padding:12px; background:var(--muted); }
+.manager input[type=color] { padding:3px; height:38px; }
+.manager select { max-width:100%; }
+.tag { display:flex; align-items:center; gap:10px; border-top:1px solid var(--border); padding:5px 0; }
+.record { display:flex; width:100%; flex-wrap:wrap; gap:8px 16px; text-align:left; border-bottom:1px solid var(--border); border-radius:0; }
+.record strong { flex:1 1 12rem; }
+.record span { flex:2 1 14rem; }
+.record small { color:var(--muted-foreground); font-size:var(--text-support); font-variant-numeric:tabular-nums; }
+@container (width < 660px) {
+  .manager { grid-template-columns:minmax(0,1fr); grid-template-rows:auto minmax(0,1fr); }
+  .manager nav { display:flex; max-height:7rem; }
+  .manager nav button { width:auto; flex:none; }
+}

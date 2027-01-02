@@ -3,6 +3,7 @@
 manager.py から責務分割したもの。メソッド本体のロジックは一切変更していない。
 """
 
+import asyncio
 import concurrent.futures
 import contextvars
 import json
@@ -11,14 +12,33 @@ import re
 import time
 from typing import Any, Awaitable, Callable, Dict, Generator, List, Optional, Union
 
-from ..generation_error import require_complete_model_output
-from ..native_runtime import responses_output_text
-from ..openrouter_provider_routing import merge_provider_options_into_extra_body
+from ..call_observation import (
+    observe_attempt_finished,
+    observe_attempt_started,
+    observe_http_429,
+    observe_terminal,
+)
+from ..generation_error import ModelOutputIncompleteError, require_complete_model_output
+# edition:personal begin free-team
+from ..hiapi_thinking import apply_hiapi_thinking
+# edition:personal end free-team
+from ..multimodal import openai_content_parts
+from ..native_runtime import (
+    _responses_call_to_chat_tool_call, _responses_function_calls, _responses_input_items,
+    responses_output_text,
+)
+from ..openrouter_provider_routing import (
+    enforce_openrouter_zero_price,
+    merge_provider_options_into_extra_body,
+    openrouter_reasoning_option,
+)
 from ..conversation_context import normalize_usage, persist_usage_sync
 from ...services.outbound_privacy_service import EgressDescriptor, OutboundPrivacyGateway
 from ...services.turn_context import (
     AOITALK_HELP_ISOLATED_SYSTEM_PROMPT,
+    plain_generation_requires_help_prompt,
     get_turn_context,
+    usage_ledger_suppressed,
 )
 
 logger = logging.getLogger(__name__)
@@ -29,6 +49,71 @@ SteeringCallback = Callable[[], Awaitable[List[str]]]
 _SEARCH_TOOL_URL_RE = re.compile(r"https?://[^\s<>()\[\]{}\"'、。]+")
 _SEARCH_OUTPUT_LIMIT = 12000
 _SEARCH_URL_LIMIT = 20
+
+
+
+def _observed_finish_reason(response: Any) -> str | None:
+    """The provider's finish reason for the call observer: a chat completion's finish_reason, or a Responses status mapped to the same closed
+    vocabulary.  ``None`` when the response says nothing (unknown stays unknown).  Never raises."""
+
+    try:
+        if getattr(response, "choices", None) is not None or (isinstance(response, dict) and response.get("choices") is not None):
+            from ..provider_terminal import normalize_chat_terminal
+
+            return normalize_chat_terminal(response).get("finish_reason")
+        from ..provider_terminal import normalize_responses_terminal
+
+        terminal = normalize_responses_terminal(response)
+        state = terminal.get("state")
+        if state == "complete":
+            return "stop"
+        if state == "incomplete":
+            return {"max_output_tokens": "length", "content_filter": "content_filter"}.get(terminal.get("incomplete_reason"), "other")
+        if state == "interrupted":
+            return "error"
+    except Exception:
+        return None
+    return None
+
+
+def _job_reasoning_content(message: Any, *, gateway_alias: bool = False) -> str | None:
+    """Read provider-specific opaque replay state, not user-visible output."""
+    # Vercel's response exposes the upstream reasoning_content as reasoning.
+    # Accept that alias only for a model whose wire contract requires replay.
+    fields = ("reasoning_content", "reasoning") if gateway_alias else ("reasoning_content",)
+    for field in fields:
+        if isinstance(message, dict):
+            value = message.get(field)
+            if isinstance(value, str):
+                return value
+            continue
+        value = getattr(message, field, None)
+        if isinstance(value, str):
+            return value
+        extra = getattr(message, "model_extra", None)
+        if isinstance(extra, dict) and isinstance(extra.get(field), str):
+            return extra[field]
+        dump = getattr(message, "model_dump", None)
+        if callable(dump):
+            try:
+                dumped = dump()
+            except Exception:
+                dumped = None
+            if isinstance(dumped, dict) and isinstance(dumped.get(field), str):
+                return dumped[field]
+    return None
+
+
+async def _record_async(client, response, **kwargs):
+    # Emit terminal callbacks on the originating loop. Only the synchronous
+    # storage bridge may wait on a worker thread, with the same turn context.
+    pending = []
+    client._record_generation_usage(response, _pending_usage=pending, **kwargs)
+    for fields in pending:
+        try:
+            await asyncio.to_thread(persist_usage_sync, client, **fields)
+        except Exception:
+            logger.debug("generation usage persistence failed", exc_info=True)
 
 
 class GenerationApiMixin:
@@ -134,7 +219,7 @@ class GenerationApiMixin:
         base_url = str(
             getattr(getattr(self, "_openai_client", None), "base_url", "") or ""
         )
-        from ...services.free_team_service import openai_credential_identity
+        from ..openai_admission import credential_identity as openai_credential_identity
         model = str(payload.get("model") or getattr(self, "model_name", "") or "")
         if provider == "openai" and transport == "openai.responses":
             # Plain/memory helpers bypass the native agent's ModelSettings.
@@ -143,6 +228,12 @@ class GenerationApiMixin:
             effort = self._get_reasoning_effort()
             if effort:
                 payload = {**payload, "reasoning": {**(payload.get("reasoning") or {}), "effort": effort}}
+        if transport == "openai.responses":
+            from ...aoidots.cache_policy import apply_responses_cache_policy, current_cache_scope
+
+            if current_cache_scope() is not None:
+                payload = dict(payload)
+                apply_responses_cache_policy(payload, provider=provider, base_url=base_url)
         # Output limits are never injected here.  Only an explicit limit (the
         # caller's payload field or runtime.target_max_output_tokens below)
         # reaches the wire; otherwise the provider's own maximum applies and
@@ -168,30 +259,47 @@ class GenerationApiMixin:
             payload[token_key] = limit
         if limit is not None or (budget is not None and budget.max_requests is not None):
             payload = constrain_model_request_extra_body(payload)
+        request_sends = [0]  # sends of THIS request so far: a send after the first is a re-send (observation only)
+
         async def bounded_sender(outbound):
             record_bounded_model_request(outbound)
-            attribution_identity = getattr(
-                getattr(self, "_openai_client", None),
-                "_aoitalk_provider_key_identity",
-                None,
-            )
-            consumer_id = (
-                provider_key_consumer_id
-                or getattr(self, "_provider_key_consumer_id", None)
-                or "base_model:openai"
-            )
-            if provider == "openai" and attribution_identity is not None:
-                from ...services.provider_key_attribution_service import (
-                    call_with_provider_key_attribution,
+            observe_attempt_started(resend=request_sends[0] > 0)
+            request_sends[0] += 1
+            returned = False
+            try:
+                attribution_identity = getattr(
+                    getattr(self, "_openai_client", None),
+                    "_aoitalk_provider_key_identity",
+                    None,
                 )
+                consumer_id = (
+                    provider_key_consumer_id
+                    or getattr(self, "_provider_key_consumer_id", None)
+                    or "base_model:openai"
+                )
+                if provider == "openai" and attribution_identity is not None:
+                    from ...services.provider_key_attribution_service import (
+                        call_with_provider_key_attribution,
+                    )
 
-                return await call_with_provider_key_attribution(
-                    lambda: sender(outbound),
-                    identity=attribution_identity,
-                    consumer_id=consumer_id,
-                )
-            return await sender(outbound)
+                    response = await call_with_provider_key_attribution(
+                        lambda: sender(outbound),
+                        identity=attribution_identity,
+                        consumer_id=consumer_id,
+                    )
+                else:
+                    response = await sender(outbound)
+                returned = True
+                return response
+            except Exception as error:
+                observe_http_429(error)  # a received 429 is counted whether or not anything retries it (observation only)
+                raise
+            finally:
+                observe_attempt_finished(returned=returned)
         active_gateway = gateway or self._privacy_gateway_for_generation()
+        client = getattr(self, "_openai_client", None) if provider == "openai" else None
+        counter = getattr(getattr(getattr(client, "responses", None), "input_tokens", None), "count", None)
+        counter_options = {"input_counter": counter} if callable(counter) and "input" in payload else {}
         return await active_gateway.execute(
             payload,
             provider=provider,
@@ -206,14 +314,15 @@ class GenerationApiMixin:
             source_kind=source_kind,
             model=model,
             credential_identity=openai_credential_identity(getattr(self, "_openai_client", None)),
+            **counter_options,
             sdk_max_retries=(
                 getattr(getattr(self, "_openai_client", None), "max_retries", None)
-                if provider == "openai"
+                if provider in {"openai", "anthropic"}
                 else None
             ),
             httpx_transport_retries=(
                 getattr(getattr(self, "_openai_client", None), "_aoitalk_httpx_transport_retries", None)
-                if provider == "openai"
+                if provider in {"openai", "anthropic"}
                 else None
             ),
         )
@@ -227,6 +336,7 @@ class GenerationApiMixin:
         request_type: str,
         started_at: float | None = None,
         is_streaming: bool = False,
+        _pending_usage: list | None = None,
     ) -> dict[str, Any]:
         """Persist one successful ephemeral/provider API response immediately.
 
@@ -251,9 +361,15 @@ class GenerationApiMixin:
             resolved_model=(str(resolved_model) if resolved_model else None),
         )
         self._capture_ephemeral_usage_if_requested(usage)
-        if bool(
+        observe_terminal(
+            finish_reason=_observed_finish_reason(response),
+            usage=usage,
+            model=resolved_model,
+        )
+        suppressed = bool(
             getattr(get_turn_context(), "suppress_automatic_context", False)
-        ):
+        )
+        if suppressed and usage_ledger_suppressed():
             # Help is a transient Guide projection. Even opted-in callers may
             # inspect provider usage, but suppressed turns still create no
             # ordinary TokenUsage rows.
@@ -262,7 +378,7 @@ class GenerationApiMixin:
         # ``None`` fields for callers that compare key sets.  Do not turn that
         # shape into a fabricated zero-token TokenUsage row.
         if not usage or all(
-            usage.get(key) is None for key in ("input_tokens", "output_tokens")
+            usage.get(key) is None for key in ("input_tokens", "output_tokens", "total_tokens", "provider_reported_cost")
         ):
             return {}
         latency_ms = 0
@@ -272,8 +388,7 @@ class GenerationApiMixin:
             except Exception:
                 latency_ms = 0
         try:
-            persist_usage_sync(
-                self,
+            fields = dict(
                 provider=str(getattr(self, "provider_label", "openai") or "openai"),
                 model=str(getattr(self, "model_name", "") or ""),
                 usage=usage,
@@ -281,11 +396,17 @@ class GenerationApiMixin:
                 latency_ms=latency_ms,
                 is_streaming=bool(is_streaming),
             )
+            if _pending_usage is None:
+                persist_usage_sync(self, **fields)
+            else:
+                _pending_usage.append(fields)
         except Exception:
             # Usage persistence must never turn a successful internal request
             # into a failed title/memory/plain-text operation.
             logger.debug("generation usage persistence failed", exc_info=True)
-        return usage
+        # A Job turn is recorded in token_usage, but keeps the suppressed-turn
+        # return value.
+        return {} if suppressed else usage
 
     def _merge_openrouter_usage_extra_body(
         self,
@@ -300,11 +421,23 @@ class GenerationApiMixin:
         # details (including provider-reported cost) on plain completions.
         usage_option["include"] = True
         merged["usage"] = usage_option
-        return merge_provider_options_into_extra_body(
+        # Plain generation on OpenRouter is always Chat Completions (the Responses branch above is OpenAI only), so the strength travels as
+        # ``extra_body.reasoning``.  Present only for a client that was opted in; a value the caller already put in ``extra_body`` wins.
+        reasoning_option = openrouter_reasoning_option(getattr(self, "config", None))
+        if reasoning_option and "reasoning" not in merged:
+            merged["reasoning"] = reasoning_option
+        return enforce_openrouter_zero_price(merge_provider_options_into_extra_body(
             merged,
             getattr(self, "config", None),
             str(getattr(self, "model_name", "") or ""),
-        )
+        ), getattr(self, "config", None), str(getattr(self, "model_name", "") or ""))
+
+    def _enforce_openrouter_outbound(self, outbound: dict[str, Any]) -> dict[str, Any]:
+        if getattr(self, "provider_label", "") != "openrouter":
+            return outbound
+        result = dict(outbound)
+        result["extra_body"] = enforce_openrouter_zero_price(result.get("extra_body"), getattr(self, "config", None), result.get("model"))
+        return result
 
     def chat(
         self,
@@ -313,11 +446,32 @@ class GenerationApiMixin:
         temperature: float = 0.7,
         max_tokens: Optional[int] = None,
     ) -> str:
-        prompt = "\n".join(
-            f"{message.get('role', 'user')}: {message.get('content', '')}"
-            for message in messages
-        )
-        return self.generate_response(prompt, stream=False)
+        """Generate one plain completion from caller-owned role messages.
+
+        This is the ``LLMProvider.chat`` contract: the caller (for example a
+        Job ``api_llm`` Attempt) owns the system prompt, the transcript and any
+        text tool loop.  It never runs the character Agent, its persona,
+        history or Agents SDK tools, so it also works on lightweight clients
+        whose ``self.agent`` is intentionally ``None``.  ``temperature`` is
+        accepted for protocol compatibility and is not sent, matching
+        ``generate_plain_text_async``.
+        """
+        worker_context = contextvars.copy_context()
+
+        def _run() -> str:
+            return asyncio.run(
+                self._generate_plain_messages_async(
+                    messages, request_type="chat", max_tokens=max_tokens
+                )
+            )
+
+        # The caller may be a thread that already runs an event loop; use a
+        # private loop in a worker that keeps the caller's ContextVars.  Every
+        # call therefore gets a new loop, so the client must not keep idle
+        # connections between calls: a Job Attempt's client is built with
+        # ``reuse_connections=False`` (see ``create_async_openai_client``).
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+            return executor.submit(worker_context.run, _run).result()
 
     def stream_chat(
         self,
@@ -404,13 +558,12 @@ class GenerationApiMixin:
             print(f"[AgentLLMClient] タイムアウトエラー")
             if suppress_automatic_context:
                 raise
-            personality = (
-                self.config.get_character_config(self.character_name).get(
-                    "personality", {}
-                )
-                if self.config
-                else {}
-            )
+            personality = {}
+            if self.config and str(self.character_name or "").strip():
+                try:
+                    personality = self.config.get_character_config(self.character_name).get("personality", {})
+                except FileNotFoundError:
+                    personality = {}
             return personality.get("fallbackReply", "エラーが発生しました")
 
         except Exception as e:
@@ -420,13 +573,12 @@ class GenerationApiMixin:
             traceback.print_exc()
             if suppress_automatic_context:
                 raise
-            personality = (
-                self.config.get_character_config(self.character_name).get(
-                    "personality", {}
-                )
-                if self.config
-                else {}
-            )
+            personality = {}
+            if self.config and str(self.character_name or "").strip():
+                try:
+                    personality = self.config.get_character_config(self.character_name).get("personality", {})
+                except FileNotFoundError:
+                    personality = {}
             return personality.get("fallbackReply", "エラーが発生しました")
 
     def _extract_stream_tool_call_id(self, item: Any) -> str | None:
@@ -534,97 +686,6 @@ class GenerationApiMixin:
             "truncated": truncated,
         }
 
-    def _extract_scene_description(self, response: str) -> Optional[str]:
-        """応答から画像生成用のシーン描写を抽出する。"""
-        import re
-
-        match = re.search(r"\[SCENE_DESCRIPTION:\s*(.+?)\]", response, re.DOTALL)
-        if not match:
-            return None
-
-        scene_description = match.group(1).strip()
-        return scene_description or None
-
-    def _strip_scene_description_markers(self, response: str) -> str:
-        """表示・保存する応答から画像生成マーカーを除去する。"""
-        import re
-
-        return re.sub(r"\n?\[SCENE_DESCRIPTION:\s*.+?\]\s*", "", response, flags=re.DOTALL).strip()
-
-    async def _generate_scene_image_async(
-        self,
-        scene_description: str,
-        *,
-        message_id: str,
-    ) -> Optional[Dict[str, Any]]:
-        """Roleplay シーン画像を生成し、永続 media と表示用タグを返す。"""
-        try:
-            from ...services.character_service import get_character_for_prompt
-            from ...services.generated_media_service import (
-                generate_roleplay_scene_media,
-                should_attempt_roleplay_generation,
-            )
-
-            char_data = await get_character_for_prompt(self.character_name)
-            session_id = str(getattr(self, "current_session_id", "") or "")
-            owner_user_id = str(
-                getattr(self, "session_user_id", None)
-                or self._get_session_user_id()
-                or ""
-            )
-            if not session_id or not message_id:
-                return None
-
-            if not await should_attempt_roleplay_generation(
-                character_data=char_data,
-                scene_description=scene_description,
-                session_id=session_id,
-                config=getattr(self, "config", None),
-            ):
-                return None
-
-            appearance_tags = ""
-            negative_tags = ""
-            comfyui_overrides: Dict[str, Any] = {}
-            character_type = ""
-            if char_data:
-                appearance_tags = char_data.get("appearance_tags", "")
-                negative_tags = char_data.get("negative_tags", "")
-                comfyui_overrides = char_data.get("comfyui_config", {}) or {}
-                character_type = str(char_data.get("character_type") or "")
-
-            from ...services.image_prompt_builder import build_image_prompt
-
-            prompt, default_negative = await build_image_prompt(
-                self.history_manager.get_all(),
-                appearance_tags,
-                scene_description,
-                usage_context=self,
-                roleplay_pov=character_type == "roleplay",
-            )
-            negative_parts = [p for p in [negative_tags, default_negative] if p]
-            combined_negative = ", ".join(negative_parts)
-
-            logger.info(
-                "[AgentLLMClient] シーン画像生成開始: %s...",
-                prompt[:80],
-            )
-
-            return await generate_roleplay_scene_media(
-                owner_user_id=owner_user_id,
-                session_id=session_id,
-                message_id=message_id,
-                scene_description=scene_description,
-                positive_prompt=prompt,
-                negative_prompt=combined_negative,
-                comfyui_overrides=comfyui_overrides,
-                engine="comfyui",
-                config=getattr(self, "config", None),
-            )
-        except Exception as e:
-            logger.error("[AgentLLMClient] シーン画像生成タスクエラー: %s", e)
-            return None
-
     async def generate_memory_extraction_async(
         self,
         prompt: str,
@@ -661,7 +722,8 @@ class GenerationApiMixin:
             except Exception as first_error:
                 print(f"[AgentLLMClient] Dreamingメモリ抽出に失敗: {first_error}")
                 raise first_error
-            self._record_generation_usage(
+            await _record_async(
+                self,
                 response,
                 request_type="memory_extraction",
                 started_at=started_at,
@@ -724,7 +786,7 @@ class GenerationApiMixin:
                 kwargs,
                 transport="openai.chat.completions",
                 sender=lambda outbound: self._openai_client.chat.completions.create(
-                    **outbound
+                    **self._enforce_openrouter_outbound(outbound)
                 ),
                 source_kind="memory_extraction",
                 gateway=gateway,
@@ -749,7 +811,8 @@ class GenerationApiMixin:
             except Exception:
                 print(f"[AgentLLMClient] Dreamingメモリ抽出に失敗: {first_error}")
                 raise first_error
-            self._record_generation_usage(
+            await _record_async(
+                self,
                 response,
                 # Compatibility fallback is still part of the same memory
                 # extraction operation.  Keep the dashboard category stable
@@ -759,7 +822,8 @@ class GenerationApiMixin:
                 started_at=retry_started_at,
             )
         else:
-            self._record_generation_usage(
+            await _record_async(
+                self,
                 response,
                 request_type="memory_extraction",
                 started_at=started_at,
@@ -777,8 +841,9 @@ class GenerationApiMixin:
         *,
         system_prompt: Optional[str] = None,
         request_type: str = "plain",
+        image_data: Any = None,
     ) -> str:
-        """ツールなしのプレーンテキスト応答を生成する。
+        """ツールなしのプレーンテキスト応答を生成する。``image_data`` は指示に添える画像。
 
         公式 OpenAI 経路は Responses API、openrouter などは chat.completions を使う。
         """
@@ -787,19 +852,187 @@ class GenerationApiMixin:
             "instruction exactly. Do not call tools and output only "
             "the requested format."
         )
-        if bool(
-            getattr(get_turn_context(), "suppress_automatic_context", False)
-        ):
+        if plain_generation_requires_help_prompt():
             system = AOITALK_HELP_ISOLATED_SYSTEM_PROMPT
+        return await self._generate_plain_messages_async(
+            [
+                {"role": "system", "content": system},
+                {"role": "user", "content": openai_content_parts(prompt, image_data)},
+            ],
+            request_type=request_type,
+        )
+
+    def supports_job_native_tools(self) -> bool:
+        """The official Claude compatibility endpoint supports auto tools, not forced choice."""
+        if getattr(self, "provider_label", "") != "anthropic":
+            return False
+        client = getattr(self, "_openai_client", None)
+        return str(getattr(client, "base_url", "")).rstrip("/") == "https://api.anthropic.com/v1"
+
+    async def generate_job_native_async(
+        self, messages: List[Dict[str, Any]], *, tools: List[Dict[str, Any]], max_tokens: int | None = None,
+    ) -> Dict[str, Any]:
+        """Send one Job tool turn through the normal privacy and quota gateway."""
+        system = "\n\n".join(str(m.get("content") or "") for m in messages if m.get("role") == "system" and m.get("content"))
+        turns = [dict(m) for m in messages if m.get("role") != "system"]
+        if getattr(self, "provider_label", "") == "openai":
+            return await self._generate_job_responses(turns, system, tools, max_tokens)
+        payload = {"model": self.model_name, "messages": ([{"role": "system", "content": system}] if system else []) + turns,
+                   **({"max_tokens": max(1, int(max_tokens))} if max_tokens is not None else {})}
+        if tools:
+            payload["tools"] = tools
+            if self.supports_job_native_tools():
+                payload["tool_choice"] = "auto"
+                # Claude's compatibility API associates tool results by ID;
+                # a catalog-resolved local name is not a tool-message field.
+                for turn in turns:
+                    if turn.get("role") == "tool":
+                        turn.pop("name", None)
+        # edition:personal begin free-team
+        if getattr(self, "provider_label", "") == "hiapi":
+            payload = apply_hiapi_thinking(payload, getattr(self, "config", None), has_tools=bool(tools))
+        # edition:personal end free-team
+        started_at = time.monotonic()
+        gateway = self._privacy_gateway_for_generation()
+        response = await self._execute_model_request(
+            payload, transport="openai.chat.completions",
+            sender=lambda outbound: self._openai_client.chat.completions.create(
+                **self._enforce_openrouter_outbound(outbound)
+            ),
+            source_kind="chat", gateway=gateway,
+        )
+        await _record_async(self, response, request_type="chat", started_at=started_at)
+        provider = getattr(self, "provider_label", "")
+        from ..provider_extensions import native_reasoning_replay_required, provider_spec, response_matches_request
+        # edition:personal begin free-team
+        spec = provider_spec(provider)
+        if (tools and spec is not None and spec.substitutes
+                and not response_matches_request(self.model_name, getattr(response, "model", None))):
+            # The requested native-tool qualification belongs to that model,
+            # not to a replacement selected inside this provider.
+            raise ModelOutputIncompleteError(
+                "free_cloud_native_model_substituted", transport="openai.chat.completions", request_type="chat",
+            )
+        # edition:personal end free-team
+        choices = getattr(response, "choices", None) or []
+        message = getattr(choices[0], "message", None) if choices else None
+        content = str(getattr(message, "content", None) or "")
+        calls = [call.model_dump(exclude_none=True) if hasattr(call, "model_dump") else call for call in (getattr(message, "tool_calls", None) or [])]
+        # A tool-only continuation is valid, but a truncated response is not.
+        require_complete_model_output(response, content or ("tool_calls" if calls else ""),
+                                      transport="openai.chat.completions", request_type="chat")
+        for call in calls:
+            if not isinstance(call, dict) or not isinstance(call.get("function"), dict):
+                continue
+            function = call["function"]
+            try:
+                arguments = json.loads(function.get("arguments"))
+                if isinstance(arguments, dict):
+                    arguments = gateway.restore_tool_arguments(arguments, tool_name=function.get("name"))
+                    function["arguments"] = json.dumps(arguments, ensure_ascii=False)
+            except (TypeError, ValueError):
+                pass  # The Job loop classifies malformed arguments as invalid output.
+        result = {"content": gateway.restore(content), "tool_calls": calls}
+        requires_replay = native_reasoning_replay_required(provider, self.model_name)
+        reasoning = _job_reasoning_content(message, gateway_alias=requires_replay)
+        if isinstance(reasoning, str):
+            if requires_replay:
+                result["reasoning_content"] = reasoning
+            # edition:personal begin free-team
+            elif provider == "hiapi":
+                from ...services.runtime_policy_utils import config_get
+                effort = str(config_get(getattr(self, "config", None), "hiapi.reasoning_effort", "none") or "none").strip().lower()
+                if effort in {"high", "max"}:
+                    result["reasoning_content"] = reasoning
+            # edition:personal end free-team
+        return result
+
+    async def _generate_job_responses(self, turns, system, tools, max_tokens):
+        """Replay a Job's native Responses items without storing a provider conversation."""
+        inputs = []
+        for turn in turns:
+            inputs.extend(turn.get("responses_items") or _responses_input_items([turn]))
+        payload = {"model": self.model_name, "instructions": system, "input": inputs,
+                   "store": False, "include": ["reasoning.encrypted_content"],
+                   "tools": [{"type": "function", **tool["function"], "strict": False} for tool in tools]}
+        if max_tokens is not None:
+            payload["max_output_tokens"] = max(1, int(max_tokens))
+        started_at = time.monotonic()
+        gateway = self._privacy_gateway_for_generation()
+        response = await self._execute_model_request(
+            payload, transport="openai.responses",
+            sender=lambda outbound: self._openai_client.responses.create(**outbound),
+            source_kind="chat", gateway=gateway,
+        )
+        await _record_async(self, response, request_type="chat", started_at=started_at)
+        content = responses_output_text(response)
+        items = response.output or []
+        calls = [_responses_call_to_chat_tool_call(item) for item in _responses_function_calls(items)]
+        require_complete_model_output(response, content or ("tool_calls" if calls else ""),
+                                      transport="openai.responses", request_type="chat")
+        for call in calls:
+            function = call["function"]
+            try:
+                arguments = json.loads(function["arguments"])
+            except (TypeError, ValueError):
+                continue
+            if isinstance(arguments, dict):
+                arguments = gateway.restore_tool_arguments(arguments, tool_name=function["name"])
+                function["arguments"] = json.dumps(arguments, ensure_ascii=False)
+        return {"content": gateway.restore(content), "tool_calls": calls,
+                "responses_items": [item.model_dump(exclude_none=True) for item in items]}
+
+    async def _generate_plain_messages_async(
+        self,
+        messages: List[Dict[str, Any]],
+        *,
+        request_type: str,
+        max_tokens: Optional[int] = None,
+    ) -> str:
+        """Send role messages as one tool-free provider request.
+
+        System messages are merged into one leading instruction block because
+        several OpenAI-compatible providers reject non-leading system turns.
+        """
+        system = "\n\n".join(
+            str(message.get("content") or "")
+            for message in messages
+            if message.get("role") == "system" and message.get("content")
+        )
+        turns = [
+            {
+                "role": "assistant" if message.get("role") == "assistant" else "user",
+                "content": message.get("content") or "",
+            }
+            for message in messages
+            if message.get("role") != "system"
+        ] or [{"role": "user", "content": ""}]
         if getattr(self, "provider_label", "openai") == "openai":
+            # Responses API uses input_text/input_image in place of the
+            # chat-completions content parts used by the shared client.
+            for turn in turns:
+                if isinstance(turn["content"], list):
+                    turn["content"] = [
+                        {"type": "input_text", "text": part["text"]}
+                        if part.get("type") == "text" else
+                        {"type": "input_image", "image_url": part["image_url"]["url"]}
+                        if part.get("type") == "image_url" else part
+                        for part in turn["content"]
+                    ]
             started_at = time.monotonic()
             gateway = self._privacy_gateway_for_generation()
             request_kwargs = {
                 "model": self.model_name,
                 "instructions": system,
-                "input": prompt or "",
+                "input": (
+                    turns[0]["content"]
+                    if len(turns) == 1 and turns[0]["role"] == "user" and isinstance(turns[0]["content"], str)
+                    else turns
+                ),
                 "store": False,
             }
+            if max_tokens is not None:
+                request_kwargs["max_output_tokens"] = max(1, int(max_tokens))
             response = await self._execute_model_request(
                 request_kwargs,
                 transport="openai.responses",
@@ -809,7 +1042,8 @@ class GenerationApiMixin:
                 source_kind=request_type,
                 gateway=gateway,
             )
-            self._record_generation_usage(
+            await _record_async(
+                self,
                 response,
                 request_type=request_type,
                 started_at=started_at,
@@ -821,11 +1055,15 @@ class GenerationApiMixin:
 
         kwargs: Dict[str, Any] = dict(
             model=self.model_name,
-            messages=[
-                {"role": "system", "content": system},
-                {"role": "user", "content": prompt or ""},
-            ],
+            messages=([{"role": "system", "content": system}] if system else []) + turns,
         )
+        if max_tokens is not None:
+            kwargs[
+                "max_completion_tokens"
+                if getattr(self, "provider_label", "") == "kimi"
+                and self.model_name == "kimi-k3"
+                else "max_tokens"
+            ] = max(1, int(max_tokens))
         if getattr(self, "provider_label", "") == "deepseek":
             effort = str(
                 self.config.get("deepseek.reasoning_effort", "high")
@@ -852,6 +1090,13 @@ class GenerationApiMixin:
             kwargs["extra_body"] = {"reasoning_effort": effort}
         elif getattr(self, "provider_label", "") == "kimi" and self.model_name == "kimi-k3":
             kwargs["reasoning_effort"] = "max"
+        # edition:personal begin free-team
+        elif getattr(self, "provider_label", "") == "hiapi":
+            kwargs = apply_hiapi_thinking(kwargs, getattr(self, "config", None), has_tools=False)
+        # edition:personal end free-team
+        elif getattr(self, "config", None) is not None and (
+                effort := self.config.get("runtime.target_request_reasoning_effort", None)):
+            kwargs["reasoning_effort"] = str(effort)
         if getattr(self, "provider_label", "") == "openrouter":
             merged_extra_body = self._merge_openrouter_usage_extra_body(
                 kwargs.get("extra_body")
@@ -864,18 +1109,21 @@ class GenerationApiMixin:
             kwargs,
             transport="openai.chat.completions",
             sender=lambda outbound: self._openai_client.chat.completions.create(
-                **outbound
+                **self._enforce_openrouter_outbound(outbound)
             ),
             source_kind=request_type,
             gateway=gateway,
         )
-        self._record_generation_usage(
+        await _record_async(
+            self,
             response,
             request_type=request_type,
             started_at=started_at,
         )
+        choices = getattr(response, "choices", None) or []
+        message = getattr(choices[0], "message", None) if choices else None
         return gateway.restore(require_complete_model_output(
-            response, str(response.choices[0].message.content or ""),
+            response, str(getattr(message, "content", None) or ""),
             transport="openai.chat.completions", request_type=request_type,
         ))
 

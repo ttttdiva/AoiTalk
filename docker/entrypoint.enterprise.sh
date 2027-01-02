@@ -122,7 +122,7 @@ load_secret_file() {
         exit 1
     fi
     export "$name=$value"
-    # The root entrypoint is the only secret-file reader. Python, Next.js, and
+    # The root entrypoint is the only secret-file reader. Python, Axum, and
     # descendants receive values but cannot retry or discover root-only paths.
     unset "$env_file_name"
 }
@@ -173,6 +173,13 @@ chmod 0700 "$HOME" "$XDG_CACHE_HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME"
 # Compose startup has the same service_completed_successfully dependency.
 if ! PYTHONPATH=/app gosu aoitalk python -c 'from src.security.field_crypto import get_data_key; get_data_key()'; then
     echo "Enterprise field crypto key preflight failed" >&2
+    exit 1
+fi
+
+# Native products are immutable image content, outside every writable volume.
+# The same non-root verification runs during preflight and every real startup.
+if ! gosu aoitalk python -I -B -S /usr/local/lib/verify-native-image.py; then
+    echo "Enterprise native runtime preflight failed" >&2
     exit 1
 fi
 

@@ -13,6 +13,7 @@ const contextValid=value=>value&&typeof value==='object'&&!Array.isArray(value)&
   ['context_id','context_epoch'].every(key=>typeof value[key]==='string'&&CONTEXT_UUID.test(value[key]));
 const contextMatches=value=>contextValid(value)&&Boolean(nativePort&&connected)&&
   value.context_id===browserContextId&&value.context_epoch===browserContextEpoch;
+// edition:personal begin sns
 function mediaContextChrome(guard){
   const call=async effect=>{
     if(!guard())throw Error('media_prepare_browser_context_changed');
@@ -40,6 +41,7 @@ function mediaContextError(command,params,unknown=false){
     final_confirmation_available:false,prepared:false,executed:unknown,outcome_unknown:unknown,error};
   return mediaError(error,unknown);
 }
+// edition:personal end sns
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 const summary=tab=>({tab_id:tab.id,url:tab.url || '',title:tab.title || ''});
 async function activateTab(tabId) {
@@ -145,6 +147,7 @@ async function inspectTopDocument(tabId) {
     'edge_inspect_timeout',
   );
 }
+// edition:personal begin crowdworks
 async function crowdworksInspect(params) {
   let tab = await chrome.tabs.get(params.tab_id);
   const url = new URL(tab.url || 'about:blank');
@@ -197,6 +200,7 @@ async function crowdworksInspect(params) {
   if (!result || typeof result !== 'object') throw new Error('edge_crowdworks_inspect_unavailable');
   return {...summary(tab), ...result};
 }
+// edition:personal end crowdworks
 async function observe(params) {
   const started = Date.now(), deadline = started + 6500;
   let tab, results;
@@ -302,6 +306,7 @@ async function act(params) {
     chrome.tabs.onUpdated.removeListener(onUpdated);
   }
 }
+// edition:personal begin sns
 const mediaRuns = new Map(), mediaBusyTabs = new Set();
 const mediaRunsReady = chrome.storage.session.get('mediaPrepareRuns').then(value => {
   const rows = value.mediaPrepareRuns;
@@ -802,10 +807,266 @@ async function mediaPrepareAsset(phase, params, platform = 'x',guard) {
     return reply('media_prepare_asset_outcome_unknown',dispatched);
   } finally { mediaBusyTabs.delete(params.tab_id); }
 }
+// edition:personal end sns
+// Restore only dedicated inactive tabs. Never discover or adopt a personal tab by URL.
+// edition:personal begin personal-ai
+const duetChannelPattern=/^https:\/\/claude\.ai\/duet\/chan_[A-Za-z0-9]+$/;
+const duetUsageUrl='https://claude.ai/new#settings/usage';
+const duetAccountUrl='https://claude.ai/new';
+const duetBusy=new Set();
+const duetSent=new Set();
+let duetAdmission=null;
+let duetReadyForQuota=null;
+const duetBindings=async()=> (await chrome.storage.session.get('duetTabs')).duetTabs || {};
+const duetBoundRecord=(tabs,role,url)=>role==='quota'?tabs.quota:
+  tabs.channels?.[url] || (tabs.channel?.url===url?tabs.channel:null);
+const duetBindingSummary=async()=>{const {quota,channel}=await duetBindings();return {quota,channel};};
+async function duetBind(tabId) {
+  const tab=await chrome.tabs.get(tabId);
+  const url=(tab.url || '').replace(/\/$/,'');
+  if(!tab.active || !(url===duetUsageUrl || duetChannelPattern.test(url)))
+    throw Error('duet_bind_requires_active_official_tab');
+  const tabs=await duetBindings();
+  duetAdmission=null;
+  duetReadyForQuota=null;
+  const bound={tab_id:tab.id,url};
+  if(url===duetUsageUrl)tabs.quota=bound;
+  else {
+    // Keep previous explicit registrations, keyed by the configured URL.
+    // Last tab clicked is UI status, never the sender's channel selector.
+    tabs.channels={...tabs.channels};
+    if(tabs.channel?.url && duetChannelPattern.test(tabs.channel.url))
+      tabs.channels[tabs.channel.url]=tabs.channel;
+    tabs.channels[url]=bound;
+    tabs.channel=bound;
+  }
+  await chrome.storage.session.set({duetTabs:tabs});
+  await chrome.storage.local.remove('duetDisabled');
+  return tabs;
+}
+let duetOpening=false;
+async function duetBoundTab(role,url) {
+  const cat=role==='channel'?'duet_channel_binding_required':'duet_quota_binding_required';
+  const binding=duetBoundRecord(await duetBindings(),role,url);
+  if(!binding || binding.url!==url || !Number.isInteger(binding.tab_id))throw Error(cat);
+  try {
+    const tab=await chrome.tabs.get(binding.tab_id);
+    if(tab?.id===binding.tab_id)return tab;
+  } catch(error) {
+    if(!/No tab with id|Invalid tab ID/i.test(String(error?.message)))throw error;
+  }
+  throw Error(cat);
+}
+async function duetPrepareQuota(channel,expected,guard) {
+  if(duetOpening)throw Error('duet_tab_busy');
+  duetOpening=true;
+  try {
+    if((await chrome.storage.local.get('duetDisabled')).duetDisabled)
+      throw Error('duet_quota_binding_required');
+    try {await duetBoundTab('quota',duetUsageUrl);return;}
+    catch(error) {if(error?.message!=='duet_quota_binding_required')throw error;}
+    // A background observation never creates tabs. A new send may need one
+    // quota companion, but only after the exact, explicitly bound channel
+    // proved it can accept a send. Never use the current/last focused window.
+    const channelTab=await duetBoundTab('channel',channel);
+    const proof=duetReadyForQuota;
+    if(!proof || proof.channel!==channel || proof.tabId!==channelTab.id ||
+       proof.epoch!==expected.context_epoch || proof.contextId!==expected.context_id ||
+       Date.now()-proof.at>30000 || Date.now()<proof.at || !Number.isInteger(channelTab.windowId))
+      throw Error('duet_quota_binding_required');
+    if(channelTab.active || channelTab.discarded || channelTab.pendingUrl ||
+       (channelTab.url || '').replace(/\/$/,'')!==channel)
+      throw Error('duet_tab_active_or_changed');
+    if(!guard())throw Error('duet_context_changed');
+    const tab=await chrome.tabs.create({windowId:channelTab.windowId,url:duetUsageUrl,active:false});
+    if(!Number.isInteger(tab.id)||tab.active)throw Error('duet_tab_active_or_changed');
+    // Only undo our own inactive companion if a concurrent binding wins.
+    const installed=await duetBindings();
+    if(!guard()||(await chrome.storage.local.get('duetDisabled')).duetDisabled ||
+       duetBoundRecord(installed,'channel',channel)?.tab_id!==channelTab.id) {
+      const own=await chrome.tabs.get(tab.id);
+      if(!own?.active && own?.id===tab.id && own.windowId===channelTab.windowId &&
+         [duetUsageUrl,''].includes(own.url || '') &&
+         (!own.pendingUrl || own.pendingUrl===duetUsageUrl))await chrome.tabs.remove(tab.id);
+      throw Error('duet_context_changed');
+    }
+    const other=installed.quota;
+    if(other) {
+      let old;
+      try {old=await chrome.tabs.get(other.tab_id);}
+      catch(error) {if(!/No tab with id|Invalid tab ID/i.test(String(error?.message)))throw error;}
+      if(old?.id===other.tab_id){
+        const own=await chrome.tabs.get(tab.id);
+        if(!own?.active && own?.id===tab.id && own.windowId===channelTab.windowId &&
+           [duetUsageUrl,''].includes(own.url || '') &&
+           (!own.pendingUrl || own.pendingUrl===duetUsageUrl))await chrome.tabs.remove(tab.id);
+        throw Error('duet_tab_busy');
+      }
+    }
+    duetAdmission=null;
+    installed.quota={tab_id:tab.id,url:duetUsageUrl};
+    await chrome.storage.session.set({duetTabs:installed});
+    await ready(tab.id);
+  } finally {duetOpening=false;}
+}
+async function duetCommand(command,params) {
+  if(command==='duet_context') {
+    if(Object.keys(params).length || !contextMatches(browserContext())) throw Error('duet_bridge_unavailable');
+    // Keep the reader contract accepted by the previous backend. New
+    // backends separately require the safer background implementation.
+    return {browser_context:browserContext(),version:1,background_policy_version:2,model_selection_version:1,tabs:await duetBindingSummary()};
+  }
+  if(!['duet_quota','duet_ready','duet_send','duet_receive'].includes(command))
+    throw Error('duet_command_unknown');
+  const expected=params.expected_browser_context;
+  const guard=()=>contextMatches(expected);
+  if(!guard())throw Error('duet_context_changed');
+  const action=command.slice(5), quota=action==='quota', url=quota?duetUsageUrl:params.channel_url;
+  if(action!=='receive' && Date.now()>=Date.parse('2027-01-09T07:59:00Z'))
+    throw Error('duet_promotion_expired');
+  if(!duetChannelPattern.test(params.channel_url || '') ||
+     typeof params.account_label!=='string' || !params.account_label || params.account_label.length>200)
+    throw Error('duet_scope_invalid');
+  if((await chrome.storage.local.get('duetDisabled')).duetDisabled)throw Error('duet_tab_not_bound');
+  if(action==='ready')duetReadyForQuota=null;
+  if(quota) {
+    if(params.for_send===true)await duetPrepareQuota(params.channel_url,expected,guard);
+    await duetBoundTab('channel',params.channel_url);
+  }
+  const role=quota?'quota':'channel';
+  const tabId=(await duetBoundTab(role,url)).id;
+  if(duetBusy.has(tabId))throw Error('duet_tab_busy');
+  duetBusy.add(tabId);
+  const ensure=async(page=url,allowOther=false)=>{
+    if(!guard())throw Error('duet_context_changed');
+    const tab=await duetBoundTab(role,url);
+    if(tab.id!==tabId)throw Error('duet_tab_not_bound');
+    const actual=(tab.url || '').replace(/\/$/,'');
+    const allowed=value=>value===page || (quota && allowOther && [duetAccountUrl,duetUsageUrl].includes(value));
+    if(tab.active || tab.discarded || tab.pendingUrl && !allowed(tab.pendingUrl) ||
+       !allowed(actual))throw Error('duet_tab_active_or_changed');
+    return tab;
+  };
+  const waitPage=async(page)=>{
+    const deadline=Date.now()+10000;
+    while(Date.now()<deadline) {
+      const tab=await ensure(page,true);
+      if(tab.url===page && !tab.pendingUrl && tab.status==='complete')return;
+      await sleep(150);
+    }
+    throw Error('duet_page_load_timeout');
+  };
+  const invoke=async(kind,page,documentId,retry=false)=>{
+    const target={tabId,documentIds:[documentId]};
+    const deadline=Date.now()+8500;
+    do {
+      await ensure(page);
+      const rows=await bounded(chrome.scripting.executeScript({target,
+        func:(action,request)=>{
+          try {return globalThis.__aoitalkDuetBrowser(action,request);}
+          catch(error) {
+            const code=error?.message;
+            return {failure:/^duet_[a-z_]+$/.test(code)?code:'duet_result_unverified'};
+          }
+        },
+        args:[kind,{url:page,account_label:params.account_label,marker:params.marker,message:params.message,expected_model:params.expected_model,
+          wait_for_credits:kind==='quota' && Date.now()<deadline-500}]}),
+        4500,'duet_operation_timeout');
+      await ensure(page);
+      const row=rows?.find(item=>item.frameId===0 && item.documentId===documentId);
+      if(!row?.result || typeof row.result!=='object')throw Error('duet_result_unverified');
+      if(!row.result.failure)return row.result;
+      if(!retry || !['duet_account_unverified','duet_weekly_unverified','duet_credits_pending'].includes(row.result.failure) ||
+         Date.now()>=deadline)throw Error(row.result.failure);
+      // Service worker timer is not subject to hidden document timer throttling.
+      await sleep(200);
+    } while(true);
+  };
+  try {
+    await ensure(url,quota);
+    // Refresh the dedicated page with its settings modal closed, then verify
+    // the account button before opening the Usage hash on that same document.
+    // The account button is hidden by the settings modal on the actual site.
+    let previousDocument=null;
+    let documentId=null;
+    if(quota) {
+      duetAdmission=null;
+      await chrome.tabs.update(tabId,{url:duetAccountUrl});
+      await waitPage(duetAccountUrl);
+      const old=await bounded(chrome.scripting.executeScript({target:{tabId},func:()=>null}),
+        1800,'duet_previous_document_timeout');
+      previousDocument=old?.find(row=>row.frameId===0)?.documentId;
+      if(!previousDocument)throw Error('duet_document_unverified');
+      await ensure(duetAccountUrl);
+      await chrome.tabs.reload(tabId);
+      const deadline=Date.now()+10000;
+      while(Date.now()<deadline) {
+        await waitPage(duetAccountUrl);
+        const injection=await bounded(chrome.scripting.executeScript({target:{tabId},files:['duet-browser.js']}),
+          1800,'duet_injection_timeout');
+        const id=injection?.find(row=>row.frameId===0)?.documentId;
+        if(id && id!==previousDocument){documentId=id;break;}
+        await sleep(150);
+      }
+      if(!documentId)throw Error('duet_document_unverified');
+      if((await invoke('account',duetAccountUrl,documentId,true)).account_verified!==true)
+        throw Error('duet_account_unverified');
+      await ensure(duetAccountUrl);
+      await chrome.tabs.update(tabId,{url:duetUsageUrl});
+      await waitPage(duetUsageUrl);
+    } else {
+      const injection=await bounded(chrome.scripting.executeScript({target:{tabId},files:['duet-browser.js']}),
+        1800,'duet_injection_timeout');
+      documentId=injection?.find(row=>row.frameId===0)?.documentId;
+      if(!documentId)throw Error('duet_document_unverified');
+    }
+    await ensure();
+    if(action==='send') {
+      if(!/^[a-f0-9]{32}$/.test(params.marker || ''))throw Error('duet_marker_invalid');
+      const admission=duetAdmission;
+      duetAdmission=null; // single-use receipt; every send needs a new live preflight.
+      const bound=await duetBindings();
+      if(!admission || Date.now()-admission.at>20000 || admission.at>Date.now() ||
+         admission.context_epoch!==expected.context_epoch || admission.context_id!==expected.context_id ||
+         admission.channel_url!==url || admission.account_label!==params.account_label ||
+         admission.channel_tab_id!==tabId || admission.quota_tab_id!==bound.quota?.tab_id)
+        throw Error('duet_live_allowance_required');
+      const quotaTab=await chrome.tabs.get(admission.quota_tab_id);
+      if(quotaTab.active || (quotaTab.url || '').replace(/\/$/,'')!==duetUsageUrl)
+        throw Error('duet_live_allowance_required');
+      const key=url+'|'+params.marker;
+      // Persist before dispatch, including uncertain browser/native-host disconnects.
+      const stored=(await chrome.storage.session.get('duetSent')).duetSent || [];
+      if(duetSent.has(key)||stored.includes(key))throw Error('duet_duplicate_dispatch');
+      if(stored.length>=4096)throw Error('duet_dispatch_history_full');
+      duetSent.add(key);
+      await chrome.storage.session.set({duetSent:[...stored,key]});
+      await ensure();
+    }
+    const result=await invoke(action,url,documentId,quota);
+    if(action==='ready' && result.ready===true)duetReadyForQuota={channel:url,tabId,
+      epoch:expected.context_epoch,contextId:expected.context_id,at:Date.now()};
+    if(quota) {
+      const data=result, positive=meter=>meter && Number.isFinite(meter.used) &&
+        Number.isFinite(meter.limit) && meter.used>=0 && meter.limit>meter.used;
+      const bound=await duetBindings(), channel=duetBoundRecord(bound,'channel',params.channel_url);
+      if(guard() && bound.quota?.tab_id===tabId && Number.isInteger(channel?.tab_id) &&
+         data.extra_usage_off===true && data.plan_usage===false && positive(data.weekly) && positive(data.daily))
+        duetAdmission={...expected,channel_url:params.channel_url,account_label:params.account_label,
+          channel_tab_id:channel.tab_id,quota_tab_id:tabId,at:Date.now()};
+    }
+    return result;
+  } finally {duetBusy.delete(tabId);}
+}
+// edition:personal end personal-ai
 async function execute(command,params={}) {
   await selectedTabReady;
   await browserContextReady;
+  // edition:personal begin personal-ai
+  if(command.startsWith('duet_')) return duetCommand(command,params);
+  // edition:personal end personal-ai
   if(command==='status') return {connected,selected_tab_id:selectedTabId,bridge_script_version:9};
+  // edition:personal begin sns
   if(command==='media_prepare_context') {
     if(!params||typeof params!=='object'||Array.isArray(params)||Object.keys(params).length)
       throw Error('media_prepare_params_invalid');
@@ -848,12 +1109,15 @@ async function execute(command,params={}) {
     }
     return result;
   }
+  // edition:personal end sns
   if(command==='close_tab') { await chrome.tabs.remove(params.tab_id); if(selectedTabId===params.tab_id) {selectedTabId=null;await chrome.storage.session.remove('selectedTabId');} return {}; }
   if(command==='select_tab') {selectedTabId=params.tab_id ?? null;await chrome.storage.session.set({selectedTabId});return {selected_tab_id:selectedTabId};}
   if(command==='wake_tab') return summary(await activateTab(params.tab_id));
   if(command==='tabs') return {tabs:(await chrome.tabs.query({})).map(summary),selected_tab_id:selectedTabId};
   if(command==='resolve_tab') return resolveTab(params);
+  // edition:personal begin crowdworks
   if(command==='crowdworks_inspect') return crowdworksInspect(params);
+  // edition:personal end crowdworks
   if(command==='observe') return observe(params);
   if(command==='act') return act(params);
   if(command==='navigate') { await chrome.tabs.update(params.tab_id,{url:params.url});return summary(await ready(params.tab_id)); }
@@ -897,12 +1161,23 @@ chrome.runtime.onMessage.addListener((message,_sender,sendResponse)=>{
     await selectedTabReady;
     if(message.command==='select_tab') {
       selectedTabId=message.tab_id;await chrome.storage.session.set({selectedTabId});
+    // edition:personal begin personal-ai
+    } else if(message.command==='duet_bind') {
+      await duetBind(message.tab_id);
+    } else if(message.command==='duet_unbind') {
+      duetAdmission=null;duetReadyForQuota=null;await chrome.storage.local.set({duetDisabled:true});
+      await chrome.storage.session.remove('duetTabs');
+    // edition:personal end personal-ai
     } else if(message.command==='connect') {
       await chrome.storage.local.set({enabled:true});await connect();
     } else if(message.command==='disconnect') {
       await chrome.storage.local.set({enabled:false});nativePort?.disconnect();nativePort=null;connected=false;browserContextEpoch='';
     }
-    return {connected,error:connectionError,selected_tab_id:selectedTabId};
+    return {connected,error:connectionError,selected_tab_id:selectedTabId,
+      // edition:personal begin personal-ai
+      duet_tabs:await duetBindingSummary(),duet_context_id:browserContextId,
+      // edition:personal end personal-ai
+    };
   })().then(sendResponse,error=>sendResponse({connected:false,error:error.message}));
   return true;
 });

@@ -25,6 +25,7 @@ from typing import Any, Optional
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from src.runtime_paths import SOURCE_ROOT
 
 ENCRYPTION_PREFIX = "enc:v1:"
 _ALG = "aes256gcm"
@@ -42,6 +43,11 @@ _KEY_FILE_MODE_ERROR = (
     "local field crypto key file permissions must be 0400 or 0600; "
     "rotate the key file before retrying"
 )
+# 名前の形では判定できない秘密の設定パス。
+EXTRA_SECRET_PATHS: frozenset[str] = frozenset()
+# edition:personal begin free-team
+EXTRA_SECRET_PATHS = frozenset({"hiapi.campaign.header_value"})
+# edition:personal end free-team
 _SENSITIVE_KEY_RE = re.compile(
     r"((?:api|admin)[_-]?key|access[_-]?token|refresh[_-]?token|token|secret|password|credential|client[_-]?secret|pass)",
     re.IGNORECASE,
@@ -73,7 +79,7 @@ def _b64url_decode(value: str) -> bytes:
 
 
 def _repo_root() -> Path:
-    return Path(__file__).resolve().parents[2]
+    return SOURCE_ROOT
 
 
 def _decode_key_provider_output(raw: bytes, provider: str) -> bytes:
@@ -134,6 +140,7 @@ def _run_key_provider(command: Any, *, shell: bool, provider: str) -> bytes:
             shell=shell,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             env=child_env,
         )
     except OSError:
@@ -920,7 +927,7 @@ def decrypt_json_value_if_needed(value: Any, *, aad: Optional[str] = None) -> An
 
 
 def _is_sensitive_key(key_path: str) -> bool:
-    return bool(_SENSITIVE_KEY_RE.search(key_path))
+    return key_path.lower() in EXTRA_SECRET_PATHS or bool(_SENSITIVE_KEY_RE.search(key_path))
 
 
 def encrypt_json_secret_leaves(value: Any, *, aad_prefix: str = "json") -> Any:

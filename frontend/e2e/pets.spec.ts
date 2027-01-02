@@ -177,3 +177,38 @@ test("entertainmentを許可しないプロファイルでは表示しない", a
   await expect(page.getByTestId("pet-overlay")).toHaveCount(0);
   await expect(page.getByRole("button", { name: /画面のペット/ })).toHaveCount(0);
 });
+
+test("撫でる操作・連打・感情エフェクトの切替とドラッグを区別する", async ({ page }) => {
+  await openSettings(page);
+  await importFixture(page);
+  await page.getByRole("checkbox", { name: "自発的な仕草・居眠り", exact: true }).uncheck();
+  const overlay = page.getByTestId("pet-overlay");
+  const pet = overlay.getByRole("button", { name: /ドラッグで移動/ });
+  const emotion = overlay.getByTestId("pet-emotion");
+  const rect = (await pet.boundingBox())!;
+  const left = rect.x + rect.width * .28;
+  const right = rect.x + rect.width * .68;
+  const head = rect.y + rect.height * .25;
+  await page.mouse.move(left, head);
+  await page.mouse.move(right, head, { steps: 5 });
+  await page.mouse.move(left, head, { steps: 5 });
+  await expect(emotion).toHaveAttribute("data-emotion", "happy");
+  await expect(emotion).toContainText("♪");
+  await expect.poll(async () => (await pet.boundingBox())?.x).toBe(rect.x);
+  await pet.click();
+  await expect(emotion).toHaveAttribute("data-emotion", "love");
+  for (let i = 0; i < 4; i++) await pet.click();
+  await expect(emotion).toHaveAttribute("data-emotion", "annoyed");
+  await expect(emotion).toHaveCount(0, { timeout: 4000 });
+  await page.mouse.move(rect.x + rect.width / 2, rect.y + rect.height * .65);
+  await page.mouse.down();
+  await page.mouse.move(rect.x + rect.width / 2 - 45, rect.y + rect.height * .65, { steps: 5 });
+  await page.mouse.up();
+  await expect.poll(async () => (await pet.boundingBox())!.x).toBeLessThan(rect.x - 30);
+  await expect(emotion).toHaveCount(0);
+  await page.getByRole("checkbox", { name: "感情エフェクト（ハート・音符など）", exact: true }).uncheck();
+  await pet.click();
+  await expect(emotion).toHaveCount(0);
+  await page.reload();
+  await expect(page.getByRole("checkbox", { name: "感情エフェクト（ハート・音符など）", exact: true })).not.toBeChecked();
+});

@@ -141,6 +141,23 @@ function timeoutSignal(): AbortSignal | undefined {
     : undefined;
 }
 
+function extractSettingsFromResponse(data: {
+  settings?: UserSettings;
+  onboarding_guide?: unknown;
+}): UserSettings {
+  const nextSettings = data.settings ?? {};
+  if (
+    data.onboarding_guide !== undefined &&
+    nextSettings.onboarding_guide === undefined
+  ) {
+    return {
+      ...nextSettings,
+      onboarding_guide: data.onboarding_guide,
+    };
+  }
+  return nextSettings;
+}
+
 export async function getUserSettings(
   options: UserSettingsRequestOptions = {},
 ): Promise<UserSettings> {
@@ -148,6 +165,7 @@ export async function getUserSettings(
   try {
     res = await fetch("/api/users/me/settings", {
       credentials: "include",
+      cache: "no-store",
       signal: options.signal ?? timeoutSignal(),
     });
   } catch (error) {
@@ -163,8 +181,11 @@ export async function getUserSettings(
   }
 
   try {
-    const data = (await res.json()) as { settings?: UserSettings };
-    return data.settings ?? {};
+    const data = (await res.json()) as {
+      settings?: UserSettings;
+      onboarding_guide?: unknown;
+    };
+    return extractSettingsFromResponse(data);
   } catch (error) {
     throw settingsRequestError("ユーザー設定の取得に失敗しました", {
       cause: error,
@@ -198,8 +219,11 @@ export async function patchUserSettings(
   }
 
   try {
-    const data = (await res.json()) as { settings?: UserSettings };
-    return data.settings ?? {};
+    const data = (await res.json()) as {
+      settings?: UserSettings;
+      onboarding_guide?: unknown;
+    };
+    return extractSettingsFromResponse(data);
   } catch (error) {
     throw settingsRequestError("ユーザー設定の保存に失敗しました", {
       cause: error,

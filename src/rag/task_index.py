@@ -18,10 +18,11 @@ import asyncio
 from dataclasses import dataclass
 import hashlib
 import math
+import logging
 from typing import Any, Awaitable, Callable, Iterable, Mapping, Sequence
 from uuid import UUID
 
-from qdrant_client import QdrantClient, models
+from qdrant_client import models
 from sqlalchemy import select
 from .config import RagConfig, get_rag_config
 from .embedding import get_embedding
@@ -32,14 +33,26 @@ from .embedding_identity import (
     embedding_collection_name,
 )
 from .index_io import run_index_io
-from .qdrant_client import SharedQdrantClient, _LOCAL_INDEX_IO_LOCK
+from .qdrant_client import SharedQdrantClient, SharedQdrantServerClient, _LOCAL_INDEX_IO_LOCK
 from ..memory.models import Task, TaskAssignee
 from ..services.embedding_feature import runtime_embedding_enabled
 
 
+logger = logging.getLogger(__name__)
+
 TASK_INDEX_COLLECTION = embedding_collection_name("aoitalk_tasks")
 TASK_INDEX_PAGE_SIZE = 100
 TASK_EMBED_BATCH_SIZE = 32
+# Only the start of a description is embedded. Work sessions append their log to a task's
+# description without any length limit (the largest task holds ~215,000 characters, ~120,000
+# tokens), and embedding that whole body once drove the worker to ~195 GB of commit.  Title plus
+# the opening of the description is what semantic task search matches on; the content hash
+# still covers the full text, so a change anywhere re-embeds.
+TASK_EMBED_MAX_DESCRIPTION_CHARS = 6000
+# Request-scoped worker answers that mean "this text cannot be embedded", as opposed to the
+# worker being down or slow (which must not mark anything as unembeddable).
+_UNEMBEDDABLE_ERRORS = frozenset({"embedding_input_too_large", "embedding_input_rejected"})
+_UNEMBEDDABLE_CACHE_LIMIT = 2048
 TASK_SEARCH_OVERFETCH = 8
 TASK_SEARCH_MAX_POINTS = 400
 TASK_INDEX_RACE_RETRIES = 1
@@ -181,6 +194,8 @@ class TaskIndexService:
         self.client = client
         self.collection_name = collection_name
         self.enabled = enabled
+        # (task id, content hash) -> why the worker refused it; see _embed_resilient.
+        self._unembeddable: dict[tuple[str, str], str] = {}
         self.timeout_seconds = float(timeout_seconds)
         if self.timeout_seconds <= 0:
             raise ValueError("Task index timeout must be positive")
@@ -265,10 +280,12 @@ class TaskIndexService:
                     await qdrant_readiness.await_ready()
                 except qdrant_readiness.QdrantNotReady as exc:
                     raise TaskIndexUnavailable("qdrant_starting") from exc
-                self.client = QdrantClient(
-                    host=qdrant.host,
-                    port=qdrant.port,
-                    api_key=qdrant.api_key,
+                # Client construction builds an SSL context; keep it off the loop.
+                self.client = await self._io(
+                    SharedQdrantServerClient.get_client,
+                    qdrant.host,
+                    qdrant.port,
+                    qdrant.api_key,
                 )
         await self._io(self._ensure_collection)
         self._initialized = True
@@ -374,13 +391,47 @@ class TaskIndexService:
         )
         return {_string_uuid(getattr(row, "id", "")): row for row in rows}
 
+    async def _embed_resilient(
+        self, snapshots: Sequence[_TaskSnapshot]
+    ) -> dict[str, list[float]]:
+        """Embed ``snapshots``; a text the worker refuses is skipped and remembered, not retried.
+
+        The whole page used to fail on one refused text, and the same text was sent again by
+        every later search (each attempt a heavy request). A refusal that names the text
+        itself (too large / rejected) is recorded against its content hash until it changes.
+        Worker outages and timeouts still fail the page: they say nothing about the text.
+        """
+        try:
+            embedded = await self._embed(snapshots)
+        except TaskIndexUnavailable:
+            if getattr(self.embedding, "last_error", None) not in _UNEMBEDDABLE_ERRORS:
+                raise
+            if len(snapshots) == 1:
+                self._remember_unembeddable(snapshots[0], self.embedding.last_error)
+                return {}
+            vectors: dict[str, list[float]] = {}
+            for item in snapshots:
+                vectors.update(await self._embed_resilient([item]))
+            return vectors
+        return {item.id: vector for item, vector in zip(snapshots, embedded)}
+
+    def _remember_unembeddable(self, item: _TaskSnapshot, reason: str | None) -> None:
+        if len(self._unembeddable) >= _UNEMBEDDABLE_CACHE_LIMIT:
+            self._unembeddable.pop(next(iter(self._unembeddable)))
+        self._unembeddable[(item.id, item.content_hash)] = str(reason)
+        logger.warning(
+            "Task semantic index skips a task the embedding worker refused: task_id=%s reason=%s "
+            "description_chars=%d (kept out of the index until its content changes)",
+            item.id, reason, len(item.description or ""),
+        )
+
     async def _embed(self, snapshots: Sequence[_TaskSnapshot]) -> list[list[float]]:
         vectors: list[list[float]] = []
         for start in range(0, len(snapshots), TASK_EMBED_BATCH_SIZE):
             batch = snapshots[start : start + TASK_EMBED_BATCH_SIZE]
             try:
                 result = await self.embedding.embed(
-                    [item.description for item in batch],
+                    [(item.description or "")[:TASK_EMBED_MAX_DESCRIPTION_CHARS] for item in batch],
                     titles=[item.title for item in batch],
                 )
             except asyncio.CancelledError:
@@ -413,6 +464,8 @@ class TaskIndexService:
             if item.deleted or item.archived:
                 obsolete.add(item.id)
                 continue
+            if (item.id, item.content_hash) in self._unembeddable:
+                continue
             dense = _named_dense(point) if point is not None else None
             payload = getattr(point, "payload", None) or {} if point is not None else {}
             vector_invalid = not _finite_unit_vector(dense)
@@ -436,8 +489,10 @@ class TaskIndexService:
                     # Reuse the dense vector, but refresh current row metadata.
                     needs_write.add(item.id)
         if to_embed:
-            embedded = await self._embed(to_embed)
-            vectors.update({item.id: vector for item, vector in zip(to_embed, embedded)})
+            vectors.update(await self._embed_resilient(to_embed))
+            needs_write.difference_update(
+                item.id for item in to_embed if (item.id, item.content_hash) in self._unembeddable
+            )
 
         # A task may change while the native worker is running.  Never publish
         # a vector whose input was not the current row at this boundary.

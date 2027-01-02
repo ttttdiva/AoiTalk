@@ -13,7 +13,6 @@ import { toast } from "sonner";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Button } from "@/components/ui/button";
-import { Checkbox } from "@/components/ui/checkbox";
 import { Badge } from "@/components/ui/badge";
 import {
   createRemoteServer,
@@ -24,7 +23,8 @@ import {
 } from "@/lib/remote-servers";
 import { useUserSettings } from "@/contexts/user-settings-context";
 import { getRemoteServerConnectionEnabled } from "@/lib/user-settings";
-import { SettingsDisclosure } from "@/components/settings/settings-disclosure";
+import { describeSettingsSaveError } from "@/components/settings/settings-connection";
+import { SettingsDisclosure, SettingsToggleField } from "@/components/settings/settings-disclosure";
 
 const DEFAULT_COLOR = "#3b82f6";
 
@@ -51,9 +51,7 @@ export function RemoteServerSection() {
       try {
         return await listRemoteServers();
       } catch (error) {
-        toast.error(
-          error instanceof Error ? error.message : "接続先の読み込みに失敗しました",
-        );
+        toast.error("接続先の読み込みに失敗しました");
         return profilesRef.current;
       }
     },
@@ -84,7 +82,7 @@ export function RemoteServerSection() {
         await patch({ remote_server_connection_enabled: checked });
       } catch (error) {
         toast.error(
-          error instanceof Error ? error.message : "接続設定の保存に失敗しました",
+          describeSettingsSaveError(error, "接続設定の保存に失敗しました"),
         );
       } finally {
         setSavingConnectionSetting(false);
@@ -127,7 +125,7 @@ export function RemoteServerSection() {
       setColor(DEFAULT_COLOR);
       toast.success("接続先を追加しました");
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "追加に失敗しました");
+      toast.error(describeSettingsSaveError(error, "追加に失敗しました"));
     } finally {
       setCreating(false);
     }
@@ -145,11 +143,11 @@ export function RemoteServerSection() {
           })`,
         );
       } else {
-        toast.error(`接続失敗: ${result.error ?? "unknown"}`);
+        toast.error(describeSettingsSaveError(result.error ? new Error(result.error) : null, "接続できませんでした"));
       }
       await load();
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "接続テストに失敗しました");
+      toast.error(describeSettingsSaveError(error, "接続テストに失敗しました"));
     } finally {
       setTestingId(null);
     }
@@ -165,7 +163,7 @@ export function RemoteServerSection() {
       });
       toast.success("接続先を削除しました");
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "削除に失敗しました");
+      toast.error(describeSettingsSaveError(error, "削除に失敗しました"));
     } finally {
       setDeletingId(null);
     }
@@ -186,21 +184,13 @@ export function RemoteServerSection() {
       onOpenChange={setExpanded}
       contentClassName="space-y-4"
     >
-        <label className="flex cursor-pointer items-start gap-3 rounded-md border p-3">
-          <Checkbox
-            className="mt-0.5 size-4 accent-primary"
-            checked={remoteConnectionEnabled}
-            onCheckedChange={(checked) => void handleConnectionSettingChange(checked === true)}
-            disabled={savingConnectionSetting}
-          />
-          <span className="space-y-1">
-            <span className="block text-sm font-medium">Enterpriseサーバーへの自動接続</span>
-            <span className="block text-xs text-muted-foreground">
-              ONのときだけ、登録済みの接続先からSpace・Project・Docsなどを取得します。
-              OFFでも接続先の登録と手動テストは利用できます。
-            </span>
-          </span>
-        </label>
+        <SettingsToggleField
+          label="Enterpriseサーバーへの自動接続"
+          description="ONのときだけ、登録済みの接続先からSpace・Project・Docsなどを取得します。OFFでも接続先の登録と手動テストは利用できます。"
+          checked={remoteConnectionEnabled}
+          disabled={savingConnectionSetting}
+          onCheckedChange={(checked) => void handleConnectionSettingChange(checked)}
+        />
           {loading ? (
             <div className="flex items-center gap-2 text-sm text-muted-foreground">
               <Loader2 className="size-3 animate-spin" />

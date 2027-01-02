@@ -1,7 +1,7 @@
-"""ASGI request-body limits applied before FastAPI multipart parsing.
+"""ASGI request-body limits applied before multipart parsing.
 
-FastAPI resolves ``UploadFile`` parameters before endpoint dependencies.  A
-route-level ``UploadFile.read(limit + 1)`` therefore cannot prevent an
+Operation binding parses form data before calling the handler. A
+route-level ``UploadFile.read(limit + 1)`` cannot prevent an
 oversized multipart body from first being copied into Starlette's spool file.
 This middleware bounds the complete multipart request at the ASGI receive
 boundary, before dependency resolution or multipart parsing can retain the
@@ -26,16 +26,20 @@ _APP_IMPORT_MULTIPART_OVERHEAD_BYTES = 8 * MIB
 _DOCS_UPLOAD_DEFAULT_BYTES = 100 * MIB
 
 _TASK_ATTACHMENT_PATH = re.compile(r"^/api/tasks/[^/]+/attachments$")
+_DOCS_ALBUM_UPLOAD_PATH = re.compile(r"^/api/docs/nodes/[^/]+/album-media$")
 _APP_SOURCE_IMPORT_PATH = re.compile(
     r"^/api/apps/[^/]+/source-imports/preview$"
 )
+# edition:personal begin sns
 _X_COOKIE_PATH = "/api/users/me/x-cookie"
 _X_COOKIE_BODY_MAX_BYTES = 2 * 1024 * 1024
+# edition:personal end sns
+# edition:personal begin sns
 _CREDENTIAL_PACKAGE_BODY_MAX_BYTES = 2 * MIB + _SMALL_MULTIPART_OVERHEAD_BYTES
 _CREDENTIAL_OPERATION_PATH = re.compile(
-    r"^/api/operations/media/(?:characters/[^/]+/platform-connections|"
-    r"platform-accounts/[^/]+/credential(?:/(?:rotate|verify|disable))?)$"
+    r"^/api/operations/media/platform-accounts/[^/]+/credential(?:/(?:rotate|verify|disable))?$"
 )
+# edition:personal end sns
 _MEETING_PROCESSING_AUDIO_BYTES = 500 * MIB
 _MEETING_PROCESSING_PATH = "/api/v1/meeting-processing/jobs"
 
@@ -67,18 +71,25 @@ def _bounded_docs_upload_bytes() -> int:
     return max(1, configured)
 
 
-def multipart_body_limit_for_path(path: str) -> int:
-    """Return a finite complete-body limit for one multipart request path."""
+def multipart_body_limit_for_path(path: str) -> int | None:
+    """File uploads stream without a size cap. Keep bounds on specialized imports."""
 
     normalized = path.rstrip("/") or "/"
+    # edition:personal begin sns
     if normalized == _X_COOKIE_PATH:
         return _X_COOKIE_BODY_MAX_BYTES
     if _CREDENTIAL_OPERATION_PATH.fullmatch(normalized):
         return _CREDENTIAL_PACKAGE_BODY_MAX_BYTES
-    if normalized == "/api/documents/upload" or _TASK_ATTACHMENT_PATH.fullmatch(
-        normalized
+    # edition:personal end sns
+    if (
+        normalized in {"/api/documents/upload", "/api/user/attachments", "/api/explorer/upload"}
+        or _TASK_ATTACHMENT_PATH.fullmatch(normalized)
+        or _DOCS_ALBUM_UPLOAD_PATH.fullmatch(normalized)
+        or re.fullmatch(r"/api/projects/[^/]+/files/upload", normalized)
+        or re.fullmatch(r"/api/storage/roots/[^/]+/upload", normalized)
+        or re.fullmatch(r"/api/docs/supertag-apps/ledger/entries/[^/]+/receipts", normalized)
     ):
-        return 50 * MIB + _SMALL_MULTIPART_OVERHEAD_BYTES
+        return None
     if normalized == "/api/users/import":
         return 2 * MIB + _SMALL_MULTIPART_OVERHEAD_BYTES
     if normalized == "/api/docs/ingest/uploads":
@@ -88,8 +99,6 @@ def multipart_body_limit_for_path(path: str) -> int:
         )
     if _APP_SOURCE_IMPORT_PATH.fullmatch(normalized):
         return 250 * MIB + _APP_IMPORT_MULTIPART_OVERHEAD_BYTES
-    if normalized == "/api/skill-recordings":
-        return 500 * MIB + _SMALL_MULTIPART_OVERHEAD_BYTES
     if normalized == _MEETING_PROCESSING_PATH:
         return (
             _MEETING_PROCESSING_AUDIO_BYTES
@@ -104,10 +113,12 @@ def raw_body_limit_for_path(path: str) -> int | None:
     """Return a finite limit for non-multipart credential bodies."""
 
     normalized = path.rstrip("/") or "/"
+    # edition:personal begin sns
     if normalized == _X_COOKIE_PATH:
         return _X_COOKIE_BODY_MAX_BYTES
     if _CREDENTIAL_OPERATION_PATH.fullmatch(normalized):
         return _CREDENTIAL_PACKAGE_BODY_MAX_BYTES
+    # edition:personal end sns
     return None
 
 
@@ -177,7 +188,7 @@ class MultipartBodyLimitMiddleware:
         }
         self.default_limit_bytes = max(1, int(default_limit_bytes))
 
-    def _limit_for_scope(self, scope: Scope) -> int:
+    def _limit_for_scope(self, scope: Scope) -> int | None:
         path = str(scope.get("path") or "")
         normalized = path.rstrip("/") or "/"
         override = self.route_limit_overrides.get(normalized)
@@ -193,7 +204,7 @@ class MultipartBodyLimitMiddleware:
             return
 
         # Credential uploads are raw octet/text bodies, not multipart.  Buffer
-        # only this small bounded route body before FastAPI sees it; this keeps
+        # only this small bounded route body before binding. This keeps
         # an unauthenticated oversized request from being retained by parser or
         # endpoint code while preserving the original ASGI messages below the
         # limit.
@@ -243,7 +254,7 @@ class MultipartBodyLimitMiddleware:
         if not valid_length:
             await _send_json_error(send, 400, "Content-Length が不正です")
             return
-        if declared_length is not None and declared_length > limit:
+        if limit is not None and declared_length is not None and declared_length > limit:
             await _send_json_error(send, 413, "リクエスト本文が大きすぎます")
             return
 
@@ -263,7 +274,7 @@ class MultipartBodyLimitMiddleware:
             if message["type"] == "http.request":
                 body = message.get("body", b"")
                 received += len(body)
-                if received > limit:
+                if limit is not None and received > limit:
                     exceeded = True
                     # Do not expose the over-limit chunk to the multipart
                     # parser and do not drain the remaining attacker body.
@@ -271,8 +282,8 @@ class MultipartBodyLimitMiddleware:
             return message
 
         async def limited_send(message: Message) -> None:
-            # FastAPI maps the private multipart marker to a generic 400.
-            # Suppress that response and emit the correct 413 after the
+            # A downstream parser may map the private marker to a generic
+            # 400. Suppress that response and emit the correct 413 after the
             # downstream stack has closed its partial spool files.
             if not exceeded and not aborted:
                 await send(message)
@@ -282,7 +293,7 @@ class MultipartBodyLimitMiddleware:
         except _MultipartBodyAborted:
             pass
         except _MultipartBodyTooLarge:
-            # Plain ASGI applications may not have FastAPI's body-error mapper.
+            # A downstream ASGI application may propagate the marker directly.
             pass
         if aborted:
             # The peer has gone away.  Parser cleanup is complete, but sending

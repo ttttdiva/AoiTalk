@@ -37,7 +37,6 @@ import { cn, formatRelativeTime } from "@/lib/utils";
 import { toast } from "sonner";
 import { useChatSessions } from "@/contexts/chat-session-context";
 import { useCurrentUserId } from "@/components/providers/swr-global-provider";
-import { createRegularNewChatSession } from "@/lib/create-regular-new-chat-session";
 import {
   DropdownMenu,
   DropdownMenuTrigger,
@@ -55,6 +54,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { jobWorkSessionOf } from "@/lib/job-work-session";
 import { Input } from "@/components/ui/input";
 import {
   SidebarGroup,
@@ -167,14 +167,6 @@ function persistChatHistoryView(historyView: ChatHistoryView) {
   }
 }
 
-function persistLastSessionId(sessionId: string) {
-  try {
-    window.localStorage.setItem(CHAT_LAST_SESSION_KEY, sessionId);
-  } catch {
-    // localStorageが無効でも会話一覧の更新・遷移は継続する。
-  }
-}
-
 function clearLastSessionId() {
   try {
     window.localStorage.removeItem(CHAT_LAST_SESSION_KEY);
@@ -210,7 +202,7 @@ export function ChatSidebar() {
   const searchParams = useSearchParams();
   const searchParamSessionId = searchParams.get("s") || null;
   const [activeSessionId, setActiveSessionId] = useState(searchParamSessionId);
-  const { selectedProjectId, allProjects } = useProject();
+  const { allProjects } = useProject();
   const userId = useCurrentUserId();
   const {
     sessions,
@@ -221,13 +213,11 @@ export function ChatSidebar() {
     isLoadingMoreSessions,
     loadMoreSessions,
     fetchSessions,
-    addSession,
     removeSession,
     markSessionRead,
     updateSession,
     updateSessionTitle,
   } = useChatSessions();
-  const [isCreatingSession, setIsCreatingSession] = useState(false);
   const [titleEditSession, setTitleEditSession] =
     useState<ConversationSession | null>(null);
   const [titleDraft, setTitleDraft] = useState("");
@@ -308,34 +298,11 @@ export function ChatSidebar() {
     };
   }, []);
 
-  const handleCreateSession = useCallback(async () => {
-    if (isCreatingSession) return;
-
-    setIsCreatingSession(true);
-    try {
-      const characterName = await chatApi.getCurrentCharacterName();
-      const { session } = await createRegularNewChatSession({
-        characterName,
-        projectId: selectedProjectId ?? undefined,
-        userId,
-      });
-      addSession(session);
-      persistLastSessionId(session.id);
-
-      const href = `/chat?s=${encodeURIComponent(session.id)}`;
-      if (!navigateChatSessionInPlace(href)) {
-        router.push(href);
-      }
-    } catch (err) {
-      console.error("新規会話作成エラー:", err);
-      clearLastSessionId();
-      if (!navigateChatSessionInPlace("/chat")) {
-        router.push("/chat");
-      }
-    } finally {
-      setIsCreatingSession(false);
-    }
-  }, [addSession, isCreatingSession, router, selectedProjectId, userId]);
+  const handleCreateSession = useCallback(() => {
+    // Persist a conversation only once the user actually sends a message.
+    clearLastSessionId();
+    if (!navigateChatSessionInPlace("/chat")) router.push("/chat");
+  }, [router]);
 
   const handleDeleteSession = useCallback(
     async (id: string) => {
@@ -464,7 +431,7 @@ export function ChatSidebar() {
   }, []);
 
   const statusFilteredSessions = useMemo(
-    () => filterChatSessionsByStatus(sessions, historyStatus),
+    () => filterChatSessionsByStatus(sessions.filter((session) => !jobWorkSessionOf(session)), historyStatus),
     [historyStatus, sessions],
   );
   const sortedSessions = useMemo(
@@ -630,7 +597,6 @@ export function ChatSidebar() {
             <button
               type="button"
               onClick={handleCreateSession}
-              disabled={isCreatingSession}
               className="flex size-6 items-center justify-center rounded text-text-secondary transition-colors hover:bg-surface-container-high hover:text-primary disabled:opacity-50"
               aria-label="新規会話"
               title="新規会話"
@@ -812,6 +778,14 @@ export function ChatSidebar() {
                       )}
                       <div className="flex min-w-0 flex-1 flex-col">
                         <span className="truncate text-[13px] leading-[18px]">
+                          {jobWorkSessionOf(s) && (
+                            <span
+                              className="mr-1 rounded border px-1 text-[10px]"
+                              data-testid="work-session-badge"
+                            >
+                              作業
+                            </span>
+                          )}
                           {s.title || "無題の会話"}
                         </span>
                         <span className="truncate text-[11px] leading-4 text-text-secondary group-data-active/menu-button:!text-on-surface/70">

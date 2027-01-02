@@ -801,6 +801,28 @@ def _under_prefixes(rel_path: str, prefixes) -> bool:
     return any(not prefix or rel_path == prefix or rel_path.startswith(prefix + "/") for prefix in prefixes)
 
 
+# ``classify`` is pure CPU work (several fnmatch calls per exclude pattern for every path), and a full
+# scan of a large workspace used to run it for every file on the server event loop, stalling the loop
+# for ~8 s.  The scanner now classifies in bounded chunks on a worker thread and, in the loops that
+# touch the DB session, gives the loop a turn every ``LOOP_YIELD_EVERY`` files.
+CLASSIFY_CHUNK_FILES = 2000
+LOOP_YIELD_EVERY = 500
+
+
+def _classify_chunk(items, rules: OwnerRules) -> dict[str, tuple[str, str | None]]:
+    """Worker-thread body.  Touches no session/ORM state; ``rules`` is an immutable dataclass."""
+    return {rel_path: classify(rel_path, size, rules) for rel_path, (size, _mtime_ns) in items}
+
+
+async def classify_walked(files: dict[str, tuple[int, int]], rules: OwnerRules) -> dict[str, tuple[str, str | None]]:
+    """``classify`` for every walked file, computed off the event loop in bounded chunks."""
+    items = list(files.items())
+    classified: dict[str, tuple[str, str | None]] = {}
+    for start in range(0, len(items), CLASSIFY_CHUNK_FILES):
+        classified.update(await asyncio.to_thread(_classify_chunk, items[start:start + CLASSIFY_CHUNK_FILES], rules))
+    return classified
+
+
 class WorkspaceFileScanner:
     """Inventory writer.  ``notifier(actor, source_id, priority)`` queues jobs."""
 
@@ -974,10 +996,13 @@ class WorkspaceFileScanner:
                     observation.empty_last_seen_at = None
                     observation.empty_observations = 0
             stats.complete = walked.complete
+            classified = await classify_walked(walked.files, rules)
             new_files = []
-            for rel_path, (size, mtime_ns) in walked.files.items():
+            for position, (rel_path, (size, mtime_ns)) in enumerate(walked.files.items(), 1):
+                if position % LOOP_YIELD_EVERY == 0:
+                    await asyncio.sleep(0)
                 row = by_path.pop(rel_path, None)
-                status, reason = classify(rel_path, size, rules)
+                status, reason = classified[rel_path]
                 name = rel_path.rsplit("/", 1)[-1]
                 if row is None:
                     new_files.append((rel_path, size, mtime_ns, status, reason, name))
@@ -1015,7 +1040,9 @@ class WorkspaceFileScanner:
             vanished = {} if not allow_missing or not walked.complete else {
                 row.id: row for row in by_path.values() if row.status == "indexable" and row.content_hash}
             root_path = root.path(self.workspace_root)
-            for rel_path, size, mtime_ns, status, reason, name in new_files:
+            for position, (rel_path, size, mtime_ns, status, reason, name) in enumerate(new_files, 1):
+                if position % LOOP_YIELD_EVERY == 0:
+                    await asyncio.sleep(0)
                 previous = None
                 if status == "pending_hash":
                     candidates = [row for row in vanished.values() if int(row.size_bytes or 0) == size]
@@ -1351,12 +1378,13 @@ async def visible_roots(session, user_id, *, project_id=None, scope=None, includ
 
 def _ledger_states(ledger_path) -> dict[str, tuple[str, str | None, str | None, str | None]]:
     import sqlite3
+    from ..utils import sqlite_connection
     from ..rag.embedding_identity import EMBEDDING_FINGERPRINT
 
     path = Path(ledger_path)
     if not path.is_file():
         return {}
-    with sqlite3.connect(path, timeout=30) as db:
+    with sqlite_connection.connect(path, timeout=30) as db:
         try:
             return {source_id: (status, verified_hash, updated_at, error) for source_id, status, verified_hash, updated_at, error in
                     db.execute("SELECT source_id,status,verified_hash,updated_at,error FROM embedding_sources "
@@ -1367,13 +1395,14 @@ def _ledger_states(ledger_path) -> dict[str, tuple[str, str | None, str | None, 
 
 def _queue_states(queue_path) -> dict[str, tuple[str, str | None]]:
     import sqlite3
+    from ..utils import sqlite_connection
 
     path = Path(queue_path)
     if not path.is_file():
         return {}
     states: dict[str, tuple[str, str | None]] = {}
     rank = {"running": 0, "pending": 1, "failed": 2, "done": 3}
-    with sqlite3.connect(path, timeout=30) as db:
+    with sqlite_connection.connect(path, timeout=30) as db:
         try:
             for source_id, state, error in db.execute(
                     "SELECT source_id,state,error FROM media_jobs WHERE kind=?", (FILES_KIND,)):

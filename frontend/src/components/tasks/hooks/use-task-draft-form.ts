@@ -1,12 +1,13 @@
 "use client";
 
-import { useCallback, useEffect, useMemo } from "react";
+import { useCallback, useEffect, useMemo, useRef } from "react";
 
 import { toast } from "sonner";
 
 import { type Project, type Task } from "@/lib/task-api";
 import type { CommandCandidateSelection } from "@/components/tasks/slash-command-input";
 import {
+  buildDraftTask,
   buildTaskSlashCommandFormPatch,
   normalizeTaskTitle,
 } from "@/components/tasks/task-form-utils";
@@ -26,6 +27,7 @@ export function useTaskDraftForm({
   allProjects,
   editTitle,
   editDescription,
+  editEstHours,
   draftTagIds,
   setEditTitle,
   setEditingTitle,
@@ -41,6 +43,7 @@ export function useTaskDraftForm({
   draftSuppressTitleBlurRef,
   draftSubmitIntentRef,
   draftLifecycleRef,
+  persistenceLifecycleRef,
   draftSlashUpdatesRef,
   draftSlashUpdatePromiseRef,
 }: {
@@ -51,6 +54,7 @@ export function useTaskDraftForm({
   allProjects: Project[];
   editTitle: string;
   editDescription: string;
+  editEstHours: string;
   draftTagIds: string[];
   setEditTitle: React.Dispatch<React.SetStateAction<string>>;
   setEditingTitle: React.Dispatch<React.SetStateAction<boolean>>;
@@ -75,27 +79,41 @@ export function useTaskDraftForm({
   draftSuppressTitleBlurRef: React.MutableRefObject<boolean>;
   draftSubmitIntentRef: React.MutableRefObject<boolean>;
   draftLifecycleRef: React.MutableRefObject<number>;
+  persistenceLifecycleRef: React.MutableRefObject<number>;
   draftSlashUpdatesRef: React.MutableRefObject<Record<string, unknown>>;
   draftSlashUpdatePromiseRef: React.MutableRefObject<Promise<
     Record<string, unknown>
   > | null>;
 }) {
+  const closingSaveGenerationRef = useRef<number | null>(null);
   const hasUnsavedDraft = useMemo(() => {
-    if (effectiveTaskId || !task) return false;
-    return Boolean(
-      normalizeTaskTitle(editTitle) ||
-      editDescription.trim() ||
-      draftTagIds.length > 0 ||
-      task.start_at ||
-      task.end_at ||
-      task.status !== "open" ||
-      task.priority !== "medium" ||
-      task.parent_task_id ||
-      task.reminder_offsets.length > 0 ||
-      task.notifications_enabled === false ||
-      task.auto_close_on_due === true,
+    if (effectiveTaskId || !task || !draftTask) return false;
+    // Project settings and calendar selections can prefill the form. Only
+    // changes relative to the initial draft are unsaved user input.
+    const initial = buildDraftTask(draftTask);
+    const initialTagIds = (draftTask as { tag_ids?: unknown }).tag_ids;
+    const initialTags = Array.isArray(initialTagIds)
+      ? initialTagIds.filter((id): id is string => typeof id === "string")
+      : [];
+    return (
+      normalizeTaskTitle(editTitle) !== normalizeTaskTitle(initial.title) ||
+      editDescription.trim() !== (initial.description ?? "").trim() ||
+      (editEstHours.trim() ? Number(editEstHours) : null) !== (initial.estimated_hours ?? null) ||
+      draftTagIds.length !== initialTags.length ||
+      draftTagIds.some((id) => !initialTags.includes(id)) ||
+      task.project_id !== initial.project_id ||
+      task.start_at !== initial.start_at ||
+      task.end_at !== initial.end_at ||
+      task.all_day !== initial.all_day ||
+      task.status !== initial.status ||
+      task.priority !== initial.priority ||
+      task.parent_task_id !== initial.parent_task_id ||
+      task.reminder_offsets.length !== initial.reminder_offsets.length ||
+      task.reminder_offsets.some((offset) => !initial.reminder_offsets.includes(offset)) ||
+      task.notifications_enabled !== initial.notifications_enabled ||
+      task.auto_close_on_due !== initial.auto_close_on_due
     );
-  }, [draftTagIds.length, editDescription, editTitle, effectiveTaskId, task]);
+  }, [draftTagIds, draftTask, editDescription, editEstHours, editTitle, effectiveTaskId, task]);
 
   const handleDialogOpenChange = useCallback(
     (nextOpen: boolean) => {
@@ -121,11 +139,48 @@ export function useTaskDraftForm({
         setCreatedTaskId(null);
       }
 
+      const generation = persistenceLifecycleRef.current;
+      if (closingSaveGenerationRef.current === generation) return;
+      // Closing clears the debounce timer; save any queued text before that
+      // happens instead of silently dropping an existing task's last edit.
+      if (effectiveTaskId && debounceRef.current && task) {
+        clearTimeout(debounceRef.current);
+        debounceRef.current = null;
+        const updates: Record<string, unknown> = {};
+        if (editTitle !== task.title) updates.title = editTitle;
+        if (editDescription !== (task.description ?? "")) {
+          updates.description = editDescription;
+        }
+        if (Object.keys(updates).length > 0) {
+          closingSaveGenerationRef.current = generation;
+          void immediateUpdate(updates).then((updated) => {
+            if (closingSaveGenerationRef.current === generation) {
+              closingSaveGenerationRef.current = null;
+            }
+            if (persistenceLifecycleRef.current !== generation) return;
+            // New edits during the save must not be closed or overwritten.
+            if (debounceRef.current) return;
+            if (updated) onOpenChange(false);
+            else {
+              debouncedUpdate(updates);
+              toast.error("タスクの自動保存に失敗しました。");
+            }
+          });
+          return;
+        }
+      }
       onOpenChange(false);
     },
     [
       effectiveTaskId,
       hasUnsavedDraft,
+      persistenceLifecycleRef,
+      debounceRef,
+      task,
+      editTitle,
+      editDescription,
+      immediateUpdate,
+      debouncedUpdate,
       onOpenChange,
       draftSubmitIntentRef,
       draftSuppressTitleBlurRef,

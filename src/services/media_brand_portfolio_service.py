@@ -7,12 +7,12 @@ from __future__ import annotations
 
 import hashlib
 import json
-from pathlib import Path
 from typing import Any
 from uuid import UUID
 
 from sqlalchemy import select
 
+from src.runtime_paths import SOURCE_ROOT
 from ..memory.models import MEDIA_PLATFORM_VALUES, Persona, PersonaIntakeSlot, Project, ProjectMember, User
 from ..memory.project_repository import ProjectRepository
 from .media_operations_service import (
@@ -26,7 +26,7 @@ from .media_operations_research_service import MediaOperationsResearchService
 SOURCE_SHA256 = "8f3cade315b6866743748e0ff8e2567759793685b89a2cf7b5e1300e0ca30edd"
 SCHEMA = "mediaops-brand-portfolio/v1"
 META = "media_brand_portfolio"
-ROOT = Path(__file__).resolve().parents[2] / "resources" / "mediaops"
+ROOT = SOURCE_ROOT / "resources" / "mediaops"
 
 
 def portfolio_definition() -> dict[str, Any]:
@@ -250,7 +250,7 @@ class MediaBrandPortfolioService:
                     creative_direction=brand["documents"]["custom_instructions"],
                     platforms=[c["platform"] for c in brand["channels"] if c["platform"] in MEDIA_PLATFORM_VALUES],
                     content_pillars=brand["content_pillars"], kpi_objectives=brand["kpis"],
-                    research_policy=policy, default_language="ja", locale="ja-JP", timezone="Asia/Tokyo",
+                    research_policy=policy, locale="ja-JP", timezone="Asia/Tokyo",
                     parent_brand_ref=f"sns-v6:{brand['brand_key']}", state="draft", idempotency_key=prefix+":persona")
                 revision_id = persona["current_revision"]["id"]
                 for name, source_hash in {"v6": SOURCE_SHA256, **brand["document_sha256"]}.items():
@@ -267,7 +267,7 @@ class MediaBrandPortfolioService:
                             session, actor, project_id=project.id, persona_id=persona["id"],
                             platform=platform, account_ref=f"sns-v6:{brand['brand_key']}:{platform}",
                             display_name=brand["display_name"], status="paused", account_type="profile",
-                            locale="ja-JP", timezone="Asia/Tokyo", idempotency_key=prefix+":channel:"+platform)
+                            idempotency_key=prefix+":channel:"+platform)
                     channels.append({**channel, "platform_account_id": account["id"] if account else None,
                                      "binding_status": "unconfigured" if account else (
                                          "service_selection_required" if platform in {"membership", "download_sales"}

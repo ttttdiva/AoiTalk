@@ -13,7 +13,7 @@ const crcTable = Array.from({ length: 256 }, (_, n) => {
 });
 export function crc32(bytes: Uint8Array): number {
   let crc = 0xffffffff;
-  for (const b of bytes) crc = (crc >>> 8) ^ crcTable[(crc ^ b) & 255];
+  for (const b of bytes) crc = (crc >>> 8) ^ crcTable[(crc ^ b) & 255]!;
   return (crc ^ 0xffffffff) >>> 0;
 }
 /** Central-directory reader: never extracts paths or executes archive contents. */
@@ -96,9 +96,9 @@ export function imageType(bytes: Uint8Array): "image/png" | "image/webp" {
     mime = "image/webp";
     const chunk = view.getUint32(12);
     if (chunk === 0x56503858) {
-      if (bytes[20] & 2) throw new Error("アニメーションWebPではなく、静止スプライトシートを指定してください。");
-      width = 1 + bytes[24] + (bytes[25] << 8) + (bytes[26] << 16);
-      height = 1 + bytes[27] + (bytes[28] << 8) + (bytes[29] << 16);
+      if (view.getUint8(20) & 2) throw new Error("アニメーションWebPではなく、静止スプライトシートを指定してください。");
+      width = 1 + view.getUint16(24, true) + (view.getUint8(26) << 16);
+      height = 1 + view.getUint16(27, true) + (view.getUint8(29) << 16);
     } else if (chunk === 0x5650384c && bytes[20] === 0x2f) {
       const bits = view.getUint32(21, true); width = (bits & 0x3fff) + 1; height = ((bits >>> 14) & 0x3fff) + 1;
     } else if (chunk === 0x56503820 && bytes[23] === 0x9d && bytes[24] === 1 && bytes[25] === 0x2a) {
@@ -120,13 +120,13 @@ async function checkedImage(data: Uint8Array): Promise<Blob> {
 }
 export async function importPetFiles(files: readonly File[]): Promise<{ manifest: PetManifest; image: Blob }> {
   if (files.length === 0) throw new Error("ZIP、またはpet.jsonと画像を選択してください。");
-  if (files.length === 1 && /\.zip$/i.test(files[0].name)) {
-    if (files[0].size > ZIP_LIMIT) throw new Error("ZIPは32 MiB以下にしてください。");
-    const bytes = new Uint8Array(await files[0].arrayBuffer());
+  if (files.length === 1 && /\.zip$/i.test(files[0]!.name)) {
+    if (files[0]!.size > ZIP_LIMIT) throw new Error("ZIPは32 MiB以下にしてください。");
+    const bytes = new Uint8Array(await files[0]!.arrayBuffer());
     const { entries, directory } = zipEntries(bytes);
     const manifests = [...entries.values()].filter((e) => e.name.split("/").at(-1) === "pet.json");
     if (manifests.length !== 1) throw new Error("ZIPにはpet.jsonを1つだけ含めてください。");
-    const entry = manifests[0];
+    const entry = manifests[0]!;
     const manifest = parseManifest(decoder.decode(await extract(bytes, entry, directory, MANIFEST_LIMIT)));
     const folder = entry.name.slice(0, entry.name.length - "pet.json".length);
     const sprite = entries.get(folder + manifest.spritesheetPath);
@@ -135,8 +135,8 @@ export async function importPetFiles(files: readonly File[]): Promise<{ manifest
   }
   if (files.length !== 2) throw new Error("pet.jsonとスプライトシートの2ファイル、またはZIPを1つ選択してください。");
   const manifests = files.filter((f) => f.name === "pet.json");
-  if (manifests.length !== 1 || manifests[0].size > MANIFEST_LIMIT) throw new Error("16 KiB以下のpet.jsonを1つ指定してください。");
-  const manifest = parseManifest(await manifests[0].text());
+  if (manifests.length !== 1 || manifests[0]!.size > MANIFEST_LIMIT) throw new Error("16 KiB以下のpet.jsonを1つ指定してください。");
+  const manifest = parseManifest(await manifests[0]!.text());
   const image = files.find((f) => f !== manifests[0] && f.name === manifest.spritesheetPath.split("/").at(-1));
   if (!image) throw new Error("pet.jsonが指定する画像を一緒に選択してください。");
   if (image.size > IMAGE_LIMIT) throw new Error("画像は12 MiB以下にしてください。");

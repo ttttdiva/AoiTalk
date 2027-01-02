@@ -5,8 +5,10 @@ from __future__ import annotations
 import logging
 from typing import Any, Callable
 
-from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import JSONResponse
+from src.api.operations import Operations, Depends
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import JSONResponse
 
 from ...services.context_builder import ContextBuilder
 from .schemas import ContextBuildPreviewRequest
@@ -17,10 +19,10 @@ logger = logging.getLogger(__name__)
 def build_context_router(
     require_auth: Callable[..., Any],
     get_user_id: Callable[[Request], Any],
-) -> APIRouter:
+) -> Operations:
     """コンテキストプレビューの APIRouter を構築する。"""
 
-    context_router = APIRouter(
+    context_router = Operations(
         prefix="/api/context",
         tags=["context"],
     )

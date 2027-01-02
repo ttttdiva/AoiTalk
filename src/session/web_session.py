@@ -4,7 +4,7 @@ Web session management for multi-user support
 
 from datetime import datetime
 from typing import Dict, Any, Optional, List
-from fastapi import WebSocket
+from starlette.websockets import WebSocket
 from .base import BaseSession
 
 

@@ -20,6 +20,7 @@ from ..memory.models import Project, ProjectOverviewRefreshJob
 from .project_overview_service import (
     ProjectOverviewNotFound,
     refresh_project_overview,
+    overview_failure_count,
 )
 
 logger = logging.getLogger(__name__)
@@ -236,16 +237,48 @@ class ProjectOverviewWorker:
         session = await self._new_session()
         async with session:
             try:
-                job = await session.scalar(
+                candidates = list((await session.execute(
                     select(ProjectOverviewRefreshJob)
                     .where(ProjectOverviewRefreshJob.status == "pending")
-                    .order_by(
-                        ProjectOverviewRefreshJob.created_at.asc(),
-                        ProjectOverviewRefreshJob.id.asc(),
-                    )
-                    .limit(1)
+                    .order_by(ProjectOverviewRefreshJob.created_at.asc(), ProjectOverviewRefreshJob.id.asc())
                     .with_for_update(skip_locked=True)
-                )
+                )).scalars().all())
+                now = datetime.utcnow()
+                job = None
+                failures = 0
+                for candidate in candidates:
+                    history = list((await session.execute(
+                        select(ProjectOverviewRefreshJob)
+                        .where(ProjectOverviewRefreshJob.project_id == candidate.project_id,
+                               ProjectOverviewRefreshJob.id != candidate.id,
+                               ProjectOverviewRefreshJob.status.in_(["running", "failed", "completed"]))
+                        .order_by(ProjectOverviewRefreshJob.started_at.desc().nullslast(),
+                                  ProjectOverviewRefreshJob.created_at.desc(),
+                                  ProjectOverviewRefreshJob.id.desc())
+                    )).scalars().all())
+                    if any(row.status == "running" for row in history):
+                        continue
+                    failures = 0
+                    for row in history:
+                        if row.status == "completed":
+                            break
+                        if row.status == "failed":
+                            failures += 1
+                    starts = [row.started_at for row in history if row.started_at is not None]
+                    last_start = max(starts) if starts else None
+                    last_failure = next((row for row in history if row.status == "failed"), None)
+                    if candidate.reason != "manual_refresh":
+                        if candidate.created_at + timedelta(seconds=60) > now:
+                            continue
+                        if last_start and last_start + timedelta(minutes=10) > now:
+                            continue
+                        if failures and last_failure:
+                            failed_at = last_failure.completed_at or last_failure.updated_at
+                            delay = min(360, 10 * (2 ** min(failures - 1, 6)))
+                            if failed_at + timedelta(minutes=delay) > now:
+                                continue
+                    job = candidate
+                    break
                 if job is None:
                     return None
 
@@ -276,6 +309,7 @@ class ProjectOverviewWorker:
                     "project_id": str(job.project_id),
                     "requested_by": str(job.requested_by),
                     "reason": str(job.reason or ""),
+                    "consecutive_failures": failures,
                 }
             except Exception:
                 await session.rollback()
@@ -334,13 +368,17 @@ class ProjectOverviewWorker:
 
         try:
             effective_config = await self._effective_config_snapshot()
-            result = await refresh_project_overview(
+            count_token = overview_failure_count.set(claim.get("consecutive_failures"))
+            try:
+                result = await refresh_project_overview(
                 project_id,
                 requested_by,
                 effective_config,
                 reason=reason,
-                session_factory=self._session_factory,
-            )
+                    session_factory=self._session_factory,
+                )
+            finally:
+                overview_failure_count.reset(count_token)
         except asyncio.CancelledError:
             raise
         except ProjectOverviewNotFound:

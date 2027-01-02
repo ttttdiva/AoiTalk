@@ -1,3 +1,4 @@
+import { normalizeTaskAgentMetadata } from "@/lib/task-agent-assignees";
 import { measureTaskApi } from "@/lib/server/task-api-measure";
 import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/db";
@@ -878,7 +879,12 @@ async function createTask(request: NextRequest) {
     const defaultNotificationsEnabled = getTaskNotificationsDefaultEnabled(
       (user.userSettings as Record<string, unknown> | null) ?? {},
     );
-    const taskMetadata = stripGoogleCalendarMetadata(metadata);
+    let taskMetadata: Record<string, unknown>;
+    try {
+      taskMetadata = normalizeTaskAgentMetadata(stripGoogleCalendarMetadata(metadata));
+    } catch {
+      return NextResponse.json({ detail: "エージェント担当の入力を確認してください" }, { status: 400 });
+    }
     if (!("agent_triage_status" in taskMetadata)) {
       taskMetadata.agent_triage_status = "pending";
     }

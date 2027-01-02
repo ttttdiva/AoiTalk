@@ -3,7 +3,7 @@
 ``HeartbeatRunState`` is the scheduler's mutable source of truth.  This
 module deliberately keeps the append-only execution log in a separate model
 so a run can be inspected after the scheduler has moved on to its next due
-time.  Values written by :mod:`src.heartbeat.history` are already projected
+time.  Values written by :mod:`src.project_steward_runtime.history` are already projected
 to a small, non-sensitive shape; this model therefore does not carry model
 transcripts, evidence bodies, tool payloads, or credentials.
 """
@@ -233,7 +233,7 @@ class HeartbeatRunHistory(Base):
         """Return a compact operational snapshot.
 
         Repository-created rows have already passed the stronger projection
-        in ``src.heartbeat.history``.  ``to_dict`` still avoids exposing any
+        in ``src.project_steward_runtime.history``.  ``to_dict`` still avoids exposing any
         SQLAlchemy internals and gives callers stable count aliases.
         """
 

@@ -7,8 +7,10 @@ import re
 from datetime import datetime
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import JSONResponse, Response
+from src.api.operations import Operations, Depends
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
 from sqlalchemy import or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
@@ -32,7 +34,10 @@ from ....services.task_management_service import (
     normalize_task_status,
 )
 from ....services.docs_acl import can_read_node
-from ....services.task_reference_service import conversation_reference_visible
+from ....services.task_reference_service import (
+    conversation_reference_visible,
+    serialize_task_relation as _serialize_task_relation,
+)
 from ....task_time import normalize_task_timezone
 from ._shared import (
     CreateTaskPayload,
@@ -95,82 +100,9 @@ def _legacy_message_reference_matches(
     return _normalize_conversation_message_id(message_id) == canonical_message_id
 
 
-async def _serialize_task_relation(
-    session,
-    relation: TaskRelation,
-    *,
-    current_task_id: UUID,
-    user_id: UUID,
-    can_remove: bool,
-    service,
-    allowed_project_ids: set[UUID] | None = None,
-) -> dict:
-    target_id = (
-        relation.task_b_id
-        if relation.task_a_id == current_task_id
-        else relation.task_a_id
-        if relation.task_b_id == current_task_id
-        else None
-    )
-    data = {
-        "id": f"task-relation:{relation.id}",
-        "reference_type": "task",
-        "relation_type": relation.relation_type,
-        "display_name": "参照先が見つかりません",
-        "subtitle": "参照先が見つかりません",
-        "target_id": None,
-        "target_path": None,
-        "target_url": None,
-        "metadata": {},
-        "created_by": str(relation.created_by) if relation.created_by else None,
-        "created_at": relation.created_at.isoformat() if relation.created_at else None,
-        "can_remove": can_remove,
-        "exists": False,
-        "open": {
-            "id": None,
-            "path": None,
-            "url": None,
-        },
-    }
-    if target_id is None:
-        return data
-    result = await session.execute(
-        select(Task, Project.name)
-        .join(Project, Task.project_id == Project.id)
-        .where(Task.id == target_id, Task.deleted_at.is_(None))
-    )
-    row = result.first()
-    if row is None:
-        return data
-    target_task, project_name = row
-    if allowed_project_ids is not None and target_task.project_id not in allowed_project_ids:
-        return data
-    try:
-        await service.require_project_permission(
-            session,
-            project_id=target_task.project_id,
-            user_id=user_id,
-            permission="read",
-        )
-    except TaskManagementError:
-        return data
-    data.update(
-        {
-            "display_name": target_task.title,
-            "subtitle": f"{project_name} · {target_task.status}",
-            "target_id": str(target_task.id),
-            "exists": True,
-            "open": {
-                "id": str(target_task.id),
-                "path": f"/tasks?detail={target_task.id}",
-                "url": None,
-            },
-        }
-    )
-    return data
-
-
-def register_task_routes(router: APIRouter, ctx: TaskRouterContext) -> None:
+def register_task_routes(
+    router: Operations, ctx: TaskRouterContext, *, require_task_list_auth=None,
+) -> None:
     require_auth_dependency = ctx.require_auth_dependency
     get_db_manager = ctx.get_db_manager
     service = ctx.service
@@ -245,9 +177,12 @@ def register_task_routes(router: APIRouter, ctx: TaskRouterContext) -> None:
     @router.get("/tasks")
     async def list_tasks(
         request: Request,
-        _auth=Depends(require_auth_dependency),
+        _auth=Depends(require_task_list_auth or require_auth_dependency),
     ):
-        user_id, _ = await _get_current_user(request)
+        if require_task_list_auth is not None and isinstance(_auth, UUID):
+            user_id = _auth
+        else:
+            user_id, _ = await _get_current_user(request)
         session = await get_db_manager().get_session()
         try:
             browse_project_id, browse_space_id = _parse_browse_scope(request)
@@ -259,21 +194,33 @@ def register_task_routes(router: APIRouter, ctx: TaskRouterContext) -> None:
                 if browse_project_id is not None or browse_space_id is not None
                 else {}
             )
-            if request.query_params.get("projection") == "compact":
-                try:
-                    limit = int(request.query_params.get("limit", "50"))
-                    offset = int(request.query_params.get("offset", "0"))
-                except ValueError as exc:
-                    raise HTTPException(
-                        status_code=400, detail="Invalid limit or offset"
-                    ) from exc
-                if not 1 <= limit <= 100 or offset < 0:
-                    raise HTTPException(
-                        status_code=400,
-                        detail="limit must be 1-100 and offset non-negative",
-                    )
-                tasks, has_more = await service.list_tasks_compact(
+            if request.query_params.get("projection") == "today":
+                rows = await service.list_today_summary(
                     session,
+                    user_id=user_id,
+                    project_id=parse_uuid_or_400(
+                        request.query_params.get("project_id"), "project_id"
+                    ),
+                    space_id=parse_uuid_or_400(
+                        request.query_params.get("space_id"), "space_id"
+                    ),
+                    **browse_kwargs,
+                )
+                return etag_json_response(request, rows)
+            if request.query_params.get("projection") == "compact":
+                window = {
+                    key: _parse_wall_clock_datetime(request.query_params[key], key)
+                    for key in ("schedule_from", "schedule_to")
+                    if request.query_params.get(key)
+                }
+                if len(window) == 2 and window["schedule_from"] > window["schedule_to"]:
+                    raise HTTPException(400, "Invalid schedule range")
+                filters = dict(
+                    **window,
+                    priority=request.query_params.get("priority"),
+                    unfinished=request.query_params.get("unfinished") == "true",
+                    hide_future=request.query_params.get("hide_future") == "true",
+                    overdue=request.query_params.get("overdue") == "true",
                     user_id=user_id,
                     project_id=parse_uuid_or_400(
                         request.query_params.get("project_id"), "project_id"
@@ -292,9 +239,32 @@ def register_task_routes(router: APIRouter, ctx: TaskRouterContext) -> None:
                     updated_before=_parse_datetime(
                         request.query_params.get("updated_before"), "updated_before"
                     ),
+                    **browse_kwargs,
+                )
+                if request.query_params.get("counts") == "true":
+                    return JSONResponse(await service.count_tasks(
+                        session, **filters,
+                        rules=request.query_params.get("rules"),
+                        day=request.query_params.get("day"),
+                    ))
+                try:
+                    limit = int(request.query_params.get("limit", "50"))
+                    offset = int(request.query_params.get("offset", "0"))
+                except ValueError as exc:
+                    raise HTTPException(
+                        status_code=400, detail="Invalid limit or offset"
+                    ) from exc
+                if not 1 <= limit <= 100 or offset < 0:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="limit must be 1-100 and offset non-negative",
+                    )
+                tasks, has_more = await service.list_tasks_compact(
+                    session, **filters,
+                    timing=request.query_params.get("timing") == "true",
+                    filter_fields=request.query_params.get("filter_fields") == "true",
                     limit=limit,
                     offset=offset,
-                    **browse_kwargs,
                 )
                 return JSONResponse(
                     content=tasks,
@@ -356,6 +326,7 @@ def register_task_routes(router: APIRouter, ctx: TaskRouterContext) -> None:
                 session,
                 user_id=user_id,
                 task_id=parse_uuid_or_400(task_id, "task_id"),
+                **({"panel": True} if request.query_params.get("projection") == "panel" else {}),
                 **browse_kwargs,
             )
         except TaskManagementError as exc:
@@ -977,6 +948,7 @@ def register_task_routes(router: APIRouter, ctx: TaskRouterContext) -> None:
                 session,
                 task,
                 recurrence_rrule=rule.rrule,
+                recurrence_end=rule.end_date if rule.recur_forever is False else None,
                 horizon_days=rule.horizon_days,
                 skip_weekend=bool(rule.skip_weekend),
                 skip_holiday=bool(rule.skip_holiday),

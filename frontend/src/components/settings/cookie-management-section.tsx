@@ -8,14 +8,15 @@ import { SettingsDisclosure } from "@/components/settings/settings-disclosure";
 import { useConfirm } from "@/hooks/use-confirm";
 import {
   COOKIE_STATUSES,
-  X_COOKIE_ENDPOINT,
   CookieUploadPreparationError,
   cookieStatusLabel,
   normalizeXCookieStatus,
   prepareXCookieUpload,
   type CookieStatus,
   type XCookieStatusResponse,
-} from "./cookie-management";
+} from "../../../../shared/cookie-management";
+
+const X_COOKIE_ENDPOINT = "/api/python-proxy/users/me/x-cookie";
 
 // Keep the browser guard aligned with the BFF/server body limit. The server
 // still performs its own validation and size enforcement.

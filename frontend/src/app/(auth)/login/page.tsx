@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState, Suspense } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, Suspense } from "react";
 import { useSearchParams } from "next/navigation";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -20,8 +20,34 @@ function LoginForm() {
     useState<CredentialSource>("local");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
+  const [credentialFailureDismissed, setCredentialFailureDismissed] = useState(false);
+  const formRef = useRef<HTMLDivElement>(null);
+  const shakeRef = useRef<Animation | null>(null);
   const searchParams = useSearchParams();
   const next = searchParams.get("next") ?? "";
+  const serverCredentialFailure = ["auth_failed", "missing"].includes(searchParams.get("error") ?? "");
+
+  const shake = useCallback(() => {
+    shakeRef.current?.cancel();
+    if (window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) return;
+    shakeRef.current = formRef.current?.animate?.(
+      [0, -6, 6, -4, 4, 0].map((x) => ({ transform: `translateX(${x}px)` })),
+      { duration: 280, easing: "ease-out" },
+    ) ?? null;
+  }, []);
+
+  // The credential POST redirects back to this page on rejection.
+  // Do not shake for outages, disabled accounts or provisioning errors.
+  useEffect(() => {
+    if (serverCredentialFailure) shake();
+    return () => { shakeRef.current?.cancel(); };
+  }, [serverCredentialFailure, shake]);
+
+  const clearCredentialFeedback = () => {
+    setCredentialFailureDismissed(true);
+    setError("");
+    shakeRef.current?.cancel();
+  };
 
   const searchError = useMemo(() => {
     const err = searchParams.get("error");
@@ -41,8 +67,10 @@ function LoginForm() {
   }, [searchParams]);
 
   const handleLogin = () => {
+    if (loading) return;
     if (!username || !password) {
       setError("ユーザー名とパスワードを入力してください");
+      shake();
       return;
     }
     setError("");
@@ -90,15 +118,22 @@ function LoginForm() {
     }
   };
 
+  const rejected = serverCredentialFailure && !credentialFailureDismissed;
+  const visibleError = error || (rejected || !serverCredentialFailure ? searchError : "");
+  const invalidUsername = rejected || (!!error && !username);
+  const invalidPassword = rejected || (!!error && !password);
+
   return (
-    <div className="space-y-4" onKeyDown={handleKeyDown}>
+    <div ref={formRef} data-testid="login-credentials" className="space-y-4" onKeyDown={handleKeyDown}>
       <div className="space-y-2">
         <Label htmlFor="username">ユーザー名</Label>
         <Input
           id="username"
           type="text"
           value={username}
-          onChange={(e) => setUsername(e.target.value)}
+          onChange={(e) => { setUsername(e.target.value); clearCredentialFeedback(); }}
+          aria-invalid={invalidUsername || undefined}
+          aria-describedby={invalidUsername && visibleError ? "login-error" : undefined}
           autoFocus
           autoComplete="username"
         />
@@ -109,7 +144,9 @@ function LoginForm() {
           id="password"
           type="password"
           value={password}
-          onChange={(e) => setPassword(e.target.value)}
+          onChange={(e) => { setPassword(e.target.value); clearCredentialFeedback(); }}
+          aria-invalid={invalidPassword || undefined}
+          aria-describedby={invalidPassword && visibleError ? "login-error" : undefined}
           autoComplete="current-password"
         />
       </div>
@@ -118,9 +155,10 @@ function LoginForm() {
         <AppSelect
           id="credential-source"
           value={credentialSource}
-          onChange={(event) =>
-            setCredentialSource(event.target.value as CredentialSource)
-          }
+          onChange={(event) => {
+            setCredentialSource(event.target.value as CredentialSource);
+            clearCredentialFeedback();
+          }}
           className="flex h-9 w-full rounded-md border border-input bg-background px-3 py-1 text-sm shadow-xs outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/50"
         >
           <option value="local">ローカル</option>
@@ -130,8 +168,8 @@ function LoginForm() {
           Active Directory を選ぶと、初回成功時にADの識別子へローカル利用者を安全に紐付けます。
         </p>
       </div>
-      {(error || searchError) && (
-        <p className="text-sm text-destructive">{error || searchError}</p>
+      {visibleError && (
+        <p id="login-error" role="alert" className="text-sm text-destructive">{visibleError}</p>
       )}
       <Button className="w-full" disabled={loading} onClick={handleLogin}>
         {loading ? "ログイン中..." : "ログイン"}
@@ -142,7 +180,9 @@ function LoginForm() {
 
 export default function LoginPage() {
   return (
-    <BlurFade className="w-full" duration={0.3} blur="4px" offset={8}>
+    // Keep the form visible from the first paint, including after a failed POST.
+    // An entrance fade would hide the shake and can mismatch SSR reduced motion.
+    <BlurFade className="w-full" initial={false} duration={0.3} blur="4px" offset={8}>
       <Card className="relative w-full overflow-hidden border border-border bg-card shadow-sm">
         <BorderBeam
           className="pointer-events-none"

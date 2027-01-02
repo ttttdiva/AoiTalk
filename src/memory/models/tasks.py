@@ -10,6 +10,7 @@ from sqlalchemy import (
     String,
     Text,
     Integer,
+    BigInteger,
     DateTime,
     Date,
     Float,
@@ -81,8 +82,8 @@ class LocalTask(Base):
     title = Column(String, nullable=False)
     description = Column(Text, nullable=True)
     status = Column(
-        String, default="todo", nullable=False, index=True
-    )  # todo/in_progress/paused/blocked/closed
+        String, default="open", nullable=False, index=True
+    )  # open/in_progress/paused/blocked/closed
     source = Column(String, default="manual", nullable=False)
     due_at = Column(DateTime, nullable=True)
     priority = Column(String, nullable=True)  # urgent/high/normal/low
@@ -105,7 +106,7 @@ class LocalTask(Base):
             "project_id": str(self.project_id) if self.project_id else None,
             "title": self.title,
             "description": self.description,
-            "status": self.status,
+            "status": "open" if self.status == "todo" else self.status,
             "source": self.source,
             "due_at": self.due_at.isoformat() if self.due_at else None,
             "priority": self.priority,
@@ -194,8 +195,8 @@ class Task(Base):
     )
     title = Column(String(255), nullable=False)
     description = Column(Text)
-    status = Column(String(32), nullable=False, default="todo", index=True)
-    priority = Column(String(16), default="normal", index=True)
+    status = Column(String(32), nullable=False, default="open", index=True)
+    priority = Column(String(16), default="medium", index=True)
     start_at = Column(DateTime, nullable=True, index=True)
     end_at = Column(DateTime, nullable=True, index=True)
     all_day = Column(Boolean, default=False, nullable=False)
@@ -295,7 +296,7 @@ class Task(Base):
             ),
             "title": self.title,
             "description": self.description,
-            "status": self.status,
+            "status": "open" if self.status == "todo" else self.status,
             "priority": self.priority,
             "start_at": self.start_at.isoformat() if self.start_at else None,
             "end_at": self.end_at.isoformat() if self.end_at else None,
@@ -535,7 +536,7 @@ class TaskAttachment(Base):
     file_path = Column(Text, nullable=False)
     display_name = Column(String(255), nullable=False)
     mime_type = Column(String(255), nullable=True)
-    size_bytes = Column(Integer, default=0, nullable=False)
+    size_bytes = Column(BigInteger, default=0, nullable=False)
     kind = Column(String(32), default="file", nullable=False)
     created_by = Column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=True, index=True)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
@@ -861,7 +862,7 @@ class TaskOccurrence(Base):
     # callers should fall back to their source_kind when reconstructing the
     # identity of an exception.
     original_start_at = Column(DateTime, nullable=True)
-    status = Column(String(32), nullable=False, default="todo", index=True)
+    status = Column(String(32), nullable=False, default="open", index=True)
     all_day = Column(Boolean, default=False, nullable=False)
     reminder_offsets = Column(JSON, default=list)
     source_kind = Column(String(32), default="task_schedule", nullable=False)
@@ -923,7 +924,7 @@ class TaskOccurrence(Base):
                 else None
             ),
             "title": self.task.title if self.task else None,
-            "status": self.status,
+            "status": "open" if self.status == "todo" else self.status,
             "start_at": self.start_at.isoformat() if self.start_at else None,
             "end_at": self.end_at.isoformat() if self.end_at else None,
             "original_start_at": (

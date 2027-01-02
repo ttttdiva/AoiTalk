@@ -1,16 +1,18 @@
-"""Configuration facade for the P1/P2 role-to-model table.
-
-Primary routes remain owned by their existing settings.  This module stores
-Chat fallbacks, P2 route-list role overrides, and image-generation selection.
-"""
+"""Saved model selections for non-chat tasks."""
 
 from __future__ import annotations
 
 import copy
-from collections.abc import Mapping
+from collections import Counter
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import Any
 
+from ..llm.provider_extensions import PROVIDERS as _EXTENSION_PROVIDERS
 from .agent_model_routing import ROUTABLE_PROVIDERS
+from .pricing.providers import canonical_provider
 
 
 class ModelRolesVersionConflict(RuntimeError):
@@ -21,7 +23,7 @@ class ModelRolesPersistenceError(RuntimeError):
     """The model_roles update could not be persisted."""
 
 
-_ROUTE_LIST_ROLES = ("summarize", "code", "review", "research")
+_ROUTE_LIST_ROLES = ("summarize", "code", "review", "research", "title")
 
 
 def _config_get(config: Any, key: str, default: Any = None) -> Any:
@@ -111,6 +113,16 @@ def _main_route(config: Any) -> dict[str, Any]:
             "openrouter": ("openrouter.model",),
             "deepseek": ("deepseek.model",),
             "deepinfra": ("deepinfra.model",),
+            # edition:personal begin free-team
+            "hiapi": ("hiapi.model",),
+            # edition:personal end free-team
+            "opencode-go": ("opencode-go.model",),
+            "mistral": ("mistral.model",),
+            # edition:personal begin free-team
+            **{pid: (spec.model_config,) for pid, spec in _EXTENSION_PROVIDERS.items()},
+            # edition:personal end free-team
+            "mistral-vibe-cli": ("mistral_vibe.model",),
+            "opencode-free-cli": ("opencode_free.model",),
             "kimi": ("kimi.model",),
             "ollama": ("ollama.model",),
             "sglang": ("sglang.model",),
@@ -129,6 +141,9 @@ def _main_route(config: Any) -> dict[str, Any]:
     if is_retired_model(model) or not model:
         model = canonical_model_for_provider(config, provider)
     route: dict[str, Any] = {"provider": provider, "model": model}
+    from ..llm.route_billing import main_billing_matches
+    if main_billing_matches(config, provider, model):
+        route["billing"] = "paid"
     effort = _catalog_main_effort(config, provider, model)
     if effort:
         route["effort"] = effort
@@ -149,6 +164,10 @@ def _apply_session_main_route_override(route: dict[str, Any]) -> dict[str, Any]:
     pool_id = str(override.get("pool_id") or "").strip()
     if provider:
         result["provider"] = provider
+    if provider or model:
+        result.pop("billing", None)
+        if provider in {"openai", "openrouter"} and override.get("billing") == "paid":
+            result["billing"] = "paid"
     if model:
         result["model"] = model
     if effort:
@@ -174,9 +193,7 @@ def _catalogize_main_route_effort(route: dict[str, Any], config: Any) -> dict[st
     if provider == "deepseek" and model and not effort:
         effort = "high"
     if provider == "openai_compatible_local" and model and not effort:
-        from .llm_model_catalog import reasoning_effort_default_for_model
-
-        effort = str(reasoning_effort_default_for_model(provider, model) or "").strip()
+        effort = _catalog_main_effort(config, provider, model)
     if not provider or not model or not effort:
         result.pop("effort", None)
         result.pop("reasoning_effort", None)
@@ -204,8 +221,12 @@ def resolve_execution_main_route(config: Any) -> dict[str, Any]:
 
     deployment = resolve_llm_deployment(config)
     if deployment is not None and deployment.fixed:
+        route = {"provider": deployment.effective_provider, "model": deployment.effective_model}
+        from ..llm.route_billing import main_billing_matches
+        if main_billing_matches(config, deployment.effective_provider, deployment.effective_model):
+            route["billing"] = "paid"
         return _catalogize_main_route_effort(
-            {"provider": deployment.effective_provider, "model": deployment.effective_model},
+            route,
             config,
         )
     return _catalogize_main_route_effort(
@@ -213,24 +234,39 @@ def resolve_execution_main_route(config: Any) -> dict[str, Any]:
     )
 
 
-def _free_team_profile(config: Any) -> dict[str, Any]:
-    if config is None:
-        from ..config_defaults import load_default_config
-
-        config = load_default_config()
-    from .free_team_service import free_team_profile
-
-    return free_team_profile(config)
+_Modes = dict[tuple[str, str], set[str]]
 
 
-def _database_candidate_billing_modes(provider: str, model: str) -> set[str]:
-    """Read billing metadata for matching Free Team candidates only.
+@dataclass
+class _BillingSnapshot:
+    modes: _Modes | None = None
+
+
+_billing_snapshot: ContextVar[_BillingSnapshot | None] = ContextVar("billing_snapshot", default=None)
+
+
+@contextmanager
+def billing_snapshot() -> Iterator[None]:
+    """Share one lazy, read-only billing projection while building a single view."""
+    if _billing_snapshot.get() is not None:
+        yield
+        return
+    token = _billing_snapshot.set(_BillingSnapshot())
+    try:
+        yield
+    finally:
+        _billing_snapshot.reset(token)
+
+
+def _read_billing_modes(pair: tuple[str, str] | None) -> _Modes:
+    """Select only model identifiers and billing modes from the shared-quota catalog.
 
     The query deliberately selects no credential or candidate secrets. The
     DB tables are authoritative; missing/unavailable data is treated as an
     unknown route by the caller and therefore classified as paid.
     """
 
+    # edition:personal begin free-team
     try:
         from sqlalchemy import select
 
@@ -242,28 +278,45 @@ def _database_candidate_billing_modes(provider: str, model: str) -> set[str]:
 
         db_manager = get_database_manager()
         if not db_manager.is_initialized():
-            return set()
+            return {}
         statement = (
-            select(FreeTeamCredentialProfile.billing_mode)
-            .join(
-                FreeTeamCandidateModel,
-                FreeTeamCandidateModel.credential_profile_id
-                == FreeTeamCredentialProfile.id,
+            select(
+                FreeTeamCandidateModel.provider,
+                FreeTeamCandidateModel.model,
+                FreeTeamCredentialProfile.billing_mode,
             )
-            .where(
-                FreeTeamCandidateModel.provider == provider,
-                FreeTeamCandidateModel.model == model,
+            .select_from(FreeTeamCandidateModel)
+            .join(
+                FreeTeamCredentialProfile,
+                FreeTeamCandidateModel.credential_profile_id == FreeTeamCredentialProfile.id,
             )
         )
+        if pair is not None:
+            statement = statement.where(
+                FreeTeamCandidateModel.provider == pair[0],
+                FreeTeamCandidateModel.model == pair[1],
+            )
+        result: _Modes = {}
         with db_manager.get_sync_session() as session:
-            values = session.execute(statement).scalars().all()
-        return {
-            str(value or "").strip().lower()
-            for value in values
-            if str(value or "").strip()
-        }
+            for provider, model, value in session.execute(statement):
+                mode = str(value or "").strip().lower()
+                if mode:
+                    result.setdefault((provider, model), set()).add(mode)
+        return result
     except Exception:  # noqa: BLE001 - unknown billing must remain paid
-        return set()
+        return {}
+    # edition:personal end free-team
+    return {}
+
+
+def _database_candidate_billing_modes(provider: str, model: str) -> set[str]:
+    pair = (provider, model)
+    snapshot = _billing_snapshot.get()
+    if snapshot is None:
+        return _read_billing_modes(pair).get(pair, set())
+    if snapshot.modes is None:
+        snapshot.modes = _read_billing_modes(None)
+    return snapshot.modes.get(pair, set())
 
 
 def _normalize_route(
@@ -275,6 +328,7 @@ def _normalize_route(
     if not isinstance(raw, Mapping):
         raise ValueError("route must be an object")
     kind = raw.get("kind")
+    # edition:personal begin free-team
     if kind == "pool":
         if image_generation:
             raise ValueError("image_generation.primary must be a Gemini LLM route")
@@ -284,14 +338,15 @@ def _normalize_route(
         if not isinstance(pool_id, str) or not pool_id.strip():
             raise ValueError("pool_id must be a non-empty string")
         pool_id = pool_id.strip()
-        pools = _free_team_profile(config).get("pools", {})
-        if not isinstance(pools, Mapping) or pool_id not in pools:
+        from .free_team_defaults import free_team_profile
+        if pool_id not in free_team_profile()["pools"]:
             raise ValueError(f"unknown free-team pool: {pool_id}")
         return {"kind": "pool", "pool_id": pool_id}
+    # edition:personal end free-team
 
     if kind != "llm":
         raise ValueError("route kind must be llm or pool")
-    if set(raw) - {"kind", "provider", "model", "effort"}:
+    if set(raw) - {"kind", "provider", "model", "effort", "billing", "campaign"}:
         raise ValueError("llm route contains unsupported fields")
     provider = raw.get("provider")
     model = raw.get("model")
@@ -303,22 +358,50 @@ def _normalize_route(
     model = model.strip()
     if provider not in ROUTABLE_PROVIDERS:
         raise ValueError(f"unsupported provider: {provider}")
+    # edition:personal begin personal-ai
     if provider == "muse-remote" and model != "muse-chat":
         raise ValueError("muse-remote routes require model muse-chat")
+    # edition:personal end personal-ai
+    # edition:personal begin free-team
     if provider == "routing-profile" and model != "free-team":
         raise ValueError("routing-profile routes require model free-team")
+    # edition:personal end free-team
     if image_generation and provider != "gemini":
         raise ValueError("image_generation.primary provider must be gemini")
     effort = raw.get("effort")
     if effort is not None and not isinstance(effort, str):
         raise ValueError("effort must be a string or null")
     normalized_effort = effort.strip() if isinstance(effort, str) else ""
-    return {
+    billing = raw.get("billing")
+    if "billing" in raw and provider not in {
+        "openai",
+        "openrouter",
+        # edition:personal begin free-team
+        "hiapi",
+        # edition:personal end free-team
+    }:
+        raise ValueError("billing is only supported for openai and openrouter")
+    if billing not in (None, "", "free", "paid"):
+        raise ValueError("billing must be paid or empty")
+    result = {
         "kind": "llm",
         "provider": provider,
         "model": model,
         "effort": normalized_effort or None,
     }
+    if billing == "paid":
+        result["billing"] = "paid"
+    stray_campaign = "campaign" in raw
+    # edition:personal begin free-team
+    if provider == "hiapi":
+        from src.jobs.team_composition import hiapi_campaign_route
+        if hiapi_campaign_route({**raw, "provider": provider, "model": model}):
+            result.update(billing="free", campaign="hiapi-bf2026")
+        stray_campaign = False
+    # edition:personal end free-team
+    if stray_campaign:
+        raise ValueError("campaign is not supported for this provider")
+    return result
 
 
 def normalize_model_roles(raw: Any, *, config: Any = None) -> dict[str, Any]:
@@ -336,39 +419,9 @@ def normalize_model_roles(raw: Any, *, config: Any = None) -> dict[str, Any]:
     roles_raw = raw.get("roles", {})
     if not isinstance(roles_raw, Mapping):
         raise ValueError("model_roles.roles must be an object")
-    supported_roles = {"chat", "image_generation", *_ROUTE_LIST_ROLES}
+    supported_roles = {"image_generation", *_ROUTE_LIST_ROLES}
     if set(roles_raw) - supported_roles:
         raise ValueError("unsupported model role")
-
-    chat_raw = roles_raw.get("chat", {})
-    if not isinstance(chat_raw, Mapping):
-        raise ValueError("roles.chat must be an object")
-    if set(chat_raw) - {"fallbacks", "allow_paid_fallback"}:
-        raise ValueError("roles.chat contains unsupported fields")
-    fallbacks_raw = chat_raw.get("fallbacks", [])
-    if not isinstance(fallbacks_raw, list):
-        raise ValueError("roles.chat.fallbacks must be an array")
-    if len(fallbacks_raw) > 5:
-        raise ValueError("roles.chat.fallbacks may contain at most 5 routes")
-    allow_paid_fallback = chat_raw.get("allow_paid_fallback", False)
-    if not isinstance(allow_paid_fallback, bool):
-        raise ValueError("roles.chat.allow_paid_fallback must be a boolean")
-    fallbacks = [
-        _normalize_route(route, config=config)
-        for route in fallbacks_raw
-    ]
-    seen: set[tuple[str, ...]] = set()
-    for route in fallbacks:
-        # The same provider/model is not a meaningful fallback even if the
-        # caller changes only its effort setting.
-        identity = (
-            ("pool", route["pool_id"])
-            if route["kind"] == "pool"
-            else ("llm", route["provider"], route["model"])
-        )
-        if identity in seen:
-            raise ValueError("roles.chat.fallbacks must not contain duplicates")
-        seen.add(identity)
 
     image_raw = roles_raw.get("image_generation", {})
     if not isinstance(image_raw, Mapping):
@@ -383,10 +436,6 @@ def normalize_model_roles(raw: Any, *, config: Any = None) -> dict[str, Any]:
     )
 
     normalized_roles: dict[str, Any] = {
-        "chat": {
-            "fallbacks": fallbacks,
-            "allow_paid_fallback": allow_paid_fallback,
-        },
         "image_generation": {"primary": primary},
     }
     for role_name in _ROUTE_LIST_ROLES:
@@ -421,9 +470,54 @@ def route_billing_class(config: Any, route: Any) -> str:
         return "paid"
     provider = str(route.get("provider") or "").strip().lower()
     model = str(route.get("model") or "").strip()
+    # edition:personal begin free-team
+    if provider == "routing-profile" and model == "free-team":
+        # These calls acquire the same guarded leases as named pool routes.
+        return "free"
+    # edition:personal end free-team
+    if provider == "opencode-free-cli":
+        from src.llm.cli_backends.opencode_free import MODELS
+        return "free" if model in MODELS else "paid"
+    if provider in {
+        "opencode-go",
+        "mistral",
+        "mistral-vibe-cli",
+        # edition:personal begin personal-ai
+        "gemini-web",
+        "claude-duet",
+        # edition:personal end personal-ai
+    }:
+        return "subscription"
+    from src.llm.provider_extensions import is_extension_provider
+    # edition:personal begin free-team
+    if is_extension_provider(provider):
+        # Free-only by construction (allow-listed models, own endpoint); never a paid class.
+        return "free"
+    # edition:personal end free-team
+    # edition:personal begin free-team
+    if provider == "hiapi":
+        from src.jobs.team_composition import hiapi_campaign_route
+        return "free" if hiapi_campaign_route(route) else "paid"
+    # edition:personal end free-team
+    if provider in {"openai", "openrouter"}:
+        return "paid" if route.get("billing") == "paid" else "free"
+    if canonical_provider(provider) == "gemini":
+        # Only the pool lease carries the verified Google project and billing scope.
+        return "paid"
     if provider in {"ollama", "sglang", "openai_compatible_local", "llama-cpp"}:
         return "local"
     if provider.endswith("-cli"):
+        return "subscription"
+    if provider in {"pickle", "cue"}:
+        return "free"
+    if provider in {
+        # edition:personal begin personal-ai
+        "grok-bot",
+        "muse-remote",
+        "muse-chat",
+        "gpt-dots",
+        # edition:personal end personal-ai
+    }:
         return "subscription"
     if not provider or not model:
         return "paid"
@@ -433,6 +527,7 @@ def route_billing_class(config: Any, route: Any) -> str:
     return "paid"
 
 
+@billing_snapshot()
 def model_roles_view(config: Any) -> dict[str, Any]:
     """Return normalized role settings and billing labels for every route."""
 
@@ -440,7 +535,6 @@ def model_roles_view(config: Any) -> dict[str, Any]:
     billing_classes: dict[str, str] = {}
     routes: list[dict[str, Any]] = []
     roles = normalized["roles"]
-    routes.extend(roles["chat"]["fallbacks"])
     primary = roles["image_generation"]["primary"]
     if primary is not None:
         routes.append(primary)
@@ -453,6 +547,8 @@ def model_roles_view(config: Any) -> dict[str, Any]:
             key = f"pool/{route['pool_id']}"
         else:
             key = f"{route['provider']}/{route['model']}"
+            if route.get("billing") == "paid":
+                key += "#paid"
         billing_classes[key] = route_billing_class(config, route)
     return {
         "version": normalized["version"],
@@ -461,6 +557,42 @@ def model_roles_view(config: Any) -> dict[str, Any]:
     }
 
 
+def _validate_new_routes(config: Any, current: dict, candidate: dict) -> set[str]:
+    """Check only additions so unchanged choices can be retained or removed."""
+    from ..jobs.harness_routes import executor_id_for_provider
+    from ..jobs.model_ledger import disabled_message, route_disabled_by
+
+    def selections(roles: dict, purpose: str) -> list:
+        section = roles.get(purpose, {})
+        if purpose == "image_generation":
+            return [section["primary"]] if section.get("primary") else []
+        return section.get("routes", [])
+
+    # Changing effort on a retained model does not introduce a new paid route.
+    def identity(row: dict) -> tuple:
+        return tuple(sorted((k, v) for k, v in row.items() if k != "effort"))
+
+    billing = _config_get(config, "agent_jobs.provider_billing", {})
+    metered = set()
+    for purpose in ("image_generation", *_ROUTE_LIST_ROLES):
+        existing = Counter(identity(row) for row in selections(current, purpose))
+        for item in selections(candidate, purpose):
+            key = identity(item)
+            if existing[key] > 0:
+                existing[key] -= 1
+                continue
+            provider = item.get("provider", "routing-profile")
+            model = item.get("model") or item.get("pool_id")
+            if reason := route_disabled_by(config, executor_id_for_provider(provider), provider, model):
+                raise ValueError(disabled_message(reason))
+            if route_billing_class(config, item) == "paid":
+                if not isinstance(billing, Mapping) or billing.get(provider) != "paid":
+                    raise ValueError("従量課金の許可がない提供元は新しく追加できません。")
+                metered.add(provider)
+    return metered
+
+
+@billing_snapshot()
 def update_model_roles(
     store_or_config: Any,
     payload: Any,
@@ -490,10 +622,18 @@ def update_model_roles(
         raise ModelRolesVersionConflict("model_roles_version_conflict")
 
     roles_raw = payload.get("roles") if isinstance(payload, Mapping) and set(payload) == {"roles"} else payload
+    if isinstance(roles_raw, Mapping):
+        # Omission must not silently reset an unrelated purpose. Its editor
+        # explicitly saves an empty routes list to restore inheritance.
+        retained = {key: current["roles"][key] for key in _ROUTE_LIST_ROLES if key in current["roles"]}
+        roles_raw = {**retained, **roles_raw}
     candidate = normalize_model_roles(
         {"version": expected_version, "roles": roles_raw},
         config=config_dict,
     )
+    from .agent_identity_service import validate_paid_routes
+    validate_paid_routes(config_dict, candidate, current)
+    metered = _validate_new_routes(config_dict, current["roles"], candidate["roles"])
     updated = {"version": expected_version + 1, "roles": candidate["roles"]}
 
     if isinstance(store_or_config, dict):
@@ -513,11 +653,11 @@ def update_model_roles(
 
     from ..app_config_store import load_app_config_sync, update_app_config_keys_sync
 
-    persisted = update_app_config_keys_sync(
-        {"model_roles": updated},
-        expected_values={"model_roles.version": expected_version},
-    )
+    expected = {"model_roles.version": expected_version}
+    expected.update({f"agent_jobs.provider_billing.{p}": "paid" for p in metered})
+    persisted = update_app_config_keys_sync({"model_roles": updated}, expected_values=expected)
     if not persisted:
+        latest = None
         try:
             latest = load_app_config_sync()
             latest_roles = normalize_model_roles(
@@ -526,7 +666,11 @@ def update_model_roles(
             )
         except Exception:  # noqa: BLE001 - report generic persistence failure
             latest_roles = current
-        if latest_roles["version"] != expected_version:
+        if latest_roles["version"] != expected_version or (
+            metered and latest is not None and any(
+                _config_get(latest, f"agent_jobs.provider_billing.{p}") != "paid" for p in metered
+            )
+        ):
             raise ModelRolesVersionConflict("model_roles_version_conflict")
         raise ModelRolesPersistenceError("model_roles_persist_failed")
 
@@ -539,6 +683,7 @@ def update_model_roles(
 
 
 __all__ = [
+    "billing_snapshot",
     "ModelRolesPersistenceError",
     "ModelRolesVersionConflict",
     "model_roles_view",

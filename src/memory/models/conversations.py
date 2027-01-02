@@ -45,7 +45,12 @@ def public_session_context(value: Any) -> Any:
     return {
         key: value_item
         for key, value_item in value.items()
-        if key not in {"cli_native_sessions", "muse_remote"}
+        if key not in {
+            "cli_native_sessions",
+            # edition:personal begin personal-ai
+            "muse_remote",
+            # edition:personal end personal-ai
+        }
     }
 
 
@@ -256,14 +261,14 @@ class AgentExecutionBinding(Base):
     )
     agent_id = Column(
         UUID(as_uuid=True),
-        ForeignKey("agents.id"),
-        nullable=False,
+        ForeignKey("agents.id", ondelete="SET NULL"),
+        nullable=True,
         index=True,
     )
     agent_revision_id = Column(
         UUID(as_uuid=True),
-        ForeignKey("agent_revisions.id"),
-        nullable=False,
+        ForeignKey("agent_revisions.id", ondelete="SET NULL"),
+        nullable=True,
         index=True,
     )
     revision_version = Column(Integer, nullable=False)
@@ -271,9 +276,6 @@ class AgentExecutionBinding(Base):
     mission = Column(Text, nullable=False, default="")
     responsibility_summary = Column(Text, nullable=False, default="")
     operational_instructions = Column(Text, nullable=False, default="")
-    agent_team_id = Column(String(100), nullable=False)
-    execution_profile_id = Column(String(100), nullable=False)
-    allowed_subagent_ids = Column(JSON, nullable=False, default=list, server_default=text("'[]'"))
     capability_ceiling_json = Column(
         "capability_ceiling", JSON, nullable=False, default=list, server_default=text("'[]'")
     )
@@ -318,16 +320,13 @@ class AgentExecutionBinding(Base):
         return {
             "id": str(self.id),
             "session_id": str(self.session_id),
-            "agent_id": str(self.agent_id),
-            "agent_revision_id": str(self.agent_revision_id),
+            "agent_id": str(self.agent_id) if self.agent_id else None,
+            "agent_revision_id": str(self.agent_revision_id) if self.agent_revision_id else None,
             "revision_version": int(self.revision_version or 0),
             "display_name": self.display_name or "",
             "mission": self.mission or "",
             "responsibility_summary": self.responsibility_summary or "",
             "operational_instructions": self.operational_instructions or "",
-            "agent_team_id": self.agent_team_id or "",
-            "execution_profile_id": self.execution_profile_id or "",
-            "allowed_subagent_ids": list(self.allowed_subagent_ids or []),
             "capability_ceiling": list(self.capability_ceiling_json or []),
             "route_snapshot": dict(self.route_snapshot or {}),
             "revision_content_hash": self.revision_content_hash,
@@ -436,6 +435,8 @@ class ConversationMessage(Base):
     is_active_branch = Column(Boolean, default=True)  # Currently displayed branch
 
     __table_args__ = (
+        Index("ix_messages_visible_order", "session_id", "created_at", "id",
+              postgresql_where=text("deleted_at IS NULL")),
         Index(
             "uq_conversation_messages_session_client_message_id",
             "session_id",
@@ -451,6 +452,13 @@ class ConversationMessage(Base):
         back_populates="messages",
         foreign_keys=[session_id],
     )
+
+    def edited_metadata(self, metadata: dict) -> dict:
+        """An edit keeps the reactions of the version it branches from."""
+        original = self.message_metadata or {}
+        if "reactions" in original:
+            return {**metadata, "reactions": original["reactions"]}
+        return metadata
 
     def to_dict(self) -> Dict[str, Any]:
         return {

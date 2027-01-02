@@ -39,12 +39,14 @@ from ...memory.models import (
     TaskTag,
     TimeEntry,
     User,
-    ExternalConnection,
     KnowledgeNode,
     KnowledgeNodeSupertag,
     KnowledgeSupertag,
 )
+from ... import feature_modules
+from ...memory.models.conversations import ConversationSession
 from ...memory.project_repository import ProjectRepository
+from ...memory.user_repository import UserRepository
 from ...task_time import DEFAULT_TASK_TIMEZONE, normalize_task_timezone
 from ..project_color_service import extract_project_color
 from ..task_reference_service import attach_agent_run_source_reference
@@ -87,6 +89,7 @@ from ._shared import (
 logger = logging.getLogger(__name__)
 
 _CLOSED_NOTIFICATION_STATUSES = {"closed", "done", "cancelled", "canceled"}
+# edition:personal begin voice
 _DISCORD_WEBHOOK_HOSTS = {
     "discord.com",
     "canary.discord.com",
@@ -96,9 +99,12 @@ _DISCORD_WEBHOOK_HOSTS = {
     "canary.discordapp.com",
     "ptb.discordapp.com",
 }
+# edition:personal end voice
+# edition:personal begin voice
 _DISCORD_WEBHOOK_PATH_RE = re.compile(
     r"^/api(?:/v(?:6|7|8|9|10))?/webhooks/[0-9]{17,20}/[A-Za-z0-9._-]{20,200}$"
 )
+# edition:personal end voice
 _WEB_PUSH_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{16,512}$")
 _WEB_PUSH_CONTENT_ENCODINGS = {"aes128gcm", "aesgcm"}
 _DEFAULT_TASK_NOTIFICATION_LOOKAHEAD_MINUTES = 7 * 24 * 60
@@ -113,6 +119,9 @@ def _web_push_late_ttl() -> timedelta:
 
 
 _PUSH_LATE_TTL = _web_push_late_ttl()
+# How long an unread system_alert stays in the inbox before the delivery worker
+# withdraws it.  The hourly dedupe bucket re-issues a still-active fault.
+_SYSTEM_ALERT_UNREAD_TTL = timedelta(hours=24)
 
 # Project Steward rows are legacy durable inbox records.  New Steward runs no
 # longer create notifications, but rows written by an older worker (or by a
@@ -138,52 +147,6 @@ _KNOWLEDGE_CAPTURE_MAX_MESSAGE = 1000
 _KNOWLEDGE_CAPTURE_PAYLOAD_KEYS = frozenset(
     {"kind", "candidate_id", "question_id", "candidate_version"}
 )
-_CROWDWORKS_NOTIFICATION_REASON_CODES = frozenset(
-    {
-        "skipped_browser_unavailable",
-        "skipped_browser_login_required",
-    }
-)
-_CROWDWORKS_SUPPRESSED_LEGACY_REASONS = frozenset(
-    {"crowdworks_agent_scan_failed", "crowdworks_unit_failure_limit_reached"}
-)
-_CROWDWORKS_NOTIFICATION_DETAIL_CODES = frozenset(
-    {
-        "browser_backend_unavailable",
-        "browser_login_required",
-        "browser_owner_mismatch",
-        "browser_unavailable",
-        "broker_unavailable",
-        "cdp_disconnected",
-        "browser_restart_limit",
-        "gateway_root_missing",
-        "broker_mode_legacy",
-        "broker_mode_unknown",
-        "broker_start_timeout",
-        "broker_executable_missing",
-        "broker_start_failed",
-        "crowdworks_browser_session_unavailable",
-        "bridge_select_a_pc_first",
-        "bridge_device_not_found",
-        "bridge_device_offline",
-        "bridge_disconnected",
-        "bridge_browser_command_unavailable",
-        "bridge_jev_runtime_required",
-    }
-)
-_CROWDWORKS_NOTIFICATION_UNIT_KINDS = frozenset(
-    {
-        "none",
-        "listing",
-        "detail",
-        "evaluation_select",
-        "evaluation",
-        "draft",
-        "contract_monitor",
-        "tick",
-    }
-)
-_CROWDWORKS_NOTIFICATION_DEDUPE_RE = re.compile(r"^[a-z0-9][a-z0-9:_-]{0,150}$")
 
 
 def _notification_field(notification: Any, name: str) -> Any:
@@ -192,18 +155,6 @@ def _notification_field(notification: Any, name: str) -> Any:
     if isinstance(notification, Mapping):
         return notification.get(name)
     return getattr(notification, name, None)
-
-
-def _is_suppressed_crowdworks_legacy_notification(notification: Any) -> bool:
-    payload = _notification_field(notification, "payload")
-    if _notification_field(notification, "notification_type") != "system_alert" or not isinstance(payload, Mapping):
-        return False
-    reason = payload.get("reason_code")
-    return (
-        payload.get("kind") == "crowdworks_scan_alert"
-        and isinstance(reason, str)
-        and reason in _CROWDWORKS_SUPPRESSED_LEGACY_REASONS
-    )
 
 
 def is_project_steward_notification(notification: Any) -> bool:
@@ -298,6 +249,88 @@ def is_knowledge_capture_notification(notification: Any) -> bool:
     except (TaskManagementError, TypeError, ValueError):
         return False
     return version > 0
+
+
+# The literal matches NOTIFICATION_TYPE_CONVERSATION_MESSAGE in
+# conversation_notification_service; that module imports this one, so the
+# constant cannot be imported here without a cycle.
+_CONVERSATION_MESSAGE_NOTIFICATION_TYPE = "conversation_message"
+_CONVERSATION_MESSAGE_PAYLOAD_KINDS = frozenset(
+    {_CONVERSATION_MESSAGE_NOTIFICATION_TYPE, "person", "reply"}
+)
+
+
+def is_conversation_message_notification(notification: Any) -> bool:
+    """Return whether a row is a typed shared-conversation notification."""
+
+    notification_type = _notification_field(notification, "notification_type")
+    if notification_type != _CONVERSATION_MESSAGE_NOTIFICATION_TYPE:
+        return False
+    payload = _notification_field(notification, "payload")
+    if not isinstance(payload, Mapping):
+        return False
+    if payload.get("kind") not in _CONVERSATION_MESSAGE_PAYLOAD_KINDS:
+        return False
+    try:
+        _coerce_uuid(payload.get("session_id"), "session_id")
+        _coerce_uuid(payload.get("message_id"), "message_id")
+    except (TaskManagementError, TypeError, ValueError):
+        return False
+    return True
+
+
+async def send_web_push_to_user(
+    session: AsyncSession,
+    *,
+    user_id: UUID | str,
+    payload: Mapping[str, Any],
+    config: Any | None = None,
+) -> dict[str, int]:
+    """Send one Web Push payload to all subscriptions owned by ``user_id``.
+
+    Single shared delivery path for both scheduled task notifications and
+    immediate conversation notifications. Removes unsafe endpoints and
+    permanently expired (404/410) subscriptions.
+    """
+
+    stats = {"push_sent": 0, "push_removed": 0, "push_failed": 0}
+    try:
+        recipient_uuid = _coerce_uuid(user_id, "user_id")
+    except (TaskManagementError, TypeError, ValueError):
+        return stats
+    subscriptions_result = await session.execute(
+        select(WebPushSubscription).where(
+            WebPushSubscription.user_id == recipient_uuid
+        )
+    )
+    for subscription in subscriptions_result.scalars().all():
+        try:
+            endpoint = await validate_web_push_endpoint(subscription.endpoint)
+        except WebPushEndpointError:
+            await session.delete(subscription)
+            stats["push_removed"] += 1
+            continue
+        result = await send_web_push(
+            {
+                "endpoint": endpoint,
+                "keys": {
+                    "p256dh": subscription.p256dh,
+                    "auth": subscription.auth,
+                },
+            },
+            payload,
+            content_encoding=getattr(subscription, "content_encoding", "aes128gcm"),
+            config=config,
+            user_id=str(recipient_uuid),
+        )
+        if result.sent:
+            stats["push_sent"] += 1
+        elif is_expired_subscription_error(result):
+            await session.delete(subscription)
+            stats["push_removed"] += 1
+        elif result.reason not in {"vapid_not_configured", "pywebpush_unavailable"}:
+            stats["push_failed"] += 1
+    return stats
 
 
 def knowledge_capture_notification_dedupe_key(
@@ -551,6 +584,7 @@ def _notification_gateway(service: Any) -> OutboundPrivacyGateway:
     )
 
 
+# edition:personal begin voice
 def _notification_egress_descriptor(*, destination: str):
     """Build a descriptor for a Discord background webhook delivery."""
 
@@ -576,13 +610,14 @@ def _notification_egress_descriptor(*, destination: str):
             tool="task_notification",
             model="",
         )
+# edition:personal end voice
 
 
 async def _insert_notification_if_missing(
     session: AsyncSession,
     *,
     dedupe_key: str,
-    project_id: UUID,
+    project_id: Optional[UUID],
     task_id: Optional[UUID],
     occurrence_id: Optional[UUID],
     user_id: Optional[UUID],
@@ -709,181 +744,6 @@ async def persist_project_steward_notification(
     return delivery
 
 
-async def persist_crowdworks_scan_notification(
-    session: AsyncSession,
-    *,
-    owner_user_id: UUID,
-    connection_id: UUID,
-    dedupe_key: str,
-    reason_code: str,
-    count: int,
-    unit_kind: str | None = None,
-    scheduled_for: datetime | None = None,
-    detail_code: str | None = None,
-) -> bool:
-    """Persist one safe CrowdWorks scan alert in the owner's durable inbox.
-
-    The referenced connection and active owner are revalidated immediately
-    before persistence. The notification is anchored to the owner's oldest
-    active project because ``notification_deliveries.project_id`` is required.
-    Only fixed reason/detail/unit codes and a bounded count enter the visible
-    message or payload; connection and caller dedupe values are used only for
-    the database idempotency key.
-    """
-
-    try:
-        owner_uuid = _coerce_uuid(owner_user_id, "owner_user_id")
-        connection_uuid = _coerce_uuid(connection_id, "connection_id")
-    except TaskManagementError:
-        return False
-
-    if (
-        not isinstance(reason_code, str)
-        or reason_code not in _CROWDWORKS_NOTIFICATION_REASON_CODES
-    ):
-        return False
-    if type(count) is not int or not 0 <= count <= 1_000_000:
-        return False
-
-    if not isinstance(dedupe_key, str):
-        return False
-    normalized_dedupe = dedupe_key.strip()
-    if not _CROWDWORKS_NOTIFICATION_DEDUPE_RE.fullmatch(normalized_dedupe):
-        return False
-    durable_dedupe_key = f"crowdworks_scan:{connection_uuid}:{normalized_dedupe}"
-    if len(durable_dedupe_key) > 255:
-        return False
-
-    safe_unit_kind = (
-        unit_kind
-        if isinstance(unit_kind, str)
-        and unit_kind in _CROWDWORKS_NOTIFICATION_UNIT_KINDS
-        else None
-    )
-    safe_detail_code = (
-        detail_code
-        if isinstance(detail_code, str)
-        and detail_code in _CROWDWORKS_NOTIFICATION_DETAIL_CODES
-        else None
-    )
-    timestamp = scheduled_for or datetime.utcnow()
-    if not isinstance(timestamp, datetime):
-        return False
-    if timestamp.tzinfo is not None:
-        timestamp = timestamp.astimezone(ZoneInfo("UTC")).replace(tzinfo=None)
-
-    try:
-        connection_result = await session.execute(
-            select(ExternalConnection.id).where(
-                ExternalConnection.id == connection_uuid,
-                ExternalConnection.owner_user_id == owner_uuid,
-                ExternalConnection.provider_key == "crowdworks",
-            )
-        )
-        if connection_result.scalar_one_or_none() is None:
-            logger.warning(
-                "CrowdWorks notification scope unavailable: "
-                "code=crowdworks_notification_scope_unavailable"
-            )
-            return False
-
-        owner_result = await session.execute(
-            select(User.id).where(
-                User.id == owner_uuid,
-                User.is_active.is_(True),
-            )
-        )
-        if owner_result.scalar_one_or_none() is None:
-            logger.warning(
-                "CrowdWorks notification scope unavailable: "
-                "code=crowdworks_notification_scope_unavailable"
-            )
-            return False
-
-        project_result = await session.execute(
-            select(Project.id)
-            .where(
-                Project.owner_id == owner_uuid,
-                Project.deleted_at.is_(None),
-            )
-            .order_by(Project.created_at.asc(), Project.id.asc())
-            .limit(1)
-        )
-        project_uuid = project_result.scalar_one_or_none()
-        if project_uuid is None:
-            logger.warning(
-                "CrowdWorks owner project unavailable: "
-                "code=crowdworks_owner_project_unavailable"
-            )
-            return False
-
-        title = "CrowdWorks巡回の確認が必要です"
-        message = f"巡回アラート: {reason_code}。回数: {count}。"
-        if safe_unit_kind:
-            message += f" 対象: {safe_unit_kind}。"
-        if safe_detail_code:
-            message += f" 詳細: {safe_detail_code}。"
-        payload: dict[str, Any] = {
-            "kind": "crowdworks_scan_alert",
-            "reason_code": reason_code,
-            "count": count,
-        }
-        if safe_unit_kind:
-            payload["unit_kind"] = safe_unit_kind
-        if safe_detail_code:
-            payload["detail_code"] = safe_detail_code
-
-        delivery = await _insert_notification_if_missing(
-            session,
-            dedupe_key=durable_dedupe_key,
-            project_id=project_uuid,
-            task_id=None,
-            occurrence_id=None,
-            user_id=owner_uuid,
-            channel="in_app",
-            notification_type="system_alert",
-            title=title,
-            message=message,
-            scheduled_for=timestamp,
-            payload=payload,
-        )
-        if delivery is None:
-            existing_result = await session.execute(
-                select(NotificationDelivery).where(
-                    NotificationDelivery.dedupe_key == durable_dedupe_key
-                )
-            )
-            delivery = existing_result.scalar_one_or_none()
-            existing_payload = (
-                delivery.payload if delivery is not None else None
-            )
-            if (
-                delivery is None
-                or str(delivery.user_id) != str(owner_uuid)
-                or delivery.channel != "in_app"
-                or delivery.notification_type != "system_alert"
-                or delivery.status == "cancelled"
-                or delivery.task_id is not None
-                or delivery.occurrence_id is not None
-                or not isinstance(existing_payload, Mapping)
-                or existing_payload.get("kind") != "crowdworks_scan_alert"
-            ):
-                return False
-
-        await session.commit()
-        return True
-    except Exception:
-        logger.error(
-            "CrowdWorks notification persistence failed: "
-            "code=crowdworks_notification_persistence_failed"
-        )
-        try:
-            await session.rollback()
-        except Exception:
-            pass
-        return False
-
-
 def _task_notification_lookahead_minutes() -> int:
     try:
         minutes = int(
@@ -897,6 +757,7 @@ def _task_notification_lookahead_minutes() -> int:
     return max(15, minutes)
 
 
+# edition:personal begin voice
 def _normalize_discord_webhook_url(value: str | None) -> str | None:
     """Validate and normalize a Discord-owned HTTPS webhook endpoint.
 
@@ -932,6 +793,7 @@ def _normalize_discord_webhook_url(value: str | None) -> str | None:
     ):
         raise invalid()
     return f"https://{host}{parsed.path}"
+# edition:personal end voice
 
 
 def _normalize_web_push_endpoint(value: Any) -> str:
@@ -984,26 +846,103 @@ def _task_notification_now(now: Optional[datetime] = None) -> datetime:
     return now
 
 
-def _notification_delivery_storage_time(
-    notification: NotificationDelivery,
-    current_time: datetime,
-) -> datetime:
-    """Store CrowdWorks delivery events as naive UTC while keeping task dates local."""
-    dedupe_key = getattr(notification, "dedupe_key", None)
-    is_crowdworks_scan_alert = (
-        getattr(notification, "notification_type", None) == "system_alert"
-        and isinstance(dedupe_key, str)
-        and dedupe_key.startswith("crowdworks_scan:")
-    )
-    if not is_crowdworks_scan_alert:
-        return current_time
+# Writers of these types store ``scheduled_for`` (and ``created_at``) as naive
+# UTC (``datetime.utcnow()`` / ``now() at time zone 'utc'``): system_alert
+# (and src/services/local_browser/owner_store.py),
+# conversation_message, knowledge_capture_* and project_steward.  Every other
+# type is stored on the task wall clock (``DEFAULT_TASK_TIMEZONE``).
+_UTC_SCHEDULED_NOTIFICATION_TYPES = frozenset(
+    {
+        "system_alert",
+        "conversation_message",
+        "knowledge_capture_question",
+        "knowledge_capture_draft",
+        "project_steward",
+        "job_failed",
+    }
+)
+
+
+def _notification_scheduled_zone(notification: Any) -> ZoneInfo:
+    """Return the zone whose wall clock this row's ``scheduled_for`` is stored in."""
+    if (
+        _notification_field(notification, "notification_type")
+        in _UTC_SCHEDULED_NOTIFICATION_TYPES
+    ):
+        return ZoneInfo("UTC")
+    return ZoneInfo(DEFAULT_TASK_TIMEZONE)
+
+
+def _task_wall_clock_in_zone(current_time: datetime, zone: ZoneInfo) -> datetime:
+    """Express a task-wall-clock instant as a naive wall clock in *zone*."""
     task_timezone = ZoneInfo(DEFAULT_TASK_TIMEZONE)
     aware_time = (
         current_time.replace(tzinfo=task_timezone)
         if current_time.tzinfo is None
         else current_time
     )
-    return aware_time.astimezone(ZoneInfo("UTC")).replace(tzinfo=None)
+    return aware_time.astimezone(zone).replace(tzinfo=None)
+
+
+def _notification_delivery_storage_time(
+    notification: NotificationDelivery,
+    current_time: datetime,
+) -> datetime:
+    """Return *current_time* on the same clock the row's ``scheduled_for`` uses.
+
+    ``current_time`` is the task wall clock.  Rows whose type is stored as naive
+    UTC get the UTC wall clock instead, so ``delivered_at`` and ``scheduled_for``
+    stay comparable.
+    """
+    return _task_wall_clock_in_zone(
+        current_time, _notification_scheduled_zone(notification)
+    )
+
+
+async def withdraw_stale_system_alerts(
+    session: AsyncSession, *, current_time: datetime
+) -> int:
+    """Cancel unread ``system_alert`` rows that outlived ``_SYSTEM_ALERT_UNREAD_TTL``.
+
+    A system_alert reports a fault; it is not a to-do.  Once it has sat unread
+    past the window it is withdrawn.  While the fault lasts, the next time
+    bucket writes a fresh row, so an alert that is still on screen means "still
+    broken" and an old one disappears once it is fixed.  Age is judged on
+    ``created_at``, which every writer stores as naive UTC (``scheduled_for`` and
+    ``delivered_at`` are not uniform).  The status/read_at guards sit in the
+    UPDATE itself so a concurrent read is never overwritten.  The caller owns the
+    commit.  *current_time* is the task wall clock.
+    """
+
+    cutoff = (
+        _task_wall_clock_in_zone(current_time, ZoneInfo("UTC"))
+        - _SYSTEM_ALERT_UNREAD_TTL
+    )
+    result = await session.execute(
+        update(NotificationDelivery)
+        .where(
+            NotificationDelivery.notification_type == "system_alert",
+            NotificationDelivery.read_at.is_(None),
+            NotificationDelivery.status == "delivered",
+            NotificationDelivery.created_at < cutoff,
+        )
+        .values(status="cancelled")
+        .execution_options(synchronize_session=False)
+    )
+    withdrawn = getattr(result, "rowcount", 0)
+    return withdrawn if isinstance(withdrawn, int) and withdrawn > 0 else 0
+
+
+def _notification_scheduled_for_iso(notification: Any) -> str | None:
+    """Return ``scheduled_for`` as ISO-8601 carrying its real UTC offset."""
+    scheduled_for = _notification_field(notification, "scheduled_for")
+    if not isinstance(scheduled_for, datetime):
+        return None
+    if scheduled_for.tzinfo is None:
+        scheduled_for = scheduled_for.replace(
+            tzinfo=_notification_scheduled_zone(notification)
+        )
+    return scheduled_for.isoformat()
 
 
 def _conflict_safe_insert(session: AsyncSession, model: type[Any]):
@@ -1121,8 +1060,8 @@ def _recipient_reminder_offsets(
 
     Explicit task/occurrence offsets retain their existing precedence.  When
     they are absent, each recipient's user setting is authoritative; missing
-    or invalid settings retain the legacy five-minute in-app contract.  The
-    project setting is intentionally not used here: it controls Discord and
+    or invalid settings retain the default thirty-minute in-app contract.  The
+    project setting is intentionally not used here: it controls project channels and
     task/occurrence fallback behavior, not an individual's inbox schedule.
     """
 
@@ -1169,6 +1108,47 @@ class NotificationMixin:
             user_id=user_uuid,
             permission="read",
         )
+
+    async def _conversation_message_notification_is_current(
+        self,
+        session: AsyncSession,
+        notification: NotificationDelivery,
+    ) -> bool:
+        """Re-check session access and mute immediately before delivery.
+
+        A ``conversation_message`` row is durable for the inbox, but a
+        revoked session access or a later mute must not turn it into a
+        broadcast or an OS push (contract §4).  A row whose payload no
+        longer identifies a session/message, or whose recipient is gone,
+        is stale.  Any lookup failure fails closed: the row is cancelled
+        and kept for audit, never delivered.
+        """
+
+        if not is_conversation_message_notification(notification):
+            return True
+        user_id = getattr(notification, "user_id", None)
+        if user_id is None:
+            return False
+        payload = notification.payload if isinstance(notification.payload, Mapping) else {}
+        session_id = str(payload.get("session_id") or "")
+        if not session_id:
+            return False
+        try:
+            # Local imports: conversation_notification_service imports this
+            # module, so a top-level import would be circular.
+            from ...memory.conversation_repository import ConversationRepository
+            from ..conversation_notification_service import is_conversation_muted
+
+            repository = ConversationRepository(session)
+            if not await repository.user_has_session_access(
+                session_id, str(user_id)
+            ):
+                return False
+            return not await is_conversation_muted(
+                session, session_id=session_id, user_id=str(user_id)
+            )
+        except Exception:
+            return False
 
     async def create_knowledge_capture_notification(
         self,
@@ -1307,7 +1287,9 @@ class NotificationMixin:
         *,
         user_id: UUID,
         project_id: UUID,
+        # edition:personal begin voice
         discord_webhook_url: Optional[str] = None,
+        # edition:personal end voice
         default_reminder_offsets: Optional[Iterable[Any]] = None,
         notify_overdue: Optional[bool] = None,
     ) -> dict[str, Any]:
@@ -1317,20 +1299,24 @@ class NotificationMixin:
             user_id=user_id,
             permission="manage_settings",
         )
+        # edition:personal begin voice
         normalized_webhook_url = (
             _normalize_discord_webhook_url(discord_webhook_url)
             if discord_webhook_url is not None
             else None
         )
+        # edition:personal end voice
         setting = await self.get_or_create_notification_setting(
             session, project_id=project_id
         )
 
+        # edition:personal begin voice
         if discord_webhook_url is not None:
             setting.discord_webhook_url = normalized_webhook_url
+        # edition:personal end voice
         if default_reminder_offsets is not None:
             setting.default_reminder_offsets = _ensure_reminder_offsets(
-                default_reminder_offsets, default=[15]
+                default_reminder_offsets, default=[30]
             )
         if notify_overdue is not None:
             setting.notify_overdue = bool(notify_overdue)
@@ -1361,12 +1347,7 @@ class NotificationMixin:
         task_notification_minutes_before: Optional[Any] = None,
         task_notifications_default_enabled: Optional[bool] = None,
     ) -> dict[str, Any]:
-        result = await session.execute(select(User).where(User.id == user_id))
-        user = result.scalar_one_or_none()
-        if user is None:
-            raise TaskManagementError("User not found", status_code=404)
-
-        next_settings = dict(user.user_settings or {})
+        patch = {}
         if task_notification_minutes_before is not None:
             try:
                 minutes = int(task_notification_minutes_before)
@@ -1380,16 +1361,16 @@ class NotificationMixin:
                     "task_notification_minutes_before must be >= 0",
                     status_code=400,
                 )
-            next_settings["task_notification_minutes_before"] = minutes
+            patch["task_notification_minutes_before"] = minutes
         if task_notifications_default_enabled is not None:
-            next_settings["task_notifications_default_enabled"] = bool(
+            patch["task_notifications_default_enabled"] = bool(
                 task_notifications_default_enabled
             )
 
-        user.user_settings = next_settings
-        await session.flush()
-        await session.commit()
-        await session.refresh(user)
+        # Lock before merging so a concurrent settings save cannot be reverted.
+        user = await UserRepository.patch_user_settings(session, user_id, patch)
+        if user is None:
+            raise TaskManagementError("User not found", status_code=404)
         return {
             "task_notification_minutes_before": _get_user_notification_minutes(user),
             "task_notifications_default_enabled": _get_user_task_notifications_default_enabled(
@@ -1402,6 +1383,28 @@ class NotificationMixin:
 
         public_key = get_web_push_public_key()
         return {"enabled": bool(public_key), "public_key": public_key}
+
+    async def check_web_push_subscription(
+        self,
+        session: AsyncSession,
+        *,
+        user_id: UUID,
+        endpoint: str,
+        p256dh: str,
+        auth: str,
+    ) -> dict[str, bool]:
+        # No outbound network, endpoint reassignment or renewal on a background check.
+        current = await session.scalar(
+            select(WebPushSubscription.id).where(
+                WebPushSubscription.user_id == user_id,
+                WebPushSubscription.endpoint == _normalize_web_push_endpoint(endpoint),
+                WebPushSubscription.p256dh == _normalize_web_push_key(p256dh, "p256dh"),
+                WebPushSubscription.auth == _normalize_web_push_key(auth, "auth"),
+                (WebPushSubscription.expiration_time.is_(None))
+                | (WebPushSubscription.expiration_time > datetime.utcnow()),
+            )
+        )
+        return {"current": current is not None}
 
     async def upsert_web_push_subscription(
         self,
@@ -1495,10 +1498,15 @@ class NotificationMixin:
         *,
         user_id: UUID,
         unread_only: bool = False,
+        notification_id: UUID | None = None,
     ) -> list[dict[str, Any]]:
+        await session.commit()
+        # Outer join: a project-less conversation notification must
+        # still reach the inbox (its Project columns are NULL, so the
+        # deleted_at check below already holds for it).
         stmt = (
             select(NotificationDelivery)
-            .join(Project, Project.id == NotificationDelivery.project_id)
+            .outerjoin(Project, Project.id == NotificationDelivery.project_id)
             .where(
                 NotificationDelivery.channel == "in_app",
                 NotificationDelivery.user_id == user_id,
@@ -1510,12 +1518,26 @@ class NotificationMixin:
                 NotificationDelivery.created_at.desc(),
             )
         )
+        if notification_id is not None:
+            stmt = stmt.where(NotificationDelivery.id == notification_id)
         if unread_only:
             stmt = stmt.where(NotificationDelivery.read_at.is_(None))
 
-        result = await session.execute(stmt)
+        rows = (await session.execute(stmt)).scalars().all()
+        # A deleted conversation can't be opened, so its posts are no news and would stay unread forever.
+        conversations = {
+            UUID(str(row.payload["session_id"])) for row in rows if is_conversation_message_notification(row)
+        }
+        open_conversations = set((await session.execute(
+            select(ConversationSession.id).where(
+                ConversationSession.id.in_(conversations), ConversationSession.deleted_at.is_(None)
+            )
+        )).scalars()) if conversations else set()
         notifications = []
-        for notification in result.scalars().all():
+        for notification in rows:
+            if (is_conversation_message_notification(notification)
+                    and UUID(str(notification.payload["session_id"])) not in open_conversations):
+                continue
             # Project Steward is background housekeeping, not a user-facing
             # inbox item.  Suppress every legacy Steward row regardless of
             # owner validity; the durable row remains available for bounded
@@ -1537,8 +1559,46 @@ class NotificationMixin:
                 # Keep the durable dedupe row for audit/retry convergence but
                 # never expose stale owner-scoped alerts through the inbox.
                 continue
+            if notification_id is not None:
+                # Push may outlive a membership, mute, deletion or reschedule.
+                # Re-query scope before the OS shows anything or opens a link.
+                if not await self._push_target_visible(session, notification, user_id):
+                    continue
             notifications.append(notification.to_dict())
         return notifications
+
+    async def _push_target_visible(
+        self, session: AsyncSession, notification: NotificationDelivery, user_id: UUID
+    ) -> bool:
+        if notification.user_id != user_id or notification.status == "cancelled":
+            return False
+        if notification.notification_type == _CONVERSATION_MESSAGE_NOTIFICATION_TYPE:
+            if not is_conversation_message_notification(notification):
+                return False
+            if not await self._conversation_message_notification_is_current(session, notification):
+                return False
+        if notification.project_id is not None:
+            try:
+                await self.require_project_permission(
+                    session, project_id=notification.project_id, user_id=user_id, permission="read"
+                )
+            except TaskManagementError as exc:
+                if exc.status_code in (403, 404):
+                    return False
+                raise
+        if notification.task_id is not None:
+            project_id = await session.scalar(
+                select(Task.project_id).where(
+                    Task.id == notification.task_id,
+                    Task.deleted_at.is_(None),
+                    Task.archived_at.is_(None),
+                )
+            )
+            if project_id is None or project_id != notification.project_id:
+                return False
+        if notification.notification_type == "reminder":
+            return await self._push_notification_is_current(session, notification, lock_rows=False)
+        return True
 
     async def mark_notification_read(
         self,
@@ -1547,9 +1607,12 @@ class NotificationMixin:
         user_id: UUID,
         notification_id: UUID,
     ) -> dict[str, Any]:
+        # Outer join, as in list_notifications: a project-less row (for example
+        # a conversation notification) must stay readable.  Rows of a deleted
+        # Project are still excluded by the deleted_at check.
         result = await session.execute(
             select(NotificationDelivery)
-            .join(Project, Project.id == NotificationDelivery.project_id)
+            .outerjoin(Project, Project.id == NotificationDelivery.project_id)
             .where(
                 NotificationDelivery.id == notification_id,
                 NotificationDelivery.channel == "in_app",
@@ -1591,9 +1654,11 @@ class NotificationMixin:
         user_id: UUID,
     ) -> int:
         """未読通知を一括既読化し、更新件数を返す（Web BFF の read-all と同契約）。"""
+        # Outer join: project-less rows are unread items too (see
+        # mark_notification_read); an inner join left them unread forever.
         result = await session.execute(
             select(NotificationDelivery)
-            .join(Project, Project.id == NotificationDelivery.project_id)
+            .outerjoin(Project, Project.id == NotificationDelivery.project_id)
             .where(
                 NotificationDelivery.user_id == user_id,
                 NotificationDelivery.channel == "in_app",
@@ -1721,7 +1786,7 @@ class NotificationMixin:
         return created
 
     async def _push_notification_is_current(
-        self, session: AsyncSession, notification: NotificationDelivery
+        self, session: AsyncSession, notification: NotificationDelivery, *, lock_rows: bool = True
     ) -> bool:
         """Re-check mutable task state immediately before external push.
 
@@ -1731,22 +1796,22 @@ class NotificationMixin:
 
         task = None
         if notification.task_id:
-            task_result = await session.execute(
-                select(Task)
-                .options(selectinload(Task.recurrence_rule))
-                .where(Task.id == notification.task_id)
-                .with_for_update()
+            task_query = select(Task).options(selectinload(Task.recurrence_rule)).where(
+                Task.id == notification.task_id
             )
+            task_result = await session.execute(task_query.with_for_update() if lock_rows else task_query)
             task = task_result.scalar_one_or_none()
             if task is None or _should_skip_task_only_notification(task):
                 return False
             if task.notifications_enabled is False:
                 return False
         if notification.occurrence_id:
+            occurrence_query = select(TaskOccurrence).where(
+                TaskOccurrence.id == notification.occurrence_id,
+                TaskOccurrence.task_id == notification.task_id,
+            )
             occurrence_result = await session.execute(
-                select(TaskOccurrence)
-                .where(TaskOccurrence.id == notification.occurrence_id)
-                .with_for_update()
+                occurrence_query.with_for_update() if lock_rows else occurrence_query
             )
             occurrence = occurrence_result.scalar_one_or_none()
             if occurrence is None or task is None:
@@ -1799,7 +1864,7 @@ class NotificationMixin:
 
         # ``project`` was used by an early worker build for in-app rows.  It is
         # deliberately no longer a valid source: project defaults belong to
-        # Discord (and task/occurrence fallback), while an inbox recipient's
+        # project channels (and task/occurrence fallback), while an inbox recipient's
         # missing setting must remain the five-minute legacy default.  Cancel
         # any such pending row rather than resurrecting the wrong schedule.
         if source == "project":
@@ -1875,9 +1940,10 @@ class NotificationMixin:
                 title = f"Upcoming: {task.title}"
                 message = f"{task.title} starts at {occurrence.start_at.isoformat()}"
 
+                # edition:personal begin voice
                 discord_offsets = explicit_offsets or (
                     _normalize_reminder_offsets(setting.default_reminder_offsets)
-                    or [15]
+                    or [30]
                 )
                 for offset in discord_offsets:
                     trigger_at = occurrence.start_at - timedelta(minutes=offset)
@@ -1900,6 +1966,7 @@ class NotificationMixin:
                     )
                     if delivery:
                         stats["created"] += 1
+                # edition:personal end voice
 
                 stats["created"] += await self._create_in_app_reminder_deliveries(
                     session,
@@ -1944,6 +2011,7 @@ class NotificationMixin:
                     )
                     if delivery:
                         stats["created"] += 1
+                # edition:personal begin voice
                 if setting.discord_webhook_url:
                     dedupe_key = f"overdue:{occurrence.id}:discord"
                     delivery = await self._create_notification_if_missing(
@@ -1961,6 +2029,7 @@ class NotificationMixin:
                     )
                     if delivery:
                         stats["created"] += 1
+                # edition:personal end voice
 
         # --- 非繰り返しタスクのフォールバック ---
         # 繰り返しルールが無いタスクは task_occurrences にミラー行を持たない
@@ -2007,8 +2076,9 @@ class NotificationMixin:
                 users_by_id=recipient_users,
                 explicit_offsets=explicit_offsets,
             )
+            # edition:personal begin voice
             discord_offsets = explicit_offsets or (
-                _normalize_reminder_offsets(setting.default_reminder_offsets) or [15]
+                _normalize_reminder_offsets(setting.default_reminder_offsets) or [30]
             )
             for offset in discord_offsets:
                 trigger_at = task.start_at - timedelta(minutes=offset)
@@ -2033,6 +2103,7 @@ class NotificationMixin:
                 )
                 if delivery:
                     stats["created"] += 1
+            # edition:personal end voice
 
             stats["created"] += await self._create_in_app_reminder_deliveries(
                 session,
@@ -2079,6 +2150,7 @@ class NotificationMixin:
                     )
                     if delivery:
                         stats["created"] += 1
+                # edition:personal begin voice
                 if setting.discord_webhook_url:
                     dedupe_key = f"overdue:task:{task.id}:at:{overdue_key}:discord"
                     delivery = await self._create_notification_if_missing(
@@ -2096,6 +2168,7 @@ class NotificationMixin:
                     )
                     if delivery:
                         stats["created"] += 1
+                # edition:personal end voice
 
         await session.commit()
 
@@ -2119,9 +2192,9 @@ class NotificationMixin:
             if getattr(notification, "read_at", None) is not None:
                 notification.status = "read"
                 continue
-            if _is_suppressed_crowdworks_legacy_notification(notification):
+            if feature_modules.notification_suppressed(notification):
                 # Retain the dedupe/history row while preventing old technical
-                # scan failures from reaching any delivery channel.
+                # failures from reaching any delivery channel.
                 notification.status = "cancelled"
                 notification.delivered_at = _notification_delivery_storage_time(notification, current_time)
                 continue
@@ -2141,6 +2214,16 @@ class NotificationMixin:
                 # Do not broadcast or push a candidate after its recipient
                 # loses Project access.  Keep the durable dedupe row for
                 # audit/retry convergence.
+                notification.status = "cancelled"
+                notification.delivered_at = _notification_delivery_storage_time(notification, current_time)
+                continue
+            if is_conversation_message_notification(notification) and not await self._conversation_message_notification_is_current(
+                session,
+                notification,
+            ):
+                # Do not broadcast or push a message after its recipient
+                # loses session access or mutes the session.  Keep the
+                # durable dedupe row for audit/retry convergence.
                 notification.status = "cancelled"
                 notification.delivered_at = _notification_delivery_storage_time(notification, current_time)
                 continue
@@ -2167,98 +2250,78 @@ class NotificationMixin:
                         notification.status = "cancelled"
                         notification.delivered_at = _notification_delivery_storage_time(notification, current_time)
                         continue
-                notification.delivered_at = _notification_delivery_storage_time(notification, current_time)
+                # "Now" on the clock this row's scheduled_for is stored in.
+                # Comparing it with the task wall clock would make UTC-stored
+                # rows look nine hours old and drop their push every time.
+                delivery_clock = _notification_delivery_storage_time(
+                    notification, current_time
+                )
+                notification.delivered_at = delivery_clock
                 notification.status = "delivered"
                 stats["delivered"] += 1
                 await self._broadcast("notification_created", notification.to_dict())
                 # Push is an optional side channel. It is deliberately sent
                 # after the durable row is marked delivered so a provider
-                # outage never removes an inbox item or affects Discord.
+                # outage never removes an inbox item or affects other channels.
                 if (
                     getattr(notification, "user_id", None)
-                    and notification.scheduled_for >= current_time - _PUSH_LATE_TTL
+                    and notification.scheduled_for >= delivery_clock - _PUSH_LATE_TTL
                     and reminder_is_current
                 ):
-                    subscriptions_result = await session.execute(
-                        select(WebPushSubscription).where(
-                            WebPushSubscription.user_id == notification.user_id
+                    if is_conversation_message_notification(notification):
+                        chat_payload = notification.payload if isinstance(notification.payload, Mapping) else {}
+                        push_payload: dict[str, Any] = {
+                            "notificationId": str(notification.id),
+                            "tag": f"chat:{chat_payload.get('session_id', '')}",
+                        }
+                    else:
+                        knowledge_route = _knowledge_capture_notification_route(
+                            notification
                         )
-                    )
-                    knowledge_route = _knowledge_capture_notification_route(
-                        notification
-                    )
-                    knowledge_payload = (
-                        notification.payload
-                        if is_knowledge_capture_notification(notification)
-                        and isinstance(notification.payload, Mapping)
-                        else {}
-                    )
-                    push_payload = {
-                        "title": notification.title,
-                        "body": notification.message,
-                        "notificationId": str(notification.id),
-                        "taskId": str(notification.task_id)
-                        if notification.task_id
-                        else None,
-                        "candidateId": knowledge_payload.get("candidate_id"),
-                        "questionId": knowledge_payload.get("question_id"),
-                        "projectId": str(notification.project_id)
-                        if knowledge_route
-                        else None,
-                        # Knowledge Capture routes are derived from typed IDs;
-                        # payload-provided action URLs are never forwarded.
-                        "url": knowledge_route
-                        or (
-                            f"/tasks/{notification.task_id}"
+                        knowledge_payload = (
+                            notification.payload
+                            if is_knowledge_capture_notification(notification)
+                            and isinstance(notification.payload, Mapping)
+                            else {}
+                        )
+                        push_payload = {
+                            "title": notification.title,
+                            "body": notification.message,
+                            "notificationId": str(notification.id),
+                            "taskId": str(notification.task_id)
                             if notification.task_id
-                            else "/"
-                        ),
-                        "tag": f"aoitalk-{notification.id}",
-                        "scheduledFor": notification.scheduled_for.isoformat(),
-                    }
-                    if knowledge_route:
-                        push_payload["openMode"] = _KNOWLEDGE_CAPTURE_OPEN_MODE
-                    for subscription in subscriptions_result.scalars().all():
-                        try:
-                            endpoint = await validate_web_push_endpoint(
-                                subscription.endpoint
-                            )
-                        except WebPushEndpointError:
-                            # A stored DNS name can be rebound after the user
-                            # subscribed.  Remove unsafe rows instead of
-                            # allowing the worker to become an SSRF primitive.
-                            await session.delete(subscription)
-                            stats.setdefault("push_removed", 0)
-                            stats["push_removed"] += 1
-                            continue
-                        result = await send_web_push(
-                            {
-                                "endpoint": endpoint,
-                                "keys": {
-                                    "p256dh": subscription.p256dh,
-                                    "auth": subscription.auth,
-                                },
-                            },
-                            push_payload,
-                            content_encoding=getattr(
-                                subscription, "content_encoding", "aes128gcm"
+                            else None,
+                            "candidateId": knowledge_payload.get("candidate_id"),
+                            "questionId": knowledge_payload.get("question_id"),
+                            "projectId": str(notification.project_id)
+                            if knowledge_route
+                            else None,
+                            # Knowledge Capture routes are derived from typed IDs;
+                            # payload-provided action URLs are never forwarded.
+                            "url": knowledge_route
+                            or (
+                                f"/tasks/{notification.task_id}"
+                                if notification.task_id
+                                else "/"
                             ),
-                        )
-                        if result.sent:
-                            stats.setdefault("push_sent", 0)
-                            stats["push_sent"] += 1
-                        elif is_expired_subscription_error(result):
-                            await session.delete(subscription)
-                            stats.setdefault("push_removed", 0)
-                            stats["push_removed"] += 1
-                        elif result.reason not in {
-                            "vapid_not_configured",
-                            "pywebpush_unavailable",
-                        }:
-                            stats.setdefault("push_failed", 0)
-                            stats["push_failed"] += 1
+                            "tag": f"aoitalk-{notification.id}",
+                            "scheduledFor": _notification_scheduled_for_iso(notification),
+                        }
+                        if knowledge_route:
+                            push_payload["openMode"] = _KNOWLEDGE_CAPTURE_OPEN_MODE
+                    push_stats = await send_web_push_to_user(
+                        session,
+                        user_id=notification.user_id,
+                        payload=push_payload,
+                        config=getattr(self, "config", None),
+                    )
+                    for stat_key, stat_value in push_stats.items():
+                        if stat_value:
+                            stats.setdefault(stat_key, 0)
+                            stats[stat_key] += stat_value
                 continue
 
+            # edition:personal begin voice
             if notification.channel == "discord_webhook":
                 setting = await self.get_or_create_notification_setting(
                     session,
@@ -2326,6 +2389,13 @@ class NotificationMixin:
                 except Exception:
                     notification.status = "failed"
                     stats["failed"] += 1
+            # edition:personal end voice
+
+        withdrawn = await withdraw_stale_system_alerts(
+            session, current_time=current_time
+        )
+        if withdrawn:
+            stats["system_alerts_withdrawn"] = withdrawn
 
         await session.commit()
         return stats

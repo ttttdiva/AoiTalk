@@ -4,6 +4,7 @@ import { Button, buttonVariants } from "@/components/ui/button";
 import { HelpPopover } from "@/components/ui/help-popover";
 import { productDeliverableUrl, productFilesApi, type ProductDeliverable } from "@/lib/media-product-files-api";
 import type { PersonaWorkspaceScope } from "@/lib/persona-workspace-model";
+import { describeSettingsSaveError } from "@/components/settings/settings-connection";
 
 export function ProductDeliverablePanel({ scope, actionId, version, payloadHash }: { scope: PersonaWorkspaceScope; actionId: string; version: number; payloadHash: string }) {
   const [value, setValue] = useState<ProductDeliverable | null>(null);
@@ -20,7 +21,7 @@ export function ProductDeliverablePanel({ scope, actionId, version, payloadHash 
       const bound = result?.manifest?.action, file = result?.manifest?.deliverable;
       if (bound?.id !== actionId || bound.action_version !== version || bound.payload_hash !== payloadHash || file?.owner_user_id !== scope.ownerUserId || file.project_id !== scope.projectId || !file.artifact_version_id || !/^[a-f0-9]{64}$/u.test(file.sha256) || !/^[a-f0-9]{64}$/u.test(result.manifest_sha256) || typeof result.manifest_json !== "string") throw new Error("配布物のmanifestが選択Actionと一致しません。再取得してください。");
       setValue(result);
-    } catch (failure) { if (!controller.signal.aborted) setError(failure instanceof Error ? failure.message : "配布物を確認できません。"); }
+    } catch (failure) { if (!controller.signal.aborted) setError(describeSettingsSaveError(failure, "配布物を確認できません。")); }
     finally { if (request.current === controller) { request.current = null; setBusy(false); } }
   };
   const saveManifest = () => {

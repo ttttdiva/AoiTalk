@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+import hashlib
 import re
 import time
 from typing import Callable, Mapping
@@ -17,25 +18,15 @@ from ..contracts import (
     PreparedSend,
     SendReceipt,
     TurnRef,
-    nonce_sha256,
 )
 from .client import GrokGatewayClient
 from .route import GrokLinkFailure
 
 TAIL_LIMIT = 40
-THREAD_ENTRY_LIMIT = 200
 _IDENTIFIER = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$")
 _SENSITIVE_ID = re.compile(
     r"(?:token|secret|credential|password|cookie|authorization|bearer|api[_-]?key)",
     re.IGNORECASE,
-)
-_ID_NAMES = {
-    "message_id": ("messageId", "message_id", "requestMessageId", "request_message_id"),
-    "request_id": ("requestId", "request_id"),
-    "root_id": ("rootId", "root_id"),
-}
-_CONTEXT_FIELDS = (
-    ("agentId", "agent_id", "targetId", "target_id", "targetIdentity", "target_identity"),
 )
 
 
@@ -49,115 +40,22 @@ def _safe_identifier(value: object) -> str | None:
     return value
 
 
-def _field(record: Mapping[str, object], *names: str) -> object:
-    for name in names:
-        if name in record:
-            return record[name]
-    return None
-
-
-def _entries(body: object, *, maximum: int, stage: str) -> list[Mapping[str, object]]:
-    if not isinstance(body, Mapping) or not isinstance(body.get("entries"), list):
-        raise AgentLinkFailure(LinkErrorCode.GROK_CONTRACT_CHANGED)
-    entries = body["entries"]
-    if len(entries) > maximum:
-        raise AgentLinkFailure(LinkErrorCode.GROK_CONTRACT_CHANGED)
-    result: list[Mapping[str, object]] = []
-    for entry in entries:
-        if not isinstance(entry, Mapping):
-            raise AgentLinkFailure(LinkErrorCode.GROK_CONTRACT_CHANGED)
-        nonce = _field(entry, "clientNonce", "client_nonce")
-        if nonce is not None and not isinstance(nonce, str):
-            raise AgentLinkFailure(LinkErrorCode.GROK_CONTRACT_CHANGED)
-        if stage == "thread":
-            root = entry.get("rootId")
-            if root is not None and not _safe_identifier(root):
-                raise AgentLinkFailure(LinkErrorCode.GROK_CONTRACT_CHANGED)
-        result.append(entry)
-    return result
-
-
-def _resolve_grok_bot(body: object) -> str:
-    if isinstance(body, list):
-        agents = body
-    elif isinstance(body, Mapping) and isinstance(body.get("agents"), list):
-        agents = body["agents"]
-    elif isinstance(body, Mapping) and isinstance(body.get("agent"), Mapping):
-        agents = [body["agent"]]
-    else:
-        raise AgentLinkFailure(LinkErrorCode.GROK_CONTRACT_CHANGED)
-    matches: list[str] = []
-    for agent in agents:
-        if not isinstance(agent, Mapping):
-            raise AgentLinkFailure(LinkErrorCode.GROK_CONTRACT_CHANGED)
-        identifier = _safe_identifier(_field(agent, "id", "agentId", "agent_id"))
-        if identifier is None:
-            continue
-        members = _field(agent, "memberIds", "memberAgentIds")
-        is_group = agent.get("isGroup") is True or (
-            agent.get("isGroup") is None and isinstance(members, list) and bool(members)
-        )
-        if agent.get("name") == "GrokBot" and not is_group:
-            matches.append(identifier)
-    if len(matches) != 1:
-        raise AgentLinkFailure(LinkErrorCode.GROK_GATEWAY_REJECTED)
-    return matches[0]
-
-
 def _request_from_tail(
-    entries: list[Mapping[str, object]],
-    *,
-    nonce: str,
-    agent_id: str,
+    entries: list[Mapping[str, object]], *, nonce: str, agent_id: str,
     baseline: Mapping[str, object],
 ) -> tuple[dict[str, str] | None, bool]:
-    """Find exactly one nonce request and report a tail gap without exposing IDs."""
     baseline_id = _safe_identifier(baseline.get("entry_id"))
-    baseline_index: int | None = None
-    if baseline_id is not None:
-        for index, entry in enumerate(entries):
-            if entry.get("id") == baseline_id:
-                baseline_index = index
-                break
-    gap_reset = baseline_id is not None and baseline_index is None
-    matched: list[tuple[int, Mapping[str, object]]] = []
-    for index, entry in enumerate(entries):
-        if _field(entry, "clientNonce", "client_nonce") != nonce:
-            continue
-        if baseline_index is not None and index <= baseline_index:
-            continue
-        target = _field(entry, *_CONTEXT_FIELDS[0])
-        if target is not None and target != agent_id:
-            continue
-        kind = entry.get("kind")
-        role = entry.get("role")
-        sender = entry.get("sender")
-        user_message = kind == "message" and role == "user"
-        legacy_user = kind == "user" and role in (None, "user")
-        if not (user_message or legacy_user) or sender not in (None, "user"):
-            continue
-        matched.append((index, entry))
-    if len(matched) != 1:
+    gap_reset = baseline_id is not None and not any(e.get("id") == baseline_id for e in entries)
+    matches = [entry for entry in entries if entry.get("kind") == "message"
+               and entry.get("role") == "user" and entry.get("clientNonce") == nonce]
+    if len(matches) != 1:
         return None, gap_reset
-    _, candidate = matched[0]
+    candidate = matches[0]
     message_id = _safe_identifier(candidate.get("id"))
-    request_id = _safe_identifier(_field(candidate, "requestId", "request_id"))
-    root_id_value = _field(candidate, "rootId", "root_id")
-    root_id = (
-        _safe_identifier(root_id_value)
-        if root_id_value is not None
-        else message_id
-    )
-    if message_id is None or root_id is None:
-        raise AgentLinkFailure(LinkErrorCode.GROK_CONTRACT_CHANGED)
-    return (
-        {
-            "message_id": message_id,
-            "request_id": request_id or "",
-            "root_id": root_id,
-        },
-        gap_reset,
-    )
+    request_id = _safe_identifier(candidate.get("requestId"))
+    if message_id is None or request_id is None:
+        return None, gap_reset
+    return {"message_id": message_id, "request_id": request_id}, gap_reset
 
 
 def _is_tool_entry(entry: Mapping[str, object]) -> bool:
@@ -184,67 +82,104 @@ def _is_tool_entry(entry: Mapping[str, object]) -> bool:
 
 
 def _reply_evidence(
-    entries: list[Mapping[str, object]],
-    request: Mapping[str, str],
-    *,
-    nonce: str,
-    agent_id: str,
+    entries: list[Mapping[str, object]], request: Mapping[str, str], *,
+    nonce: str, agent_id: str,
 ) -> tuple[dict[str, Mapping[str, object]], list[str], int, int]:
-    reply_entries: dict[str, Mapping[str, object]] = {}
+    replies: dict[str, Mapping[str, object]] = {}
     text_parts: list[str] = []
-    tool_entries = 0
-    non_text_entries = 0
+    tool_count = non_text_count = 0
     for entry in entries:
+        if entry.get("requestId") != request["request_id"]:
+            continue
+        if _is_tool_entry(entry):
+            tool_count += 1
+        if entry.get("kind") != "send-message" or _is_subagent_entry(entry):
+            continue
         identifier = _safe_identifier(entry.get("id"))
-        if identifier is None or identifier == request["message_id"]:
+        if identifier is None:
             continue
-        entry_nonce = _field(entry, "clientNonce", "client_nonce")
-        if entry_nonce is not None and entry_nonce != nonce:
-            continue
-        target = _field(entry, *_CONTEXT_FIELDS[0])
-        if target is not None and target != agent_id:
-            continue
-        request_id = _safe_identifier(_field(entry, "requestId", "request_id"))
-        if not request["request_id"] or request_id != request["request_id"]:
-            continue
-        root_value = _field(entry, "rootId", "root_id")
-        if root_value is not None and _safe_identifier(root_value) != request["root_id"]:
-            continue
-        if entry.get("kind") != "send-message" or entry.get("role") == "user":
-            continue
-        if entry.get("sender") == "user" or entry.get("kind") == "user":
-            continue
-        if entry.get("role") is not None and entry.get("role") not in {"assistant", "bot"}:
-            continue
-        if entry.get("sender") is not None and entry.get("sender") not in {"assistant", "bot"}:
-            continue
-        reply_entries[identifier] = entry
+        replies[identifier] = entry
         message = entry.get("message")
-        if (
-            isinstance(message, Mapping)
-            and message.get("type") == "text"
-            and isinstance(message.get("content"), str)
-        ):
+        if isinstance(message, Mapping) and message.get("type") == "text" and isinstance(message.get("content"), str):
             text_parts.append(message["content"])
         else:
-            non_text_entries += 1
-            if _is_tool_entry(entry):
-                tool_entries += 1
-    return reply_entries, text_parts, tool_entries, non_text_entries
+            non_text_count += 1
+    return replies, text_parts, tool_count, non_text_count
 
 
-def _receipt_remote_ids(body: object) -> dict[str, str]:
-    if not isinstance(body, Mapping):
-        return {}
-    values: dict[str, str] = {}
-    for key, names in _ID_NAMES.items():
-        present = [name for name in names if name in body]
-        if not present:
+# A Job prompt asks Grok Bot to end its answer with this per-attempt marker.
+# Only its SHA-256 is kept in the journal baseline; it correlates a final reply
+# that Grok Bot sends from a later, system-woken turn (for example after its own
+# background subagent finished) whose requestId differs from the request's.
+_DONE_MARKER = re.compile(r"\[\[AOITALK_DONE:[0-9a-f]{32}\]\]")
+_SUBAGENT_KEYS = ("subagentId", "subagent_id", "parentAgentId", "parentToolCallId", "isSubagent", "subagent")
+_MAX_COLLECTED_TURNS = 64
+
+
+def _marker_sha256(text: object) -> str | None:
+    matches = _DONE_MARKER.findall(text) if isinstance(text, str) else []
+    return hashlib.sha256(matches[-1].encode("ascii")).hexdigest() if matches else None
+
+
+def _has_marker(content: object, digest: str) -> bool:
+    if not isinstance(content, str):
+        return False
+    last_line = content.rstrip().rsplit("\n", 1)[-1].strip()
+    return bool(_DONE_MARKER.fullmatch(last_line) and hashlib.sha256(last_line.encode("ascii")).hexdigest() == digest)
+
+
+def _entry_text(entry: Mapping[str, object]) -> str | None:
+    message = entry.get("message")
+    if isinstance(message, Mapping) and message.get("type") == "text" and isinstance(message.get("content"), str):
+        return message["content"]
+    return None
+
+
+def _timestamp_ms(entry: Mapping[str, object]) -> int:
+    value = entry.get("timestampMs")
+    if isinstance(value, bool):
+        return 0
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def _is_subagent_entry(entry: Mapping[str, object]) -> bool:
+    return any(entry.get(key) not in (None, False, "") for key in _SUBAGENT_KEYS)
+
+
+def _wake_turn_replies(
+    entries: list[Mapping[str, object]], request: Mapping[str, object] | None, *, marker_sha256: str,
+) -> dict[str, Mapping[str, object]]:
+    """Replies of later turns that no user message started and that carry this marker.
+
+    A turn started by a user message belongs to that message (another Job or a
+    Chat), so it is never borrowed; a woken turn is taken only when one of its
+    text replies contains this request's own completion marker.
+    """
+
+    user_turns = {entry.get("requestId") for entry in entries
+                  if entry.get("kind") == "message" and entry.get("role") == "user"}
+    own = request.get("request_id") if request is not None else None
+    after = request.get("timestamp_ms", 0) if request is not None else 0
+    turns: dict[str, list[Mapping[str, object]]] = {}
+    for entry in entries:
+        request_id = entry.get("requestId")
+        if (entry.get("kind") != "send-message" or not isinstance(request_id, str) or request_id == own
+                or request_id in user_turns or _is_subagent_entry(entry)
+                or (isinstance(after, int) and _timestamp_ms(entry) < after)):
             continue
-        rendered = [_safe_identifier(body[name]) for name in present]
-        if rendered[0] is not None and all(value == rendered[0] for value in rendered):
-            values[key] = rendered[0]
-    return values
+        turns.setdefault(request_id, []).append(entry)
+    replies: dict[str, Mapping[str, object]] = {}
+    for group in turns.values():
+        if not any(_has_marker(_entry_text(entry), marker_sha256) for entry in group):
+            continue
+        for entry in group:
+            identifier = _safe_identifier(entry.get("id"))
+            if identifier is not None:
+                replies[identifier] = entry
+    return replies
 
 
 @dataclass(frozen=True)
@@ -257,14 +192,9 @@ class GrokDiagnostic:
     reply_entries: int = 0
     tool_entries: int = 0
     non_text_entries: int = 0
-
-
-@dataclass(frozen=True)
-class GrokTerminalProof:
-    target: str = field(repr=False)
-    nonce_hash: str = field(repr=False)
-    outcome: str
-    settled_at_ms: int
+    peer_active: bool = False
+    peer_busy: bool = False
+    latest_peer_activity_ms: int = 0
 
 
 class GrokLink:
@@ -278,6 +208,7 @@ class GrokLink:
         agent_resolver: Callable[[object], str] | None = None,
         quiet_period_s: float = 20.0,
         monotonic: Callable[[], float] = time.monotonic,
+        wall_clock: Callable[[], float] | None = None,
         next_poll_after_s: float = 2.0,
     ) -> None:
         if quiet_period_s <= 0 or next_poll_after_s <= 0:
@@ -289,9 +220,23 @@ class GrokLink:
         self.agent_resolver = agent_resolver
         self.quiet_period_s = float(quiet_period_s)
         self.monotonic = monotonic
+        self._wall_clock = wall_clock
         self.next_poll_after_s = float(next_poll_after_s)
         self.last_diagnostic: GrokDiagnostic | None = None
-        self.terminal_proofs: dict[str, GrokTerminalProof] = {}
+        # Per-request replies seen so far; the transcript read is a bounded tail,
+        # so a long Job can push the request and early replies out of it.
+        self._collected: dict[str, dict[str, object]] = {}
+        self._sent_at_ms: dict[str, int] = {}
+
+    def _now_ms(self) -> int:
+        clock = self._wall_clock if self._wall_clock is not None else time.time
+        return max(1, int(clock() * 1000))
+
+    def _remember_sent_at_ms(self, nonce: str, sent_at_ms: int) -> None:
+        if nonce not in self._sent_at_ms:
+            while len(self._sent_at_ms) >= _MAX_COLLECTED_TURNS:
+                self._sent_at_ms.pop(next(iter(self._sent_at_ms)))
+        self._sent_at_ms[nonce] = sent_at_ms
 
     def _diagnostic(self, error: BaseException, *, stage: str | None = None) -> GrokDiagnostic:
         code = normalize_code(getattr(error, "code", LinkErrorCode.GROK_CONTRACT_CHANGED))
@@ -315,32 +260,16 @@ class GrokLink:
         self.last_diagnostic = diagnostic
         return diagnostic
 
-    def _resolve_target(self, body: object) -> str:
-        if self.agent_resolver is not None:
-            resolved = self.agent_resolver(body)
-            target_id = _safe_identifier(resolved)
-        elif self.target_agent_id is not None:
-            target_id = self.target_agent_id
-        else:
-            target_id = _resolve_grok_bot(body)
-        if target_id is None:
-            raise AgentLinkFailure(LinkErrorCode.GROK_GATEWAY_REJECTED)
-        return target_id
-
     async def prepare(self, turn: TurnRef, text: str) -> PreparedSend:
         if turn.channel is not Channel.GROK_BOT or not isinstance(text, str):
             raise AgentLinkFailure(LinkErrorCode.LINK_INTERNAL)
         try:
-            target_id = self.target_agent_id
-            if self.agent_resolver is not None or target_id is None:
-                agents = await self.client.list_agents()
-                target_id = self._resolve_target(agents)
+            target_id = self.target_agent_id or turn.thread_ref
             if target_id != turn.thread_ref:
                 raise AgentLinkFailure(LinkErrorCode.GROK_GATEWAY_REJECTED)
-            tail_body, _ = await self.client.get_agent_transcript_tail(
-                agent_id=target_id, limit=TAIL_LIMIT
-            )
-            entries = _entries(tail_body, maximum=TAIL_LIMIT, stage="tail")
+            entries = await self.client.list_transcript_entries(agent_id=target_id, limit=TAIL_LIMIT)
+            already_sent = any(entry.get("kind") == "message" and entry.get("role") == "user"
+                               and entry.get("clientNonce") == turn.nonce for entry in entries)
             entry_id = next(
                 (
                     identifier
@@ -350,6 +279,12 @@ class GrokLink:
                 None,
             )
             baseline = {"entry_id": entry_id} if entry_id is not None else {}
+            baseline["sent_at_ms"] = self._now_ms()
+            marker_sha256 = _marker_sha256(text)
+            if marker_sha256 is not None:
+                baseline["marker_sha256"] = marker_sha256
+            if already_sent:
+                baseline["seq"] = 1
             self.last_diagnostic = None
             return PreparedSend(turn=turn, text=text, baseline=baseline)
         except BaseException as error:
@@ -362,22 +297,18 @@ class GrokLink:
 
     async def send(self, prepared: PreparedSend) -> SendReceipt:
         turn = prepared.turn
-        baseline = prepared.baseline
+        baseline = dict(prepared.baseline)
+        if baseline.get("seq") == 1:
+            raw_sent = baseline.get("sent_at_ms")
+            if isinstance(raw_sent, int) and not isinstance(raw_sent, bool) and raw_sent > 0:
+                self._remember_sent_at_ms(turn.nonce, raw_sent)
+            return SendReceipt(turn=turn, phase=Phase.SENT,
+                               remote_ids={"message_id": turn.nonce}, baseline=baseline)
+        sent_at_ms = self._now_ms()
+        baseline["sent_at_ms"] = sent_at_ms
+        self._remember_sent_at_ms(turn.nonce, sent_at_ms)
         try:
-            # EnsureSandBox/profile/DPAPI failures here are provably before sendPrompt.
-            await self.client.ensure_route()
-        except BaseException as error:
-            if isinstance(error, (KeyboardInterrupt, SystemExit, asyncio.CancelledError)):
-                raise
-            diagnostic = self._diagnostic(error, stage=getattr(error, "stage", "ensure"))
-            return SendReceipt(
-                turn=turn,
-                phase=Phase.REJECTED,
-                code=diagnostic.code,
-                baseline=baseline,
-            )
-        try:
-            response_body, response = await self.client.send_prompt(
+            await self.client.send_prompt(
                 agent_id=turn.thread_ref,
                 prompt=prepared.text,
                 client_nonce=turn.nonce,
@@ -403,175 +334,105 @@ class GrokLink:
                 code=code.value,
                 baseline=baseline,
             )
-        remote_ids = _receipt_remote_ids(response_body)
-        # HTTP 2xx means accepted even when the gateway omits a message id.
         self.last_diagnostic = None
-        if "message_id" not in remote_ids:
-            self.last_diagnostic = GrokDiagnostic(
-                code="RECEIPT_MESSAGE_ID_MISSING",
-                stage="send",
-                http_status=response.status,
-                request_id=response.request_id,
-            )
-        return SendReceipt(
-            turn=turn,
-            phase=Phase.SENT,
-            remote_ids=remote_ids,
-            baseline=baseline,
-        )
+        return SendReceipt(turn=turn, phase=Phase.SENT,
+                           remote_ids={"message_id": turn.nonce}, baseline=baseline)
 
     async def observe(
         self, turn: TurnRef, baseline: Mapping[str, object]
     ) -> Observation:
-        self.terminal_proofs.pop(turn.turn_id, None)
         try:
-            tail_body, _ = await self.client.get_agent_transcript_tail(
+            tail_entries = await self.client.list_transcript_entries(
                 agent_id=turn.thread_ref, limit=TAIL_LIMIT
             )
-            tail_entries = _entries(tail_body, maximum=TAIL_LIMIT, stage="tail")
             request, gap_reset = _request_from_tail(
-                tail_entries,
-                nonce=turn.nonce,
-                agent_id=turn.thread_ref,
-                baseline=baseline,
+                tail_entries, nonce=turn.nonce, agent_id=turn.thread_ref, baseline=baseline
             )
-            # Status is independently correlated by target and native nonce.  A
-            # missing tail request prevents attaching any text, but must not hide
-            # an authoritative cancelled/error settlement.
-            evidence: dict[str, Mapping[str, object]] = {}
-            text_parts: list[str] = []
-            tool_count = non_text_count = 0
-            thread_error: BaseException | None = None
-            if request is not None and request["request_id"]:
-                evidence, text_parts, tool_count, non_text_count = _reply_evidence(
-                    tail_entries,
-                    request,
-                    nonce=turn.nonce,
-                    agent_id=turn.thread_ref,
+            state = self._collected.get(turn.nonce)
+            if state is None:
+                while len(self._collected) >= _MAX_COLLECTED_TURNS:
+                    self._collected.pop(next(iter(self._collected)))
+                state = self._collected[turn.nonce] = {"request": None, "replies": {}, "tools": set()}
+            if request is not None:
+                stamp = next((_timestamp_ms(entry) for entry in tail_entries
+                              if entry.get("id") == request["message_id"]), 0)
+                state["request"] = {**request, "timestamp_ms": stamp}
+            request = state["request"]
+            collected: dict[str, Mapping[str, object]] = state["replies"]
+            tools: set[str] = state["tools"]
+            if request is not None:
+                own, _, _, _ = _reply_evidence(
+                    tail_entries, request, nonce=turn.nonce, agent_id=turn.thread_ref
                 )
-                if not text_parts:
-                    try:
-                        thread_body, _ = await self.client.get_agent_thread(
-                            agent_id=turn.thread_ref,
-                            root_id=request["root_id"],
-                        )
-                        if not isinstance(thread_body, Mapping):
-                            raise AgentLinkFailure(LinkErrorCode.GROK_CONTRACT_CHANGED)
-                        body_root = thread_body.get("rootId")
-                        if body_root is not None and body_root != request["root_id"]:
-                            raise AgentLinkFailure(LinkErrorCode.GROK_CONTRACT_CHANGED)
-                        thread_entries = _entries(
-                            thread_body, maximum=THREAD_ENTRY_LIMIT, stage="thread"
-                        )
-                        thread_entries = [
-                            entry
-                            for entry in thread_entries
-                            if entry.get("rootId") is None
-                            or entry.get("rootId") == request["root_id"]
-                        ]
-                        combined: dict[str, Mapping[str, object]] = {
-                            entry_id: entry for entry_id, entry in evidence.items()
-                        }
-                        thread_evidence, thread_text, thread_tools, thread_non_text = _reply_evidence(
-                            thread_entries,
-                            request,
-                            nonce=turn.nonce,
-                            agent_id=turn.thread_ref,
-                        )
-                        for entry_id, entry in thread_evidence.items():
-                            combined.setdefault(entry_id, entry)
-                        evidence = combined
-                        text_parts = []
-                        for entry_id in combined:
-                            message = combined[entry_id].get("message")
-                            if (
-                                isinstance(message, Mapping)
-                                and message.get("type") == "text"
-                                and isinstance(message.get("content"), str)
-                            ):
-                                text_parts.append(message["content"])
-                        tool_count = max(tool_count, thread_tools)
-                        non_text_count = max(non_text_count, thread_non_text)
-                    except BaseException as error:
-                        if isinstance(error, (KeyboardInterrupt, SystemExit, asyncio.CancelledError)):
-                            raise
-                        thread_error = error
-
+                collected.update(own)
+                for entry in tail_entries:
+                    if entry.get("requestId") == request["request_id"] and _is_tool_entry(entry):
+                        identifier = _safe_identifier(entry.get("id"))
+                        if identifier is not None:
+                            tools.add(identifier)
+            marker_sha256 = baseline.get("marker_sha256")
+            if not (isinstance(marker_sha256, str) and re.fullmatch(r"[0-9a-f]{64}", marker_sha256)):
+                marker_sha256 = None
+            if marker_sha256 is not None:
+                collected.update(_wake_turn_replies(tail_entries, request, marker_sha256=marker_sha256))
+            evidence = dict(collected)
+            ordered = sorted(evidence.values(), key=_timestamp_ms)
+            text_parts = [text for entry in ordered if (text := _entry_text(entry)) is not None]
+            non_text_count = len(ordered) - len(text_parts)
+            tool_count = len(tools)
             reply_text = "\n".join(text_parts) if text_parts else None
-            try:
-                status_items = await self.client.list_agent_statuses([turn.thread_ref])
-            except AgentLinkFailure as error:
-                diagnostic = self._diagnostic(error, stage="inspect")
-                return Observation(
-                    phase=Phase.SENT, reply_text=reply_text, complete=False,
-                    code=diagnostic.code, next_poll_after_s=self.next_poll_after_s,
-                )
-            status = status_items[0] if len(status_items) == 1 else None
+            marker_seen = marker_sha256 is None
+            if marker_sha256 is not None:
+                # Progress can contain a provisional plan or a sample tool request.
+                # Only the provider message carrying this Job's sentinel is its result.
+                final = next((text for text in reversed(text_parts) if _has_marker(text, marker_sha256)), None)
+                if final is not None:
+                    reply_text = final
+                    marker_seen = True
+            status = await self.client.get_selected_live_status(turn.thread_ref)
             if status is None or status.live is None:
-                fallback = getattr(self.client, "get_selected_live_status", None)
-                if callable(fallback):
-                    try:
-                        fallback_status = await fallback(turn.thread_ref)
-                        if fallback_status is not None and status is not None:
-                            from dataclasses import replace
-                            merged_raw = dict(status.raw)
-                            merged_raw["live"] = fallback_status.raw["live"]
-                            status = replace(status, live=fallback_status.live, raw=merged_raw)
-                        else:
-                            status = fallback_status
-                    except AgentLinkFailure as error:
-                        diagnostic = self._diagnostic(error, stage="inspect")
-                        return Observation(
-                            phase=Phase.SENT, reply_text=reply_text, complete=False,
-                            code=diagnostic.code, next_poll_after_s=self.next_poll_after_s,
-                        )
+                statuses = await self.client.list_agent_statuses([turn.thread_ref])
+                status = statuses[0] if len(statuses) == 1 else None
+            running = False
             if status is not None and status.live is not None:
-                live = status.raw.get("live")
-                settlement = status.live.last_turn_settlement
-                # The installed status schema has no child-agent ID field.
-                # An unexpected such field cannot establish an idle subtree.
-                unknown_children = any(
-                    key in container
-                    for container in (status.raw, live)
-                    for key in ("childIds", "childAgentIds", "subagentIds")
+                live = status.raw.get("live", {})
+                running = status.is_running or any(
+                    live.get(name, False) for name in
+                    ("isRunning", "isComposingMessage", "isRetrying", "hasRunningSubagents")
                 )
-                running = unknown_children or status.is_running or any(
-                    live.get(name, False)
-                    for name in (
-                        "isRunning", "isComposingMessage", "isRetrying",
-                        "hasRunningSubagents",
-                    )
-                )
-                if (
-                    status.agent_id == turn.thread_ref
-                    and (self.target_agent_id is None or self.target_agent_id == turn.thread_ref)
-                    and settlement is not None
-                    and settlement.turn_id == turn.nonce
-                    and settlement.outcome in {"success", "cancelled", "error"}
-                    and settlement.settled_at_ms > 0
-                    and not running
-                    and (settlement.outcome != "success" or reply_text is not None)
-                ):
-                    self.terminal_proofs[turn.turn_id] = GrokTerminalProof(
-                        turn.thread_ref, nonce_sha256(turn.nonce),
-                        settlement.outcome, settlement.settled_at_ms,
-                    )
+                if evidence and not running and marker_seen:
                     self.last_diagnostic = None
-                    return Observation(
-                        phase=Phase.REPLIED if settlement.outcome == "success" else Phase.FAILED,
-                        reply_text=reply_text,
-                        complete=True,
-                        complete_basis="provider_terminal",
-                        remote_ids={
-                            "settlement_hash": nonce_sha256(turn.nonce),
-                            "settlement_target": turn.thread_ref,
-                            "settlement_outcome": settlement.outcome,
-                            "settled_at_ms": settlement.settled_at_ms,
-                        },
-                        code=None if settlement.outcome == "success" else LinkErrorCode.LINK_INTERNAL.value,
-                    )
+                    return Observation(phase=Phase.REPLIED, reply_text=reply_text,
+                                       complete=True, complete_basis="display_text_ready")
+            own_request_id = request.get("request_id") if request is not None else None
+            after_ms = request.get("timestamp_ms", 0) if request is not None else 0
+            if not isinstance(after_ms, int) or isinstance(after_ms, bool) or after_ms <= 0:
+                sent_ms = self._sent_at_ms.get(turn.nonce, 0)
+                if sent_ms <= 0:
+                    raw_sent = baseline.get("sent_at_ms")
+                    if isinstance(raw_sent, int) and not isinstance(raw_sent, bool) and raw_sent > 0:
+                        sent_ms = raw_sent
+                if sent_ms <= 0:
+                    sent_ms = int(state.get("fallback_after_ms") or 0)
+                if sent_ms <= 0:
+                    sent_ms = self._now_ms()
+                    state["fallback_after_ms"] = sent_ms
+                after_ms = sent_ms
+            other_activity_ms = 0
+            for entry in tail_entries:
+                if entry.get("kind") != "send-message" and not _is_tool_entry(entry):
+                    continue
+                if own_request_id is not None and entry.get("requestId") == own_request_id:
+                    continue
+                entry_ms = _timestamp_ms(entry)
+                if entry_ms <= after_ms:
+                    continue
+                if entry_ms > other_activity_ms:
+                    other_activity_ms = entry_ms
+            peer_active = bool(running or other_activity_ms > 0 or tool_count > 0 or non_text_count > 0)
+            peer_busy = bool((running or other_activity_ms > 0) and not evidence and tool_count == 0 and non_text_count == 0)
             availability = None
-            if reply_text is None and thread_error is None:
+            if reply_text is None:
                 try:
                     availability = await self.client.get_sand_usage_availability()
                 except AgentLinkFailure as error:
@@ -585,14 +446,12 @@ class GrokLink:
                     phase=Phase.SENT, complete=False, code=self.last_diagnostic.code,
                     next_poll_after_s=self.next_poll_after_s,
                 )
-            self.last_diagnostic = (
-                self._diagnostic(thread_error, stage="inspect")
-                if thread_error is not None
-                else GrokDiagnostic(
-                    code=LinkErrorCode.GROK_REPLY_PENDING.value,
-                    stage="inspect", gap_reset=gap_reset, reply_entries=len(evidence),
-                    tool_entries=tool_count, non_text_entries=non_text_count,
-                )
+            self.last_diagnostic = GrokDiagnostic(
+                code=LinkErrorCode.GROK_REPLY_PENDING.value,
+                stage="inspect", gap_reset=gap_reset, reply_entries=len(evidence),
+                tool_entries=tool_count, non_text_entries=non_text_count,
+                peer_active=peer_active, peer_busy=peer_busy,
+                latest_peer_activity_ms=other_activity_ms,
             )
             return Observation(
                 phase=Phase.SENT, reply_text=reply_text, complete=False,
@@ -612,7 +471,9 @@ class GrokLink:
     async def health(self) -> LinkHealth:
         started = self.monotonic()
         try:
-            await self.client.ensure_route()
+            statuses = await self.client.list_agent_statuses([self.target_agent_id]) if self.target_agent_id else ()
+            if not statuses:
+                raise AgentLinkFailure(LinkErrorCode.GROK_GATEWAY_REJECTED)
             self.last_diagnostic = None
             return LinkHealth(
                 healthy=True,

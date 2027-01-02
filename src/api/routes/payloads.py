@@ -37,6 +37,8 @@ class ResponseModelSelection(BaseModel):
 
     @model_validator(mode="after")
     def validate_model_effort(self):
+        if not self.provider.strip() or not self.model.strip() or self.provider.strip().lower() == "routing-profile":
+            raise ValueError("チャットで使うモデルを選んでください。")
         if self.reasoning_effort is not None:
             from ...llm.response_model_effort import validate_response_model_effort
 
@@ -48,6 +50,9 @@ class ResponseModelSelection(BaseModel):
 
 class ConversationDispatchRequest(BaseModel):
     message: str = Field(max_length=131_072)
+    # Keep the opt-in optional in generated request types, including clients
+    # that treat fields with JSON Schema defaults as required.
+    report_only: StrictBool = Field(default_factory=bool)
     # Offline/mobile senders may echo the Agent identity they saw when the
     # message was queued.  The server compares it against the canonical
     # ConversationSession binding; omission keeps legacy clients compatible,
@@ -58,15 +63,16 @@ class ConversationDispatchRequest(BaseModel):
     # only and never an identity source.
     mentions: Optional[List[Dict[str, Any]]] = Field(default=None, max_length=32)
     project_id: Optional[str] = None
-    # AoiDots root turns remain projectless.  This optional, ACL-checked hint
-    # is carried to a child dialogue/work projection and never attaches the
-    # root ConversationSession to the Project.
-    context_project_hint_id: Optional[UUID] = None
     app_id: Optional[str] = None
     app_target_id: Optional[str] = None
     generation_profile: Optional[str] = None
+    # The companion beside the chat speaks this answer: reply with little thinking.
+    companion: bool = False
+    # The character room's R-18 toggle was on for this turn.
+    companion_r18: bool = False
     planning_policy: Optional[str] = None
     include_project_context: bool | None = None
+    memory_capture_target: Literal["project"] | None = None
     edit_message_id: Optional[str] = None
     response_model: Optional[ResponseModelSelection] = None
     client_message_id: Optional[str] = Field(default=None, max_length=512)
@@ -76,6 +82,7 @@ class ConversationDispatchRequest(BaseModel):
     # consultation.  This is a request-boundary intent flag, never a model
     # tool argument or automatic-escalation signal.
     cloud_advisor_explicit: bool = False
+    # Present only when the user replied to a Job question explicitly.
     skip_user_persistence: bool = False
     persisted_user_message_id: Optional[str] = None
     attachments: Optional[List[Dict[str, Any]]] = Field(
@@ -248,7 +255,7 @@ class CrawlerStatusReport(BaseModel):
 
     model_config = {"extra": "allow"}
 
-    name: str  # クローラー名（例: "VideoCrawler", "DiscordCrawler"）
+    name: str  # クローラー名（例: "VideoCrawler", "FeedCrawler"）
     status: str  # "running", "idle", "error"
     details: Optional[Dict[str, Any]] = None
     error: Optional[str] = None
@@ -265,6 +272,16 @@ class SettingsPayload(BaseModel):
     key: str  # e.g., "tts.speed_adjustment"
     value: Any
     persist: bool = True  # Whether to save to DB
+
+
+class SettingsBatchItem(BaseModel):
+    key: str
+    value: Any
+
+
+class SettingsBatchPayload(BaseModel):
+    items: list[SettingsBatchItem]
+    persist: bool = True
 
 
 class OllamaPullPayload(BaseModel):

@@ -3,8 +3,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import useSWR from "swr";
 import {
-  ChevronDown,
-  ChevronUp,
   Loader2,
   MessageCircle,
   RefreshCw,
@@ -13,7 +11,9 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Badge } from "@/components/ui/badge";
+import { SettingsInlineNotice, describeSettingsSaveError } from "@/components/settings/settings-connection";
+import { SettingsDisclosure } from "@/components/settings/settings-disclosure";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import {
@@ -38,15 +38,19 @@ export function WebexSection() {
   const [filter, setFilter] = useState("");
   const popupRef = useRef<Window | null>(null);
   const settingsRef = useRef<WebexSettings | null>(null);
+  const [loadFailed, setLoadFailed] = useState(false);
 
   const { data: settings = null, mutate } = useSWR<WebexSettings | null>(
     "settings/webex",
     async () => {
       try {
-        return await getWebexSettings();
+        const loaded = await getWebexSettings();
+        setLoadFailed(false);
+        return loaded;
       } catch (error) {
+        setLoadFailed(true);
         toast.error(
-          error instanceof Error ? error.message : "Webex設定を取得できませんでした",
+          describeSettingsSaveError(error, "Webex設定を取得できませんでした。"),
         );
         return settingsRef.current;
       }
@@ -80,9 +84,7 @@ export function WebexSection() {
         new Set(nextSpaces.filter((space) => space.selected).map((space) => space.id)),
       );
     } catch (error) {
-      toast.error(
-        error instanceof Error ? error.message : "Webexスペースを取得できませんでした",
-      );
+      toast.error("Webexスペースを取得できませんでした");
     } finally {
       setSpacesLoading(false);
     }
@@ -118,7 +120,7 @@ export function WebexSection() {
         toast.success("Webexに接続しました");
         void loadSettings().then(loadSpaces);
       } else {
-        toast.error(data.error || "Webexへの接続に失敗しました");
+        toast.error(describeSettingsSaveError(data.error ? new Error(data.error) : null, "Webexへの接続に失敗しました"));
       }
     };
     window.addEventListener("message", handler);
@@ -161,7 +163,7 @@ export function WebexSection() {
       popup.close();
       popupRef.current = null;
       setConnecting(false);
-      toast.error(error instanceof Error ? error.message : "Webexに接続できませんでした");
+      toast.error(describeSettingsSaveError(error, "Webexに接続できませんでした"));
     }
   }, []);
 
@@ -174,7 +176,7 @@ export function WebexSection() {
       setSelectedIds(new Set());
       toast.success("Webex接続を解除しました");
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "接続解除に失敗しました");
+      toast.error(describeSettingsSaveError(error, "接続解除に失敗しました"));
     } finally {
       setDisconnecting(false);
     }
@@ -225,7 +227,7 @@ export function WebexSection() {
       }
       toast.success("Webexの検索対象を保存しました");
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "保存に失敗しました");
+      toast.error(describeSettingsSaveError(error, "保存に失敗しました"));
     } finally {
       setSaving(false);
     }
@@ -248,43 +250,22 @@ export function WebexSection() {
   }, [selectedIds, spaces]);
 
   return (
-    <Card size="sm" className="rounded-md border-border dark:border-[#333335] bg-card dark:bg-[#1a1a1b] py-0" data-settings-surface="webex">
-      <CardHeader
-        className="cursor-pointer select-none border-b border-border dark:border-[#333335] px-3 py-3 transition-colors hover:bg-muted dark:bg-[#242426]"
-        role="button"
-        tabIndex={0}
-        aria-expanded={expanded}
-        data-settings-target-activation="webex"
-        onClick={() => setExpanded((value) => !value)}
-        onKeyDown={(event) => {
-          if (event.key === "Enter" || event.key === " ") {
-            event.preventDefault();
-            setExpanded((value) => !value);
-          }
-        }}
-      >
-        <CardTitle className="flex items-center justify-between text-sm">
-          <span className="flex items-center gap-2">
-            <MessageCircle className="size-4" />
-            Webex
-            {settings ? (
-              <span className="text-xs font-normal text-muted-foreground">
-                {settings.connected
-                  ? `接続済み・${settings.selected_space_count}件`
-                  : "未接続"}
-              </span>
-            ) : null}
-          </span>
-          {expanded ? (
-            <ChevronUp className="size-4" />
-          ) : (
-            <ChevronDown className="size-4" />
-          )}
-        </CardTitle>
-      </CardHeader>
-
-      {expanded ? (
-      <CardContent className="space-y-4 px-3 py-3">
+    <SettingsDisclosure
+      id="webex"
+      targetId="webex"
+      title="Webex"
+      icon={<MessageCircle className="size-4" />}
+      summary={
+        settings ? (
+          <Badge variant="secondary">
+            {settings.connected ? `接続済み・${settings.selected_space_count}件` : "未接続"}
+          </Badge>
+        ) : null
+      }
+      open={expanded}
+      onOpenChange={setExpanded}
+      contentClassName="space-y-4"
+    >
           {loading ? (
             <div className="flex items-center gap-2 text-sm text-muted-foreground">
               <Loader2 className="size-4 animate-spin" />
@@ -432,13 +413,14 @@ export function WebexSection() {
                 </div>
               ) : null}
             </>
-          ) : (
-            <p className="text-sm text-muted-foreground">
+          ) : loadFailed ? (
+            <SettingsInlineNotice
+              tone="error"
+              action={{ label: "再読み込み", onClick: () => void loadSettings() }}
+            >
               Webex設定を取得できませんでした。
-            </p>
-          )}
-        </CardContent>
-      ) : null}
-    </Card>
+            </SettingsInlineNotice>
+          ) : null}
+    </SettingsDisclosure>
   );
 }

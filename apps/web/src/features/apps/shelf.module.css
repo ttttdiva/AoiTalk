@@ -1,0 +1,25 @@
+.shelf { height: 100%; overflow: auto; padding: clamp(16px, 4vw, 48px) 16px; }
+.shelf > div { max-width: 784px; margin-inline: auto; }
+.shelf h1 { margin: 0 10px 16px; font-size: var(--text-heading); }
+.shelf input { width:100%; margin-bottom:12px; background:var(--surface); }
+.shelf nav { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); gap: 0 16px; }
+.shelf nav button {
+  display: grid;
+  grid-template-columns: 20px max-content minmax(0, 1fr);
+  align-items: center;
+  min-height: 44px;
+  gap: 12px;
+  padding: 8px 16px;
+  font-size: 14px;
+  text-align: start;
+  border-radius: 0;
+  border-bottom:var(--shell-divider);
+}
+.shelf nav button:is(:hover, :focus-visible) { background: var(--accent); color: var(--accent-foreground); }
+.shelf nav svg { width: 18px; height: 18px; color: var(--muted-foreground); }
+.shelf small, .shelf p { color: var(--muted-foreground); font-size: 12px; }
+.shelf small { display: flex; flex-wrap: wrap; gap: 2px 8px; overflow-wrap: anywhere; }
+.shelf .waiting { color: var(--primary); font-weight: 600; }
+.shelf .failed { color: var(--warn); font-weight: 600; }
+.shelf p { margin: 12px 10px; }
+.shelf p button { min-height: 32px; }

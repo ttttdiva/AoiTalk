@@ -21,9 +21,11 @@ from ..llm.conversation_context import (
     compact_model_transcript_for_history,
     merge_model_transcript_snapshot,
 )
+from ..persona_slot import current as persona
 from ..memory.manager import ConversationMemoryManager
 from ..memory.models import ConversationMessage
 from ..services.agent_run_service import sanitize_assistant_display_text
+from ..services.group_assistant import speaker_label
 from ..services.privacy_masking_projection import is_privacy_masking_source
 
 PromptMessage = dict[str, Any]
@@ -33,7 +35,9 @@ _CACHED_GENERATION_METADATA_KEYS = frozenset(
         "context_snapshot",
         "context_manifest",
         "conversation_state",
+        # edition:personal begin free-team
         "free_team_route",
+        # edition:personal end free-team
         "generation_metrics",
         "model_transcript",
         "token_usage",
@@ -151,6 +155,10 @@ def reset_turn_generation_metadata(llm_client: Any) -> None:
         "_last_turn_tool_rounds_exhausted": False,
         "_last_turn_tool_loop_failed": False,
         "_last_usage_records": [],
+        "_agent_run_usage": {},
+        "_request_usage_records": [],
+        "_request_usage_unknown": False,
+        "_request_usage_sequence": 0,
         "_last_generation_metadata": {},
         "_last_usage": {},
         "_last_generation_metrics": None,
@@ -273,9 +281,7 @@ class ChatTurnPersistence:
             return None
 
         try:
-            from ..services.character_service import get_character_for_prompt
-
-            character = await get_character_for_prompt(raw_name)
+            character = await persona().fetch_record_async(raw_name)
         except Exception:
             character = None
         canonical_name = str((character or {}).get("slug") or raw_name).strip()
@@ -426,14 +432,36 @@ class ChatTurnPersistence:
         safe_content = sanitize_assistant_display_text(content)
         if not safe_content:
             return None
+        if message_id:
+            # edition:personal begin media
+            try:
+                from ..services.generated_media_service import (
+                    get_succeeded_media_tags_for_message,
+                    merge_generated_image_tags,
+                )
+
+                early_tags = await get_succeeded_media_tags_for_message(
+                    str(session_id),
+                    str(message_id),
+                )
+                if early_tags:
+                    safe_content = merge_generated_image_tags(safe_content, early_tags)
+            except Exception:
+                pass
+            # edition:personal end media
+            pass
         message_identity = {"message_id": message_id} if message_id else {}
         normalized_metadata = metadata or {}
-        muse_chat_turn = (
+        # A provider that replays one Human message needs an idempotent save.
+        idempotent_identity = False
+        # edition:personal begin personal-ai
+        idempotent_identity = (
             str(normalized_metadata.get("provider") or "").strip().lower()
             == "muse-remote"
             and str(normalized_metadata.get("model") or "").strip().lower()
             == "muse-chat"
         )
+        # edition:personal end personal-ai
 
         def matches_existing(message: Any) -> bool:
             return bool(
@@ -443,17 +471,17 @@ class ChatTurnPersistence:
                 and str(getattr(message, "content", "")) == safe_content
             )
 
-        # Muse uses the persisted Human message as its stable idempotency
-        # anchor. A retry can therefore reach this save point after an earlier
-        # attempt committed the identical assistant row. Adopt that row rather
-        # than surfacing the primary-key conflict as a missing Chat reply.
-        # Other providers retain the existing insert behavior.
-        if muse_chat_turn and message_id:
+        # Such a provider uses the persisted Human message as its stable
+        # idempotency anchor. A retry can therefore reach this save point after
+        # an earlier attempt committed the identical assistant row. Adopt that
+        # row rather than surfacing the primary-key conflict as a missing Chat
+        # reply. Other providers retain the existing insert behavior.
+        if idempotent_identity and message_id:
             existing = await self.load_message(str(message_id))
             if existing is not None:
                 if matches_existing(existing):
                     return existing
-                raise ValueError("Muse Chat assistant message identity conflict")
+                raise ValueError("Chat assistant message identity conflict")
 
         try:
             return await self.memory_manager.add_message_to_session(
@@ -468,13 +496,13 @@ class ChatTurnPersistence:
                 **message_identity,
             )
         except Exception as error:
-            if not (muse_chat_turn and message_id):
+            if not (idempotent_identity and message_id):
                 raise
             from sqlalchemy.exc import IntegrityError
 
             if not isinstance(error, IntegrityError):
                 raise
-            # A concurrent identical Muse save may win after the preflight
+            # A concurrent identical save may win after the preflight
             # read. ConversationRepository rolls back its failed transaction;
             # reload through the normal persistence seam before deciding.
             existing = await self.load_message(str(message_id))
@@ -567,6 +595,9 @@ class ChatTurnPersistence:
                         content,
                         attachment_context,
                     )
+                content = speaker_label(
+                    persisted_session, msg.role, getattr(msg, "sender_display_name", None)
+                ) + content
             prompt_message: PromptMessage = {"role": msg.role, "content": content}
             model_transcript = metadata.get("model_transcript") if isinstance(metadata, dict) else None
             if msg.role == "assistant" and isinstance(model_transcript, list) and model_transcript:

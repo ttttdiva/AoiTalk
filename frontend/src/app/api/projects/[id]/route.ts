@@ -1,3 +1,4 @@
+import { parseProjectMetadata, visibleProjectMetadata, mergeOrdinaryProjectMetadata } from "@/lib/server/project-metadata";
 import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/db";
 import { projects } from "@/db/schema";
@@ -37,13 +38,6 @@ function toSnake(row: Record<string, unknown>): Record<string, unknown> {
   return out;
 }
 
-function parseProjectMetadata(value: unknown): Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return {};
-  }
-  return { ...(value as Record<string, unknown>) };
-}
-
 function normalizeAliases(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
   return [...new Set(value
@@ -52,9 +46,9 @@ function normalizeAliases(value: unknown): string[] {
     .filter(Boolean))];
 }
 
-function serializeProject(row: Record<string, unknown>): Record<string, unknown> {
+function serializeProject(row: Record<string, unknown>, userId: string): Record<string, unknown> {
   const result = toSnake(row);
-  const metadata = parseProjectMetadata(result.metadata);
+  const metadata = visibleProjectMetadata(result.metadata, row.ownerId, userId);
   result.metadata = metadata;
   result.aliases = normalizeAliases(metadata.aliases);
   result.color = typeof metadata.color === "string" ? metadata.color : null;
@@ -100,7 +94,7 @@ export async function GET(
   }
 
   return NextResponse.json(
-    serializeProject(result.project as unknown as Record<string, unknown>)
+    serializeProject(result.project as unknown as Record<string, unknown>, user.id)
   );
 }
 
@@ -201,10 +195,7 @@ export async function PATCH(
       color !== undefined ||
       metadata !== undefined
     ) {
-      const mergedMetadata = {
-        ...parseProjectMetadata(current.projectMetadata),
-        ...parseProjectMetadata(metadata),
-      };
+      const mergedMetadata = mergeOrdinaryProjectMetadata(current.projectMetadata, metadata);
       if (aliases !== undefined) {
         mergedMetadata.aliases = normalizeAliases(aliases);
       }
@@ -257,7 +248,7 @@ export async function PATCH(
   }
 
   return NextResponse.json(
-    serializeProject(updated as unknown as Record<string, unknown>)
+    serializeProject(updated as unknown as Record<string, unknown>, user.id)
   );
 }
 

@@ -9,10 +9,13 @@ import re
 import time
 from typing import Any, Literal, Mapping, Optional
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, Depends, Query, Request
-from fastapi.responses import JSONResponse
+from src.api.operations import Operations, Depends, Query
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -24,6 +27,7 @@ from ..config_errors import (
     character_lookup_http_detail,
     character_lookup_http_status,
 )
+from ..persona_slot import current as persona
 from ..llm.context_snapshot import (
     enrich_persisted_context_snapshot,
     validate_context_manifest_metadata,
@@ -34,12 +38,7 @@ from ..services.conversation_agent_service import (
     ConversationAgentError,
     ConversationAgentService,
 )
-from ..services.agent_root_lifecycle import (
-    AgentRootLifecycleError,
-    project_private_root_metadata,
-)
 from ..services.conversation_status import project_conversation_statuses
-from ..services.conversation_delegation_map import DelegationMapResponse
 from .http_cache import etag_json_response, make_weak_etag_from_payload
 from .memory_selection_models import MemorySelectionResponse
 
@@ -59,6 +58,42 @@ def _history_completion_iso(value: Any) -> str | None:
             stamp = stamp.astimezone(timezone.utc)
         return stamp.isoformat().replace("+00:00", "Z")
     return str(value)
+
+
+async def _title_privacy_scope_for_session(
+    session: Any,
+) -> tuple[Optional[dict], Optional[dict]]:
+    """Resolve session context and project metadata for one title generation.
+
+    A conversation with project_id keeps that project's metadata. Lookup failure
+    is marked so the auxiliary route stays off, without erasing an inherited
+    project policy into an implicit direct mode.
+    """
+
+    from ..llm import aux_text
+    from ..services.outbound_privacy_service import get_privacy_policy_context
+
+    inherited = get_privacy_policy_context()
+    session_ctx = getattr(session, "context", None)
+    session_context = dict(session_ctx) if isinstance(session_ctx, Mapping) else None
+    project_metadata = (
+        dict(inherited.project_metadata)
+        if isinstance(inherited.project_metadata, Mapping)
+        else None
+    )
+    if getattr(session, "project_id", None) not in (None, ""):
+        try:
+            loaded, ok = await aux_text.resolve_session_project_metadata(session)
+        except Exception:
+            logger.debug("Title route project privacy lookup failed", exc_info=True)
+            loaded, ok = None, False
+        if not ok:
+            blocked = dict(project_metadata or {})
+            blocked[aux_text.UNRESOLVED_KEY] = True
+            project_metadata = blocked
+        else:
+            project_metadata = dict(loaded or {})
+    return session_context, project_metadata
 
 
 def _request_correlation_ids(request: Request | None) -> tuple[str | None, str | None]:
@@ -102,17 +137,12 @@ async def _load_character_for_conversation(
     character_name: str,
     request: Request | None,
 ):
-    """Load a character while preserving not-found vs. DB failure semantics."""
-
-    from ..services.character_service import (
-        CharacterNotFoundError as ServiceCharacterNotFoundError,
-        get_character_for_prompt,
-    )
+    """Load the persona record while preserving not-found vs. DB failure semantics."""
 
     request_id, trace_id = _request_correlation_ids(request)
     try:
-        return await get_character_for_prompt(character_name)
-    except (ServiceCharacterNotFoundError, CharacterNotFoundError):
+        return await persona().fetch_record_async(character_name)
+    except CharacterNotFoundError:
         return None
     except CharacterLookupError:
         raise
@@ -145,6 +175,11 @@ def _parse_since_param(value: Optional[str]) -> Optional[datetime]:
         raise HTTPException(status_code=400, detail="Invalid since") from exc
 
 
+async def _start_persona_conversation(user_id: str, session_id: Any) -> None:
+    """Persona setup shared by every creation route (POST and the client-UUID PUT)."""
+    await persona().start_conversation(user_id, session_id)
+
+
 def _initial_character_greeting(char_data: dict | None) -> str | None:
     try:
         if char_data:
@@ -165,6 +200,7 @@ class CreateSessionMainRoute(BaseModel):
     provider: Optional[str] = None
     model: Optional[str] = None
     effort: Optional[str] = None
+    billing: Optional[str] = None
 
 
 class InitialUserMessageRequest(BaseModel):
@@ -179,14 +215,16 @@ class InitialUserMessageRequest(BaseModel):
 class CreateSessionRequest(BaseModel):
     """Request model for creating a new session"""
 
-    character_name: str
+    character_name: Optional[str] = None
     project_id: Optional[str] = None
     app_id: Optional[str] = None
     app_target_id: Optional[str] = None
-    # Optional canonical Operations Agent.  Character-only sessions keep the
-    # legacy ``None`` value and are handled exactly as before.
+    # Optional canonical Agent; omitted values bind the owner's default Chat Agent.
     agent_id: Optional[str] = None
     initial_message: Optional[InitialUserMessageRequest] = None
+    # Clients that create the session only when the first message is sent
+    # pass False so no character greeting is inserted before that message.
+    initial_greeting: bool = True
     main_route: Optional[CreateSessionMainRoute] = None
     # Automation/worker conversation: its executed route never becomes the user's last-used route.
     background_worker: bool = False
@@ -291,10 +329,7 @@ class ConversationSessionAgentProjection(BaseModel):
     participants: list[dict[str, Any]] = Field(default_factory=list)
     rp_settings: dict[str, Any] = Field(default_factory=dict)
     is_unread: Optional[bool] = None
-    private_agent_root: Optional[bool] = None
     purpose: Optional[str] = None
-    readonly_binding: Optional[bool] = None
-    private_agent_root_metadata: Optional[dict[str, Any]] = None
 
 
 ConversationHistoryStatus = Literal["idle", "ready", "needs_attention", "working"]
@@ -303,6 +338,8 @@ ConversationHistoryStatus = Literal["idle", "ready", "needs_attention", "working
 class ConversationHistorySessionProjection(ConversationSessionAgentProjection):
     """Session row returned by the shared history list endpoint."""
 
+    snippet: str = Field(default_factory=str)
+    unavailable: bool = Field(default_factory=bool)
     history_status: ConversationHistoryStatus = "idle"
     history_completed_at: Optional[str] = None
 
@@ -315,6 +352,8 @@ class ConversationHistoryListResponse(BaseModel):
     total: int
     limit: int
     offset: int
+    has_more: bool = False
+    next_offset: Optional[int] = None
 
 
 class ConversationHistoryStatusRequest(BaseModel):
@@ -335,21 +374,13 @@ class ConversationHistoryStatusResponse(BaseModel):
     statuses: list[ConversationHistoryStatusItem]
 
 
-class ConversationAgentBindingLegacyProjection(BaseModel):
-    """Historical Team/Profile pins for a conversation binding."""
-
-    agent_team_id: str | None = None
-    execution_profile_id: str | None = None
-    allowed_subagent_ids: list[str] | None = None
-
-
 class ConversationAgentBindingProjection(BaseModel):
     id: str
     session_id: str
-    agent_id: str
-    agent_revision_id: str
+    agent_id: Optional[str] = None
+    agent_revision_id: Optional[str] = None
     revision_version: int
-    legacy: ConversationAgentBindingLegacyProjection | None = None
+    display_name: Optional[str] = None
     snapshot_hash: Optional[str] = None
     created_at: Optional[str] = None
 
@@ -378,10 +409,7 @@ class AgentConversationSessionProjection(BaseModel):
     parent_session_id: Optional[str] = None
     forked_from_message_id: Optional[str] = None
     is_group_chat: bool = False
-    private_agent_root: Optional[bool] = None
     purpose: Optional[str] = None
-    readonly_binding: Optional[bool] = None
-    private_agent_root_metadata: Optional[dict[str, Any]] = None
 
 
 class ConversationAgentBindingResponse(BaseModel):
@@ -394,6 +422,7 @@ class ConversationAgentBindingResponse(BaseModel):
 class ConversationAgentSafeDTO(BaseModel):
     id: str
     display_name: str
+    is_default_chat_agent: bool = False
     slug: Optional[str] = None
     state: str
     latest_revision_id: str
@@ -415,13 +444,6 @@ class AgentConversationsResponse(BaseModel):
     offset: int
 
 
-class UpdateRpSettingsRequest(BaseModel):
-    """Request model for updating RP steering settings"""
-
-    creativity: Optional[float] = None
-    detail: Optional[float] = None
-    tempo: Optional[float] = None
-    emotion: Optional[float] = None
 
 
 class ConversationSearchResult(BaseModel):
@@ -1036,7 +1058,9 @@ def create_conversation_router(
     get_title_config=None,
     chat_admission_dependency=None,
     remember_background_worker_session=None,
-) -> APIRouter:
+    ws_manager=None,
+    on_session_closed=None,
+) -> Operations:
     """Create conversation history router
 
     Args:
@@ -1047,7 +1071,7 @@ def create_conversation_router(
     Returns:
         APIRouter with conversation endpoints
     """
-    router = APIRouter(prefix="/api/conversations", tags=["conversations"])
+    router = Operations(prefix="/api/conversations", tags=["conversations"])
     require_conversation_write_admission = chat_admission_dependency or require_auth
 
     # Import repository
@@ -1057,6 +1081,13 @@ def create_conversation_router(
             ConversationRepository,
             ConversationSessionCreateConflict,
             ConversationWriteAuthorizationError,
+            can_delete_message,
+            chat_mode_condition,
+            chat_surface_condition,
+            exclude_work_chats,
+            project_session_dict_for_viewer,
+            viewer_last_read_at,
+            viewer_pin_state,
         )
 
         REPO_AVAILABLE = True
@@ -1088,9 +1119,10 @@ def create_conversation_router(
         *,
         status: ConversationHistoryStatus = "idle",
         history_completed_at: Optional[str] = None,
+        viewer_user_id: Optional[str] = None,
     ) -> dict:
         """Serialize a session with the sidebar-specific unread projection."""
-        payload = _session_to_api_dict(session)
+        payload = _session_to_api_dict(session, viewer_user_id=viewer_user_id)
         # Keep this legacy marker aligned with the cross-surface projection.
         # ``last_activity`` also moves for user/title edits, so it cannot be
         # used as an unread assistant-result fence.
@@ -1101,23 +1133,39 @@ def create_conversation_router(
         payload["history_completed_at"] = history_completed_at
         return payload
 
-    async def _session_list_payload(sessions) -> list[dict]:
-        """Decorate a visible page with one batch status projection."""
+    async def _session_list_payload(
+        repo,
+        sessions,
+        *,
+        viewer_user_id: Optional[str] = None,
+    ) -> list[dict]:
+        """Project status and previews only after filtering the page for access."""
+        from ..security.field_crypto import FieldCryptoError
 
+        if not sessions:
+            return []
+        latest = await repo.last_visible_messages([session.id for session in sessions])
         session_ids = [str(getattr(session, "id", "")) for session in sessions]
         last_read_at = {
-            str(getattr(session, "id", "")): getattr(session, "last_read_at", None)
+            str(getattr(session, "id", "")): viewer_last_read_at(
+                session, viewer_user_id
+            )
             for session in sessions
         }
         statuses = await project_conversation_statuses(
             session_ids,
             last_read_at_by_session=last_read_at,
         )
+        unread_counts = await repo.count_unread_messages_for_sessions(
+            [session.id for session in sessions],
+            viewer_user_id=viewer_user_id,
+            last_read_at_by_session=last_read_at,
+        )
         payload: list[dict] = []
         for session in sessions:
             projection = statuses.get(str(getattr(session, "id", "")))
-            payload.append(
-                _session_to_list_dict(
+            try:
+                row = _session_to_list_dict(
                     session,
                     status=projection.status if projection is not None else "idle",
                     history_completed_at=(
@@ -1125,23 +1173,96 @@ def create_conversation_router(
                         if projection is not None
                         else None
                     ),
+                    viewer_user_id=viewer_user_id,
                 )
-            )
+                row["unread_count"] = int(unread_counts.get(session.id, 0))
+                message = latest.get(session.id)
+                row["snippet"] = _conversation_search_snippet(message.content, "") if message else ""
+            except (FieldCryptoError, UnicodeDecodeError):
+                # The session summary and the final message are separately encrypted.
+                is_pinned, _, _ = viewer_pin_state(session, viewer_user_id)
+                row = {
+                    "id": str(session.id),
+                    "user_id": session.user_id,
+                    "character_name": session.character_name,
+                    "title": "この会話は開けません",
+                    "unavailable": True,
+                    "session_start": _history_completion_iso(session.session_start),
+                    "last_activity": _history_completion_iso(session.last_activity),
+                    "is_pinned": is_pinned,
+                    "unread_count": int(unread_counts.get(session.id, 0)),
+                    "project_id": str(session.project_id) if session.project_id else None,
+                }
+            payload.append(row)
+        if viewer_user_id:
+            # Stable sort keeps SQL recency ordering inside each pin group
+            # while reflecting per-participant pins.
+            payload.sort(key=lambda item: not bool(item.get("is_pinned")))
         return payload
 
-    def _session_to_api_dict(session) -> dict:
+    def _session_to_api_dict(
+        session,
+        *,
+        viewer_user_id: Optional[str] = None,
+    ) -> dict:
         """Serialize ordinary session data plus the durable root projection."""
 
-        return project_private_root_metadata(
-            session.to_dict(),
-            getattr(session, "_private_agent_root_metadata", None),
-        )
+        payload = session.to_dict()
+        if viewer_user_id:
+            project_session_dict_for_viewer(payload, session, viewer_user_id)
+        return payload
 
-    def _messages_with_branch_info(messages, branch_info: dict) -> list[dict]:
+    def _message_to_api_dict(
+        message,
+        *,
+        session_obj=None,
+        user_info: Optional[dict] = None,
+    ) -> dict:
+        message_dict = message.to_dict()
+        if session_obj is not None and user_info is not None:
+            message_dict["can_delete"] = can_delete_message(
+                session_obj, message, user_info
+            )
+        return message_dict
+
+    async def _broadcast_to_session_readers(repo, session_obj, event: dict) -> None:
+        if ws_manager is None:
+            return
+        recipient_ids: set[str] = set()
+        owner_id = str(getattr(session_obj, "user_id", "") or "").strip()
+        if owner_id:
+            recipient_ids.add(owner_id)
+        try:
+            participants = await repo.get_session_participants(str(session_obj.id))
+            for participant in participants or []:
+                if (
+                    getattr(participant, "participant_type", None) == "user"
+                    and getattr(participant, "status", None) == "joined"
+                ):
+                    pid = str(getattr(participant, "participant_id", "") or "").strip()
+                    if pid:
+                        recipient_ids.add(pid)
+        except Exception:
+            logger.debug("Failed to load participants for broadcast", exc_info=True)
+        for uid in recipient_ids:
+            try:
+                await ws_manager.broadcast(event, user_id=uid)
+            except Exception:
+                logger.debug("Failed to broadcast event to user %s", uid, exc_info=True)
+
+    def _messages_with_branch_info(
+        messages,
+        branch_info: dict,
+        *,
+        session_obj=None,
+        user_info: Optional[dict] = None,
+    ) -> list[dict]:
         """Serialize messages with the branch projection shared by chat clients."""
         payload = []
         for message in messages:
-            message_dict = message.to_dict()
+            message_dict = _message_to_api_dict(
+                message, session_obj=session_obj, user_info=user_info
+            )
             sync_fingerprint = getattr(message, "_sync_fingerprint", None)
             if isinstance(sync_fingerprint, str):
                 message_dict["_sync_fingerprint"] = sync_fingerprint
@@ -1337,6 +1458,7 @@ def create_conversation_router(
             permission=permission,
         )
 
+    # edition:personal begin personal-ai
     async def _recover_grok_bot_replies(session, user_info: dict, repo) -> None:
         """Grok Bot Chatの遅延返信を、所有者本人の履歴取得時だけ照合・保存する。
 
@@ -1368,7 +1490,9 @@ def create_conversation_router(
             logger.warning(
                 "Grok Bot Chat history recovery skipped: %s", type(exc).__name__
             )
+    # edition:personal end personal-ai
 
+    # edition:personal begin personal-ai
     async def _recover_muse_chat_replies(session, user_info: dict, repo) -> None:
         """Muse Chatの遅延返信を、所有者本人の履歴取得時だけ読み取り専用で保存する。
 
@@ -1397,6 +1521,7 @@ def create_conversation_router(
             logger.warning(
                 "Muse Chat history recovery skipped: %s", type(exc).__name__
             )
+    # edition:personal end personal-ai
 
     @router.get(
         "/search",
@@ -1407,6 +1532,10 @@ def create_conversation_router(
         q: str = "",
         project_id: Optional[str] = None,
         limit: int = Query(default=50, ge=1, le=50),
+        mode: Optional[Literal["agent", "character"]] = Query(
+            default=None,
+            description="一覧と同じチャットのモードで検索対象の会話を絞る。未指定は全件。",
+        ),
         _: None = Depends(require_auth),
         request: Request = None,
     ):
@@ -1427,6 +1556,7 @@ def create_conversation_router(
         user_info = await _get_current_conversation_user(request)
         visible_user_ids = await _get_visible_conversation_user_ids(request)
         from sqlalchemy import and_, desc, func, or_, select
+        from sqlalchemy.orm import selectinload
 
         from ..memory.database import get_database_manager
         from ..memory.models import ConversationMessage, ConversationParticipant, ConversationSession
@@ -1454,7 +1584,12 @@ def create_conversation_router(
                 # search includes those sessions; deletion, ownership and the
                 # Project ACL still determine whether they are readable.
                 ConversationSession.deleted_at.is_(None),
+                ConversationSession.context["job_work_session"].as_string().is_(None),
+                chat_surface_condition(),
             ]
+            mode_condition = chat_mode_condition(mode)
+            if mode_condition is not None:
+                session_conditions.append(mode_condition)
 
             if project_id:
                 try:
@@ -1508,6 +1643,7 @@ def create_conversation_router(
             while len(results) < limit:
                 message_query = (
                     select(ConversationSession, ConversationMessage)
+                    .options(selectinload(ConversationSession.participants))
                     .join(
                         ConversationMessage,
                         ConversationMessage.session_id == ConversationSession.id,
@@ -1612,8 +1748,10 @@ def create_conversation_router(
                 )
                 session_cursor: tuple[datetime, object] | None = None
                 while len(results) < limit:
-                    session_query = select(ConversationSession).where(
-                        and_(
+                    session_query = (
+                        select(ConversationSession)
+                        .options(selectinload(ConversationSession.participants))
+                        .where(
                             *session_conditions,
                             or_(
                                 func.lower(
@@ -1681,11 +1819,21 @@ def create_conversation_router(
             # search queries and do not implement the lifecycle tables; they
             # leave the additive status fields absent rather than weakening
             # the strict canonical projection.
+            viewer_user_id = str(user_info.get("id") or "")
+            for result in results:
+                session_obj = status_sessions.get(str(result.get("session_id") or ""))
+                if session_obj is None:
+                    continue
+                is_pinned, pinned_at, _ = viewer_pin_state(session_obj, viewer_user_id)
+                result["is_pinned"] = is_pinned
+                result["pinned_at"] = (
+                    _history_completion_iso(pinned_at) if pinned_at is not None else None
+                )
             if status_sessions and isinstance(db_session, AsyncSession):
                 status_projections = await project_conversation_statuses(
                     list(status_sessions),
                     last_read_at_by_session={
-                        session_id: getattr(session, "last_read_at", None)
+                        session_id: viewer_last_read_at(session, viewer_user_id)
                         for session_id, session in status_sessions.items()
                     },
                     db_session=db_session,
@@ -1708,12 +1856,21 @@ def create_conversation_router(
         offset: int = 0,
         project_id: Optional[str] = None,
         app_id: Optional[str] = None,
+        mode: Optional[Literal["agent", "character"]] = Query(
+            default=None,
+            description=(
+                f"チャットのモード。character は{persona().noun}との会話、"
+                "agent はそれ以外。未指定は全件（従来どおり）。"
+            ),
+        ),
         _: None = Depends(require_auth),
         request: Request = None,
     ):
         """Get list of conversation sessions for current user"""
         if not REPO_AVAILABLE:
             raise HTTPException(status_code=503, detail="Database not available")
+        if limit <= 0 or offset < 0:
+            raise HTTPException(status_code=422, detail="Invalid pagination")
 
         try:
             user_info = await _get_current_conversation_user(request)
@@ -1742,7 +1899,13 @@ def create_conversation_router(
                 offset=offset,
                 project_id=filter_project_id,
                 app_id=normalized_app_id,
+                exclude_work_sessions=True,
+                **({"chat_mode": mode} if mode is not None else {}),
             )
+            # Project ACL filtering can discard every row in a raw page.
+            # Advance by the raw row count so clients can reach later pages.
+            raw_count = len(sessions)
+            has_more = raw_count == limit
             readable_sessions = []
             for session in sessions:
                 try:
@@ -1755,12 +1918,17 @@ def create_conversation_router(
             sessions = readable_sessions
             total = len(sessions)
 
+            viewer_user_id = str(user_info.get("id") or "")
             payload = {
                 "success": True,
-                "conversations": await _session_list_payload(sessions),
+                "conversations": await _session_list_payload(
+                    repo, sessions, viewer_user_id=viewer_user_id
+                ),
                 "total": total,
                 "limit": limit,
                 "offset": offset,
+                "has_more": has_more,
+                "next_offset": offset + raw_count if has_more else None,
             }
             # ETag/304: 本文から弱い ETag を算出し、If-None-Match 一致なら 304。
             # ユーザー固有データのため private, no-cache を付与して分離する。
@@ -1768,8 +1936,8 @@ def create_conversation_router(
         except HTTPException:
             raise
         except Exception as e:
-            logger.error(f"Failed to list sessions: {e}")
-            raise HTTPException(status_code=500, detail=str(e))
+            logger.error("Failed to list sessions: %s", type(e).__name__)
+            raise HTTPException(status_code=500, detail="会話の一覧を読み込めませんでした") from e
 
     @router.get("/by-project/{project_id}")
     async def get_project_conversations(
@@ -1796,16 +1964,19 @@ def create_conversation_router(
             sessions = [
                 session
                 for session in await repo.get_sessions_by_project(
-                    project_id=project_id, limit=limit, offset=offset
+                    project_id=project_id, limit=limit, offset=offset, exclude_work_sessions=True
                 )
                 if _session_is_visible(session, visible_user_ids)
             ]
             total = len(sessions)
 
+            viewer_user_id = str(user_info.get("id") or "")
             return JSONResponse(
                 {
                     "success": True,
-                    "conversations": await _session_list_payload(sessions),
+                    "conversations": await _session_list_payload(
+                        repo, sessions, viewer_user_id=viewer_user_id
+                    ),
                     "total": total,
                     "limit": limit,
                     "offset": offset,
@@ -1815,8 +1986,8 @@ def create_conversation_router(
         except HTTPException:
             raise
         except Exception as e:
-            logger.error(f"Failed to get project conversations: {e}")
-            raise HTTPException(status_code=500, detail=str(e))
+            logger.error("Failed to get project conversations: %s", type(e).__name__)
+            raise HTTPException(status_code=500, detail="会話の一覧を読み込めませんでした") from e
 
     async def _create_session(
         payload: CreateSessionRequest,
@@ -1826,8 +1997,22 @@ def create_conversation_router(
         """Create a new conversation session"""
         if not REPO_AVAILABLE:
             raise HTTPException(status_code=503, detail="Database not available")
+        if payload.main_route is not None:
+            from ..services.conversation_session_selection import validate_session_llm_settings
+            legacy_route_config = get_title_config() if callable(get_title_config) else None
+            try:
+                if legacy_route_config is None and payload.main_route.billing == "paid":
+                    # 設定を読めないときは、有料の経路を受け付けない。
+                    raise ValueError("従量課金の経路は、いまは指定できません。")
+                validate_session_llm_settings(
+                    {"main_route": payload.main_route.model_dump(exclude_unset=True)},
+                    context={}, config=legacy_route_config,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         started = time.monotonic()
+        qa_fixture = getattr(request, "headers", {}).get("X-AoiTalk-QA") == "1"
         phase = "request"
         outcome = "failed"
         persisted_session_id = "-"
@@ -1850,19 +2035,24 @@ def create_conversation_router(
             user_id = str(user_info.get("id") or "default_user")
 
             requested_character_name = str(payload.character_name or "").strip()
-            mark_phase("character_lookup")
-            char_data = await _load_character_for_conversation(
-                requested_character_name,
-                request,
-            )
-            if not char_data:
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"存在しないキャラクターです: {requested_character_name}",
+            char_data: dict[str, Any] = {}
+            if requested_character_name:
+                mark_phase("character_lookup")
+                char_data = await _load_character_for_conversation(
+                    requested_character_name,
+                    request,
                 )
-            character_name = str(
-                char_data.get("slug") or requested_character_name
-            ).strip()
+                if not char_data:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"存在しない{persona().noun}です: {requested_character_name}",
+                    )
+                character_name = str(
+                    char_data.get("slug") or requested_character_name
+                ).strip()
+            else:
+                # エージェントモードでは担当無し（空文字）の会話を許可する。
+                character_name = ""
 
             # Normalize project_id: convert invalid values to None
             normalized_project_id = payload.project_id
@@ -1908,19 +2098,21 @@ def create_conversation_router(
             )
 
             repo = ConversationRepository()
+            effective_agent_id = requested_agent_id
+            if effective_agent_id is None:
+                from ..services.agent_private_provisioning import AgentPrivateProvisioningService
+
+                provisioned = await AgentPrivateProvisioningService(
+                    config=_conversation_agent_service().config,
+                ).ensure_default_chat_agent(user_id)
+                effective_agent_id = str(provisioned["agent"]["id"])
 
             if client_session_id is not None:
-                # Resolve optional defaults before opening the aggregate write
-                # transaction. An account-settings read/backfill cannot leave
-                # a half-created conversation behind.
+                # Validate an explicitly selected route before the aggregate write.
                 from ..services.conversation_session_selection import (
+                    _has_explicit_session_route,
+                    _normalize_main_route_fragment,
                     merge_session_llm_settings,
-                )
-                from ..services.user_llm_preference_service import (
-                    get_user_last_used_main_route,
-                    has_explicit_last_used_route,
-                    normalize_last_used_main_route,
-                    read_last_used_main_route,
                 )
 
                 try:
@@ -1929,21 +2121,20 @@ def create_conversation_router(
                     raise HTTPException(
                         status_code=403, detail="An authenticated account is required",
                     ) from exc
-                client_route = normalize_last_used_main_route(
+                client_route = _normalize_main_route_fragment(
                     payload.main_route.model_dump() if payload.main_route else None
                 )
-                mark_phase("route_defaults")
-                route = client_route
-                if not has_explicit_last_used_route(route):
-                    route = read_last_used_main_route(user_info.get("settings"))
-                    if not has_explicit_last_used_route(route):
-                        route = await get_user_last_used_main_route(user_id)
                 context = (
-                    merge_session_llm_settings({}, {"main_route": route})
-                    if has_explicit_last_used_route(route) else {}
+                    merge_session_llm_settings({}, {"main_route": client_route})
+                    if _has_explicit_session_route(client_route) else {}
                 )
+                if not requested_agent_id:
+                    from ..services.conversation_agent_service import IMPLICIT_DEFAULT_CHAT_AGENT_CONTEXT_KEY
+                    context[IMPLICIT_DEFAULT_CHAT_AGENT_CONTEXT_KEY] = effective_agent_id
                 if payload.background_worker:
                     context = {**context, "background_worker": True}
+                if qa_fixture:
+                    context["qa_fixture"] = True
 
                 async def authorize_created_session(db_session, created):
                     current_project_id = getattr(created, "project_id", None)
@@ -1966,12 +2157,10 @@ def create_conversation_router(
                     )
 
                 async def initialize_created_agent(db_session, created):
-                    if not requested_agent_id:
-                        return
                     await _conversation_agent_service().pin_turn_binding(
                         db_session=db_session,
                         session_id=created.id,
-                        agent_id=requested_agent_id,
+                        agent_id=effective_agent_id,
                         actor_user_id=user_id,
                         actor_role=user_info.get("role"),
                     )
@@ -1996,6 +2185,10 @@ def create_conversation_router(
                             else None
                         ),
                         "main_route": client_route,
+                        **(
+                            {"initial_greeting": False}
+                            if not payload.initial_greeting else {}
+                        ),
                     },
                     "display_name": str(
                         user_info.get("display_name")
@@ -2005,7 +2198,10 @@ def create_conversation_router(
                     "app_id": normalized_app_id,
                     "app_target_id": normalized_app_target_id,
                     "context": context,
-                    "first_message": _initial_character_greeting(char_data),
+                    "first_message": (
+                        _initial_character_greeting(char_data)
+                        if payload.initial_greeting else None
+                    ),
                     "initial_message": (
                         payload.initial_message.model_dump()
                         if payload.initial_message is not None
@@ -2016,19 +2212,20 @@ def create_conversation_router(
                     ).strip(),
                     "authorize": authorize_created_session,
                 }
-                if requested_agent_id:
-                    client_create_kwargs.update(
-                        {
-                            "agent_id": requested_agent_id,
-                            "initialize_agent": initialize_created_agent,
-                        }
-                    )
+                client_create_kwargs.update(
+                    {
+                        "agent_id": effective_agent_id,
+                        "initialize_agent": initialize_created_agent,
+                    }
+                )
                 session, first_msg_content = await repo.create_client_session(
                     **client_create_kwargs
                 )
                 persisted_session_id = str(session.id)
                 if callable(remember_background_worker_session):
                     remember_background_worker_session(session.id, session.context)
+                if not payload.background_worker:
+                    await _start_persona_conversation(user_id, session.id)
                 mark_phase("response")
                 response = {"success": True, "session": _session_to_api_dict(session)}
                 if first_msg_content:
@@ -2072,19 +2269,22 @@ def create_conversation_router(
                 "app_target_id": normalized_app_target_id,
                 "development_status": "working" if normalized_app_id else None,
             }
-            if requested_agent_id:
+            if effective_agent_id:
                 async def initialize_standard_agent(db_session, created):
+                    if not requested_agent_id:
+                        from ..services.conversation_agent_service import mark_implicit_default_chat_agent
+                        mark_implicit_default_chat_agent(created, effective_agent_id)
                     await _conversation_agent_service().pin_turn_binding(
                         db_session=db_session,
                         session_id=created.id,
-                        agent_id=requested_agent_id,
+                        agent_id=effective_agent_id,
                         actor_user_id=user_id,
                         actor_role=user_info.get("role"),
                     )
 
                 create_session_kwargs.update(
                     {
-                        "agent_id": requested_agent_id,
+                        "agent_id": effective_agent_id,
                         "owner_participant": {
                             "participant_id": user_id,
                             "display_name": str(
@@ -2096,13 +2296,13 @@ def create_conversation_router(
                             "status": "joined",
                         },
                         "initialize_agent": initialize_standard_agent,
-                        "deactivate_previous": True,
+                        "deactivate_previous": bool(requested_agent_id),
                     }
                 )
             session = await repo.create_session(**create_session_kwargs)
             persisted_session_id = str(session.id)
             mark_phase("owner_participant")
-            if not requested_agent_id:
+            if not effective_agent_id:
                 await repo.ensure_participant(
                     str(session.id),
                     "user",
@@ -2133,6 +2333,7 @@ def create_conversation_router(
                     session,
                     user_id,
                     client_main_route,
+                    config=get_title_config() if callable(get_title_config) else None,
                 )
             except SessionRouteStampError as stamp_exc:
                 raise HTTPException(
@@ -2140,24 +2341,30 @@ def create_conversation_router(
                     detail="Failed to persist displayed LLM route on new session",
                 ) from stamp_exc
 
-            if payload.background_worker:
+            if payload.background_worker or qa_fixture:
                 worker_context = {
                     **(session.context if isinstance(session.context, dict) else {}),
-                    "background_worker": True,
+                    **({"background_worker": True} if payload.background_worker else {}),
+                    **({"qa_fixture": True} if qa_fixture else {}),
                 }
                 if not await repo.update_session(
                     str(session.id), touch_activity=False, context=worker_context
                 ):
                     raise HTTPException(
                         status_code=500,
-                        detail="Failed to persist background_worker flag on new session",
+                        detail="Failed to persist session flags",
                     )
                 session.context = worker_context
             if callable(remember_background_worker_session):
                 remember_background_worker_session(session.id, session.context)
+            if not payload.background_worker:
+                await _start_persona_conversation(user_id, session.id)
 
             # first_message 挿入
-            first_msg_content = _initial_character_greeting(char_data)
+            first_msg_content = (
+                _initial_character_greeting(char_data)
+                if payload.initial_greeting else None
+            )
 
             if first_msg_content:
                 mark_phase("initial_greeting")
@@ -2264,27 +2471,12 @@ def create_conversation_router(
             )
             binding_payload = None
             if result.binding is not None:
-                legacy_team_id = getattr(result.binding, "agent_team_id", None)
-                legacy_profile_id = getattr(result.binding, "execution_profile_id", None)
-                legacy_subagents = list(
-                    getattr(result.binding, "allowed_subagent_ids", ()) or ()
-                )
-                legacy = (
-                    ConversationAgentBindingLegacyProjection(
-                        agent_team_id=legacy_team_id or None,
-                        execution_profile_id=legacy_profile_id or None,
-                        allowed_subagent_ids=legacy_subagents or None,
-                    )
-                    if legacy_team_id or legacy_profile_id or legacy_subagents
-                    else None
-                )
                 binding_payload = ConversationAgentBindingProjection(
                     id=str(result.binding.binding_id),
                     session_id=result.binding.session_id,
                     agent_id=result.binding.agent_id,
                     agent_revision_id=result.binding.agent_revision_id,
                     revision_version=result.binding.revision_version,
-                    legacy=legacy,
                     snapshot_hash=result.binding.snapshot_hash,
                     created_at=result.binding.created_at,
                 )
@@ -2318,7 +2510,7 @@ def create_conversation_router(
             visible_user_ids = await _get_visible_conversation_user_ids(request)
             repo = ConversationRepository()
             sessions = await repo.get_user_sessions(
-                visible_user_ids, include_inactive=False
+                visible_user_ids, include_inactive=False, exclude_work_sessions=True
             )
             if character_name:
                 sessions = [
@@ -2343,7 +2535,12 @@ def create_conversation_router(
                     {
                         "success": True,
                         "session": _session_to_api_dict(session),
-                        "messages": [m.to_dict() for m in messages],
+                        "messages": [
+                            _message_to_api_dict(
+                                m, session_obj=session, user_info=user_info
+                            )
+                            for m in messages
+                        ],
                     }
                 )
             else:
@@ -2422,6 +2619,7 @@ def create_conversation_router(
                                 [UUID(session_id) for session_id in normalized_ids]
                             ),
                             ConversationSession.deleted_at.is_(None),
+                            exclude_work_chats(),
                             or_(
                                 ConversationSession.user_id.in_(visible_user_ids),
                                 ConversationSession.id.in_(participant_session_ids),
@@ -2477,10 +2675,11 @@ def create_conversation_router(
                 )
             authorized_sessions.append(session)
 
+        viewer_user_id = str(user_info.get("id") or "")
         projections = await project_conversation_statuses(
             [str(session.id) for session in authorized_sessions],
             last_read_at_by_session={
-                str(session.id): getattr(session, "last_read_at", None)
+                str(session.id): viewer_last_read_at(session, viewer_user_id)
                 for session in authorized_sessions
             },
         )
@@ -2519,43 +2718,101 @@ def create_conversation_router(
                 raise HTTPException(status_code=403, detail="Access denied")
             user_info = await _get_current_conversation_user(request)
             await _require_session_project_permission(session, user_info)
+            viewer_user_id = str(user_info.get("id") or "")
+            payload = _session_to_api_dict(session, viewer_user_id=viewer_user_id)
+            session_key = str(getattr(session, "id", session_id))
+            statuses = await project_conversation_statuses(
+                [session_key],
+                last_read_at_by_session={
+                    session_key: viewer_last_read_at(session, viewer_user_id)
+                },
+            )
+            projection = statuses.get(session_key)
+            status = projection.status if projection is not None else "idle"
+            payload["history_status"] = status
+            payload["history_completed_at"] = (
+                _history_completion_iso(projection.history_completed_at)
+                if projection is not None
+                else None
+            )
+            payload["is_unread"] = status == "ready"
+            unread_counts = await repo.count_unread_messages_for_sessions(
+                [session_key],
+                viewer_user_id=viewer_user_id,
+                last_read_at_by_session={
+                    session_key: viewer_last_read_at(session, viewer_user_id)
+                },
+            )
+            payload["unread_count"] = int(unread_counts.get(session.id, 0))
 
-            return JSONResponse({"success": True, "session": _session_to_api_dict(session)})
+            return JSONResponse({"success": True, "session": payload})
         except HTTPException:
             raise
         except Exception as e:
             logger.error(f"Failed to get session: {e}")
             raise HTTPException(status_code=500, detail=str(e))
 
-    @router.get("/{session_id}/delegation-map", response_model=DelegationMapResponse)
-    async def get_conversation_delegation_map(
-        session_id: UUID, _: None = Depends(require_auth), request: Request = None,
-    ):
-        """Read the bounded delegation lineage for one visible conversation."""
-        from sqlalchemy import select
-        from ..memory.database import get_database_manager
-        from ..memory.models import ConversationParticipant, ConversationSession
-        from ..services.conversation_delegation_map import project_delegation_map
 
+    @router.get("/{session_id}/related-tasks")
+    async def conversation_tasks(
+        session_id: str, _: None = Depends(require_auth), request: Request = None
+    ):
+        from sqlalchemy import or_, select
+
+        from ..memory.database import get_database_manager
+        from ..memory.models import ConversationParticipant, ConversationSession, KanbanCard, Project, Task, TaskReference
+        from ..memory.models.tasks import task_audit_iso
+        from ..memory.project_repository import ProjectRepository
+
+        user = await _get_current_conversation_user(request)
+        try:
+            actor = UUID(str(user.get("id")))
+            identity = UUID(session_id)
+        except ValueError:
+            raise HTTPException(status_code=404, detail="Conversation not found") from None
         db = await get_database_manager().get_session()
         try:
-            session = await db.scalar(select(ConversationSession).where(
-                ConversationSession.id == session_id, ConversationSession.deleted_at.is_(None)))
-            if session is None:
-                raise HTTPException(status_code=404, detail="Session not found")
-            user_info = await _get_current_conversation_user(request)
-            visible_ids = await _get_visible_conversation_user_ids(request)
-            if str(session.user_id) not in visible_ids:
-                participant = await db.scalar(select(ConversationParticipant.id).where(
-                    ConversationParticipant.session_id == session.id,
-                    ConversationParticipant.participant_type == "user",
-                    ConversationParticipant.participant_id.in_(visible_ids),
-                    ConversationParticipant.status == "joined").limit(1))
-                if participant is None:
-                    raise HTTPException(status_code=403, detail="Access denied")
-            await _require_project_permission(session.project_id, user_info,
-                                              permission="read", db_session=db)
-            return await project_delegation_map(db, session, user_info.get("id"))
+            joined = select(ConversationParticipant.session_id).where(
+                ConversationParticipant.session_id == identity,
+                ConversationParticipant.participant_type == "user",
+                ConversationParticipant.participant_id == str(actor),
+                ConversationParticipant.status == "joined",
+            )
+            visible = select(ConversationSession.project_id).where(
+                ConversationSession.id == identity,
+                ConversationSession.deleted_at.is_(None),
+                or_(ConversationSession.user_id == str(actor), ConversationSession.id.in_(joined)),
+            )
+            owner = (await db.execute(visible)).one_or_none()
+            if owner is None:
+                raise HTTPException(status_code=404, detail="Conversation not found")
+            await _require_project_permission(owner[0], user, permission="read", db_session=db)
+            allowed = await ProjectRepository.get_participating_project_ids(db, actor)
+            if not allowed:
+                return JSONResponse({"tasks": []}, headers={"Cache-Control": "private, no-store"})
+            references = select(TaskReference.task_id).where(
+                TaskReference.reference_type.in_(("conversation_session", "conversation_message")),
+                TaskReference.target_id == str(identity),
+            )
+            delegated = select(KanbanCard.task_id).where(
+                KanbanCard.folded_into.is_(None), KanbanCard.conversation_id == identity, KanbanCard.owner_id == actor, KanbanCard.task_id.is_not(None))
+            # Each Task appears at most once even if several messages and cards refer to it.
+            rows = (await db.execute(
+                select(Task.id, Task.title, Task.status, Task.priority, Task.project_id,
+                       Project.name.label("project_name"), Task.updated_at)
+                .join(Project, Project.id == Task.project_id)
+                .where(Task.id.in_(references.union(delegated)), Task.project_id.in_(allowed),
+                       Task.deleted_at.is_(None), Task.archived_at.is_(None), Project.deleted_at.is_(None))
+                .order_by(Task.updated_at.desc(), Task.id)
+            )).all()
+            return JSONResponse(
+                {"tasks": [
+                    {"id": str(row.id), "title": row.title, "status": row.status,
+                     "priority": row.priority, "project_id": str(row.project_id),
+                     "project_name": row.project_name, "updated_at": task_audit_iso(row.updated_at)}
+                    for row in rows
+                ]}, headers={"Cache-Control": "private, no-store"},
+            )
         finally:
             await db.close()
 
@@ -2866,8 +3123,10 @@ def create_conversation_router(
                 raise HTTPException(status_code=403, detail="Access denied")
             user_info = await _get_current_conversation_user(request)
             await _require_session_project_permission(session, user_info)
+            # edition:personal begin personal-ai
             await _recover_grok_bot_replies(session, user_info, repo)
             await _recover_muse_chat_replies(session, user_info, repo)
+            # edition:personal end personal-ai
 
             try:
                 messages, branch_info = (
@@ -2919,9 +3178,43 @@ def create_conversation_router(
             else:
                 server_time = query_started_at.isoformat()
 
+            serialized_messages = _messages_with_branch_info(
+                messages, branch_info, session_obj=session, user_info=user_info
+            )
+            current_user_id = (
+                str(user_info.get("id") or "").strip()
+                if isinstance(user_info, dict)
+                else ""
+            )
+            messages_with_work_rule_proposals = [
+                msg_item
+                for msg_item in serialized_messages
+                if isinstance(msg_item.get("metadata"), dict)
+                and isinstance(msg_item["metadata"].get("work_rule_proposals"), list)
+                and msg_item["metadata"]["work_rule_proposals"]
+            ]
+            if current_user_id and messages_with_work_rule_proposals:
+                try:
+                    from ..memory.database import get_database_manager
+                    from src.services.work_rule_service import enrich_work_rule_proposals
+
+                    db_session = await get_database_manager().get_session()
+                    try:
+                        for msg_item in messages_with_work_rule_proposals:
+                            meta = msg_item["metadata"]
+                            meta["work_rule_proposals"] = await enrich_work_rule_proposals(
+                                db_session,
+                                current_user_id,
+                                meta["work_rule_proposals"],
+                            )
+                    finally:
+                        await db_session.close()
+                except Exception:
+                    logger.debug("Failed to enrich work_rule_proposals on session messages", exc_info=True)
+
             payload = {
                 "success": True,
-                "messages": _messages_with_branch_info(messages, branch_info),
+                "messages": serialized_messages,
                 "server_time": server_time,
             }
             # ETag は messages 本文のみから算出する（server_time は毎回変わるため
@@ -3013,7 +3306,9 @@ def create_conversation_router(
             response = {
                 "success": True,
                 "replayed": replayed,
-                "message": message.to_dict(),
+                "message": _message_to_api_dict(
+                    message, session_obj=session, user_info=user_info
+                ),
             }
             if generated_title:
                 response["title"] = generated_title.title
@@ -3112,7 +3407,9 @@ def create_conversation_router(
                 {
                     "success": True,
                     "replayed": replayed,
-                    "message": message.to_dict(),
+                    "message": _message_to_api_dict(
+                        message, session_obj=session, user_info=user_info
+                    ),
                 }
             )
         except HTTPException:
@@ -3178,19 +3475,57 @@ def create_conversation_router(
             async def _title_for_session(prompt: str) -> Optional[str]:
                 from ..assistant.conversation_title_events import (
                     generate_title_with_session_route,
+                    generate_title_with_configured_routes,
                     session_has_explicit_main_route,
                 )
+                from ..services.outbound_privacy_service import (
+                    reset_privacy_policy_context,
+                    set_privacy_policy_context,
+                )
+                from ..services.turn_context import (
+                    get_turn_context,
+                    override_turn_context,
+                    reset_turn_context,
+                )
 
+                owner_id = str(
+                    getattr(session, "user_id", None)
+                    or (user_info or {}).get("id")
+                    or ""
+                ).strip() or None
                 if session_has_explicit_main_route(session):
                     config = get_title_config() if callable(get_title_config) else None
                     if config is None:
                         return None
-                    return await generate_title_with_session_route(
-                        config, session, prompt
+                    return await generate_title_with_configured_routes(
+                        config,
+                        prompt,
+                        lambda value: generate_title_with_session_route(config, session, value),
+                        owner_user_id=owner_id,
+                        session=session,
                     )
                 if get_llm_for_title_generation is None:
-                    return None
-                return await get_llm_for_title_generation(prompt)
+                    config = get_title_config() if callable(get_title_config) else None
+                    return await generate_title_with_configured_routes(
+                        config,
+                        prompt,
+                        owner_user_id=owner_id,
+                        session=session,
+                    )
+                session_context, project_metadata = await _title_privacy_scope_for_session(
+                    session
+                )
+                privacy_token = set_privacy_policy_context(
+                    session_context=session_context,
+                    project_metadata=project_metadata,
+                )
+                current_turn = get_turn_context()
+                turn_token = override_turn_context(user_id=owner_id or current_turn.user_id)
+                try:
+                    return await get_llm_for_title_generation(prompt)
+                finally:
+                    reset_turn_context(turn_token)
+                    reset_privacy_policy_context(privacy_token)
 
             generated = await ensure_conversation_title(
                 repo=repo,
@@ -3239,19 +3574,52 @@ def create_conversation_router(
                 raise HTTPException(status_code=403, detail="Access denied")
             user_info = await _get_current_conversation_user(request)
             await _require_session_project_permission(session, user_info)
-            if not _session_can_manage(session, user_info):
-                raise HTTPException(status_code=403, detail="Conversation read-state denied")
+            actor_user_id = str(user_info.get("id") or "")
             durable_read_at = await repo.mark_session_read_monotonic(
                 session_id,
                 requested_read_at,
+                user_id=actor_user_id,
             )
             if durable_read_at is None:
                 raise HTTPException(status_code=404, detail="Session not found")
+            from ..memory.database import get_database_manager
+            from ..services.conversation_notification_service import (
+                mark_conversation_notifications_read,
+            )
+
+            notif_session = await get_database_manager().get_session()
+            try:
+                await mark_conversation_notifications_read(
+                    notif_session,
+                    session_id=session_id,
+                    user_id=actor_user_id,
+                    read_at=durable_read_at,
+                    commit=True,
+                )
+            finally:
+                await notif_session.close()
+            read_at_iso = _history_completion_iso(durable_read_at)
+            if ws_manager is not None and actor_user_id:
+                try:
+                    # Do NOT include session_id here: ws_manager restricts
+                    # broadcasts carrying session_id to conversation connections only.
+                    await ws_manager.broadcast(
+                        {
+                            "type": "chat.read",
+                            "data": {
+                                "conversation_id": session_id,
+                                "read_at": read_at_iso,
+                            },
+                        },
+                        user_id=actor_user_id,
+                    )
+                except Exception:
+                    logger.debug("Failed to broadcast chat.read", exc_info=True)
             return JSONResponse(
                 {
                     "success": True,
                     "session_id": session_id,
-                    "last_read_at": _history_completion_iso(durable_read_at),
+                    "last_read_at": read_at_iso,
                 }
             )
         except HTTPException:
@@ -3292,6 +3660,43 @@ def create_conversation_router(
             visible_user_ids = await _get_visible_conversation_user_ids(request)
             if not _session_is_visible(session, visible_user_ids):
                 raise HTTPException(status_code=403, detail="Access denied")
+            viewer_user_id = str((user_info or {}).get("id") or "")
+            pin_only_update = bool(payload.model_fields_set) and payload.model_fields_set <= {
+                "is_pinned"
+            }
+            if pin_only_update:
+                if payload.is_pinned is None:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="is_pinnedにはtrueまたはfalseを指定してください",
+                    )
+                await _require_session_project_permission(
+                    session,
+                    user_info,
+                    permission="read",
+                )
+                pin_result = await repo.set_session_pin(
+                    session_id,
+                    user_id=viewer_user_id,
+                    is_pinned=payload.is_pinned,
+                    changed_at=datetime.utcnow(),
+                )
+                if pin_result is None:
+                    raise HTTPException(
+                        status_code=403,
+                        detail="Conversation pin denied",
+                    )
+                updated = await repo.get_session_by_id(session_id)
+                return JSONResponse(
+                    {
+                        "success": True,
+                        "session": (
+                            _session_to_api_dict(updated, viewer_user_id=viewer_user_id)
+                            if updated
+                            else None
+                        ),
+                    }
+                )
             if not _session_can_manage(session, user_info):
                 raise HTTPException(status_code=403, detail="Conversation management denied")
             # Rebinding a session must be authorized by the current Project
@@ -3334,18 +3739,21 @@ def create_conversation_router(
                 updates["project_id"] = UUID(normalized_project_id) if normalized_project_id else None
             if payload.character_name is not None:
                 requested_character_name = str(payload.character_name).strip()
-                char_data = await _load_character_for_conversation(
-                    requested_character_name,
-                    request,
-                )
-                if not char_data:
-                    raise HTTPException(
-                        status_code=400,
-                        detail=f"存在しないキャラクターです: {requested_character_name}",
+                if requested_character_name:
+                    char_data = await _load_character_for_conversation(
+                        requested_character_name,
+                        request,
                     )
-                updates["character_name"] = str(
-                    char_data.get("slug") or requested_character_name
-                ).strip()
+                    if not char_data:
+                        raise HTTPException(
+                            status_code=400,
+                            detail=f"存在しない{persona().noun}です: {requested_character_name}",
+                        )
+                    updates["character_name"] = str(
+                        char_data.get("slug") or requested_character_name
+                    ).strip()
+                else:
+                    updates["character_name"] = ""
             app_scope_provided = (
                 "app_id" in payload.model_fields_set
                 or "app_target_id" in payload.model_fields_set
@@ -3410,16 +3818,12 @@ def create_conversation_router(
                 # working/waiting_for_userとしてサイドバーへ投影される。
                 updates["development_status"] = None
 
-            if "is_pinned" in payload.model_fields_set:
-                if payload.is_pinned is None:
-                    raise HTTPException(
-                        status_code=400,
-                        detail="is_pinnedにはtrueまたはfalseを指定してください",
-                    )
-                pin_changed_at = datetime.utcnow()
-                updates["is_pinned"] = payload.is_pinned
-                updates["pinned_at"] = pin_changed_at if payload.is_pinned else None
-                updates["pin_updated_at"] = pin_changed_at
+            pin_requested = "is_pinned" in payload.model_fields_set
+            if pin_requested and payload.is_pinned is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail="is_pinnedにはtrueまたはfalseを指定してください",
+                )
 
             if updates:
                 # Session metadata (title, character/scope, active flag, or
@@ -3433,22 +3837,34 @@ def create_conversation_router(
                     **updates,
                 )
 
+            if pin_requested:
+                pin_result = await repo.set_session_pin(
+                    session_id,
+                    user_id=viewer_user_id,
+                    is_pinned=bool(payload.is_pinned),
+                    changed_at=datetime.utcnow(),
+                )
+                if pin_result is None:
+                    raise HTTPException(
+                        status_code=403,
+                        detail="Conversation pin denied",
+                    )
+
             # Get updated session
             updated = await repo.get_session_by_id(session_id)
 
             return JSONResponse(
                 {
                     "success": True,
-                    "session": _session_to_api_dict(updated) if updated else None,
+                    "session": (
+                        _session_to_api_dict(updated, viewer_user_id=viewer_user_id)
+                        if updated
+                        else None
+                    ),
                 }
             )
         except HTTPException:
             raise
-        except AgentRootLifecycleError as exc:
-            raise HTTPException(
-                status_code=exc.status_code,
-                detail={"code": exc.code, "message": str(exc)},
-            ) from exc
         except CharacterLookupError as exc:
             logger.error(
                 "Character lookup failed while updating conversation: "
@@ -3505,15 +3921,43 @@ def create_conversation_router(
                 session_id,
                 actor_user_id=user_info.get("id"),
             )
+            if deleted:
+                if callable(on_session_closed):
+                    try:
+                        from ..services.session_llm_generation import (
+                            retire_session_response_model_cache,
+                        )
+                        await retire_session_response_model_cache(
+                            on_session_closed,
+                            session_id,
+                        )
+                    except Exception:
+                        logger.debug("Failed to retire deleted session cache", exc_info=True)
+                try:
+                    from ..services.conversation_session_selection import (
+                        read_session_llm_settings,
+                        session_main_route_override_for_binding,
+                    )
+                    route = session_main_route_override_for_binding(
+                        read_session_llm_settings(getattr(session, "context", None))
+                    ) or {}
+                    route_provider = str(route.get("provider") or "").strip().lower()
+                    route_model = str(route.get("model") or "").strip()
+                    cfg = get_title_config() if callable(get_title_config) else None
+                    if route_provider == "openai_compatible_local" and route_model and cfg is not None:
+                        from ..jobs import local_runtime_release
+
+                        await local_runtime_release.request_release(
+                            cfg,
+                            route_provider,
+                            route_model,
+                        )
+                except Exception:
+                    logger.debug("Failed to request local runtime release after delete", exc_info=True)
 
             return JSONResponse({"success": deleted})
         except HTTPException:
             raise
-        except AgentRootLifecycleError as exc:
-            raise HTTPException(
-                status_code=exc.status_code,
-                detail={"code": exc.code, "message": str(exc)},
-            ) from exc
         except Exception as e:
             logger.error(f"Failed to delete session: {e}")
             raise HTTPException(status_code=500, detail=str(e))
@@ -3546,21 +3990,27 @@ def create_conversation_router(
             visible_user_ids = await _get_visible_conversation_user_ids(request)
             if not _session_is_visible(session, visible_user_ids):
                 raise HTTPException(status_code=403, detail="Access denied")
-            if not _session_can_manage(session, user_info):
+            # Resume is an open/reactivate-for-use action, not a manage/delete
+            # action: a joined participant (role ``member``) may open the
+            # shared conversation. Non-participants are already denied by the
+            # visibility check above, and viewers are denied by
+            # ``_session_can_write``. Participation needs project *read*,
+            # not project write (same principle as
+            # ``user_has_session_write_access``).
+            if not _session_can_write(session, user_info):
                 raise HTTPException(status_code=403, detail="Conversation resume denied")
             await _require_project_permission(
                 session.project_id,
                 user_info,
-                permission="write",
+                permission="read",
             )
 
             # Deactivate all other sessions for this user/character
-            all_sessions = await repo.get_user_sessions(visible_user_ids)
+            all_sessions = await repo.get_user_sessions(visible_user_ids, exclude_work_sessions=True)
             for s in all_sessions:
                 if (
                     str(s.id) != session_id
                     and s.character_name == session.character_name
-                    and getattr(s, "_private_agent_root_metadata", None) is None
                 ):
                     await repo.deactivate_session(str(s.id), touch_activity=False)
 
@@ -3584,16 +4034,16 @@ def create_conversation_router(
                 {
                     "success": True,
                     "session": _session_to_api_dict(updated) if updated else None,
-                    "messages": [m.to_dict() for m in messages],
+                    "messages": [
+                        _message_to_api_dict(
+                            m, session_obj=updated or session, user_info=user_info
+                        )
+                        for m in messages
+                    ],
                 }
             )
         except HTTPException:
             raise
-        except AgentRootLifecycleError as exc:
-            raise HTTPException(
-                status_code=exc.status_code,
-                detail={"code": exc.code, "message": str(exc)},
-            ) from exc
         except Exception as e:
             logger.error(f"Failed to resume session: {e}")
             raise HTTPException(status_code=500, detail=str(e))
@@ -3632,11 +4082,14 @@ def create_conversation_router(
                 permission="write",
             )
 
+            # 担当が持つ状態は、複製した発言 ID へ同じトランザクションで写す
+            # （補助モデルは呼ばない）。
             forked = await repo.fork_session(
                 session_id,
                 payload.from_message_id,
                 user_id=user_id,
                 title=payload.title,
+                copy_state=persona().fork_state_copier(),
             )
 
             return JSONResponse({"success": True, "session": _session_to_api_dict(forked)})
@@ -3644,11 +4097,6 @@ def create_conversation_router(
             raise HTTPException(status_code=400, detail=str(exc))
         except HTTPException:
             raise
-        except AgentRootLifecycleError as exc:
-            raise HTTPException(
-                status_code=exc.status_code,
-                detail={"code": exc.code, "message": str(exc)},
-            ) from exc
         except Exception as exc:
             logger.error("Failed to fork conversation: %s", exc)
             raise HTTPException(status_code=500, detail=str(exc))
@@ -3684,13 +4132,7 @@ def create_conversation_router(
             visible_user_ids = await _get_visible_conversation_user_ids(request)
             if not _session_is_visible(session_obj, visible_user_ids):
                 raise HTTPException(status_code=403, detail="Access denied")
-            if not _session_can_manage(session_obj, user_info):
-                raise HTTPException(status_code=403, detail="Message edit denied")
-            await _require_project_permission(
-                session_obj.project_id,
-                user_info,
-                permission="write",
-            )
+            actor_user_id = str((user_info or {}).get("id") or "")
 
             # Verify message belongs to session
             message = await repo.get_message_by_id(message_id)
@@ -3700,6 +4142,21 @@ def create_conversation_router(
                 raise HTTPException(
                     status_code=400, detail="Message does not belong to this session"
                 )
+
+            can_manage = _session_can_manage(session_obj, user_info)
+            is_own_user_message = (
+                bool(actor_user_id)
+                and _session_can_write(session_obj, user_info)
+                and str(getattr(message, "role", "") or "") == "user"
+                and str(getattr(message, "sender_id", "") or "") == actor_user_id
+            )
+            if not can_manage and not is_own_user_message:
+                raise HTTPException(status_code=403, detail="Message edit denied")
+            await _require_project_permission(
+                session_obj.project_id,
+                user_info,
+                permission="write" if can_manage else "read",
+            )
 
             # Edit message (creates new branch)
             new_message = await repo.edit_message_and_branch(
@@ -3713,7 +4170,9 @@ def create_conversation_router(
             return JSONResponse(
                 {
                     "success": True,
-                    "message": new_message.to_dict(),
+                    "message": _message_to_api_dict(
+                        new_message, session_obj=session_obj, user_info=user_info
+                    ),
                     "branch_created": True,
                 }
             )
@@ -3724,6 +4183,157 @@ def create_conversation_router(
         except Exception as e:
             logger.error(f"Failed to edit message: {e}")
             raise HTTPException(status_code=500, detail=str(e))
+
+    @router.delete("/{session_id}/messages/{message_id}")
+    async def delete_message(
+        session_id: str,
+        message_id: str,
+        _: None = Depends(require_auth),
+        request: Request = None,
+    ):
+        """Delete only this message.
+
+        Persona state derived from it is re-derived for every speaker.
+        """
+        if not REPO_AVAILABLE:
+            raise HTTPException(status_code=503, detail="Database not available")
+        try:
+            UUID(session_id), UUID(message_id)
+        except ValueError:
+            raise HTTPException(status_code=404, detail="Message not found") from None
+        try:
+            user_info = await _get_current_conversation_user(request)
+            repo = ConversationRepository()
+            session_obj = await repo.get_session_by_id(session_id)
+            if not session_obj:
+                raise HTTPException(status_code=404, detail="Session not found")
+            visible_user_ids = await _get_visible_conversation_user_ids(request)
+            if not _session_is_visible(session_obj, visible_user_ids):
+                raise HTTPException(status_code=403, detail="Access denied")
+            actor_user_id = str((user_info or {}).get("id") or "")
+            message = await repo.get_message_by_id(message_id)
+            if not message or str(message.session_id) != session_id:
+                raise HTTPException(status_code=404, detail="Message not found")
+            if not can_delete_message(session_obj, message, user_info):
+                raise HTTPException(status_code=403, detail="Message deletion denied")
+            can_manage = _session_can_manage(session_obj, user_info)
+            await _require_project_permission(
+                session_obj.project_id,
+                user_info,
+                permission="write" if can_manage else "read",
+            )
+            already_deleted = message.deleted_at is not None
+            if not already_deleted:
+                await repo.delete_message(session_id, message_id)
+                try:
+                    from ..memory.database import get_database_manager
+                    from ..services.conversation_notification_service import (
+                        cancel_conversation_message_notifications,
+                    )
+
+                    notif_session = await get_database_manager().get_session()
+                    try:
+                        await cancel_conversation_message_notifications(
+                            notif_session,
+                            message_id=message_id,
+                            commit=True,
+                        )
+                    finally:
+                        await notif_session.close()
+                except Exception:
+                    logger.debug(
+                        "Failed to cancel notifications for deleted message %s",
+                        message_id,
+                        exc_info=True,
+                    )
+                await persona().message_deleted(session_id)
+                await _broadcast_to_session_readers(
+                    repo,
+                    session_obj,
+                    {
+                        "type": "message_deleted",
+                        "data": {
+                            "session_id": session_id,
+                            "message_id": message_id,
+                        },
+                    },
+                )
+            messages = await repo.get_active_branch_messages(session_id)
+            return JSONResponse({
+                "success": True,
+                "messages": [
+                    _message_to_api_dict(
+                        m, session_obj=session_obj, user_info=user_info
+                    )
+                    for m in messages
+                    if m.deleted_at is None
+                ],
+            })
+        except HTTPException:
+            raise
+        except Exception as e:
+            logger.error("Failed to delete message: %s", type(e).__name__)
+            raise HTTPException(status_code=500, detail="Failed to delete message") from None
+
+    @router.post("/{session_id}/messages/{message_id}/restore")
+    async def restore_message(
+        session_id: str,
+        message_id: str,
+        _: None = Depends(require_auth),
+        request: Request = None,
+    ):
+        """Restore a soft-deleted message."""
+        if not REPO_AVAILABLE:
+            raise HTTPException(status_code=503, detail="Database not available")
+        try:
+            UUID(session_id), UUID(message_id)
+        except ValueError:
+            raise HTTPException(status_code=404, detail="Message not found") from None
+        try:
+            user_info = await _get_current_conversation_user(request)
+            repo = ConversationRepository()
+            session_obj = await repo.get_session_by_id(session_id)
+            if not session_obj:
+                raise HTTPException(status_code=404, detail="Session not found")
+            visible_user_ids = await _get_visible_conversation_user_ids(request)
+            if not _session_is_visible(session_obj, visible_user_ids):
+                raise HTTPException(status_code=403, detail="Access denied")
+            message = await repo.get_message_by_id(message_id)
+            if not message or str(message.session_id) != session_id:
+                raise HTTPException(status_code=404, detail="Message not found")
+            if not can_delete_message(session_obj, message, user_info):
+                raise HTTPException(status_code=403, detail="Message restore denied")
+            can_manage = _session_can_manage(session_obj, user_info)
+            await _require_project_permission(
+                session_obj.project_id,
+                user_info,
+                permission="write" if can_manage else "read",
+            )
+            already_active = message.deleted_at is None
+            restored = await repo.restore_message(session_id, message_id)
+            if restored is None:
+                raise HTTPException(status_code=404, detail="Message not found")
+            if not already_active:
+                await persona().message_deleted(session_id)
+                await _broadcast_to_session_readers(
+                    repo,
+                    session_obj,
+                    {
+                        "type": "message_restored",
+                        "data": restored.to_dict(),
+                    },
+                )
+            return JSONResponse({
+                "success": True,
+                "message": _message_to_api_dict(
+                    restored, session_obj=session_obj, user_info=user_info
+                ),
+            })
+        except HTTPException:
+            raise
+        except Exception as e:
+            logger.error("Failed to restore message: %s", type(e).__name__)
+            raise HTTPException(status_code=500, detail="Failed to restore message") from None
 
     @router.get("/{session_id}/messages/{message_id}/branches")
     async def get_message_branches(
@@ -3831,6 +4441,12 @@ def create_conversation_router(
 
             target_message_id = payload.target_message_id
             if not target_message_id and payload.branch_index is not None:
+                # A relative choice is made from the displayed row (the previous client's variants
+                # route answers 409 for a row that is no longer shown).
+                shown = await repo.get_message_by_id(message_id)
+                if (shown is None or str(shown.session_id) != session_id
+                        or shown.deleted_at is not None or shown.is_active_branch is False):
+                    raise HTTPException(status_code=409, detail="表示中の発言だけを切り替えられます。")
                 siblings = await repo.get_branch_siblings(message_id, session_id)
                 if payload.branch_index < 0 or payload.branch_index >= len(siblings):
                     raise HTTPException(status_code=400, detail="Invalid branch index")
@@ -3854,7 +4470,15 @@ def create_conversation_router(
             logger.info(f"Switched to branch with message {target_message_id}")
 
             return JSONResponse(
-                {"success": True, "messages": [m.to_dict() for m in messages]}
+                {
+                    "success": True,
+                    "messages": [
+                        _message_to_api_dict(
+                            m, session_obj=session_obj, user_info=user_info
+                        )
+                        for m in messages
+                    ],
+                }
             )
         except HTTPException:
             raise
@@ -3890,8 +4514,10 @@ def create_conversation_router(
             if not _session_is_visible(session_obj, visible_user_ids):
                 raise HTTPException(status_code=403, detail="Access denied")
             await _require_session_project_permission(session_obj, user_info)
+            # edition:personal begin personal-ai
             await _recover_grok_bot_replies(session_obj, user_info, repo)
             await _recover_muse_chat_replies(session_obj, user_info, repo)
+            # edition:personal end personal-ai
 
             try:
                 messages, branch_info = (
@@ -3908,7 +4534,12 @@ def create_conversation_router(
             return JSONResponse(
                 {
                     "success": True,
-                    "messages": _messages_with_branch_info(messages, branch_info),
+                    "messages": _messages_with_branch_info(
+                        messages,
+                        branch_info,
+                        session_obj=session_obj,
+                        user_info=user_info,
+                    ),
                 }
             )
         except HTTPException:
@@ -3917,124 +4548,18 @@ def create_conversation_router(
             logger.error(f"Failed to get active branch messages: {e}")
             raise HTTPException(status_code=500, detail=str(e))
 
-    # ─── RP Steering Settings Endpoints ─────────────────────────────────
-
-    @router.get("/{session_id}/rp-settings")
-    async def get_rp_settings(
-        session_id: str,
-        _: None = Depends(require_auth),
-        request: Request = None,
-    ):
-        """Get RP steering slider settings for a session"""
-        if not REPO_AVAILABLE:
-            raise HTTPException(status_code=503, detail="Database not available")
-
-        try:
-            user_info = get_current_user(request)
-            if hasattr(user_info, "__await__"):
-                user_info = await user_info
-            user_id = "default_user"
-
-            repo = ConversationRepository()
-            session = await repo.get_session_by_id(session_id)
-
-            if not session:
-                raise HTTPException(status_code=404, detail="Session not found")
-            visible_user_ids = await _get_visible_conversation_user_ids(request)
-            if not _session_is_visible(session, visible_user_ids):
-                raise HTTPException(status_code=403, detail="Access denied")
-            user_info = await _get_current_conversation_user(request)
-            await _require_session_project_permission(session, user_info)
-
-            rp_settings = session.rp_settings or {
-                "creativity": 0.5,
-                "detail": 0.5,
-                "tempo": 0.5,
-                "emotion": 0.5,
-            }
-
-            return JSONResponse({"success": True, "rp_settings": rp_settings})
-        except HTTPException:
-            raise
-        except Exception as e:
-            logger.error(f"Failed to get RP settings: {e}")
-            raise HTTPException(status_code=500, detail=str(e))
-
-    @router.put("/{session_id}/rp-settings")
-    async def update_rp_settings(
-        session_id: str,
-        payload: UpdateRpSettingsRequest,
-        _: None = Depends(require_auth),
-        request: Request = None,
-    ):
-        """Update RP steering slider settings for a session"""
-        if not REPO_AVAILABLE:
-            raise HTTPException(status_code=503, detail="Database not available")
-
-        try:
-            user_info = get_current_user(request)
-            if hasattr(user_info, "__await__"):
-                user_info = await user_info
-            user_id = "default_user"
-
-            repo = ConversationRepository()
-            session = await repo.get_session_by_id(session_id)
-
-            if not session:
-                raise HTTPException(status_code=404, detail="Session not found")
-            visible_user_ids = await _get_visible_conversation_user_ids(request)
-            if not _session_is_visible(session, visible_user_ids):
-                raise HTTPException(status_code=403, detail="Access denied")
-            if not _session_can_manage(session, user_info):
-                raise HTTPException(status_code=403, detail="RP settings management denied")
-            await _require_project_permission(
-                session.project_id,
-                user_info,
-                permission="write",
-            )
-
-            # 既存設定にマージ
-            current_settings = session.rp_settings or {
-                "creativity": 0.5,
-                "detail": 0.5,
-                "tempo": 0.5,
-                "emotion": 0.5,
-            }
-            updates = {k: v for k, v in payload.model_dump().items() if v is not None}
-            # 値のバリデーション (0.0 ~ 1.0)
-            for key, val in updates.items():
-                if not (0.0 <= val <= 1.0):
-                    raise HTTPException(
-                        status_code=400,
-                        detail=f"{key} は 0.0 ~ 1.0 の範囲で指定してください",
-                    )
-            current_settings.update(updates)
-
-            # DB更新
-            from sqlalchemy import update as sa_update
-            from ..memory.models import ConversationSession as SessionModel
-            from ..memory.database import get_database_manager
-            import uuid as uuid_mod
-
-            db_manager = get_database_manager()
-            db_session = await db_manager.get_session()
-            try:
-                stmt = (
-                    sa_update(SessionModel)
-                    .where(SessionModel.id == uuid_mod.UUID(session_id))
-                    .values(rp_settings=current_settings)
-                )
-                await db_session.execute(stmt)
-                await db_session.commit()
-            finally:
-                await db_session.close()
-
-            return JSONResponse({"success": True, "rp_settings": current_settings})
-        except HTTPException:
-            raise
-        except Exception as e:
-            logger.error(f"Failed to update RP settings: {e}")
-            raise HTTPException(status_code=500, detail=str(e))
+    persona().register_conversation_routes(router, SimpleNamespace(
+        require_auth=require_auth,
+        get_current_user=get_current_user,
+        repository_available=REPO_AVAILABLE,
+        repository=ConversationRepository if REPO_AVAILABLE else None,
+        get_current_conversation_user=_get_current_conversation_user,
+        get_visible_conversation_user_ids=_get_visible_conversation_user_ids,
+        session_is_visible=_session_is_visible,
+        session_can_manage=_session_can_manage,
+        require_project_permission=_require_project_permission,
+        require_session_project_permission=_require_session_project_permission,
+    ))
 
     return router
 
@@ -4044,7 +4569,7 @@ def create_conversation_agent_router(
     get_current_user,
     *,
     config: Any | None = None,
-) -> APIRouter:
+) -> Operations:
     """Create the sibling Agent selector catalog route.
 
     It is kept separate from ``/api/conversations`` so the canonical public
@@ -4054,7 +4579,7 @@ def create_conversation_agent_router(
 
     # This router owns two sibling API prefixes: the selectable Agent catalog
     # and the ACL-filtered session history for one Agent.
-    router = APIRouter(tags=["conversation-agents"])
+    router = Operations(tags=["conversation-agents"])
 
     async def actor(request: Request) -> dict[str, Any]:
         value = get_current_user(request)

@@ -30,9 +30,11 @@ from .personal_finance_contracts import (
     FinanceContractError,
     FinanceRow,
     FinanceSource,
+    ORIGIN_RECEIPT,
     compute_confirmed_digest,
     finance_owner_actor,
 )
+from .personal_finance_matching import MatchFacts, STATUS_LIKELY, STATUS_POSSIBLE
 from .personal_finance_receipt_parser import parse_receipt_text
 from .personal_finance_service import PersonalFinanceService, SqlPersonalFinanceRepository
 from .personal_finance_image_types import SUPPORTED_MIME_TYPES
@@ -48,12 +50,18 @@ STATUS_FAILED = "processor_failed"
 STATUS_NO_TEXT = "no_text"
 STATUS_NO_CANDIDATE = "no_candidate"
 MAX_RECEIPT_CANDIDATES = 50
-MAX_DUPLICATE_SCAN = 1000
+MAX_DUPLICATE_REFS = 20
 _RECEIPT_ENTRY_NAMESPACE = "personal-finance-receipt-entry-v1"
 
 
 def _entry_ref(candidate_ref: UUID) -> UUID:
     return uuid5(candidate_ref, _RECEIPT_ENTRY_NAMESPACE)
+
+
+def receipt_entry_ref(candidate_ref: UUID) -> UUID:
+    """候補から記帳した明細の参照。同じ候補は一度しか記帳できない。"""
+
+    return _entry_ref(candidate_ref)
 
 
 def _normalized_review_row(candidate_ref: UUID, row: Any) -> FinanceRow:
@@ -381,26 +389,32 @@ class PersonalFinanceReceiptService:
         except FinanceAttachmentSourceError as exc:
             raise LedgerConflictError("receipt_source_changed") from exc
 
-        entries = await self._finance.list_confirmed_entries(
-            finance_owner_actor(owner_user_id), limit=MAX_DUPLICATE_SCAN, guard=guard
+        # 手入力・明細取込・レシートのどれで記帳された行とも、取込と同じ照合
+        # （通貨・方向・金額が一致し、日付が前後 3 日以内）で重複の疑いを見る。
+        matches = await self._finance.match_candidates(
+            finance_owner_actor(owner_user_id),
+            facts=MatchFacts(
+                occurred_on=normalized_row.occurred_on, kind=normalized_row.kind,
+                amount_minor=normalized_row.amount_minor, currency=normalized_row.currency,
+                account_alias=normalized_row.account_alias,
+            ),
+            exclude_row_refs=(normalized_row.row_ref,),
+            guard=guard,
         )
         canonical = normalized_row.to_canonical()
-        compare = {key: value for key, value in canonical.items() if key != "row_ref"}
+        evidence_ref = str(evidence["source_ref"])
+        if any(
+            evidence_ref == (view.source or {}).get("source_ref")
+            or any(evidence_ref == item.get("source_ref") for item in view.additional_sources)
+            for view, _score in matches
+        ):
+            raise LedgerConflictError("receipt_already_linked")
         duplicates = [
-            str(entry.row_ref)
-            for entry in entries
-            if entry.row_ref != normalized_row.row_ref
-            and {
-                "occurred_on": entry.occurred_on,
-                "kind": entry.kind,
-                "amount_minor": entry.amount_minor,
-                "currency": entry.currency,
-                "account_alias": entry.account_alias,
-                "category": entry.category,
-            } == compare
+            str(view.row_ref) for view, score in matches
+            if score.status in {STATUS_LIKELY, STATUS_POSSIBLE}
         ]
-        scan_incomplete = len(entries) == MAX_DUPLICATE_SCAN
-        possible_duplicate = bool(duplicates) or scan_incomplete
+        scan_incomplete = len(duplicates) > MAX_DUPLICATE_REFS
+        possible_duplicate = bool(duplicates)
         confirmed_digest = digest({
             "owner_user_id": str(owner_user_id),
             "candidate_ref": str(candidate_ref),
@@ -416,7 +430,7 @@ class PersonalFinanceReceiptService:
             "row": canonical,
             "source": source.to_canonical(),
             "possible_duplicate": possible_duplicate,
-            "duplicate_entry_refs": duplicates[:20],
+            "duplicate_entry_refs": duplicates[:MAX_DUPLICATE_REFS],
             "duplicate_scan_incomplete": scan_incomplete,
         }
 
@@ -466,6 +480,7 @@ class PersonalFinanceReceiptService:
                 confirmed_digest=entry_digest,
                 owner_confirmed=True,
                 idempotency_key=f"receipt:{candidate_ref}:{idempotency_key}",
+                origin_kind=ORIGIN_RECEIPT,
                 guard=guard,
             )
         except FinanceConflict:

@@ -107,19 +107,22 @@ test.describe("chat rp-settings 経路", () => {
     await newChat.click();
     await expect(page).toHaveURL(/\?s=/, { timeout: 20_000 });
 
-    const settingsControl = page.getByTestId("chat-model-control");
+    const settingsControl = page.getByTestId("chat-model-picker-chip");
     await expect(settingsControl).toBeVisible({ timeout: 20_000 });
-    await settingsControl.click();
     const steeringToggle = page.getByTitle("ステアリングパネル");
     // A freshly created session may already inherit the user's active RP
     // character. In that case the steering control is present and selecting a
     // second character would introduce an unnecessary race. Otherwise choose
     // one through the custom AppSelect (not a native <select>).
     if (!(await steeringToggle.isVisible().catch(() => false))) {
-      const character = page.getByRole("combobox", { name: "キャラクター" });
-      await expect(character).toBeVisible({ timeout: 20_000 });
-      await character.click();
-      const options = await page.getByRole("option").allTextContents();
+      // キャラクターは統合ピッカーのキャラクター列から選ぶ（旧 combobox は無い）。
+      await settingsControl.click();
+      const panel = page.getByTestId("chat-model-picker-panel");
+      await expect(panel).toBeVisible({ timeout: 20_000 });
+      const characterColumn = panel.locator('[data-picker-col="character"]');
+      const options = await characterColumn
+        .getByRole("option")
+        .allTextContents();
       const rpCharacter = options.find(
         (option) => option.trim() && option.trim().toLowerCase() !== "aoi",
       );
@@ -127,11 +130,12 @@ test.describe("chat rp-settings 経路", () => {
         rpCharacter,
         "live runtime must expose at least one non-Aoi character to enter RP mode",
       ).toBeTruthy();
-      await page
+      await characterColumn
         .getByRole("option")
         .filter({ hasText: rpCharacter!.trim() })
         .first()
         .click();
+      await page.keyboard.press("Escape");
       await expect(steeringToggle).toBeVisible({ timeout: 20_000 });
     }
     await expect(steeringToggle).toBeVisible({ timeout: 20_000 });

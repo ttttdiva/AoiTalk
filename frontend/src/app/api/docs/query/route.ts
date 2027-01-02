@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { and, asc, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import { db } from "@/db";
 import {
+  knowledgeAttachments,
   knowledgeFields,
   knowledgeFieldValues,
   knowledgeNodes,
@@ -19,6 +20,8 @@ import {
   ensureDocsWorkspace,
   getDocsLibraryIdsForReadableProjects,
   getDocsNodeAccess,
+  getDocsNodeAccessMap,
+  getDocsAncestorPaths,
   decryptNodeBodyText,
   normalizeJsonObject,
   serializeFieldValue,
@@ -173,18 +176,25 @@ function fieldFilterCondition(filter: FieldFilter) {
         and left(${comparable}, 10) < ${dateRange.end}
     )`;
   }
+  const arrayMatch = sql`exists (
+    select 1 from jsonb_array_elements_text(
+      case when jsonb_typeof(docs_fv.value_json::jsonb) = 'array'
+        then docs_fv.value_json::jsonb else '[]'::jsonb end
+    ) as option_value(value) where option_value.value = ${expected}
+  )`;
+  const isArray = sql`jsonb_typeof(docs_fv.value_json::jsonb) = 'array'`;
   const valueCondition =
     op === "is_set"
       ? sql`true`
       : op === "contains"
-        ? sql`${comparable} ilike ${`%${expected}%`}`
+        ? sql`(case when ${isArray} then ${arrayMatch} else ${comparable} ilike ${`%${expected}%`} end)`
         : op === "!="
           ? sql`${comparable} <> ${expected}`
         : [">", "<", ">=", "<="].includes(op)
             ? Number.isFinite(Number(expected))
               ? sql`docs_fv.value_number ${sql.raw(op)} ${Number(expected)}`
               : sql`false`
-            : sql`${comparable} = ${expected}`;
+            : sql`(case when ${isArray} then ${arrayMatch} else ${comparable} = ${expected} end)`;
   return sql`exists (
     select 1 from knowledge_field_values docs_fv
     where docs_fv.node_id = ${knowledgeNodes.id}
@@ -685,6 +695,52 @@ export async function POST(request: NextRequest) {
       ])
     : [[], []];
 
+  // Include explicitly selected images in the same lookup as fallback images.
+  // The selected image must still belong to a readable descendant below.
+  const preferredIds = nodes.map((node) => normalizeJsonObject(node.displayProps).cover_attachment_id)
+    .filter((id): id is string => typeof id === "string" && isUuid(id));
+  const coverRows = candidateIds.length
+    ? await db.select({
+        attachmentId: knowledgeAttachments.id,
+        mimeType: knowledgeAttachments.mimeType,
+        nodeId: knowledgeNodes.id,
+        parentId: knowledgeNodes.parentId,
+        libraryId: knowledgeNodes.docsLibraryId,
+        sortOrder: knowledgeAttachments.sortOrder,
+        createdAt: knowledgeAttachments.createdAt,
+        childSortOrder: knowledgeNodes.sortOrder,
+      })
+      .from(knowledgeAttachments)
+      .innerJoin(knowledgeNodes, eq(knowledgeAttachments.nodeId, knowledgeNodes.id))
+      .where(and(
+        or(inArray(knowledgeNodes.id, candidateIds), inArray(knowledgeNodes.parentId, candidateIds),
+          preferredIds.length ? inArray(knowledgeAttachments.id, preferredIds) : undefined),
+        isNull(knowledgeNodes.archivedAt),
+        sql`${knowledgeAttachments.mimeType} like 'image/%'`,
+      ))
+      .orderBy(sql`${knowledgeNodes.sortOrder} asc nulls last`, sql`${knowledgeAttachments.sortOrder} asc nulls last`, asc(knowledgeAttachments.createdAt), asc(knowledgeAttachments.id))
+    : [];
+  // A result node can also own another result node's explicit cover.
+  // Include every image owner in both access and ancestry evaluation.
+  const relatedRows = coverRows;
+  const relatedIds = [...new Set(relatedRows.map((row) => row.nodeId))];
+  const [relatedAccess, ancestorPaths] = await Promise.all([
+    relatedIds.length ? getDocsNodeAccessMap(relatedIds, user) : Promise.resolve(new Map()),
+    getDocsAncestorPaths(relatedRows.map((row) => ({ id: row.nodeId, parentId: row.parentId, docsLibraryId: row.libraryId }))),
+  ]);
+  const coversByNode = new Map<string, { attachment_id: string; mime_type: string | null }>();
+  for (const node of nodes) {
+    const eligible = coverRows.filter((row) =>
+      row.libraryId === node.docsLibraryId && (row.nodeId === node.id || relatedAccess.has(row.nodeId)),
+    );
+    const preferredId = normalizeJsonObject(node.displayProps).cover_attachment_id;
+    const cover = eligible.find((row) => row.attachmentId === preferredId
+      && (row.nodeId === node.id || ancestorPaths.get(row.nodeId)?.includes(node.id)))
+      ?? eligible.find((row) => row.nodeId === node.id)
+      ?? eligible.find((row) => row.parentId === node.id);
+    if (cover) coversByNode.set(node.id, { attachment_id: cover.attachmentId, mime_type: cover.mimeType });
+  }
+
   const targetIds = Array.from(new Set(
     fieldValueRows
       .map((value) => value.targetNodeId)
@@ -758,8 +814,8 @@ export async function POST(request: NextRequest) {
     : [];
   return NextResponse.json({
     nodes: [
-      ...nodes.map(serializeNode),
-      ...pagedVirtualTasks.map((task) => serializeVirtualTaskNode(task, workspace.id)),
+      ...nodes.map((node) => ({ ...serializeNode(node), cover: coversByNode.get(node.id) ?? null })),
+      ...pagedVirtualTasks.map((task) => ({ ...serializeVirtualTaskNode(task, workspace.id), cover: null })),
     ],
     node_supertags: nodeSupertags
       .filter((entry) => filteredNodeIds.has(entry.nodeId))

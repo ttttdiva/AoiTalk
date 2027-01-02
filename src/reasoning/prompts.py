@@ -8,21 +8,11 @@ User input: {user_input}
 利用可能なツール:
 {available_tools}
 
-Return JSON with these fields:
-1. multi_tool_score (0.0-1.0)
-2. dependency_score (0.0-1.0)
-3. conditional_score (0.0-1.0)
-4. transformation_score (0.0-1.0)
-5. reasoning (string)
-
-Example:
-{{
-    "multi_tool_score": 0.8,
-    "dependency_score": 0.6,
-    "conditional_score": 0.2,
-    "transformation_score": 0.4,
-    "reasoning": "The request needs multiple tools and depends on combining their results."
-}}
+Score each factor from 0 to 1, one per line.
+multi_tool: score
+dependencies: score
+conditional: score
+data_transformation: score
 """
 
 
@@ -37,20 +27,16 @@ User input: {user_input}
 Conversation context:
 {context}
 
-Return JSON with this structure:
-{{
-    "steps": [
-        {{
-            "id": "step_1",
-            "description": "Describe the step",
-            "tool_requirements": ["tool_name"],
-            "dependencies": [],
-            "expected_output": "Describe the output"
-        }}
-    ]
-}}
+One line per step. Separate multiple tools or dependencies with commas.
+Step: id | description | tools | prerequisite ids | expected output
 """
 
+
+# ツール選択の指示のうち、追加機能がある配布でだけ足す行。
+_MEDIA_GUIDE = ""
+# edition:personal begin media
+_MEDIA_GUIDE = "- 画像生成やYouTube/NicoNico再生には `media_assistant` を使う。\n"
+# edition:personal end media
 
 TOOL_SELECTION_PROMPT = """
 Select the most appropriate tools for the task below.
@@ -74,15 +60,13 @@ Selection rules:
 - ローカルファイル作業には `search_files`、`list_directory`、
   `read_file` などの直filesystem toolを使う。
 - 時刻、天気、計算には `get_current_time`、`get_weather_info`、`calculate` を使う。
-- 画像生成やYouTube/NicoNico再生には `media_assistant` を使う。
-- インストール済みskillが適切な場合だけ `invoke_skill` を使う。
+__MEDIA_GUIDE__- インストール済みskillが適切な場合だけ `invoke_skill` を使う。
 
-Return JSON:
-{{
-    "selected_tools": ["tool_name"],
-    "reasoning": "Why these tools were selected"
-}}
+One line per tool: Tool: tool_name
 """
+
+
+TOOL_SELECTION_PROMPT = TOOL_SELECTION_PROMPT.replace("__MEDIA_GUIDE__", _MEDIA_GUIDE)
 
 
 STEP_EXECUTION_PROMPT = """
@@ -125,17 +109,7 @@ Failed step: {failed_step}
 Error: {error_message}
 利用可能なツール: {available_tools}
 
-Return JSON:
-{{
-    "alternative_approach": "Describe the fallback",
-    "new_steps": [
-        {{
-            "description": "Describe the new step",
-            "tool_requirements": ["tool_name"]
-        }}
-    ],
-    "explanation": "Why this fallback should work"
-}}
+Describe the alternative approach and its steps briefly.
 """
 
 

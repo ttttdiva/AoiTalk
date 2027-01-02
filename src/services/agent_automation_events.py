@@ -196,6 +196,22 @@ async def record_chat_message_event(
         index_elements=list(identity)
     )
     await session.execute(statement)
-    return (await session.scalars(
+    event = (await session.scalars(
         select(AgentAutomationEvent).filter_by(**identity)
     )).one()
+    if (
+        event.event_hash == values["event_hash"]
+        and event.actor_kind == "human"
+        and str(event.actor_id) == str(conversation.user_id)
+        and message.is_active_branch
+        and not message.deleted_at
+        and not conversation.deleted_at
+        and not conversation.app_id
+        and not values["safe_metadata_json"]["automation_generated"]
+    ):
+        from .automation_platform.sources import enqueue_event
+        await enqueue_event(session, "chat.message", str(event.id),
+            owner_user_id=conversation.user_id, project_id=conversation.project_id,
+            occurred_at=event.occurred_at,
+            payload={"conversation_id": str(conversation.id), "message_id": str(message.id)})
+    return event

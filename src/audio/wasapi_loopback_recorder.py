@@ -25,6 +25,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from src.runtime_paths import HOME_ROOT
+
 logger = logging.getLogger(__name__)
 
 
@@ -33,13 +35,42 @@ DEFAULT_QUEUE_SIZE = 64
 DEFAULT_FRAMES_PER_BUFFER = 1024
 
 
-class WasapiLoopbackError(RuntimeError):
-    """WASAPI loopback が利用できない/失敗した。"""
+# WASAPI loopback を使えない理由の機械可読コード。API は録音機能が使えない環境でも
+# 5xx にせず、このコードを「空の一覧 + 理由」として返す。
+REASON_UNAVAILABLE = "wasapi_unavailable"
+REASON_UNSUPPORTED_PLATFORM = "unsupported_platform"
+REASON_DEPENDENCY_MISSING = "dependency_missing"
+REASON_INIT_FAILED = "init_failed"
+REASON_NO_LOOPBACK_DEVICES = "no_loopback_devices"
 
-    def __init__(self, message: str, status_code: int = 503):
-        super().__init__(message)
+UNSUPPORTED_PLATFORM_MESSAGE = "PCスピーカー録音はWindows WASAPI環境でのみ利用できます"
+DEPENDENCY_MISSING_MESSAGE = (
+    "pyaudiowpatch がインストールされていないためPCスピーカー録音を利用できません"
+)
+INIT_FAILED_MESSAGE = "WASAPIオーディオを初期化できません"
+NO_LOOPBACK_DEVICES_MESSAGE = "WASAPI出力ループバックデバイスが見つかりません"
+
+
+class WasapiLoopbackError(RuntimeError):
+    """WASAPI loopback が利用できない/失敗した。
+
+    ``message`` は利用者へ見せてよい固定文言、``detail`` はログ専用の原因文字列
+    （PortAudio の生メッセージなど）、``code`` は機械可読な理由コード。
+    """
+
+    def __init__(
+        self,
+        message: str,
+        status_code: int = 503,
+        *,
+        code: str = REASON_UNAVAILABLE,
+        detail: str | None = None,
+    ):
+        super().__init__(f"{message}: {detail}" if detail else message)
         self.message = message
         self.status_code = status_code
+        self.code = code
+        self.detail = detail
 
 
 class CaptureAlreadyRunningError(WasapiLoopbackError):
@@ -90,7 +121,7 @@ class WasapiLoopbackRecorder:
         platform_name: str | None = None,
         on_complete: Optional[Callable[[dict[str, Any]], None]] = None,
     ) -> None:
-        repo_root = Path(__file__).resolve().parents[2]
+        repo_root = HOME_ROOT
         if output_root is None:
             configured_data = os.environ.get("AOITALK_DATA_DIR")
             if configured_data and str(configured_data).strip():
@@ -112,6 +143,10 @@ class WasapiLoopbackRecorder:
         self._platform_name = platform_name or platform.system()
         self._on_complete = on_complete
         self._lock = threading.RLock()
+        # PortAudio の Pa_Initialize / Pa_Terminate はスレッドセーフではない。
+        # 2 スレッドが同時に PyAudio() を作ると access violation でプロセスごと
+        # 落ちるため、初期化と終了は常にこのロックの内側で行う（最内ロック）。
+        self._portaudio_lock = threading.RLock()
         self._active: Optional[_CaptureState] = None
         self._captures: dict[str, _CaptureState] = {}
         self._closed = False
@@ -121,21 +156,39 @@ class WasapiLoopbackRecorder:
     # ------------------------------------------------------------------
     def _load_pyaudio(self) -> Any:
         if self._platform_name.lower() != "windows":
-            raise WasapiLoopbackError("PCスピーカー録音はWindows WASAPI環境でのみ利用できます")
+            raise WasapiLoopbackError(
+                UNSUPPORTED_PLATFORM_MESSAGE,
+                code=REASON_UNSUPPORTED_PLATFORM,
+                detail=f"platform={self._platform_name}",
+            )
         if self._pyaudio_module is None:
             try:
                 self._pyaudio_module = importlib.import_module("pyaudiowpatch")
             except Exception as exc:
                 raise WasapiLoopbackError(
-                    "pyaudiowpatch がインストールされていないためPCスピーカー録音を利用できません"
+                    DEPENDENCY_MISSING_MESSAGE,
+                    code=REASON_DEPENDENCY_MISSING,
+                    detail=f"{type(exc).__name__}: {exc}",
                 ) from exc
         return self._pyaudio_module
 
     def _pyaudio_instance(self, module: Any) -> Any:
-        try:
-            return module.PyAudio()
-        except Exception as exc:
-            raise WasapiLoopbackError(f"WASAPIオーディオを初期化できません: {exc}") from exc
+        with self._portaudio_lock:
+            try:
+                return module.PyAudio()
+            except Exception as exc:
+                raise WasapiLoopbackError(
+                    INIT_FAILED_MESSAGE,
+                    code=REASON_INIT_FAILED,
+                    detail=f"{type(exc).__name__}: {exc}",
+                ) from exc
+
+    def _terminate_audio(self, audio: Any) -> None:
+        with self._portaudio_lock:
+            try:
+                audio.terminate()
+            except Exception as exc:
+                logger.debug("WASAPI terminate failed: %s", exc)
 
     def _loopback_devices(self, audio: Any) -> list[dict[str, Any]]:
         """pyaudiowpatch が提供する render-loopback device のみ返す。"""
@@ -260,14 +313,13 @@ class WasapiLoopbackRecorder:
 
     def list_devices(self) -> list[dict[str, Any]]:
         module = self._load_pyaudio()
-        audio = self._pyaudio_instance(module)
-        try:
-            return self._loopback_devices(audio)
-        finally:
+        # 列挙の初期化〜終了を直列化する（同時リクエストでの PortAudio クラッシュ防止）。
+        with self._portaudio_lock:
+            audio = self._pyaudio_instance(module)
             try:
-                audio.terminate()
-            except Exception:
-                pass
+                return self._loopback_devices(audio)
+            finally:
+                self._terminate_audio(audio)
 
     # ------------------------------------------------------------------
     # Capture lifecycle
@@ -290,7 +342,10 @@ class WasapiLoopbackRecorder:
             try:
                 devices = self._loopback_devices(audio)
                 if not devices:
-                    raise WasapiLoopbackError("WASAPI出力ループバックデバイスが見つかりません")
+                    raise WasapiLoopbackError(
+                        NO_LOOPBACK_DEVICES_MESSAGE,
+                        code=REASON_NO_LOOPBACK_DEVICES,
+                    )
                 selected = None
                 if device_id is not None and str(device_id).strip():
                     requested_id = str(device_id).strip()
@@ -370,11 +425,11 @@ class WasapiLoopbackRecorder:
                     except queue.Full:
                         state.error = "録音workerを停止できませんでした"
                     state.worker_done.wait(timeout=2)
-                    try:
-                        audio.terminate()
-                    except Exception:
-                        pass
-                    raise WasapiLoopbackError(f"WASAPI録音を開始できません: {exc}") from exc
+                    self._terminate_audio(audio)
+                    raise WasapiLoopbackError(
+                        "WASAPI録音を開始できません",
+                        detail=f"{type(exc).__name__}: {exc}",
+                    ) from exc
 
                 state.timer = threading.Timer(self.max_seconds, self._auto_stop, args=(capture_id,))
                 state.timer.daemon = True
@@ -383,10 +438,7 @@ class WasapiLoopbackRecorder:
                 self._captures[capture_id] = state
                 return self._status_dict(state)
             except Exception:
-                try:
-                    audio.terminate()
-                except Exception:
-                    pass
+                self._terminate_audio(audio)
                 raise
 
     def _worker_main(self, state: _CaptureState) -> None:
@@ -499,11 +551,8 @@ class WasapiLoopbackRecorder:
             with state.lock:
                 state.error = state.error or "録音workerが停止しませんでした"
                 state.status = "failed"
-        try:
-            if state.pyaudio_instance is not None:
-                state.pyaudio_instance.terminate()
-        except Exception as exc:
-            logger.debug("WASAPI terminate failed: %s", exc)
+        if state.pyaudio_instance is not None:
+            self._terminate_audio(state.pyaudio_instance)
         with self._lock:
             if self._active is state:
                 self._active = None

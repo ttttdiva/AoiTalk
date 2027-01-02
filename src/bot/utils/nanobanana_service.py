@@ -21,6 +21,13 @@ from ...services.outbound_privacy_service import (
 logger = logging.getLogger(__name__)
 
 
+class ImagePromptWithGuidance(str):
+    def __new__(cls, prompt: str, guidance: str):
+        result = super().__new__(cls, prompt)
+        result.guidance = guidance
+        return result
+
+
 @dataclass(frozen=True)
 class NanobananaUsageContext:
     """Immutable identity for one Nanobanana slash-command request."""
@@ -589,6 +596,10 @@ class NanobananaProService:
             return image_bytes, prompt
         except Exception as exc:  # pragma: no cover - network failure path
             logger.error("Image generation failed: %s", exc)
+            from ...services.free_team_service import openai_permission_blocked
+            from ...llm.route_billing import paid_permission_guidance
+            if openai_permission_blocked(exc, privacy_gateway.config):
+                return None, ImagePromptWithGuidance(prompt, paid_permission_guidance("画像生成（OpenAI）", "OpenAI API"))
             return None, prompt
 
     def _extract_highlights(self, text: str, limit: int = 3) -> List[str]:

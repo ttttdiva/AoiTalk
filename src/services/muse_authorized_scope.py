@@ -15,7 +15,7 @@ Separation of inputs:
   :func:`build_muse_authorized_call_validator`.  Model text, tool results and
   request bodies are never read here and can never widen the scope.
 
-Selecting an execution profile id grants nothing by itself: the profile id is
+Selecting a route (model_overrides) id grants nothing by itself: the route id is
 only part of the identity that must match an explicitly approved record.
 """
 
@@ -59,9 +59,6 @@ _TRUSTED_KEYS = frozenset(
         "agent_id",
         "agent_revision_id",
         "binding_snapshot_hash",
-        # Read old server-owned scope records, but never write these aliases.
-        "execution_profile_id",
-        "execution_profile_revision",
         "workspace_root",
         "files",
         "commands",
@@ -480,31 +477,12 @@ def build_muse_authorized_scope(
     if type(raw_readonly) is not bool:
         raise _fail(MuseAuthorizedScopeErrorCode.INVALID_INPUT, "readonly must be a bool")
     try:
-        if "binding_snapshot_hash" in record:
-            identity = MuseAuthorizedScopeIdentity(
-                owner_id=record.get("owner_id"),
-                agent_id=record.get("agent_id"),
-                agent_revision_id=record.get("agent_revision_id"),
-                binding_snapshot_hash=record.get("binding_snapshot_hash"),
-            )
-        else:
-            # Existing approved scopes used the Agent revision UUID and
-            # binding hash in fields named for the removed ExecutionProfile.
-            # Accept that stored shape only when both values prove this exact
-            # revision and immutable binding.
-            legacy_profile_id = record.get("execution_profile_id")
-            legacy_binding_hash = record.get("execution_profile_revision")
-            if legacy_profile_id != record.get("agent_revision_id"):
-                raise _fail(
-                    MuseAuthorizedScopeErrorCode.IDENTITY_MISMATCH,
-                    "legacy scope does not bind the Agent revision",
-                )
-            identity = MuseAuthorizedScopeIdentity(
-                owner_id=record.get("owner_id"),
-                agent_id=record.get("agent_id"),
-                agent_revision_id=record.get("agent_revision_id"),
-                binding_snapshot_hash=legacy_binding_hash,
-            )
+        identity = MuseAuthorizedScopeIdentity(
+            owner_id=record.get("owner_id"),
+            agent_id=record.get("agent_id"),
+            agent_revision_id=record.get("agent_revision_id"),
+            binding_snapshot_hash=record.get("binding_snapshot_hash"),
+        )
     except MuseAuthorizedScopeError as exc:
         raise _fail(MuseAuthorizedScopeErrorCode.IDENTITY_MISMATCH, "scope identity is incomplete") from exc
     if identity != expected_identity:
@@ -650,7 +628,11 @@ def validate_muse_authorized_tool_call(
         arguments = dict(raw_arguments)
         from .outbound_privacy_service import redact_secret_for_local_display
 
-        if redact_secret_for_local_display(arguments) != arguments:
+        # The scope boundary rejects credential-like arguments no matter which
+        # display privacy mode the surrounding request runs in: without
+        # ``force_masks`` a direct-mode turn would silently allow writes the
+        # restricted scope exists to prevent.
+        if redact_secret_for_local_display(arguments, force_masks=True) != arguments:
             return False
         # Every tool, including command dispatch (which uses the root as its
         # cwd), re-checks the canonical, existing, non-link workspace root now.
@@ -759,6 +741,33 @@ def build_muse_authorized_call_validator(
     return validate_call
 
 
+
+def muse_authorized_scope_identity(
+    *, owner_id: str, agent_id: str, revision_id: str, binding_snapshot_hash: str,
+) -> MuseAuthorizedScopeIdentity | None:
+    """Build the identity from the persisted Agent binding."""
+    if not revision_id or not binding_snapshot_hash:
+        return None
+    try:
+        return MuseAuthorizedScopeIdentity(
+            owner_id=owner_id, agent_id=agent_id, agent_revision_id=revision_id,
+            binding_snapshot_hash=binding_snapshot_hash,
+        )
+    except MuseAuthorizedScopeError:
+        return None
+
+
+def muse_base_authority_revision(
+    *, owner_id: str, agent_id: str, revision_id: str, session_id: str,
+    run_id: str, binding_id: str, binding_snapshot_hash: str, allowed_tools: frozenset[str],
+) -> str:
+    """Derive the scoped tool journal's stable authority revision."""
+    payload = json.dumps({"schema": "muse-scoped-tool-loop-v1", "owner_id": owner_id,
+        "agent_id": agent_id, "agent_revision_id": revision_id, "session_id": session_id,
+        "run_id": run_id, "binding_id": binding_id, "binding_snapshot_hash": binding_snapshot_hash,
+        "allowed_tools": sorted(allowed_tools)}, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
 __all__ = [
     "AUTHORITY_SCHEMA",
     "SCOPE_SCHEMA",
@@ -767,6 +776,8 @@ __all__ = [
     "MuseAuthorizedScopeError",
     "MuseAuthorizedScopeErrorCode",
     "MuseAuthorizedScopeIdentity",
+    "muse_authorized_scope_identity",
+    "muse_base_authority_revision",
     "build_muse_authorized_call_validator",
     "build_muse_authorized_execution_scope",
     "build_muse_authorized_scope",

@@ -4,8 +4,9 @@ from __future__ import annotations
 import re
 from urllib.parse import quote
 
-from fastapi import HTTPException, Request
-from fastapi.responses import StreamingResponse
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import StreamingResponse
 
 from ...services.storage_files import open_download
 from ...services.storage_io import StorageUnavailable, check_io_cancelled, storage_io

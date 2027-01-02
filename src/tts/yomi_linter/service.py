@@ -23,6 +23,7 @@ DEFAULT_POLICIES = {
     "cevio": TTSYomiPolicy.DETECT_ONLY,
     "nijivoice": TTSYomiPolicy.DETECT_ONLY,
     "gemini_tts": TTSYomiPolicy.DETECT_ONLY,
+    "drama3_tts": TTSYomiPolicy.DETECT_ONLY,
 }
 
 

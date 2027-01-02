@@ -1,3 +1,4 @@
+import { workspacePalette } from "../components/workspace-palette";
 import React, { useCallback, useMemo, useState } from "react";
 import { Alert, Pressable, ScrollView, StyleSheet, View } from "react-native";
 import { useRouter, useFocusEffect } from "expo-router";
@@ -263,7 +264,7 @@ export default function ProjectsScreen() {
             <IconButton
               icon="dots-vertical"
               size={18}
-              iconColor="#a6adc8"
+              iconColor={workspacePalette.muted}
               style={styles.rowMenuButton}
               onPress={() => setMenuProjectId(project.id)}
             />
@@ -336,9 +337,9 @@ export default function ProjectsScreen() {
           <Icon
             source={expanded ? "chevron-down" : "chevron-right"}
             size={18}
-            color="#a6adc8"
+            color={workspacePalette.muted}
           />
-          <Icon source="layers-outline" size={15} color="#a6adc8" />
+          <Icon source="layers-outline" size={15} color={workspacePalette.muted} />
           <Text numberOfLines={1} style={styles.groupTitle}>
             {groupName}
           </Text>
@@ -349,7 +350,7 @@ export default function ProjectsScreen() {
             <IconButton
               icon="target"
               size={16}
-              iconColor={spaceSelected ? "#7c3aed" : "#6c7086"}
+              iconColor={spaceSelected ? "#7c3aed" : workspacePalette.dim}
               style={styles.groupScopeButton}
               accessibilityLabel={`${groupName} をスコープに設定`}
               onPress={() => setSelectedSpaceId(id)}
@@ -374,7 +375,7 @@ export default function ProjectsScreen() {
                   <Icon
                     source={closedExpanded ? "chevron-down" : "chevron-right"}
                     size={16}
-                    color="#a6adc8"
+                    color={workspacePalette.muted}
                   />
                   <Icon source="check-circle" size={14} color="#a6e3a1" />
                   <Text style={styles.closedTitle}>完了</Text>
@@ -433,7 +434,7 @@ export default function ProjectsScreen() {
           icon="plus"
           style={styles.fab}
           onPress={openCreate}
-          color="#cdd6f4"
+          color={workspacePalette.text}
         />
       ) : null}
 
@@ -472,7 +473,7 @@ export default function ProjectsScreen() {
                     compact
                     mode={picked ? "contained" : "outlined"}
                     buttonColor={picked ? "#7c3aed" : undefined}
-                    textColor={picked ? "#cdd6f4" : "#a6adc8"}
+                    textColor={picked ? workspacePalette.text : workspacePalette.muted}
                     onPress={() => setSpaceId(space.id)}
                   >
                     {space.name}
@@ -483,7 +484,7 @@ export default function ProjectsScreen() {
                 compact
                 mode={spaceId === null ? "contained" : "outlined"}
                 buttonColor={spaceId === null ? "#7c3aed" : undefined}
-                textColor={spaceId === null ? "#cdd6f4" : "#a6adc8"}
+                textColor={spaceId === null ? workspacePalette.text : workspacePalette.muted}
                 onPress={() => setSpaceId(null)}
               >
                 未分類
@@ -492,7 +493,7 @@ export default function ProjectsScreen() {
             <ProjectColorPicker value={color} onChange={setColor} />
           </Dialog.Content>
           <Dialog.Actions>
-            <Button textColor="#a6adc8" onPress={() => setDialogVisible(false)}>
+            <Button textColor={workspacePalette.muted} onPress={() => setDialogVisible(false)}>
               Cancel
             </Button>
             <Button
@@ -510,14 +511,14 @@ export default function ProjectsScreen() {
 }
 
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: "#11111b" },
+  container: { flex: 1, backgroundColor: workspacePalette.background },
   content: { padding: 12, gap: 8, paddingBottom: 96 },
 
   group: {
-    backgroundColor: "#181825",
+    backgroundColor: workspacePalette.low,
     borderRadius: 10,
     borderWidth: 1,
-    borderColor: "#313244",
+    borderColor: workspacePalette.raised,
     overflow: "hidden",
   },
   groupActive: { borderColor: "#7c3aed" },
@@ -528,10 +529,10 @@ const styles = StyleSheet.create({
     paddingLeft: 8,
     paddingRight: 4,
     paddingVertical: 8,
-    backgroundColor: "#1e1e2e",
+    backgroundColor: workspacePalette.surface,
   },
   groupTitle: {
-    color: "#cdd6f4",
+    color: workspacePalette.text,
     fontSize: 14,
     fontWeight: "600",
     flexShrink: 1,
@@ -539,7 +540,7 @@ const styles = StyleSheet.create({
   groupScopeButton: { margin: 0, marginLeft: "auto" },
   groupBody: { paddingHorizontal: 6, paddingVertical: 6, gap: 4 },
   groupEmpty: {
-    color: "#6c7086",
+    color: workspacePalette.dim,
     fontSize: 12,
     paddingHorizontal: 6,
     paddingVertical: 4,
@@ -550,10 +551,10 @@ const styles = StyleSheet.create({
     paddingHorizontal: 6,
     paddingVertical: 1,
     borderRadius: 8,
-    backgroundColor: "#313244",
+    backgroundColor: workspacePalette.raised,
     alignItems: "center",
   },
-  badgeText: { color: "#a6adc8", fontSize: 11 },
+  badgeText: { color: workspacePalette.muted, fontSize: 11 },
 
   row: {
     flexDirection: "row",
@@ -565,7 +566,7 @@ const styles = StyleSheet.create({
     borderRadius: 8,
     borderWidth: 1,
     borderColor: "transparent",
-    backgroundColor: "#1e1e2e",
+    backgroundColor: workspacePalette.surface,
   },
   rowActive: { borderColor: "#7c3aed", backgroundColor: "#252539" },
   colorDot: {
@@ -573,17 +574,17 @@ const styles = StyleSheet.create({
     height: 10,
     borderRadius: 5,
     borderWidth: 1,
-    borderColor: "#cdd6f4",
+    borderColor: workspacePalette.text,
   },
   rowBody: { flex: 1, minWidth: 0 },
-  rowTitle: { color: "#cdd6f4", fontSize: 14, fontWeight: "600" },
+  rowTitle: { color: workspacePalette.text, fontSize: 14, fontWeight: "600" },
   rowTitleCompleted: {
-    color: "#6c7086",
+    color: workspacePalette.dim,
     textDecorationLine: "line-through",
   },
-  rowSubtext: { color: "#6c7086", fontSize: 11, marginTop: 1 },
+  rowSubtext: { color: workspacePalette.dim, fontSize: 11, marginTop: 1 },
   rowMenuButton: { margin: 0 },
-  menuContent: { backgroundColor: "#1e1e2e" },
+  menuContent: { backgroundColor: workspacePalette.surface },
 
   closedSection: { marginTop: 2 },
   closedHeader: {
@@ -595,23 +596,23 @@ const styles = StyleSheet.create({
     borderRadius: 8,
     borderWidth: 1,
     borderStyle: "dashed",
-    borderColor: "#45475a",
+    borderColor: workspacePalette.border,
   },
-  closedTitle: { color: "#a6adc8", fontSize: 12, fontWeight: "600", flex: 1 },
+  closedTitle: { color: workspacePalette.muted, fontSize: 12, fontWeight: "600", flex: 1 },
   closedBody: { paddingLeft: 10, paddingTop: 4, gap: 4 },
 
   empty: { paddingTop: 80, alignItems: "center" },
-  emptyText: { color: "#a6adc8" },
+  emptyText: { color: workspacePalette.muted },
   fab: {
     position: "absolute",
     right: 16,
     bottom: 16,
     backgroundColor: "#7c3aed",
   },
-  dialog: { backgroundColor: "#1e1e2e" },
-  dialogTitle: { color: "#cdd6f4" },
+  dialog: { backgroundColor: workspacePalette.surface },
+  dialogTitle: { color: workspacePalette.text },
   input: { marginBottom: 12 },
-  fieldLabel: { color: "#a6adc8", fontSize: 12, marginBottom: 6 },
+  fieldLabel: { color: workspacePalette.muted, fontSize: 12, marginBottom: 6 },
   spacePicker: {
     flexDirection: "row",
     flexWrap: "wrap",

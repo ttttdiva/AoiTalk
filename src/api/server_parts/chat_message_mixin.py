@@ -10,14 +10,20 @@ from collections.abc import Mapping
 from typing import Any, Iterable
 
 from ..server_shared import *  # noqa: F401,F403
+from ...persona_slot import current as persona
 from ...assistant.chat_attachment_utils import (
     add_project_attachment_context_marker,
     verified_project_attachment_items,
 )
 from ...memory.conversation_repository import ConversationRepository
+from ...services.conversation_notification_service import (
+    deliver_ai_reply_notice,
+    deliver_human_message_notice,
+)
 from ...services.turn_context import reset_turn_context, set_turn_context
+from ...services.group_assistant import assistant_mentions_for_turn, speaker_label
 from ...services.mention_resolver import normalize_mentions, resolve_mentions
-from ...services.privacy_masking_projection import is_privacy_masking_source
+from ...utils.datetime_utils import utc_isoformat
 
 
 _DOCS_NODE_REFERENCE_RE = re.compile(
@@ -621,24 +627,20 @@ async def _resolve_authorized_skill_slash_command(
     *,
     project_id: Optional[str],
     sender_user_id: str,
-    session_id: Optional[str] = None,
-    message_id: Optional[str] = None,
-    agent_run_id: Optional[str] = None,
-    client_message_id: Optional[str] = None,
 ) -> Optional[str]:
-    """Resolve a slash Skill through the compatibility resolver and receipt actual use."""
+    """Expand a slash Skill for its authenticated sender."""
     if not message.lstrip().startswith("/"):
         return None
 
     from uuid import UUID
 
     from ...services.project_context import ProjectContextResolver
-    from ...services.skill_learning_service import SkillLearningService
-    from ...skills.slash import (
-        resolve_skill_slash_invocation,
-        resolve_skill_slash_command,
-    )
+    from ...skills.slash import resolve_skill_slash_command
+    from ...services.user_skill_scope import skill_owner_key
 
+    # 個人スキルは認証済みの送信者本人の分だけを解決対象にする。
+    owner = skill_owner_key(sender_user_id)
+    owner_kwargs = {"user_id": owner} if owner else {}
     authorized_project_id: Optional[str] = None
     if project_id:
         try:
@@ -661,42 +663,11 @@ async def _resolve_authorized_skill_slash_command(
                     )
                     authorized_project_id = None
 
-    # A provenance-bearing invocation must resolve exactly once.  Rendering
-    # and the receipt therefore share one SkillTargetSnapshot instead of
-    # re-reading the canonical target after prompt expansion.
-    if message_id or agent_run_id:
-        resolution = resolve_skill_slash_invocation(
-            message,
-            project_id=authorized_project_id,
-        )
-        if resolution is None:
-            return None
-        rendered = resolution.rendered
-        if resolution.rendered_snapshot is not None:
-            try:
-                await SkillLearningService().record_usage(
-                    actor_id=str(sender_user_id),
-                    skill=resolution.skill,
-                    invocation_path="slash",
-                    outcome="success",
-                    project_id=authorized_project_id,
-                    session_id=session_id,
-                    message_id=message_id,
-                    agent_run_id=agent_run_id,
-                    client_message_id=client_message_id,
-                    rendered_snapshot=resolution.rendered_snapshot,
-                )
-            except Exception:
-                logger.exception("Failed to persist slash Skill usage receipt")
-        return rendered
-
-    # Preserve the historical string-only compatibility resolver for callers
-    # that have no receipt provenance.  The resolver itself now uses the same
-    # canonical snapshot safety and remains global-only when Project ACL
-    # authorization above fails.
+    # Without Project authorization above the resolver remains global-only.
     return resolve_skill_slash_command(
         message,
         project_id=authorized_project_id,
+        **owner_kwargs,
     )
 
 
@@ -849,10 +820,15 @@ class ChatMessageMixin:
             results.append(video_result)
 
         if results:
-            attachment_context = inject_media_recognition_results(
-                attachment_context,
-                results,
-            )
+            recognized = []
+            for result in results:
+                if getattr(result, "status", "") == "reference":
+                    if result.result not in (attachment_context or ""):
+                        attachment_context = "\n".join(filter(None, (attachment_context, result.result)))
+                else:
+                    recognized.append(result)
+            if recognized:
+                attachment_context = inject_media_recognition_results(attachment_context, recognized)
             metadata = [result.to_metadata() for result in results if hasattr(result, "to_metadata")]
         return direct_image_data, attachment_context, metadata
 
@@ -1170,6 +1146,8 @@ class ChatMessageMixin:
                         "session_id": session_id,
                         "role": "user",
                         "message_id": source_message_id,
+                        "created_at": utc_isoformat(_field(user_message, "created_at")),
+                        "client_message_id": client_message_id,
                     },
                 )
         except Exception:
@@ -1488,6 +1466,8 @@ class ChatMessageMixin:
                         "session_id": session_id,
                         "role": "assistant",
                         "message_id": str(_field(assistant_message, "id", "")),
+                        "created_at": utc_isoformat(_field(assistant_message, "created_at")),
+                        "client_message_id": client_message_id,
                     },
                 )
             if session_id:
@@ -1502,30 +1482,6 @@ class ChatMessageMixin:
                 )
         except Exception:
             logger.warning("Failed to broadcast masking result message")
-
-        # Masking receipts are intentionally global and source-bound.  They
-        # must not flow through the normal LearningCaptureRouter path.
-        if source_message_id and session_id:
-            try:
-                from ...services.skill_learning_service import SkillLearningService
-
-                await SkillLearningService().record_builtin_masking_usage(
-                    actor_id=sender_user_id,
-                    session_id=session_id,
-                    message_id=source_message_id,
-                    agent_run_id=None,
-                    outcome="error" if operation_error else "success",
-                    # The source message is the invocation identity.  Keep
-                    # retries idempotent even when a transient first attempt
-                    # recorded an error and a later attempt reaches the
-                    # local transformer successfully.
-                    idempotency_key=f"masking:{source_message_id}",
-                    project_id=None,
-                )
-            except Exception:
-                # Receipt persistence is an audit side effect; never expose a
-                # database/validation detail in the masking response.
-                logger.warning("Failed to record built-in masking receipt")
 
         # A legacy/outbox callback can still deliver a masking payload after a
         # process restart.  Settle its lease/run exactly once and mark the
@@ -1564,6 +1520,7 @@ class ChatMessageMixin:
     async def _handle_user_message(self, data: dict):
         """Handle user message with optional image, session_id, and project_id"""
         from ...services.admin_restart_admission import (
+            AdminRestartPendingError,
             begin_chat_request,
             finish_chat_request,
         )
@@ -1575,7 +1532,23 @@ class ChatMessageMixin:
                 setattr(active_task, "_conversation_session_id", str(session_id).strip())
             except Exception:
                 pass
-        admission_task = begin_chat_request(self)
+        try:
+            admission_task = begin_chat_request(self)
+        except AdminRestartPendingError:
+            # A restart is being prepared.  A durable REST delivery must
+            # keep its retry semantics, so it still fails here.  A direct
+            # WebSocket message is a human send: persist and deliver it and
+            # skip the AI turn instead (contract §1).
+            lifecycle = (
+                data.get("_dispatch_delivery_lifecycle")
+                if isinstance(data, dict)
+                else None
+            )
+            if isinstance(lifecycle, dict):
+                raise
+            if isinstance(data, dict):
+                data["_admission_closed"] = True
+            return await self._handle_user_message_admitted(data)
         try:
             return await self._handle_user_message_admitted(data)
         finally:
@@ -1621,7 +1594,6 @@ class ChatMessageMixin:
             raise PermissionError("Authentication state is unavailable")
         from .conversation_mixin import (
             TRUSTED_LEGACY_MARKER,
-            TRUSTED_TYPED_RESUME_MARKER,
         )
 
         trusted_legacy = data.get("_trusted_legacy") is TRUSTED_LEGACY_MARKER
@@ -1633,7 +1605,11 @@ class ChatMessageMixin:
         # not a model-provided flag.  Keep the value out of the model prompt
         # and carry only the trusted enum through the turn context.
         cloud_advisor_origin = None
-        if data.get("cloud_advisor_explicit") is True and (
+        # 利用者が自分で ``/cloud`` を打った場合も、クラウドへ頼む明示の意思。
+        if (
+            data.get("cloud_advisor_explicit") is True
+            or str(data.get("message") or "").lstrip().split(maxsplit=1)[:1] == ["/cloud"]
+        ) and (
             sender_identity_available
             or (auth_enabled is False and trusted_legacy)
         ):
@@ -1656,39 +1632,7 @@ class ChatMessageMixin:
             sanitize_command_capabilities(data.get("command_capabilities")),
         )
         help_requested = "aoitalk_help" in command_capabilities
-        context_project_hint_id = data.get("context_project_hint_id")
-        if context_project_hint_id not in (None, ""):
-            from uuid import UUID
-
-            if not sender_identity_available:
-                raise PermissionError("Authenticated user identity is required")
-            try:
-                context_project_hint_id = str(UUID(str(context_project_hint_id)))
-            except (TypeError, ValueError):
-                raise ValueError("Invalid context project hint") from None
-            if project_id not in (None, ""):
-                raise ValueError(
-                    "context_project_hint_id requires a projectless root turn"
-                )
-            hint_checker = getattr(self, "_assert_project_read_access_for_turn", None)
-            if not callable(hint_checker):
-                raise RuntimeError("Project access checker is unavailable")
-            await hint_checker(
-                UUID(context_project_hint_id),
-                user_id=sender_user_id,
-                user_role=sender_user_role,
-            )
-            conversation = await ConversationRepository().get_session_by_id(
-                session_id,
-                with_messages=False,
-            )
-            if conversation is None:
-                raise ValueError("Session not found")
-            if conversation.project_id is not None:
-                raise ValueError("AoiDots root session must remain projectless")
-            # Keep the hint as a child-work reference only.  It never becomes
-            # TurnContext.project_id or a root ConversationSession attachment.
-            project_id = None
+        context_project_hint_id = None
 
         if help_requested:
             # Help is a Guide-only controller turn. Audio/video recognition is
@@ -1715,10 +1659,19 @@ class ChatMessageMixin:
                     raise PermissionError("Authenticated user identity is required")
                 from uuid import UUID
 
-                await self._assert_project_write_access_for_turn(
-                    UUID(str(project_id)),
-                    user_id=sender_user_id,
-                )
+                # Shared group turns are persisted and fanned out by
+                # _handle_shared_group_message, which re-checks
+                # conversation membership; a joined member with project
+                # read (already verified by
+                # _attach_project_to_conversation_if_missing) must be
+                # able to send. The project-write grant is only
+                # required for the personal generation path, where the
+                # turn may mutate the session. (Task b1735021, F-B.)
+                if not await self._session_is_shared_group_chat(session_id):
+                    await self._assert_project_write_access_for_turn(
+                        UUID(str(project_id)),
+                        user_id=sender_user_id,
+                    )
         edit_message_id = data.get("edit_message_id")
         response_model = sanitize_response_model_selection(data.get("response_model"))
         client_message_id = data.get("client_message_id")
@@ -1728,20 +1681,9 @@ class ChatMessageMixin:
         persisted_user_message_id = data.get("persisted_user_message_id")
         if not isinstance(persisted_user_message_id, str) or not persisted_user_message_id:
             persisted_user_message_id = None
-        trusted_typed_resume = (
-            data.get("_trusted_typed_resume") is TRUSTED_TYPED_RESUME_MARKER
-        )
-        typed_resume_answer = (
-            trusted_typed_resume and data.get("typed_resume_answer") is True
-        )
-        typed_resume_answer_body = (
-            data.get("typed_resume_answer_body") if trusted_typed_resume else None
-        )
-        if typed_resume_answer and not isinstance(typed_resume_answer_body, str):
-            raise ValueError("typed resume answer body is missing")
-        typed_resume_answer_id = (
-            data.get("typed_resume_answer_id") if trusted_typed_resume else None
-        )
+        typed_resume_answer = False
+        typed_resume_answer_body = None
+        typed_resume_answer_id = None
         attachments = sanitize_chat_attachments(data.get("attachments"))
         if video_data is None and not help_requested:
             for attachment in attachments:
@@ -1771,6 +1713,12 @@ class ChatMessageMixin:
             include_project_context = False
         if context_project_hint_id is not None:
             include_project_context = False
+        if data.get("memory_capture_target") not in (None, "project"):
+            raise ValueError("invalid_memory_capture_target")
+        if data.get("memory_capture_target") == "project" and (
+            not project_id or not include_project_context
+        ):
+            raise ValueError("project_capture_requires_project_context")
         verified_attachment_items = _server_verified_project_attachment_items(
             self,
             attachments,
@@ -1787,12 +1735,28 @@ class ChatMessageMixin:
         verified_project_attachment = bool(verified_attachment_items)
         # ``mentions`` is a structured payload.  The display label is never an
         # identity source; all IDs are re-resolved against server ACL/DB below.
-        mentions = normalize_mentions(data.get("mentions", []))
+        # The raw list is kept for response-target selection: normalize_mentions()
+        # drops ``type=agent`` (not a resolvable resource type), so a normalized
+        # list can never carry an explicit @agent mention to the selector
+        # (contract §2).  Selection only compares the id against joined
+        # participants, never echoes it to a model.
+        raw_group_mentions = data.get("mentions", [])
+        mentions = normalize_mentions(raw_group_mentions)
         sender_display_name = str(
             data.get("_sender_display_name")
             or data.get("_sender_user_id")
             or "default_user"
         )
+        if session_id and sender_user_id and not help_requested:
+            # 人同士の会話は本文の ``@アシスタント`` で呼んだ時だけAIが応答する。
+            # 応答先の選択にだけ使い、本文の参照解決には加えない。
+            raw_group_mentions, _ = await assistant_mentions_for_turn(
+                session_id=str(session_id),
+                sender_user_id=str(sender_user_id),
+                message=raw_user_message,
+                mentions=raw_group_mentions,
+                config=getattr(self, "config", None),
+            )
         if app_id and not help_requested:
             await self._attach_app_to_conversation_if_missing(
                 session_id,
@@ -1928,6 +1892,19 @@ class ChatMessageMixin:
                     "app_id": None if help_requested else (str(app_id) if app_id else None),
                     "app_target_id": None if help_requested else (str(app_target_id) if app_target_id else None),
                 }
+                # Group only: the shared-group decision is made before
+                # this fallback run (contract §2).  Forward the selected
+                # participant agent so the run service pins its exact
+                # revision snapshot; without this the run fell back to the
+                # canonical/default agent while the display sender showed
+                # the selected one.  Personal sessions keep agent_id unset
+                # so the canonical pin runs.
+                if (
+                    group_response_decision is not None
+                    and getattr(group_response_decision, "state", None) == "queued"
+                    and getattr(group_response_decision, "agent_id", None)
+                ):
+                    run_kwargs["agent_id"] = str(group_response_decision.agent_id)
                 service = AgentRunService(
                     config=getattr(self, "config", None),
                 )
@@ -2134,6 +2111,8 @@ class ChatMessageMixin:
                                         if isinstance(source_message, Mapping)
                                         else source_message.id
                                     ),
+                                    "created_at": utc_isoformat(source_message.get("created_at") if isinstance(source_message, Mapping) else getattr(source_message, "created_at", None)),
+                                    "client_message_id": client_message_id,
                                 },
                             )
                         except Exception:
@@ -2307,6 +2286,8 @@ class ChatMessageMixin:
                                     else assistant_message.id
                                 ),
                                 "agent_run_id": agent_run_id,
+                                "created_at": utc_isoformat(assistant_message.get("created_at") if isinstance(assistant_message, Mapping) else getattr(assistant_message, "created_at", None)),
+                                "client_message_id": client_message_id,
                             },
                         )
                     except Exception:
@@ -2324,7 +2305,25 @@ class ChatMessageMixin:
 
         # Preserve normal-turn ordering while ensuring Help grounding failure
         # happens before its direct-WebSocket fallback run is created.
-        if not help_requested and not await _ensure_fallback_agent_run():
+        # For a shared group, decide the AI turn before creating the
+        # fallback run: a skipped turn (contract §1/§2) creates no AgentRun.
+        # Help turns skip group selection entirely (see below).
+        group_response_decision = None
+        admission_closed = bool(data.get("_admission_closed"))
+        if session_id and not help_requested:
+            group_response_decision = await self._decide_shared_group_response(
+                session_id=session_id,
+                mentions=raw_group_mentions,
+                admission_closed=admission_closed,
+            )
+        if (
+            agent_run_id is None
+            and group_response_decision is not None
+            and group_response_decision.state != "queued"
+        ):
+            # A skipped group turn creates no AgentRun.
+            agent_run_id = None
+        elif not help_requested and not await _ensure_fallback_agent_run():
             return
 
         resolved_docs_reference_ids: List[str] = []
@@ -2341,6 +2340,7 @@ class ChatMessageMixin:
                 user_role=sender_user_role,
                 is_admin=sender_user_role == "admin" or data.get("_sender_is_admin") is True,
                 include_project_context=include_project_context,
+                session_id=session_id,
             )
             mention_context_parts: list[str] = []
             docs_mention_tokens: list[str] = []
@@ -2452,18 +2452,6 @@ class ChatMessageMixin:
                 message,
                 project_id=project_id,
                 sender_user_id=sender_user_id,
-                session_id=str(session_id) if session_id else None,
-                message_id=(
-                    str(data.get("persisted_user_message_id"))
-                    if data.get("persisted_user_message_id")
-                    else None
-                ),
-                agent_run_id=str(agent_run_id) if agent_run_id else None,
-                client_message_id=(
-                    str(data.get("client_message_id"))
-                    if data.get("client_message_id")
-                    else None
-                ),
             )
             if skill_prompt is not None:
                 llm_message = skill_prompt
@@ -2512,6 +2500,7 @@ class ChatMessageMixin:
             "project_id": str(project_id) if project_id else None,
             "context_project_hint_id": context_project_hint_id,
             "include_project_context": include_project_context,
+            "memory_capture_target": data.get("memory_capture_target"),
             "session_id": str(session_id) if session_id else None,
             "message_id": persisted_user_message_id,
             "client_message_id": client_message_id,
@@ -2692,6 +2681,11 @@ class ChatMessageMixin:
             log_parts.append("[new conversation]")
         logger.info(" ".join(log_parts))
 
+        if resume_note := str(data.get("_restart_resume_handover_note") or "").strip():
+            from ...services.aoidots_desk import continuation_prompt
+
+            llm_message = f"{llm_message}\n\n{continuation_prompt(resume_note)}"
+
         group_handled = False
         if session_id and not help_requested:
             group_turn_context_token = _set_turn_context_compat(**turn_context_kwargs)
@@ -2714,11 +2708,9 @@ class ChatMessageMixin:
                     attachment_context=attachment_context,
                     media_recognition_metadata=media_recognition_metadata,
                     docs_reference_ids=tuple(resolved_docs_reference_ids),
-                    mentions=mentions,
+                    mentions=raw_group_mentions,
                     task_id=task_id,
                     explicit_references=explicit_references,
-                    agent_dialogue=data.get("agent_dialogue"),
-                    dialogue_transport=data.get("_dialogue_transport") is True,
                     typed_resume_answer=typed_resume_answer,
                     typed_resume_answer_body=typed_resume_answer_body,
                     typed_resume_answer_id=typed_resume_answer_id,
@@ -2729,6 +2721,10 @@ class ChatMessageMixin:
                     persisted_user_message_id=persisted_user_message_id,
                     agent_run_id=agent_run_id,
                     dispatch_lifecycle=dispatch_lifecycle,
+                    response_started_at_monotonic=response_started_at_monotonic,
+                    response_decision=group_response_decision,
+                    admission_closed=admission_closed,
+                    response_model=response_model,
                 )
             finally:
                 reset_turn_context(group_turn_context_token)
@@ -2768,21 +2764,33 @@ class ChatMessageMixin:
             "mentions": mentions,
         }
 
-        # Broadcast to clients
-        self.manager.add_to_history(user_entry)
-        await self._broadcast_new_message(user_entry)
+        if not data.get("_restart_resume_from_run_id"):
+            # Broadcast to clients
+            self.manager.add_to_history(user_entry)
+            await self._broadcast_new_message(user_entry)
         if skip_user_persistence and persisted_user_message_id:
+            from ...assistant.chat_turn_persistence import ChatTurnPersistence
+
+            persisted_user = None
+            try:
+                persisted_user = await ChatTurnPersistence().load_message(persisted_user_message_id)
+            except Exception:
+                logger.warning("Failed to load persisted user message timestamp: %s", persisted_user_message_id, exc_info=True)
             await self.broadcast_stream_event(
                 "conversation_persisted",
                 {
                     "session_id": session_id,
                     "role": "user",
                     "message_id": persisted_user_message_id,
+                    "created_at": utc_isoformat(getattr(persisted_user, "created_at", None)),
+                    "client_message_id": client_message_id,
                 },
             )
 
         # Call user input callback with session_id and project_id
-        if self.on_user_input:
+        # While restart admission is closed, no new AI turn starts: the
+        # human message above is already broadcast/persisted.
+        if self.on_user_input and not admission_closed:
             try:
                 callback_turn_context_token = _set_turn_context_compat(
                     **turn_context_kwargs
@@ -2860,6 +2868,130 @@ class ChatMessageMixin:
                 )
                 raise
 
+    async def _broadcast_realtime_ai_state(
+        self, *, session_id: str, agent_run_id: str | None, state: str
+    ) -> None:
+        """Broadcast an ``ai_state`` event (best effort)."""
+
+        if not agent_run_id:
+            return
+        try:
+            await self.broadcast_stream_event(
+                "ai_state",
+                {
+                    "session_id": session_id,
+                    "agent_run_id": agent_run_id,
+                    "state": state,
+                },
+            )
+        except Exception:
+            logger.warning("Failed to broadcast ai_state %s", state, exc_info=True)
+
+    async def _send_realtime_message_ack(
+        self,
+        *,
+        session_id: str,
+        client_message_id: str | None,
+        message_id: str,
+        user_id: str,
+        ai_state: str | None = None,
+        ai_reason: str | None = None,
+    ) -> None:
+        """Send ``message_ack`` to the sender only (best effort).
+
+        The REST path does not send this; its HTTP 202 is the ACK.
+        """
+
+        manager = getattr(self, "manager", None)
+        broadcast = getattr(manager, "broadcast", None) if manager is not None else None
+        if not callable(broadcast):
+            return
+        payload: dict[str, Any] = {
+            "type": "message_ack",
+            "session_id": session_id,
+            "client_message_id": client_message_id,
+            "message_id": message_id,
+            "status": "persisted",
+        }
+        if ai_state is not None:
+            payload["ai"] = {"state": ai_state, "reason": ai_reason}
+        try:
+            await broadcast(payload, user_id=user_id)
+        except Exception:
+            logger.warning("Failed to send message_ack", exc_info=True)
+
+    async def _decide_shared_group_response(
+        self,
+        *,
+        session_id: str,
+        mentions: Any,
+        admission_closed: bool,
+    ) -> Any | None:
+        """Decide the AI turn for a shared-group message, or None.
+
+        Returns None for non-group sessions and when the session cannot be
+        loaded; the caller then falls back to the historical behaviour
+        (create the fallback run and let the group handler decide).
+        """
+
+        try:
+            from ...memory.conversation_repository import ConversationRepository
+            from ...services.conversation_response_target import (
+                select_conversation_response_target,
+            )
+
+            repo = ConversationRepository()
+            session = await repo.get_session_by_id(session_id, with_messages=False)
+            if session is None or not getattr(session, "is_group_chat", False):
+                return None
+            participants = await repo.get_session_participants(session_id)
+            waiting_stop = False
+            try:
+                status = self.get_conversation_generation_status(session_id)
+                waiting_stop = bool(
+                    isinstance(status, Mapping)
+                    and status.get("running")
+                    and str(status.get("status") or "") == "cancellation_pending"
+                )
+            except Exception:
+                waiting_stop = False
+            return select_conversation_response_target(
+                sender_type="user",
+                mentions=mentions,
+                participants=participants,
+                is_group_chat=True,
+                callback_available=self.on_user_input is not None,
+                admission_open=not admission_closed,
+                generation_waiting_stop=waiting_stop,
+            )
+        except Exception:
+            logger.warning(
+                "Failed to decide shared-group response target for %s",
+                session_id,
+                exc_info=True,
+            )
+            return None
+
+    async def _session_is_shared_group_chat(
+        self, session_id: Optional[str]
+    ) -> bool:
+        """Return True when the session is a shared group conversation.
+
+        A missing session (or a lookup failure) is not a group chat, so
+        the project-write check still applies there. (Task b1735021, F-B.)
+        """
+        if not session_id:
+            return False
+        from ...memory.conversation_repository import ConversationRepository
+
+        try:
+            session = await ConversationRepository().get_session_by_id(
+                session_id, with_messages=False
+            )
+        except Exception:
+            return False
+        return bool(session and getattr(session, "is_group_chat", False))
+
     async def _handle_shared_group_message(
         self,
         *,
@@ -2881,8 +3013,6 @@ class ChatMessageMixin:
         media_recognition_metadata: Optional[List[Dict[str, Any]]] = None,
         docs_reference_ids: Optional[Iterable[str]] = None,
         mentions: Optional[Iterable[Dict[str, Any]]] = None,
-        agent_dialogue: Optional[Mapping[str, Any]] = None,
-        dialogue_transport: bool = False,
         typed_resume_answer: bool = False,
         typed_resume_answer_body: Optional[str] = None,
         typed_resume_answer_id: Optional[str] = None,
@@ -2895,6 +3025,12 @@ class ChatMessageMixin:
         persisted_user_message_id: Optional[str] = None,
         agent_run_id: Optional[str] = None,
         dispatch_lifecycle: Optional[Dict[str, Any]] = None,
+        response_started_at_monotonic: Optional[float] = None,
+        response_decision: Any | None = None,
+        admission_closed: bool = False,
+        allow_no_agent_run: bool = False,
+        skip_user_broadcast: bool = False,
+        response_model: Optional[Dict[str, str]] = None,
     ) -> bool:
         """Persist and fan out a shared group message if the session is shared.
 
@@ -2946,7 +3082,7 @@ class ChatMessageMixin:
                     raise ValueError(
                         "persisted user message id is required when persistence is skipped"
                     )
-                if not agent_run_id:
+                if not agent_run_id and not allow_no_agent_run:
                     raise ValueError(
                         "agent run id is required when reusing a persisted user message"
                     )
@@ -2957,7 +3093,7 @@ class ChatMessageMixin:
                         dispatch_lifecycle.get("agent_run_id") or ""
                     ).strip()
                     lifecycle_terminal = dispatch_lifecycle.get("terminal")
-                if (
+                if agent_run_id and (
                     not callable(lifecycle_terminal)
                     or lifecycle_agent_run_id != str(agent_run_id).strip()
                 ):
@@ -2990,19 +3126,8 @@ class ChatMessageMixin:
                 persisted_sender_id = str(
                     getattr(persisted, "sender_id", "") or ""
                 ).strip()
-                dialogue_marker = agent_dialogue
-                internal_dialogue_message = bool(
-                    dialogue_transport is True
-                    and isinstance(dialogue_marker, Mapping)
-                )
-                expected_sender_type = (
-                    "agent" if internal_dialogue_message else "user"
-                )
-                expected_sender_id = (
-                    str(dialogue_marker.get("source_agent_id") or "").strip()
-                    if internal_dialogue_message
-                    else str(sender_user_id).strip()
-                )
+                expected_sender_type = "user"
+                expected_sender_id = str(sender_user_id).strip()
                 if (
                     persisted_sender_type != expected_sender_type
                     or not expected_sender_id
@@ -3036,20 +3161,25 @@ class ChatMessageMixin:
                 # and belongs to this current session/principal.  This keeps a
                 # forged body (or a stale callback from another run) from
                 # attaching an assistant response to an unrelated message.
-                from ...services.agent_run_service import AgentRunService
+                if agent_run_id:
+                    from ...services.agent_run_service import AgentRunService
 
-                run = await AgentRunService(
-                    config=getattr(self, "config", None),
-                ).get_run(agent_run_id)
-                if not isinstance(run, dict):
-                    raise ValueError("agent run for persisted user message not found")
-                if (
-                    str(run.get("trigger_message_id") or "")
-                    != str(persisted_user_message_id)
-                    or str(run.get("session_id") or "") != str(session_id)
-                    or str(run.get("user_id") or "") != str(sender_user_id)
-                ):
-                    raise PermissionError("agent run provenance does not match user message")
+                    run = await AgentRunService(
+                        config=getattr(self, "config", None),
+                    ).get_run(agent_run_id)
+                    if not isinstance(run, dict):
+                        raise ValueError(
+                            "agent run for persisted user message not found"
+                        )
+                    if (
+                        str(run.get("trigger_message_id") or "")
+                        != str(persisted_user_message_id)
+                        or str(run.get("session_id") or "") != str(session_id)
+                        or str(run.get("user_id") or "") != str(sender_user_id)
+                    ):
+                        raise PermissionError(
+                            "agent run provenance does not match user message"
+                        )
             else:
                 persisted = await repo.add_message(
                     session_id=session_id,
@@ -3068,6 +3198,7 @@ class ChatMessageMixin:
                 # dispatches take the skip branch above and are therefore not
                 # duplicated here.
                 if persisted and agent_run_id and sender_user_id:
+                    from ...services.turn_context import get_turn_context
                     from ...services.learning_capture_router import (
                         capture_direct_websocket_learning_best_effort,
                     )
@@ -3084,32 +3215,81 @@ class ChatMessageMixin:
                         message_id=str(persisted.id),
                         agent_run_id=str(agent_run_id),
                         client_message_id=client_message_id,
+                        **({"memory_capture_target": "project"} if get_turn_context().memory_capture_target == "project" else {}),
                     )
-            await self.broadcast_stream_event(
-                "conversation_persisted",
-                {
-                    "session_id": session_id,
-                    "role": "user",
-                    "message_id": str(persisted.id),
-                },
-            )
+            persisted_created_at = getattr(persisted, "created_at", None)
+            if not skip_user_broadcast:
+                await self.broadcast_stream_event(
+                    "conversation_persisted",
+                    {
+                        "session_id": session_id,
+                        "role": "user",
+                        "message_id": str(persisted.id),
+                        "sender_type": "user",
+                        "sender_id": sender_user_id,
+                        "sender_display_name": sender_display_name,
+                        "client_message_id": client_message_id,
+                        "created_at": utc_isoformat(persisted_created_at),
+                    },
+                )
+            if not skip_user_persistence and persisted is not None:
+                # Direct WebSocket send: this handler persisted the row.
+                # The REST path notifies at dispatch instead.
+                await deliver_human_message_notice(
+                    self,
+                    session_id=session_id,
+                    message_id=str(persisted.id),
+                    sender_user_id=sender_user_id,
+                    sender_display_name=sender_display_name,
+                )
+            decision = response_decision
+            if isinstance(decision, Mapping):
+                from ...services.conversation_response_target import (
+                    ResponseTargetDecision,
+                )
 
-            participants = await repo.get_session_participants(session_id)
-            character_slugs = [
-                p.participant_id
-                for p in participants
-                if p.participant_type == "character"
-                and p.status == "joined"
-                and p.auto_respond
-            ]
-            agent_ids = [
-                p.participant_id
-                for p in participants
-                if p.participant_type == "agent"
-                and p.status == "joined"
-                and p.auto_respond
-            ]
-            agent_handoff_available = bool(agent_ids and self.on_user_input)
+                decision = ResponseTargetDecision(
+                    state=str(decision.get("state") or "skipped_no_responder"),
+                    agent_id=decision.get("agent_id"),
+                    reason=decision.get("reason"),
+                    characters=tuple(decision.get("characters") or ()),
+                )
+            if decision is None:
+                participants = await repo.get_session_participants(session_id)
+                from ...services.conversation_response_target import (
+                    select_conversation_response_target,
+                )
+
+                decision = select_conversation_response_target(
+                    sender_type="user",
+                    # Raw structured mentions (see F1): the normalized list
+                    # drops ``type=agent``.
+                    mentions=mentions,
+                    participants=participants,
+                    is_group_chat=True,
+                    callback_available=self.on_user_input is not None,
+                    admission_open=not admission_closed,
+                    generation_waiting_stop=False,
+                )
+            character_slugs = list(decision.characters)
+            selected_agent_id = decision.agent_id
+            # An agent handoff needs the selected agent, a ready LLM
+            # callback, and a durable run to fence the turn.  A skipped
+            # turn (no run) never hands off.
+            agent_handoff_available = bool(
+                selected_agent_id and self.on_user_input and agent_run_id
+            )
+            if not skip_user_persistence:
+                # Direct WebSocket send: acknowledge the sender only.  The
+                # REST path does not send this; its HTTP 202 is the ACK.
+                await self._send_realtime_message_ack(
+                    session_id=session_id,
+                    client_message_id=client_message_id,
+                    message_id=str(persisted.id),
+                    user_id=sender_user_id,
+                    ai_state=decision.state,
+                    ai_reason=decision.reason,
+                )
 
             if not character_slugs and not agent_handoff_available:
                 # A shared group with no currently eligible auto-responder is
@@ -3163,39 +3343,33 @@ class ChatMessageMixin:
                         raise RuntimeError(
                             "failed to terminalize group run without responder"
                         )
-                await self.broadcast_stream_event(
-                    "stream_end",
-                    {
-                        "session_id": session_id,
-                        "agent_run_id": agent_run_id,
-                        "status": "completed",
-                        "message": no_responder_reason,
-                    },
-                )
+                if agent_run_id:
+                    await self.broadcast_stream_event(
+                        "stream_end",
+                        {
+                            "session_id": session_id,
+                            "agent_run_id": agent_run_id,
+                            "status": "completed",
+                            "message": no_responder_reason,
+                        },
+                    )
+                    await self._broadcast_realtime_ai_state(
+                        session_id=session_id,
+                        agent_run_id=agent_run_id,
+                        state="completed",
+                    )
                 return True
 
             if character_slugs:
-                from ...llm.group_chat_manager import GroupChatManager
-
-                messages = await repo.get_session_messages(session_id, limit=50)
-                history = []
-                for item in messages:
-                    # Raw ``/masking`` source turns are retained in the
-                    # durable transcript for audit/UI, but must never be
-                    # replayed to character/agent providers.
-                    if is_privacy_masking_source(item):
-                        continue
-                    sender = item.sender_display_name or (
-                        (item.message_metadata or {}).get("character_name")
-                    )
-                    content = item.content
-                    if sender:
-                        content = f"[{sender}]: {content}"
-                    history.append({"role": item.role, "content": content})
-
-                manager = GroupChatManager(
+                response_input = build_message_with_attachment_context(
+                    message,
+                    attachment_context,
+                )
+                responses, finish_group = await persona().group_responses(
                     config=self.config,
-                    character_slugs=character_slugs,
+                    names=character_slugs,
+                    session_context=getattr(session, "context", None),
+                    response_model=response_model,
                     user_id=(
                         sender_user_id
                         if sender_user_id and sender_user_id != "default_user"
@@ -3203,38 +3377,69 @@ class ChatMessageMixin:
                     ),
                     session_id=str(session_id),
                     project_id=str(project_id) if project_id else None,
-                )
-                response_input = build_message_with_attachment_context(
-                    message,
-                    attachment_context,
-                )
-                responses = await manager.generate_responses(
                     user_message=response_input,
-                    history=history,
                     strategy="round_robin",
+                    source_message_id=str(persisted.id),
                 )
+                last_character_message_id = None
+                saved_messages = []
                 for response in responses:
                     saved = await repo.add_message(
                         session_id=session_id,
                         role="assistant",
                         content=response["content"],
-                        metadata={"character_name": response["character_slug"]},
+                        metadata={
+                            "character_name": response["character_slug"],
+                            **({"invoker_user_id": str(sender_user_id)} if sender_user_id else {}),
+                        },
                         sender_type="character",
                         sender_id=response["character_slug"],
                         sender_display_name=response.get("character_name"),
                     )
+                    last_character_message_id = str(saved.id)
+                    saved_messages.append((response["character_slug"], last_character_message_id))
+                    saved_created_at = getattr(saved, "created_at", None)
                     await self.broadcast_stream_event(
                         "conversation_persisted",
                         {
                             "session_id": session_id,
                             "role": "assistant",
                             "message_id": str(saved.id),
+                            "agent_run_id": agent_run_id,
+                            "client_message_id": client_message_id,
+                            "sender_type": "character",
+                            "sender_id": response["character_slug"],
+                            "sender_display_name": response.get("character_name"),
+                            "created_at": utc_isoformat(saved_created_at),
                         },
                     )
+                    if sender_user_id and str(response.get("content") or "").strip():
+                        await deliver_ai_reply_notice(
+                            self,
+                            session_id=session_id,
+                            message_id=str(saved.id),
+                            invoker_user_id=str(sender_user_id),
+                            sender_id=str(response["character_slug"]),
+                            sender_display_name=response.get("character_name"),
+                            content=response["content"],
+                        )
+
+                await finish_group(saved_messages)
 
             if agent_handoff_available:
+                # 返答は参加者の表示名で出す。名前のない行は従来どおりIDのまま。
+                agent_name = next(
+                    (
+                        str(row.display_name)
+                        for row in await repo.get_session_participants(session_id)
+                        if row.participant_type == "agent"
+                        and row.participant_id == selected_agent_id
+                        and getattr(row, "display_name", None) not in (None, "", selected_agent_id)
+                    ),
+                    selected_agent_id,
+                )
                 self._schedule_user_input_callback(
-                    message=message,
+                    message=speaker_label(session, "user", sender_display_name) + message,
                     persist_content=persist_content,
                     image_data=image_data,
                     session_id=session_id,
@@ -3258,16 +3463,24 @@ class ChatMessageMixin:
                     persisted_user_message_id=str(persisted.id),
                     agent_run_id=agent_run_id,
                     assistant_sender_type="agent",
-                    assistant_sender_id=agent_ids[0],
-                    assistant_sender_display_name=agent_ids[0],
+                    assistant_sender_id=selected_agent_id,
+                    assistant_sender_display_name=agent_name,
                     sender_user_id=sender_user_id,
                     sender_display_name=sender_display_name,
-                    response_started_at_monotonic=time.monotonic(),
+                    response_started_at_monotonic=response_started_at_monotonic,
                     dispatch_lifecycle=dispatch_lifecycle,
                     typed_resume_answer=typed_resume_answer,
                     typed_resume_answer_body=typed_resume_answer_body,
                     typed_resume_answer_id=typed_resume_answer_id,
                 )
+                if dispatch_lifecycle is None:
+                    # Direct WebSocket turn: the REST path already reports
+                    # ai_state queued from the dispatch route.
+                    await self._broadcast_realtime_ai_state(
+                        session_id=session_id,
+                        agent_run_id=agent_run_id,
+                        state="queued",
+                    )
 
             if character_slugs and not agent_handoff_available:
                 # Character-only groups do not hand work to the assistant
@@ -3308,6 +3521,24 @@ class ChatMessageMixin:
                     )
                     if terminal_run is None:
                         raise RuntimeError("failed to terminalize character group run")
+                if agent_run_id:
+                    await self._broadcast_realtime_ai_state(
+                        session_id=session_id,
+                        agent_run_id=agent_run_id,
+                        state="completed",
+                    )
+                # Direct character-only WebSocket turns have no AgentRun, but
+                # still need a terminal event correlated by client_message_id.
+                await self.broadcast_stream_event(
+                    "stream_end",
+                    {
+                        "session_id": session_id,
+                        "agent_run_id": agent_run_id,
+                        "client_message_id": client_message_id,
+                        "message_id": last_character_message_id,
+                        "status": "completed",
+                    },
+                )
 
             return True
         except Exception:

@@ -1,0 +1,29 @@
+.indicators, .line, .notice { display: flex; align-items: center; min-width: 0; gap: 4px 8px; }
+.indicators, .count, .execution { color: var(--muted-foreground); font-size: var(--text-support); font-variant-numeric: tabular-nums; }
+.indicators { max-width: 55%; gap: 4px; font-size: var(--text-label); }
+.indicators > span { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.proposal { padding: 1px 5px; border-radius: var(--radius); color: var(--accent-foreground); background: var(--accent); }
+.notice { padding-inline: 12px; color: var(--destructive); font-size: var(--text-support); flex-wrap: wrap; }
+.notice button { color: var(--foreground); }
+.execution { min-width: 0; overflow-wrap: anywhere; display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; margin-block: 12px; }
+.execution .chatRow {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-width: 0;
+  text-align: left;
+  padding: 8px;
+  white-space: normal;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--muted-foreground);
+  font-size: var(--text-support);
+  font-weight: 400;
+}
+.execution .chatRow:hover { background: var(--muted); }
+.body { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; flex: 1; min-width: 0; }
+.line > :first-child, .body > :not(.line) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.line > :first-child { flex: 1; }
+.line strong { color: var(--foreground); font-weight: 550; font-size: var(--text-item); }
+.line time { flex: none; }

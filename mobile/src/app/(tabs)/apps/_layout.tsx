@@ -10,6 +10,7 @@ export default function AppsLayout() {
     >
       <Stack.Screen name="index" options={{ headerShown: false }} />
       <Stack.Screen name="[appId]" options={{ headerShown: false }} />
+      <Stack.Screen name="repository/[repositoryId]" options={{ title: "リポジトリ" }} />
     </Stack>
   );
 }

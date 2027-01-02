@@ -1,14 +1,17 @@
-"""Safe, in-process HTTP routing for the Grok Bot desktop gateway."""
+"""Safe, in-process HTTP access to the Grok Bot service."""
 
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import json
 import re
+import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import Mapping, Protocol
-from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
@@ -17,33 +20,17 @@ from .dpapi import DPAPIUnprotector
 from .profile import ProfileReader
 from .secrets import GrokCredentials, assert_account_pin, read_credentials
 
-ENSURE_SANDBOX_URL = "https://api2.cursor.sh/aiserver.v1.GrokBotService/EnsureSandBox"
 LIST_STATUSES_URL = (
     "https://api2.cursor.sh/aiserver.v1.GrokBotService/ListGrokBotAgentStatuses"
 )
 SAND_USAGE_URL = "https://api2.cursor.sh/aiserver.v1.DashboardService/GetSandUsageStatus"
+SEND_USER_MESSAGE_URL = "https://api2.cursor.sh/aiserver.v1.GrokBotService/SendGrokBotUserMessage"
 LIST_TRANSCRIPT_ENTRIES_URL = "https://api2.cursor.sh/aiserver.v1.GrokBotService/ListGrokBotTranscriptEntries"
 WATCH_TRANSCRIPTS_URL = "https://api2.cursor.sh/aiserver.v1.GrokBotService/WatchGrokBotTranscripts"
 _WATCH_STOP = object()
 MAX_STATUS_AGENT_IDS = 100
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 REQUEST_TIMEOUT_S = 30.0
-_RESERVED_HEADERS = frozenset(
-    {
-        "authorization",
-        "connection",
-        "connect-protocol-version",
-        "content-length",
-        "content-type",
-        "cookie",
-        "host",
-        "x-cursor-client-type",
-        "x-cursor-client-version",
-        "x-cursor-team-id",
-        "x-sand-box-namespace",
-    }
-)
-_HEADER_NAME = re.compile(r"^[!#$%&'*+\-.^_`|~0-9a-z]+$")
 _SAFE_REQUEST_ID = re.compile(
     r"^(?:[a-f0-9]{16,128}|[a-z][a-z0-9]*(?:[-_][a-z0-9]+)+)$", re.IGNORECASE
 )
@@ -142,8 +129,8 @@ class HttpxTransport:
             async with self._client.stream(
                 "POST",
                 url,
-                headers=dict(headers),
-                json=dict(json_body),
+                headers={**dict(headers), "content-type": "application/json"},
+                content=json.dumps(dict(json_body), ensure_ascii=False, separators=(",", ":")).encode("utf-8"),
                 timeout=timeout_s,
                 follow_redirects=False,
             ) as response:
@@ -267,107 +254,6 @@ class HttpxTransport:
                     return None
         except (TimeoutError, httpx.HTTPError, OSError, ValueError):
             return None
-
-
-@dataclass(frozen=True)
-class GatewayRoute:
-    url: str = field(repr=False)
-    token: str = field(repr=False)
-    headers: Mapping[str, str] = field(repr=False)
-
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "headers", MappingProxyType(dict(self.headers)))
-
-
-def validate_gateway_url(value: object) -> str:
-    if (
-        not isinstance(value, str)
-        or not value
-        or len(value) > 4096
-        or "\\" in value
-        or any(ord(char) < 0x21 or ord(char) == 0x7F for char in value)
-    ):
-        raise GrokLinkFailure(LinkErrorCode.GROK_GATEWAY_REJECTED, stage="ensure")
-    try:
-        parsed = urlsplit(value)
-        hostname = (parsed.hostname or "").lower().rstrip(".")
-        port = parsed.port
-    except (ValueError, UnicodeError):
-        raise GrokLinkFailure(
-            LinkErrorCode.GROK_GATEWAY_REJECTED, stage="ensure"
-        ) from None
-    allowed_host = any(
-        hostname == suffix.removeprefix(".") or hostname.endswith(suffix)
-        for suffix in (".cursor.sh", ".cursor.com", ".cursorvm.com")
-    )
-    if (
-        parsed.scheme.lower() != "https"
-        or not allowed_host
-        or parsed.username is not None
-        or parsed.password is not None
-        or parsed.query
-        or parsed.fragment
-        or port not in (None, 443)
-    ):
-        raise GrokLinkFailure(LinkErrorCode.GROK_GATEWAY_REJECTED, stage="ensure")
-    path = parsed.path.rstrip("/")
-    return urlunsplit(("https", hostname, path, "", ""))
-
-
-def _gateway_headers(body: Mapping[str, object]) -> dict[str, str]:
-    raw = body.get("gatewayHeaders", body.get("gateway_headers"))
-    if raw is not None and not isinstance(raw, Mapping):
-        raise GrokLinkFailure(LinkErrorCode.GROK_GATEWAY_REJECTED, stage="ensure")
-    result: dict[str, str] = {}
-    normalized_names: set[str] = set()
-    if isinstance(raw, Mapping):
-        for key, value in raw.items():
-            name = key.lower() if isinstance(key, str) else ""
-            if (
-                not _HEADER_NAME.fullmatch(name)
-                or name in _RESERVED_HEADERS
-                or name in normalized_names
-                or not isinstance(value, str)
-                or len(value) > 8192
-                or any(char in value for char in "\r\n\0")
-            ):
-                raise GrokLinkFailure(
-                    LinkErrorCode.GROK_GATEWAY_REJECTED, stage="ensure"
-                )
-            normalized_names.add(name)
-            if value:
-                result[name] = value
-    if result:
-        return result
-    network_token = body.get(
-        "anyrunNetworkToken",
-        body.get("anyrun_network_token", body.get("networkToken")),
-    )
-    if network_token in (None, ""):
-        return {}
-    if (
-        not isinstance(network_token, str)
-        or len(network_token) > 8192
-        or any(char in network_token for char in "\r\n\0")
-    ):
-        raise GrokLinkFailure(LinkErrorCode.GROK_GATEWAY_REJECTED, stage="ensure")
-    return {"x-anyrun-network-token": network_token}
-
-
-def route_from_ensure_response(body: object) -> GatewayRoute:
-    if not isinstance(body, Mapping):
-        raise GrokLinkFailure(LinkErrorCode.GROK_CONTRACT_CHANGED, stage="ensure")
-    url = validate_gateway_url(body.get("gatewayUrl", body.get("gateway_url")))
-    token = body.get("gatewayToken", body.get("gateway_token"))
-    if (
-        not isinstance(token, str)
-        or not token
-        or len(token) > 8192
-        or token.strip() != token
-        or any(ord(char) < 0x21 or ord(char) > 0x7E for char in token)
-    ):
-        raise GrokLinkFailure(LinkErrorCode.GROK_GATEWAY_REJECTED, stage="ensure")
-    return GatewayRoute(url=url, token=token, headers=_gateway_headers(body))
 
 
 def _decode_json(response: HttpResponse, *, stage: str) -> object:
@@ -500,7 +386,7 @@ def _parse_statuses(body: object, requested: set[str]) -> tuple[GrokAgentStatus,
 
 
 class GrokRouteProvider:
-    """Read profile credentials and obtain a validated EnsureSandBox route."""
+    """Read profile credentials and access the Grok Bot service."""
 
     def __init__(
         self,
@@ -521,8 +407,6 @@ class GrokRouteProvider:
         self.timeout_s = timeout_s
         self.max_response_bytes = max_response_bytes
         self.credentials: GrokCredentials | None = None
-        self.route: GatewayRoute | None = None
-        self.last_failure: GrokLinkFailure | None = None
 
     async def post_response(
         self,
@@ -555,7 +439,9 @@ class GrokRouteProvider:
                 request_started=True,
             ) from None
         if not isinstance(response, HttpResponse) or type(response.status) is not int:
-            raise GrokLinkFailure(LinkErrorCode.GROK_CONTRACT_CHANGED, stage=stage)
+            raise GrokLinkFailure(
+                LinkErrorCode.GROK_CONTRACT_CHANGED, stage=stage, request_started=True
+            )
         if len(response.body) > self.max_response_bytes:
             raise GrokLinkFailure(
                 LinkErrorCode.GROK_CONTRACT_CHANGED,
@@ -566,7 +452,7 @@ class GrokRouteProvider:
             )
         if response.redirected or 300 <= response.status < 400:
             raise GrokLinkFailure(
-                LinkErrorCode.GROK_GATEWAY_REJECTED,
+                LinkErrorCode.GROK_SEND_REJECTED if stage == "send" else LinkErrorCode.GROK_GATEWAY_REJECTED,
                 stage=stage,
                 http_status=response.status,
                 request_id=response.request_id,
@@ -574,48 +460,101 @@ class GrokRouteProvider:
             )
         return response
 
-    async def ensure_route(self, *, force: bool = False) -> GatewayRoute:
-        if self.route is not None and self.credentials is not None and not force:
-            assert_account_pin(self.profile_reader, self.credentials.pin)
-            return self.route
-        credentials = read_credentials(
-            self.profile_reader,
-            self.dpapi_unprotector,
+    async def send_user_message(
+        self, *, agent_id: str, text: str, message_id: str
+    ) -> HttpResponse:
+        credentials = self.credentials or read_credentials(
+            self.profile_reader, self.dpapi_unprotector,
             expected_account_identity=self.expected_account_identity,
             expected_team_identity=self.expected_team_identity,
         )
         assert_account_pin(self.profile_reader, credentials.pin)
-        headers = _normal_headers(credentials)
-        response = await self.post_response(
-            ENSURE_SANDBOX_URL, headers, {}, stage="ensure"
+        self.credentials = credentials
+        def assert_after_send() -> None:
+            try:
+                assert_account_pin(self.profile_reader, credentials.pin)
+            except AgentLinkFailure as error:
+                raise GrokLinkFailure(error.code, stage="send", request_started=True) from None
+
+        try:
+            response = await self.post_response(
+                SEND_USER_MESSAGE_URL, _normal_headers(credentials),
+                {"agentId": agent_id, "messageId": message_id, "text": text,
+                 "sentAtMs": str(int(time.time() * 1000))}, stage="send",
+            )
+        finally:
+            assert_after_send()
+        if response.status in {401, 403}:
+            raise GrokLinkFailure(LinkErrorCode.GROK_AUTH_EXPIRED, stage="send",
+                                  http_status=response.status, request_id=response.request_id,
+                                  request_started=True)
+        if not 200 <= response.status < 300:
+            raise GrokLinkFailure(LinkErrorCode.GROK_SEND_REJECTED, stage="send",
+                                  http_status=response.status, request_id=response.request_id,
+                                  request_started=True)
+        try:
+            body = _decode_json(response, stage="send")
+        except GrokLinkFailure:
+            body = None
+        if not isinstance(body, dict) or body.get("dispatched") is not True:
+            raise GrokLinkFailure(LinkErrorCode.GROK_SEND_REJECTED, stage="send",
+                                  http_status=response.status, request_id=response.request_id,
+                                  request_started=True)
+        assert_after_send()
+        return response
+
+    async def _transcript_response(self, *, agent_id: str, limit: int) -> dict:
+        credentials = self.credentials or read_credentials(
+            self.profile_reader, self.dpapi_unprotector,
+            expected_account_identity=self.expected_account_identity,
+            expected_team_identity=self.expected_team_identity,
         )
         assert_account_pin(self.profile_reader, credentials.pin)
-        if response.status in {401, 403}:
-            failure = GrokLinkFailure(
-                LinkErrorCode.GROK_AUTH_EXPIRED,
-                stage="ensure",
-                http_status=response.status,
-                request_id=response.request_id,
-                request_started=True,
-            )
-            self.last_failure = failure
-            raise failure
-        if not 200 <= response.status < 300:
-            failure = GrokLinkFailure(
-                LinkErrorCode.GROK_GATEWAY_REJECTED,
-                stage="ensure",
-                http_status=response.status,
-                request_id=response.request_id,
-                request_started=True,
-            )
-            self.last_failure = failure
-            raise failure
-        route = route_from_ensure_response(_decode_json(response, stage="ensure"))
-        assert_account_pin(self.profile_reader, credentials.pin)
         self.credentials = credentials
-        self.route = route
-        self.last_failure = None
-        return route
+        try:
+            response = await self.post_response(
+                LIST_TRANSCRIPT_ENTRIES_URL, _normal_headers(credentials),
+                {"agentId": agent_id, "limit": limit}, stage="inspect",
+            )
+        finally:
+            assert_account_pin(self.profile_reader, credentials.pin)
+        if response.status in {401, 403}:
+            raise GrokLinkFailure(LinkErrorCode.GROK_AUTH_EXPIRED, stage="inspect",
+                                  http_status=response.status, request_id=response.request_id,
+                                  request_started=True)
+        if not 200 <= response.status < 300:
+            raise GrokLinkFailure(LinkErrorCode.GROK_GATEWAY_REJECTED, stage="inspect",
+                                  http_status=response.status, request_id=response.request_id,
+                                  request_started=True)
+        body = _decode_json(response, stage="inspect")
+        if not isinstance(body, dict):
+            raise GrokLinkFailure(LinkErrorCode.GROK_CONTRACT_CHANGED, stage="inspect",
+                                  http_status=response.status, request_started=True)
+        assert_account_pin(self.profile_reader, credentials.pin)
+        return body
+
+    async def list_transcript_entries(self, *, agent_id: str, limit: int) -> list[dict]:
+        body = await self._transcript_response(agent_id=agent_id, limit=limit)
+        entries = body.get("entries", [])
+        if not isinstance(entries, list):
+            return []
+        decoded = []
+        for row in entries:
+            try:
+                if not isinstance(row, dict) or not isinstance(row.get("body"), str):
+                    continue
+                entry = json.loads(base64.b64decode(row["body"], validate=True))
+            except (ValueError, binascii.Error, UnicodeDecodeError):
+                continue
+            if isinstance(entry, dict):
+                decoded.append(entry)
+        def timestamp(entry):
+            value = entry.get("timestampMs")
+            try:
+                return int(value) if not isinstance(value, bool) else 0
+            except (TypeError, ValueError, OverflowError):
+                return 0
+        return sorted(decoded, key=timestamp)
 
     async def list_agent_statuses(
         self, agent_ids: list[str]
@@ -635,6 +574,7 @@ class GrokRouteProvider:
             expected_team_identity=self.expected_team_identity,
         )
         assert_account_pin(self.profile_reader, credentials.pin)
+        self.credentials = credentials
         try:
             response = await self.post_response(
                 LIST_STATUSES_URL,
@@ -679,19 +619,9 @@ class GrokRouteProvider:
             expected_team_identity=self.expected_team_identity,
         )
         assert_account_pin(self.profile_reader, credentials.pin)
+        self.credentials = credentials
         try:
-            response = await self.post_response(
-                LIST_TRANSCRIPT_ENTRIES_URL, _normal_headers(credentials),
-                {"agentId": agent_id, "limit": 1}, stage="inspect",
-            )
-            assert_account_pin(self.profile_reader, credentials.pin)
-            if response.status in {401, 403}:
-                raise GrokLinkFailure(LinkErrorCode.GROK_AUTH_EXPIRED, stage="inspect",
-                                      http_status=response.status, request_started=True)
-            if not 200 <= response.status < 300:
-                raise GrokLinkFailure(LinkErrorCode.GROK_GATEWAY_REJECTED, stage="inspect",
-                                      http_status=response.status, request_started=True)
-            body = _decode_json(response, stage="inspect")
+            body = await self._transcript_response(agent_id=agent_id, limit=1)
             generation = body.get("generation") if isinstance(body, dict) else None
             if type(generation) is not int or not 0 < generation <= 4294967295:
                 return None
@@ -752,20 +682,26 @@ class GrokRouteProvider:
         finally:
             assert_account_pin(self.profile_reader, credentials.pin)
 
-    async def get_sand_usage_availability(self) -> bool | None:
-        """Read only the explicit availability field; absent or invalid is unknown."""
+    async def _read_sand_usage_response(self) -> HttpResponse:
+        """Read the billing dashboard for the desktop account and its selected team."""
         credentials = self.credentials or read_credentials(
             self.profile_reader, self.dpapi_unprotector,
             expected_account_identity=self.expected_account_identity,
             expected_team_identity=self.expected_team_identity,
         )
         assert_account_pin(self.profile_reader, credentials.pin)
+        self.credentials = credentials
         try:
             response = await self.post_response(
                 SAND_USAGE_URL, _normal_headers(credentials), {}, stage="inspect"
             )
         finally:
             assert_account_pin(self.profile_reader, credentials.pin)
+        return response
+
+    async def get_sand_usage_availability(self) -> bool | None:
+        """Read only the explicit availability field; absent or invalid is unknown."""
+        response = await self._read_sand_usage_response()
         if not 200 <= response.status < 300:
             return None
         try:
@@ -774,6 +710,34 @@ class GrokRouteProvider:
             return None
         value = body.get("hasAvailableUsage") if isinstance(body, dict) else None
         return value if type(value) is bool else None
+
+    async def get_weekly_usage(self) -> tuple[float, str | None] | None:
+        """Return the included weekly allowance shown in Grok Bot's Usage & Billing."""
+        response = await self._read_sand_usage_response()
+        if response.status in (401, 403):
+            raise GrokLinkFailure(LinkErrorCode.GROK_AUTH_EXPIRED, stage="inspect",
+                                  http_status=response.status, request_started=True)
+        if not 200 <= response.status < 300:
+            raise GrokLinkFailure(LinkErrorCode.GROK_GATEWAY_REJECTED, stage="inspect",
+                                  http_status=response.status, request_started=True)
+        body = _decode_json(response, stage="inspect")
+        if not isinstance(body, dict):
+            return None
+        if body.get("usesPooledEnterpriseAllowance") or body.get("hasNonZeroIncludedLimit") is False:
+            return None
+        percent = body.get("usagePercent")
+        if type(percent) not in (int, float) or not 0 <= percent < float("inf"):
+            return None
+        reset = body.get("nextResetTimestampUtc")
+        reset_at = None
+        if isinstance(reset, str):
+            try:
+                parsed = datetime.fromisoformat(reset.replace("Z", "+00:00"))
+                if parsed.tzinfo is not None:
+                    reset_at = parsed.astimezone(timezone.utc).isoformat()
+            except (ValueError, OverflowError):
+                pass
+        return float(min(percent, 100)), reset_at
 
     async def inspect_turn_failure(self, *, agent_id: str, turn_id: str,
                                    session_id: str | None = None):

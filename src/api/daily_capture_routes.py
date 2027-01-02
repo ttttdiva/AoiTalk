@@ -5,7 +5,9 @@ from datetime import date, datetime
 from typing import Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from src.api.operations import Operations, Depends
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
@@ -32,6 +34,7 @@ class DailyCaptureChange(BaseModel):
 class DailyCaptureResponse(BaseModel):
     id: str
     node_id: str
+    node_ids: list[str] = Field(default_factory=list)
     day_node_id: str
     docs_library_id: str
     day: str
@@ -54,7 +57,7 @@ class DailyCaptureListResponse(BaseModel):
 
 
 def create_daily_capture_router(*, get_db_manager, get_current_user, require_auth_dependency):
-    router = APIRouter(prefix="/daily-captures", tags=["docs"])
+    router = Operations(prefix="/daily-captures", tags=["docs"])
 
     def mapped(error):
         if isinstance(error, HTTPException):

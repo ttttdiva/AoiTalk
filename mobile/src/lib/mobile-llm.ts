@@ -338,13 +338,20 @@ export async function saveFallbackConfig(
 /* クリップ取り込みスロット                                                    */
 /* -------------------------------------------------------------------------- */
 
-export async function getClipIngestConfig(): Promise<MobileLlmClipIngestConfig> {
+function clipIngestKeys(tier: "light" | "strong") {
+  return tier === "strong"
+    ? { enabled: STORAGE_KEYS.CHAT_LLM_CLIP_INGEST_STRONG_ENABLED, provider: STORAGE_KEYS.CHAT_LLM_CLIP_INGEST_STRONG_PROVIDER, model: STORAGE_KEYS.CHAT_LLM_CLIP_INGEST_STRONG_MODEL, effort: STORAGE_KEYS.CHAT_LLM_CLIP_INGEST_STRONG_EFFORT }
+    : { enabled: STORAGE_KEYS.CHAT_LLM_CLIP_INGEST_ENABLED, provider: STORAGE_KEYS.CHAT_LLM_CLIP_INGEST_PROVIDER, model: STORAGE_KEYS.CHAT_LLM_CLIP_INGEST_MODEL, effort: STORAGE_KEYS.CHAT_LLM_CLIP_INGEST_EFFORT };
+}
+
+export async function getClipIngestConfig(tier: "light" | "strong" = "light"): Promise<MobileLlmClipIngestConfig> {
+  const keys = clipIngestKeys(tier);
   await ensureMobileLlmMigrated();
   const [enabledRaw, providerRaw, modelRaw, effortRaw] = await Promise.all([
-    SecureStore.getItemAsync(STORAGE_KEYS.CHAT_LLM_CLIP_INGEST_ENABLED),
-    SecureStore.getItemAsync(STORAGE_KEYS.CHAT_LLM_CLIP_INGEST_PROVIDER),
-    readSafeStoredModel(STORAGE_KEYS.CHAT_LLM_CLIP_INGEST_MODEL),
-    SecureStore.getItemAsync(STORAGE_KEYS.CHAT_LLM_CLIP_INGEST_EFFORT),
+    SecureStore.getItemAsync(keys.enabled),
+    SecureStore.getItemAsync(keys.provider),
+    readSafeStoredModel(keys.model),
+    SecureStore.getItemAsync(keys.effort),
   ]);
   const normalizedProvider = normalizeDirectProvider(providerRaw);
   return {
@@ -357,7 +364,9 @@ export async function getClipIngestConfig(): Promise<MobileLlmClipIngestConfig> 
 
 export async function saveClipIngestConfig(
   config: MobileLlmClipIngestConfig,
+  tier: "light" | "strong" = "light",
 ): Promise<void> {
+  const keys = clipIngestKeys(tier);
   const trimmedModel = config.model.trim();
   assertAllowedModel(trimmedModel);
   if (config.enabled && !trimmedModel) {
@@ -365,19 +374,19 @@ export async function saveClipIngestConfig(
   }
   await Promise.all([
     SecureStore.setItemAsync(
-      STORAGE_KEYS.CHAT_LLM_CLIP_INGEST_ENABLED,
+      keys.enabled,
       config.enabled ? "1" : "0",
     ),
     SecureStore.setItemAsync(
-      STORAGE_KEYS.CHAT_LLM_CLIP_INGEST_PROVIDER,
+      keys.provider,
       config.provider,
     ),
     SecureStore.setItemAsync(
-      STORAGE_KEYS.CHAT_LLM_CLIP_INGEST_MODEL,
+      keys.model,
       trimmedModel,
     ),
     SecureStore.setItemAsync(
-      STORAGE_KEYS.CHAT_LLM_CLIP_INGEST_EFFORT,
+      keys.effort,
       config.reasoningEffort.trim(),
     ),
   ]);
@@ -388,8 +397,9 @@ export async function saveClipIngestConfig(
  * 個別指定が無効なら、メインスロット（Direct でなければフォールバック）へ委ねる。
  * 設定不足で直叩きできない場合は null。
  */
-export async function getConfiguredClipIngestMobileLlmSettings(): Promise<MobileLlmSettings | null> {
-  const config = await getClipIngestConfig();
+export async function getConfiguredClipIngestMobileLlmSettings(tier: "light" | "strong" = "light"): Promise<MobileLlmSettings | null> {
+  const config = await getClipIngestConfig(tier);
+  if (tier === "strong" && !config.enabled) return getConfiguredClipIngestMobileLlmSettings("light");
   if (config.enabled) {
     const settings = await resolveDirectSettings(
       config.provider,
@@ -730,6 +740,7 @@ async function runMigration(): Promise<void> {
       STORAGE_KEYS.CHAT_LLM_MAIN_MODEL,
       STORAGE_KEYS.CHAT_LLM_FALLBACK_MODEL,
       STORAGE_KEYS.CHAT_LLM_CLIP_INGEST_MODEL,
+      STORAGE_KEYS.CHAT_LLM_CLIP_INGEST_STRONG_MODEL,
       STORAGE_KEYS.CHAT_LLM_MODEL,
       STORAGE_KEYS.CHAT_LLM_OPENAI_MODEL,
       STORAGE_KEYS.CHAT_LLM_GEMINI_MODEL,

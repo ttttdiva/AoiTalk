@@ -1,12 +1,10 @@
 {
-  "catalog_version": "2026-10-29.1",
+  "catalog_version": "2026-12-16.1",
   "schema_version": 1,
-  "generated_at": "2026-10-29T18:55:55Z",
+  "generated_at": "2026-12-15T15:30:00Z",
   "free_incentive_groups": {
     "1m": [
-      "gpt-6-astra",
-      "gpt-6-sol",
-      "gpt-6-luna",
+      "gpt-6.1-sol",
       "gpt-5.6-sol",
       "gpt-5.5-2026-04-23",
       "gpt-5.4-2026-03-05",
@@ -43,10 +41,72 @@
   },
   "rules": [
     {
+      "rule_id": "jev:jev-1.13.0:2026-09-15",
+      "provider": "jev",
+      "canonical_model": "jev-1.13.0",
+      "aliases": [],
+      "pricing_kind": "flat_token",
+      "rates": {
+        "input": "0.042",
+        "output": "0"
+      },
+      "long_context": null,
+      "tool_rates": {},
+      "effective_from": "2026-09-15T00:00:00Z",
+      "effective_to": null,
+      "source": "https://docs.typesafe.ai/models",
+      "catalog_version": "2026-12-11.1"
+    },
+    {
+      "rule_id": "jev:jev-1.14.0:2026-10-14",
+      "provider": "jev",
+      "canonical_model": "jev-1.14.0",
+      "aliases": [
+        "jev-latest",
+        "jev-preview"
+      ],
+      "pricing_kind": "flat_token",
+      "rates": {
+        "input": "0.042",
+        "output": "0"
+      },
+      "long_context": null,
+      "tool_rates": {},
+      "effective_from": "2026-10-14T00:00:00Z",
+      "effective_to": null,
+      "source": "https://docs.typesafe.ai/models",
+      "catalog_version": "2026-12-11.1"
+    },
+    {
+      "rule_id": "openai:gpt-6.1-sol:2026-09-29",
+      "provider": "openai",
+      "canonical_model": "gpt-6.1-sol",
+      "aliases": [],
+      "pricing_kind": "flat_token",
+      "rates": {
+        "input": "2.00",
+        "cached_input": "0.10",
+        "output": "10.00",
+        "cache_write": "2.50"
+      },
+      "long_context": {
+        "threshold_tokens": 272000,
+        "input_multiplier": "2",
+        "output_multiplier": "1.5"
+      },
+      "tool_rates": {},
+      "effective_from": "2026-09-29T00:00:00Z",
+      "effective_to": null,
+      "source": "https://developers.openai.com/api/docs/models/gpt-6.1-sol",
+      "catalog_version": "2026-11-26.1"
+    },
+    {
       "rule_id": "openai:gpt-5.6-sol:2026-01-01",
       "provider": "openai",
       "canonical_model": "gpt-5.6-sol",
-      "aliases": ["gpt-5.6"],
+      "aliases": [
+        "gpt-5.6"
+      ],
       "pricing_kind": "flat_token",
       "rates": {
         "input": "5.00",
@@ -61,9 +121,9 @@
       },
       "tool_rates": {},
       "effective_from": "2026-01-01T00:00:00Z",
-      "effective_to": null,
+      "effective_to": "2026-08-21T00:00:00Z",
       "source": "https://openai.com/api/pricing",
-      "catalog_version": "2026-07-29.1"
+      "catalog_version": "2026-12-16.1"
     },
     {
       "rule_id": "openai:gpt-5.6-terra:2026-01-01",
@@ -84,9 +144,9 @@
       },
       "tool_rates": {},
       "effective_from": "2026-01-01T00:00:00Z",
-      "effective_to": null,
+      "effective_to": "2026-07-30T00:00:00Z",
       "source": "https://openai.com/api/pricing",
-      "catalog_version": "2026-07-29.1"
+      "catalog_version": "2026-12-16.1"
     },
     {
       "rule_id": "openai:gpt-5.6-luna:2026-01-01",
@@ -107,15 +167,17 @@
       },
       "tool_rates": {},
       "effective_from": "2026-01-01T00:00:00Z",
-      "effective_to": null,
+      "effective_to": "2026-07-30T00:00:00Z",
       "source": "https://openai.com/api/pricing",
-      "catalog_version": "2026-07-29.1"
+      "catalog_version": "2026-12-16.1"
     },
     {
       "rule_id": "openai:gpt-5.5:2026-01-01",
       "provider": "openai",
       "canonical_model": "gpt-5.5",
-      "aliases": [],
+      "aliases": [
+        "gpt-5.5-2026-04-23"
+      ],
       "pricing_kind": "flat_token",
       "rates": {
         "input": "5.00",
@@ -131,7 +193,7 @@
       "effective_from": "2026-01-01T00:00:00Z",
       "effective_to": null,
       "source": "https://openai.com/api/pricing",
-      "catalog_version": "2026-07-29.1"
+      "catalog_version": "2026-12-16.1"
     },
     {
       "rule_id": "openai:gpt-5.5-pro:2026-01-01",
@@ -141,14 +203,13 @@
       "pricing_kind": "flat_token",
       "rates": {
         "input": "30.00",
-        "cached_input": "30.00",
         "output": "180.00"
       },
       "long_context": null,
       "tool_rates": {},
       "effective_from": "2026-01-01T00:00:00Z",
       "effective_to": null,
-      "source": "https://openai.com/api/pricing",
+      "source": "https://developers.openai.com/api/docs/pricing",
       "catalog_version": "2026-07-29.1"
     },
     {
@@ -195,7 +256,9 @@
       "rule_id": "openai:gpt-5.4-nano:2026-01-01",
       "provider": "openai",
       "canonical_model": "gpt-5.4-nano",
-      "aliases": [],
+      "aliases": [
+        "gpt-5.4-nano-2026-03-17"
+      ],
       "pricing_kind": "flat_token",
       "rates": {
         "input": "0.20",
@@ -207,7 +270,7 @@
       "effective_from": "2026-01-01T00:00:00Z",
       "effective_to": null,
       "source": "https://openai.com/api/pricing",
-      "catalog_version": "2026-07-29.1"
+      "catalog_version": "2026-12-16.1"
     },
     {
       "rule_id": "openai:gpt-5-mini:2026-01-01",
@@ -267,7 +330,9 @@
       "rule_id": "openai:gpt-4o-mini:2026-01-01",
       "provider": "openai",
       "canonical_model": "gpt-4o-mini",
-      "aliases": [],
+      "aliases": [
+        "gpt-4o-mini-2024-07-18"
+      ],
       "pricing_kind": "flat_token",
       "rates": {
         "input": "0.15",
@@ -279,7 +344,7 @@
       "effective_from": "2026-01-01T00:00:00Z",
       "effective_to": null,
       "source": "https://openai.com/api/pricing",
-      "catalog_version": "2026-07-29.1"
+      "catalog_version": "2026-12-16.1"
     },
     {
       "rule_id": "openai:o4-mini:2026-01-01",
@@ -299,7 +364,6 @@
       "source": "https://openai.com/api/pricing",
       "catalog_version": "2026-07-29.1"
     },
-
     {
       "rule_id": "gemini:gemini-3.1-pro-preview:2026-01-01",
       "provider": "gemini",
@@ -309,11 +373,19 @@
       "tiers": [
         {
           "max_input_tokens": 200000,
-          "rates": {"input": "2.00", "cached_input": "0.20", "output": "12.00"}
+          "rates": {
+            "input": "2.00",
+            "cached_input": "0.20",
+            "output": "12.00"
+          }
         },
         {
           "max_input_tokens": null,
-          "rates": {"input": "4.00", "cached_input": "0.40", "output": "18.00"}
+          "rates": {
+            "input": "4.00",
+            "cached_input": "0.40",
+            "output": "18.00"
+          }
         }
       ],
       "long_context": null,
@@ -368,19 +440,27 @@
       "tiers": [
         {
           "max_input_tokens": 200000,
-          "rates": {"input": "1.25", "cached_input": "0.125", "output": "10.00"}
+          "rates": {
+            "input": "1.25",
+            "cached_input": "0.125",
+            "output": "10.00"
+          }
         },
         {
           "max_input_tokens": null,
-          "rates": {"input": "2.50", "cached_input": "0.25", "output": "15.00"}
+          "rates": {
+            "input": "2.50",
+            "cached_input": "0.25",
+            "output": "15.00"
+          }
         }
       ],
       "long_context": null,
       "tool_rates": {},
       "effective_from": "2026-01-01T00:00:00Z",
-      "effective_to": null,
+      "effective_to": "2026-12-01T00:00:00Z",
       "source": "https://ai.google.dev/gemini-api/docs/pricing",
-      "catalog_version": "2026-07-29.1"
+      "catalog_version": "2026-12-16.1"
     },
     {
       "rule_id": "gemini:gemini-2.5-flash:2026-01-01",
@@ -396,9 +476,157 @@
       "long_context": null,
       "tool_rates": {},
       "effective_from": "2026-01-01T00:00:00Z",
-      "effective_to": null,
+      "effective_to": "2026-12-01T00:00:00Z",
       "source": "https://ai.google.dev/gemini-api/docs/pricing",
       "catalog_version": "2026-07-29.1"
+    },
+    {
+      "rule_id": "gemini:gemini-3.5-flash-lite:2026-11-28",
+      "provider": "gemini",
+      "canonical_model": "gemini-3.5-flash-lite",
+      "aliases": [],
+      "pricing_kind": "flat_token",
+      "rates": {
+        "input": "0.30",
+        "cached_input": "0.03",
+        "output": "2.50"
+      },
+      "long_context": null,
+      "tool_rates": {},
+      "effective_from": "2026-11-28T00:00:00Z",
+      "effective_to": "2026-12-01T00:00:00Z",
+      "source": "https://ai.google.dev/gemini-api/docs/pricing",
+      "catalog_version": "2026-11-28.1"
+    },
+    {
+      "rule_id": "gemini:gemini-3.5-flash-lite:2026-12-01",
+      "provider": "gemini",
+      "canonical_model": "gemini-3.5-flash-lite",
+      "aliases": [
+        "gemini-2.5-flash"
+      ],
+      "pricing_kind": "flat_token",
+      "rates": {
+        "input": "0.30",
+        "cached_input": "0.03",
+        "output": "2.50"
+      },
+      "long_context": null,
+      "tool_rates": {},
+      "effective_from": "2026-12-01T00:00:00Z",
+      "effective_to": null,
+      "source": "https://ai.google.dev/gemini-api/docs/pricing",
+      "catalog_version": "2026-11-28.1"
+    },
+    {
+      "rule_id": "gemini:gemini-3.8-flash:2026-11-28",
+      "provider": "gemini",
+      "canonical_model": "gemini-3.8-flash",
+      "aliases": [],
+      "pricing_kind": "flat_token",
+      "rates": {
+        "input": "0.75",
+        "cached_input": "0.075",
+        "output": "3.75"
+      },
+      "long_context": null,
+      "tool_rates": {},
+      "effective_from": "2026-11-28T00:00:00Z",
+      "effective_to": "2026-12-01T00:00:00Z",
+      "source": "https://ai.google.dev/gemini-api/docs/pricing",
+      "catalog_version": "2026-12-16.1"
+    },
+    {
+      "rule_id": "gemini:gemini-3.8-flash:2027-01-01",
+      "provider": "gemini",
+      "canonical_model": "gemini-3.8-flash",
+      "aliases": [
+        "gemini-2.5-pro"
+      ],
+      "pricing_kind": "flat_token",
+      "rates": {
+        "input": "1.50",
+        "cached_input": "0.15",
+        "output": "7.50"
+      },
+      "long_context": null,
+      "tool_rates": {},
+      "effective_from": "2027-01-01T00:00:00Z",
+      "effective_to": null,
+      "source": "https://ai.google.dev/gemini-api/docs/pricing",
+      "catalog_version": "2026-12-16.1"
+    },
+    {
+      "rule_id": "gemini:gemini-4-hydrogen:2026-12-10",
+      "provider": "gemini",
+      "canonical_model": "gemini-4-hydrogen",
+      "aliases": [],
+      "pricing_kind": "flat_token",
+      "rates": {
+        "input": "1.50",
+        "cached_input": "0.075",
+        "output": "7.50"
+      },
+      "long_context": null,
+      "tool_rates": {},
+      "effective_from": "2026-12-10T00:00:00Z",
+      "effective_to": null,
+      "source": "https://ai.google.dev/gemini-api/docs/pricing",
+      "catalog_version": "2026-12-10.1"
+    },
+    {
+      "rule_id": "gemini:gemini-4-neon:2026-11-18",
+      "provider": "gemini",
+      "canonical_model": "gemini-4-neon",
+      "aliases": [],
+      "pricing_kind": "flat_token",
+      "rates": {
+        "input": "3.00",
+        "cached_input": "0.15",
+        "output": "15.00"
+      },
+      "long_context": null,
+      "tool_rates": {},
+      "effective_from": "2026-11-18T00:00:00Z",
+      "effective_to": null,
+      "source": "https://blog.google/innovation-and-ai/models-and-research/gemini-models/introducing-gemini-4-neon/",
+      "catalog_version": "2026-11-28.1"
+    },
+    {
+      "rule_id": "gemini:gemini-4-argon:2026-11-28",
+      "provider": "gemini",
+      "canonical_model": "gemini-4-argon",
+      "aliases": [],
+      "pricing_kind": "flat_token",
+      "rates": {
+        "input": "2.00",
+        "cached_input": "0.10",
+        "output": "10.00"
+      },
+      "long_context": null,
+      "tool_rates": {},
+      "effective_from": "2026-11-28T00:00:00Z",
+      "effective_to": "2026-12-01T00:00:00Z",
+      "source": "https://ai.google.dev/gemini-api/docs/pricing",
+      "catalog_version": "2026-11-28.1"
+    },
+    {
+      "rule_id": "gemini:gemini-4-argon:2026-12-01",
+      "provider": "gemini",
+      "canonical_model": "gemini-4-argon",
+      "aliases": [],
+      "pricing_kind": "flat_token",
+      "rates": {
+        "input": "4.00",
+        "cached_input": "0.20",
+        "output": "20.00"
+      },
+      "long_context": null,
+      "tool_rates": {},
+      "effective_from": "2026-12-01T00:00:00Z",
+      "effective_to": null,
+      "source": "https://ai.google.dev/gemini-api/docs/pricing",
+      "catalog_version": "2026-11-28.1"
     },
     {
       "rule_id": "gemini:gemini-2.5-flash-lite:2026-01-01",
@@ -418,7 +646,6 @@
       "source": "https://ai.google.dev/gemini-api/docs/pricing",
       "catalog_version": "2026-07-29.1"
     },
-
     {
       "rule_id": "deepseek:deepseek-v4-flash:2026-08-01",
       "provider": "deepseek",
@@ -433,11 +660,10 @@
       "long_context": null,
       "tool_rates": {},
       "effective_from": "2026-08-01T00:00:00Z",
-      "effective_to": null,
+      "effective_to": "2026-08-16T16:00:00Z",
       "source": "https://api-docs.deepseek.com/quick_start/pricing",
-      "catalog_version": "2026-08-01.1"
+      "catalog_version": "2026-12-16.1"
     },
-
     {
       "rule_id": "deepseek:deepseek-v4-pro:2026-08-01",
       "provider": "deepseek",
@@ -452,11 +678,10 @@
       "long_context": null,
       "tool_rates": {},
       "effective_from": "2026-08-01T00:00:00Z",
-      "effective_to": null,
+      "effective_to": "2026-08-16T16:00:00Z",
       "source": "https://api-docs.deepseek.com/quick_start/pricing",
-      "catalog_version": "2026-08-01.1"
+      "catalog_version": "2026-12-16.1"
     },
-
     {
       "rule_id": "deepinfra:deepseek-ai/DeepSeek-V4-Flash:2026-08-01",
       "provider": "deepinfra",
@@ -475,7 +700,6 @@
       "source": "https://deepinfra.com/pricing",
       "catalog_version": "2026-08-01.2"
     },
-
     {
       "rule_id": "deepinfra:deepseek-ai/DeepSeek-V4-Pro:2026-08-01",
       "provider": "deepinfra",
@@ -494,7 +718,6 @@
       "source": "https://deepinfra.com/pricing",
       "catalog_version": "2026-08-01.2"
     },
-
     {
       "rule_id": "kimi:kimi-k3:2026-01-01",
       "provider": "kimi",
@@ -507,13 +730,12 @@
         "output": "15.00"
       },
       "long_context": null,
-      "tool_rates": {"web_search": "0.004"},
+      "tool_rates": {},
       "effective_from": "2026-01-01T00:00:00Z",
       "effective_to": null,
-      "source": "https://platform.moonshot.ai/docs/pricing",
+      "source": "https://forum.moonshot.ai/t/kimi-k3-is-here-our-most-capable-model/480",
       "catalog_version": "2026-07-29.1"
     },
-
     {
       "rule_id": "openrouter:*:2026-01-01",
       "provider": "openrouter",
@@ -528,7 +750,6 @@
       "source": "https://openrouter.ai/api/v1/models",
       "catalog_version": "2026-07-29.1"
     },
-
     {
       "rule_id": "codex-cli:*:2026-01-01",
       "provider": "codex-cli",
@@ -642,9 +863,9 @@
       "long_context": null,
       "tool_rates": {},
       "effective_from": "2026-10-29T00:00:00Z",
-      "effective_to": null,
+      "effective_to": "2026-12-15T15:30:00Z",
       "source": "https://developers.openai.com/api/docs/pricing",
-      "catalog_version": "2026-10-29.1"
+      "catalog_version": "2026-12-16.1"
     },
     {
       "rule_id": "openai_realtime:gpt-realtime-2.1-mini:2026-10-29",
@@ -661,9 +882,9 @@
       "long_context": null,
       "tool_rates": {},
       "effective_from": "2026-10-29T00:00:00Z",
-      "effective_to": null,
+      "effective_to": "2026-12-15T15:30:00Z",
       "source": "https://developers.openai.com/api/docs/pricing",
-      "catalog_version": "2026-10-29.1"
+      "catalog_version": "2026-12-16.1"
     },
     {
       "rule_id": "openai_realtime:gpt-realtime-2:2026-10-29",
@@ -680,9 +901,9 @@
       "long_context": null,
       "tool_rates": {},
       "effective_from": "2026-10-29T00:00:00Z",
-      "effective_to": null,
+      "effective_to": "2026-12-15T15:30:00Z",
       "source": "https://developers.openai.com/api/docs/pricing",
-      "catalog_version": "2026-10-29.1"
+      "catalog_version": "2026-12-16.1"
     },
     {
       "rule_id": "openai_realtime:gpt-realtime-1.5:2026-10-29",
@@ -699,9 +920,578 @@
       "long_context": null,
       "tool_rates": {},
       "effective_from": "2026-10-29T00:00:00Z",
-      "effective_to": null,
+      "effective_to": "2026-12-15T15:30:00Z",
       "source": "https://developers.openai.com/api/docs/pricing",
-      "catalog_version": "2026-10-29.1"
+      "catalog_version": "2026-12-16.1"
+    },
+    {
+      "rule_id": "deepseek:deepseek-flash:2026-12-05",
+      "provider": "deepseek",
+      "canonical_model": "deepseek-flash",
+      "aliases": [],
+      "pricing_kind": "flat_token",
+      "rates": {
+        "input": "0.30",
+        "cached_input": "0.006",
+        "output": "1.20"
+      },
+      "long_context": null,
+      "tool_rates": {},
+      "effective_from": "2026-12-05T00:00:00Z",
+      "effective_to": "2026-12-15T15:30:00Z",
+      "source": "https://api-docs.deepseek.com/quick_start/pricing/",
+      "catalog_version": "2026-12-16.1"
+    },
+    {
+      "rule_id": "deepinfra:deepseek-ai/DeepSeek-V4.1-Flash:2026-12-05",
+      "provider": "deepinfra",
+      "canonical_model": "deepseek-ai/DeepSeek-V4.1-Flash",
+      "aliases": [],
+      "pricing_kind": "flat_token",
+      "rates": {
+        "input": "0.20",
+        "cached_input": "0.006",
+        "output": "0.60"
+      },
+      "long_context": null,
+      "tool_rates": {},
+      "effective_from": "2026-12-05T00:00:00Z",
+      "effective_to": "2026-12-15T15:30:00Z",
+      "source": "https://deepinfra.com/blog/deepseek-v4-1-flash-deepinfra",
+      "catalog_version": "2026-12-16.1"
+    },
+    {
+      "rule_id": "openai:gpt-5.6-luna:2026-07-30",
+      "provider": "openai",
+      "canonical_model": "gpt-5.6-luna",
+      "aliases": [],
+      "pricing_kind": "flat_token",
+      "rates": {
+        "input": ".20",
+        "cached_input": ".02",
+        "output": "1.20",
+        "cache_write": ".25"
+      },
+      "long_context": {
+        "threshold_tokens": 272000,
+        "input_multiplier": "2",
+        "output_multiplier": "1.5"
+      },
+      "tool_rates": {},
+      "effective_from": "2026-07-30T00:00:00Z",
+      "effective_to": null,
+      "source": "https://developers.openai.com/api/docs/changelog",
+      "catalog_version": "2026-12-16.1"
+    },
+    {
+      "rule_id": "openai:gpt-5.6-terra:2026-07-30",
+      "provider": "openai",
+      "canonical_model": "gpt-5.6-terra",
+      "aliases": [],
+      "pricing_kind": "flat_token",
+      "rates": {
+        "input": "2",
+        "cached_input": ".20",
+        "output": "12",
+        "cache_write": "2.50"
+      },
+      "long_context": {
+        "threshold_tokens": 272000,
+        "input_multiplier": "2",
+        "output_multiplier": "1.5"
+      },
+      "tool_rates": {},
+      "effective_from": "2026-07-30T00:00:00Z",
+      "effective_to": null,
+      "source": "https://developers.openai.com/api/docs/changelog",
+      "catalog_version": "2026-12-16.1"
+    },
+    {
+      "rule_id": "openai:gpt-5.6-sol:2026-08-21",
+      "provider": "openai",
+      "canonical_model": "gpt-5.6-sol",
+      "aliases": [
+        "gpt-5.6"
+      ],
+      "pricing_kind": "flat_token",
+      "rates": {
+        "input": "4",
+        "cached_input": ".40",
+        "output": "20",
+        "cache_write": "5"
+      },
+      "long_context": {
+        "threshold_tokens": 272000,
+        "input_multiplier": "2",
+        "output_multiplier": "1.5"
+      },
+      "tool_rates": {},
+      "effective_from": "2026-08-21T00:00:00Z",
+      "effective_to": "2026-11-30T00:00:00Z",
+      "source": "https://developers.openai.com/api/docs/changelog",
+      "catalog_version": "2026-12-16.1"
+    },
+    {
+      "rule_id": "openai:gpt-5.6-sol:2026-11-30",
+      "provider": "openai",
+      "canonical_model": "gpt-5.6-sol",
+      "aliases": [
+        "gpt-5.6"
+      ],
+      "pricing_kind": "flat_token",
+      "rates": {
+        "input": "5",
+        "cached_input": ".50",
+        "output": "30",
+        "cache_write": "6.25"
+      },
+      "long_context": {
+        "threshold_tokens": 272000,
+        "input_multiplier": "2",
+        "output_multiplier": "1.5"
+      },
+      "tool_rates": {},
+      "effective_from": "2026-11-30T00:00:00Z",
+      "effective_to": null,
+      "source": "https://developers.openai.com/api/docs/models/gpt-5.6-sol",
+      "catalog_version": "2026-12-16.1"
+    },
+    {
+      "rule_id": "gemini:gemini-3.8-flash:2026-12-01",
+      "provider": "gemini",
+      "canonical_model": "gemini-3.8-flash",
+      "aliases": [
+        "gemini-2.5-pro"
+      ],
+      "pricing_kind": "flat_token",
+      "rates": {
+        "input": ".75",
+        "cached_input": ".075",
+        "output": "3.75"
+      },
+      "long_context": null,
+      "tool_rates": {},
+      "effective_from": "2026-12-01T00:00:00Z",
+      "effective_to": "2027-01-01T00:00:00Z",
+      "source": "https://ai.google.dev/gemini-api/docs/pricing",
+      "catalog_version": "2026-12-16.1"
+    },
+    {
+      "rule_id": "gemini:gemini-3.6-flash:2026-12-15",
+      "provider": "gemini",
+      "canonical_model": "gemini-3.6-flash",
+      "aliases": [
+        "gemini-3.5-flash"
+      ],
+      "pricing_kind": "flat_token",
+      "rates": {
+        "input": ".75",
+        "cached_input": ".075",
+        "output": "3.75"
+      },
+      "long_context": null,
+      "tool_rates": {},
+      "effective_from": "2026-12-15T15:30:00Z",
+      "effective_to": "2027-01-01T00:00:00Z",
+      "source": "https://ai.google.dev/gemini-api/docs/pricing",
+      "catalog_version": "2026-12-16.1"
+    },
+    {
+      "rule_id": "gemini:gemini-3.6-flash:2027-01-01",
+      "provider": "gemini",
+      "canonical_model": "gemini-3.6-flash",
+      "aliases": [
+        "gemini-3.5-flash"
+      ],
+      "pricing_kind": "flat_token",
+      "rates": {
+        "input": "1.50",
+        "cached_input": ".15",
+        "output": "7.50"
+      },
+      "long_context": null,
+      "tool_rates": {},
+      "effective_from": "2027-01-01T00:00:00Z",
+      "effective_to": null,
+      "source": "https://ai.google.dev/gemini-api/docs/pricing",
+      "catalog_version": "2026-12-16.1"
+    },
+    {
+      "rule_id": "anthropic:claude-fable-5-2:2026-11-09",
+      "provider": "anthropic",
+      "canonical_model": "claude-fable-5-2",
+      "aliases": [],
+      "pricing_kind": "flat_token",
+      "rates": {
+        "input": "8",
+        "cached_input": ".20",
+        "output": "40",
+        "cache_write": "10"
+      },
+      "long_context": null,
+      "tool_rates": {
+        "web_search": "0.01"
+      },
+      "effective_from": "2026-11-09T00:00:00Z",
+      "effective_to": null,
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "catalog_version": "2026-12-16.1"
+    },
+    {
+      "rule_id": "anthropic:claude-opus-5-5:2026-12-15",
+      "provider": "anthropic",
+      "canonical_model": "claude-opus-5-5",
+      "aliases": [],
+      "pricing_kind": "flat_token",
+      "rates": {
+        "input": "4",
+        "cached_input": ".2",
+        "output": "20",
+        "cache_write": "5"
+      },
+      "long_context": null,
+      "tool_rates": {
+        "web_search": "0.01"
+      },
+      "effective_from": "2026-12-15T15:30:00Z",
+      "effective_to": null,
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "catalog_version": "2026-12-16.1"
+    },
+    {
+      "rule_id": "anthropic:claude-opus-5-6:2026-12-21",
+      "provider": "anthropic",
+      "canonical_model": "claude-opus-5-6",
+      "aliases": [],
+      "pricing_kind": "flat_token",
+      "rates": {
+        "input": "4",
+        "cached_input": ".2",
+        "output": "20",
+        "cache_write": "5"
+      },
+      "long_context": null,
+      "tool_rates": {
+        "web_search": "0.01"
+      },
+      "effective_from": "2026-12-21T00:00:00Z",
+      "effective_to": null,
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "catalog_version": "2026-12-22.1"
+    },
+    {
+      "rule_id": "anthropic:claude-sonnet-5-6:2026-12-21",
+      "provider": "anthropic",
+      "canonical_model": "claude-sonnet-5-6",
+      "aliases": [],
+      "pricing_kind": "flat_token",
+      "rates": {
+        "input": "2",
+        "cached_input": ".1",
+        "output": "10",
+        "cache_write": "2.5"
+      },
+      "long_context": null,
+      "tool_rates": {
+        "web_search": "0.01"
+      },
+      "effective_from": "2026-12-21T00:00:00Z",
+      "effective_to": null,
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "catalog_version": "2026-12-22.1"
+    },
+    {
+      "rule_id": "anthropic:claude-sonnet-5-5:2026-12-15",
+      "provider": "anthropic",
+      "canonical_model": "claude-sonnet-5-5",
+      "aliases": [],
+      "pricing_kind": "flat_token",
+      "rates": {
+        "input": "2",
+        "cached_input": ".1",
+        "output": "10",
+        "cache_write": "2.5"
+      },
+      "long_context": null,
+      "tool_rates": {
+        "web_search": "0.01"
+      },
+      "effective_from": "2026-12-15T15:30:00Z",
+      "effective_to": null,
+      "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+      "catalog_version": "2026-12-16.1"
+    },
+    {
+      "rule_id": "groq:openai/gpt-oss-120b:2026-12-15",
+      "provider": "groq",
+      "canonical_model": "openai/gpt-oss-120b",
+      "aliases": [],
+      "pricing_kind": "flat_token",
+      "rates": {
+        "input": ".33",
+        "cached_input": ".17",
+        "output": ".71"
+      },
+      "long_context": null,
+      "tool_rates": {},
+      "effective_from": "2026-12-15T15:30:00Z",
+      "effective_to": null,
+      "source": "https://console.groq.com/docs/model/openai/gpt-oss-120b",
+      "catalog_version": "2026-12-16.1"
+    },
+    {
+      "rule_id": "groq:openai/gpt-oss-20b:2026-12-15",
+      "provider": "groq",
+      "canonical_model": "openai/gpt-oss-20b",
+      "aliases": [],
+      "pricing_kind": "flat_token",
+      "rates": {
+        "input": ".17",
+        "cached_input": ".09",
+        "output": ".36"
+      },
+      "long_context": null,
+      "tool_rates": {},
+      "effective_from": "2026-12-15T15:30:00Z",
+      "effective_to": null,
+      "source": "https://console.groq.com/docs/model/openai/gpt-oss-20b",
+      "catalog_version": "2026-12-16.1"
+    },
+    {
+      "rule_id": "groq:qwen/qwen3.8-27b:2026-12-15",
+      "provider": "groq",
+      "canonical_model": "qwen/qwen3.8-27b",
+      "aliases": [],
+      "pricing_kind": "flat_token",
+      "rates": {
+        "input": ".80",
+        "output": "4"
+      },
+      "long_context": null,
+      "tool_rates": {},
+      "effective_from": "2026-12-15T15:30:00Z",
+      "effective_to": null,
+      "source": "https://console.groq.com/docs/model/qwen/qwen3.8-27b",
+      "catalog_version": "2026-12-16.1"
+    },
+    {
+      "rule_id": "cloudflare:@cf/openai/gpt-oss-120b:2026-12-15",
+      "provider": "cloudflare",
+      "canonical_model": "@cf/openai/gpt-oss-120b",
+      "aliases": [],
+      "pricing_kind": "flat_token",
+      "rates": {
+        "input": ".35",
+        "output": ".75"
+      },
+      "long_context": null,
+      "tool_rates": {},
+      "effective_from": "2026-12-15T15:30:00Z",
+      "effective_to": null,
+      "source": "https://developers.cloudflare.com/workers-ai/platform/pricing/",
+      "catalog_version": "2026-12-16.1"
+    },
+    {
+      "rule_id": "cloudflare:@cf/openai/gpt-oss-20b:2026-12-15",
+      "provider": "cloudflare",
+      "canonical_model": "@cf/openai/gpt-oss-20b",
+      "aliases": [],
+      "pricing_kind": "flat_token",
+      "rates": {
+        "input": ".2",
+        "output": ".3"
+      },
+      "long_context": null,
+      "tool_rates": {},
+      "effective_from": "2026-12-15T15:30:00Z",
+      "effective_to": null,
+      "source": "https://developers.cloudflare.com/workers-ai/platform/pricing/",
+      "catalog_version": "2026-12-16.1"
+    },
+    {
+      "rule_id": "cloudflare:@cf/qwen/qwen3.8-27b:2026-12-14",
+      "provider": "cloudflare",
+      "canonical_model": "@cf/qwen/qwen3.8-27b",
+      "aliases": [],
+      "pricing_kind": "flat_token",
+      "rates": {
+        "input": ".45",
+        "output": "3.2"
+      },
+      "long_context": null,
+      "tool_rates": {},
+      "effective_from": "2026-12-14T00:00:00Z",
+      "effective_to": null,
+      "source": "https://developers.cloudflare.com/workers-ai/platform/pricing/",
+      "catalog_version": "2026-12-16.1"
+    },
+    {
+      "rule_id": "cloudflare:@cf/zai-org/glm-4.7-flash:2026-12-15",
+      "provider": "cloudflare",
+      "canonical_model": "@cf/zai-org/glm-4.7-flash",
+      "aliases": [],
+      "pricing_kind": "flat_token",
+      "rates": {
+        "input": ".06",
+        "output": ".4"
+      },
+      "long_context": null,
+      "tool_rates": {},
+      "effective_from": "2026-12-15T15:30:00Z",
+      "effective_to": null,
+      "source": "https://developers.cloudflare.com/workers-ai/platform/pricing/",
+      "catalog_version": "2026-12-16.1"
+    },
+    {
+      "rule_id": "cloudflare:@cf/google/gemma-4-26b-a4b-it:2026-12-15",
+      "provider": "cloudflare",
+      "canonical_model": "@cf/google/gemma-4-26b-a4b-it",
+      "aliases": [],
+      "pricing_kind": "flat_token",
+      "rates": {
+        "input": ".1",
+        "output": ".3"
+      },
+      "long_context": null,
+      "tool_rates": {},
+      "effective_from": "2026-12-15T15:30:00Z",
+      "effective_to": null,
+      "source": "https://developers.cloudflare.com/workers-ai/platform/pricing/",
+      "catalog_version": "2026-12-16.1"
+    },
+    {
+      "rule_id": "deepseek:deepseek-flash:2026-12-15",
+      "provider": "deepseek",
+      "canonical_model": "deepseek-flash",
+      "aliases": [
+        "deepseek-v4-flash",
+        "deepseek-v4-flash-vision-exp"
+      ],
+      "pricing_kind": "flat_token",
+      "rates": {
+        "input": ".30",
+        "cached_input": ".006",
+        "output": "1.20"
+      },
+      "long_context": null,
+      "tool_rates": {
+        "search": "0.00075",
+        "fetch": "0.00075"
+      },
+      "effective_from": "2026-12-15T15:30:00Z",
+      "effective_to": null,
+      "source": "https://api-docs.deepseek.com/quick_start/pricing",
+      "catalog_version": "2026-12-16.1"
+    },
+    {
+      "rule_id": "deepseek:deepseek-v4-pro:2026-12-15",
+      "provider": "deepseek",
+      "canonical_model": "deepseek-v4-pro",
+      "aliases": [],
+      "pricing_kind": "flat_token",
+      "rates": {
+        "input": "1.32",
+        "cached_input": ".044",
+        "output": "3.96"
+      },
+      "long_context": null,
+      "tool_rates": {
+        "search": "0.00075",
+        "fetch": "0.00075"
+      },
+      "effective_from": "2026-12-15T15:30:00Z",
+      "effective_to": null,
+      "source": "https://api-docs.deepseek.com/quick_start/pricing",
+      "catalog_version": "2026-12-16.1"
+    },
+    {
+      "rule_id": "deepinfra:deepseek-ai/DeepSeek-V4.1-Flash:2026-12-15",
+      "provider": "deepinfra",
+      "canonical_model": "deepseek-ai/DeepSeek-V4.1-Flash",
+      "aliases": [],
+      "pricing_kind": "flat_token",
+      "rates": {
+        "input": ".14",
+        "output": ".42"
+      },
+      "long_context": null,
+      "tool_rates": {},
+      "effective_from": "2026-12-15T15:30:00Z",
+      "effective_to": null,
+      "source": "https://deepinfra.com/deepseek-ai/DeepSeek-V4.1-Flash",
+      "catalog_version": "2026-12-16.1"
+    },
+    {
+      "rule_id": "openai_realtime:gpt-realtime-2.1:2026-12-15",
+      "provider": "openai_realtime",
+      "canonical_model": "gpt-realtime-2.1",
+      "aliases": [],
+      "pricing_kind": "flat_token",
+      "rates": {
+        "input": "32",
+        "cached_input": ".40",
+        "output": "64"
+      },
+      "long_context": null,
+      "tool_rates": {},
+      "effective_from": "2026-12-15T15:30:00Z",
+      "effective_to": null,
+      "source": "https://developers.openai.com/api/docs/models/gpt-realtime-2.1",
+      "catalog_version": "2026-12-16.1"
+    },
+    {
+      "rule_id": "openai_realtime:gpt-realtime-2.1-mini:2026-12-15",
+      "provider": "openai_realtime",
+      "canonical_model": "gpt-realtime-2.1-mini",
+      "aliases": [],
+      "pricing_kind": "flat_token",
+      "rates": {
+        "input": "10",
+        "cached_input": ".30",
+        "output": "20"
+      },
+      "long_context": null,
+      "tool_rates": {},
+      "effective_from": "2026-12-15T15:30:00Z",
+      "effective_to": null,
+      "source": "https://developers.openai.com/api/docs/models/gpt-realtime-2.1-mini",
+      "catalog_version": "2026-12-16.1"
+    },
+    {
+      "rule_id": "openai_realtime:gpt-realtime-2:2026-12-15",
+      "provider": "openai_realtime",
+      "canonical_model": "gpt-realtime-2",
+      "aliases": [],
+      "pricing_kind": "flat_token",
+      "rates": {
+        "input": "32",
+        "cached_input": ".40",
+        "output": "64"
+      },
+      "long_context": null,
+      "tool_rates": {},
+      "effective_from": "2026-12-15T15:30:00Z",
+      "effective_to": null,
+      "source": "https://developers.openai.com/api/docs/models/gpt-realtime-2",
+      "catalog_version": "2026-12-16.1"
+    },
+    {
+      "rule_id": "openai_realtime:gpt-realtime-1.5:2026-12-15",
+      "provider": "openai_realtime",
+      "canonical_model": "gpt-realtime-1.5",
+      "aliases": [],
+      "pricing_kind": "flat_token",
+      "rates": {
+        "input": "32",
+        "cached_input": ".40",
+        "output": "64"
+      },
+      "long_context": null,
+      "tool_rates": {},
+      "effective_from": "2026-12-15T15:30:00Z",
+      "effective_to": null,
+      "source": "https://developers.openai.com/api/docs/models/gpt-realtime-1.5",
+      "catalog_version": "2026-12-16.1"
     }
   ]
 }

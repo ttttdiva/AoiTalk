@@ -33,25 +33,25 @@ async def main(package_root: Path, repository_root: Path, scratch_root: Path) ->
             await session.initialize()
             tools = (await session.list_tools()).tools
     names = {tool.name for tool in tools}
-    if len(tools) != 35 or len(names) != 35:
-        raise SystemExit(f"Expected 35 unique AoiTalk tools, found {len(tools)}")
+    if len(tools) != 46 or len(names) != 46:
+        raise SystemExit(f"Expected 46 unique AoiTalk tools, found {len(tools)}")
     forbidden = {"run_command", "job_start", "call_mcp_tool"}
     if names & forbidden:
         raise SystemExit("Generic Gateway tools appeared in the AoiTalk catalog")
-    print("MCP initialize/list_tools smoke passed (35 tools).")
+    print(f"MCP initialize/list_tools smoke passed ({len(tools)} tools).")
 
 
 if __name__ == "__main__":
     package_root = Path(__file__).resolve().parents[1]
     repository_root = package_root.parents[1]
-    local_root = repository_root / ".local"
-    local_root.mkdir(exist_ok=True)
-    scratch_root = Path(tempfile.mkdtemp(prefix="aoitalk-plugin-smoke-", dir=local_root)).resolve()
+    temp_root = repository_root / "temp"
+    temp_root.mkdir(exist_ok=True)
+    scratch_root = Path(tempfile.mkdtemp(prefix="aoitalk-plugin-smoke-", dir=temp_root)).resolve()
     try:
         anyio.run(main, package_root, repository_root, scratch_root)
     finally:
         try:
-            scratch_root.relative_to(local_root.resolve())
+            scratch_root.relative_to(temp_root.resolve())
         except ValueError:
-            raise RuntimeError("Plugin smoke scratch escaped repository .local") from None
+            raise RuntimeError("Plugin smoke scratch escaped repository temp") from None
         shutil.rmtree(scratch_root)

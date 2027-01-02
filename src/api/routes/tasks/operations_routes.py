@@ -10,13 +10,18 @@ from datetime import datetime
 from typing import Annotated, Any, Literal, Union
 from uuid import UUID
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
+from src.api.operations import Operations, Depends
+from starlette.background import BackgroundTasks
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, model_validator
 from sqlalchemy import select, text
 
 from ...datetime_utils import parse_utc_naive_datetime
 from ....memory.models import Task, TaskApiOperationReceipt
 from ....services.task_management._shared import TaskManagementError
+from ....services.task_management.position import SiblingPosition
+from ....services.database_retention import slim_receipt_result
 from ....services.task_management.tasks import _assert_generation_mutation_allowed
 from ...uuid_http import parse_uuid_or_400
 from ._shared import (
@@ -44,12 +49,41 @@ class _StrictUpdateTaskPayload(UpdateTaskPayload):
     model_config = ConfigDict(extra="forbid", strict=True)
 
 
-class _CreateOperation(_StrictPayload):
+class _Anchor(_StrictPayload):
+    task_id: str = Field(min_length=1)
+    expected_updated_at: str
+
+
+class _PositionedOperation(_StrictPayload):
+    insert_before: _Anchor | None = None
+    insert_after: _Anchor | None = None
+
+    @model_validator(mode="after")
+    def one_position(self):
+        if self.insert_before and self.insert_after:
+            raise ValueError("Only one insertion position may be supplied")
+        return self
+
+    def position_args(self) -> dict[str, SiblingPosition]:
+        anchor = self.insert_before or self.insert_after
+        if anchor is None:
+            return {}
+        task_id = parse_uuid_or_400(anchor.task_id, "anchor.task_id")
+        if task_id is None:
+            raise _error(400, "validation_error", "Invalid anchor.task_id")
+        return {"position": SiblingPosition(
+            task_id=task_id,
+            expected_updated_at=_expected_updated_at(anchor.expected_updated_at),
+            before=self.insert_before is not None,
+        )}
+
+
+class _CreateOperation(_PositionedOperation):
     action: Literal["create"]
     payload: _StrictCreateTaskPayload
 
 
-class _UpdateOperation(_StrictPayload):
+class _UpdateOperation(_PositionedOperation):
     action: Literal["update"]
     task_id: str
     expected_updated_at: str
@@ -407,7 +441,7 @@ async def _finish_operation_effects(
                     )
                 }
         elif action in {"create", "update", "restore"} and task_id is not None:
-            if result.get("idempotent"):
+            if result.get("idempotent") or result.get("position_only"):
                 effects["calendar"] = {"status": "skipped"}
             else:
                 calendar_session = await ctx.get_db_manager().get_session()
@@ -468,7 +502,7 @@ async def _finish_operation_effects(
                 pass
 
 
-def register_task_operation_routes(router: APIRouter, ctx: TaskRouterContext) -> None:
+def register_task_operation_routes(router: Operations, ctx: TaskRouterContext) -> None:
     async def require_operation_auth(request: Request) -> None:
         try:
             parameters = inspect.signature(ctx.require_auth_dependency).parameters
@@ -582,6 +616,7 @@ def register_task_operation_routes(router: APIRouter, ctx: TaskRouterContext) ->
                     recurrence_rrule=dto.recurrence_rrule,
                     recurrence_timezone=dto.recurrence_timezone,
                     task_metadata=ctx.with_pending_agent_triage(dto.task_metadata),
+                    **payload.position_args(),
                     commit=False,
                 )
                 task_id = UUID(str(result["id"]))
@@ -592,6 +627,7 @@ def register_task_operation_routes(router: APIRouter, ctx: TaskRouterContext) ->
                     user_id=actor_id,
                     task_id=task_id,
                     updates=_build_update_task_updates(payload.changes),
+                    **payload.position_args(),
                     close_incomplete_subtasks=(
                         payload.changes.close_incomplete_subtasks is True
                     ),
@@ -641,7 +677,7 @@ def register_task_operation_routes(router: APIRouter, ctx: TaskRouterContext) ->
                 operation=action,
                 task_id=task_id,
                 request_hash=request_hash,
-                result_json={"result": result, "effects": effects},
+                result_json={"result": slim_receipt_result(result), "effects": effects},
             )
             session.add(receipt)
             _assert_generation_mutation_allowed()

@@ -448,7 +448,7 @@ if validation_mode == 'strict':
         fail('formal durable rollback contract is missing')
     if durable.get('entrypoint') != 'source/deploy/enterprise/durable_state.py' or set(durable.get('stores', [])) != {'postgres','qdrant','release-state'}:
         fail('formal durable rollback interface is unsupported')
-    for name in ('enterprise_release_common.py','offline_registry_source.py','collect_offline_deps.py','collect_offline_npm.mjs','produce_offline_inputs.py','durable_state.py','durable-lifecycle.sh','finalize_offline_handoff.py'):
+    for name in ('enterprise_release_common.py','offline_registry_source.py','collect_offline_deps.py','native_inputs.py','native_image.py','dependency_set.py','produce_offline_inputs.py','durable_state.py','durable-lifecycle.sh','finalize_offline_handoff.py'):
         helper='deploy/enterprise/'+name
         if helper not in (m.get('required_files') or []) or not (root/'source'/helper).is_file() or (root/'source'/helper).is_symlink():
             fail('formal release interface is not required/present: '+helper)
@@ -696,7 +696,10 @@ offline=m.get('offline_build')
 if offline is not None:
     if not isinstance(offline,dict): fail('offline_build contract must be an object')
     offline_format=offline.get('format')
-    if offline_format != f'{brand_slug}-enterprise-offline-inputs' or int(offline.get('version',0)) != 1:
+    # Version 1 (source-bound companion) stays readable only for a release that
+    # is already active; an incoming handoff must bind a dependency ZIP.
+    offline_versions = {2} if validation_mode == 'strict' else {1, 2}
+    if offline_format != f'{brand_slug}-enterprise-offline-inputs' or int(offline.get('version',0)) not in offline_versions:
         fail('offline_build format/version is unsupported')
     if offline.get('source_commit') != commit: fail('offline_build source_commit does not match handoff source_commit')
     mode=offline.get('mode')
@@ -710,6 +713,11 @@ if offline is not None:
         fail('offline_build required_inputs are incomplete')
     if enabled:
         if offline.get('network') != 'none': fail('offline_build must disable network fallback')
+        if int(offline.get('version',0)) == 2:
+            if not re.fullmatch(r'[0-9a-f]{64}', str(offline.get('dependency_key') or '')): fail('offline_build dependency binding is missing')
+            selected = offline.get('backends')
+            if not isinstance(selected,list) or 'external' not in selected or not set(map(str, selected)) <= {'external','gemma-vllm','deepseek-llamacpp','sglang-cuda'}:
+                fail('offline_build backends are invalid')
         if not re.fullmatch(r'[0-9a-f]{64}', str(offline.get('source_tree_sha256') or '')): fail('offline_build source tree binding is missing')
         if not re.fullmatch(r'[0-9a-f]{64}', str(offline.get('npm_lock_sha256') or '')): fail('offline_build npm lock binding is missing')
         if not re.fullmatch(r'[0-9a-f]{64}', str(offline.get('pyproject_sha256') or '')): fail('offline_build pyproject binding is missing')
@@ -1716,6 +1724,16 @@ if not re.fullmatch(r'[0-9a-f]{40}', commit):
 PY
 }
 
+# True when the handoff's dependency ZIP carries the images of this backend.
+handoff_dependency_backend_selected() {
+    python3 - "$1" "$2" <<'PY'
+import json, pathlib, sys
+offline = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")).get("offline_build") or {}
+selected = offline.get("backends")
+raise SystemExit(0 if isinstance(selected, list) and sys.argv[2] in selected else 1)
+PY
+}
+
 handoff_offline_enabled() {
     local manifest="$1"
     python3 - "$manifest" <<'PY'
@@ -1769,7 +1787,7 @@ install_verified_offline_inputs() {
         # Never replace a previously verified companion for the same source
         # commit.  A caller may reuse it only when the archive and manifest
         # prove identical contents.
-        cmp -s -- "$destination/offline-build-manifest.json" "$existing/offline-build-manifest.json" || die "offline input destination already contains a different source-bound companion"
+        cmp -s -- "$destination/offline-build-manifest.json" "$existing/offline-build-manifest.json" || die "offline input destination already contains a different dependency ZIP"
         chmod -R u+w -- "$destination" || true
         rm -rf -- "$destination"
     else
@@ -1827,7 +1845,9 @@ apply_handoff() {
     commit="$(verify_manifest "$stage")"
     [[ "$backend" =~ ^(external|gemma-vllm|deepseek-llamacpp|sglang-cuda)$ ]] || die "unsupported backend: $backend"
     if handoff_offline_enabled "$stage/bundle-manifest.json"; then
-        [[ -n "$APPLY_OFFLINE_INPUTS" ]] || die "incoming handoff requires its source-bound offline companion ZIP"
+        [[ -n "$APPLY_OFFLINE_INPUTS" ]] || die "incoming handoff requires its dependency ZIP"
+        handoff_dependency_backend_selected "$stage/bundle-manifest.json" "$backend" || \
+            die "the dependency ZIP of this handoff does not carry the images for backend $backend"
     elif [[ -n "$APPLY_OFFLINE_INPUTS" ]]; then
         die "offline companion ZIP cannot be applied to a handoff whose offline contract is disabled"
     fi

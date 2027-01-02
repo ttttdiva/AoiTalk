@@ -498,6 +498,7 @@ const DDL: string[] = [
      workspace_id TEXT,
      parent_supertag_id TEXT,
      system_key TEXT,
+     definition_role TEXT NOT NULL DEFAULT 'label',
      name TEXT NOT NULL,
      base_type TEXT,
      description TEXT,
@@ -865,6 +866,11 @@ const DDL: string[] = [
      ON pending_clip_ingests(auth_scope, server_fingerprint, status);`,
   `CREATE UNIQUE INDEX IF NOT EXISTS idx_pending_clip_ingests_operation_key ON pending_clip_ingests(operation_key);`,
 
+  `CREATE TABLE IF NOT EXISTS local_clip_ingest_keys (
+    auth_scope TEXT NOT NULL, target_id TEXT NOT NULL, key TEXT NOT NULL, node_id TEXT NOT NULL,
+    PRIMARY KEY (auth_scope, target_id, key, node_id)
+  );`,
+
   // ---------- clip_ingest_target_cache（取り込み先設定のオフラインキャッシュ） ----------
   // cache_key は認証スコープそのもの。別ユーザーの取り込み先を読まないため。
   `CREATE TABLE IF NOT EXISTS clip_ingest_target_cache (
@@ -954,6 +960,9 @@ function ensureColumn(
   const exists = columns.some((column) => column.name === columnName);
   if (!exists) {
     db.execSync(ddl);
+    if (tableName === "knowledge_supertags" && columnName === "definition_role") {
+      db.execSync("INSERT OR IGNORE INTO app_migrations(id, applied_at) VALUES ('docs_definition_roles_refresh_v1', CURRENT_TIMESTAMP);");
+    }
   }
 }
 
@@ -1032,6 +1041,7 @@ const COLUMN_MIGRATIONS: Array<[string, string, string]> = [
   ["knowledge_nodes", "dirty", "ALTER TABLE knowledge_nodes ADD COLUMN dirty INTEGER NOT NULL DEFAULT 0;"],
   ["knowledge_nodes", "conflict_payload", "ALTER TABLE knowledge_nodes ADD COLUMN conflict_payload TEXT;"],
   ["knowledge_supertags", "server_updated_at", "ALTER TABLE knowledge_supertags ADD COLUMN server_updated_at TEXT;"],
+  ["knowledge_supertags", "definition_role", "ALTER TABLE knowledge_supertags ADD COLUMN definition_role TEXT NOT NULL DEFAULT 'label';"],
   ["knowledge_supertags", "dirty", "ALTER TABLE knowledge_supertags ADD COLUMN dirty INTEGER NOT NULL DEFAULT 0;"],
   ["knowledge_supertags", "conflict_payload", "ALTER TABLE knowledge_supertags ADD COLUMN conflict_payload TEXT;"],
   ["knowledge_node_supertags", "updated_at", "ALTER TABLE knowledge_node_supertags ADD COLUMN updated_at TEXT;"],
@@ -1130,6 +1140,9 @@ async function applySchemaBootstrapAsync(
     }
     if (!columns.has(columnName)) {
       await tx.execAsync(ddl);
+      if (tableName === "knowledge_supertags" && columnName === "definition_role") {
+        await tx.execAsync("INSERT OR IGNORE INTO app_migrations(id, applied_at) VALUES ('docs_definition_roles_refresh_v1', CURRENT_TIMESTAMP);");
+      }
       columns.add(columnName);
     }
   }

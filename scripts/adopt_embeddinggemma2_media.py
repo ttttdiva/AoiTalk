@@ -52,7 +52,8 @@ async def run(args):
                         confirm_all_writers_stopped=args.confirm_all_writers_stopped)
                     rt._require(rt.digest(fresh) == rt.digest(proof),
                                 "Current canonical proof differs from the verified transfer")
-                await fresh_proof()
+                    return fresh
+                fresh = await fresh_proof()
                 authority = await registration_authority_digest(session)
                 async def registration_hash(session, ref):
                     return await registration_metadata_hash(session, ref, authority_digest=authority)
@@ -60,7 +61,7 @@ async def run(args):
                 stack.callback(client.close)
                 report = await adopt_media(source, client, session, config,
                     target_endpoint=args.target_endpoint, receipt_path=args.transfer_receipt,
-                    canonical_proof=proof, code_sha=args.code_sha,
+                    canonical_proof=fresh, code_sha=args.code_sha,
                     registration_hash=registration_hash,
                     approval_manifest=approval, approval_receipt=received,
                     confirm_all_writers_stopped=args.confirm_all_writers_stopped,

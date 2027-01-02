@@ -571,6 +571,10 @@ class MediaRecognitionService:
             return {**route, **self._main_route()}
         return route
 
+    def vision_route(self) -> dict[str, Any]:
+        """The configured image recognition route (``model_routing.classes.vision``; an inheriting slot resolves to the main LLM)."""
+        return self._class_route("vision")
+
     def _speech_model(self) -> str:
         engine = str(config_get(self.config, "speech_recognition.current_engine", "whisper") or "whisper")
         return str(config_get(self.config, f"speech_recognition.engines.{engine}.model", engine) or engine)
@@ -664,6 +668,7 @@ class MediaRecognitionService:
                     user_text,
                     image,
                     privacy_gateway=gateway,
+                    fallback=True, fallback_timeout=120,
                 )
             )
         return results
@@ -676,6 +681,7 @@ class MediaRecognitionService:
         *,
         skip: bool = False,
         client: Any = None,
+        fallback: bool = False,
     ) -> list[RecognitionResult]:
         """Use an explicitly resolved request-scoped provider/model.\n\n        Clip ingest must not rewrite the process-wide ``vision`` settings.\n        The route is copied and an optional provider client can be supplied by\n        the caller; all capability/provider failures are represented in a\n        per-file result so the attachment workflow remains fail-soft.\n        """
 
@@ -731,7 +737,7 @@ class MediaRecognitionService:
                     )
                 )
                 continue
-            if capability is False or not provider or not model:
+            if not fallback and (capability is False or not provider or not model):
                 results.append(
                     RecognitionResult(
                         name=name,
@@ -757,6 +763,7 @@ class MediaRecognitionService:
                         route=resolved_route,
                         client=client,
                         privacy_gateway=gateway,
+                        fallback=fallback,
                     )
                 )
             except Exception as exc:  # defensive adapter boundary
@@ -782,6 +789,8 @@ class MediaRecognitionService:
         started = time.monotonic()
         gateway = self._privacy_gateway_for_request()
         data_url = self._data_url_for_media(audio, "audio")
+        if data_url is None:
+            return self._file_reference(audio, "audio")
         name = str(audio.get("name") or "audio")
         audio_class = self._class_route("audio")
         engine = str(audio_class.get("engine") or "speech_recognition").strip()
@@ -939,6 +948,13 @@ class MediaRecognitionService:
         cleanup: Any = None
         cache_key = ""
         try:
+            max_bytes = self._int_setting(
+                mage_settings, "max_video_bytes", 50 * 1024 * 1024, minimum=1
+            )
+            if video.get("path"):
+                path, cleanup = self._materialize_video(video, max_bytes=max_bytes)
+                if path.stat().st_size > max_bytes:
+                    return self._file_reference(video, "video")
             if str(config_get(self.config, "model_routing.media.video_mode", "auto") or "auto") == "off":
                 raise RuntimeError("動画認識枠が無効です")
             self._check_media_privacy(route, provider_default=provider, gateway=gateway)
@@ -949,19 +965,9 @@ class MediaRecognitionService:
             if not mage_service.enabled():
                 raise RuntimeError("Mage-VL動画認識が無効です")
 
-            max_bytes = self._int_setting(
-                mage_settings,
-                "max_video_bytes",
-                50 * 1024 * 1024,
-                minimum=1,
-            )
-            path, cleanup = self._materialize_video(video, max_bytes=max_bytes)
-            size = path.stat().st_size
-            if size > max_bytes:
-                raise RuntimeError(
-                    f"動画サイズが上限を超えています（{max_bytes} bytes）"
-                )
-            sha = self._sha256_file(path)
+            if path is None:
+                path, cleanup = self._materialize_video(video, max_bytes=max_bytes)
+            sha = await asyncio.to_thread(self._sha256_file, path)
             probe = await asyncio.to_thread(
                 mage_service.probe_video,
                 path,
@@ -976,6 +982,8 @@ class MediaRecognitionService:
                 minimum=0,
             )
             if max_duration and isinstance(duration, (int, float)) and duration > max_duration:
+                if video.get("path"):
+                    return self._file_reference(video, "video")
                 raise RuntimeError(
                     f"動画の長さが上限を超えています（{max_duration}秒）"
                 )
@@ -1059,6 +1067,85 @@ class MediaRecognitionService:
             self._cache_put(cache_key, result)
         return result
 
+    def _usage_owner(self) -> str | None:
+        from .turn_context import get_turn_context
+
+        return getattr(self.usage_context, "session_user_id", None) or get_turn_context().user_id
+
+    async def _read_image(
+        self, user_text: str, image: dict[str, Any], vision: dict[str, Any], *,
+        client: Any, gateway: OutboundPrivacyGateway,
+    ) -> str:
+        """設定のモデルで画像を1枚読む。"""
+        provider = str(vision.get("provider") or "").strip().lower()
+        model = str(vision.get("model") or "").strip()
+        if not provider or not model:
+            raise RuntimeError("画像認識モデルが未設定です")
+        capability = model_supports_vision(provider, model)
+        if capability is False:
+            raise RuntimeError(
+                "現在の言語モデルは画像入力に対応していません。"
+                "設定の画像認識で画像対応モデルを選択してください。"
+            )
+        if provider in {"codex-cli", "antigravity-cli"}:
+            helper = self._recognize_cli_media
+            helper_kwargs = (
+                {"privacy_gateway": gateway}
+                if "privacy_gateway" in inspect.signature(helper).parameters
+                else {}
+            )
+            text = await asyncio.wait_for(
+                helper("image", user_text, image, vision, **helper_kwargs),
+                timeout=60,
+            )
+        elif provider in {"openrouter", "deepinfra", "kimi", "grok", "sglang", "openai_compatible_local", "ollama"}:
+            text = await asyncio.wait_for(
+                self._recognize_openai_compatible_image(
+                    user_text,
+                    image,
+                    vision,
+                    client=client,
+                    privacy_gateway=gateway,
+                ),
+                timeout=60,
+            )
+        elif provider == "gemini":
+            helper = self._recognize_gemini_image
+            helper_args = (user_text, image, vision, gateway) if len(inspect.signature(helper).parameters) >= 4 else (user_text, image, vision)
+            text = await asyncio.wait_for(
+                asyncio.to_thread(helper, *helper_args),
+                timeout=60,
+            )
+        elif provider == "claude":
+            helper = self._recognize_claude_image
+            helper_kwargs = (
+                {"privacy_gateway": gateway}
+                if "privacy_gateway" in inspect.signature(helper).parameters
+                else {}
+            )
+            text = await asyncio.wait_for(
+                helper(user_text, image, vision, **helper_kwargs),
+                timeout=60,
+            )
+        else:
+            text = await asyncio.wait_for(self._recognize_with_chat_client(user_text, image, vision), timeout=90)
+        return text
+
+    async def _recognize_with_chat_client(self, user_text: str, image: dict[str, Any], route: Mapping[str, Any]) -> str:
+        """会話と同じクライアントで読む。無料枠の数え方も会話と同じになる。"""
+        from .agent_model_routing import AgentModelRoute
+        from .route_generation import generate_with_route
+
+        provider, model = str(route.get("provider") or ""), str(route.get("model") or "")
+        return await generate_with_route(
+            self.config, user_text or "添付画像を解析してください。", system_prompt=MEDIA_RECOGNITION_SYSTEM_PROMPT,
+            route=AgentModelRoute(
+                provider=provider, model=model, billing=route.get("billing"),
+                effort=str(route.get("reasoning_effort") or "") or None),
+            owner_user_id=str(self._usage_owner() or ""), project_id=None, propagate_errors=True,
+            max_output_tokens=8000, max_requests=1, image=image,
+        )
+
     async def _recognize_one_image(
         self,
         user_text: str,
@@ -1067,7 +1154,10 @@ class MediaRecognitionService:
         route: Mapping[str, Any] | None = None,
         client: Any = None,
         privacy_gateway: OutboundPrivacyGateway | None = None,
+        fallback: bool = False,
+        fallback_timeout: float | None = None,
     ) -> RecognitionResult:
+        """``fallback`` なら、設定のモデルが読めないとき、画像を読める次の無料モデルへ回す。"""
         started = time.monotonic()
         gateway = privacy_gateway or self._privacy_gateway_for_request()
         name = str(image.get("name") or "image")
@@ -1107,56 +1197,18 @@ class MediaRecognitionService:
         try:
             if privacy_error is not None:
                 raise privacy_error
-            if not provider or not model:
-                raise RuntimeError("画像認識モデルが未設定です")
-            capability = model_supports_vision(provider, model)
-            if capability is False:
-                raise RuntimeError(
-                    "現在の言語モデルは画像入力に対応していません。"
-                    "設定の画像認識で画像対応モデルを選択してください。"
-                )
-            if provider in {"codex-cli", "antigravity-cli"}:
-                helper = self._recognize_cli_media
-                helper_kwargs = (
-                    {"privacy_gateway": gateway}
-                    if "privacy_gateway" in inspect.signature(helper).parameters
-                    else {}
-                )
-                text = await asyncio.wait_for(
-                    helper("image", user_text, image, vision, **helper_kwargs),
-                    timeout=60,
-                )
-            elif provider in {"openai", "openrouter", "deepinfra", "kimi", "grok", "sglang", "openai_compatible_local", "ollama"}:
-                text = await asyncio.wait_for(
-                    self._recognize_openai_compatible_image(
-                        user_text,
-                        image,
-                        vision,
-                        client=explicit_client,
-                        privacy_gateway=gateway,
-                    ),
-                    timeout=60,
-                )
-            elif provider == "gemini":
-                helper = self._recognize_gemini_image
-                helper_args = (user_text, image, vision, gateway) if len(inspect.signature(helper).parameters) >= 4 else (user_text, image, vision)
-                text = await asyncio.wait_for(
-                    asyncio.to_thread(helper, *helper_args),
-                    timeout=60,
-                )
-            elif provider == "claude":
-                helper = self._recognize_claude_image
-                helper_kwargs = (
-                    {"privacy_gateway": gateway}
-                    if "privacy_gateway" in inspect.signature(helper).parameters
-                    else {}
-                )
-                text = await asyncio.wait_for(
-                    helper(user_text, image, vision, **helper_kwargs),
-                    timeout=60,
+            def read(_text: str = "") -> Any:
+                return self._read_image(user_text, image, vision, client=explicit_client, gateway=gateway)
+
+            if fallback and gateway.mode == "direct":
+                from .model_fallback import answer
+
+                text, (provider, model) = await answer(
+                    user_text or "添付画像を解析してください。", first=read, model=(provider, model),
+                    system=MEDIA_RECOGNITION_SYSTEM_PROMPT, image=image, owner=self._usage_owner(), timeout=fallback_timeout,
                 )
             else:
-                raise RuntimeError(f"画像認識に非対応のプロバイダです: {provider}")
+                text = await read()
             text = gateway.restore(text or "")
             result = RecognitionResult(
                 name=name,
@@ -1401,6 +1453,10 @@ class MediaRecognitionService:
         async def send_image_request(protected_payload: Any) -> Any:
             if not isinstance(protected_payload, Mapping):
                 raise RuntimeError("privacy protection returned no image request")
+            protected_payload = dict(protected_payload)
+            if route_provider == "openrouter":
+                from ..llm.openrouter_provider_routing import enforce_openrouter_zero_price, merge_provider_options_into_extra_body
+                protected_payload["extra_body"] = enforce_openrouter_zero_price(merge_provider_options_into_extra_body(protected_payload.get("extra_body"), self.config, str(route.get("model") or "")), self.config, str(protected_payload.get("model") or ""))
             return await self._create_chat_completion_with_fallback(
                 client,
                 dict(protected_payload),
@@ -1551,6 +1607,10 @@ class MediaRecognitionService:
         async def send_audio_request(protected_payload: Any) -> Any:
             if not isinstance(protected_payload, Mapping):
                 raise RuntimeError("privacy protection returned no audio request")
+            protected_payload = dict(protected_payload)
+            if provider == "openrouter":
+                from ..llm.openrouter_provider_routing import enforce_openrouter_zero_price, merge_provider_options_into_extra_body
+                protected_payload["extra_body"] = enforce_openrouter_zero_price(merge_provider_options_into_extra_body(protected_payload.get("extra_body"), self.config, str(route.get("model") or "")), self.config, str(protected_payload.get("model") or ""))
             return await self._create_chat_completion_with_fallback(
                 client,
                 dict(protected_payload),
@@ -1778,6 +1838,7 @@ class MediaRecognitionService:
         ).strip()
 
     def _recognize_audio_with_stt(self, data_url: str, user_text: str, privacy_gateway: OutboundPrivacyGateway | None = None) -> str:
+        # edition:personal begin voice
         gateway = privacy_gateway or self._privacy_gateway_for_request()
         mime_type, audio_bytes = data_url_to_bytes(data_url)
         frames, sample_rate, channels, sample_width = self._decode_audio_for_stt(
@@ -1834,6 +1895,8 @@ class MediaRecognitionService:
                 raise
             recognize_kwargs.pop("usage_client", None)
             return manager.recognize(frames, **recognize_kwargs) or ""
+        # edition:personal end voice
+        raise RuntimeError("この版では音声認識エンジンを利用できません")
 
     def _decode_audio_for_stt(self, mime_type: str, audio_bytes: bytes) -> tuple[bytes, int, int, int]:
         """Decode uploaded audio to 16 kHz mono PCM for existing STT engines."""
@@ -1892,6 +1955,15 @@ class MediaRecognitionService:
         if provider == "openrouter":
             base_url = base_url or str(config_get(self.config, "openrouter.base_url", "https://openrouter.ai/api/v1"))
             api_key = api_key or str(config_get(self.config, "openrouter_api_key", "") or "")
+            client_options: dict[str, Any] = {}
+            # edition:personal begin free-team
+            from src.llm.openrouter_budget import async_client
+            client_options["http_client"] = async_client(self.config, str(route.get("model") or ""), api_key)
+            # edition:personal end free-team
+            return AsyncOpenAI(
+                api_key=api_key or "dummy", base_url=base_url, max_retries=0,
+                **client_options,
+            )
         elif provider == "deepinfra":
             base_url = base_url or str(
                 config_get(self.config, "deepinfra.base_url", "")
@@ -1920,8 +1992,13 @@ class MediaRecognitionService:
             base_url = base_url or resolve_sglang_base_url(self.config)
             api_key = api_key or "dummy"
         elif provider == "openai_compatible_local":
-            base_url = base_url or str(config_get(self.config, "openai_compatible_local.base_url", "http://127.0.0.1:8080/v1"))
-            api_key = api_key or str(config_get(self.config, "openai_compatible_local.api_key", "dummy"))
+            from ..llm.openai_compatible_local_profiles import (
+                local_api_key_for_url,
+                openai_compatible_local_base_url,
+            )
+
+            base_url = base_url or openai_compatible_local_base_url(self.config, model=route.get("model"))
+            api_key = api_key or local_api_key_for_url(self.config, base_url) or "dummy"
         else:
             api_key = api_key or str(config_get(self.config, "openai_api_key", "") or "")
         return AsyncOpenAI(
@@ -1950,7 +2027,17 @@ class MediaRecognitionService:
             value = default
         return max(minimum, value)
 
-    def _data_url_for_media(self, media: dict[str, Any], media_type: str) -> str:
+    @staticmethod
+    def _file_reference(media: dict[str, Any], media_type: str) -> RecognitionResult:
+        name = str(media.get("name") or Path(media["path"]).name)
+        return RecognitionResult(
+            name=name, sha256="", provider="", model="", engine="", media_type=media_type,
+            status="reference", result=f"[添付ファイル: {name}] {media['path']}",
+        )
+
+    def _data_url_for_media(self, media: dict[str, Any], media_type: str) -> str | None:
+        from .chat_attachment_limits import read_inline_media
+
         data_url = str(media.get("data") or media.get("dataUrl") or "")
         if data_url:
             return data_url
@@ -1958,7 +2045,9 @@ class MediaRecognitionService:
         if not raw_path:
             return ""
         path = self._resolve_workspace_path(raw_path)
-        payload = path.read_bytes()
+        payload = read_inline_media(path)
+        if payload is None:
+            return None
         mime_type = str(media.get("mimeType") or media.get("mime_type") or "").strip()
         mime_type = mime_type or mimetypes.guess_type(path.name)[0] or f"{media_type}/octet-stream"
         return f"data:{mime_type};base64,{base64.b64encode(payload).decode('ascii')}"
@@ -1974,7 +2063,7 @@ class MediaRecognitionService:
         raw_path = str(media.get("path") or "").strip()
         if raw_path:
             try:
-                return self._sha256_bytes(self._resolve_workspace_path(raw_path).read_bytes())
+                return self._sha256_file(self._resolve_workspace_path(raw_path))
             except Exception:
                 return self._sha256(raw_path)
         return self._sha256(f"{media_type}:{media.get('name') or ''}")

@@ -1,0 +1,5 @@
+allowBuilds:
+  '@jkudish/jev-browser': false
+permissions:
+  '@jkudish/jev-browser':
+    skills: false

@@ -2,10 +2,12 @@
 
 `sync_routes.py`（/api/sync/pull・push）と `docs_routes.py`（/api/docs/*）の両方から
 import される。書き込みはすべて ``apply_docs_operation`` を通り、派生更新は
-``DocsGraphService`` に集約される（不変条件 ``docs/docs_editing_invariants.md``）。
+``DocsGraphService`` に集約される（不変条件 ``engineering/docs_editing_invariants.md``）。
 """
 
 from __future__ import annotations
+
+from ..services.project_docs_labels import PROJECT_HUB_TITLE, PROJECT_HUB_TITLES
 
 import base64
 import binascii
@@ -42,10 +44,13 @@ from ..memory.models import (
 )
 from ..memory.project_repository import ProjectRepository
 from ..services.docs_graph_service import (
+    TASK_FIELD_TO_TASK_UPDATE,
     DocsGraphService,
+    FilmWarehouseTagError,
     is_explicit_blank_paragraph,
 )
 from ..services.docs_workspace import DOCS_LIBRARY_NAME
+from ..services.task_management_service import TaskManagementError
 from ..services.docs_acl import (
     batch_sync_node_access,
     docs_readable_node_predicate,
@@ -66,7 +71,7 @@ logger = logging.getLogger(__name__)
 
 # pull 上限（sync_routes.SYNC_PULL_LIMITS からも参照）。
 DOCS_PULL_LIMITS = {
-    "knowledge_nodes": 5000,
+    "knowledge_nodes": 1000,
     "knowledge_supertags": 5000,
     "knowledge_node_supertags": 10000,
     "knowledge_supertag_fields": 5000,
@@ -1303,6 +1308,13 @@ def normalize_docs_body_json(value: Any) -> dict[str, Any]:
             raise ValueError("editable markdown/code blocks require string content")
         if not isinstance(body.get("label"), str):
             raise ValueError("editable markdown/code blocks require string label")
+        if not body["content"].strip():
+            # Empty typed block = residue; outline rows suppress the title
+            # for typed blocks, so persist an ordinary paragraph instead and
+            # the title row renders again.  Keep other metadata.
+            body = {k: v for k, v in body.items() if k not in ("content", "label")}
+            body["format"] = "doc_block"
+            body["block_type"] = "paragraph"
     return body
 
 
@@ -1485,7 +1497,12 @@ def serialize_docs_node(row: KnowledgeNode) -> dict[str, Any]:
         # lifecycle metadata available for cleanup.
         body_json = {}
     try:
-        body_text = row.body_text or ""
+        from sqlalchemy import inspect as sa_inspect
+
+        if "_body_text" in sa_inspect(row).unloaded:
+            body_text = ""
+        else:
+            body_text = row.body_text or ""
     except Exception:
         body_text = ""
     payload = {
@@ -1524,7 +1541,7 @@ def serialize_docs_node(row: KnowledgeNode) -> dict[str, Any]:
             row.archived_at is None
             and row.parent_id is None
             and (row.root_page_id is None or row.root_page_id == row.id)
-            and str(row.title or "").strip() == "案件情報"
+            and str(row.title or "").strip() in PROJECT_HUB_TITLES
         )
         payload["lifecycle"] = {
             "kind": "project_information_root",
@@ -1567,7 +1584,7 @@ async def serialize_docs_node_for_sync(
     if canonical_key and system_key == canonical_key:
         project = await session.get(Project, row.project_id)
         if project is not None:
-            canonical_title = str(project.name or "").strip() or "案件情報"
+            canonical_title = str(project.name or "").strip() or PROJECT_HUB_TITLE
             retained = bool(project.deleted_at is not None or project.is_completed)
             pointer_matches = project.knowledge_node_id == row.id
             library_is_owner_personal = (
@@ -1584,7 +1601,7 @@ async def serialize_docs_node_for_sync(
                 hub is not None
                 and hub.docs_library_id == row.docs_library_id
                 and str(hub.system_key or "").strip() == "project_information_root"
-                and str(hub.title or "").strip() == "案件情報"
+                and str(hub.title or "").strip() in PROJECT_HUB_TITLES
                 and hub.parent_id is None
                 and (hub.root_page_id is None or hub.root_page_id == hub.id)
                 and hub.archived_at is None
@@ -1682,6 +1699,7 @@ def serialize_docs_supertag(row: KnowledgeSupertag) -> dict[str, Any]:
         "parent_supertag_id": str(row.parent_supertag_id) if row.parent_supertag_id else None,
         "system_key": row.system_key,
         "name": row.name,
+        "definition_role": row.definition_role or "label",
         "base_type": row.base_type or "note",
         "description": row.description,
         "icon": row.icon,
@@ -1982,6 +2000,15 @@ async def pull_docs_table(
         # revision matches the current revision, and a valid ``since`` is the
         # replay watermark.  Missing revision/digest/since remains full so
         # legacy clients cannot skip historical or newly visible rows.
+        # A client clock ahead of the entire overlap cannot be a safe
+        # watermark. Without the full path a stale client would persist a new
+        # digest after receiving zero changes and never recover the edit.
+        future_watermark = False
+        if since is not None and not digest_matched:
+            now = datetime.now(timezone.utc)
+            if since.tzinfo is None:
+                now = now.replace(tzinfo=None)
+            future_watermark = since > now + DOCS_NODE_DELTA_OVERLAP
         effective_force_full = force_full or (
             user_id is not None
             and (
@@ -1989,6 +2016,7 @@ async def pull_docs_table(
                 or client_digest is None
                 or since is None
                 or scope_revision is None
+                or future_watermark
             )
         )
         if stable_order and cursor:
@@ -3432,6 +3460,9 @@ async def load_current_docs_entity(
                 KnowledgeNode,
                 parse_uuid(entity_id),
                 with_for_update=for_update,
+                # ACL preflight may have loaded an older ORM snapshot before
+                # a concurrent update. Compare the version that won the lock.
+                populate_existing=for_update,
             )
             if parse_uuid(entity_id)
             else None
@@ -3513,12 +3544,18 @@ async def load_current_docs_entity(
             "updated_at": _iso(node.updated_at) if node is not None else None,
         }
     if table == "knowledge_field_values":
-        node = await session.get(KnowledgeNode, first, with_for_update=for_update)
+        # A missing value cannot itself be locked. Serialize first writes on
+        # its parent, then read the winning row in a separate statement. ACL
+        # checks may have loaded both objects before the lock was available.
+        node = await session.get(
+            KnowledgeNode, first, with_for_update=for_update, populate_existing=for_update,
+        )
         field = await session.get(KnowledgeField, second)
         row = await session.get(
             KnowledgeFieldValue,
             {"node_id": first, "field_id": second},
             with_for_update=for_update,
+            populate_existing=for_update,
         )
         if (
             node is not None
@@ -3558,9 +3595,14 @@ async def ensure_docs_operation_is_fresh(
     base_updated_at: Optional[str],
     require_base_version: bool = False,
     user_id: UUID | None = None,
+    expected_field_exists: bool | None = None,
 ) -> None:
     """端末時計ではなく、サーバー行のupdated_atを基準に楽観ロックする。"""
     base = _parse_base_updated_at(base_updated_at)
+    if expected_field_exists is not None:
+        if table != "knowledge_field_values" or expected_field_exists != (base is not None):
+            raise DocsOperationError("Invalid field precondition", status_code=400)
+        require_base_version = True
     if base is None and not require_base_version:
         return
     entity = await load_current_docs_entity(
@@ -3571,6 +3613,26 @@ async def ensure_docs_operation_is_fresh(
         for_update=require_base_version or base is not None,
         user_id=user_id,
     )
+    if expected_field_exists is not None:
+        # A REST editor compares the field itself, never the parent/tombstone
+        # clock used by sync. An unreadable reference is not an empty field.
+        exists = bool(entity and not entity.get("deleted"))
+        if (
+            not entity
+            or exists != expected_field_exists
+            or (exists and not entity.get("updated_at"))
+            or (
+                not exists and user_id is not None
+                and not await docs_composite_response_readable(
+                    session, user_id=user_id, table=table, entity_id=entity_id,
+                    docs_library_id=docs_library_id,
+                )
+            )
+        ):
+            raise DocsOperationError(
+                "属性が変更されています。最新の内容を確認してください。",
+                status_code=409, reason_code="docs_cas_stale",
+            )
     if not entity:
         return
     deleted = entity.get("deleted") is True
@@ -3599,7 +3661,9 @@ async def ensure_docs_operation_is_fresh(
             "Docs entity was deleted on the server",
             status_code=409,
         )
-    if current is not None and current != base:
+    if current != base and (
+        current is not None or (table == "knowledge_nodes" and require_base_version)
+    ):
         raise DocsOperationError(
             "Docs entity was updated on the server",
             status_code=409,
@@ -3918,6 +3982,7 @@ async def apply_docs_operation(
     payload: dict[str, Any],
     base_updated_at: Optional[str] = None,
     require_base_version: bool = False,
+    expected_field_exists: bool | None = None,
     commit: bool = True,
     held_app_lock: UUID | None = None,
     outcome: dict[str, Any] | None = None,
@@ -3965,6 +4030,7 @@ async def apply_docs_operation(
         payload=payload,
         base_updated_at=base_updated_at,
         require_base_version=require_base_version,
+        expected_field_exists=expected_field_exists,
         commit=commit,
         outcome=outcome,
     )
@@ -4000,6 +4066,7 @@ async def _apply_docs_operation_locked(
     payload: dict[str, Any],
     base_updated_at: Optional[str],
     require_base_version: bool,
+    expected_field_exists: bool | None,
     commit: bool,
     readme_lock_held: bool,
     outcome: dict[str, Any] | None = None,
@@ -4018,16 +4085,35 @@ async def _apply_docs_operation_locked(
         user_id=user_id,
     )
 
-    await ensure_docs_operation_is_fresh(
-        session,
-        docs_library_id=docs_library_id,
-        table=table,
-        action=action,
-        entity_id=entity_id,
-        base_updated_at=base_updated_at,
-        require_base_version=require_base_version,
-        user_id=user_id,
-    )
+    # For linked Task properties the Task row owns both value and version.
+    # Let its writer lock Project then Task in the normal order. A missing
+    # knowledge_field_values row is never permission to overwrite that Task.
+    task_field = None
+    task_version = None
+    if table == "knowledge_field_values" and expected_field_exists is not None:
+        _, field_id = _split_entity_id(entity_id)
+        field = await session.get(KnowledgeField, field_id) if field_id else None
+        if field is not None and field.docs_library_id == docs_library_id and field.system_key in TASK_FIELD_TO_TASK_UPDATE:
+            task_field = field
+            task_version = _parse_base_updated_at(base_updated_at)
+            if not expected_field_exists or task_version is None:
+                raise DocsOperationError(
+                    "Taskの属性を再取得してください。", status_code=409, reason_code="docs_cas_stale",
+                )
+    if table == "knowledge_nodes" and action == "update" and "query_json" in payload:
+        require_base_version = True
+    if task_field is None:
+        await ensure_docs_operation_is_fresh(
+            session,
+            docs_library_id=docs_library_id,
+            table=table,
+            action=action,
+            entity_id=entity_id,
+            base_updated_at=base_updated_at,
+            require_base_version=require_base_version,
+            user_id=user_id,
+            expected_field_exists=expected_field_exists,
+        )
 
     if table == "knowledge_nodes":
         result = await _apply_node_operation(
@@ -4045,6 +4131,7 @@ async def _apply_docs_operation_locked(
         result = await _apply_field_value_operation(
             service, session, docs_library_id=docs_library_id, user_id=user_id,
             action=action, entity_id=entity_id, payload=payload,
+            task_field=task_field, task_version=task_version,
         )
     elif table == "knowledge_supertags":
         result = await _apply_supertag_operation(
@@ -4150,7 +4237,7 @@ async def _assert_docs_operation_acl(
                 raise DocsOperationError("Docs nodeへの書き込み権限がありません", status_code=403)
             if requested_project_id is None and _is_unscoped_navigation_parent(parent):
                 raise DocsOperationError(
-                    "Project未指定のDocs nodeはPersonalの案件情報hub/Home配下に作成できません",
+                    "Project未指定のDocs nodeはPersonalのプロジェクトルート/Home配下に作成できません",
                     status_code=400,
                 )
         elif requested_project_id is not None:
@@ -4209,6 +4296,51 @@ async def _assert_docs_operation_acl(
         return
 
     raise DocsOperationError("Docs entity not found", status_code=404)
+
+
+def _validated_search_query(node: KnowledgeNode, value: Any) -> dict[str, Any]:
+    """Preserve opaque conditions while editing the supported predicates on a user search."""
+    if node.node_type != "search" or node.system_key or node.archived_at is not None:
+        raise DocsOperationError("このページの検索条件は変更できません。", status_code=409)
+    old = node.query_json or {}
+    if not isinstance(value, dict) or not isinstance(old, dict):
+        raise DocsOperationError("検索条件を確認してください。", status_code=400)
+    clauses = value.get("and")
+    if (
+        not isinstance(clauses, list) or len(clauses) > 100
+        or len(json.dumps(value, ensure_ascii=False).encode("utf-8")) > 65536
+        or {k:v for k,v in value.items() if k != "and"} != {k:v for k,v in old.items() if k != "and"}
+    ):
+        raise DocsOperationError("検索条件の形式または長さを確認してください。", status_code=400)
+
+    def protected(parts: list[Any]) -> list[Any]:
+        # Preserve unknown clauses verbatim. For an editable clause with extra
+        # metadata, only the predicate itself may change, in its original slot.
+        keep = []
+        for index, part in enumerate(parts):
+            keys: set[str] = set()
+            if isinstance(part, dict) and len({"tag", "text", "field_id"} & part.keys()) == 1:
+                if isinstance(part.get("text"), str):
+                    keys = {"text"}
+                elif isinstance(part.get("tag"), str):
+                    keys = {"tag"}
+                elif isinstance(part.get("field_id"), str) and parse_uuid(part["field_id"]):
+                    if part.get("op") in ("is_set", "not_set") and "value" not in part:
+                        keys = {"field_id", "op"}
+                    elif part.get("op") in ("contains", "=", "!=", ">", "<", ">=", "<=") and isinstance(
+                        part.get("value"), (str, int, float, bool)
+                    ):
+                        keys = {"field_id", "op", "value"}
+            if not keys:
+                keep.append(("opaque", part))
+            elif extra := {k: v for k, v in part.items() if k not in keys}:
+                keep.append((index, sorted(keys - {"value"}), extra))
+        return keep
+
+    original = old.get("and", [])
+    if not isinstance(original, list) or protected(clauses) != protected(original):
+        raise DocsOperationError("未対応の検索条件は変更できません。", status_code=400)
+    return value
 
 
 async def _apply_node_operation(
@@ -4323,7 +4455,7 @@ async def _apply_node_operation(
             effective_project_id = parent.project_id
         elif parent is not None and _is_unscoped_navigation_parent(parent):
             raise DocsOperationError(
-                "Project未指定のDocs nodeはPersonalの案件情報hub/Home配下に作成できません",
+                "Project未指定のDocs nodeはPersonalのプロジェクトルート/Home配下に作成できません",
                 status_code=400,
             )
         else:
@@ -4356,7 +4488,25 @@ async def _apply_node_operation(
             await service.session.flush()
         return serialize_docs_node(node)
 
-    if action in ("archive", "delete"):
+    if action == "delete":
+        node = await _get_node(service, docs_library_id, entity_id)
+        identity_system_key = str(getattr(node, "system_key", "") or "").strip()
+        if (
+            identity_system_key == "project_information_root"
+            or identity_system_key.startswith("project_information:")
+            or await _active_project_pointer(service.session, node.id)
+        ):
+            raise DocsOperationError(
+                "案件情報の正本/stale nodeは通常のDocs操作でアーカイブ/削除できません",
+                status_code=409,
+                reason_code="docs_business_conflict",
+            )
+        await assert_generic_allowed(node, "docs_rest_archive")
+        serialized = serialize_docs_node(node)
+        deleted_ids = await service.delete_subtree_permanently(root=node, user_id=user_id)
+        return {**serialized, "deleted": True, "deleted_ids": [str(nid) for nid in deleted_ids]}
+
+    if action == "archive":
         node = await _get_node(service, docs_library_id, entity_id)
         identity_system_key = str(getattr(node, "system_key", "") or "").strip()
         if (
@@ -4429,7 +4579,7 @@ async def _apply_node_operation(
             )
         if str(getattr(new_parent, "system_key", "") or "").strip() == "project_information_root":
             raise DocsOperationError(
-                "案件情報hub直下への通常のDocs moveはできません",
+                "プロジェクトルート直下への通常のDocs moveはできません",
                 status_code=409,
                 reason_code="docs_business_conflict",
             )
@@ -4439,7 +4589,7 @@ async def _apply_node_operation(
             "project_information:"
         ):
             raise DocsOperationError(
-                "案件情報hubは通常のDocs moveでは移動できません",
+                "プロジェクトルートは通常のDocs moveでは移動できません",
                 status_code=409,
                 reason_code="docs_business_conflict",
             )
@@ -4657,7 +4807,7 @@ async def _apply_node_operation(
                 and current_project_id is None
             ):
                 raise DocsOperationError(
-                    "案件情報hub直下にはProject経由でのみ作成/移動できます",
+                    "プロジェクトルート直下にはProject経由でのみ作成/移動できます",
                     status_code=409,
                     reason_code="docs_business_conflict",
                 )
@@ -4692,6 +4842,19 @@ async def _apply_node_operation(
             user_id,
             docs_library_id=docs_library_id,
         )
+
+        if "query_json" in payload:
+            if set(payload) != {"query_json"}:
+                raise DocsOperationError("検索条件は単独で保存してください。", status_code=400)
+            await service._ensure_write_access(node, user_id, include_archived=False, project_id=current_project_id)
+            query = _validated_search_query(node, payload["query_json"])
+            if query != node.query_json:
+                node.query_json = query
+                node.updated_by = user_id
+                node.updated_at = datetime.utcnow()
+                await service.record_node_change(node, user_id, "検索条件を変更", sync_references=False)
+                await service.session.flush()
+            return serialize_docs_node(node)
 
         # parent_id 変更はインデント/アウトデント/移動を包含する。
         if "parent_id" in payload:
@@ -4730,7 +4893,7 @@ async def _apply_node_operation(
                         payload = dict(payload)
                         payload["title"] = (
                             str(active_project_pointer.name or "").strip()
-                            or "案件情報"
+                            or PROJECT_HUB_TITLE
                         )
                     if body_json is not None and is_explicit_blank_paragraph(
                         "", body_json, getattr(node, "node_type", "node")
@@ -4740,7 +4903,7 @@ async def _apply_node_operation(
                     node=node,
                     user_id=user_id,
                     title=(
-                        (str(active_project_pointer.name or "").strip() or "案件情報")
+                        (str(active_project_pointer.name or "").strip() or PROJECT_HUB_TITLE)
                         if active_project_pointer is not None
                         else payload.get("title")
                     ),
@@ -4769,9 +4932,7 @@ async def _apply_node_operation(
             await service.session.flush()
             if "project_id" in payload:
                 await service.upsert_search_index(node)
-                from ..rag.docs_index import enqueue_docs_reindex
-
-                enqueue_docs_reindex(node.docs_library_id, node.id)
+                service.notify_reindex(node)
         return serialize_docs_node(node)
 
     raise DocsOperationError(f"Unsupported node action: {action}", status_code=400)
@@ -4821,7 +4982,11 @@ async def _apply_node_supertag_operation(
             if not name:
                 raise DocsOperationError("supertag_id or name is required", status_code=400)
             tag = await service.resolve_supertag(docs_library_id=docs_library_id, tag=name, create=True)
-        changed = await service.add_tag(node=node, tag=tag, user_id=user_id)
+        try:
+            changed = await service.add_tag(node=node, tag=tag, user_id=user_id)
+        except FilmWarehouseTagError as exc:
+            # Only the known public policy message crosses the sync boundary.
+            raise DocsOperationError(str(exc), status_code=400) from exc
         if changed:
             await _touch_docs_child_version(service, node, user_id)
         link = await service.session.get(
@@ -4865,6 +5030,8 @@ async def _apply_field_value_operation(
     action: str,
     entity_id: str,
     payload: dict[str, Any],
+    task_field: KnowledgeField | None = None,
+    task_version: datetime | None = None,
 ) -> dict[str, Any]:
     if action not in ("update", "create"):
         raise DocsOperationError(f"Unsupported field_value action: {action}", status_code=400)
@@ -4901,10 +5068,29 @@ async def _apply_field_value_operation(
         raise DocsOperationError(str(exc), status_code=403) from exc
     value = payload.get("value")
     try:
-        await service.set_field_by_id(node=node, field_id=field_id, value=value, user_id=user_id)
+        await service.set_field_by_id(
+            node=node, field_id=field_id, value=value, user_id=user_id,
+            expected_task_updated_at=task_version,
+        )
+    except TaskManagementError as exc:
+        if exc.status_code == 409 and (exc.detail or {}).get("code") == "task_cas_stale":
+            raise DocsOperationError(
+                "Taskの属性が変更されています。", status_code=409, reason_code="docs_cas_stale",
+            ) from exc
+        # Domain conflicts (e.g. unfinished subtasks) cannot be resolved by
+        # replaying a write against a more recent snapshot.
+        raise DocsOperationError(
+            exc.message, status_code=exc.status_code,
+            reason_code="docs_business_conflict" if exc.status_code == 409 else None,
+        ) from exc
     except ValueError as exc:
         raise DocsOperationError(str(exc), status_code=400) from exc
     await _touch_docs_child_version(service, node, user_id)
+    if task_field is not None:
+        projected = await service.task_editor_fields(node=node, fields=[task_field], user_id=user_id)
+        if projected:
+            return serialize_docs_field_value(projected[0])
+        raise DocsOperationError("Taskの関連付けが変わりました。", status_code=409)
     row = await session.get(KnowledgeFieldValue, {"node_id": node.id, "field_id": field_id})
     if row is None:
         return {
@@ -4930,9 +5116,13 @@ async def _apply_supertag_operation(
     name = str(payload.get("name") or "").strip()
     if not name:
         raise DocsOperationError("name is required", status_code=400)
+    definition_role = payload.get("definition_role", "label")
+    if not isinstance(definition_role, str) or definition_role not in {"label", "record_schema"}:
+        raise DocsOperationError("invalid definition_role", status_code=400)
     supertag_id = parse_uuid(payload.get("id")) or parse_uuid(entity_id)
     tag = KnowledgeSupertag(
         docs_library_id=docs_library_id,
+        definition_role=definition_role,
         name=name[:120],
         base_type=str(payload.get("base_type") or "note"),
         color=payload.get("color") or "#64748b",

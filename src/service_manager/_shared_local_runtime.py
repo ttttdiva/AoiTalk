@@ -14,6 +14,7 @@ import time
 
 from src.shared_local_runtime import registry
 from src.shared_local_runtime.backend import is_managed
+from src.shared_local_runtime.progress import PHASE_STOPPING
 from src.shared_local_runtime.client import (
     Client,
     RemoteProcessStatus,
@@ -35,11 +36,17 @@ _SUPERSEDABLE_ROUTE = contextvars.ContextVar(
     "aoitalk_shared_runtime_supersedable_route",
     default=False,
 )
+# Receives the broker's phase of a blocked acquisition (see ``acquire_progress``).
+_ACQUIRE_PROGRESS = contextvars.ContextVar(
+    "aoitalk_shared_runtime_acquire_progress",
+    default=None,
+)
 # Bounded waits: a released idle runtime normally exits within seconds, and a
 # cancelled cold start aborts at the broker's next readiness poll.
 _IDLE_STOP_WAIT_SECONDS = 60.0
 _PENDING_ROUTE_CANCEL_WAIT_SECONDS = 60.0
 _STATUS_POLL_SECONDS = 0.25
+_STOP_WAIT_REPORT_SECONDS = 1.0
 
 
 def client():
@@ -66,6 +73,50 @@ def supersedable_route_warmup():
         yield
     finally:
         _SUPERSEDABLE_ROUTE.reset(token)
+
+
+@contextmanager
+def acquire_progress(callback):
+    """Have broker acquisitions made by the enclosed code report their phase.
+
+    While ``/v1/acquire`` is blocked the client polls the broker and calls
+    ``callback({"phase", "elapsed_s", "phase_elapsed_s", ...})`` roughly every
+    two seconds from a helper thread. That is how a request that waits for a
+    cold start can tell its user what it is waiting for."""
+
+    token = _ACQUIRE_PROGRESS.set(callback)
+    try:
+        yield
+    finally:
+        _ACQUIRE_PROGRESS.reset(token)
+
+
+def pending_acquisition_for_profile(profile_id):
+    """The broker's view of the oldest unfinished acquisition for ``profile_id``, or ``None``.
+
+    Read-only (never starts a broker) and best effort: an unreachable or
+    older broker simply reports nothing. Both acquisitions that run and those
+    still queued behind another cold start count."""
+
+    try:
+        status = client().status()
+    except Exception:
+        return None
+    rows = [*(status.get("pending_acquisitions") or ()), *(status.get("queued_acquisitions") or ())]
+    rows = [row for row in rows if isinstance(row, dict) and row.get("profile_id") == profile_id]
+    if not rows:
+        return None
+
+    def age(row):
+        value = row.get("elapsed_s")
+        return value if isinstance(value, (int, float)) and not isinstance(value, bool) else 0
+
+    row = max(rows, key=age)
+    result = {key: row.get(key) for key in ("phase", "elapsed_s", "phase_elapsed_s")}
+    if isinstance(row.get("blocked_by"), dict):
+        # A queued row says what the lifecycle lock is busy with; older brokers send nothing.
+        result["blocked_by"] = row["blocked_by"]
+    return result
 
 
 class _RouteCancellation:
@@ -115,18 +166,71 @@ def _client_acquire(profile_id, *, route_cancellation=None, **kwargs):
     from src.llm.generation_cancellation import get_current_generation_cancellation
 
     cancel_handle = get_current_generation_cancellation()
-    if route_cancellation is None:
-        if cancel_handle is not None:
-            kwargs["cancel_handle"] = cancel_handle
-        return client().acquire(profile_id, **kwargs)
+    progress = _ACQUIRE_PROGRESS.get()
+    if progress is not None:
+        kwargs["progress_callback"] = progress
+    from src.services.shared_resources.ticket_link import current_ticket_section, generation_ticket_section
+    link = current_ticket_section() if kwargs.get("kind") == "generation" else None
+    if link is None and kwargs.get("kind") == "generation":
+        link = generation_ticket_section(profile_id, kwargs.get("snapshot_id"))
+    active_client = client()
+    if link is not None:
+        import uuid
+        from src.shared_local_runtime import acquisition_digest
+        try:
+            active_client.connect()
+            request_id = str(uuid.uuid4())
+            epoch = active_client.broker_id
+            digest = acquisition_digest(epoch, active_client.client_id, request_id)
+            link.run(link.record(epoch, digest))
+            kwargs["request_id"] = request_id
+        except BaseException:
+            if getattr(link, "_owned_scope", None) is not None:
+                link.run(link.finish())
+            raise
     remove = None
-    if cancel_handle is not None:
-        remove = cancel_handle.add_cancel_callback(route_cancellation.request_cancel)
+    if route_cancellation is not None:
+        if cancel_handle is not None:
+            remove = cancel_handle.add_cancel_callback(route_cancellation.request_cancel)
+        kwargs["cancel_handle"] = route_cancellation
+    elif cancel_handle is not None:
+        kwargs["cancel_handle"] = cancel_handle
     try:
-        return client().acquire(profile_id, cancel_handle=route_cancellation, **kwargs)
+        result = active_client.acquire(profile_id, **kwargs)
+    except BaseException:
+        if link is not None:
+            _confirm_correlated_release(active_client, link, epoch, digest)
+        raise
     finally:
         if remove is not None:
             remove()
+    if link is not None:
+        ticket, reply = result
+        if (ticket.request_id != request_id or ticket.broker_id != epoch
+                or reply.get("broker_id") != epoch):
+            raise SharedRuntimeError("Broker acquisition receipt mismatch")
+        ticket._resource_ticket_link = (link, epoch, digest)
+        ticket._resource_original_release = ticket.release
+        ticket.release = lambda: _release_correlated_ticket(ticket)
+    return result
+
+
+def _confirm_correlated_release(owner, link, epoch, digest):
+    from src.services.shared_resources.ticket_link import absent
+    try:
+        if absent(owner.status(), epoch, digest):
+            link.run(link.finish())
+    except Exception:
+        log.warning("Could not confirm broker acquisition release", exc_info=True)
+
+
+def _release_correlated_ticket(ticket):
+    release = getattr(ticket, "_resource_original_release", ticket.release)
+    release()
+    correlation = getattr(ticket, "_resource_ticket_link", None)
+    if correlation is not None and ticket._released:
+        link, epoch, digest = correlation
+        _confirm_correlated_release(ticket.client, link, epoch, digest)
 
 
 def _selection(core, config, model=None, overrides=None):
@@ -359,11 +463,17 @@ def _cancel_pending_routes(predicate):
 
 
 def _wait_events(events, timeout):
-    deadline = time.monotonic() + timeout
-    for event in events:
-        if not event.wait(max(0.0, deadline - time.monotonic())):
-            log.warning("Cancelled local runtime warm-up did not finish within %.0fs", timeout)
-            return
+    started = time.monotonic()
+    deadline = started + timeout
+    try:
+        for event in events:
+            if not event.wait(max(0.0, deadline - time.monotonic())):
+                log.warning("Cancelled local runtime warm-up did not finish within %.0fs", timeout)
+                return
+    finally:
+        waited = time.monotonic() - started
+        if events and waited >= 1.0:
+            log.info("Waited %.1fs for %d cancelled local runtime warm-up(s) to finish", waited, len(events))
 
 
 def _wait_for_released_runtimes(core, endpoints, cancel_handle=None):
@@ -373,23 +483,48 @@ def _wait_for_released_runtimes(core, endpoints, cancel_handle=None):
     for: that owner keeps it, and the cold start proceeds as before.
     """
 
-    deadline = time.monotonic() + _IDLE_STOP_WAIT_SECONDS
-    while True:
-        waiting = [
-            row for row in _status_rows()
-            if _normalized_endpoint(core, row.get("base_url")) in endpoints
-            and row.get("running")
-            and not row.get("consumers")
-            and not row.get("generations")
-        ]
-        if not waiting:
-            return
-        cancelled = cancel_handle is not None and cancel_handle.cancel_requested.is_set()
-        if cancelled or time.monotonic() >= deadline:
-            if not cancelled:
-                log.warning("Idle local runtime did not stop before the next cold start")
-            return
-        time.sleep(_STATUS_POLL_SECONDS)
+    started = time.monotonic()
+    deadline = started + _IDLE_STOP_WAIT_SECONDS
+    reported = 0.0
+    try:
+        while True:
+            waiting = [
+                row for row in _status_rows()
+                if _normalized_endpoint(core, row.get("base_url")) in endpoints
+                and row.get("running")
+                and not row.get("consumers")
+                and not row.get("generations")
+            ]
+            if not waiting:
+                return
+            cancelled = cancel_handle is not None and cancel_handle.cancel_requested.is_set()
+            if cancelled or time.monotonic() >= deadline:
+                if not cancelled:
+                    log.warning("Idle local runtime did not stop before the next cold start")
+                return
+            now = time.monotonic()
+            if now - reported >= _STOP_WAIT_REPORT_SECONDS:
+                reported = now
+                _report_acquire_progress(PHASE_STOPPING, now - started)
+            time.sleep(_STATUS_POLL_SECONDS)
+    finally:
+        waited = time.monotonic() - started
+        if waited >= 1.0:
+            log.info("Waited %.1fs for the previous local runtime to stop before the next cold start", waited)
+
+
+def _report_acquire_progress(phase, seconds):
+    """Hand the waiting user a phase that no broker row describes yet.
+
+    Releasing the previous model's retention and waiting for it to stop happens on this side of the
+    broker, before the new acquisition exists, so only the bridge can say it (best effort)."""
+    callback = _ACQUIRE_PROGRESS.get()
+    if callback is None:
+        return
+    try:
+        callback({"phase": phase, "elapsed_s": round(seconds, 1), "phase_elapsed_s": round(seconds, 1)})
+    except Exception:
+        log.debug("Stop-wait progress callback failed", exc_info=True)
 
 
 def _make_room_for_cold_start(core, endpoint, *, cancel_handle=None):
@@ -402,11 +537,20 @@ def _make_room_for_cold_start(core, endpoint, *, cancel_handle=None):
     tickets (conversation turns, meetings, Agent clients, other processes)
     are not owned by this table and keep their runtime alive.  Returns True
     when ``endpoint`` was cold.
+
+    The wait for the previous runtime to stop belongs to whoever asked for the
+    cold start: a warm-up passes its own capability, and any other caller is
+    bound to the Run it executes in, so pressing stop ends the wait instead of
+    leaving the Run blocked behind another model's shutdown.
     """
 
     target = _normalized_endpoint(core, endpoint)
     if not target:
         return False
+    if cancel_handle is None:
+        from src.llm.generation_cancellation import get_current_generation_cancellation
+
+        cancel_handle = get_current_generation_cancellation()
     try:
         rows = client().status()["runtimes"]
     except SharedRuntimeError:
@@ -459,9 +603,19 @@ def install(core):
 
     def _route_endpoint(config, model):
         identity = core._llama_cpp_generation_lease_identity(config, model=model)
-        return identity[0] if identity else None
+        if identity:
+            return identity[0]
+        # That identity is empty while the Chat uses another provider; a model a job or card names is managed all the same.
+        if core.managed_local_runtime_for_model(config, model) == "llama_cpp":
+            return core._llama_cpp_base_url(config, model=model)
+        return None
 
     def ensure(original, config, **kwargs):
+        if not kwargs.get("model") and not kwargs.get("acquire_generation_lease"):
+            from src.llm.basalt_profile import is_basalt_model
+
+            if is_basalt_model(core._openai_compatible_local_model_id(config)):
+                return False
         selected = _selection(core, config, kwargs.get("model"))
         if selected is None:
             return original(config, **kwargs)
@@ -514,7 +668,10 @@ def install(core):
             # Reuse only our own route retention; the broker checks health on generation.
             if existing and not existing._released and not force_restart:
                 client().connect()
-                return False
+                from src.llm.basalt_profile import is_basalt_model
+
+                if not is_basalt_model(model) or core._basalt_ready(endpoint, model):
+                    return False
             if cancellation is not None:
                 # A newer selection makes older still-loading warm-ups obsolete.
                 _cancel_pending_routes(lambda pending: pending["key"] != key)
@@ -624,7 +781,7 @@ def install(core):
 
     def release_ticket(original, ticket):
         if isinstance(ticket, RemoteTicket):
-            ticket.release()
+            _release_correlated_ticket(ticket)
             return
         return original(ticket)
 

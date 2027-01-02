@@ -6,10 +6,15 @@
 
 from __future__ import annotations
 
+import asyncio
+import copy
 import logging
 import re
+import threading
+import time
 import uuid
 from datetime import datetime
+from pathlib import Path, PureWindowsPath
 from typing import Any, Dict, List, Optional
 
 from sqlalchemy import select, delete as sa_delete
@@ -113,6 +118,77 @@ def _validate_image_gen_engine(engine: Any) -> None:
         )
 
 
+def _validate_drama3_voice_parameters(parameters: Any, *, engine: Any = None) -> None:
+    """Validate the canonical Drama3 character JSON without rewriting it.
+
+    ``voice_parameters`` remains a shared JSON column for legacy engines.  Only
+    the Drama3 namespaced keys are inspected here; Irodori/Gemini settings are
+    left untouched.  Normalization/ranges are delegated to the single runtime
+    policy module so save and synthesis cannot drift.
+    """
+
+    if not isinstance(parameters, dict):
+        return
+    drama_keys = {
+        "drama3_model",
+        "drama3_voice",
+        "drama3_emotion",
+        "drama3_seed",
+        "drama3_temperature",
+        "drama3_top_k",
+        "drama3_top_p",
+        "drama3_reference_assets",
+    }
+    if not (
+        str(engine or "").strip().casefold() == "drama3_tts"
+        or any(key in parameters for key in drama_keys)
+    ):
+        return
+    try:
+        from ..tts.drama3_config import normalize_drama3_character_settings
+
+        scalar_parameters = {
+            key: value
+            for key, value in parameters.items()
+            if key != "drama3_reference_assets"
+        }
+        normalized = normalize_drama3_character_settings(scalar_parameters)
+        voice = normalized.get("voice")
+        if voice not in (None, "none"):
+            path = Path(str(voice))
+            if not path.is_absolute() and PureWindowsPath(str(voice)).is_absolute():
+                # A Windows deployment validates the path at the runtime
+                # boundary; permit its drive syntax on non-Windows unit hosts.
+                path_exists = True
+            else:
+                path_exists = path.is_file()
+            if not path_exists:
+                raise ValueError("Drama3 voice.gguf が見つかりません")
+    except (ValueError, TypeError) as exc:
+        raise CharacterError(f"Drama3 音声設定が不正です: {exc}", status_code=422) from exc
+
+    assets = parameters.get("drama3_reference_assets")
+    if assets is not None:
+        from .character_voice_asset_service import MAX_DRAMA3_REFERENCE_ASSETS
+
+        if not isinstance(assets, list):
+            raise CharacterError("drama3_reference_assets は配列で指定してください", status_code=422)
+        if len(assets) > MAX_DRAMA3_REFERENCE_ASSETS:
+            raise CharacterError(
+                f"Drama3 参照音声は{MAX_DRAMA3_REFERENCE_ASSETS}件以内にしてください",
+                status_code=422,
+            )
+        for index, asset in enumerate(assets):
+            if not isinstance(asset, dict):
+                raise CharacterError(f"Drama3 参照音声 {index + 1} が不正です", status_code=422)
+            transcript = asset.get("transcript")
+            if not isinstance(transcript, str) or not transcript.strip():
+                raise CharacterError(
+                    f"Drama3 参照音声 {index + 1} には文字起こしが必要です",
+                    status_code=422,
+                )
+
+
 def _validate_create_data(data: dict) -> None:
     missing = [f for f in _REQUIRED_FIELDS if not data.get(f)]
     if missing:
@@ -123,6 +199,42 @@ def _validate_create_data(data: dict) -> None:
         raise CharacterError(f"無効なキャラクタータイプ: {ctype}")
     if "image_gen_engine" in data:
         _validate_image_gen_engine(data.get("image_gen_engine"))
+    voice_parameters = data.get("voice_parameters")
+    if isinstance(voice_parameters, dict):
+        assets = voice_parameters.get("drama3_reference_assets")
+        if isinstance(assets, list) and assets:
+            # Reference metadata is server-owned and can only be introduced
+            # through the scoped voice-assets API after the Character exists.
+            raise CharacterError(
+                "Drama3参照音声はキャラクター作成bodyでは指定できません。専用asset APIを使用してください",
+                status_code=422,
+            )
+    _validate_drama3_voice_parameters(
+        data.get("voice_parameters"),
+        engine=data.get("voice_engine"),
+    )
+
+
+def _project_drama3_reference_assets(
+    incoming_parameters: Any,
+    current_parameters: Any,
+) -> dict[str, Any] | None:
+    """Keep server-owned Drama3 metadata authoritative during generic PUT.
+
+    Character settings saves often race a recent upload/delete/order request.
+    Reprojecting this one key from the row currently locked in the transaction
+    prevents a stale UI payload from rolling those asset mutations back.  It
+    also makes forged ids/paths harmless: the incoming list is never copied.
+    """
+
+    if not isinstance(incoming_parameters, dict):
+        return incoming_parameters if incoming_parameters is None else None
+    projected = dict(incoming_parameters)
+    current = current_parameters if isinstance(current_parameters, dict) else {}
+    if "drama3_reference_assets" in current or "drama3_reference_assets" in projected:
+        assets = current.get("drama3_reference_assets", [])
+        projected["drama3_reference_assets"] = copy.deepcopy(assets) if isinstance(assets, list) else []
+    return projected
 
 
 # ────────────────────────────────────────────
@@ -214,6 +326,22 @@ _UPDATABLE_FIELDS = {
 }
 
 
+# 共有版へのリンク中、設定画面に出す説明・性格・会話例は適用中の共有版の内容と一致させる。
+# 会話は ``_prompt_character`` が snapshot を直接使うが、行の列も同じ内容に保ち、
+# 設定画面・Mobile一覧・リンク解除後の編集元がいずれも適用版を指すようにする。
+# 行に口調(tone)の列は無く、口調は snapshot からだけ読む。
+SHARED_PROFILE_COLUMNS = ("description", "personality_summary", "example_messages")
+
+
+def sync_shared_profile_columns(char: Any, profile: Any) -> None:
+    """適用中の共有版profileの説明・性格・会話例を行の列へ写す。"""
+    if not isinstance(profile, dict):
+        return
+    for key in SHARED_PROFILE_COLUMNS:
+        value = profile.get(key)
+        setattr(char, key, value if isinstance(value, str) else "")
+
+
 async def create_character(data: dict) -> dict:
     """キャラクターを新規作成する。"""
     data = {**data, "slug": canonicalize_character_slug(data.get("slug", ""))}
@@ -249,6 +377,7 @@ async def create_character(data: dict) -> dict:
         await session.refresh(char)
 
         logger.info("キャラクターを作成しました: %s (%s)", char.name, char.id)
+        invalidate_enabled_characters_cache()
         return _with_normalized_tools(char.to_dict())
 
 
@@ -310,6 +439,19 @@ async def update_character(character_id: str, data: dict) -> dict:
         if char is None:
             raise CharacterNotFoundError(character_id)
 
+        effective_engine = data.get("voice_engine", char.voice_engine)
+        if "voice_parameters" in data:
+            projected_parameters = _project_drama3_reference_assets(
+                data.get("voice_parameters"),
+                char.voice_parameters,
+            )
+            if projected_parameters is not None:
+                data = {**data, "voice_parameters": projected_parameters}
+            _validate_drama3_voice_parameters(
+                data.get("voice_parameters"),
+                engine=effective_engine,
+            )
+
         # slug変更時の重複チェック
         new_slug = data.get("slug")
         if new_slug and new_slug != char.slug:
@@ -334,11 +476,18 @@ async def update_character(character_id: str, data: dict) -> dict:
             if key in data:
                 setattr(char, key, data[key])
 
+        # 共有版にリンク中の説明・性格・会話例は共有キャラクター側で管理する。
+        # 編集画面や旧クライアントが別の値を送っても、適用中の版の内容へ戻す。
+        snapshot = char.shared_profile_snapshot
+        if char.shared_character_id is not None and isinstance(snapshot, dict):
+            sync_shared_profile_columns(char, snapshot.get("profile"))
+
         char.updated_at = datetime.utcnow()
         await session.commit()
         await session.refresh(char)
 
         logger.info("キャラクターを更新しました: %s (%s)", char.name, char.id)
+        invalidate_enabled_characters_cache()
         return _with_normalized_tools(char.to_dict())
 
 
@@ -356,6 +505,10 @@ async def delete_character(character_id: str) -> bool:
         await session.commit()
 
         logger.info("キャラクターを削除しました: %s (%s)", char_name, uid)
+        invalidate_enabled_characters_cache()
+        from .character_engine import companion_voice
+
+        await asyncio.to_thread(companion_voice.forget, uid)
         return True
 
 
@@ -394,15 +547,94 @@ async def get_character_for_prompt(slug: str) -> dict:
                 if requested_values.intersection(normalized_aliases) or str(
                     c.name
                 ).casefold() in requested_values:
-                    return _with_normalized_tools(c.to_dict())
+                    return _prompt_character(c.to_dict())
             return None
 
-        return _with_normalized_tools(char.to_dict())
+        return _prompt_character(char.to_dict())
+
+
+def _prompt_character(data: dict) -> dict:
+    snapshot = data.get("shared_profile_snapshot")
+    if isinstance(snapshot, dict) and isinstance(snapshot.get("profile"), dict):
+        profile = snapshot["profile"]
+        for key in ("name", "description", "personality_summary", "tone", "example_messages"):
+            data[key] = profile.get(key, "")
+    return _with_normalized_tools(data)
 
 
 # ────────────────────────────────────────────
 # ランタイムツール構築
 # ────────────────────────────────────────────
+
+
+# The Main runtime rebuilds its tool registry for every LLM manager - every chat turn and every
+# heartbeat run - and each rebuild listed the enabled Characters through ``_run_sync``: a worker
+# thread with its own event loop and database connection that the *calling* thread (the server
+# loop) then waited for.  That put one database round trip on the loop several times a minute, and
+# a slow database froze the whole server.  The list changes rarely, so it is cached; on the loop
+# thread an expired list is served while a worker thread refreshes it.
+ENABLED_CHARACTERS_TTL_SECONDS = 10.0
+ENABLED_CHARACTERS_STALE_SECONDS = 300.0
+_enabled_characters_lock = threading.Lock()
+_enabled_characters: tuple[float, list[dict]] | None = None
+_enabled_characters_generation = 0
+_enabled_characters_refreshing = False
+
+
+def invalidate_enabled_characters_cache() -> None:
+    """Forget the cached enabled-Character list (a Character was created, changed or deleted)."""
+    global _enabled_characters, _enabled_characters_generation
+    with _enabled_characters_lock:
+        _enabled_characters = None
+        _enabled_characters_generation += 1
+
+
+def _store_enabled_characters(generation: int, characters: list[dict]) -> None:
+    global _enabled_characters
+    with _enabled_characters_lock:
+        if generation == _enabled_characters_generation:
+            _enabled_characters = (time.monotonic(), copy.deepcopy(characters))
+
+
+def _refresh_enabled_characters_in_background(generation: int) -> None:
+    global _enabled_characters_refreshing
+    with _enabled_characters_lock:
+        if _enabled_characters_refreshing:
+            return
+        _enabled_characters_refreshing = True
+
+    def refresh() -> None:
+        global _enabled_characters_refreshing
+        try:
+            _store_enabled_characters(generation, _run_sync(list_characters(enabled_only=True)))
+        except Exception:
+            logger.debug("Enabled Character refresh failed", exc_info=True)
+        finally:
+            with _enabled_characters_lock:
+                _enabled_characters_refreshing = False
+
+    threading.Thread(target=refresh, name="enabled-characters-refresh", daemon=True).start()
+
+
+def _enabled_characters_for_tools() -> list[dict]:
+    """The enabled Characters, from a short-lived cache (see above)."""
+    with _enabled_characters_lock:
+        cached = _enabled_characters
+        generation = _enabled_characters_generation
+    now = time.monotonic()
+    if cached is not None and now - cached[0] < ENABLED_CHARACTERS_TTL_SECONDS:
+        return copy.deepcopy(cached[1])
+    try:
+        asyncio.get_running_loop()
+        on_loop = True
+    except RuntimeError:
+        on_loop = False
+    if cached is not None and on_loop and now - cached[0] <= ENABLED_CHARACTERS_STALE_SECONDS:
+        _refresh_enabled_characters_in_background(generation)
+        return copy.deepcopy(cached[1])
+    characters = _run_sync(list_characters(enabled_only=True))
+    _store_enabled_characters(generation, characters)
+    return characters
 
 
 def build_character_agent_tools(config: Any) -> List[ToolDefinition]:
@@ -421,7 +653,7 @@ def build_character_agent_tools(config: Any) -> List[ToolDefinition]:
     chat/Group側の実行経路からCharacter DBを参照する。
     """
     try:
-        characters = _run_sync(list_characters(enabled_only=True))
+        characters = _enabled_characters_for_tools()
     except Exception:
         logger.warning(
             "キャラクター一覧の取得に失敗しました。ツール登録をスキップします",

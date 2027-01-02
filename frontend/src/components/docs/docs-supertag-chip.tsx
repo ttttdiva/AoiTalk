@@ -51,7 +51,7 @@ export function DocsSupertagChip({
       type="button"
       data-docs-supertag-chip
       data-docs-supertag-id={tag.id}
-      aria-label={`Supertag #${tag.name}`}
+      aria-label={`タグ #${tag.name}`}
       className="shrink-0 rounded border px-1.5 py-0.5 text-[11px] font-medium leading-4 outline-none focus-visible:ring-2 focus-visible:ring-ring"
       style={tagColorStyle(tag.color)}
       title="矢印で移動、Backspace/Deleteで解除、Enterで定義を開く"

@@ -11,9 +11,11 @@ from pathlib import Path
 from typing import Iterable
 from urllib.parse import quote, urlsplit
 
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from src.api.operations import Application
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.middleware.cors import CORSMiddleware
+from starlette.responses import FileResponse, StreamingResponse
 
 logger = logging.getLogger(__name__)
 
@@ -195,9 +197,9 @@ def create_video_http_app(
     *,
     allowed_roots: Iterable[str | os.PathLike[str]] | None = None,
     allowed_origins: Iterable[str] | None = None,
-) -> FastAPI:
+) -> Application:
     """Create the unauthenticated helper app with a narrow local filesystem scope."""
-    app = FastAPI(title="AoiTalk Video Server (HTTP)")
+    app = Application(title="AoiTalk Video Server (HTTP)", openapi_url=None)
     trusted_roots = _normalize_allowed_roots(allowed_roots)
     trusted_origins = _normalize_cors_origins(allowed_origins)
 
@@ -301,20 +303,20 @@ async def run_video_http_server(
     if not is_loopback_host(host):
         raise ValueError("Video HTTP server must bind to a loopback host")
 
-    import uvicorn
+    from .axum_host import AxumHost, HostConfig
 
     app = create_video_http_app(
         allowed_roots=allowed_roots,
         allowed_origins=allowed_origins,
     )
-    config = uvicorn.Config(
+    config = HostConfig(
         app,
         host=host,
         port=port,
-        log_level="warning",
-        access_log=False,
+        workspace=False,
+        prefix="",
     )
-    server = uvicorn.Server(config)
+    server = AxumHost(config)
 
     logger.info("Starting HTTP video server on http://%s:%s", host, port)
     await server.serve()

@@ -61,7 +61,7 @@ if (workspaceId && !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}
   throw new Error("--workspace-id must be a UUID.");
 }
 
-const sql = postgres(getConnectionString(), { max: 1 });
+const sql = postgres(getConnectionString(), { max: 1, connection: { jit: "off" } });
 
 try {
   const rows = workspaceId

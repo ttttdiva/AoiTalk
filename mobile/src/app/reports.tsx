@@ -1,3 +1,4 @@
+import { workspacePalette } from "../components/workspace-palette";
 import React, { useCallback, useState, useEffect, useMemo } from "react";
 import { Alert, Pressable, ScrollView, StyleSheet, View } from "react-native";
 import { useRouter, useFocusEffect } from "expo-router";
@@ -295,7 +296,7 @@ export default function ReportsScreen() {
             <ScopeSwitcher accessibilityLabel="レポートの範囲を変更" />
             <IconButton
               icon="plus"
-              iconColor="#cdd6f4"
+              iconColor={workspacePalette.text}
               accessibilityLabel="手動時間を追加"
               onPress={() => setManualEntryVisible(true)}
               style={styles.headerActionButton}
@@ -588,7 +589,7 @@ export default function ReportsScreen() {
 }
 
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: "#11111b" },
+  container: { flex: 1, backgroundColor: workspacePalette.background },
   scroll: { flex: 1 },
   headerActions: {
     flexDirection: "row",
@@ -611,28 +612,28 @@ const styles = StyleSheet.create({
     gap: 8,
     flexWrap: "wrap",
   },
-  rangeChip: { backgroundColor: "#313244", minHeight: 44 },
+  rangeChip: { backgroundColor: workspacePalette.raised, minHeight: 44 },
   rangeChipActive: { backgroundColor: "#4c1d95" },
-  rangeChipText: { color: "#cdd6f4" },
+  rangeChipText: { color: workspacePalette.text },
   rangeButtonContent: { minHeight: 44 },
   customRangeRow: {
     flexDirection: "row",
     gap: 8,
     flexWrap: "wrap",
   },
-  customRangeInput: { flex: 1, minWidth: 140, backgroundColor: "#1e1e2e" },
+  customRangeInput: { flex: 1, minWidth: 140, backgroundColor: workspacePalette.surface },
   content: { padding: 16, gap: 12, paddingBottom: 40 },
   summaryRow: { flexDirection: "row", gap: 8 },
   summaryCard: {
     flex: 1,
-    backgroundColor: "#1e1e2e",
+    backgroundColor: workspacePalette.surface,
     borderRadius: 12,
     padding: 14,
     alignItems: "center",
   },
-  summaryValue: { color: "#cdd6f4", fontSize: 18, fontWeight: "700" },
-  summaryLabel: { color: "#a6adc8", fontSize: 11, marginTop: 2 },
-  section: { backgroundColor: "#1e1e2e", borderRadius: 12, padding: 16 },
+  summaryValue: { color: workspacePalette.text, fontSize: 18, fontWeight: "700" },
+  summaryLabel: { color: workspacePalette.muted, fontSize: 11, marginTop: 2 },
+  section: { backgroundColor: workspacePalette.surface, borderRadius: 12, padding: 16 },
   sectionTitle: {
     color: "#7c3aed",
     fontSize: 13,
@@ -646,9 +647,9 @@ const styles = StyleSheet.create({
     paddingVertical: 5,
   },
   bucketLabelWrap: { flex: 1 },
-  bucketLabel: { color: "#cdd6f4", fontSize: 13 },
-  bucketSubLabel: { color: "#a6adc8", fontSize: 11, marginTop: 2 },
-  bucketValue: { color: "#a6adc8", fontSize: 13 },
+  bucketLabel: { color: workspacePalette.text, fontSize: 13 },
+  bucketSubLabel: { color: workspacePalette.muted, fontSize: 11, marginTop: 2 },
+  bucketValue: { color: workspacePalette.muted, fontSize: 13 },
   rowPressed: { opacity: 0.75 },
   entryRow: {
     flexDirection: "row",
@@ -656,14 +657,14 @@ const styles = StyleSheet.create({
     gap: 12,
     paddingVertical: 7,
     borderBottomWidth: 1,
-    borderBottomColor: "#313244",
+    borderBottomColor: workspacePalette.raised,
   },
-  entryTitle: { color: "#cdd6f4", fontSize: 13 },
-  entryProject: { color: "#bac2de", fontSize: 11, marginTop: 2 },
-  entryMeta: { color: "#a6adc8", fontSize: 11, marginTop: 2 },
-  entryDuration: { color: "#a6adc8", fontSize: 13 },
+  entryTitle: { color: workspacePalette.text, fontSize: 13 },
+  entryProject: { color: workspacePalette.secondary, fontSize: 11, marginTop: 2 },
+  entryMeta: { color: workspacePalette.muted, fontSize: 11, marginTop: 2 },
+  entryDuration: { color: workspacePalette.muted, fontSize: 13 },
   entryActions: { flexDirection: "row", alignItems: "center" },
   entryActionButton: { margin: 0 },
-  dialogInput: { marginBottom: 10, backgroundColor: "#1e1e2e" },
-  emptyText: { color: "#a6adc8", marginBottom: 12 },
+  dialogInput: { marginBottom: 10, backgroundColor: workspacePalette.surface },
+  emptyText: { color: workspacePalette.muted, marginBottom: 12 },
 });

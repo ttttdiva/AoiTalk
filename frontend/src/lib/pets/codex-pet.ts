@@ -26,10 +26,13 @@ export type PetPreferences = {
   y: number;
   followPointer: boolean;
   reduceMotion: boolean;
+  emotions: boolean;
+  ambient: boolean;
+  sound: boolean;
 };
 export type StoredPet = { version: 1; manifest: PetManifest; image: Blob; preferences: PetPreferences };
 export const DEFAULT_PREFERENCES: PetPreferences = {
-  enabled: true, size: 128, x: 0.94, y: 0.82, followPointer: true, reduceMotion: false,
+  enabled: true, size: 128, x: 0.94, y: 0.82, followPointer: true, reduceMotion: false, emotions: true, ambient: true, sound: false,
 };
 export function clamp(value: number, min: number, max: number): number {
   return Number.isFinite(value) ? Math.max(min, Math.min(max, value)) : min;
@@ -41,6 +44,9 @@ export function normalizePreferences(value: Partial<PetPreferences> = {}): PetPr
     x: clamp(value.x ?? 0.94, 0, 1), y: clamp(value.y ?? 0.82, 0, 1),
     followPointer: typeof value.followPointer === "boolean" ? value.followPointer : true,
     reduceMotion: typeof value.reduceMotion === "boolean" ? value.reduceMotion : false,
+    emotions: typeof value.emotions === "boolean" ? value.emotions : true,
+    ambient: typeof value.ambient === "boolean" ? value.ambient : true,
+    sound: typeof value.sound === "boolean" ? value.sound : false,
   };
 }
 export function safeRelativePath(value: string): string {
@@ -73,8 +79,9 @@ export function frameAt(motion: PetMotion, elapsed: number): number {
   const durations = MOTIONS[motion].durations;
   let remaining = Math.max(0, elapsed) % durations.reduce((sum, n) => sum + n, 0);
   for (let i = 0; i < durations.length; i++) {
-    if (remaining < durations[i]) return i;
-    remaining -= durations[i];
+    const duration = durations[i]!;
+    if (remaining < duration) return i;
+    remaining -= duration;
   }
   return 0;
 }

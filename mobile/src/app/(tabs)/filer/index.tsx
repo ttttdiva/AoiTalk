@@ -1,3 +1,4 @@
+import { workspacePalette } from "../../../components/workspace-palette";
 import { downloadPhaseLabel, downloadStateForEvent, formatDownloadBytes, type FilesDownloadViewState } from "../../../features/files/files-download-progress";
 import { ScopeSwitcher } from "../../../components/scope-switcher";
 import { NativeStorageWorkspace } from "../../../components/files/storage-workspace";
@@ -6,8 +7,6 @@ import {
   Alert,
   BackHandler,
   FlatList,
-  Image,
-  Modal,
   Pressable,
   RefreshControl,
   ScrollView,
@@ -15,12 +14,8 @@ import {
   View,
 } from "react-native";
 import * as DocumentPicker from "expo-document-picker";
-import { Audio, ResizeMode, Video, VideoFullscreenUpdate } from "expo-av";
-import type {
-  AVPlaybackStatus,
-  Video as VideoRef,
-  VideoFullscreenUpdateEvent,
-} from "expo-av";
+import { Audio, type AVPlaybackStatus } from "expo-av";
+import * as Clipboard from "expo-clipboard";
 import * as ScreenOrientation from "expo-screen-orientation";
 import {
   ActivityIndicator,
@@ -31,18 +26,17 @@ import {
   Menu,
   Portal,
   ProgressBar,
+  Snackbar,
   Surface,
   Text,
   TextInput,
 } from "react-native-paper";
 import { useFocusEffect, useRouter } from "expo-router";
-import { SafeAreaView } from "react-native-safe-area-context";
 import { useAuth } from "../../../contexts/AuthContext";
 import { useProject } from "../../../contexts/ProjectContext";
 import {
   filesApi,
   formatDisplayPath,
-  getFilesMediaKind,
   type FilesBookmarkScope,
   type FilesBookmark,
   type FilesEntry,
@@ -51,6 +45,7 @@ import {
   getParentPath,
   isProjectFilesNamespacePath,
   parseProjectFilesPath,
+  resolveLocalFilesFolderPath,
 } from "../../../lib/files-api";
 import { getProjectCapabilities } from "../../../lib/project-api";
 import {
@@ -80,6 +75,7 @@ import {
   canPasteClipboardToFilesLocation,
   canRouteClipboardEntries,
   clipboardMatchesFilesLocation,
+  copyableFilesFolderPath,
   dedupeFileEntries,
   fileEntrySelectionKey,
   fileSelectionCount,
@@ -90,7 +86,6 @@ import {
   initialLocationMetas,
   initialPaths,
   isAudioEntry,
-  isViewableMedia,
   filesLocationIdentityKey,
   canMutateFilesLocation,
   locationKey,
@@ -98,6 +93,7 @@ import {
   resolveFilesHomePath,
   isFilesPathWithinRoot,
   resolveFilesServerRequestPath,
+  resolveServerFilesFolderPath,
   resolveFilesParentPath,
   reconcileFileSelection,
   reconcileClipboardForSecurityContext,
@@ -118,7 +114,11 @@ import {
   FileMetadata,
   FileThumbnail,
 } from "../../../features/files/file-thumbnail";
-import { ZoomableImage } from "../../../features/files/zoomable-image";
+import {
+  FilesMediaViewer,
+  openFilesViewer,
+  type FilesViewerSession,
+} from "../../../features/files/files-media-viewer";
 import { FileNameDialog } from "../../../features/files/file-name-dialog";
 import { filesTextEditorParams } from "../../../features/files/files-text-editor-route";
 import {
@@ -128,8 +128,6 @@ import {
   uploadPickedFiles,
   type FilesUploadConflict,
 } from "../../../features/files/file-upload";
-
-type MediaSource = Awaited<ReturnType<typeof filesApi.getMediaSource>>;
 
 type FilesUploadLocation = {
   source: FilesSource;
@@ -257,23 +255,11 @@ function ManagedFilesScreen() {
   const [createFolderVisible, setCreateFolderVisible] = useState(false);
   const [renameVisible, setRenameVisible] = useState(false);
   const [actionTarget, setActionTarget] = useState<FilesEntry | null>(null);
-  const [viewerVisible, setViewerVisible] = useState(false);
-  const [viewerFile, setViewerFile] = useState<FilesEntry | null>(null);
-  const [viewerSource, setViewerSource] = useState<MediaSource | null>(null);
-  const [viewerLoading, setViewerLoading] = useState(false);
-  const [viewerError, setViewerError] = useState<string | null>(null);
-  const [viewerChromeVisible, setViewerChromeVisible] = useState(true);
-  const [viewerPreloadSources, setViewerPreloadSources] = useState<
-    Record<string, MediaSource>
-  >({});
-  const viewerImageSourceCacheRef = useRef(new Map<string, MediaSource>());
-  const viewerImageSourceFlightRef = useRef(
-    new Map<string, Promise<MediaSource>>(),
-  );
-  const viewerImageReadyRef = useRef(new Set<string>());
-  const [videoUri, setVideoUri] = useState<string | null>(null);
-  const [videoLoading, setVideoLoading] = useState(false);
-  const videoRef = useRef<VideoRef>(null);
+  const [viewer, setViewer] = useState<(FilesViewerSession & { location: string }) | null>(null);
+  const [pathDialogLocation, setPathDialogLocation] = useState<string | null>(null);
+  const [pathError, setPathError] = useState<string | null>(null);
+  const [pathCopied, setPathCopied] = useState(false);
+  const pathRequest = useRef(0);
   const audioRef = useRef<Audio.Sound | null>(null);
   const audioRequestGenerationRef = useRef(0);
   const audioAdvancingRef = useRef(false);
@@ -363,6 +349,13 @@ function ManagedFilesScreen() {
     authScope,
     projectId: selectedProjectId,
   };
+  const currentViewer = viewer?.location === activeLocationIdentity ? viewer : null;
+  const viewerVisible = currentViewer !== null;
+  useEffect(() => {
+    pathRequest.current += 1;
+    setViewer((current) => current?.location === activeLocationIdentity ? current : null);
+    setPathDialogLocation((current) => current === activeLocationIdentity ? current : null);
+  }, [activeLocationIdentity]);
   const activeDownloadProgress =
     downloadProgress?.locationIdentity === activeLocationIdentity
       ? downloadProgress
@@ -567,8 +560,7 @@ function ManagedFilesScreen() {
       [workspaceKey]: { parentPath: null, canGoUp: false, isAdminMode: false },
     }));
     setQuery("");
-    setViewerVisible(false);
-    setViewerFile(null);
+    setViewer(null);
   }, [getFilesLoadIdentityKey, selectedProjectId]);
 
   const locationWasLoaded = loadedLocationKeysRef.current.has(
@@ -1074,8 +1066,7 @@ function ManagedFilesScreen() {
       setSelectedEntries([]);
       setActionTarget(null);
       setQuery("");
-      setViewerVisible(false);
-      setViewerFile(null);
+      setViewer(null);
 
       // The store updates synchronously, while persistence is asynchronous.
       // Awaiting the canonical setter lets bookmark navigation apply its path
@@ -1185,10 +1176,52 @@ function ManagedFilesScreen() {
     setNavigationPath(nextPath);
   };
 
+  const dismissPathDialog = () => {
+    pathRequest.current += 1;
+    setPathDialogLocation(null);
+  };
+
+  const copyCurrentPath = async () => {
+    const path = copyableFilesFolderPath(source, activePath, getServerRootPath(scope), isAdmin);
+    try {
+      if (!await Clipboard.setStringAsync(path)) throw new Error();
+      setPathCopied(true);
+    } catch {
+      Alert.alert("Files", "パスをコピーできませんでした。");
+    }
+  };
+
+  const submitFolderPath = async (input: string) => {
+    const request = ++pathRequest.current;
+    const location = activeLocationRef.current;
+    const isCurrent = () => filesScreenMountedRef.current &&
+      request === pathRequest.current &&
+      filesLocationIdentityKey(activeLocationRef.current) === activeLocationIdentity;
+    setPathError(null);
+    try {
+      if (source === "server" && (!isAuthenticated ||
+          (scope === "workspace" && !isServerWorkspaceListable()))) {
+        throw new Error(locationUnavailableMessage(scope));
+      }
+      const path = source === "local"
+        ? resolveLocalFilesFolderPath(input)
+        : resolveServerFilesFolderPath(input, getServerRootPath(scope), isAdmin);
+      const loaded = await filesLocationCache.load({ ...location, path }, { revalidate: true });
+      if (!isCurrent()) return;
+      if (loaded.superseded) throw new Error("一覧が更新されました。もう一度お試しください。");
+      dismissPathDialog();
+      navigateTo(loaded.result.currentPath);
+    } catch (reason) {
+      if (!isCurrent()) return;
+      const detail = source === "local"
+        ? "パスが存在し、ローカルのユーザー領域内のフォルダーか確認してください。"
+        : reason instanceof Error ? reason.message : "パスと接続状態を確認してください。";
+      setPathError(`フォルダーを開けませんでした。 ${detail}`);
+    }
+  };
+
   const openMediaViewer = (entry: FilesEntry) => {
-    setViewerChromeVisible(true);
-    setViewerFile(entry);
-    setViewerVisible(true);
+    setViewer({ ...openFilesViewer(entry, filteredItems), location: activeLocationIdentity });
   };
 
   const getAudioRootPath = useCallback(
@@ -2389,204 +2422,11 @@ function ManagedFilesScreen() {
   // 一度選択した後に別Spaceへ切り替えられなくなる。
   const showProjectSelector = isAuthenticated && source === "server" && scope === "workspace";
 
+  const searchKeyword = query.trim().toLowerCase();
   const filteredItems = useMemo(() => {
-    const keyword = query.trim().toLowerCase();
-    if (!keyword) return items;
-    return items.filter((item) => item.name.toLowerCase().includes(keyword));
-  }, [items, query]);
-
-  const viewableFiles = useMemo(
-    () => filteredItems.filter(isViewableMedia),
-    [filteredItems],
-  );
-  const viewerIndex = useMemo(
-    () =>
-      viewerFile
-        ? viewableFiles.findIndex((entry) => entry.path === viewerFile.path)
-        : -1,
-    [viewableFiles, viewerFile],
-  );
-
-  const navigateViewer = (delta: number) => {
-    if (viewerIndex < 0) return;
-    const next = viewableFiles[viewerIndex + delta];
-    if (next) setViewerFile(next);
-  };
-
-  const viewerMediaKey = useCallback(
-    (entry: FilesEntry) => `${entry.source}:${entry.path}`,
-    [],
-  );
-
-  const getViewerImageSource = useCallback(
-    async (entry: FilesEntry): Promise<MediaSource> => {
-      const key = viewerMediaKey(entry);
-      const cached = viewerImageSourceCacheRef.current.get(key);
-      if (cached) return cached;
-
-      const running = viewerImageSourceFlightRef.current.get(key);
-      if (running) return running;
-
-      const flight = filesApi
-        .getMediaSource(entry)
-        .then((sourceValue) => {
-          viewerImageSourceCacheRef.current.set(key, sourceValue);
-          return sourceValue;
-        })
-        .finally(() => {
-          if (viewerImageSourceFlightRef.current.get(key) === flight) {
-            viewerImageSourceFlightRef.current.delete(key);
-          }
-        });
-      viewerImageSourceFlightRef.current.set(key, flight);
-      return flight;
-    },
-    [viewerMediaKey],
-  );
-
-  const preloadViewerImage = useCallback(
-    async (entry: FilesEntry): Promise<MediaSource> => {
-      const key = viewerMediaKey(entry);
-      const uri = await filesApi.getPlayableUri(entry);
-      const sourceValue: MediaSource = { uri };
-      viewerImageSourceCacheRef.current.set(key, sourceValue);
-      return sourceValue;
-    },
-    [viewerMediaKey],
-  );
-
-  useEffect(() => {
-    let cancelled = false;
-    setViewerError(null);
-    setVideoUri(null);
-
-    if (!viewerVisible || !viewerFile) {
-      setViewerLoading(false);
-      setVideoLoading(false);
-      setViewerPreloadSources({});
-      return;
-    }
-
-    const currentKey = viewerMediaKey(viewerFile);
-    const neighbors = [viewableFiles[viewerIndex - 1], viewableFiles[viewerIndex + 1]]
-      .filter((entry): entry is FilesEntry => Boolean(entry))
-      .filter((entry) => getFilesMediaKind(entry) === "image");
-
-    const wantedPreloadKeys = new Set(
-      neighbors.map((entry) => viewerMediaKey(entry)),
-    );
-    setViewerPreloadSources((previous) =>
-      Object.fromEntries(
-        Object.entries(previous).filter(([key]) => wantedPreloadKeys.has(key)),
-      ),
-    );
-
-    for (const entry of neighbors) {
-      const key = viewerMediaKey(entry);
-      void preloadViewerImage(entry)
-        .then((sourceValue) => {
-          if (cancelled) return;
-          setViewerPreloadSources((previous) => ({
-            ...previous,
-            [key]: sourceValue,
-          }));
-        })
-        .catch(() => {
-          // Preload failures must not block the current image. If the user
-          // navigates there, the normal viewer load surfaces the real error.
-        });
-    }
-
-    const kind = getFilesMediaKind(viewerFile);
-    if (kind === "image") {
-      setVideoLoading(false);
-      const cached = viewerImageSourceCacheRef.current.get(currentKey);
-      if (cached) {
-        setViewerSource(cached);
-        setViewerLoading(!viewerImageReadyRef.current.has(currentKey));
-      } else {
-        setViewerSource(null);
-        setViewerLoading(true);
-      }
-
-      void getViewerImageSource(viewerFile)
-        .then((sourceValue) => {
-          if (cancelled) return;
-          setViewerSource(sourceValue);
-          setViewerLoading(!viewerImageReadyRef.current.has(currentKey));
-        })
-        .catch((error) => {
-          if (cancelled) return;
-          setViewerLoading(false);
-          setViewerError(
-            error instanceof Error ? error.message : "画像を表示できませんでした。",
-          );
-        });
-    } else if (kind === "video") {
-      setViewerSource(null);
-      setViewerLoading(false);
-      setVideoLoading(true);
-      void filesApi
-        .getPlayableUri(viewerFile)
-        .then((uri) => {
-          if (!cancelled) setVideoUri(uri);
-        })
-        .catch((error) => {
-          if (!cancelled) {
-            setViewerError(
-              error instanceof Error ? error.message : "動画を表示できませんでした。",
-            );
-          }
-        })
-        .finally(() => {
-          if (!cancelled) setVideoLoading(false);
-        });
-    }
-
-    return () => {
-      cancelled = true;
-    };
-  }, [
-    getViewerImageSource,
-    preloadViewerImage,
-    viewerFile,
-    viewerIndex,
-    viewerMediaKey,
-    viewerVisible,
-    viewableFiles,
-  ]);
-
-  useEffect(() => {
-    if (viewerVisible) return;
-    setViewerSource(null);
-    setViewerPreloadSources({});
-    setViewerLoading(false);
-    setVideoLoading(false);
-    setVideoUri(null);
-    viewerImageReadyRef.current.clear();
-  }, [viewerVisible]);
-
-  const handleVideoFullscreenUpdate = async (
-    event: VideoFullscreenUpdateEvent,
-  ) => {
-    try {
-      if (
-        event.fullscreenUpdate === VideoFullscreenUpdate.PLAYER_WILL_PRESENT
-      ) {
-        await ScreenOrientation.lockAsync(
-          ScreenOrientation.OrientationLock.LANDSCAPE,
-        );
-      } else if (
-        event.fullscreenUpdate === VideoFullscreenUpdate.PLAYER_DID_DISMISS
-      ) {
-        await ScreenOrientation.lockAsync(
-          ScreenOrientation.OrientationLock.PORTRAIT_UP,
-        );
-      }
-    } catch {
-      // Orientation APIs can be unavailable on some devices.
-    }
-  };
+    if (!searchKeyword) return items;
+    return items.filter((item) => item.name.toLowerCase().includes(searchKeyword));
+  }, [items, searchKeyword]);
 
   useEffect(() => {
     if (viewerVisible) return;
@@ -2605,7 +2445,7 @@ function ManagedFilesScreen() {
             return true;
           }
           if (viewerVisible) {
-            setViewerVisible(false);
+            setViewer(null);
             return true;
           }
           if (activeHistory.length > 0) {
@@ -2735,7 +2575,7 @@ function ManagedFilesScreen() {
         {!selectionMode ? (
           <IconButton
             icon="dots-vertical"
-            iconColor="#a6adc8"
+            iconColor={workspacePalette.muted}
             size={20}
             style={styles.listOverflowButton}
             testID={`files-entry-actions-${fileEntrySelectionKey(item)}`}
@@ -2791,7 +2631,7 @@ function ManagedFilesScreen() {
         {!selectionMode ? (
           <IconButton
             icon="dots-vertical"
-            iconColor="#a6adc8"
+            iconColor={workspacePalette.muted}
             size={18}
             style={styles.gridOverflowButton}
             testID={`files-entry-actions-${fileEntrySelectionKey(item)}`}
@@ -2853,7 +2693,7 @@ function ManagedFilesScreen() {
           <IconButton
             style={styles.selectionControl}
             icon="close"
-            iconColor="#cdd6f4"
+            iconColor={workspacePalette.text}
             accessibilityLabel="選択モードを終了"
             testID="files-selection-clear"
             onPress={clearSelection}
@@ -2868,7 +2708,7 @@ function ManagedFilesScreen() {
           <IconButton
             style={styles.selectionControl}
             icon="content-copy"
-            iconColor="#cdd6f4"
+            iconColor={workspacePalette.text}
             accessibilityLabel="選択項目をコピー"
             testID="files-selection-copy"
             onPress={() => {
@@ -2881,7 +2721,7 @@ function ManagedFilesScreen() {
           <IconButton
             style={styles.selectionControl}
             icon="file-move-outline"
-            iconColor="#cdd6f4"
+            iconColor={workspacePalette.text}
             accessibilityLabel="選択項目を移動"
             testID="files-selection-move"
             onPress={() => {
@@ -2903,7 +2743,7 @@ function ManagedFilesScreen() {
           <IconButton
             style={styles.selectionControl}
             icon="select-all"
-            iconColor="#a6adc8"
+            iconColor={workspacePalette.muted}
             accessibilityLabel="すべて選択"
             testID="files-selection-all"
             onPress={selectAllEntries}
@@ -2913,6 +2753,13 @@ function ManagedFilesScreen() {
       ) : (
         <FilesToolbar
           path={currentDisplayPath}
+          onOpenPath={() => {
+            setPathError(null);
+            setPathDialogLocation(activeLocationIdentity);
+          }}
+          onCopyPath={() => void copyCurrentPath()}
+          viewMode={viewMode}
+          onToggleView={() => setViewMode((current) => current === "grid" ? "list" : "grid")}
           canGoBack={activeHistory.length > 0}
           canGoUp={parentPath !== null}
           canGoHome={activePath !== homePath}
@@ -2927,7 +2774,7 @@ function ManagedFilesScreen() {
               <IconButton
                 icon="plus-box-outline"
                 size={22}
-                style={{width:40,height:40,margin:0}}
+                style={{ width: "100%", height: 40, margin: 0 }}
                 hitSlop={4}
                 iconColor="#89b4fa"
                 disabled={!canMutateCurrentPath}
@@ -2968,9 +2815,6 @@ function ManagedFilesScreen() {
             { id: "files-bookmark-toggle", icon: isBookmarked ? "star" : "star-outline",
               title: isBookmarked ? "現在地のブックマークを解除" : "現在地をブックマーク",
               disabled: !canBookmarkActivePath, onPress: () => void toggleBookmark() },
-            { id: "files-view-toggle", icon: viewMode === "grid" ? "format-list-bulleted" : "view-grid-outline",
-              title: viewMode === "grid" ? "リスト表示" : "グリッド表示",
-              onPress: () => setViewMode(viewMode === "grid" ? "list" : "grid") },
             { id: "files-paste", icon: "clipboard-arrow-down-outline", title: "貼り付け",
               disabled: !canPasteClipboard || transferring, onPress: () => void pasteClipboard() },
           ]}
@@ -3044,7 +2888,7 @@ function ManagedFilesScreen() {
           </Pressable>
           <IconButton
             icon="skip-previous"
-            iconColor="#cdd6f4"
+            iconColor={workspacePalette.text}
             disabled={audioState.index <= 0 || audioState.loading}
             onPress={() => void previousAudio()}
           />
@@ -3057,7 +2901,7 @@ function ManagedFilesScreen() {
           />
           <IconButton
             icon="skip-next"
-            iconColor="#cdd6f4"
+            iconColor={workspacePalette.text}
             disabled={
               audioState.index < 0 ||
               audioState.index >= audioState.playlist.length - 1 ||
@@ -3067,7 +2911,7 @@ function ManagedFilesScreen() {
           />
           <IconButton
             icon="close"
-            iconColor="#a6adc8"
+            iconColor={workspacePalette.muted}
             onPress={() => void stopAudio()}
           />
         </Surface>
@@ -3163,6 +3007,7 @@ function ManagedFilesScreen() {
           style={styles.list}
           key={viewMode}
           data={filteredItems}
+          keyboardShouldPersistTaps="handled"
           keyExtractor={(item) => `${item.source}:${item.path}`}
           renderItem={viewMode === "grid" ? renderGridItem : renderListItem}
           numColumns={viewMode === "grid" ? 3 : 1}
@@ -3180,7 +3025,9 @@ function ManagedFilesScreen() {
             error ? null : (
               <View style={styles.center}>
                 <Text style={styles.emptyText}>
-                  この場所にはまだファイルがありません。
+                  {searchKeyword && items.length > 0
+                    ? "検索条件に一致するファイルやフォルダーがありません。"
+                    : "この場所にはまだファイルがありません。"}
                 </Text>
               </View>
             )
@@ -3196,6 +3043,24 @@ function ManagedFilesScreen() {
       )}
 
       <Portal>
+        <FileNameDialog
+          visible={pathDialogLocation === activeLocationIdentity}
+          title="フォルダーへ移動"
+          label="フォルダーパス"
+          helperText="コピーしたパスを貼り付けるか、フォルダーパスを入力してください。"
+          error={pathError}
+          inputTestID="files-folder-path-input"
+          submitLabel="移動"
+          onDismiss={dismissPathDialog}
+          onSubmit={submitFolderPath}
+        />
+        <Snackbar
+          visible={pathCopied}
+          onDismiss={() => setPathCopied(false)}
+          duration={1800}
+        >
+          パスをコピーしました
+        </Snackbar>
         <Dialog
           visible={Boolean(actionTarget)}
           onDismiss={dismissEntryActions}
@@ -3219,7 +3084,7 @@ function ManagedFilesScreen() {
                 <Button
                   icon="folder-open-outline"
                   mode="text"
-                  textColor="#cdd6f4"
+                  textColor={workspacePalette.text}
                   contentStyle={styles.actionButtonContent}
                   labelStyle={styles.actionButtonLabel}
                   onPress={() =>
@@ -3232,7 +3097,7 @@ function ManagedFilesScreen() {
                   <Button
                     icon="download"
                     mode="text"
-                    textColor="#cdd6f4"
+                    textColor={workspacePalette.text}
                     contentStyle={styles.actionButtonContent}
                     labelStyle={styles.actionButtonLabel}
                     loading={downloadingPath === actionTarget.path}
@@ -3249,7 +3114,7 @@ function ManagedFilesScreen() {
                     <Button
                       icon="rename-box-outline"
                       mode="text"
-                      textColor="#cdd6f4"
+                      textColor={workspacePalette.text}
                       contentStyle={styles.actionButtonContent}
                       labelStyle={styles.actionButtonLabel}
                       disabled={!canWriteActionTarget || transferring}
@@ -3265,7 +3130,7 @@ function ManagedFilesScreen() {
                     <Button
                       icon="content-copy"
                       mode="text"
-                      textColor="#cdd6f4"
+                      textColor={workspacePalette.text}
                       contentStyle={styles.actionButtonContent}
                       labelStyle={styles.actionButtonLabel}
                       disabled={!canWriteActionTarget || transferring}
@@ -3280,7 +3145,7 @@ function ManagedFilesScreen() {
                     <Button
                       icon="file-move-outline"
                       mode="text"
-                      textColor="#cdd6f4"
+                      textColor={workspacePalette.text}
                       contentStyle={styles.actionButtonContent}
                       labelStyle={styles.actionButtonLabel}
                       disabled={!canWriteActionTarget || transferring}
@@ -3296,7 +3161,7 @@ function ManagedFilesScreen() {
                       <Button
                         icon="content-paste"
                         mode="text"
-                        textColor="#cdd6f4"
+                        textColor={workspacePalette.text}
                         contentStyle={styles.actionButtonContent}
                         labelStyle={styles.actionButtonLabel}
                         disabled={transferring}
@@ -3334,7 +3199,7 @@ function ManagedFilesScreen() {
             </Dialog.ScrollArea>
           ) : null}
           <Dialog.Actions>
-            <Button onPress={dismissEntryActions} textColor="#a6adc8">
+            <Button onPress={dismissEntryActions} textColor={workspacePalette.muted}>
               キャンセル
             </Button>
           </Dialog.Actions>
@@ -3369,7 +3234,7 @@ function ManagedFilesScreen() {
           </Dialog.ScrollArea>
           <Dialog.Actions>
             <Button
-              textColor="#a6adc8"
+              textColor={workspacePalette.muted}
               onPress={() => settleUploadConflict("skip")}
               disabled={!uploadConflictWaiterRef.current}
             >
@@ -3418,131 +3283,24 @@ function ManagedFilesScreen() {
 
       </Portal>
 
-      <Modal
-        visible={viewerVisible}
-        animationType="fade"
-        onRequestClose={() => setViewerVisible(false)}
-      >
-        <View style={styles.viewerContainer}>
-          <View style={styles.viewerBody}>
-            {viewerError ? (
-              <Text style={styles.viewerError}>{viewerError}</Text>
-            ) : viewerFile && getFilesMediaKind(viewerFile) === "image" ? (
-              <>
-                {viewerSource ? (
-                  <ZoomableImage
-                    source={viewerSource}
-                    onLoad={() => {
-                      const key = viewerMediaKey(viewerFile);
-                      viewerImageReadyRef.current.add(key);
-                      setViewerLoading(false);
-                    }}
-                    onError={() => {
-                      setViewerLoading(false);
-                      setViewerError("画像を表示できませんでした。");
-                    }}
-                    onSingleTap={() => setViewerChromeVisible((visible) => !visible)}
-                    onSwipeLeft={() => navigateViewer(1)}
-                    onSwipeRight={() => navigateViewer(-1)}
-                    onSwipeDown={() => setViewerVisible(false)}
-                  />
-                ) : null}
-                {viewerLoading ? (
-                  <View pointerEvents="none" style={styles.viewerLoadingOverlay}>
-                    <ActivityIndicator size="large" color="#a78bfa" />
-                  </View>
-                ) : null}
-              </>
-            ) : viewerFile && getFilesMediaKind(viewerFile) === "video" && videoUri ? (
-              <Video
-                ref={videoRef}
-                source={{ uri: videoUri }}
-                style={styles.viewerVideo}
-                resizeMode={ResizeMode.CONTAIN}
-                useNativeControls
-                shouldPlay
-                onFullscreenUpdate={(event) => {
-                  void handleVideoFullscreenUpdate(event);
-                }}
-              />
-            ) : videoLoading ? (
-              <ActivityIndicator size="large" color="#a78bfa" />
-            ) : (
-              <Text style={styles.viewerError}>プレビューを表示できません。</Text>
-            )}
-
-            <View
-              pointerEvents="none"
-              accessibilityElementsHidden
-              importantForAccessibility="no-hide-descendants"
-              style={styles.viewerPreloadLayer}
-            >
-              {Object.entries(viewerPreloadSources).map(([key, sourceValue]) => (
-                <Image
-                  key={key}
-                  source={sourceValue}
-                  resizeMode="contain"
-                  style={styles.viewerPreloadImage}
-                  onLoad={() => {
-                    viewerImageReadyRef.current.add(key);
-                  }}
-                />
-              ))}
-            </View>
-          </View>
-
-          {viewerChromeVisible ? (
-            <>
-              <SafeAreaView
-                edges={["top", "left", "right"]}
-                style={styles.viewerHeader}
-              >
-                <Text style={styles.viewerTitle}>
-                  {viewerFile?.name || ""}
-                </Text>
-                <IconButton
-                  icon="close"
-                  iconColor="#ffffff"
-                  style={styles.viewerClose}
-                  onPress={() => setViewerVisible(false)}
-                />
-              </SafeAreaView>
-
-              <SafeAreaView
-                edges={["bottom", "left", "right"]}
-                style={styles.viewerFooter}
-              >
-                <IconButton
-                  icon="chevron-left"
-                  iconColor="#ffffff"
-                  disabled={viewerIndex <= 0}
-                  onPress={() => navigateViewer(-1)}
-                />
-                <Text style={styles.viewerCount}>
-                  {viewerIndex >= 0 ? `${viewerIndex + 1} / ${viewableFiles.length}` : ""}
-                </Text>
-                <IconButton
-                  icon="chevron-right"
-                  iconColor="#ffffff"
-                  disabled={viewerIndex < 0 || viewerIndex >= viewableFiles.length - 1}
-                  onPress={() => navigateViewer(1)}
-                />
-              </SafeAreaView>
-            </>
-          ) : null}
-        </View>
-      </Modal>
+      {currentViewer ? (
+        <FilesMediaViewer
+          session={currentViewer}
+          allowServerPrefetch={!isOffline && !staleActive}
+          onClose={() => setViewer(null)}
+        />
+      ) : null}
       </NativeStorageWorkspace>
     </View>
   );
 }
 
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: "#11111b" },
+  container: { flex: 1, backgroundColor: workspacePalette.background },
   header: {
     paddingHorizontal: 8,
     paddingVertical: 2,
-    backgroundColor: "#1e1e2e",
+    backgroundColor: workspacePalette.surface,
   },
   segmentRow: {
     flexDirection: "row",
@@ -3561,7 +3319,7 @@ const styles = StyleSheet.create({
     minWidth: 120,
     height: 36,
     justifyContent: "center",
-    backgroundColor: "#313244",
+    backgroundColor: workspacePalette.raised,
     borderRadius: 14,
   },
   scopeSegments: { flexDirection: "row", flexWrap: "wrap", gap: 4, marginLeft: 2 },
@@ -3574,13 +3332,13 @@ const styles = StyleSheet.create({
     paddingHorizontal: 10,
     paddingVertical: 4,
     borderRadius: 16,
-    backgroundColor: "#313244",
+    backgroundColor: workspacePalette.raised,
   },
   segmentChipActive: { backgroundColor: "#4c1d95" },
   scopeChipActive: { backgroundColor: "#3b2f5f" },
   segmentChipDisabled: { opacity: 0.5 },
   segmentChipText: {
-    color: "#cdd6f4",
+    color: workspacePalette.text,
     fontSize: 12,
     flexShrink: 1,
     flexWrap: "wrap",
@@ -3591,12 +3349,12 @@ const styles = StyleSheet.create({
     alignItems: "center",
     minHeight: 40,
     paddingHorizontal: 4,
-    backgroundColor: "#181825",
+    backgroundColor: workspacePalette.low,
   },
   selectionToolbar: { paddingHorizontal: 2, flexWrap: "wrap", gap: 2 },
   selectionControl: { width: 40, height: 40, margin: 0 },
   selectionCount: {
-    color: "#cdd6f4",
+    color: workspacePalette.text,
     fontSize: 14,
     fontWeight: "600",
     flex: 1,
@@ -3605,12 +3363,12 @@ const styles = StyleSheet.create({
   searchRow: {
     paddingHorizontal: 12,
     paddingVertical: 8,
-    backgroundColor: "#181825",
+    backgroundColor: workspacePalette.low,
   },
-  searchInput: { backgroundColor: "#1e1e2e" },
-  bookmarkItem: { paddingVertical: 12, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: "#313244" },
-  bookmarkName: { color: "#cdd6f4", fontSize: 16 },
-  bookmarkPath: { color: "#a6adc8", fontSize: 12, marginTop: 4 },
+  searchInput: { backgroundColor: workspacePalette.surface },
+  bookmarkItem: { paddingVertical: 12, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: workspacePalette.raised },
+  bookmarkName: { color: workspacePalette.text, fontSize: 16 },
+  bookmarkPath: { color: workspacePalette.muted, fontSize: 12, marginTop: 4 },
   offlineBanner: {
     flexDirection: "row",
     alignItems: "center",
@@ -3635,14 +3393,14 @@ const styles = StyleSheet.create({
     minHeight: 48,
     paddingVertical: 4,
     paddingHorizontal: 8,
-    backgroundColor: "#11111b",
+    backgroundColor: workspacePalette.background,
   },
   fileItemSelected: {
     backgroundColor: "#2b2050",
     borderWidth: 1,
     borderColor: "#8b5cf6",
   },
-  fileItemPressed: { backgroundColor: "#181825" },
+  fileItemPressed: { backgroundColor: workspacePalette.low },
   fileItemSelectedPressed: { backgroundColor: "#3c2c68" },
   fileItemRow: { position: "relative" },
   fileItemPressable: { width: "100%" },
@@ -3668,7 +3426,7 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     backgroundColor: "#7c3aed",
     borderWidth: 2,
-    borderColor: "#cdd6f4",
+    borderColor: workspacePalette.text,
   },
   selectionIndicatorText: {
     color: "#ffffff",
@@ -3678,7 +3436,7 @@ const styles = StyleSheet.create({
   },
   fileIcon: { margin: 0, marginRight: 10 },
   fileInfo: { flex: 1, minWidth: 0, marginLeft: 10 },
-  fileName: { color: "#cdd6f4", fontSize: 15 },
+  fileName: { color: workspacePalette.text, fontSize: 15 },
   gridContent: { padding: 8 },
   gridItemWrap: { width: "33.333%", padding: 4, position: "relative" },
   gridItemPressable: { width: "100%" },
@@ -3687,7 +3445,7 @@ const styles = StyleSheet.create({
     alignItems: "center",
     padding: 8,
     borderRadius: 8,
-    backgroundColor: "#11111b",
+    backgroundColor: workspacePalette.background,
   },
   gridItemSelected: {
     backgroundColor: "#2b2050",
@@ -3707,31 +3465,31 @@ const styles = StyleSheet.create({
     zIndex: 2,
   },
   gridFileName: {
-    color: "#cdd6f4",
+    color: workspacePalette.text,
     fontSize: 12,
     lineHeight: 16,
     marginTop: 8,
     textAlign: "center",
   },
-  divider: { backgroundColor: "#313244", marginHorizontal: 12 },
+  divider: { backgroundColor: workspacePalette.raised, marginHorizontal: 12 },
   center: {
     flex: 1,
     justifyContent: "center",
     alignItems: "center",
     padding: 24,
   },
-  emptyText: { color: "#585b70", fontSize: 14, textAlign: "center" },
-  actionDialog: { backgroundColor: "#1e1e2e", maxHeight: "92%" },
+  emptyText: { color: workspacePalette.dim, fontSize: 14, textAlign: "center" },
+  actionDialog: { backgroundColor: workspacePalette.surface, maxHeight: "92%" },
   actionScrollArea: { maxHeight: 390, paddingHorizontal: 0 },
   actionList: { gap: 2, paddingVertical: 4 },
-  uploadConflictDialog: { backgroundColor: "#1e1e2e", maxHeight: "92%" },
+  uploadConflictDialog: { backgroundColor: workspacePalette.surface, maxHeight: "92%" },
   uploadConflictScrollArea: { maxHeight: 360, paddingHorizontal: 0 },
   uploadConflictList: { gap: 8, paddingHorizontal: 24, paddingVertical: 8 },
-  uploadConflictName: { color: "#cdd6f4", fontSize: 13, lineHeight: 18 },
+  uploadConflictName: { color: workspacePalette.text, fontSize: 13, lineHeight: 18 },
   actionButtonContent: { minHeight: 42, justifyContent: "flex-start" },
   actionButtonLabel: { flexGrow: 1, textAlign: "left" },
-  dialogTitle: { color: "#cdd6f4" },
-  dialogLabel: { color: "#a6adc8", fontSize: 12, marginBottom: 12 },
+  dialogTitle: { color: workspacePalette.text },
+  dialogLabel: { color: workspacePalette.muted, fontSize: 12, marginBottom: 12 },
   audioBar: {
     flexDirection: "row",
     alignItems: "center",
@@ -3739,90 +3497,24 @@ const styles = StyleSheet.create({
     paddingLeft: 12,
     paddingRight: 4,
     paddingVertical: 6,
-    backgroundColor: "#1e1e2e",
+    backgroundColor: workspacePalette.surface,
     borderTopWidth: StyleSheet.hairlineWidth,
-    borderTopColor: "#313244",
+    borderTopColor: workspacePalette.raised,
   },
   audioInfo: { flex: 1 },
-  audioTitle: { color: "#cdd6f4", fontSize: 13, fontWeight: "600" },
-  audioTime: { color: "#a6adc8", fontSize: 10, marginTop: 2 },
+  audioTitle: { color: workspacePalette.text, fontSize: 13, fontWeight: "600" },
+  audioTime: { color: workspacePalette.muted, fontSize: 10, marginTop: 2 },
   audioProgress: { height: 3, borderRadius: 2, marginTop: 5 },
   downloadProgressBar: {
     paddingHorizontal: 12,
     paddingVertical: 8,
-    backgroundColor: "#1e1e2e",
+    backgroundColor: workspacePalette.surface,
     borderTopWidth: StyleSheet.hairlineWidth,
-    borderTopColor: "#313244",
+    borderTopColor: workspacePalette.raised,
   },
   downloadProgressInfo: { minWidth: 0 },
-  downloadProgressPhase: { color: "#cdd6f4", fontSize: 13, fontWeight: "600" },
-  downloadProgressName: { color: "#a6adc8", fontSize: 11, marginTop: 2 },
-  downloadProgressBytes: { color: "#a6adc8", fontSize: 11, marginTop: 4 },
+  downloadProgressPhase: { color: workspacePalette.text, fontSize: 13, fontWeight: "600" },
+  downloadProgressName: { color: workspacePalette.muted, fontSize: 11, marginTop: 2 },
+  downloadProgressBytes: { color: workspacePalette.muted, fontSize: 11, marginTop: 4 },
   downloadProgressIndicator: { height: 3, borderRadius: 2, marginTop: 5 },
-  viewerContainer: { flex: 1, backgroundColor: "#050509" },
-  viewerHeader: {
-    position: "absolute",
-    top: 0,
-    left: 0,
-    right: 0,
-    zIndex: 4,
-    minHeight: 56,
-    paddingTop: 10,
-    paddingBottom: 10,
-    paddingHorizontal: 8,
-    flexDirection: "row",
-    alignItems: "flex-start",
-    backgroundColor: "rgba(5, 5, 9, 0.72)",
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: "#313244",
-  },
-  viewerTitle: {
-    flex: 1,
-    minWidth: 0,
-    flexShrink: 1,
-    color: "#ffffff",
-    fontSize: 14,
-    lineHeight: 20,
-    fontWeight: "600",
-    paddingVertical: 4,
-  },
-  viewerClose: { width: 48, height: 48, margin: 0, flexShrink: 0 },
-  viewerBody: {
-    flex: 1,
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  viewerVideo: { width: "100%", height: "100%" },
-  viewerError: { color: "#fca5a5", fontSize: 14, textAlign: "center" },
-  viewerLoadingOverlay: {
-    ...StyleSheet.absoluteFillObject,
-    alignItems: "center",
-    justifyContent: "center",
-    backgroundColor: "rgba(5, 5, 9, 0.32)",
-  },
-  viewerPreloadLayer: {
-    position: "absolute",
-    width: 1,
-    height: 1,
-    left: 0,
-    top: 0,
-    opacity: 0.001,
-    overflow: "hidden",
-  },
-  viewerPreloadImage: { width: 1, height: 1 },
-  viewerFooter: {
-    position: "absolute",
-    left: 0,
-    right: 0,
-    bottom: 0,
-    zIndex: 4,
-    minHeight: 64,
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "center",
-    backgroundColor: "rgba(5, 5, 9, 0.72)",
-    borderTopWidth: StyleSheet.hairlineWidth,
-    borderTopColor: "#313244",
-  },
-  viewerCount: { minWidth: 88, color: "#cdd6f4", textAlign: "center" },
 });

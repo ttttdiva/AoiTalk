@@ -27,6 +27,7 @@ DOCS_MUTATION_OPERATIONS = {
     "inbox_update_item": "updated",
     "docs_move_node": "moved",
     "docs_archive_node": "archived",
+    "docs_delete_node": "deleted",
 }
 
 MEMORY_MUTATION_OPERATIONS = {

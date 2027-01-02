@@ -85,7 +85,7 @@ class TTSError(AoiTalkException):
         Args:
             message: エラーメッセージ
             engine: TTSエンジン名
-            character: キャラクター名
+            character: 担当の名前
         """
         details = {}
         if engine:

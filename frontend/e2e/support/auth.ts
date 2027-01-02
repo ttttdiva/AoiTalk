@@ -461,6 +461,11 @@ export async function mockAuthenticatedApis(page: Page) {
     url.pathname = url.pathname.slice(url.pathname.indexOf("/api/"));
     const method = route.request().method();
 
+    if (/^\/api\/python-proxy\/characters\/manage\/[^/]+\/rig$/.test(url.pathname)) {
+      await route.fulfill({ json: { builds: [], has_source: false, has_model: false, active_revision: null } });
+      return;
+    }
+
     if (url.pathname === "/api/python-proxy/operations/media/brand-portfolio") {
       await route.fulfill({ json: { owner_user_id: E2E_USER_ID, status: "not_configured", brands: [], source: { sha256: "8f3cade315b6866743748e0ff8e2567759793685b89a2cf7b5e1300e0ca30edd" } } });
       return;

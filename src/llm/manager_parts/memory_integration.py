@@ -195,19 +195,6 @@ class MemoryIntegrationMixin:
             metadata["context_manifest"] = manifest
         return metadata
 
-    async def _build_past_conversation_recall(self, user_input: str) -> str:
-        """Return no implicit cross-session recall for ordinary turns.
-
-        Past-chat retrieval is a read-only LLM tool decision (or an explicit
-        command capability), not a natural-language trigger.  In particular,
-        a retained Selected Project ID must never become a hidden project
-        memory scope while Project Context is OFF.  Keeping this hook empty
-        also prevents provider-specific direct-client fallbacks from bypassing
-        the turn-local visibility flag.
-        """
-
-        return ""
-
     def check_and_summarize_history(self, history_manager=None) -> None:
         """Check if history needs summarization and start background task.
 

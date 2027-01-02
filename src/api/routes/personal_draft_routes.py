@@ -9,7 +9,10 @@ from __future__ import annotations
 from typing import Any, Literal
 from uuid import UUID
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
+from src.api.operations import Depends, Application, Query
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from ...services.personal_draft_service import PersonalDraftService
@@ -94,7 +97,7 @@ class PersonalDraftAcceptanceResponse(BaseModel):
 
 
 def register_personal_draft_routes(
-    app: FastAPI, server, *, service: PersonalDraftService | None = None
+    app: Application, server, *, service: PersonalDraftService | None = None
 ) -> None:
     drafts = service or PersonalDraftService(lambda: server._db_manager.get_session())
 

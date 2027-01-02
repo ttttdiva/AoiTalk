@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any, Mapping
 
-from fastapi import HTTPException
+from starlette.exceptions import HTTPException
 
 from ..live_voice_service import (
     DEFAULT_REALTIME_VOICE,

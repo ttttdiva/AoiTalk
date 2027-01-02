@@ -1,0 +1,6 @@
+.step,.more { width:100%; min-width:0; font-size:12px; line-height:1.6; color:var(--muted-foreground); }
+.step { display:flex; flex-wrap:wrap; gap:0 8px; align-items:baseline; margin-block:6px; }
+.step b { font-size:13px; font-weight:650; color:var(--foreground); }
+.more summary { cursor:pointer; padding:4px 0; }
+.more summary:is(:hover,:focus-visible) { color:var(--foreground); }
+.more pre { max-height:45vh; margin:0; padding:10px; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; color:var(--foreground); background:var(--background); border:1px solid var(--border); border-radius:8px; }

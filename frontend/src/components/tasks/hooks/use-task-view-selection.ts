@@ -119,7 +119,7 @@ export function useTaskViewSelection({
         if (
           showOnlyMine &&
           currentUserId &&
-          !task.assignees.some((assignee) => assignee.user_id === currentUserId)
+          !(task.assignees ?? []).some((assignee) => assignee.user_id === currentUserId)
         ) {
           return false;
         }
@@ -127,10 +127,10 @@ export function useTaskViewSelection({
         if (customMatchedIds && !customMatchedIds.has(task.id)) return false;
         if (
           normalizedSearch &&
-          !task.title.toLowerCase().includes(normalizedSearch) &&
+          !(typeof task.title === "string" ? task.title : "").toLowerCase().includes(normalizedSearch) &&
           !task.description?.toLowerCase().includes(normalizedSearch) &&
-          !task.tags.some((tag) =>
-            tag.name.toLowerCase().includes(normalizedSearch),
+          !(task.tags ?? []).some((tag) =>
+            typeof tag.name === "string" && tag.name.toLowerCase().includes(normalizedSearch),
           )
         ) {
           return false;

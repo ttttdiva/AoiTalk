@@ -20,18 +20,7 @@ export function formatDuration(durationMs?: number | null): string {
   return formatSeconds(durationMs / 1000);
 }
 
-/** timezone指定のないバックエンドISO日時はUTCとして解釈する。 */
-export function parseAgentRunTimestamp(value?: string | null): number | null {
-  if (!value) return null;
-  const trimmed = value.trim();
-  if (!trimmed) return null;
-  const normalized =
-    trimmed.includes("T") && !/[zZ]$|[+-]\d{2}:?\d{2}$/.test(trimmed)
-      ? `${trimmed}Z`
-      : trimmed;
-  const milliseconds = new Date(normalized).getTime();
-  return Number.isNaN(milliseconds) ? null : milliseconds;
-}
+import { parseServerTimestamp as parseAgentRunTimestamp } from "@/lib/server-timestamp";
 
 /** ISO 文字列をローカル時刻の短い表記へ（不正値は空文字） */
 export function formatTimestamp(value?: string | null): string {

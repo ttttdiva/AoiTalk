@@ -11,6 +11,10 @@ export type ConversationAgent = {
   latest_revision_version?: number | null;
   character_id?: string | null;
   created_by?: string | null;
+  job_title?: string | null;
+  responsibility_summary?: string | null;
+  space_name?: string | null;
+  is_default_chat_agent?: boolean | null;
 };
 
 export type ConversationAgentBinding = {
@@ -20,7 +24,6 @@ export type ConversationAgentBinding = {
   agent_revision_id: string;
   revision_version?: number | null;
   display_name?: string | null;
-  legacy?: { agent_team_id?: string | null; execution_profile_id?: string | null } | null;
   created_at?: string | null;
 };
 
@@ -336,7 +339,6 @@ export const conversationAgentApi = {
       revision?: {
         id?: string;
         agent_id?: string;
-        legacy?: { agent_team_id?: string | null; execution_profile_id?: string | null } | null;
       } | null;
     }>(`/agent-revisions/${encoded(revisionId)}`, { signal }),
 

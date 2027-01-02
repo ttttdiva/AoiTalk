@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import useSWR, { useSWRConfig } from "swr";
 import { Archive, ArchiveRestore, Boxes, Plus, Search } from "lucide-react";
 import { buttonVariants } from "@/components/ui/button";
@@ -83,7 +83,6 @@ export function AppsWorkspaceShell({
   const searchParams = useSearchParams();
   const projectId = projectIdOverride ?? searchParams.get("project_id") ?? "";
   const activeAppId = selectedAppId || pathname?.split("/")[2] || "";
-  const showCreate = !embedded && searchParams.get("create") === "1";
   const [query, setQuery] = useState("");
   const [archiveView, setArchiveView] = useState(false);
   const [contextMenu, setContextMenu] = useState<AppListContextMenuState | null>(null);
@@ -138,12 +137,6 @@ export function AppsWorkspaceShell({
     : archiveView
       ? archivedApps.length > 0
       : activeApps.length > 0;
-
-  useEffect(() => {
-    if (embedded || archiveView || pathname !== "/apps" || showCreate || !activeApps.length) return;
-    const firstProjectApp = projectId ? activeApps.find((app) => boundAppIds.has(app.id)) : activeApps[0];
-    if (firstProjectApp) router.replace(appHref(firstProjectApp.id, projectId));
-  }, [activeApps, archiveView, boundAppIds, embedded, pathname, projectId, router, showCreate]);
 
   const closeContextMenu = useCallback(() => {
     setContextMenu(null);
@@ -404,7 +397,7 @@ export function AppsWorkspaceShell({
 
   useWorkspaceShellRegistration({
     id: "apps-workspace",
-    workspaceNavigation: embedded ? undefined : appsNavigation,
+    workspaceNavigation: embedded || pathname === "/apps" || pathname?.startsWith("/apps/repositories/") ? undefined : appsNavigation,
     priority: 20,
   });
 

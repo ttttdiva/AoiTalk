@@ -1,0 +1,1657 @@
+{
+  "schema_version": 1,
+  "description": "Inventory of process egresses that may carry user, project, or agent-derived data. Keep this list in sync with transport adapters; fixed local/control-plane probes are explicitly allowlisted.",
+  "sinks": [
+    {
+      "path": "src/llm/gemini_engine.py",
+      "symbol": "GeminiLLMClient._send_message_with_deadline",
+      "classification": "external",
+      "provider": "gemini",
+      "boundary": "OutboundPrivacyGateway.execute_sync",
+      "retry_policy": "separate_transaction",
+      "redirect_policy": "disabled"
+    },
+    {
+      "path": "src/llm/native_runtime.py",
+      "symbol": "AgentTurnRunner._run_core",
+      "classification": "external",
+      "provider": "openai-compatible",
+      "boundary": "OutboundPrivacyGateway.execute",
+      "retry_policy": "separate_transaction",
+      "redirect_policy": "disabled"
+    },
+    {
+      "path": "src/llm/manager_parts/generation_api.py",
+      "symbol": "GenerationApiMixin._execute_model_request",
+      "classification": "external",
+      "provider": "configured-model-provider",
+      "boundary": "OutboundPrivacyGateway.execute",
+      "retry_policy": "separate_transaction",
+      "redirect_policy": "disabled"
+    },
+    {
+      "path": "src/llm/specialist_delegate.py",
+      "symbol": "SpecialistDelegationRunner._execute_sync_model_request",
+      "classification": "external",
+      "provider": "configured-model-provider",
+      "boundary": "OutboundPrivacyGateway.execute_sync",
+      "retry_policy": "separate_transaction",
+      "redirect_policy": "disabled"
+    },
+    {
+      "path": "src/services/deep_research_service.py",
+      "symbol": "DeepResearchLLMAdapter._generate_openai",
+      "classification": "external",
+      "provider": "openai",
+      "boundary": "OutboundPrivacyGateway.execute",
+      "retry_policy": "separate_transaction",
+      "redirect_policy": "disabled"
+    },
+    {
+      "path": "src/services/media_recognition_service.py",
+      "symbol": "MediaRecognitionService._recognize_openai_compatible_image",
+      "classification": "external",
+      "provider": "configured-media-provider",
+      "boundary": "OutboundPrivacyGateway.execute",
+      "retry_policy": "separate_transaction",
+      "redirect_policy": "disabled"
+    },
+    {
+      "path": "src/audio/engines/gemini_recognizer.py",
+      "symbol": "GeminiSpeechRecognizer.recognize",
+      "classification": "external",
+      "provider": "gemini",
+      "boundary": "OutboundPrivacyGateway.execute_sync",
+      "retry_policy": "disabled",
+      "redirect_policy": "disabled"
+    },
+    {
+      "path": "src/bot/modes/discord_mode.py",
+      "symbol": "DiscordMode.process_text_with_images",
+      "classification": "external",
+      "provider": "discord-llm",
+      "boundary": "OutboundPrivacyGateway.execute_sync",
+      "retry_policy": "separate_transaction",
+      "redirect_policy": "disabled"
+    },
+    {
+      "path": "src/bot/utils/nanobanana_service.py",
+      "symbol": "NanobananaProService.generate_image",
+      "classification": "external",
+      "provider": "google-genai",
+      "boundary": "OutboundPrivacyGateway.execute_sync",
+      "retry_policy": "disabled",
+      "redirect_policy": "disabled"
+    },
+    {
+      "path": "src/tools/basic/web_search.py",
+      "symbol": "openai_web_search_impl",
+      "classification": "external",
+      "provider": "openai",
+      "boundary": "OutboundPrivacyGateway.execute_sync",
+      "retry_policy": "separate_transaction",
+      "redirect_policy": "disabled"
+    },
+    {
+      "path": "src/tools/basic/grok_x_search.py",
+      "symbol": "grok_x_search",
+      "classification": "external",
+      "provider": "xai",
+      "boundary": "OutboundPrivacyGateway.execute_sync",
+      "retry_policy": "separate_transaction",
+      "redirect_policy": "disabled"
+    },
+    {
+      "path": "src/tools/basic/weather_tools.py",
+      "symbol": "get_weather_info_impl",
+      "classification": "external",
+      "provider": "weather-api",
+      "boundary": "OutboundPrivacyGateway.execute_sync",
+      "retry_policy": "disabled",
+      "redirect_policy": "disabled"
+    },
+    {
+      "path": "src/tools/external/mcp_plugin.py",
+      "symbol": "MCPClient.call_tool",
+      "classification": "external",
+      "provider": "mcp-server",
+      "boundary": "OutboundPrivacyGateway.execute",
+      "retry_policy": "separate_transaction",
+      "redirect_policy": "disabled"
+    },
+    {
+      "path": "src/tools/external/web_search_mcp/tools/web_search.py",
+      "symbol": "register",
+      "classification": "external",
+      "provider": "openai",
+      "boundary": "OutboundPrivacyGateway.execute_sync",
+      "retry_policy": "separate_transaction",
+      "redirect_policy": "disabled"
+    },
+    {
+      "path": "src/tools/external/web_search_mcp/tools/grok_x_search.py",
+      "symbol": "register",
+      "classification": "external",
+      "provider": "xai",
+      "boundary": "OutboundPrivacyGateway.execute",
+      "retry_policy": "separate_transaction",
+      "redirect_policy": "disabled"
+    },
+    {
+      "path": "src/tools/external/utility_mcp/tools/weather.py",
+      "symbol": "register",
+      "classification": "external",
+      "provider": "weather-api",
+      "boundary": "OutboundPrivacyGateway.execute",
+      "retry_policy": "disabled",
+      "redirect_policy": "disabled"
+    },
+    {
+      "path": "src/tools/external/x_search_mcp/api_client.py",
+      "symbol": "XSearchAPIClient.search",
+      "classification": "external",
+      "provider": "xai",
+      "boundary": "OutboundPrivacyGateway.execute",
+      "retry_policy": "separate_transaction",
+      "redirect_policy": "disabled"
+    },
+    {
+      "path": "src/services/url_ingest_service.py",
+      "symbol": "UrlIngestService._safe_get",
+      "classification": "external",
+      "provider": "user-supplied-url",
+      "boundary": "OutboundPrivacyGateway.execute",
+      "retry_policy": "disabled",
+      "redirect_policy": "disabled"
+    },
+    {
+      "path": "src/services/exa_search_provider.py",
+      "symbol": "search_exa.send",
+      "classification": "external",
+      "provider": "exa",
+      "boundary": "OutboundPrivacyGateway.execute",
+      "retry_policy": "disabled",
+      "redirect_policy": "disabled"
+    },
+    {
+      "path": "src/services/yahoo_realtime_search_service.py",
+      "symbol": "_client_get",
+      "classification": "external",
+      "provider": "yahoo-search",
+      "boundary": "OutboundPrivacyGateway.execute",
+      "retry_policy": "disabled",
+      "redirect_policy": "disabled"
+    },
+    {
+      "path": "src/services/google_calendar_service.py",
+      "symbol": "GoogleCalendarService._execute_event_request",
+      "classification": "external",
+      "provider": "google-calendar",
+      "boundary": "OutboundPrivacyGateway.execute",
+      "retry_policy": "separate_transaction",
+      "redirect_policy": "disabled"
+    },
+    {
+      "path": "src/services/webex_service.py",
+      "symbol": "WebexService._send_api_request",
+      "classification": "external",
+      "provider": "webex",
+      "boundary": "OutboundPrivacyGateway.execute",
+      "retry_policy": "separate_transaction",
+      "redirect_policy": "disabled"
+    },
+    {
+      "path": "src/services/cloud_advisor_service.py",
+      "symbol": "CloudAdvisorCoordinator.consult",
+      "classification": "external",
+      "provider": "cloud-advisor",
+      "boundary": "OutboundPrivacyGateway.execute",
+      "retry_policy": "separate_transaction",
+      "redirect_policy": "disabled"
+    },
+    {
+      "path": "src/llm/chatgpt_web_provider.py",
+      "symbol": "ChatGPTWebCloudAdvisorAdapter.consult",
+      "classification": "external",
+      "provider": "chatgpt-web",
+      "boundary": "OutboundPrivacyGateway.execute",
+      "retry_policy": "separate_transaction",
+      "redirect_policy": "disabled"
+    },
+    {
+      "path": "src/knowledge/growi_client.py",
+      "symbol": "GrowiClient._get_json",
+      "classification": "external",
+      "provider": "growi",
+      "boundary": "OutboundPrivacyGateway.execute",
+      "retry_policy": "disabled",
+      "redirect_policy": "disabled"
+    },
+    {
+      "path": "src/memory/remote_connector.py",
+      "symbol": "RemoteServerConnector._request",
+      "classification": "external",
+      "provider": "remote-server",
+      "boundary": "OutboundPrivacyGateway.execute",
+      "retry_policy": "disabled",
+      "redirect_policy": "disabled"
+    },
+    {
+      "path": "src/services/task_management/notifications.py",
+      "symbol": "NotificationMixin.deliver_due_notifications",
+      "classification": "external",
+      "provider": "web-push-or-discord",
+      "boundary": "OutboundPrivacyGateway.execute",
+      "retry_policy": "separate_transaction",
+      "redirect_policy": "disabled"
+    },
+    {
+      "path": "src/services/web_push.py",
+      "symbol": "send_web_push",
+      "classification": "external",
+      "provider": "web-push",
+      "boundary": "OutboundPrivacyGateway.execute_sync",
+      "retry_policy": "disabled",
+      "redirect_policy": "disabled"
+    },
+    {
+      "path": "src/tts/engines/nijivoice_engine.py",
+      "symbol": "NijivoiceEngine._execute_external",
+      "classification": "external",
+      "provider": "nijivoice",
+      "boundary": "OutboundPrivacyGateway.execute",
+      "retry_policy": "disabled",
+      "redirect_policy": "disabled"
+    },
+    {
+      "path": "src/tts/engines/gemini_tts_engine.py",
+      "symbol": "GeminiTTSEngine._execute_external",
+      "classification": "external",
+      "provider": "gemini",
+      "boundary": "OutboundPrivacyGateway.execute",
+      "retry_policy": "disabled",
+      "redirect_policy": "disabled"
+    },
+    {
+      "path": "src/services/live_voice_service.py",
+      "symbol": "OpenAIRealtimeProvider",
+      "classification": "external",
+      "provider": "openai-realtime",
+      "boundary": "OutboundPrivacyGateway.execute",
+      "retry_policy": "separate_transaction",
+      "redirect_policy": "disabled"
+    },
+    {
+      "path": "src/services/mage_vl_service.py",
+      "symbol": "MageVLService",
+      "classification": "external",
+      "provider": "mage-vl",
+      "boundary": "OutboundPrivacyGateway.execute",
+      "retry_policy": "separate_transaction",
+      "redirect_policy": "disabled"
+    },
+    {
+      "path": "src/tools/keyword/detectors/speech_rate_detector.py",
+      "symbol": "SpeechRateDetector._extract_with_llm",
+      "classification": "external",
+      "provider": "configured-model-provider",
+      "boundary": "OutboundPrivacyGateway.execute_sync",
+      "retry_policy": "disabled",
+      "redirect_policy": "disabled"
+    },
+    {
+      "path": "src/services/scene_image/studio_client.py",
+      "symbol": "generate_scene_image",
+      "classification": "external",
+      "provider": "novelai",
+      "boundary": "OutboundPrivacyGateway.execute",
+      "retry_policy": "disabled",
+      "redirect_policy": "disabled"
+    },
+    {
+      "path": "src/heartbeat/safe_webhook.py",
+      "symbol": "_pinned_request",
+      "classification": "external",
+      "provider": "webhook",
+      "boundary": "OutboundPrivacyGateway.execute",
+      "retry_policy": "disabled",
+      "redirect_policy": "manual_allowlist"
+    },
+    {
+      "path": "src/api/routes/ogp_routes.py",
+      "symbol": "_pinned_ogp_request",
+      "classification": "external",
+      "provider": "user-supplied-ogp-url",
+      "boundary": "OutboundPrivacyGateway.execute",
+      "retry_policy": "disabled",
+      "redirect_policy": "manual_allowlist"
+    },
+    {
+      "path": "src/tools/external/media_mcp/tools/youtube.py",
+      "symbol": "register",
+      "classification": "external",
+      "provider": "youtube",
+      "boundary": "OutboundPrivacyGateway.execute_sync",
+      "retry_policy": "separate_transaction",
+      "redirect_policy": "disabled"
+    },
+    {
+      "path": "src/tools/external/media_mcp/tools/niconico.py",
+      "symbol": "register",
+      "classification": "external",
+      "provider": "niconico",
+      "boundary": "OutboundPrivacyGateway.execute_sync",
+      "retry_policy": "separate_transaction",
+      "redirect_policy": "disabled"
+    },
+    {
+      "path": "src/tools/image_generation.py",
+      "symbol": "generate_image",
+      "classification": "external",
+      "provider": "gemini-image",
+      "boundary": "OutboundPrivacyGateway.execute_sync",
+      "retry_policy": "disabled",
+      "redirect_policy": "disabled"
+    },
+    {
+      "path": "frontend/src/app/api/docs/link-preview/route.ts",
+      "symbol": "POST",
+      "classification": "external",
+      "provider": "user-supplied-url",
+      "boundary": "unresolved",
+      "retry_policy": "disabled",
+      "redirect_policy": "error"
+    },
+    {
+      "path": "mobile/src/lib/mobile-llm.ts",
+      "symbol": "runAdapter",
+      "classification": "external",
+      "provider": "configured-mobile-provider",
+      "boundary": "executeMobileEgress",
+      "retry_policy": "disabled",
+      "redirect_policy": "error"
+    },
+    {
+      "path": "mobile/src/lib/cloud-model-catalog.ts",
+      "symbol": "fetchCloudModels",
+      "classification": "external",
+      "provider": "configured-mobile-provider",
+      "boundary": "executeMobileEgress",
+      "retry_policy": "disabled",
+      "redirect_policy": "error"
+    },
+    {
+      "path": "src/services/deep_research_service.py",
+      "symbol": "DeepResearchSearchClient._search_bound",
+      "classification": "external",
+      "provider": "search-engines",
+      "boundary": "OutboundPrivacyGateway.execute",
+      "retry_policy": "bounded_gather",
+      "redirect_policy": "disabled"
+    },
+    {
+      "path": "src/tts/yomi_linter/adapters.py",
+      "symbol": "VoicevoxCompatibleDictionaryAdapter.apply",
+      "classification": "external",
+      "provider": "voicevox-compatible",
+      "boundary": "OutboundPrivacyGateway.execute",
+      "retry_policy": "disabled",
+      "redirect_policy": "disabled"
+    },
+    {
+      "path": "src/llm/ollama_engine.py",
+      "symbol": "OllamaClient._execute_chat_request",
+      "classification": "external",
+      "provider": "ollama",
+      "boundary": "OutboundPrivacyGateway.execute_sync",
+      "retry_policy": "separate_transaction",
+      "redirect_policy": "disabled"
+    },
+    {
+      "path": "src/llm/sglang_engine.py",
+      "symbol": "SGLangClient._create_observed_completion",
+      "classification": "external",
+      "provider": "sglang",
+      "boundary": "OutboundPrivacyGateway.execute_sync",
+      "retry_policy": "separate_transaction",
+      "redirect_policy": "disabled"
+    },
+    {
+      "path": "src/llm/openai_compatible_local_engine.py",
+      "symbol": "OpenAICompatibleLocalClient._execute_completion_request",
+      "classification": "external",
+      "provider": "openai-compatible-local",
+      "boundary": "OutboundPrivacyGateway.execute_sync",
+      "retry_policy": "separate_transaction",
+      "redirect_policy": "disabled"
+    },
+    {
+      "path": "src/llm/cli_llm_client.py",
+      "symbol": "CLILLMClient._execute_prompt_tracked_locked",
+      "classification": "external",
+      "provider": "configured-cli",
+      "boundary": "OutboundPrivacyGateway.execute_sync",
+      "retry_policy": "separate_transaction",
+      "redirect_policy": "disabled"
+    },
+    {
+      "path": "src/memory/dreaming_extractor.py",
+      "symbol": "DreamingMemoryExtractor._call_current_llm",
+      "classification": "external",
+      "provider": "configured-memory-provider",
+      "boundary": "OutboundPrivacyGateway.execute",
+      "retry_policy": "separate_transaction",
+      "redirect_policy": "disabled"
+    },
+    {
+      "path": "src/services/comfyui_service.py",
+      "symbol": "ComfyUIService._request_json",
+      "classification": "external",
+      "provider": "comfyui",
+      "boundary": "OutboundPrivacyGateway.execute",
+      "retry_policy": "separate_transaction",
+      "redirect_policy": "disabled"
+    },
+    {
+      "path": "src/services/comfyui_service.py",
+      "symbol": "ComfyUIService.upload_image",
+      "classification": "external",
+      "provider": "comfyui",
+      "boundary": "OutboundPrivacyGateway.execute",
+      "retry_policy": "separate_transaction",
+      "redirect_policy": "disabled"
+    },
+    {
+      "path": "src/services/comfyui_service.py",
+      "symbol": "ComfyUIService.view_bytes",
+      "classification": "external",
+      "provider": "comfyui",
+      "boundary": "OutboundPrivacyGateway.execute",
+      "retry_policy": "separate_transaction",
+      "redirect_policy": "disabled"
+    },
+    {
+      "path": "src/tools/entertainment/spotify/auth.py",
+      "symbol": "SpotifyManager._wrap_spotify_client",
+      "classification": "external",
+      "provider": "spotify",
+      "boundary": "OutboundPrivacyGateway.execute_sync",
+      "retry_policy": "separate_transaction",
+      "redirect_policy": "disabled"
+    },
+    {
+      "path": "src/tools/entertainment/spotify/auth.py",
+      "symbol": "set_spotify_auth_code",
+      "classification": "external",
+      "provider": "spotify",
+      "boundary": "OutboundPrivacyGateway.execute_sync",
+      "retry_policy": "separate_transaction",
+      "redirect_policy": "disabled"
+    },
+    {
+      "path": "src/tools/entertainment/video_streaming/stream_manager.py",
+      "symbol": "VideoStreamManager.execute_yt_dlp",
+      "classification": "external",
+      "provider": "youtube",
+      "boundary": "OutboundPrivacyGateway.execute_sync",
+      "retry_policy": "separate_transaction",
+      "redirect_policy": "disabled"
+    },
+    {
+      "path": "src/tts/yomi_linter/adapters.py",
+      "symbol": "VoicevoxCompatibleDictionaryAdapter.cleanup_owned",
+      "classification": "external",
+      "provider": "voicevox-compatible",
+      "boundary": "OutboundPrivacyGateway.execute",
+      "retry_policy": "disabled",
+      "redirect_policy": "disabled"
+    },
+    {
+      "path": "src/audio/engines/google_speech_recognizer.py",
+      "symbol": "GoogleSpeechRecognizer._execute_sync",
+      "classification": "external",
+      "provider": "google-speech",
+      "boundary": "OutboundPrivacyGateway.execute_sync",
+      "retry_policy": "disabled",
+      "redirect_policy": "disabled"
+    },
+    {
+      "path": "src/llm/bounded_completion.py",
+      "symbol": "_new_async_openai_transport",
+      "classification": "external",
+      "provider": "configured OpenAI-compatible transport factory",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/llm/bounded_completion.py",
+      "symbol": "execute_interruptible_completion",
+      "classification": "external",
+      "provider": "configured OpenAI-compatible completion",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/llm/bounded_completion.py",
+      "symbol": "InterruptibleStream._open",
+      "classification": "external",
+      "provider": "configured OpenAI-compatible stream",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/services/generation_studio_auth.py",
+      "symbol": "GenerationStudioTokenProvider._issue",
+      "classification": "external",
+      "provider": "configured Generation Studio token and project session",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/services/jev_decision_service.py",
+      "symbol": "_new_http_client",
+      "classification": "external",
+      "provider": "configured Jev evaluation HTTP client",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/services/media_asset_service.py",
+      "symbol": "MediaAssetService.__init__",
+      "classification": "external",
+      "provider": "configured media asset HTTP client",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/services/media_asset_transport.py",
+      "symbol": "public_asset_client",
+      "classification": "external",
+      "provider": "public media asset HTTP transport",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/services/media_operations_generation_service.py",
+      "symbol": "HttpGenerationStudioAdapter.__init__",
+      "classification": "external",
+      "provider": "configured Generation Studio HTTP client",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/services/media_platform_oauth_service.py",
+      "symbol": "MediaPlatformOAuthService.__init__",
+      "classification": "external",
+      "provider": "configured media platform OAuth HTTP client",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/services/media_provider_execution.py",
+      "symbol": "_DefaultHttpClientFactory.__call__",
+      "classification": "external",
+      "provider": "media platform provider HTTP client",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/services/openai_usage_observer.py",
+      "symbol": "fetch_openai_usage",
+      "classification": "external",
+      "provider": "OpenAI usage endpoint",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/services/provider_usage_adapters.py",
+      "symbol": "_claude",
+      "classification": "external",
+      "provider": "Anthropic OAuth usage endpoint",
+      "boundary": "unresolved",
+      "retry_policy": "disabled",
+      "redirect_policy": "disabled"
+    },
+    {
+      "path": "src/services/slack_dm_transport.py",
+      "symbol": "SlackDMTransport._request",
+      "classification": "external",
+      "provider": "Slack Web API (GPT dots DM)",
+      "boundary": "unresolved",
+      "retry_policy": "retry_after_429_within_deadline",
+      "redirect_policy": "disabled"
+    },
+    {
+      "path": "src/services/slack_dm_transport.py",
+      "symbol": "SlackDMTransport.upload_text",
+      "classification": "external",
+      "provider": "Slack external file upload URL (GPT dots DM)",
+      "boundary": "unresolved",
+      "retry_policy": "disabled",
+      "redirect_policy": "disabled"
+    },
+    {
+      "path": "src/services/slack_dm_transport.py",
+      "symbol": "SlackDMTransport.download",
+      "classification": "external",
+      "provider": "Slack private file URL (GPT dots DM)",
+      "boundary": "unresolved",
+      "retry_policy": "disabled",
+      "redirect_policy": "disabled"
+    },
+    {
+      "path": "src/services/clip_ingest/media.py",
+      "symbol": "fetch_preview_bytes",
+      "classification": "external",
+      "provider": "user-supplied-url",
+      "boundary": "OutboundPrivacyGateway.execute (per hop via UrlIngestService._safe_get)",
+      "retry_policy": "disabled",
+      "redirect_policy": "disabled"
+    },
+    {
+      "path": "src/services/strata_runtime.py",
+      "symbol": "_fetch_managed_deepseek_loopback_json",
+      "classification": "local_control",
+      "provider": "managed Strata loopback probe",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/services/strata_runtime.py",
+      "symbol": "strata_readiness",
+      "classification": "external",
+      "provider": "configured Strata health and model endpoints",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/services/strata_runtime.py",
+      "symbol": "install_strata_source",
+      "classification": "external",
+      "provider": "Strata source archive download",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/service_manager/__init__.py",
+      "symbol": "_strata_post_load",
+      "classification": "external",
+      "provider": "configured Strata load endpoint",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/services/agent_link/grok_native/route.py",
+      "symbol": "HttpxTransport.__init__",
+      "classification": "external",
+      "provider": "configured Grok agent link gateway",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/services/muse_http_auth.py",
+      "symbol": "HttpxTransport.__init__",
+      "classification": "external",
+      "provider": "configured Muse agent link authentication endpoint",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/knowledge/growi_client.py",
+      "symbol": "GrowiClient.test_connection",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/knowledge/growi_client.py",
+      "symbol": "GrowiClient.list_pages",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/knowledge/growi_client.py",
+      "symbol": "GrowiClient.get_page_body",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/llm/native_runtime.py",
+      "symbol": "AgentTurnRunner._run_core_chat",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/llm/native_runtime.py",
+      "symbol": "AgentTurnRunner._run_core_responses",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/llm/native_runtime.py",
+      "symbol": "create_async_openai_client",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/llm/ollama_engine.py",
+      "symbol": "OllamaClient.__init__",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/llm/openai_compatible_local_engine.py",
+      "symbol": "OpenAICompatibleLocalClient.__init__",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/llm/sglang_engine.py",
+      "symbol": "SGLangServerManager.is_server_ready",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/llm/specialist_delegate.py",
+      "symbol": "_create_openai_transport_client",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/memory/remote_connector.py",
+      "symbol": "RemoteServerConnector._open_raw_stream_unprotected",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/memory/remote_connector.py",
+      "symbol": "RemoteServerConnector._send_bounded",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/services/comfyui_service.py",
+      "symbol": "ComfyUIService._http_session",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/services/deep_research_service.py",
+      "symbol": "DeepResearchLLMAdapter._generate_openai_compatible",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/services/generation_studio_auth.py",
+      "symbol": "GenerationStudioTokenProvider.__init__",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/services/google_calendar_service.py",
+      "symbol": "GoogleCalendarService.create_event_for_task",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/services/google_calendar_service.py",
+      "symbol": "GoogleCalendarService.auto_sync_event_for_task",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/services/google_calendar_service.py",
+      "symbol": "GoogleCalendarService._exchange_code",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/services/google_calendar_service.py",
+      "symbol": "GoogleCalendarService._fetch_user_email",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/services/google_calendar_service.py",
+      "symbol": "GoogleCalendarService._refresh_tokens",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/services/google_calendar_service.py",
+      "symbol": "GoogleCalendarService._delete_event",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/services/live_voice_service.py",
+      "symbol": "OpenAIRealtimeProvider._client",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/services/mage_vl_service.py",
+      "symbol": "MageVLService._probe",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/services/mage_vl_service.py",
+      "symbol": "MageVLService.recognize_video",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/services/media_recognition_service.py",
+      "symbol": "MediaRecognitionService._create_chat_completion_with_fallback",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/services/media_recognition_service.py",
+      "symbol": "MediaRecognitionService._recognize_gemini_audio",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/services/media_recognition_service.py",
+      "symbol": "MediaRecognitionService._recognize_claude_image",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/services/media_recognition_service.py",
+      "symbol": "MediaRecognitionService._openai_client_for_route",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/services/url_ingest_service.py",
+      "symbol": "UrlIngestService.fetch_all",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/services/url_ingest_service.py",
+      "symbol": "UrlIngestService.fetch_public",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/services/webex_service.py",
+      "symbol": "WebexService.__init__",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/services/web_push.py",
+      "symbol": "_send_sync",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/services/yahoo_realtime_search_service.py",
+      "symbol": "search_yahoo_realtime",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/bot/modes/discord_mode.py",
+      "symbol": "DiscordMode._generate_response_with_images",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/llm/manager_parts/generation_api.py",
+      "symbol": "GenerationApiMixin.generate_memory_extraction_async",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/llm/manager_parts/generation_api.py",
+      "symbol": "GenerationApiMixin.generate_plain_text_async",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/tools/basic/weather_tools.py",
+      "symbol": "_weather_request",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/tools/external/mcp_plugin.py",
+      "symbol": "MCPClient._own_stdio_session",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/tools/external/x_search_mcp/api_client.py",
+      "symbol": "XSearchAPIClient._get_client",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/tts/engines/gemini_tts_engine.py",
+      "symbol": "GeminiTTSEngine._initialize_impl",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/tts/engines/nijivoice_engine.py",
+      "symbol": "NijivoiceEngine.initialize",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/llm/bounded_completion.py",
+      "symbol": "execute_interruptible_completion.execute",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/llm/chatgpt_web_provider.py",
+      "symbol": "ChatGPTWebCloudAdvisorAdapter.consult.send",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/llm/native_runtime.py",
+      "symbol": "AgentTurnRunner._run_core_chat.send_chat_request",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/llm/native_runtime.py",
+      "symbol": "AgentTurnRunner._run_core_responses.create_response.send_response_request",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/llm/ollama_engine.py",
+      "symbol": "OllamaClient._execute_chat_request.sender",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/llm/openai_compatible_local_engine.py",
+      "symbol": "OpenAICompatibleLocalClient._execute_completion_request.raw_sender",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/llm/sglang_engine.py",
+      "symbol": "SGLangClient._create_observed_completion.sender",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/llm/specialist_delegate.py",
+      "symbol": "SpecialistDelegationRunner._execute_sync_model_request.send_request",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/memory/remote_connector.py",
+      "symbol": "RemoteServerConnector._open_raw_stream_unprotected.open_once",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/memory/remote_connector.py",
+      "symbol": "RemoteServerConnector._send_bounded.send",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/services/cloud_advisor_service.py",
+      "symbol": "CloudAdvisorCoordinator.consult.send",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/services/deep_research_service.py",
+      "symbol": "DeepResearchLLMAdapter._generate_openai.send",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/services/deep_research_service.py",
+      "symbol": "DeepResearchLLMAdapter._generate_openai_compatible.send",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/services/mage_vl_service.py",
+      "symbol": "MageVLService.recognize_video.send_video_request",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/services/media_recognition_service.py",
+      "symbol": "MediaRecognitionService._recognize_gemini_audio.send_audio_request",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/services/strata_runtime.py",
+      "symbol": "strata_readiness.fetch",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/audio/engines/gemini_recognizer.py",
+      "symbol": "GeminiSpeechRecognizer.recognize.send_transcription",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/bot/modes/discord_mode.py",
+      "symbol": "DiscordMode._generate_response_with_images.send_openai_vision",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/services/task_management/notifications.py",
+      "symbol": "NotificationMixin.deliver_due_notifications.send",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/tools/basic/grok_x_search.py",
+      "symbol": "grok_x_search.send",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/tools/basic/weather_tools.py",
+      "symbol": "_weather_request.send",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/tools/basic/web_search.py",
+      "symbol": "openai_web_search_impl.run_search",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/tools/basic/web_search.py",
+      "symbol": "openai_web_search_impl.run_search.send",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/tools/external/utility_mcp/tools/weather.py",
+      "symbol": "register._request.send",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/tools/external/web_search_mcp/tools/grok_x_search.py",
+      "symbol": "register.grok_x_search.send",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/tools/external/web_search_mcp/tools/web_search.py",
+      "symbol": "register.web_search",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/tools/external/web_search_mcp/tools/web_search.py",
+      "symbol": "register.web_search.send",
+      "classification": "external",
+      "provider": "call-site transport; endpoint depends on implementation",
+      "boundary": "unresolved",
+      "retry_policy": "implementation-specific",
+      "redirect_policy": "implementation-specific"
+    },
+    {
+      "path": "src/llm/manager.py",
+      "symbol": "AgentLLMClient.__init__",
+      "classification": "external",
+      "provider": "hiapi",
+      "boundary": "OutboundPrivacyGateway.execute via generation; HiAPITransport guards billing",
+      "retry_policy": "disabled at transport",
+      "redirect_policy": "disabled"
+    },
+    {
+      "path": "src/llm/manager_parts/generation_api.py",
+      "symbol": "GenerationApiMixin.generate_job_native_async",
+      "classification": "external",
+      "provider": "configured-model-provider",
+      "boundary": "OutboundPrivacyGateway.execute",
+      "retry_policy": "separate_transaction",
+      "redirect_policy": "disabled"
+    },
+    {
+      "path": "src/llm/manager_parts/generation_api.py",
+      "symbol": "GenerationApiMixin._generate_plain_messages_async",
+      "classification": "external",
+      "provider": "configured-model-provider",
+      "boundary": "OutboundPrivacyGateway.execute",
+      "retry_policy": "separate_transaction",
+      "redirect_policy": "disabled"
+    },
+    {
+      "path": "src/services/character_engine/companion_moment.py",
+      "symbol": "_ask_weather.send",
+      "classification": "external",
+      "provider": "open-meteo",
+      "boundary": "OutboundPrivacyGateway.execute",
+      "retry_policy": "disabled",
+      "redirect_policy": "disabled"
+    }
+  ],
+  "allowlisted_patterns": [
+    {
+      "path": "src/crawler_status.py",
+      "pattern": "httpx\\.AsyncClient",
+      "reason": "fixed local crawler health/control plane",
+      "classification": "local_control",
+      "boundary": "none_fixed_control",
+      "retry_policy": "disabled",
+      "redirect_policy": "fixed_control"
+    },
+    {
+      "path": "src/llm/context_budget.py",
+      "pattern": "urllib\\.request\\.urlopen",
+      "reason": "loopback context-window probe",
+      "classification": "local_control",
+      "boundary": "none_fixed_control",
+      "retry_policy": "disabled",
+      "redirect_policy": "fixed_control"
+    },
+    {
+      "path": "src/llm/openrouter_provider_routing.py",
+      "pattern": "urllib\\.request\\.urlopen",
+      "reason": "provider directory control-plane metadata",
+      "classification": "local_control",
+      "boundary": "none_fixed_control",
+      "retry_policy": "disabled",
+      "redirect_policy": "fixed_control"
+    },
+    {
+      "path": "src/services/content_retention_worker.py",
+      "pattern": "urllib\\.request\\.urlopen",
+      "reason": "fixed retention callback control plane",
+      "classification": "local_control",
+      "boundary": "none_fixed_control",
+      "retry_policy": "disabled",
+      "redirect_policy": "fixed_control"
+    },
+    {
+      "path": "src/services/llm_model_catalog.py",
+      "pattern": "urllib\\.request\\.urlopen",
+      "reason": "model catalog control-plane metadata",
+      "classification": "local_control",
+      "boundary": "none_fixed_control",
+      "retry_policy": "disabled",
+      "redirect_policy": "fixed_control"
+    },
+    {
+      "path": "src/services/local_llm_runtime_manager.py",
+      "pattern": "urlopen",
+      "reason": "local runtime bootstrap/download control plane",
+      "classification": "local_control",
+      "boundary": "none_fixed_control",
+      "retry_policy": "disabled",
+      "redirect_policy": "fixed_control"
+    },
+    {
+      "path": "src/service_manager/_local_llm_servers.py",
+      "pattern": "urlopen",
+      "reason": "local model-server health probe",
+      "classification": "local_control",
+      "boundary": "none_fixed_control",
+      "retry_policy": "disabled",
+      "redirect_policy": "fixed_control"
+    },
+    {
+      "path": "src/services/ollama_model_service.py",
+      "pattern": "requests\\.",
+      "reason": "local Ollama endpoint",
+      "classification": "local_control",
+      "boundary": "none_fixed_control",
+      "retry_policy": "disabled",
+      "redirect_policy": "fixed_control"
+    },
+    {
+      "path": "src/tts/engine_startup.py",
+      "pattern": "requests\\.get",
+      "reason": "local TTS readiness probe",
+      "classification": "local_control",
+      "boundary": "none_fixed_control",
+      "retry_policy": "disabled",
+      "redirect_policy": "fixed_control"
+    },
+    {
+      "path": "src/tts/engines/aivisspeech_engine.py",
+      "pattern": "requests\\.",
+      "reason": "local AivisSpeech endpoint",
+      "classification": "local_control",
+      "boundary": "none_fixed_control",
+      "retry_policy": "disabled",
+      "redirect_policy": "fixed_control"
+    },
+    {
+      "path": "src/tts/engines/voicevox_engine.py",
+      "pattern": "requests\\.|ClientSession",
+      "reason": "local VoiceVox endpoint",
+      "classification": "local_control",
+      "boundary": "none_fixed_control",
+      "retry_policy": "disabled",
+      "redirect_policy": "fixed_control"
+    },
+    {
+      "path": "src/tts/engines/base_engine.py",
+      "pattern": "ClientSession",
+      "reason": "local TTS base-server lifecycle",
+      "classification": "local_control",
+      "boundary": "none_fixed_control",
+      "retry_policy": "disabled",
+      "redirect_policy": "fixed_control"
+    },
+    {
+      "path": "src/services/pricing/updater.py",
+      "pattern": "httpx\\.AsyncClient",
+      "reason": "pricing catalog control plane",
+      "classification": "local_control",
+      "boundary": "none_fixed_control",
+      "retry_policy": "disabled",
+      "redirect_policy": "fixed_control"
+    },
+    {
+      "path": "src/services/project_steward_service.py",
+      "pattern": "urlopen",
+      "reason": "fixed project automation health probe",
+      "classification": "local_control",
+      "boundary": "none_fixed_control",
+      "retry_policy": "disabled",
+      "redirect_policy": "fixed_control"
+    },
+    {
+      "path": "src/services/masking_judge.py",
+      "pattern": "AsyncOpenAI",
+      "reason": "local masking judge transport; resolve_judge_route rejects non-local endpoints",
+      "classification": "local_control",
+      "boundary": "none_fixed_control",
+      "retry_policy": "disabled",
+      "redirect_policy": "fixed_control"
+    },
+    {
+      "path": "src/services/masking_judge.py",
+      "pattern": "chat\\.completions\\.create",
+      "reason": "local masking judge commit; resolve_judge_route rejects non-local endpoints",
+      "classification": "local_control",
+      "boundary": "none_fixed_control",
+      "retry_policy": "disabled",
+      "redirect_policy": "fixed_control"
+    },
+    {
+      "path": "src/services/token_tracking_service.py",
+      "pattern": "chat\\.completions\\.create",
+      "reason": "non-executable example in token tracking decorator documentation",
+      "classification": "local_control",
+      "boundary": "none_fixed_control",
+      "retry_policy": "disabled",
+      "redirect_policy": "fixed_control"
+    },
+    {
+      "path": "src/tools/external_llm_permission.py",
+      "pattern": "request_external_egress_review",
+      "reason": "in-process permission control plane",
+      "classification": "local_control",
+      "boundary": "none_fixed_control",
+      "retry_policy": "disabled",
+      "redirect_policy": "fixed_control"
+    },
+    {
+      "path": "src/llm/openai_compatible_local_engine.py",
+      "pattern": "urlopen",
+      "reason": "local OpenAI-compatible health probe",
+      "classification": "local_control",
+      "boundary": "none_fixed_control",
+      "retry_policy": "disabled",
+      "redirect_policy": "fixed_control"
+    },
+    {
+      "path": "src/llm/sglang_engine.py",
+      "pattern": "OpenAI",
+      "reason": "local sglang-compatible endpoint",
+      "classification": "local_control",
+      "boundary": "none_fixed_control",
+      "retry_policy": "disabled",
+      "redirect_policy": "fixed_control"
+    },
+    {
+      "path": "src/tts/engines/aivisspeech_engine.py",
+      "pattern": "httpx\\.AsyncClient",
+      "reason": "local AivisSpeech endpoint",
+      "classification": "local_control",
+      "boundary": "none_fixed_control",
+      "retry_policy": "disabled",
+      "redirect_policy": "fixed_control"
+    },
+    {
+      "path": "src/services/meeting_local_llm_service.py",
+      "pattern": "httpx\\.AsyncClient",
+      "reason": "meeting processor allows only explicitly trusted local LLM endpoints",
+      "classification": "local_control",
+      "boundary": "OutboundPrivacyGateway.execute",
+      "retry_policy": "disabled",
+      "redirect_policy": "disabled"
+    }
+  ],
+  "unresolved_sinks": [
+    "frontend/src/app/api/docs/link-preview/route.ts:POST inbound user-URL retrieval; redirect is fail-closed and no user payload is sent",
+    "src/llm/bounded_completion.py:_new_async_openai_transport configured OpenAI-compatible transport factory; inspect implementation and caller for retry and redirect behavior",
+    "src/llm/bounded_completion.py:execute_interruptible_completion configured OpenAI-compatible completion; inspect implementation and caller for retry and redirect behavior",
+    "src/llm/bounded_completion.py:InterruptibleStream._open configured OpenAI-compatible stream; inspect implementation and caller for retry and redirect behavior",
+    "src/services/generation_studio_auth.py:GenerationStudioTokenProvider._issue configured Generation Studio token and project session; inspect implementation and caller for retry and redirect behavior",
+    "src/services/jev_decision_service.py:_new_http_client configured Jev evaluation HTTP client; inspect implementation and caller for retry and redirect behavior",
+    "src/services/media_asset_service.py:MediaAssetService.__init__ configured media asset HTTP client; inspect implementation and caller for retry and redirect behavior",
+    "src/services/media_asset_transport.py:public_asset_client public media asset HTTP transport; inspect implementation and caller for retry and redirect behavior",
+    "src/services/media_operations_generation_service.py:HttpGenerationStudioAdapter.__init__ configured Generation Studio HTTP client; inspect implementation and caller for retry and redirect behavior",
+    "src/services/media_platform_oauth_service.py:MediaPlatformOAuthService.__init__ configured media platform OAuth HTTP client; inspect implementation and caller for retry and redirect behavior",
+    "src/services/media_provider_execution.py:_DefaultHttpClientFactory.__call__ media platform provider HTTP client; inspect implementation and caller for retry and redirect behavior",
+    "src/services/openai_usage_observer.py:fetch_openai_usage OpenAI usage endpoint; inspect implementation and caller for retry and redirect behavior",
+    "src/services/strata_runtime.py:_fetch_managed_deepseek_loopback_json managed Strata loopback probe; inspect implementation and caller for retry and redirect behavior",
+    "src/services/strata_runtime.py:strata_readiness configured Strata health and model endpoints; inspect implementation and caller for retry and redirect behavior",
+    "src/services/strata_runtime.py:install_strata_source Strata source archive download; inspect implementation and caller for retry and redirect behavior",
+    "src/service_manager/__init__.py:_strata_post_load configured Strata load endpoint; inspect implementation and caller for retry and redirect behavior",
+    "src/services/agent_link/grok_native/route.py:HttpxTransport.__init__ configured Grok agent link gateway; inspect implementation and caller for retry and redirect behavior",
+    "src/services/muse_http_auth.py:HttpxTransport.__init__ configured Muse agent link authentication endpoint; inspect implementation and caller for retry and redirect behavior",
+    "src/knowledge/growi_client.py:GrowiClient.test_connection httpx_client transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/knowledge/growi_client.py:GrowiClient.list_pages httpx_client transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/knowledge/growi_client.py:GrowiClient.get_page_body httpx_client transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/llm/native_runtime.py:AgentTurnRunner._run_core_chat chat_completions_commit transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/llm/native_runtime.py:AgentTurnRunner._run_core_responses responses_commit transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/llm/native_runtime.py:create_async_openai_client openai_client transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/llm/ollama_engine.py:OllamaClient.__init__ openai_client transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/llm/openai_compatible_local_engine.py:OpenAICompatibleLocalClient.__init__ openai_client transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/llm/sglang_engine.py:SGLangServerManager.is_server_ready aiohttp_session transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/llm/specialist_delegate.py:_create_openai_transport_client openai_client transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/memory/remote_connector.py:RemoteServerConnector._open_raw_stream_unprotected httpx_client transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/memory/remote_connector.py:RemoteServerConnector._send_bounded httpx_client transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/services/comfyui_service.py:ComfyUIService._http_session aiohttp_session transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/services/deep_research_service.py:DeepResearchLLMAdapter._generate_openai_compatible openai_client transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/services/generation_studio_auth.py:GenerationStudioTokenProvider.__init__ httpx_client transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/services/google_calendar_service.py:GoogleCalendarService.create_event_for_task httpx_client transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/services/google_calendar_service.py:GoogleCalendarService.auto_sync_event_for_task httpx_client transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/services/google_calendar_service.py:GoogleCalendarService._exchange_code httpx_client transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/services/google_calendar_service.py:GoogleCalendarService._fetch_user_email httpx_client transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/services/google_calendar_service.py:GoogleCalendarService._refresh_tokens httpx_client transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/services/google_calendar_service.py:GoogleCalendarService._delete_event httpx_client transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/services/live_voice_service.py:OpenAIRealtimeProvider._client httpx_client transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/services/mage_vl_service.py:MageVLService._probe httpx_client transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/services/mage_vl_service.py:MageVLService.recognize_video openai_client transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/services/media_recognition_service.py:MediaRecognitionService._create_chat_completion_with_fallback chat_completions_commit transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/services/media_recognition_service.py:MediaRecognitionService._recognize_gemini_audio genai_upload transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/services/media_recognition_service.py:MediaRecognitionService._recognize_claude_image httpx_client transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/services/media_recognition_service.py:MediaRecognitionService._openai_client_for_route openai_client transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/services/url_ingest_service.py:UrlIngestService.fetch_all httpx_client transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/services/url_ingest_service.py:UrlIngestService.fetch_public httpx_client transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/services/webex_service.py:WebexService.__init__ httpx_client transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/services/web_push.py:_send_sync webpush transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/services/yahoo_realtime_search_service.py:search_yahoo_realtime httpx_client transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/bot/modes/discord_mode.py:DiscordMode._generate_response_with_images openai_client transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/llm/manager_parts/generation_api.py:GenerationApiMixin.generate_memory_extraction_async responses_commit transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/llm/manager_parts/generation_api.py:GenerationApiMixin.generate_plain_text_async responses_commit transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/tools/basic/weather_tools.py:_weather_request requests_call transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/tools/external/mcp_plugin.py:MCPClient._own_stdio_session mcp_client_session transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/tools/external/x_search_mcp/api_client.py:XSearchAPIClient._get_client httpx_client transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/tts/engines/gemini_tts_engine.py:GeminiTTSEngine._initialize_impl httpx_client transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/tts/engines/nijivoice_engine.py:NijivoiceEngine.initialize httpx_client transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/llm/bounded_completion.py:execute_interruptible_completion.execute chat_completions_commit transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/llm/chatgpt_web_provider.py:ChatGPTWebCloudAdvisorAdapter.consult.send reviewed_browser_commit transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/llm/native_runtime.py:AgentTurnRunner._run_core_chat.send_chat_request chat_completions_commit transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/llm/native_runtime.py:AgentTurnRunner._run_core_responses.create_response.send_response_request responses_commit transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/llm/ollama_engine.py:OllamaClient._execute_chat_request.sender chat_completions_commit transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/llm/openai_compatible_local_engine.py:OpenAICompatibleLocalClient._execute_completion_request.raw_sender chat_completions_commit transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/llm/sglang_engine.py:SGLangClient._create_observed_completion.sender chat_completions_commit transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/llm/specialist_delegate.py:SpecialistDelegationRunner._execute_sync_model_request.send_request chat_completions_commit transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/memory/remote_connector.py:RemoteServerConnector._open_raw_stream_unprotected.open_once httpx_client transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/memory/remote_connector.py:RemoteServerConnector._send_bounded.send httpx_client transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/services/cloud_advisor_service.py:CloudAdvisorCoordinator.consult.send responses_commit transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/services/deep_research_service.py:DeepResearchLLMAdapter._generate_openai.send responses_commit transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/services/deep_research_service.py:DeepResearchLLMAdapter._generate_openai_compatible.send chat_completions_commit transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/services/mage_vl_service.py:MageVLService.recognize_video.send_video_request chat_completions_commit transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/services/media_recognition_service.py:MediaRecognitionService._recognize_gemini_audio.send_audio_request genai_upload transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/services/strata_runtime.py:strata_readiness.fetch urlopen transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/audio/engines/gemini_recognizer.py:GeminiSpeechRecognizer.recognize.send_transcription genai_upload transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/bot/modes/discord_mode.py:DiscordMode._generate_response_with_images.send_openai_vision responses_commit transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/services/task_management/notifications.py:NotificationMixin.deliver_due_notifications.send httpx_client transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/tools/basic/grok_x_search.py:grok_x_search.send requests_call transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/tools/basic/weather_tools.py:_weather_request.send requests_call transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/tools/basic/web_search.py:openai_web_search_impl.run_search openai_client transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/tools/basic/web_search.py:openai_web_search_impl.run_search.send responses_commit transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/tools/external/utility_mcp/tools/weather.py:register._request.send requests_call transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/tools/external/web_search_mcp/tools/grok_x_search.py:register.grok_x_search.send requests_call transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/tools/external/web_search_mcp/tools/web_search.py:register.web_search openai_client transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/tools/external/web_search_mcp/tools/web_search.py:register.web_search.send responses_commit transport; inspect implementation and caller for endpoint, retry and redirect behavior",
+    "src/services/provider_usage_adapters.py:_claude Anthropic OAuth usage endpoint; sends only the Claude OAuth bearer token (no user payload), single attempt, redirects disabled",
+    "src/services/slack_dm_transport.py:SlackDMTransport._request Slack Web API for GPT dots DM; carries request text to chat.postMessage outside OutboundPrivacyGateway; 429 Retry-After retried only within the caller deadline, redirects not followed",
+    "src/services/slack_dm_transport.py:SlackDMTransport.upload_text Slack external upload URL for GPT dots request files; carries request text outside OutboundPrivacyGateway; single attempt, redirects not followed",
+    "src/services/slack_dm_transport.py:SlackDMTransport.download Slack private file download; host restricted to slack.com, single attempt, redirects disabled"
+  ]
+}

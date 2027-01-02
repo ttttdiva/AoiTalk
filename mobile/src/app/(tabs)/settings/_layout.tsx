@@ -30,7 +30,9 @@ export default function SettingsLayout() {
         }}
       />
       <Stack.Screen name="appearance" options={{ title: '表示・外観', headerShown: false }} />
+      <Stack.Screen name="provider-usage" options={{ title: "AI利用枠", header: ({ navigation }) => <SettingsNativeHeader title="AI利用枠" navigation={navigation} /> }} />
       <Stack.Screen name="ai-model" options={{ title: 'AIモデル', headerShown: false }} />
+      <Stack.Screen name="web-search" options={{ title: 'Web検索・取得', headerShown: false }} />
       <Stack.Screen
         name="custom-instructions"
         options={{
@@ -40,6 +42,7 @@ export default function SettingsLayout() {
           ),
         }}
       />
+      <Stack.Screen name="media-storage" options={{ title: "写真・動画の保存", header: ({ navigation }) => <SettingsNativeHeader title="写真・動画の保存" navigation={navigation} /> }} />
       <Stack.Screen
         name="docs-resync"
         options={{
@@ -68,8 +71,10 @@ export default function SettingsLayout() {
         }}
       />
       <Stack.Screen name="connection" options={{ title: 'Server / Network', headerShown: false }} />
+      <Stack.Screen name="server-power" options={{ title: 'PCサーバーの起動・停止', headerShown: false }} />
       <Stack.Screen name="remote-servers" options={{ title: '外部サーバー接続', headerShown: false }} />
       <Stack.Screen name="notifications" options={{ title: 'Task notifications / Calendar', headerShown: false }} />
+      <Stack.Screen name="shared-character" options={{ title: "共有キャラクター", headerShown: false }} />
       <Stack.Screen name="character" options={{ title: 'Characters', headerShown: false }} />
       <Stack.Screen name="memory" options={{ title: 'User Memory', headerShown: false }} />
       <Stack.Screen name="mcp" options={{ title: 'MCP & Agents', headerShown: false }} />

@@ -125,6 +125,24 @@ describe("PlatformAccountPanel", () => {
     expect(screen.queryByText(/safe-state-hash/i)).not.toBeInTheDocument();
   });
 
+  it("wraps a long account reference and keeps the full account name reachable in a narrow card", async () => {
+    const accountRef = "sns-v6:genki_2:youtube:https://www.youtube.com/channel/UCxxxxxxxxxxxxxxxxxxxxxxxx";
+    const displayName = "元気が2番！_very_long_account_display_name_without_spaces";
+    vi.mocked(mediaOperationsSetupApi.listPlatformAccounts).mockResolvedValue([
+      { ...account, platform: "youtube", account_ref: accountRef, current_revision: { ...account.current_revision, display_name: displayName } },
+    ] as never);
+    vi.mocked(mediaOperationsSetupApi.getPlatformCredential).mockResolvedValue(credential as never);
+
+    render(<PlatformAccountPanel characterId="character-1" />);
+
+    // jsdom has no layout, so pin the classes that stop the identifier from overflowing the overflow-hidden card.
+    const ref = await screen.findByText(`youtube · ${accountRef}`);
+    expect(ref).toHaveClass("break-all");
+    const name = screen.getByRole("heading", { name: displayName });
+    expect(name).toHaveClass("truncate");
+    expect(name).toHaveAttribute("title", displayName);
+  });
+
   it("shows an expired credential separately from a generic invalid credential", async () => {
     vi.mocked(mediaOperationsSetupApi.listPlatformAccounts).mockResolvedValue([account] as never);
     vi.mocked(mediaOperationsSetupApi.getPlatformCredential).mockResolvedValue({
@@ -239,7 +257,7 @@ describe("PlatformAccountPanel", () => {
   it("attaches a package to an existing PlatformAccount without exposing its contents", async () => {
     const user = userEvent.setup();
     vi.mocked(mediaOperationsSetupApi.listPlatformAccounts).mockResolvedValue([account] as never);
-    vi.mocked(mediaOperationsSetupApi.getPlatformCredential).mockRejectedValue({ status: 404 });
+    vi.mocked(mediaOperationsSetupApi.getPlatformCredential).mockResolvedValue(null);
     const onChanged = vi.fn();
     render(<PlatformAccountPanel characterId="character-1" onChanged={onChanged} />);
 

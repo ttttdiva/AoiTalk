@@ -1,0 +1,41 @@
+{
+  "rules": [
+    {
+      "rule_id": "hiapi:deepseek-v4.1-flash:2026-12-05",
+      "provider": "hiapi",
+      "canonical_model": "deepseek-v4.1-flash",
+      "aliases": [],
+      "pricing_kind": "flat_token",
+      "rates": {
+        "input": "0.44",
+        "cached_input": "0.014",
+        "output": "1.32",
+        "cache_write": "0.44"
+      },
+      "long_context": null,
+      "tool_rates": {},
+      "effective_from": "2026-12-05T00:00:00Z",
+      "effective_to": null,
+      "source": "https://hiapi.ai/en/pricing",
+      "catalog_version": "2026-12-05.1"
+    },
+    {
+      "rule_id": "hiapi:deepseek-v4-flash:2026-12-05",
+      "provider": "hiapi",
+      "canonical_model": "deepseek-v4-flash",
+      "aliases": [],
+      "pricing_kind": "flat_token",
+      "rates": {
+        "input": "0.14",
+        "cached_input": "0.035",
+        "output": "0.28"
+      },
+      "long_context": null,
+      "tool_rates": {},
+      "effective_from": "2026-12-05T00:00:00Z",
+      "effective_to": null,
+      "source": "https://hiapi.ai/en/pricing",
+      "catalog_version": "2026-12-05.1"
+    }
+  ]
+}

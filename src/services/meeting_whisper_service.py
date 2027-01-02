@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import subprocess
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -89,8 +90,10 @@ class MeetingWhisperService:
         module_loader: Callable[[str], Any] | None = None,
         subprocess_runner: Callable[..., Any] | None = None,
         which: Callable[[str], str | None] | None = None,
+        shared_resource_runtime: Any = None,
     ) -> None:
         self.config = config
+        self.shared_resource_runtime = shared_resource_runtime
         self.model_name = model_name or str(
             self._setting(
                 "AOITALK_MEETING_WHISPER_MODEL",
@@ -380,61 +383,69 @@ class MeetingWhisperService:
         requested_language: str | None = None,
         *,
         language: str | None = None,
+        resource_owner: str | None = None,
+        meeting_job_id: str | None = None,
+        meeting_task_id: str | None = None,
     ) -> MeetingTranscript:
         path = Path(audio_path)
         duration = await self.duration(path)
-        async with self._load_lock:
+        torch_module = self._load_module("torch")
+        resolved_device = self._resolve_device(torch_module)
+        if torch_module is None or resolved_device is None:
+            raise _stage_error("whisper.model_unavailable", "Whisper runtime is unavailable", stage="transcribing", retryable=True)
+        lang = requested_language if requested_language is not None else language
+
+        def run():
             if self._model is None:
                 whisper_module = self._load_module("whisper")
-                torch_module = self._load_module("torch")
-                resolved_device = self._resolve_device(torch_module)
-                if whisper_module is None or torch_module is None or resolved_device is None:
-                    raise _stage_error(
-                        "whisper.model_unavailable",
-                        "Whisper runtime is unavailable",
-                        stage="transcribing",
-                        retryable=True,
-                    )
-                # Re-check immediately before loading: whisper.load_model may
-                # otherwise download a missing artifact or silently substitute.
-                if not self.model_artifact_ready(whisper_module):
-                    raise _stage_error(
-                        "whisper.model_unavailable",
-                        f"configured Whisper model {self.model_name!r} is unavailable",
-                        stage="transcribing",
-                        retryable=True,
-                    )
+                if whisper_module is None or not self.model_artifact_ready(whisper_module):
+                    raise _stage_error("whisper.model_unavailable", f"configured Whisper model {self.model_name!r} is unavailable", stage="transcribing", retryable=True)
                 try:
-                    self._model = whisper_module.load_model(
-                        self.model_name,
-                        device=resolved_device,
-                        download_root=str(self.cache_dir),
-                    )
+                    self._model = whisper_module.load_model(self.model_name, device=resolved_device, download_root=str(self.cache_dir))
                 except Exception as exc:
-                    raise _stage_error(
-                        "whisper.model_unavailable",
-                        f"failed to load configured Whisper model {self.model_name!r}",
-                        stage="transcribing",
-                        retryable=True,
-                    ) from exc
-            model = self._model
-            resolved_device = self._resolve_device(self._load_module("torch")) or "cpu"
-        lang = requested_language if requested_language is not None else language
-        try:
-            result = await asyncio.to_thread(
-                model.transcribe,
-                str(path),
-                language=lang,
-                verbose=False,
-                fp16=(resolved_device == "cuda"),
-            )
-        except Exception as exc:
-            raise _stage_error(
-                "whisper.transcription_failed",
-                "Whisper transcription failed",
-                stage="transcribing",
-                retryable=True,
-            ) from exc
+                    raise _stage_error("whisper.model_unavailable", f"failed to load configured Whisper model {self.model_name!r}", stage="transcribing", retryable=True) from exc
+            try:
+                return self._model.transcribe(str(path), language=lang, verbose=False, fp16=resolved_device.startswith("cuda"))
+            except Exception as exc:
+                raise _stage_error("whisper.transcription_failed", "Whisper transcription failed", stage="transcribing", retryable=True) from exc
+
+        async def execute():
+            # Shield the actual thread, including load, until it has stopped even
+            # if the caller is cancelled repeatedly. The resource must remain held.
+            thread = asyncio.create_task(asyncio.to_thread(run))
+            cancelled = False
+            while not thread.done():
+                try:
+                    await asyncio.shield(thread)
+                except asyncio.CancelledError:
+                    cancelled = True
+            if cancelled:
+                try:
+                    thread.result()
+                except Exception:
+                    pass
+                raise asyncio.CancelledError
+            return thread.result()
+
+        async with self._load_lock:
+            runtime = self.shared_resource_runtime
+            if runtime is None:
+                result = await execute()
+            else:
+                resource_id = ("gpu:" + (resolved_device.split(":", 1)[1] if ":" in resolved_device else "0")) if resolved_device.startswith("cuda") else "cpu:local"
+                request_id = "meeting-whisper:" + uuid.uuid4().hex
+                owner = "user:" + str(resource_owner or "meeting-processing")
+                metadata = {"owner_user_id": str(resource_owner or "meeting-processing"), "user_id": str(resource_owner or "meeting-processing"), "operation_id": request_id, "span": "step", "task_label": "会議音声の文字起こし"}
+                if meeting_job_id is not None:
+                    metadata["meeting_job_id"] = str(meeting_job_id)
+                if meeting_task_id is not None:
+                    metadata["task_id"] = str(meeting_task_id)
+                async with runtime.section(request_id, owner, [{"resource_id": resource_id, "slots": 1}], metadata=metadata):
+                    try:
+                        result = await execute()
+                    finally:
+                        # execute() only exits once the thread actually ends.
+                        await asyncio.shield(runtime.service.release(request_id, owner, probe=lambda _: True))
         if isinstance(result, Mapping):
             text = str(result.get("text") or "")
             out_language = result.get("language")

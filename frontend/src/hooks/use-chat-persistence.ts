@@ -1,5 +1,7 @@
 "use client";
 
+import { parseServerTimestamp } from "@/lib/server-timestamp";
+
 import {
   useCallback,
   useEffect,
@@ -20,8 +22,9 @@ import type {
   ConversationSession,
 } from "@/lib/chat-api";
 import type { ChatGenerationEvent } from "@/lib/chat-generation-state";
-import type { chatTimelineReducer } from "@/lib/chat-state";
-import { isTransientChatMessage } from "@/lib/chat-state";
+import type { createTimelineStore } from "@/lib/chat-timeline";
+import { createResyncCoordinator } from "@/lib/chat-resync";
+import { refreshAgentRunOnTransition } from "@/hooks/use-agent-run";
 import {
   clearCachedMessages,
   deriveServerTime,
@@ -41,13 +44,7 @@ import {
 const LAST_SESSION_KEY = "aoitalk_last_session_id";
 const GENERATION_STATUS_RETRY_DELAY_MS = 250;
 const GENERATION_STATUS_MAX_ATTEMPTS = 3;
-const GENERATION_RECOVERY_POLL_INTERVAL_MS = 2_000;
 const SESSION_LOAD_RECOVERY_DELAY_MS = 2_000;
-const GENERATION_STATUS_TERMINAL_STATUSES = new Set([
-  "completed",
-  "cancelled",
-  "failed",
-]);
 
 export const CHAT_MESSAGE_PAGE_SIZE = 10;
 
@@ -77,7 +74,6 @@ const TRANSIENT_HISTORY_ERROR_STATUSES = new Set([
   504,
 ]);
 
-type ChatTimelineAction = Parameters<typeof chatTimelineReducer>[1];
 
 export type RefreshPersistedMessagesOptions = {
   /**
@@ -110,7 +106,6 @@ type RefreshIntent = {
   announcedMessageIds: string[];
   unscopedWebSocket: boolean;
   deferApply?: boolean;
-  existingMessageIds: Set<string>;
 };
 
 type QueuedRefresh = RefreshIntent & {
@@ -214,7 +209,7 @@ function latestPersistedMessages(
 ): ConversationMessage[] {
   const persisted = messages.filter(
     (message) =>
-      !isTransientChatMessage(message) && message.is_active_branch !== false,
+      message.is_active_branch !== false,
   );
   return persisted.slice(Math.max(0, persisted.length - CHAT_MESSAGE_PAGE_SIZE));
 }
@@ -259,12 +254,16 @@ type UseChatPersistenceArgs = {
   activeSessionId: string | null;
   activeSessionIdRef: RefObject<string | null>;
   sessionLoadAttempt: number;
-  messagesRef: RefObject<ConversationMessage[]>;
+  timelineStore: ReturnType<typeof createTimelineStore>;
   currentSession: ConversationSession | null;
   isConnected: boolean;
-  responsePollGenerationRef: RefObject<number>;
+  resumeReady: boolean;
+  lastEventAt: number | null;
+  resyncRevision: number;
+  completeResync: (revision: number) => void;
+  requestResync: () => void;
+  generationRunning: boolean;
   updateSidebarTitle: (sessionId: string, title: string) => void;
-  dispatchChatTimeline: Dispatch<ChatTimelineAction>;
   dispatchGeneration: Dispatch<ChatGenerationEvent>;
   upsertSession: (session: ConversationSession) => void;
   /** Bump the sidebar only after an assistant message is durably persisted. */
@@ -274,6 +273,11 @@ type UseChatPersistenceArgs = {
   >;
   setIsLoadingMessages: Dispatch<SetStateAction<boolean>>;
   setSessionLoadError: Dispatch<SetStateAction<string | null>>;
+  /**
+   * 会話タブの「最後に開いた会話」として覚えるか。会話タブ以外に埋め込んだ
+   * 会話（AoiDots のパネル）は false にし、会話タブの復元先を変えない。
+   */
+  rememberLastSession?: boolean;
 };
 
 /**
@@ -285,26 +289,43 @@ export function useChatPersistence({
   activeSessionId,
   activeSessionIdRef,
   sessionLoadAttempt,
-  messagesRef,
+  timelineStore,
   currentSession,
   isConnected,
-  responsePollGenerationRef,
+  resumeReady,
+  lastEventAt,
+  resyncRevision,
+  completeResync,
+  requestResync,
+  generationRunning,
   updateSidebarTitle,
-  dispatchChatTimeline,
   dispatchGeneration,
   upsertSession,
   bumpSession,
   setSteeringInstructions,
   setIsLoadingMessages,
   setSessionLoadError,
+  rememberLastSession = true,
 }: UseChatPersistenceArgs) {
+  // 埋め込み先ごとに固定の値。読み込み中の非同期処理からも同じ値を読む。
+  const rememberLastSessionRef = useRef(rememberLastSession);
   const statusRequestGenerationRef = useRef(0);
   const pendingRecoveryTimersRef = useRef(
     new Map<number, (active: boolean) => void>(),
   );
   const mountedRef = useRef(true);
   const currentSessionRef = useRef<ConversationSession | null>(currentSession);
-  currentSessionRef.current = currentSession;
+  useEffect(() => { currentSessionRef.current = currentSession; }, [currentSession]);
+  const clearDisplayedHistory = useCallback(() => {
+    const sessionId = activeSessionIdRef.current;
+    if (!sessionId) return;
+    timelineStore.dispatch({
+      type: "delete",
+      keys: timelineStore.getState().rows
+        .filter((row) => row.message.session_id === sessionId && row.confirmed)
+        .map((row) => row.key),
+    });
+  }, [activeSessionIdRef, timelineStore]);
   const loadKeyRef = useRef<string | null>(null);
   const loadGenerationRef = useRef(0);
   const refreshStatesRef = useRef(new Map<string, RefreshState>());
@@ -326,10 +347,6 @@ export function useChatPersistence({
     generation: number;
     inFlight: boolean;
   }>({ sessionId: null, generation: 0, inFlight: false });
-  const pendingReconnectRef = useRef<{
-    sessionId: string;
-    generation: number;
-  } | null>(null);
   const initialBodyRecoveryRef = useRef<{
     sessionId: string;
     generation: number;
@@ -362,16 +379,17 @@ export function useChatPersistence({
       {
         messages: ConversationMessage[];
         serverTime: string | null;
-        preserveMessageIds: string[];
+        cacheMessages: ConversationMessage[];
+        forceFull: boolean;
+        startedAtRevision: number;
       }
     >(),
   );
-  const connectionStateRef = useRef<{
-    sessionId: string | null;
-    isConnected: boolean;
-  } | null>(null);
-  const connectedSessionIdsRef = useRef(new Set<string>());
-  const skipNextConnectionRecoveryRef = useRef<string | null>(null);
+  const resyncCoordinator = useRef(createResyncCoordinator());
+  const fallbackBlockedRef = useRef(false);
+  const fallbackIntervalRef = useRef(15_000);
+  const [lastResyncAt, setLastResyncAt] = useState<number | null>(null);
+  const lastStatusErrorRef = useRef<unknown>(null);
   const touchMessagePageState = useCallback(() => {
     const sessionId = activeSessionIdRef.current;
     setMessagePageState(
@@ -384,6 +402,7 @@ export function useChatPersistence({
       sessionId: string,
       messages: ConversationMessage[],
       serverTime: string | null,
+      replace = false,
     ) => {
       const previous =
         cacheWriteQueuesRef.current.get(sessionId) ?? Promise.resolve();
@@ -391,7 +410,7 @@ export function useChatPersistence({
         .catch(() => undefined)
         .then(async () => {
           try {
-            const cached = await readCachedMessages(sessionId);
+            const cached = replace ? undefined : await readCachedMessages(sessionId);
             const cachedMessages = cached?.messages ?? [];
             const mergedMessages = mergePersistedById(cachedMessages, messages);
             await writeCachedMessages(
@@ -454,9 +473,6 @@ export function useChatPersistence({
   // mounted /chat route.  Do not clear the optimistic provisional row that
   // was appended before that effect; later null-session transitions still
   // clear the previous session normally.
-  const previousActiveSessionIdRef = useRef<string | null | undefined>(
-    undefined,
-  );
   // A response can be observed through both the websocket event and the
   // fallback REST poll. Keep one activity bump per durable assistant message
   // so duplicate notifications do not continually rewrite last_activity.
@@ -510,11 +526,11 @@ export function useChatPersistence({
       ) {
         return true;
       }
-      dispatchChatTimeline({ type: "clear" });
+      clearDisplayedHistory();
       setSessionLoadError(sessionLoadErrorMessage(error));
       return true;
     },
-    [activeSessionIdRef, dispatchChatTimeline, setSessionLoadError],
+    [activeSessionIdRef, clearDisplayedHistory, setSessionLoadError],
   );
 
   const isCurrentRefresh = useCallback(
@@ -533,6 +549,7 @@ export function useChatPersistence({
         // ブランチ切替後は inactive になった旧 active path を確実に除去し、
         // 新しい active path 全体を表示するため、full GET を行う。
         const getMessagesPage = chatApi.getMessages as unknown as GetMessagesPage;
+        const startedAtRevision = timelineStore.getState().revision;
         const data = await getMessagesPage(
           intent.sessionId,
           intent.since ?? undefined,
@@ -545,6 +562,7 @@ export function useChatPersistence({
             : undefined,
         );
         if (!isCurrentRefresh(intent)) return null;
+
 
         const pageState = messagePageStatesRef.current.get(intent.sessionId);
         if (intent.forceFull || intent.since === null) {
@@ -584,8 +602,8 @@ export function useChatPersistence({
               ...current,
               entries: [...entriesById.values()]
                 .sort((left, right) => {
-                  const leftTime = left.created_at ? Date.parse(left.created_at) : Number.POSITIVE_INFINITY;
-                  const rightTime = right.created_at ? Date.parse(right.created_at) : Number.POSITIVE_INFINITY;
+                  const leftTime = parseServerTimestamp(left.created_at) ?? Number.POSITIVE_INFINITY;
+                  const rightTime = parseServerTimestamp(right.created_at) ?? Number.POSITIVE_INFINITY;
                   return leftTime - rightTime || left.id.localeCompare(right.id);
                 })
                 .map((entry, index) => ({ ...entry, position: index + 1 })),
@@ -606,28 +624,13 @@ export function useChatPersistence({
         // since 指定時は既存の永続メッセージへ差分をマージ（id で重複排除）。
         // since なし（初回）は取得結果をそのまま採用する。
         const prevPersisted = intent.since
-          ? (intent.baseMessages ?? messagesRef.current).filter(
-              (message) =>
-                !isTransientChatMessage(message) &&
-                message.session_id === intent.sessionId,
+          ? (intent.baseMessages ?? timelineStore.getState().rows.filter((row) => row.confirmed).map((row) => row.message)).filter(
+              (message) => message.session_id === intent.sessionId,
             )
           : [];
         const mergedPersisted = intent.since
           ? mergePersistedById(prevPersisted, data.messages)
           : data.messages;
-
-        const concurrentMessageIds =
-          intent.forceFull || intent.since === null
-            ? messagesRef.current
-                .filter(
-                  (message) =>
-                    message.session_id === intent.sessionId &&
-                    !isTransientChatMessage(message) &&
-                    !intent.existingMessageIds.has(message.id) &&
-                    !data.messages.some((incoming) => incoming.id === message.id),
-                )
-                .map((message) => message.id)
-            : [];
 
         const nextServerTime =
           data.server_time ?? deriveServerTime(mergedPersisted);
@@ -642,23 +645,24 @@ export function useChatPersistence({
           deferredRefreshResultsRef.current.set(key, {
             messages: mergedPersisted,
             serverTime: nextServerTime,
-            preserveMessageIds: concurrentMessageIds,
+            cacheMessages: data.messages,
+            forceFull: intent.forceFull,
+            startedAtRevision,
           });
         } else {
-          dispatchChatTimeline({
-            type: "hydrate_persisted",
-            sessionId: intent.sessionId,
-            messages: mergedPersisted,
-            ...(concurrentMessageIds.length > 0
-              ? { preserveMessageIds: concurrentMessageIds }
-              : {}),
-          });
+          if (intent.forceFull) {
+            timelineStore.dispatch({
+              type: "branchSwitch", sessionId: intent.sessionId,
+              messages: data.messages, startedAtRevision,
+            });
+          } else {
+            timelineStore.dispatch({
+              type: "applyDelta", sessionId: intent.sessionId,
+              messages: data.messages,
+            });
+          }
           setLastServerTime(intent.sessionId, nextServerTime);
-          void writeMessagesToCachePreservingHistory(
-            intent.sessionId,
-            mergedPersisted,
-            nextServerTime,
-          );
+          void writeMessagesToCachePreservingHistory(intent.sessionId, data.messages, data.server_time ?? null, intent.forceFull);
         }
         return mergedPersisted;
       } catch (err) {
@@ -672,9 +676,8 @@ export function useChatPersistence({
     },
     [
       clearPermanentHistoryState,
-      dispatchChatTimeline,
       isCurrentRefresh,
-      messagesRef,
+      timelineStore,
       touchMessagePageState,
       writeMessagesToCachePreservingHistory,
     ],
@@ -719,6 +722,7 @@ export function useChatPersistence({
           activeSessionIdRef.current === queued.sessionId &&
           loadGenerationRef.current === queued.generation
         ) {
+          // eslint-disable-next-line react-hooks/immutability
           const nextPromise = startRefresh(stateKey, state, queued);
           nextPromise.then((nextMessages) => {
             for (const resolve of queued.waiters) resolve(nextMessages);
@@ -763,15 +767,6 @@ export function useChatPersistence({
           !options?.announcedMessageId &&
           !(options?.announcedMessageIds?.length),
         deferApply: options?.deferApply,
-        existingMessageIds: new Set(
-          messagesRef.current
-            .filter(
-              (message) =>
-                message.session_id === sessionId &&
-                !isTransientChatMessage(message),
-            )
-            .map((message) => message.id),
-        ),
       };
       if (forceFull) {
         const previousPageState = messagePageStatesRef.current.get(sessionId);
@@ -823,7 +818,7 @@ export function useChatPersistence({
 
       return startRefresh(stateKey, state, intent);
     },
-    [messagesRef, startRefresh, touchMessagePageState],
+    [startRefresh, touchMessagePageState],
   );
 
   const loadOlderMessages = useCallback(
@@ -869,8 +864,8 @@ export function useChatPersistence({
             hasMore: data.has_more === true && Boolean(data.next_cursor),
             loading: null,
           });
-          dispatchChatTimeline({
-            type: "prepend_persisted",
+          timelineStore.dispatch({
+            type: "applyOlderPage",
             sessionId,
             messages: data.messages,
           });
@@ -919,7 +914,7 @@ export function useChatPersistence({
     },
     [
       activeSessionIdRef,
-      dispatchChatTimeline,
+      timelineStore,
       refreshPersistedMessages,
       touchMessagePageState,
       writeMessagesToCachePreservingHistory,
@@ -1010,293 +1005,6 @@ export function useChatPersistence({
       return null;
     },
     [activeSessionIdRef, waitForRecoveryDelay],
-  );
-
-  const waitForPersistedAssistantResponse = useCallback(
-    async (
-      sessionId: string,
-      knownAssistantIds: Set<string>,
-      _titleSession?: ConversationSession | null,
-    ) => {
-      if (!mountedRef.current) return;
-      void _titleSession;
-      const generation = ++responsePollGenerationRef.current;
-      const loadGeneration = loadGenerationRef.current;
-      const statusGeneration = ++statusRequestGenerationRef.current;
-      const timeoutAt = Date.now() + 300_000;
-      let skipNextRecoveryDelay = false;
-      let terminalImmediateRetryUsed = false;
-
-      while (Date.now() < timeoutAt) {
-        if (!skipNextRecoveryDelay) {
-          const waited = await waitForRecoveryDelay(
-            GENERATION_RECOVERY_POLL_INTERVAL_MS,
-          );
-          if (!waited || responsePollGenerationRef.current !== generation) {
-            return;
-          }
-        } else {
-          skipNextRecoveryDelay = false;
-        }
-        const currentSessionId = activeSessionIdRef.current;
-        if (!mountedRef.current || currentSessionId !== sessionId) return;
-
-        const persistedMessages = await refreshPersistedMessages(sessionId);
-        if (
-          !mountedRef.current ||
-          responsePollGenerationRef.current !== generation ||
-          activeSessionIdRef.current !== sessionId
-        ) {
-          return;
-        }
-        if (persistedMessages === null) {
-          const error = getRefreshError(sessionId, loadGeneration);
-          if (error && isPermanentHistoryError(error)) return;
-        }
-
-        const newAssistantMessage = persistedMessages?.find(
-          (message) =>
-            message.role === "assistant" && !knownAssistantIds.has(message.id),
-        );
-        if (newAssistantMessage) {
-          knownAssistantIds.add(newAssistantMessage.id);
-          bumpSessionForAssistant(sessionId, newAssistantMessage.id);
-          const agentRunId =
-            typeof newAssistantMessage.metadata?.agent_run_id === "string"
-              ? newAssistantMessage.metadata.agent_run_id
-              : null;
-          dispatchGeneration({
-            type: "assistant_persisted",
-            sessionId,
-            agentRunId,
-            assistantMessageId: newAssistantMessage.id,
-            eventId: `poll:message:${sessionId}:${newAssistantMessage.id}`,
-          });
-        }
-
-        if (statusRequestGenerationRef.current !== statusGeneration) return;
-        let status: ConversationGenerationStatus | null = null;
-        try {
-          status = await requestGenerationStatusWithRetry(
-            sessionId,
-            statusGeneration,
-            1,
-          );
-        } catch (error) {
-          // statusが一時的に取得できなくても、次のpoll周期で再照会する。
-          if (!isTransientHistoryError(error)) return;
-          status = null;
-        }
-        if (
-          !mountedRef.current ||
-          responsePollGenerationRef.current !== generation ||
-          activeSessionIdRef.current !== sessionId
-        ) {
-          return;
-        }
-        if (!status) {
-          if (statusRequestGenerationRef.current !== statusGeneration) return;
-          continue;
-        }
-
-        dispatchGeneration({
-          type: "status_restored",
-          sessionId,
-          status,
-          eventId: `poll:recovery-status:${sessionId}:${status.status}:${status.updated_at ?? statusGeneration}`,
-        });
-
-        const normalizedStatus = status.status.toLowerCase();
-        if (
-          !status.running &&
-          GENERATION_STATUS_TERMINAL_STATUSES.has(normalizedStatus)
-        ) {
-          const terminalMessages = await refreshPersistedMessages(sessionId);
-          if (
-            !mountedRef.current ||
-            responsePollGenerationRef.current !== generation ||
-            activeSessionIdRef.current !== sessionId
-          ) {
-            return;
-          }
-          const terminalAssistantMessage = terminalMessages?.find(
-            (message) =>
-              message.role === "assistant" &&
-              !knownAssistantIds.has(message.id),
-          );
-          if (terminalAssistantMessage) {
-            knownAssistantIds.add(terminalAssistantMessage.id);
-            bumpSessionForAssistant(sessionId, terminalAssistantMessage.id);
-            const agentRunId =
-              typeof terminalAssistantMessage.metadata?.agent_run_id ===
-                "string"
-                ? terminalAssistantMessage.metadata.agent_run_id
-                : null;
-            dispatchGeneration({
-              type: "assistant_persisted",
-              sessionId,
-              agentRunId,
-              assistantMessageId: terminalAssistantMessage.id,
-              eventId: `poll:terminal-message:${sessionId}:${terminalAssistantMessage.id}`,
-            });
-          }
-          // A terminal status is authoritative for generation state, but the
-          // assistant row can still be committed a little later. Keep the
-          // bounded recovery loop alive until a successful body fetch arrives;
-          // the final fetch below remains the last chance after the timeout.
-          if (terminalMessages !== null) return;
-          const terminalError = getRefreshError(sessionId, loadGeneration);
-          if (
-            terminalError &&
-            !isTransientHistoryError(terminalError)
-          ) {
-            return;
-          }
-          // The status endpoint has already declared completion. If the
-          // terminal body read itself exhausted the API retry budget, make one
-          // immediate body retry before returning to the regular two-second
-          // cadence; this closes the short persistence race without polling
-          // rapidly for the remainder of the bounded recovery window.
-          if (!terminalImmediateRetryUsed) {
-            terminalImmediateRetryUsed = true;
-            skipNextRecoveryDelay = true;
-          }
-        }
-      }
-
-      const finalMessages = await refreshPersistedMessages(sessionId);
-      if (
-        !mountedRef.current ||
-        responsePollGenerationRef.current !== generation ||
-        activeSessionIdRef.current !== sessionId
-      ) {
-        return;
-      }
-      if (finalMessages === null) {
-        const error = getRefreshError(sessionId, loadGeneration);
-        if (error && isPermanentHistoryError(error)) return;
-      }
-      const finalAssistantMessage = finalMessages?.find(
-        (message) =>
-          message.role === "assistant" && !knownAssistantIds.has(message.id),
-      );
-      if (finalMessages && finalAssistantMessage) {
-        bumpSessionForAssistant(sessionId, finalAssistantMessage.id);
-        const agentRunId =
-          typeof finalAssistantMessage.metadata?.agent_run_id === "string"
-            ? finalAssistantMessage.metadata.agent_run_id
-            : null;
-        dispatchGeneration({
-          type: "assistant_persisted",
-          sessionId,
-          agentRunId,
-          assistantMessageId: finalAssistantMessage.id,
-          eventId: `poll:message:${sessionId}:${finalAssistantMessage.id}`,
-        });
-      }
-    },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [
-      dispatchGeneration,
-      refreshPersistedMessages,
-      bumpSessionForAssistant,
-      requestGenerationStatusWithRetry,
-      waitForRecoveryDelay,
-      getRefreshError,
-    ],
-  );
-
-  const waitForTerminalPersistedAssistantResponse = useCallback(
-    async (sessionId: string, knownAssistantIds: Set<string>) => {
-      if (!mountedRef.current) return;
-      const generation = ++responsePollGenerationRef.current;
-      const loadGeneration = loadGenerationRef.current;
-      const timeoutAt = Date.now() + 300_000;
-      let firstAttempt = true;
-
-      const applyAssistant = (messages: ConversationMessage[] | null) => {
-        const assistant = messages?.find(
-          (message) =>
-            message.role === "assistant" && !knownAssistantIds.has(message.id),
-        );
-        if (!assistant) return;
-        knownAssistantIds.add(assistant.id);
-        bumpSessionForAssistant(sessionId, assistant.id);
-        const agentRunId =
-          typeof assistant.metadata?.agent_run_id === "string"
-            ? assistant.metadata.agent_run_id
-            : null;
-        dispatchGeneration({
-          type: "assistant_persisted",
-          sessionId,
-          agentRunId,
-          assistantMessageId: assistant.id,
-          eventId: `poll:terminal-message:${sessionId}:${assistant.id}`,
-        });
-      };
-
-      while (Date.now() < timeoutAt) {
-        if (!firstAttempt) {
-          const waited = await waitForRecoveryDelay(
-            GENERATION_RECOVERY_POLL_INTERVAL_MS,
-          );
-          if (
-            !waited ||
-            responsePollGenerationRef.current !== generation ||
-            loadGenerationRef.current !== loadGeneration
-          ) {
-            return;
-          }
-        }
-        firstAttempt = false;
-        if (
-          !mountedRef.current ||
-          responsePollGenerationRef.current !== generation ||
-          loadGenerationRef.current !== loadGeneration ||
-          activeSessionIdRef.current !== sessionId
-        ) {
-          return;
-        }
-
-        const messages = await refreshPersistedMessages(sessionId);
-        if (
-          !mountedRef.current ||
-          responsePollGenerationRef.current !== generation ||
-          loadGenerationRef.current !== loadGeneration ||
-          activeSessionIdRef.current !== sessionId
-        ) {
-          return;
-        }
-        if (messages !== null) {
-          applyAssistant(messages);
-          return;
-        }
-        const error = getRefreshError(sessionId);
-        if (error && !isTransientHistoryError(error)) return;
-      }
-
-      // Keep one final body fetch after the bounded recovery window. A
-      // terminal status must never remove this last chance to observe the
-      // durable assistant row.
-      const finalMessages = await refreshPersistedMessages(sessionId);
-      if (
-        mountedRef.current &&
-        responsePollGenerationRef.current === generation &&
-        loadGenerationRef.current === loadGeneration &&
-        activeSessionIdRef.current === sessionId
-      ) {
-        applyAssistant(finalMessages);
-      }
-    },
-    [
-      activeSessionIdRef,
-      bumpSessionForAssistant,
-      dispatchGeneration,
-      getRefreshError,
-      refreshPersistedMessages,
-      responsePollGenerationRef,
-      waitForRecoveryDelay,
-    ],
   );
 
   const recoverInitialPersistedMessages = useCallback(
@@ -1460,7 +1168,7 @@ export function useChatPersistence({
               continue;
             }
             upsertSession(resumedSession.session);
-            safeLocalStorageSetItem(LAST_SESSION_KEY, sessionId);
+            if (rememberLastSessionRef.current) safeLocalStorageSetItem(LAST_SESSION_KEY, sessionId);
             setSessionLoadError(null);
             await refreshGenerationStatusRef.current(
               sessionId,
@@ -1476,7 +1184,7 @@ export function useChatPersistence({
                 if (isPermanentHistoryError(error)) {
                   await clearPermanentHistoryState(sessionId, generation, error);
                 } else {
-                  dispatchChatTimeline({ type: "clear" });
+                  clearDisplayedHistory();
                   setSessionLoadError(sessionLoadErrorMessage(error));
                 }
               }
@@ -1514,7 +1222,7 @@ export function useChatPersistence({
             if (isPermanentHistoryError(lastError)) {
               await clearPermanentHistoryState(sessionId, generation, lastError);
             } else {
-              dispatchChatTimeline({ type: "clear" });
+              clearDisplayedHistory();
               setSessionLoadError(sessionLoadErrorMessage(lastError));
             }
           }
@@ -1523,7 +1231,7 @@ export function useChatPersistence({
             if (isPermanentHistoryError(error)) {
               await clearPermanentHistoryState(sessionId, generation, error);
             } else {
-              dispatchChatTimeline({ type: "clear" });
+              clearDisplayedHistory();
               setSessionLoadError(sessionLoadErrorMessage(error));
             }
           }
@@ -1539,8 +1247,8 @@ export function useChatPersistence({
     },
     [
       activeSessionIdRef,
+      clearDisplayedHistory,
       clearPermanentHistoryState,
-      dispatchChatTimeline,
       getRefreshError,
       refreshPersistedMessages,
       setSessionLoadError,
@@ -1570,6 +1278,7 @@ export function useChatPersistence({
       }
       const loadGeneration = expectedLoadGeneration ?? loadGenerationRef.current;
       const statusGeneration = ++statusRequestGenerationRef.current;
+      lastStatusErrorRef.current = null;
       try {
         const status = await requestGenerationStatusWithRetry(
           sessionId,
@@ -1585,36 +1294,48 @@ export function useChatPersistence({
         ) {
           return null;
         }
+        for (const [runId, snapshot] of Object.entries(status.stream_snapshot ?? {})) {
+          timelineStore.dispatch({ type: "applyStreamSnapshot", sessionId, runId, snapshot, running: Boolean(status.running && status.agent_run_id === runId) });
+        }
+        if (status.running && status.agent_run_id && timelineStore.getState().finishedRuns?.[sessionId]?.includes(status.agent_run_id)) return status;
+        if (!status.running && status.agent_run_id && ["completed", "cancelled", "failed"].includes(status.status.toLowerCase())) {
+          timelineStore.dispatch({ type: "clearRun", sessionId, runId: status.agent_run_id });
+        }
         dispatchGeneration({
           type: "status_restored",
           sessionId,
           status,
           eventId: `poll:status:${sessionId}:${status.updated_at ?? statusGeneration}`,
         });
-        if (status.running && !options?.skipBodyRecovery) {
-          const knownAssistantIds = new Set(
-            knownMessages
-              .filter((message) => message.role === "assistant")
-              .map((message) => message.id),
-          );
-          void waitForPersistedAssistantResponse(
-            sessionId,
-            knownAssistantIds,
-            titleSession,
-          );
-        } else if (status.status !== "idle" && !options?.skipBodyRecovery) {
-          const knownAssistantIds = new Set(
-            knownMessages
-              .filter((message) => message.role === "assistant")
-              .map((message) => message.id),
-          );
-          void waitForTerminalPersistedAssistantResponse(
-            sessionId,
-            knownAssistantIds,
-          );
+        // The body read may have completed before the terminal response was
+        // committed. One immediate follow-up closes that race without a poll.
+        if (!status.running && ["completed", "cancelled", "failed"].includes(status.status.toLowerCase())) {
+          const terminalMessages = await refreshPersistedMessages(sessionId, { trigger: "terminal" });
+          if (terminalMessages === null) {
+            void (async () => {
+              const deadline = Date.now() + 300_000;
+              while (Date.now() < deadline && mountedRef.current &&
+                     activeSessionIdRef.current === sessionId && loadGenerationRef.current === loadGeneration) {
+                const error = getRefreshError(sessionId, loadGeneration);
+                if (error && !isTransientHistoryError(error)) return;
+                if (!await waitForRecoveryDelay(SESSION_LOAD_RECOVERY_DELAY_MS)) return;
+                const recovered = await refreshPersistedMessages(sessionId, { trigger: "terminal" });
+                if (recovered !== null) {
+                  const assistant = [...recovered].reverse().find((message) => message.role === "assistant");
+                  if (assistant) {
+                    bumpSessionForAssistant(sessionId, assistant.id);
+                    dispatchGeneration({ type: "assistant_persisted", sessionId, agentRunId: typeof assistant.metadata?.agent_run_id === "string" ? assistant.metadata.agent_run_id : null, assistantMessageId: assistant.id, eventId: `poll:terminal-message:${sessionId}:${assistant.id}` });
+                  }
+                  return;
+                }
+              }
+            })();
+            return null;
+          }
         }
         return status;
       } catch (err) {
+        lastStatusErrorRef.current = err;
         console.warn("生成状態の復元に失敗しました", err);
         if (
           mountedRef.current &&
@@ -1623,20 +1344,7 @@ export function useChatPersistence({
           activeSessionIdRef.current === sessionId
         ) {
           dispatchGeneration({ type: "hydration_failed", sessionId });
-          if (isTransientHistoryError(err)) {
-            const knownAssistantIds = new Set(
-              knownMessages
-                .filter((message) => message.role === "assistant")
-                .map((message) => message.id),
-            );
-            if (!options?.skipBodyRecovery) {
-              void waitForPersistedAssistantResponse(
-                sessionId,
-                knownAssistantIds,
-                titleSession,
-              );
-            }
-          }
+
         }
         return null;
       }
@@ -1646,11 +1354,9 @@ export function useChatPersistence({
       dispatchGeneration,
       refreshPersistedMessages,
       requestGenerationStatusWithRetry,
-      waitForPersistedAssistantResponse,
-      waitForTerminalPersistedAssistantResponse,
     ],
   );
-  refreshGenerationStatusRef.current = refreshGenerationStatus;
+  useEffect(() => { refreshGenerationStatusRef.current = refreshGenerationStatus; }, [refreshGenerationStatus]);
 
   // ─── セッション選択時にメッセージを取得 ───
   useEffect(() => {
@@ -1666,7 +1372,6 @@ export function useChatPersistence({
     // A new load generation owns all recovery delays. StrictMode replay uses
     // the same key and returns above, while A→B→A invalidates old timers here.
     cancelRecoveryTimers();
-    pendingReconnectRef.current = null;
     resumeApplyGateRef.current = {
       sessionId: activeSessionId,
       generation: loadGeneration,
@@ -1688,8 +1393,6 @@ export function useChatPersistence({
 
     // A→B→Aのような再選択でも、最初のA向け遅延responseを失効させる。
     statusRequestGenerationRef.current += 1;
-    const previousActiveSessionId = previousActiveSessionIdRef.current;
-    previousActiveSessionIdRef.current = activeSessionId;
     if (!activeSessionId) {
       messagePageStatesRef.current.clear();
       touchMessagePageState();
@@ -1698,9 +1401,6 @@ export function useChatPersistence({
         generation: loadGeneration,
         inFlight: false,
       };
-      if (previousActiveSessionId !== undefined) {
-        dispatchChatTimeline({ type: "clear" });
-      }
       dispatchGeneration({ type: "reset", sessionId: null });
       setIsLoadingMessages(false);
       setSessionLoadError(null);
@@ -1720,15 +1420,9 @@ export function useChatPersistence({
     dispatchGeneration({ type: "reset", sessionId: activeSessionId });
     setIsLoadingMessages(true);
     setSessionLoadError(null);
-    // 現在のセッションのtempメッセージのみ保持（別セッションのものはクリア）
-    dispatchChatTimeline({
-      type: "keep_transient_for_session",
-      sessionId: activeSessionId,
-    });
     setSteeringInstructions([]);
 
     (async () => {
-      let loadReadyForReconnect = false;
       // キャッシュ済みメッセージがあれば即描画（低帯域配慮）。
       // resume は履歴本文を含めず、続く messages GET で差分だけを取得する。
       let cachedMessages:
@@ -1741,8 +1435,8 @@ export function useChatPersistence({
           cachedMessages &&
           cachedMessages.messages.length > 0
         ) {
-          dispatchChatTimeline({
-            type: "hydrate_persisted",
+          timelineStore.dispatch({
+            type: "applyDelta",
             sessionId: activeSessionId,
             messages: latestPersistedMessages(cachedMessages.messages),
           });
@@ -1803,8 +1497,8 @@ export function useChatPersistence({
               bodyError,
             );
           } else {
-            dispatchChatTimeline({
-              type: "hydrate_persisted",
+            timelineStore.dispatch({
+              type: "applySnapshot",
               sessionId: activeSessionId,
               messages: [],
             });
@@ -1818,8 +1512,7 @@ export function useChatPersistence({
         if (!ownsLoad()) return;
 
         upsertSession(data.session);
-        loadReadyForReconnect = true;
-        safeLocalStorageSetItem(LAST_SESSION_KEY, activeSessionId);
+        if (rememberLastSessionRef.current) safeLocalStorageSetItem(LAST_SESSION_KEY, activeSessionId);
         const serverTime =
           deferredResult?.serverTime ??
           getRefreshServerTime(activeSessionId, loadGeneration);
@@ -1830,20 +1523,18 @@ export function useChatPersistence({
         // The initial owner defers application until resume succeeds. This
         // gate prevents a body response from revealing a session whose resume
         // request is still unauthorized or unavailable.
-        dispatchChatTimeline({
-          type: "hydrate_persisted",
-          sessionId: activeSessionId,
-          messages: messagesForDisplay,
-          ...(deferredResult?.preserveMessageIds?.length
-            ? { preserveMessageIds: deferredResult.preserveMessageIds }
-            : {}),
-        });
+        if (deferredResult) {
+          timelineStore.dispatch({
+            type: deferredResult.forceFull ? "branchSwitch" : "applySnapshot",
+            sessionId: activeSessionId,
+            messages: deferredResult.cacheMessages,
+            startedAtRevision: deferredResult.startedAtRevision,
+          });
+        }
         setLastServerTime(activeSessionId, nextServerTime);
-        void writeMessagesToCachePreservingHistory(
-          activeSessionId,
-          messagesForDisplay,
-          nextServerTime,
-        );
+        if (deferredResult) {
+          void writeMessagesToCachePreservingHistory(activeSessionId, deferredResult.cacheMessages, deferredResult.serverTime, deferredResult.forceFull);
+        }
         await refreshGenerationStatus(
           activeSessionId,
           messagesForDisplay,
@@ -1864,13 +1555,13 @@ export function useChatPersistence({
       } catch (err) {
         console.error("セッション再開失敗:", err);
         if (ownsLoad()) {
-          if (safeLocalStorageGetItem(LAST_SESSION_KEY) === activeSessionId) {
+          if (rememberLastSessionRef.current && safeLocalStorageGetItem(LAST_SESSION_KEY) === activeSessionId) {
             safeLocalStorageRemoveItem(LAST_SESSION_KEY);
           }
           setSessionLoadError(sessionLoadErrorMessage(err));
           if (isTransientHistoryError(err)) {
             if (!cachedMessages) {
-              dispatchChatTimeline({ type: "clear" });
+              clearDisplayedHistory();
             }
             void recoverInitialSessionAndMessages(
               activeSessionId,
@@ -1884,7 +1575,7 @@ export function useChatPersistence({
               err,
             );
           } else {
-            dispatchChatTimeline({ type: "clear" });
+            clearDisplayedHistory();
           }
         }
       } finally {
@@ -1894,27 +1585,6 @@ export function useChatPersistence({
             generation: loadGeneration,
             inFlight: false,
           };
-          const pendingReconnect = pendingReconnectRef.current;
-          if (
-            loadReadyForReconnect &&
-            pendingReconnect?.sessionId === activeSessionId &&
-            pendingReconnect.generation === loadGeneration
-          ) {
-            pendingReconnectRef.current = null;
-            const reconnectGeneration = loadGeneration;
-            void (async () => {
-              const refreshed = await refreshPersistedMessages(activeSessionId, {
-                trigger: "reconnect",
-              });
-              if (!ownsLoad()) return;
-              await refreshGenerationStatus(
-                activeSessionId,
-                refreshed ?? messagesRef.current,
-                currentSessionRef.current,
-                { expectedLoadGeneration: reconnectGeneration },
-              );
-            })();
-          }
           setIsLoadingMessages(false);
         }
       }
@@ -1938,71 +1608,96 @@ export function useChatPersistence({
       upsertSession,
   ]);
 
-  useEffect(() => {
-    const previousConnection = connectionStateRef.current;
-    connectionStateRef.current = { sessionId: activeSessionId, isConnected };
-    const sessionId = activeSessionIdRef.current ?? activeSessionId;
-    if (previousConnection?.sessionId !== sessionId) {
-      skipNextConnectionRecoveryRef.current = sessionId;
-    }
-    if (!sessionId || !isConnected) return;
-    const firstConnectionForSession = !connectedSessionIdsRef.current.has(
-      sessionId,
-    );
-    connectedSessionIdsRef.current.add(sessionId);
-    if (skipNextConnectionRecoveryRef.current === sessionId) {
-      skipNextConnectionRecoveryRef.current = null;
-      return;
-    }
-    // Initial hydration owns the first body GET. Reconnect recovery is only
-    // needed for a real false -> true transition of the same session.
-    if (
-      firstConnectionForSession ||
-      !previousConnection ||
-      previousConnection.sessionId !== sessionId ||
-      previousConnection.isConnected
-    ) {
-      return;
-    }
-    const initialLoad = initialLoadStateRef.current;
-    if (
-      initialLoad.inFlight &&
-      initialLoad.sessionId === sessionId &&
-      initialLoad.generation === loadGenerationRef.current
-    ) {
-      pendingReconnectRef.current = {
-        sessionId,
-        generation: loadGenerationRef.current,
-      };
-      return;
-    }
-    const reconnectGeneration = loadGenerationRef.current;
-    void (async () => {
-      const refreshed = await refreshPersistedMessages(sessionId, {
-        trigger: "reconnect",
-      });
-      if (
-        !mountedRef.current ||
-        activeSessionIdRef.current !== sessionId ||
-        loadGenerationRef.current !== reconnectGeneration
-      ) {
-        return;
+  // All recovery paths share one per-session request, including reset and
+  // the low-frequency fallback while the live stream is unavailable.
+  const resync = useCallback((sessionId: string): Promise<boolean> => {
+    const generation = loadGenerationRef.current;
+    return resyncCoordinator.current.run(sessionId, async () => {
+      try {
+        const [messages, status] = await Promise.all([
+          refreshPersistedMessages(sessionId, { trigger: "reconnect" }),
+          refreshGenerationStatus(sessionId, [], currentSessionRef.current, { expectedLoadGeneration: generation, skipBodyRecovery: true }),
+        ]);
+        if (!mountedRef.current || activeSessionIdRef.current !== sessionId || loadGenerationRef.current !== generation) return false;
+        if (status) {
+          const activeKey = timelineStore.getState().activeRuns[sessionId];
+          const activeId = activeKey ? (JSON.parse(activeKey) as string[])[1] : null;
+          if (!status.running && status.agent_run_id === activeId && messages?.some((message) => message.role === "assistant" && message.metadata?.agent_run_id === activeId)) {
+            timelineStore.dispatch({ type: "clearRun", sessionId });
+          }
+          if (status.agent_run_id) refreshAgentRunOnTransition(status.agent_run_id);
+        }
+        return status !== null && messages !== null;
+      } catch {
+        return false;
       }
-      await refreshGenerationStatus(
-        sessionId,
-        refreshed ?? messagesRef.current,
-        currentSessionRef.current,
-        { expectedLoadGeneration: reconnectGeneration },
-      );
-    })();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [
-    activeSessionId,
-    activeSessionIdRef,
-    isConnected,
-    refreshGenerationStatus,
-    refreshPersistedMessages,
-  ]);
+    });
+  }, [activeSessionIdRef, refreshGenerationStatus, refreshPersistedMessages, timelineStore]);
+
+  useEffect(() => {
+    fallbackBlockedRef.current = false;
+    fallbackIntervalRef.current = 15_000;
+  }, [activeSessionId, sessionLoadAttempt]);
+
+  useEffect(() => {
+    if (isConnected) { fallbackBlockedRef.current = false; fallbackIntervalRef.current = 15_000; }
+  }, [isConnected]);
+
+  useEffect(() => {
+    fallbackIntervalRef.current = 15_000;
+  }, [lastEventAt]);
+
+  useEffect(() => {
+    if (!activeSessionId || !resyncRevision) return;
+    const revision = resyncRevision;
+    let cancelled = false;
+    void resync(activeSessionId).then((ok) => {
+      if (cancelled) return;
+      const error = getRefreshError(activeSessionId, loadGenerationRef.current) ?? lastStatusErrorRef.current;
+      const status = error && typeof error === "object" && "status" in error ? (error as { status?: number }).status : undefined;
+      if (!ok && (status === 401 || status === 403 || status === 404)) fallbackBlockedRef.current = true;
+      setLastResyncAt(Date.now());
+      completeResync(revision);
+    });
+    return () => { cancelled = true; };
+  }, [activeSessionId, completeResync, getRefreshError, resync, resyncRevision]);
+
+  useEffect(() => {
+    if (!activeSessionId || !generationRunning || fallbackBlockedRef.current) return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout>;
+    const tick = () => {
+      if (cancelled) return;
+      if (!resyncCoordinator.current.isRunning(activeSessionId) && !fallbackBlockedRef.current) {
+        requestResync();
+        fallbackIntervalRef.current = isConnected && resumeReady ? Math.min(fallbackIntervalRef.current * 2, 60_000) : Math.min((fallbackIntervalRef.current === 15_000 ? 5_000 : fallbackIntervalRef.current) * 2, 30_000);
+      }
+      timer = setTimeout(tick, fallbackIntervalRef.current);
+    };
+    const delay = isConnected && resumeReady
+      ? Math.max(0, fallbackIntervalRef.current - (Date.now() - Math.max(lastEventAt ?? 0, lastResyncAt ?? 0, lastEventAt === null && lastResyncAt === null ? Date.now() : 0)))
+      : 5_000;
+    timer = setTimeout(tick, delay);
+    return () => { cancelled = true; clearTimeout(timer); };
+  }, [activeSessionId, generationRunning, isConnected, lastEventAt, lastResyncAt, resumeReady, requestResync]);
+
+  // 非表示のタブや切れたネットワークの間に届いた行（Job が差し込む質問・本人の介入・
+  // 最終成果など、生成を伴わないもの）を、表示に戻ったとき・オンラインに戻ったときに
+  // 取りこぼさない。生成中は run の状態も含めた再同期、それ以外は差分の再取得だけ行う。
+  useEffect(() => {
+    if (!activeSessionId) return;
+    const recover = () => {
+      if (document.visibilityState === "hidden") return;
+      if (generationRunning) requestResync();
+      else void refreshPersistedMessages(activeSessionId, { trigger: "reconnect" });
+    };
+    window.addEventListener("online", recover);
+    document.addEventListener("visibilitychange", recover);
+    return () => {
+      window.removeEventListener("online", recover);
+      document.removeEventListener("visibilitychange", recover);
+    };
+  }, [activeSessionId, generationRunning, refreshPersistedMessages, requestResync]);
 
   return {
     maybeGenerateLoadedSessionTitle,
@@ -2018,7 +1713,6 @@ export function useChatPersistence({
       messageHistoryIndexState.epoch === messagePageState?.epoch
         ? messageHistoryIndexState.entries
         : [],
-    waitForPersistedAssistantResponse,
     bumpSessionForAssistant,
   };
 }

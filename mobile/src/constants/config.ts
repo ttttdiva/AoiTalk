@@ -75,6 +75,10 @@ export const STORAGE_KEYS = {
   CHAT_LLM_CLIP_INGEST_PROVIDER: "aoitalk_chat_llm_clip_ingest_provider",
   CHAT_LLM_CLIP_INGEST_MODEL: "aoitalk_chat_llm_clip_ingest_model",
   CHAT_LLM_CLIP_INGEST_EFFORT: "aoitalk_chat_llm_clip_ingest_effort",
+  CHAT_LLM_CLIP_INGEST_STRONG_ENABLED: "aoitalk_chat_llm_clip_ingest_strong_enabled",
+  CHAT_LLM_CLIP_INGEST_STRONG_PROVIDER: "aoitalk_chat_llm_clip_ingest_strong_provider",
+  CHAT_LLM_CLIP_INGEST_STRONG_MODEL: "aoitalk_chat_llm_clip_ingest_strong_model",
+  CHAT_LLM_CLIP_INGEST_STRONG_EFFORT: "aoitalk_chat_llm_clip_ingest_strong_effort",
   // 新設定へ移行済みかどうかのフラグ。
   CHAT_LLM_SLOT_MIGRATED: "aoitalk_chat_llm_slot_migrated",
   // プロバイダー別のモデル一覧キャッシュ（AsyncStorage・モデルIDのみ。APIキーは保持しない）。

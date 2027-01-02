@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import uuid
 import wave
 
+from ...persona_slot import current as persona
 from ..core import tool
 from .knowledge_tools import (
     _run_async_in_thread,
@@ -221,10 +222,10 @@ def _read_args(hit: dict, scope: str, space_id: str) -> dict:
 def _scope_description(scope: str, project_name: str | None, character_name: str | None) -> str:
     project = f"プロジェクト「{project_name}」" if project_name else "プロジェクト未選択の個人範囲"
     if scope == 'current_context':
-        who = f"・キャラクター「{character_name}」" if character_name else ""
+        who = f"・{persona().noun}「{character_name}」" if character_name else ""
         return f"現在の会話の{project}{who}"
     if scope == 'project':
-        return f"{project}内の全キャラクター"
+        return f"{project}内の全{persona().noun}"
     if scope == 'space':
         return "指定Space内の閲覧可能な全プロジェクト"
     return "閲覧権限のある全プロジェクトと個人資料"
@@ -498,7 +499,7 @@ def media_search(
     そのままmedia_readへ渡して原本を確認してから回答する。media_readが成功して内容が依頼に該当しなければ
     「該当資料は見つからなかった」と正直に伝える。読込失敗・権限拒否・原本不在なら原本を確認できなかったことと
     理由を伝え、該当なしとは断定せず、候補snippetや無関係な結果だけを根拠にしない。
-    既定scope=current_contextは認可済みの現在会話のプロジェクト/キャラクターだけ（プロジェクト会話では自分の
+    既定scope=current_contextは認可済みの現在会話のプロジェクト/担当だけ（プロジェクト会話では自分の
     User Filesを含まない）。searched_scopeを確認し、個人のUser Filesや他プロジェクトの資料が必要なら
     scope='all_readable'での再検索を提案する（scope_note参照）。
     モデル向け結果は上位8件・snippet300字まで（total_count/truncated参照）。
@@ -507,7 +508,7 @@ def media_search(
     attachment_indices未指定は保存済み添付の全件。選択indexはchat_search_sourcesで確認。
     UUID/pathを推測せず、既存source参照はsourcesへ順序付きで渡す。
     combinedは手がかりの統合であり論理ANDではない。separateは個別に検索する。
-    projectは現在プロジェクト内の合法な全キャラクター、space/all_readableは各範囲の合法な全partition。
+    projectは現在プロジェクト内の合法な全担当、space/all_readableは各範囲の合法な全partition。
     query_sourcesの処理範囲/状態とlane_status/complete/warningsを確認して回答する。
     未検索・部分検索・失敗を0件成功と説明しない。
 

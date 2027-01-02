@@ -1,0 +1,87 @@
+.page {
+  container-type:inline-size;
+  overflow:auto;
+  overscroll-behavior:contain;
+  font-size:14px;
+  line-height:1.55;
+  overflow-wrap:anywhere;
+  scrollbar-gutter:stable;
+}
+.start,.columns {
+  width:100%;
+  max-width:1328px;
+  padding-inline:28px;
+  margin-inline:auto;
+}
+.start { position:sticky; top:0; z-index:1; background:var(--background); padding-block:16px 8px; }
+.columns {
+  display:grid;
+  grid-template-columns:minmax(0,1.65fr) minmax(320px,1fr);
+  gap:32px;
+  padding-block:8px 48px;
+}
+.columns > div { min-width:0; }
+.columns section + section { margin-top:26px; }
+.columns header,.actions,.title,.reply,.activity,.reference {
+  display:flex;
+  align-items:center;
+  gap:8px;
+}
+.columns header { flex-wrap:wrap; padding-bottom:8px; }
+.columns h2 { font-size:16px; line-height:32px; margin:0; padding-bottom:8px; }
+.columns header .quiet { margin-left:auto; }
+.item[data-answered=true] strong { color:var(--muted-foreground); font-weight:400; }
+.columns header h2 { padding:0; }
+.columns p { margin:3px 0; }
+.columns strong { font-size:14px; font-weight:650; }
+.columns section button,.link { min-height:34px; max-width:100%; white-space:normal; font-size:13px; }
+.columns section :is(button,input,span,div) { min-width:0; }
+.columns [role=alert], .failure { color:var(--destructive); }
+.columns .quiet { color:var(--primary); padding-inline:4px; }
+.columns .empty,.sub,.summary,.line > :first-child:not(:only-child),.quote { color:var(--muted-foreground); font-size:12px; }
+.columns .summary,.columns .item > .sub { font-size:13px; }
+.columns .empty { margin:0; padding-block:8px; }
+.title { justify-content:space-between; align-items:baseline; }
+.columns .title .quiet { flex:none; font-size:12px; margin-block:-6px; }
+.reply { flex-basis:100%; }
+.confirm { width:100%; text-align:left; justify-content:flex-start; border-radius:0; padding:12px 0; border-top:var(--shell-divider); }
+.confirm div { display:grid; gap:4px; }
+.confirm span { color:var(--muted-foreground); font-size:12px; }
+.item,.entry,.empty,.line { border-top:var(--shell-divider); }
+.item { padding-block:14px; }
+.item:last-child,.entry:last-child { border-bottom:var(--shell-divider); }
+.actions { flex-wrap:wrap; margin-top:9px; }
+.reply input { flex:1; font-size:13px; padding:6px 10px; min-height:34px; max-width:100%; }
+.actions:empty { display:none; }
+.sub { text-wrap:pretty; }
+.link { display:inline-flex; align-items:center; border-radius:var(--radius); padding:6px 10px; color:var(--primary-foreground); background:var(--primary); text-decoration:none; }
+.reference { margin-block:6px; }
+.reference img { width:88px; max-height:72px; object-fit:contain; }
+.quote,.summary { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; }
+.activity > button + button { flex:none; }
+.line { display:grid; grid-template-columns: minmax(44px,max-content) minmax(0,1fr); gap:12px; align-items:baseline; padding:10px 0; }
+.line > :only-child { grid-column:1/-1; }
+.entry .line { border-top:0; }
+.line > :first-child:not(:only-child) { max-width:9em; font-variant-numeric:tabular-nums; font-size:12px; }
+.detail { padding:8px 0 14px; font-size:13px; }
+.detail dl { display:grid; grid-template-columns:auto 1fr; gap:4px 12px; margin:8px 0; }
+.detail dt { color:var(--muted-foreground); }
+.detail dd { margin:0; white-space:pre-wrap; }
+@container (width < 840px) {
+  .columns { grid-template-columns:minmax(0,1fr); padding:8px 16px 32px; gap:20px; }
+  .start { padding:12px 16px 4px; }
+  .columns section + section { margin-top:20px; }
+  .columns section button,.link,.actions input { min-height:40px; }
+  .columns .title .quiet { margin-block:-8px; }
+}
+
+.columns .job {
+  display:flex; width:100%; min-height:44px; gap:12px; padding:8px 16px;
+  justify-content:flex-start; text-align:left; border-radius:0;
+}
+.columns .job:is(:hover,:focus-visible) { background:var(--shell-selected); }
+.columns .job > * { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.columns .job strong { font-weight:500; flex:none; max-width:48%; }
+.columns .job strong:only-child { max-width:100%; }
+.job span { color:var(--muted-foreground); }
+@media(pointer:coarse) { .columns .job { min-height:56px; } }

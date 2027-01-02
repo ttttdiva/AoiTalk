@@ -12,53 +12,17 @@ import threading
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional
+from uuid import UUID
 
-from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
-from fastapi.responses import JSONResponse
+from src.api.operations import Depends, Application
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import JSONResponse
 
-from ..router_helpers import cookie_auth_dependency
-
-# Import document converter (server.py と同じフォールバック付き)
-try:
-    from ...tools.documents.office_reader import (
-        convert_office_bytes_to_markdown,
-        is_supported as is_office_file_supported,
-        SUPPORTED_EXTENSIONS as OFFICE_SUPPORTED_EXTENSIONS,
-    )
-
-    OFFICE_READER_AVAILABLE = True
-except ImportError:
-    OFFICE_READER_AVAILABLE = False
-    convert_office_bytes_to_markdown = None
-    is_office_file_supported = None
-    OFFICE_SUPPORTED_EXTENSIONS = set()
-
-# Import storage context service (server.py と同じフォールバック付き)
-try:
-    from ...tools.file_explorer.storage_context import (
-        StorageContextType,
-        get_context_root,
-        ensure_user_storage,
-        get_available_contexts_for_user,
-        calculate_storage_usage,
-    )
-
-    STORAGE_CONTEXT_AVAILABLE = True
-except ImportError:
-    STORAGE_CONTEXT_AVAILABLE = False
-    StorageContextType = None
-    get_context_root = None
-    ensure_user_storage = None
-    get_available_contexts_for_user = None
-    calculate_storage_usage = None
-
-# Project routes 利用可否 (storage contexts でのプロジェクト一覧取得に使用)
-try:
-    from ..project_routes import create_project_router  # noqa: F401
-
-    PROJECT_ROUTES_AVAILABLE = True
-except ImportError:
-    PROJECT_ROUTES_AVAILABLE = False
+from ...services.document_workflow import DEFAULT_MAX_TEXT_CHARS
+from ...services.upload_staging import workspace_upload_directory
+from ..router_helpers import await_task_completion_before_cancellation, cookie_auth_dependency
+from ..uploads import upload_source
 
 if TYPE_CHECKING:
     from ..server import WebChatServer
@@ -66,10 +30,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-# Keep this endpoint bounded even when the multipart parser has already
-# accepted a large request.  ``+1`` is intentional: it lets us distinguish an
-# exactly-at-limit upload from an oversized one without an unbounded read.
-DOCUMENT_UPLOAD_MAX_BYTES = 50 * 1024 * 1024
 OFFICE_CONVERSION_MAX_WORKERS = 2
 OFFICE_CONVERSION_TIMEOUT_SECONDS = 20.0
 OFFICE_CONVERSION_JOIN_TIMEOUT_SECONDS = 1.0
@@ -154,10 +114,6 @@ def _office_conversion_child(
     """Spawn target: convert one closed input file and publish a safe result."""
 
     try:
-        input_file = Path(input_path)
-        if input_file.stat().st_size > DOCUMENT_UPLOAD_MAX_BYTES:
-            raise ValueError("upload too large")
-        content = input_file.read_bytes()
         # Parser libraries are third-party code; keep child diagnostics from
         # inheriting the server's stdout/stderr and growing unbounded logs.
         with open(os.devnull, "w", encoding="utf-8") as sink:
@@ -168,11 +124,19 @@ def _office_conversion_child(
                 # This route already owns a bounded multiprocessing child.
                 # Call the in-process worker implementation here so the
                 # route timeout cannot leave a nested converter orphan alive.
-                from ...tools.documents.office_reader import (
-                    _convert_office_in_process,
-                )
+                # Load only the document package, as in xlsx_stream_worker.
+                # Importing src.tools also starts unrelated AI integrations.
+                import importlib
+                import sys
+                import types
 
-                result = _convert_office_in_process(content, filename)
+                package = types.ModuleType("_aoitalk_preview")
+                package.__path__ = [str(Path(__file__).resolve().parents[2] / "tools" / "documents")]
+                sys.modules[package.__name__] = package
+                reader = importlib.import_module("_aoitalk_preview.office_reader")
+                result = reader._convert_office_in_process(
+                    Path(input_path), filename, max_chars=DEFAULT_MAX_TEXT_CHARS,
+                )
     except BaseException:
         result = {"success": False, "error": "ファイル変換に失敗しました"}
     _write_office_child_result(result_path, result)
@@ -332,7 +296,7 @@ def _read_office_child_result(result_path: Path) -> dict[str, object]:
     return normalized
 
 
-async def _convert_office_with_limits(content: bytes, filename: str):
+async def _convert_office_with_limits(input_path: Path, filename: str):
     """Run one Office conversion in a killable subprocess with hard bounds."""
 
     if not _OFFICE_CONVERSION_SLOTS.acquire(blocking=False):
@@ -341,20 +305,12 @@ async def _convert_office_with_limits(content: bytes, filename: str):
     process_started = False
     process_cleaned = False
     bootstrap_detached = False
-    input_write_task: asyncio.Task[None] | None = None
     bootstrap: _OfficeBootstrap | None = None
     temporary_directory: str | None = None
     deadline = time.monotonic() + OFFICE_CONVERSION_TIMEOUT_SECONDS
     try:
-        if len(content) > DOCUMENT_UPLOAD_MAX_BYTES:
-            raise OfficeConversionError
         temporary_directory = tempfile.mkdtemp(prefix="office-convert-")
-        input_path = Path(temporary_directory) / "input.bin"
         result_path = Path(temporary_directory) / "result.json"
-        input_write_task = asyncio.create_task(
-            asyncio.to_thread(input_path.write_bytes, content)
-        )
-        await asyncio.shield(input_write_task)
         process = _OFFICE_PROCESS_CONTEXT.Process(
             target=_OFFICE_CONVERSION_TARGET,
             args=(str(input_path), str(result_path), filename),
@@ -392,8 +348,6 @@ async def _convert_office_with_limits(content: bytes, filename: str):
         if bootstrap is not None and not process_started:
             process_started = bootstrap.abandon()
             bootstrap_detached = not process_started
-        if input_write_task is not None and not input_write_task.done():
-            await asyncio.shield(input_write_task)
         raise
     except OfficeConversionTimeoutError:
         raise
@@ -404,11 +358,6 @@ async def _convert_office_with_limits(content: bytes, filename: str):
     except (OSError, RuntimeError, ValueError) as exc:
         raise OfficeConversionError from exc
     finally:
-        if input_write_task is not None and not input_write_task.done():
-            try:
-                await asyncio.shield(input_write_task)
-            except (OSError, RuntimeError):
-                pass
         if bootstrap is not None and not process_started and not bootstrap.done.is_set():
             # Ownership stays with the bounded daemon bootstrap.  A late
             # successful start is killed there before its slot/temp are freed.
@@ -445,8 +394,61 @@ async def _convert_office_with_limits(content: bytes, filename: str):
             )
 
 
-def register_document_storage_routes(app: FastAPI, server: "WebChatServer") -> None:
+def _read_text_preview(path: Path) -> str:
+    # TextIOWrapper decodes incrementally, even if a character spans two buffers.
+    for encoding in ("utf-8", "shift_jis"):
+        try:
+            with path.open(encoding=encoding, newline="") as stream:
+                return stream.read(DEFAULT_MAX_TEXT_CHARS)
+        except UnicodeDecodeError:
+            continue
+    with path.open(encoding="utf-8", errors="replace", newline="") as stream:
+        return stream.read(DEFAULT_MAX_TEXT_CHARS)
+
+
+def register_document_storage_routes(app: Application, server: "WebChatServer") -> None:
     """documents/upload / storage contexts / storage usage ルートを登録する"""
+    # A spawned converter does not need the app's tool and storage registries.
+    # Import document converter (server.py と同じフォールバック付き)
+    try:
+        from ...tools.documents.office_reader import (
+            is_supported as is_office_file_supported,
+            SUPPORTED_EXTENSIONS as OFFICE_SUPPORTED_EXTENSIONS,
+        )
+
+        OFFICE_READER_AVAILABLE = True
+    except ImportError:
+        OFFICE_READER_AVAILABLE = False
+        is_office_file_supported = None
+        OFFICE_SUPPORTED_EXTENSIONS = set()
+
+    # Import storage context service (server.py と同じフォールバック付き)
+    try:
+        from ...tools.file_explorer.storage_context import (
+            StorageContextType,
+            get_context_root,
+            ensure_user_storage,
+            get_available_contexts_for_user,
+            calculate_storage_usage,
+        )
+
+        STORAGE_CONTEXT_AVAILABLE = True
+    except ImportError:
+        STORAGE_CONTEXT_AVAILABLE = False
+        StorageContextType = None
+        get_context_root = None
+        ensure_user_storage = None
+        get_available_contexts_for_user = None
+        calculate_storage_usage = None
+
+    # Project routes 利用可否 (storage contexts でのプロジェクト一覧取得に使用)
+    try:
+        from ..project_routes import create_project_router  # noqa: F401
+
+        PROJECT_ROUTES_AVAILABLE = True
+    except ImportError:
+        PROJECT_ROUTES_AVAILABLE = False
+
     require_auth = cookie_auth_dependency(server._enforce_cookie_auth)
     from .storage_root_routes import register_storage_root_routes
 
@@ -516,95 +518,56 @@ def register_document_storage_routes(app: FastAPI, server: "WebChatServer") -> N
 
     @app.post("/api/documents/upload")
     async def upload_document(
-        file: UploadFile = File(...), _: None = Depends(require_auth)
+        request: Request, _: None = Depends(require_auth)
     ):
-        """Upload and convert document to text/markdown"""
-        filename = file.filename or "unnamed_file"
+        """Upload a document and return its text preview and original byte size."""
+        info = await server._get_user_info_from_request(request)
+        if not info or not info.get("id"):
+            raise HTTPException(401, "Not authenticated")
+        owner = UUID(str(info["id"]))
+        directory = workspace_upload_directory(server._resolve_workspace_root())
 
         try:
-            # Read file content
-            file_bytes = await file.read(DOCUMENT_UPLOAD_MAX_BYTES + 1)
-            if len(file_bytes) > DOCUMENT_UPLOAD_MAX_BYTES:
-                raise HTTPException(
-                    status_code=413,
-                    detail="ファイルサイズは 50 MB までです",
-                )
-
-            # Check if it's a plain text file
-            if is_text_file(filename):
-                # Decode text file directly
-                try:
-                    content = file_bytes.decode("utf-8")
-                except UnicodeDecodeError:
-                    # Try other encodings
-                    try:
-                        content = file_bytes.decode("shift_jis")
-                    except UnicodeDecodeError:
-                        content = file_bytes.decode("utf-8", errors="replace")
-
-                logger.info(f"Text file read: {filename} ({len(file_bytes)} bytes)")
+            async with upload_source(request, owner, directory=directory) as source:
+                filename = source.name
+                if is_text_file(filename):
+                    content = await await_task_completion_before_cancellation(
+                        asyncio.to_thread(_read_text_preview, source.path)
+                    )
+                elif OFFICE_READER_AVAILABLE and is_office_file_supported(filename):
+                    result = await _convert_office_with_limits(source.path, filename)
+                    if not result.get("success"):
+                        raise HTTPException(status_code=400, detail="ファイル変換に失敗しました")
+                    content = result["content"]
+                else:
+                    supported = set(TEXT_FILE_EXTENSIONS)
+                    if OFFICE_READER_AVAILABLE:
+                        supported.update(OFFICE_SUPPORTED_EXTENSIONS)
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"対応していないファイル形式です。対応形式: {', '.join(sorted(supported))}",
+                    )
 
                 return JSONResponse(
                     {
                         "success": True,
                         "filename": filename,
                         "content": content,
-                        "size_bytes": len(file_bytes),
+                        "size_bytes": source.size,
                     }
                 )
-
-            # Check if it's an Office file
-            if OFFICE_READER_AVAILABLE and is_office_file_supported(filename):
-                # Office conversion invokes parser libraries that may perform
-                # blocking CPU/file work.  Keep it in a bounded pool and fail
-                # fast when all workers are occupied.
-                try:
-                    result = await _convert_office_with_limits(
-                        file_bytes,
-                        filename,
-                    )
-                except OfficeConversionBusyError as exc:
-                    raise HTTPException(
-                        status_code=429,
-                        detail="ファイル変換が混雑しています。しばらくしてから再試行してください",
-                    ) from exc
-                except OfficeConversionTimeoutError as exc:
-                    raise HTTPException(
-                        status_code=504,
-                        detail="ファイル変換がタイムアウトしました",
-                    ) from exc
-                except OfficeConversionError as exc:
-                    raise HTTPException(
-                        status_code=500,
-                        detail="ファイル変換に失敗しました",
-                    ) from exc
-
-                if not result.get("success"):
-                    raise HTTPException(status_code=400, detail="ファイル変換に失敗しました")
-
-                logger.info(
-                    f"Document converted: {filename} ({len(file_bytes)} bytes)"
-                )
-
-                return JSONResponse(
-                    {
-                        "success": True,
-                        "filename": filename,
-                        "content": result.get("content", ""),
-                        "size_bytes": len(file_bytes),
-                    }
-                )
-
-            # Unsupported file type
-            all_supported = list(TEXT_FILE_EXTENSIONS)
-            if OFFICE_READER_AVAILABLE:
-                all_supported.extend(OFFICE_SUPPORTED_EXTENSIONS)
-            supported_list = ", ".join(sorted(all_supported))
+        except OfficeConversionBusyError as exc:
             raise HTTPException(
-                status_code=400,
-                detail=f"対応していないファイル形式です。対応形式: {supported_list}",
-            )
-
+                status_code=429,
+                detail="ファイル変換が混雑しています。しばらくしてから再試行してください",
+            ) from exc
+        except OfficeConversionTimeoutError as exc:
+            raise HTTPException(
+                status_code=504,
+                detail="ファイル変換がタイムアウトしました",
+            ) from exc
+        except OfficeConversionError as exc:
+            raise HTTPException(status_code=500, detail="ファイル変換に失敗しました") from exc
         except HTTPException:
             raise
         except Exception:
@@ -631,8 +594,6 @@ def register_document_storage_routes(app: FastAPI, server: "WebChatServer") -> N
             raise HTTPException(status_code=401, detail="Not authenticated")
 
         try:
-            from uuid import UUID
-
             user_id = UUID(user_info["id"])
 
             # Check if user is admin
@@ -686,8 +647,6 @@ def register_document_storage_routes(app: FastAPI, server: "WebChatServer") -> N
             raise HTTPException(status_code=401, detail="Not authenticated")
 
         try:
-            from uuid import UUID
-
             user_id = UUID(user_info["id"])
 
             ctx_type = StorageContextType(context_type)

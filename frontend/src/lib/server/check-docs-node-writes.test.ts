@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { mkdtempSync, realpathSync } from "node:fs";
+import { existsSync, mkdtempSync, realpathSync } from "node:fs";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -12,7 +12,11 @@ function createScratchRoot(repoRoot: string, tempRoot: string, prefix: string) {
   };
   const repo = path.resolve(repoRoot);
   const temp = path.resolve(tempRoot);
-  if (isInside(repo, temp) || isInside(realpathSync(repo), realpathSync(temp))) {
+  const owned = path.join(repo, ".runtime", "agent-job", "tmp");
+  const realTemp = realpathSync(temp);
+  const inOwned = existsSync(owned) && isInside(owned, temp)
+    && isInside(realpathSync(repo), realpathSync(owned)) && isInside(realpathSync(owned), realTemp);
+  if (!inOwned && (isInside(repo, temp) || isInside(realpathSync(repo), realTemp))) {
     throw new Error("Temporary directory must be outside the repository");
   }
   return mkdtempSync(path.join(temp, prefix));

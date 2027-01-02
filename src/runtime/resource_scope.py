@@ -181,7 +181,9 @@ class AsyncResourceScope:
         )
 
     async def _cleanup_task(self, task: asyncio.Task[Any]) -> None:
-        if not task.done():
+        started = asyncio.get_running_loop().time()
+        if not task.done() and not task.cancelling():
+            logger.info("Resource scope %r stopping task %s", self.name, task.get_name())
             task.cancel()
 
         try:
@@ -194,6 +196,9 @@ class AsyncResourceScope:
             # reports it first; this path covers a close racing task
             # completion before that callback is scheduled.
             self._report_task_failure(task, exception)
+        finally:
+            logger.info("Resource scope %r stopped task %s elapsed=%.3fs",
+                        self.name, task.get_name(), asyncio.get_running_loop().time() - started)
 
     async def _run_close(
         self,

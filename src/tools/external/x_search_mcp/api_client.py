@@ -471,13 +471,53 @@ def extract_text_from_response(payload: dict) -> str:
     return json.dumps(payload, ensure_ascii=False)
 
 
+def append_x_citations(text, payload):
+    """Include post URLs supplied in Responses annotations/citations."""
+    import re
+    pattern = re.compile(r"https?://(?:www\.|mobile\.)?(?:x\.com|twitter\.com)/[A-Za-z0-9_]+/status/\d+", re.I)
+    urls = []
+    def visit(value):
+        if isinstance(value, str):
+            for url in pattern.findall(value):
+                if url not in urls and url not in text:
+                    urls.append(url)
+        elif isinstance(value, dict):
+            for child in value.values():
+                visit(child)
+        elif isinstance(value, list):
+            for child in value:
+                visit(child)
+    visit(payload)
+    return text + ("\n\n出典:\n" + "\n".join(urls) if urls else "")
+
+
+XAI_DEFAULT_API_BASE = "https://api.x.ai/v1"
+XAI_DEFAULT_MODEL_NAME = "grok-4.3"
+
+def build_x_search_tool(allowed_handles=None, excluded_handles=None, from_date=None,
+                        to_date=None, enable_image_understanding=False,
+                        enable_video_understanding=False):
+    """Construct the documented Responses API tool definition."""
+    if allowed_handles and excluded_handles:
+        raise ValueError("allowed and excluded handles cannot be combined")
+    tool = {"type": "x_search"}
+    for key, value in (("allowed_x_handles", allowed_handles),
+                       ("excluded_x_handles", excluded_handles),
+                       ("from_date", from_date), ("to_date", to_date),
+                       ("enable_image_understanding", enable_image_understanding),
+                       ("enable_video_understanding", enable_video_understanding)):
+        if value:
+            tool[key] = value
+    return tool
+
+
 class XSearchAPIClient:
     """xAI Grok API を使用した X 検索クライアント"""
 
     def __init__(self) -> None:
         self.api_key: str = os.getenv("XAI_API_KEY") or os.getenv("GROK_API_KEY", "")
-        self.api_base: str = os.getenv("XAI_API_BASE", "https://api.x.ai/v1")
-        self.model: str = os.getenv("XAI_GROK_MODEL", "grok-4-0709")
+        self.api_base: str = os.getenv("XAI_API_BASE", XAI_DEFAULT_API_BASE)
+        self.model: str = os.getenv("XAI_GROK_MODEL", XAI_DEFAULT_MODEL_NAME)
         self._client: Optional[httpx.AsyncClient] = None
         self._config: Any = None
         # Keep strong references so object-id reuse cannot turn a later
@@ -564,26 +604,10 @@ class XSearchAPIClient:
         if not self.api_key:
             return "XAI_API_KEY (またはGROK_API_KEY) が設定されていません。"
 
-        tool_config: dict = {
-            "max_results": max_results,
-            "search_mode": search_mode,
-            "freshness": freshness,
-            "language": language,
-        }
-        if allowed_handles:
-            tool_config["allowed_x_handles"] = allowed_handles
-        if excluded_handles:
-            tool_config["excluded_x_handles"] = excluded_handles
-        if from_date:
-            tool_config["from_date"] = from_date
-        if to_date:
-            tool_config["to_date"] = to_date
-        if enable_image_understanding:
-            tool_config["enable_image_understanding"] = True
-        if enable_video_understanding:
-            tool_config["enable_video_understanding"] = True
-
-        tool_entry = {"type": "x_search", "x_search": tool_config}
+        tool_entry = build_x_search_tool(
+            allowed_handles, excluded_handles, from_date, to_date,
+            enable_image_understanding, enable_video_understanding,
+        )
 
         payload = {
             "model": self.model,
@@ -600,7 +624,7 @@ class XSearchAPIClient:
 
         # This MCP client is itself an external egress boundary.  The shared
         # contextvar carries session/project policy when invoked from an
-        # Agent Team turn; direct mode remains a no-op for compatibility.
+        # Job Step attempt; direct mode remains a no-op for compatibility.
         # Effective session/project policy is inherited from the privacy
         # context; do not bypass its review bridge with an auto-approve hook.
         try:
@@ -676,4 +700,4 @@ class XSearchAPIClient:
         text = extract_text_from_response(response_payload)
         if not text:
             text = json.dumps(response_payload, ensure_ascii=False)
-        return str(gateway.restore_aliases(text))
+        return str(gateway.restore_aliases(append_x_citations(text, response_payload)))

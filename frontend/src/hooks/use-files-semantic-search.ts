@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import type { MediaUnifiedSearchResponse } from "@/lib/media-search-api";
+import { describeSettingsSaveError } from "@/components/settings/settings-connection";
 import {
   FILES_SEMANTIC_SEARCH_LIMIT,
   filesIndexApi,
@@ -80,7 +81,7 @@ export function useFilesSemanticSearch(scope: FilesSemanticScope | null, active:
       setStatus((prev) => ({
         key,
         data: prev.key === key ? prev.data : null,
-        error: error instanceof Error ? error.message : "索引状況を取得できません",
+        error: describeSettingsSaveError(error, "索引状況を取得できません"),
         loading: false,
       }));
       return null;
@@ -155,7 +156,7 @@ export function useFilesSemanticSearch(scope: FilesSemanticScope | null, active:
           phase: "error",
           query: trimmed,
           scopeKey: key,
-          error: error instanceof Error ? error.message : "検索を利用できません",
+          error: describeSettingsSaveError(error, "検索を利用できません"),
         });
       }
     },

@@ -70,9 +70,9 @@ test("Agent: authenticated draft, role, scopes, bounded fixture policy, rule, re
   await page.getByRole("button", { name: "ログイン", exact: true }).click();
   await expect(page).not.toHaveURL(/\/login(?:\?|$)/);
   await page.goto("/operations?tab=agents");
-  await expect(page.getByRole("button", { name: "＋ Agentを追加" })).toBeVisible();
-  await capture(page, "01-employee-list");
-  await page.getByRole("button", { name: "＋ Agentを追加" }).click();
+  await expect(page.getByRole("button", { name: "＋ エージェントを追加" })).toBeVisible();
+  await capture(page, "01-agent-list");
+  await page.getByRole("button", { name: "＋ エージェントを追加" }).click();
   await page.getByLabel("Agent名", { exact: true }).fill(name);
   await page.getByLabel("役職", { exact: true }).fill("備品・ウォーターサーバー担当");
   await page.getByLabel("責務の概要", { exact: true }).fill("交換用水の在庫を確認して補充する");
@@ -133,7 +133,7 @@ test("Agent: authenticated draft, role, scopes, bounded fixture policy, rule, re
   await page.getByRole("button", { name: "概要・有効化", exact: true }).click();
   await page.getByRole("button", { name: "Agentを有効化", exact: true }).click();
   await expect(page.getByRole("button", { name: "Agentを一時停止", exact: true })).toBeEnabled();
-  await capture(page, "04-employee-overview");
+  await capture(page, "04-agent-overview");
   await page.getByRole("button", { name: "自動化", exact: true }).click();
   await page.getByRole("button", { name: "ルールを有効化", exact: true }).click();
   await expect(page.getByRole("button", { name: "ルールを有効化", exact: true })).toBeDisabled();
@@ -172,8 +172,8 @@ test("Agent: authenticated draft, role, scopes, bounded fixture policy, rule, re
   const snapshotPath = `/api/python-proxy/operations/command-center?agent_id=${agentId}&scope=agent`;
   await expect.poll(async () => {
     const snapshotResponse = await page.request.get(snapshotPath); expect(snapshotResponse.ok()).toBeTruthy();
-    const snapshot = await snapshotResponse.json() as { agents: { id: string; employee_observability?: { last_automation_result?: { reason_code?: string; suppressed?: boolean } } }[] };
-    const result = snapshot.agents.find(a => a.id === agentId)?.employee_observability?.last_automation_result;
+    const snapshot = await snapshotResponse.json() as { agents: { id: string; agent_observability?: { last_automation_result?: { reason_code?: string; suppressed?: boolean } } }[] };
+    const result = snapshot.agents.find(a => a.id === agentId)?.agent_observability?.last_automation_result;
     return result?.reason_code === "action_dedupe_suppressed" || result?.suppressed === true;
   }, { timeout: 90_000, intervals: [1000, 2000] }).toBe(true);
   expect(await actionList()).toHaveLength(1);

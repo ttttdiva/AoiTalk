@@ -276,7 +276,7 @@ def get_file_path_impl(filename: str) -> Optional[Path]:
 
 def list_files_impl() -> Dict[str, Any]:
     """
-    List all user files.
+    List direct non-hidden files; report omitted subfolders.
     
     Returns:
         Result dict with file list
@@ -284,8 +284,11 @@ def list_files_impl() -> Dict[str, Any]:
     try:
         files_dir = _get_user_files_dir()
         files: List[Dict[str, Any]] = []
+        subfolder_count = 0
         
         for path in sorted(files_dir.iterdir()):
+            if path.is_dir():
+                subfolder_count += 1
             if path.is_file() and not path.name.startswith('.'):
                 stat = path.stat()
                 files.append({
@@ -299,6 +302,7 @@ def list_files_impl() -> Dict[str, Any]:
         return {
             "success": True,
             "count": len(files),
+            "subfolder_count": subfolder_count,
             "files": files,
             "message": f"{len(files)}件のファイルが見つかりました" if files else "ファイルがありません"
         }

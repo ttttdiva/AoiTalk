@@ -4,8 +4,10 @@ import logging
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse
+from src.api.operations import Depends, Application
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import JSONResponse
 
 from ..router_helpers import cookie_auth_dependency
 from .payloads import CrawlerStatusReport
@@ -22,7 +24,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def register_crawler_routes(app: FastAPI, server: "WebChatServer") -> None:
+def register_crawler_routes(app: Application, server: "WebChatServer") -> None:
     """クローラー status / report / restart / stop ルートを登録する"""
     require_auth = cookie_auth_dependency(server._enforce_cookie_auth)
 

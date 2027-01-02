@@ -25,7 +25,7 @@ UNKNOWN_PROVIDER = "unknown"
 
 # サブスクリプション / クォータ制で従量課金しない CLI 系プロバイダ
 CLI_PROVIDERS: FrozenSet[str] = frozenset(
-    {"codex-cli", "claude-cli", "antigravity-cli", "grok-cli"}
+    {"codex-cli", "claude-cli", "antigravity-cli", "grok-cli", "mistral-vibe-cli", "opencode-free-cli"}
 )
 
 # ローカル実行（API 従量課金なし）

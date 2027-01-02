@@ -182,6 +182,9 @@ class TimeTrackingMixin:
         note: Optional[str] = None,
     ) -> dict[str, Any]:
         task = await self._load_task(session, task_id)
+        from sqlalchemy import inspect
+        if "recurrence_rule" in inspect(task).unloaded:
+            await session.refresh(task, ["recurrence_rule"])
         await self.require_project_permission(
             session, project_id=task.project_id, user_id=user_id, permission="write"
         )
@@ -219,7 +222,8 @@ class TimeTrackingMixin:
             note=note,
         )
         session.add(entry)
-        task.status = "in_progress"
+        if task.recurrence_rule is None:
+            task.status = "in_progress"
         if occurrence_id:
             occurrence_result = await session.execute(
                 select(TaskOccurrence)
@@ -513,7 +517,7 @@ class TimeTrackingMixin:
             )
         )
         if date_from:
-            stmt = stmt.where(TimeEntry.started_at >= date_from)
+            stmt = stmt.where(or_(TimeEntry.ended_at.is_(None), TimeEntry.ended_at >= date_from))
         if date_to:
             stmt = stmt.where(TimeEntry.started_at <= date_to)
 
@@ -535,4 +539,4 @@ class TimeTrackingMixin:
                     "ended_at": entry.ended_at,
                 }
             )
-        return build_time_report(rows)
+        return build_time_report(rows, date_from=date_from, date_to=date_to)

@@ -3,12 +3,20 @@ Assistant factory for creating assistant instances with appropriate audio interf
 """
 
 from typing import Optional, Union
+# edition:personal begin voice
 import discord
+# edition:personal end voice
 from ..config import Config
 from ..session.manager import SessionManager
+# edition:personal begin voice
 from ..audio.implementations.local import MicrophoneInput, SpeakerOutput
+# edition:personal end voice
+# edition:personal begin voice
 from ..audio.implementations.discord import VoiceChannelInput, VoiceChannelOutput
+# edition:personal end voice
+# edition:personal begin voice
 from .modes.voice_chat_mode_v2 import EnhancedVoiceChatMode
+# edition:personal end voice
 from .modes.terminal_mode import TerminalMode
 from .base import BaseAssistant
 
@@ -26,6 +34,7 @@ class AssistantFactory:
         self.config = config
         self.session_manager = session_manager
         
+    # edition:personal begin voice
     async def create_voice_chat_assistant(self, 
                                         character: Optional[str] = None) -> BaseAssistant:
         """Create voice chat assistant with local audio
@@ -97,6 +106,7 @@ class AssistantFactory:
         )
         
         return assistant
+    # edition:personal end voice
         
     async def create_terminal_assistant(self,
                                       character: Optional[str] = None) -> BaseAssistant:
@@ -132,8 +142,10 @@ class AssistantFactory:
         if mode == 'terminal':
             from .modes.terminal_mode import TerminalMode
             return TerminalMode(self.config)
+        # edition:personal begin voice
         elif mode == 'voice_chat':
             from .modes.voice_chat_mode import VoiceChatMode
             return VoiceChatMode(self.config)
+        # edition:personal end voice
         else:
             raise ValueError(f"Unknown mode: {mode}")

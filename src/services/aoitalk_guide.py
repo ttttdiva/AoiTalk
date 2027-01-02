@@ -20,6 +20,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.runtime_paths import SOURCE_ROOT
 from ..memory.models import DocsLibrary, KnowledgeNode, User
 from .docs_acl import can_read_node, library_can_write
 
@@ -28,7 +29,7 @@ AOITALK_GUIDE_CHILD_PREFIX = f"{AOITALK_GUIDE_SYSTEM_KEY}:"
 AOITALK_GUIDE_MANAGED_DOMAIN = "aoitalk_guide"
 AOITALK_GUIDE_SYNC_TOOL = "aoitalk_guide_sync"
 AOITALK_GUIDE_SEED_PATH = (
-    Path(__file__).resolve().parents[2] / "resources" / "aoitalk_guide.ja.json"
+    SOURCE_ROOT / "resources" / "aoitalk_guide.ja.json"
 )
 
 # Keep this fallback in sync with the checked-in seed.  It allows source trees

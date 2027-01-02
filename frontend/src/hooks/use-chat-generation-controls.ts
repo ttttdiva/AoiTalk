@@ -10,8 +10,8 @@ import {
 } from "react";
 import { toast } from "sonner";
 import { chatApi } from "@/lib/chat-api";
+import { cancelDispatchRetries } from "@/lib/chat-send-retry";
 import type {
-  ChatToolResultMetadata,
   ConversationMessage,
 } from "@/lib/chat-api";
 import type {
@@ -26,9 +26,7 @@ import type {
   ToolPermissionRequest,
   ToolPermissionScope,
 } from "@/components/chat/chat-permission-dialogs";
-import { chatTimelineReducer } from "@/lib/chat-state";
-
-type ChatTimelineAction = Parameters<typeof chatTimelineReducer>[1];
+import { activeRun, type createTimelineStore } from "@/lib/chat-timeline";
 
 function createClientMessageId(): string {
   if (typeof crypto !== "undefined" && "randomUUID" in crypto) {
@@ -44,9 +42,6 @@ type UseChatGenerationControlsArgs = {
   externalModelPromptRequest: ExternalModelPromptRequest | null;
   externalModelPromptDraft: string;
   responsePollGenerationRef: RefObject<number>;
-  streamBuffer: RefObject<string>;
-  liveToolResultsRef: RefObject<ChatToolResultMetadata[]>;
-  streamingIntervalRef: RefObject<ReturnType<typeof setInterval> | null>;
   sendPermissionResponse: (
     requestId: string,
     approved: boolean,
@@ -56,7 +51,7 @@ type UseChatGenerationControlsArgs = {
   sendExternalModelPromptResponse: (
     input: ExternalModelPromptResponseInput,
   ) => boolean | void;
-  stopGeneration: (sessionId: string) => boolean;
+  stopGeneration: (sessionId: string, agentRunId?: string | null, clientMessageId?: string | null) => boolean;
   sendSteering: (
     content: string,
     sessionId: string,
@@ -68,12 +63,10 @@ type UseChatGenerationControlsArgs = {
   refreshPersistedMessages: (
     sessionId: string,
   ) => Promise<ConversationMessage[] | null>;
-  dispatchChatTimeline: Dispatch<ChatTimelineAction>;
+  timelineStore: ReturnType<typeof createTimelineStore>;
   setSteeringInstructions: Dispatch<
     SetStateAction<SubmittedSteeringInstruction[]>
   >;
-  setStreamingContent: Dispatch<SetStateAction<string>>;
-  setLiveToolResults: Dispatch<SetStateAction<ChatToolResultMetadata[]>>;
   setToolPermissionRequest: Dispatch<
     SetStateAction<ToolPermissionRequest | null>
   >;
@@ -94,9 +87,6 @@ export function useChatGenerationControls({
   externalModelPromptRequest,
   externalModelPromptDraft,
   responsePollGenerationRef,
-  streamBuffer,
-  liveToolResultsRef,
-  streamingIntervalRef,
   sendPermissionResponse,
   sendExternalModelPromptResponse,
   stopGeneration,
@@ -105,10 +95,8 @@ export function useChatGenerationControls({
   generationStateRef,
   dispatchGeneration,
   refreshPersistedMessages,
-  dispatchChatTimeline,
+  timelineStore,
   setSteeringInstructions,
-  setStreamingContent,
-  setLiveToolResults,
   setToolPermissionRequest,
   setExternalModelPromptRequest,
   setExternalModelPromptDraft,
@@ -195,6 +183,7 @@ export function useChatGenerationControls({
     const stoppedAgentRunId = stoppedLifecycle.agentRunId ?? generationAgentRunId;
     const stoppedGenerationEpoch = stoppedLifecycle.generationEpoch;
     const stoppedClientMessageId = stoppedLifecycle.clientMessageId;
+    cancelDispatchRetries(operationSessionId, stoppedClientMessageId);
     dispatchGeneration({
       type: "stop_requested",
       sessionId: operationSessionId,
@@ -238,15 +227,9 @@ export function useChatGenerationControls({
           }`,
         });
         setSteeringInstructions([]);
-        if (streamingIntervalRef.current) {
-          clearInterval(streamingIntervalRef.current);
-          streamingIntervalRef.current = null;
-        }
-        setStreamingContent("");
-        liveToolResultsRef.current = [];
-        setLiveToolResults([]);
+        timelineStore.dispatch({ type: "clearRun", sessionId: operationSessionId });
       };
-      const sent = stopGeneration(operationSessionId);
+      const sent = stopGeneration(operationSessionId, stoppedAgentRunId, stoppedClientMessageId);
       try {
         let result: Awaited<ReturnType<typeof chatApi.stopGeneration>> | null =
           null;
@@ -317,7 +300,7 @@ export function useChatGenerationControls({
           const savedMessages =
             result.messages ?? (result.message ? [result.message] : []);
           for (const message of savedMessages) {
-            dispatchChatTimeline({ type: "append", message });
+            timelineStore.dispatch({ type: "applyEvent", message });
           }
           const refreshed =
             await refreshPersistedMessages(operationSessionId);
@@ -353,21 +336,21 @@ export function useChatGenerationControls({
               ? [...failedRunIds].sort().join("-")
               : (failedBufferRunId ?? operationSessionId);
           const shouldPreserveLiveBuffer =
-            result.persistence_failed && streamBuffer.current.trim();
+            result.persistence_failed && (activeRun(timelineStore.getState(), operationSessionId)?.content ?? "").trim();
           if (shouldPreserveLiveBuffer) {
-            dispatchChatTimeline({
-              type: "append",
+            timelineStore.dispatch({
+              type: "localMessage",
               message: {
                 id: `temp-assistant-cancelled-${failedBufferKey}`,
                 session_id: operationSessionId,
                 role: "assistant",
-                content: streamBuffer.current,
+                content: (activeRun(timelineStore.getState(), operationSessionId)?.content ?? ""),
                 metadata: {
                   agent_run_id: failedBufferRunId ?? undefined,
                   generation_status: "cancelled",
                   partial: true,
                   persistence_failed: true,
-                  tool_results: liveToolResultsRef.current,
+                  tool_results: (activeRun(timelineStore.getState(), operationSessionId)?.toolResults ?? []),
                 },
                 created_at: new Date().toISOString(),
                 parent_message_id: null,
@@ -425,22 +408,20 @@ export function useChatGenerationControls({
   }, [
     activeSessionId,
     activeSessionIdRef,
-    dispatchChatTimeline,
+    timelineStore,
     dispatchGeneration,
     generationAgentRunId,
     generationStateRef,
     refreshPersistedMessages,
-    liveToolResultsRef,
-    stopGeneration,
-    streamBuffer,
-  ]);
+      stopGeneration,
+    ]);
 
   const handleSteerGeneration = useCallback(
     async (content: string) => {
       if (!activeSessionId) return;
       const instructionId = createClientMessageId();
-      dispatchChatTimeline({
-        type: "append",
+      timelineStore.dispatch({
+        type: "localSend",
         message: createLocalUserMessage(
           activeSessionId,
           content,
@@ -469,18 +450,18 @@ export function useChatGenerationControls({
             item.id === instructionId ? { ...item, status } : item,
           ),
         );
-        dispatchChatTimeline({
-          type: "update_by_client_message_id",
-          sessionId: activeSessionId,
-          clientMessageId: instructionId,
-          update: (message) => ({
-            ...message,
+        const row = timelineStore.getState().rows.find((item) => item.message.session_id === activeSessionId && (item.message.client_message_id === instructionId || item.message.metadata.client_message_id === instructionId));
+        if (row) timelineStore.dispatch({
+          type: "edit",
+          key: row.key,
+          message: {
+            ...row.message,
             metadata: {
-              ...message.metadata,
+              ...row.message.metadata,
               delivery_mode: "immediate_interrupt",
               delivery_status: status,
             },
-          }),
+          },
         });
       };
 
@@ -522,7 +503,7 @@ export function useChatGenerationControls({
     },
     [
       activeSessionId,
-      dispatchChatTimeline,
+      timelineStore,
       generationAgentRunId,
       sendSteering,
       setSteeringInstructions,

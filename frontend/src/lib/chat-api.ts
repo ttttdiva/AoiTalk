@@ -21,9 +21,6 @@ import { readFileTransferCompatibilityPreference } from "@/lib/file-transfer-pre
 // 経由（= FastAPI 直）のリクエストボディはここから型を引く。
 // （`/api/conversations/...` 等の Next.js BFF 経由は OpenAPI 対象外なので触らない）
 type Schemas = components["schemas"];
-type RequiredAgentIngress = NonNullable<
-  Schemas["AgentTaskErrorResponse"]["required_ingress"]
->;
 export type MemorySelectionResponse = Schemas["MemorySelectionResponse"];
 export type MemorySelectionItem = Schemas["MemorySelectionItem"];
 export type MemoryToolReference = Schemas["MemoryToolReference"];
@@ -651,40 +648,7 @@ export type ConversationGenerationStatus = {
   client_message_id?: string | null;
   started_at?: string | null;
   updated_at?: string | null;
-};
-
-/** Owner-visible, server-bound state for the single dedicated DOTS Chat. */
-export type DotsDialogueChatAvailability = {
-  selectable: boolean;
-  state: string;
-  owner_user_id?: string | null;
-  binding_id?: string | null;
-  conversation_id?: string | null;
-  target_chat_id?: string | null;
-  connection_anchor_chat_id?: string | null;
-  generation?: number | null;
-  subscription_state?: string | null;
-  subscription_expires_at?: string | null;
-  latest_request_id?: string | null;
-  latest_request_state?: string | null;
-};
-
-export type DotsDialogueRequestReceipt = {
-  request_id: string;
-  user_message_id: string;
-  conversation_id: string;
-  state: string;
-  created_at: string;
-};
-
-export type DotsDialogueOwnerRequest = {
-  request_id: string;
-  conversation_id: string;
-  state: string;
-  reply?: string | null;
-  created_at: string;
-  delivery_accepted_at?: string | null;
-  replied_at?: string | null;
+  stream_snapshot?: import("@/lib/chat-resync").StreamSnapshot | null;
 };
 
 export type AgentRunUsage = {
@@ -729,7 +693,7 @@ export type AgentRunTimelineItem = {
   success?: boolean;
   mutation_confirmed?: boolean;
   duration_ms?: number | null;
-  /** agent_team 集約項目に付く子 run の id（子タイムラインへのドリルダウン用） */
+  /** Agent 操作に付く子 run の id（子タイムラインへのドリルダウン用） */
   child_run_id?: string | null;
   payload?: Record<string, unknown>;
   created_at?: string | null;
@@ -840,7 +804,6 @@ export type StructuredApiError = {
   message: string;
   retryable: boolean;
   request_id?: string | null;
-  required_ingress?: RequiredAgentIngress;
 };
 
 export class ChatApiError extends Error {
@@ -849,8 +812,6 @@ export class ChatApiError extends Error {
   readonly retryable: boolean;
   readonly requestId: string | null;
   readonly request_id: string | null;
-  readonly requiredIngress: RequiredAgentIngress | null;
-  readonly required_ingress: RequiredAgentIngress | null;
   readonly error: StructuredApiError;
 
   constructor(
@@ -867,14 +828,11 @@ export class ChatApiError extends Error {
       (status != null && RETRYABLE_STATUSES.has(status));
     this.requestId = details?.request_id ?? null;
     this.request_id = this.requestId;
-    this.requiredIngress = details?.required_ingress ?? null;
-    this.required_ingress = this.requiredIngress;
     this.error = {
       code: this.code,
       message,
       retryable: this.retryable,
       request_id: this.requestId,
-      ...(this.requiredIngress ? { required_ingress: this.requiredIngress } : {}),
     };
   }
 }
@@ -936,10 +894,6 @@ function parseStructuredApiError(
       : detail && typeof detail === "object" && !Array.isArray(detail)
         ? detail
         : null;
-  const requiredIngress = (value: unknown): RequiredAgentIngress | undefined =>
-    value === "cli_session" || value === "remote_agent"
-      ? value
-      : undefined;
   if (candidate && typeof candidate === "object") {
     const value = candidate as Record<string, unknown>;
     const code =
@@ -962,9 +916,6 @@ function parseStructuredApiError(
           ? value.retryable
           : RETRYABLE_STATUSES.has(status),
       request_id: requestId,
-      required_ingress:
-        requiredIngress(value.required_ingress) ??
-        requiredIngress(payloadRecord?.required_ingress),
     };
   }
 
@@ -983,7 +934,6 @@ function parseStructuredApiError(
     message,
     retryable: RETRYABLE_STATUSES.has(status),
     request_id: responseRequestId,
-    required_ingress: requiredIngress(payloadRecord?.required_ingress),
   };
 }
 
@@ -1174,54 +1124,6 @@ export function getLlmModelCatalog() {
 // ─── API関数 ───
 
 export const chatApi = {
-  getDotsDialogueChatAvailability: (
-    conversationId?: string | null,
-    signal?: AbortSignal,
-  ) => {
-    const normalizedConversationId = conversationId?.trim() || "";
-    const query = normalizedConversationId
-      ? `?conversation_id=${encodeURIComponent(normalizedConversationId)}`
-      : "";
-    return request<DotsDialogueChatAvailability>(
-      `/api/python-proxy/dots/dialogue/availability${query}`,
-      {
-        cache: "no-store",
-        retries: 0,
-        timeoutMs: 5000,
-        signal,
-      },
-    );
-  },
-
-  createDotsDialogueRequest: (
-    data: {
-      binding_id: string;
-      conversation_id: string;
-      idempotency_key: string;
-      message: string;
-    },
-    signal?: AbortSignal,
-  ) =>
-    request<DotsDialogueRequestReceipt>("/api/python-proxy/dots/dialogue/requests", {
-      method: "POST",
-      body: JSON.stringify(data),
-      retries: 0,
-      timeoutMs: 15_000,
-      signal,
-    }),
-
-  getDotsDialogueOwnerRequest: (requestId: string, signal?: AbortSignal) =>
-    request<DotsDialogueOwnerRequest>(
-      `/api/python-proxy/dots/dialogue/requests/${encodeURIComponent(requestId)}`,
-      { cache: "no-store", retries: 0, timeoutMs: 5000, signal },
-    ),
-
-  cancelDotsDialogueRequest: (requestId: string) =>
-    request<void>(
-      `/api/python-proxy/dots/dialogue/requests/${encodeURIComponent(requestId)}`,
-      { method: "DELETE", retries: 0, timeoutMs: 5000 },
-    ),
-
   /** ヘッダーで現在選択されているキャラクターを取得 */
   getCurrentCharacterName: async () => {
     const data = await request<{
@@ -1238,14 +1140,7 @@ export const chatApi = {
     const displayNameMatches = options.filter(
       (option) => option.name === current,
     );
-    const isProjectManagerAlias =
-      current === "project_management_assistant" &&
-      options.some((option) => option.slug === "project_manager");
-    if (
-      !explicitSlug &&
-      !isProjectManagerAlias &&
-      displayNameMatches.length !== 1
-    ) {
+    if (!explicitSlug && displayNameMatches.length !== 1) {
       throw new Error("現在のキャラクターを取得できませんでした");
     }
     const currentSlug = resolveCurrentCharacterSlug(options, data.current);
@@ -1342,6 +1237,7 @@ export const chatApi = {
       provider?: string;
       model?: string;
       effort?: string;
+      billing?: "paid";
     } | null,
     agentId?: string | null,
     clientSessionId?: string | null,
@@ -1496,9 +1392,15 @@ export const chatApi = {
     > & {
       /** Optional CAS token checked against the canonical session binding. */
       expected_agent_id?: string | null;
+      /** Explicit reply to a Job question ("この質問に回答"). */
+      job_question_reply?: { job_id: string; step_id?: string | null } | null;
     },
-  ) =>
-    request<{
+  ) => {
+    const body = JSON.stringify(data);
+    // Fetch keepalive requests share a 64 KiB in-flight body budget. Large
+    // messages must use an ordinary request or the browser rejects them.
+    const keepalive = new TextEncoder().encode(body).byteLength <= 60 * 1024;
+    return request<{
       success: boolean;
       queued: boolean;
       session_id: string;
@@ -1506,10 +1408,11 @@ export const chatApi = {
       agent_run_id?: string | null;
     }>(`/api/python-proxy/conversations/${sessionId}/dispatch`, {
       method: "POST",
-      keepalive: true,
-      body: JSON.stringify(data),
+      keepalive,
+      body,
       timeoutMs: 15_000,
-    }),
+    });
+  },
 
   getAgentRun: (runId: string, options?: AgentRunFetchOptions) => {
     const query = new URLSearchParams({
@@ -1716,6 +1619,8 @@ export const chatApi = {
     return request<{
       session: ConversationSession;
       first_messages?: Array<{
+        id?: string;
+        created_at?: string;
         character_slug: string;
         character_name: string;
         content: string;

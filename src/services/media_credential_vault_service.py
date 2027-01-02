@@ -353,11 +353,6 @@ class MediaCredentialVaultService(MediaOperationsSetupService):
             "analytics_capability": revision.analytics_capability,
             "credential_status": revision.credential_status,
             "remote_url": revision.remote_url,
-            "locale": revision.locale,
-            "timezone": revision.timezone,
-            "supported_content_modes": list(revision.supported_content_modes_json or []),
-            "disclosure_defaults": dict(revision.disclosure_defaults_json or {}),
-            "rating_defaults": dict(revision.rating_defaults_json or {}),
             "adapter_ref": revision.adapter_ref,
         }
 
@@ -697,16 +692,27 @@ class MediaCredentialVaultService(MediaOperationsSetupService):
             if secret_payload is not None:
                 secret_payload.clear()
 
-    async def get_credential(self, session: Any | None = None, actor: Any | None = None, account_id: UUID | str | None = None) -> dict[str, Any]:
+    async def find_credential(self, session: Any | None = None, actor: Any | None = None, account_id: UUID | str | None = None) -> dict[str, Any] | None:
+        """Return the account's credential projection, or ``None`` when none is registered.
+
+        An unknown or inaccessible account still raises not-found/authorization
+        errors; only an existing account without a credential is a normal state.
+        """
         session = self._resolve(session)
         if actor is None or account_id is None:
             raise MediaOperationsValidationError("actor and platform_account_id are required")
         account = await self._account(session, actor, account_id)
         credential = await self._credential(session, account.id)
         if credential is None:
-            raise MediaOperationsNotFoundError("platform credential not found")
+            return None
         await self._assert_credential_binding(session, account, credential)
         return self._safe_result(credential, account)
+
+    async def get_credential(self, session: Any | None = None, actor: Any | None = None, account_id: UUID | str | None = None) -> dict[str, Any]:
+        result = await self.find_credential(session, actor, account_id)
+        if result is None:
+            raise MediaOperationsNotFoundError("platform credential not found")
+        return result
 
     async def create_credential(
         self,
@@ -1041,11 +1047,6 @@ class MediaCredentialVaultService(MediaOperationsSetupService):
             "analytics_capability": str(capabilities.get("analytics", latest.analytics_capability)),
             "credential_status": credential_status,
             "remote_url": latest.remote_url,
-            "locale": latest.locale,
-            "timezone": latest.timezone,
-            "supported_content_modes": list(latest.supported_content_modes_json or []),
-            "disclosure_defaults": dict(latest.disclosure_defaults_json or {}),
-            "rating_defaults": dict(latest.rating_defaults_json or {}),
             "adapter_ref": latest.adapter_ref,
         }
         new_revision = self._build_platform_revision(account=account, version=int(latest.version) + 1, content=content, created_by=_actor_id(actor), idempotency_key=None)

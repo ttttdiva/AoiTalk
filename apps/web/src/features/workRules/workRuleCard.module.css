@@ -1,0 +1,214 @@
+.card {
+  display: grid;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--card, var(--surface, var(--background)));
+  color: var(--foreground);
+  font-size: 13px;
+  line-height: 1.5;
+  text-align: left;
+  max-width: 620px;
+}
+
+.card[data-status='confirmed'] {
+  border-color: color-mix(in srgb, var(--primary, #2563eb) 36%, var(--border));
+}
+
+.card[data-status='rejected'],
+.card[data-status='reverted'] {
+  opacity: 0.88;
+}
+
+.header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.opBadge,
+.scopeBadge,
+.statusBadge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.opBadge {
+  background: color-mix(in srgb, var(--primary, #2563eb) 14%, transparent);
+  color: var(--primary, #2563eb);
+}
+
+.opBadge[data-op='delete'] {
+  background: color-mix(in srgb, var(--destructive, #dc2626) 14%, transparent);
+  color: var(--destructive, #dc2626);
+}
+
+.scopeBadge {
+  background: var(--muted, rgba(127, 127, 127, 0.14));
+  color: var(--muted-foreground);
+}
+
+.statusBadge {
+  margin-left: auto;
+  background: var(--muted, rgba(127, 127, 127, 0.14));
+  color: var(--foreground);
+}
+
+.ruleBody {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 500;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.metaBox {
+  display: grid;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--muted, rgba(127, 127, 127, 0.08));
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
+
+.metaLabel {
+  font-weight: 600;
+  color: var(--foreground);
+  margin-right: 6px;
+}
+
+.previousText {
+  text-decoration: line-through;
+  opacity: 0.85;
+}
+
+.pathRow {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
+
+.pathCode {
+  font-family: var(--font-mono, monospace);
+  font-size: 12px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--muted, rgba(127, 127, 127, 0.12));
+  color: var(--foreground);
+}
+
+.editor {
+  display: grid;
+  gap: 8px;
+}
+
+.field {
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
+
+.textarea,
+.select,
+.input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 7px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--background);
+  color: var(--foreground);
+  font: inherit;
+  font-size: 13px;
+}
+
+.textarea {
+  min-height: 68px;
+  resize: vertical;
+}
+
+.editorRow {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 8px;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding-top: 2px;
+}
+
+.primary,
+.secondary,
+.ghost {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 5px 12px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  border: 1px solid var(--border);
+}
+
+.primary {
+  background: var(--primary, #2563eb);
+  border-color: var(--primary, #2563eb);
+  color: var(--primary-foreground, #ffffff);
+}
+
+.secondary {
+  background: var(--background);
+  color: var(--foreground);
+}
+
+.ghost {
+  background: transparent;
+  border-color: transparent;
+  color: var(--muted-foreground);
+}
+
+.primary:disabled,
+.secondary:disabled,
+.ghost:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.confirmation {
+  margin: 0;
+  font-size: 12px;
+  color: var(--foreground);
+}
+
+.mutedStatus {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
+
+.error {
+  margin: 0;
+  font-size: 12px;
+  color: var(--destructive, #dc2626);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .primary, .secondary, .ghost { transition: background-color var(--motion-quick) var(--ease-enter), opacity var(--motion-quick) var(--ease-enter); }
+}

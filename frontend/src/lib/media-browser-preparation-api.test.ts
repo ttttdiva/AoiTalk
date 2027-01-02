@@ -6,7 +6,7 @@ import type { ContentVariantRevision } from "./media-operations-content-api";
 import type { PlatformAccount } from "./media-operations-setup-api";
 
 const requests = vi.hoisted(() => vi.fn());
-vi.mock("./agent-employees-api", async original => ({ ...await original<typeof import("./agent-employees-api")>(), employeeRequest: requests }));
+vi.mock("./agents-api", async original => ({ ...await original<typeof import("./agents-api")>(), agentRequest: requests }));
 const scope = { ownerUserId: "owner", projectId: "project", personaId: "persona", personaRevisionId: "persona-rev", displayName: "UN//REAL" };
 const account = { id: "account", owner_user_id: "owner", project_id: "project", persona_id: "persona", platform: "x", account_ref: "@Own_Aoi", status: "active", connection_id: "connection", current_revision: { id: "account-rev", owner_user_id: "owner", project_id: "project", platform_account_id: "account", content_hash: "d".repeat(64) } } as PlatformAccount;
 const revision = { id: "variant-rev", content_variant_id: "variant", content_item_id: "item", content_item_hash: "a".repeat(64), persona_revision_id: "persona-rev", persona_revision_hash: "b".repeat(64), platform_account_id: "account", platform_account_revision_id: "account-rev", platform_account_revision_hash: "d".repeat(64), platform: "x", version: 1, content_hash: "c".repeat(64), generation_output_refs: [], source_evidence: [], payload: { type: "x_post", text: "  本人の本文  ", media: [], hashtags: ["#準備"], links: ["https://example.invalid/reference"] } } as ContentVariantRevision;

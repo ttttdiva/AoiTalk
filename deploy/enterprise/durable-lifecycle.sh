@@ -39,7 +39,7 @@ update_project() (
     local staged_bundle="${1:-}" profile="${2:-external}" offline_archive="${3:-}"
     local temporary stage candidate helper checkpoint_started=0 update_success=0 status phase
     [[ "$staged_bundle" == /* && -f "$staged_bundle" && ! -L "$staged_bundle" ]] || die "update requires an absolute regular handoff ZIP"
-    [[ "$offline_archive" == /* && -f "$offline_archive" && ! -L "$offline_archive" ]] || die "update requires its complete source-bound offline companion ZIP"
+    [[ "$offline_archive" == /* && -f "$offline_archive" && ! -L "$offline_archive" ]] || die "update requires its complete dependency ZIP"
     validate_profile "$profile"
     require_root update
     ensure_root_directory "$AOITALK_INSTALL_ROOT/.durable-incoming" 0700

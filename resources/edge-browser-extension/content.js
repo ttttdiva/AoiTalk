@@ -414,6 +414,7 @@
       action_ms: Math.round(performance.now() - started),
     };
   }
+  // edition:personal begin sns
   // This closed operation prepares a text-only draft in the user's existing
   // account. It never resolves a general target or clicks a publish control.
   const mediaPaths = new Set(['/home', '/compose/post', '/compose/tweet']);
@@ -730,5 +731,9 @@
       return reply('',true,true,true);
     } catch { state.bytes = null;return reply('media_prepare_asset_outcome_unknown',false,false,false,true); }
   }
-  globalThis.__aoitalkBrowser = {version: 9, materialGuardVersion: 3, observe, act, mediaPrepareText, mediaPrepareAsset,mediaPrepareReadiness};
+  // edition:personal end sns
+  globalThis.__aoitalkBrowser = {version: 9, materialGuardVersion: 3, observe, act};
+  // edition:personal begin sns
+  Object.assign(globalThis.__aoitalkBrowser, {mediaPrepareText, mediaPrepareAsset, mediaPrepareReadiness});
+  // edition:personal end sns
 })();

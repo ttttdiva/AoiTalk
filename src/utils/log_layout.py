@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import logging
-import os
 import shutil
 from datetime import datetime
 from pathlib import Path
 
-from src.runtime_release_contract import is_runtime_release_active
+from src.runtime_paths import HOME_ROOT
 
 logger = logging.getLogger(__name__)
 
@@ -40,9 +39,11 @@ class LogLayout:
     def ops_dir(self) -> Path:
         return self.logs_root / "ops"
 
+    # edition:personal begin voice
     @property
     def discord_dir(self) -> Path:
         return self.logs_root / "discord"
+    # edition:personal end voice
 
     def ensure_dirs(self) -> None:
         """ログ用サブディレクトリを作成する。"""
@@ -52,7 +53,9 @@ class LogLayout:
             self.models_dir,
             self.startup_dir,
             self.ops_dir,
+            # edition:personal begin voice
             self.discord_dir,
+            # edition:personal end voice
         ):
             directory.mkdir(parents=True, exist_ok=True)
 
@@ -190,10 +193,4 @@ def _move_file_fail_open(source: Path, destination: Path) -> None:
 
 
 def get_log_layout(project_root: Path | None = None) -> LogLayout:
-    runtime_log_root = os.environ.get("AOITALK_RUNTIME_LOG_ROOT", "").strip()
-    source_root = Path(__file__).resolve().parents[2]
-    if is_runtime_release_active(source_root) and runtime_log_root:
-        return LogLayout(Path(runtime_log_root).parent)
-    if project_root is None:
-        project_root = source_root
-    return LogLayout(project_root)
+    return LogLayout(project_root or HOME_ROOT)

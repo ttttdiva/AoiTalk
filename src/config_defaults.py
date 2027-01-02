@@ -6,6 +6,8 @@ fresh database can bootstrap without a repository-managed config/config.yaml.
 
 from __future__ import annotations
 
+from copy import deepcopy
+from functools import lru_cache
 import re
 from typing import Any, Dict
 
@@ -13,8 +15,30 @@ import yaml
 
 
 DEFAULT_CONFIG_YAML = r"""
-default_character: シビュラ
-app_config_schema_version: 3
+web_acquisition:
+  selection_profile: measured
+  scrapling_enabled: true
+  public_cache_ttl_seconds: 900
+  public_cache_max_entries: 256
+  min_quality_score: 0.45
+  adaptive_storage_path: data/web_acquisition/adaptive_elements.db
+  firecrawl_local:
+    enabled: true
+    binary_path: ''
+    patched_sha256: ''
+    home_dir: data/web_acquisition/firecrawl_home
+    chrome_path: ''
+    browser: auto
+    start_timeout_seconds: 20
+    idle_shutdown_seconds: 600
+    scrape_timeout_ms: 30000
+    job_timeout_seconds: 120
+    max_concurrency: 4
+    map_limit_max: 500
+    crawl_limit_max: 50
+    crawl_depth_max: 3
+default_character: ''
+app_config_schema_version: 7
 llm_model: gpt-5.6-luna
 llm_provider: openai
 llm_provider_visibility:
@@ -57,7 +81,7 @@ ollama:
   cache_prompt: true
 openai_compatible_local:
   base_url: http://127.0.0.1:8080/v1
-  model: local-model
+  model: qwen4-35b-a3b-sc117-basalt-nvfp4
   api_key: dummy
   context_window_tokens: null
   context_budget:
@@ -67,7 +91,7 @@ openai_compatible_local:
     # legacy response_reserve_tokens (which otherwise stays a hard cap).
     tool_generation_max_tokens: null
     chars_per_token: 1.15
-  enable_tools: false
+  enable_tools: true
   enable_response_format: false
   enable_extra_body: false
   extra_body: {}
@@ -184,6 +208,15 @@ work_intelligence:
     enabled: true
     shadow_mode: true
     persist_metadata: true
+# edition:personal begin free-team
+aoidots:
+  kanban:
+    # How many cards run at the same time.
+    max_concurrent: 3
+  subagent:
+    # The model of AoiDots' temporary children (provider/model). Empty: the same as their parent.
+    model: ""
+# edition:personal end free-team
 openrouter:
   base_url: https://openrouter.ai/api/v1
   model: openai/gpt-5.5
@@ -195,19 +228,37 @@ deepinfra:
   base_url: https://api.deepinfra.com/v1/openai
   model: deepseek-ai/DeepSeek-V4-Flash
   reasoning_effort: high
+# edition:personal begin free-team
+hiapi:
+  base_url: https://api.hiapi.ai/v1
+  model: deepseek-v4.1-flash
+  tool_mode: native
+  # none は思考指定を送らない。high / max のときだけ thinking を付ける。
+  reasoning_effort: none
+  campaign:
+    enabled: false
+    header_name: ''
+    header_value: ''
+    starts_at: '2026-11-24T17:00:00+09:00'
+    ends_at: '2026-12-01T17:00:00+09:00'
+    daily_limit: 9500000
+    total_limit: 66500000
+    rpm: 10
+    concurrency: 2
+# edition:personal end free-team
 kimi:
   base_url: https://api.moonshot.ai/v1
   model: kimi-k3
   reasoning_effort: max
   context_window_tokens: 1048576
 codex_cli:
-  model: gpt-5-codex
+  model: gpt-6.3-astra
   reasoning_effort: medium
 claude_cli:
   model: default
   reasoning_effort: medium
 grok_cli:
-  model: grok-build
+  model: grok-4.7
 antigravity_cli:
   model: default
 llm_cli:
@@ -216,35 +267,28 @@ llm_cli:
   # CLI provider calls are more expensive than in-process/API tool rounds.
   # Keep profile-specific budgets bounded instead of inheriting the native
   # autonomous-work ceiling (120) directly.
-  chat_max_tool_rounds: 5
+  chat_max_tool_rounds: 8
   assisted_work_max_tool_rounds: 12
   autonomous_work_max_tool_rounds: 12
   review_max_tool_rounds: 2
   # Aggregate tool-result context sent to each CLI follow-up (characters).
   # The runtime clamps user values to a safe upper bound.
   tool_result_context_max_chars: 32000
-# Optional bridge for ordinary employee Agents running on a Windows endpoint.
-# This is intentionally disabled by default.  A deployment enables it only
-# after installing a companion/broker that verifies the authenticated AoiTalk
-# user against the endpoint's Windows token/SID.  No token, password, or
-# other secret belongs in this configuration; ``windows_bindings`` contains
-# identifiers and policy metadata only.
-native_employee_execution:
-  enabled: false
-  endpoint_id: ''
-  capability_ttl_seconds: 300
-  windows_bindings: {}
+# edition:personal begin voice
 runtime_feature_permissions:
   allowed_discord_user_ids: []
+# edition:personal end voice
 runtime_features:
   web_ui: true
   local_mic: false
   local_speaker: false
   tts: false
+  # edition:personal begin voice
   discord_bot: false
   discord_text: false
   discord_vc_input: false
   discord_vc_output: false
+  # edition:personal end voice
   console_input: false
 device_index: 0
 external_llm:
@@ -279,6 +323,13 @@ model_routing:
       base_url: ''
       api_key: ''
       reasoning_effort: ''
+    clip_ingest_strong:
+      inherit: true
+      provider: ''
+      model: ''
+      base_url: ''
+      api_key: ''
+      reasoning_effort: ''
     writing:
       inherit: true
       provider: ''
@@ -304,6 +355,32 @@ model_routing:
     image_mode: auto
     video_mode: auto
   overrides: {}
+# edition:personal begin personal-ai
+dola:
+  enabled: false
+  free_only: false
+  owner_user_id: ''
+  verified_models: {}
+claude_duet:
+  owner_user_id: ''
+  channel_url: ''
+  browser_context_id: ''
+  browser_account_label: ''
+gpt_dots:
+  target: ''
+  bot_id: ''
+# edition:personal end personal-ai
+agent_jobs:
+  specialty_teams:
+# edition:personal begin nsfw
+    nsfw:
+      local_route: null
+# edition:personal end nsfw
+  disabled_models: []
+  model_catalog: {}
+  route_health_reset_at: {}
+  provider_billing: {}
+  credit_allowance: {}
 model_roles:
   version: 0
   roles: {}
@@ -324,14 +401,11 @@ mage_vl:
   num_frames: 32
   max_pixels: 150000
   max_new_tokens: 256
+# edition:personal begin media
 integrations:
   spotify:
     enabled: false
-crowdworks:
-  evaluation_fallback:
-    # Retry only quota-budget denials from the pinned sol evaluation route.
-    enabled: true
-    model: gpt-5.6-luna
+# edition:personal end media
 external_model_privacy:
   # Personal installations preserve the historical direct transport path.
   # Enterprise overlays may override this to protected without changing the
@@ -341,12 +415,16 @@ external_model_privacy:
   notify: true
   semantic_redaction_enabled: true
   local_provider: openai_compatible_local
+  # クラウド送信の直前に、ローカルモデルが原文を文脈で読んで伏せる語を選ぶ。
+  # 空なら主ローカルモデルを使う。専用モデルに分ける時だけ名前を入れる。
   local_model: ''
-  # Semantic privacy detection is opt-in to a dedicated local model.  It must
-  # never inherit the primary chat model (which may emit hidden reasoning).
-  local_model_profile: {}
-  local_model_timeout_seconds: 8
-  local_model_max_tokens: 512
+  # 判断1回と、1送信全体の待ち時間(秒)。
+  judge_timeout_seconds: 180
+  judge_total_timeout_seconds: 900
+  # 伏せた後の文面を読み直す回数。
+  verify_passes: 1
+  # ユーザーごとのマスキングのオン/オフ(未設定なら mode に従う)。
+  user_masking: {}
   redaction_terms: []
   trusted_local_hosts: []
   raw_media_policy: block
@@ -361,6 +439,10 @@ browser_agent:
   enabled: true
   jev_enabled: true
   dedicated_enabled: false
+  moltskin_enabled: false
+  moltskin_launch_backend: manager
+  moltskin_profile_id: ''
+  moltskin_fallback_to_managed: true
   max_steps: 24
   timeout_seconds: 300
 
@@ -378,18 +460,15 @@ cloud_advisor:
   # Backend safety budget; intentionally not user-editable in v1 settings UI.
   max_consultations_per_turn: 1
 
+# edition:personal begin personal-ai
 chatgpt_web:
   profile_dir: '%LOCALAPPDATA%\AoiTalk\chatgpt-web-profile'
   response_timeout_seconds: 900
   max_rounds_per_turn: 20
-routing_profiles:
-  free-team:
-    display_name: 無料Team
-    enabled: true
-    main_pool_id: coordinator
-    max_fallbacks: 6
+# edition:personal end personal-ai
 search:
   provider: openai
+  x_provider: grok_build
   # Hosted Search in Enterprise requires an operator-approved egress route and
   # credential.  Personal callers retain the historical provider default.
   hosted_egress_enabled: false
@@ -401,6 +480,10 @@ search:
   - searxng
   - wikipedia
   local_max_results: 5
+  fetch_content_enabled: true
+  fetch_content_max_urls: 3
+  multi_query_enabled: true
+  max_context_chars: 8000
   jev_rerank_enabled: false
   # Enable only when this SearXNG instance returns public Web results, not intranet data.
   jev_rerank_searxng_public: false
@@ -408,10 +491,10 @@ search:
 deep_research:
   queue_capacity: 8
   worker_count: 1
-  planning_timeout_seconds: 30
+  planning_timeout_seconds: 180
   engine_timeout_seconds: 45
-  synthesis_timeout_seconds: 90
-  overall_timeout_seconds: 180
+  synthesis_timeout_seconds: 300
+  overall_timeout_seconds: 900
 memory:
   enabled: true
   enable_history_logging: true
@@ -434,6 +517,7 @@ memory:
   similarity_threshold: 0.3
   summary_max_tokens: 500
   summary_overlap: 2
+# edition:personal begin voice
 discord:
   default_mode: text
   max_history_length: 20
@@ -457,6 +541,7 @@ discord:
     auto_disconnect_timeout: 300
     channels: 2
     sample_rate: 48000
+# edition:personal end voice
 keyword_detection:
   enabled: true
   llm_model: gpt-5.6-luna
@@ -465,6 +550,7 @@ keyword_detection:
     enabled: true
     fallback_to_regex: true
     use_llm_extraction: true
+  # edition:personal begin media
   spotify:
     auto_queue:
       exclude_hours: 2.0
@@ -473,15 +559,15 @@ keyword_detection:
     enabled: true
     fallback_to_regex: true
     use_llm_extraction: true
+  # edition:personal end media
 skills:
   enabled: true
   directory: config/skills
+# edition:personal begin voice
 voice_sessions:
   default_mode: pipeline
   allowed_modes:
     - pipeline
-    - realtime_native
-    - realtime_character_tts
   realtime:
     provider: openai_realtime
     model: gpt-realtime-2.1
@@ -490,16 +576,14 @@ voice_sessions:
       type: semantic_vad
       interrupt_response: true
     input_transcription:
-      enabled: true
+      enabled: false
       model: gpt-4o-transcribe
     tools_profile: voice
   character_tts:
     segment_max_chars: 180
     segment_max_wait_ms: 450
     queue_depth: 2
-live_voice:
-  openai_realtime:
-    daily_spend_cap_usd: 1.0
+# edition:personal end voice
 apps:
   enabled: true
   actions:
@@ -531,72 +615,9 @@ apps:
     isolation:
       memory_limit_mb: 512
       require_network_isolation: true
-heartbeat:
+project_steward_schedule:
   enabled: true
-  directory: config/heartbeats
-  default_interval_minutes: 30
-agent_harness:
-  enabled: false
-  execution:
-    # The upper capability scope is enabled by default even when the polling
-    # harness itself is disabled.  Enterprise command tools require this
-    # server-owned WSL+bubblewrap backend and never fall back to host shell.
-    enabled: true
-    backend: wsl_bwrap
-    network: none
-    network_capability: none
-    external_read_grants: []
-    resource_limits:
-      timeout_seconds: 120
-      max_processes: 64
-      max_output_bytes: 32768
-      max_disk_bytes: 268435456
-      max_cpu_seconds: null
-      max_memory_bytes: null
-      max_background_seconds: 600
-  auto_start: false
-  polling_interval_ms: 30000
-  workflow_file: config/agent_harness/WORKFLOW.md
-  workspace_root: cache/agent_workspaces
-  workspace_base_ref: origin/main
-  workspace_branch_prefix: harness/
-  max_concurrent_agents: 1
-  max_concurrent_agents_by_state: {}
-  max_turns: 20
-  max_retry_backoff_ms: 300000
-  failure_retry_base_ms: 10000
-  tracker:
-    active_states:
-    - todo
-    - open
-    - in_progress
-    - review
-    terminal_states:
-    - closed
-    - cancelled
-    include_all_active_tasks: false
-    project_id: null
-  codex:
-    bin_path: codex
-    model: null
-    reasoning_effort: null
-    approval_policy: never
-    exec_sandbox: workspace-write
-    runner: codex_exec
-    stall_timeout_ms: 300000
-  claude:
-    bin_path: claude
-    model: null
-    reasoning_effort: null
-  custom_command:
-    command: null
-    args: []
-  hooks:
-    timeout_ms: 60000
-    after_create: null
-    before_run: null
-    after_run: null
-    before_remove: null
+  interval_minutes: 60
 cli_development_sessions:
   # The common CLI session API remains visible for diagnostics, but execution
   # is opt-in and fail-closed on a fresh installation.
@@ -611,19 +632,10 @@ cli_development_sessions:
     allowed_permission_modes:
     - native_default
 
-# Muse native link remains opt-in until its real-device acceptance is complete.
-muse_chat:
-  native_link: false
-
-decision_layer:
-  jev_free_team_routing_enabled: true
-  jev_free_team_shadow_mode: false
-  # Optional extra signal in the existing review loop; Host checks stay authoritative.
-  jev_completion_verification_enabled: false
-
 agentic_completion:
   max_rounds: 12
-  max_tool_rounds: 24
+  # Missing native override uses the route's default (24 for ordinary turns).
+  max_tool_rounds: null
   managed_workspace_max_rounds: 2
   work_max_rounds: 120
   assisted_work_max_rounds: 120
@@ -633,8 +645,12 @@ agentic_completion:
 runtime:
   # One typed Agent chat_turn keeps a shared request/tool budget across its
   # generation, review, and continuation callbacks.
-  agent_run_max_total_tokens: 200000
-  agent_run_max_tool_calls: 24
+  # Unset starts at 200000. Only measured local work with new observations
+  # can replenish prompt capacity. A numeric value is always cumulative.
+  agent_run_max_total_tokens: null
+  # Unset uses a progress window for local work and a fixed 24 elsewhere.
+  # Any explicit positive value (including 24) is a hard Run ceiling.
+  agent_run_max_tool_calls: null
 mcp_enabled: false
 mcp:
   servers:
@@ -669,6 +685,7 @@ mcp:
       env:
         OPENAI_API_KEY: ${OPENAI_API_KEY}
         XAI_API_KEY: ${XAI_API_KEY}
+    # edition:personal begin sns
     x_search:
       windows:
         command: venv\Scripts\python.exe
@@ -684,6 +701,7 @@ mcp:
         - x_search
       env:
         XAI_API_KEY: ${XAI_API_KEY}
+    # edition:personal end sns
     workspace:
       windows:
         command: venv\Scripts\python.exe
@@ -762,6 +780,9 @@ speech_recognition:
       device: cuda
       model: nvidia/parakeet-tdt_ctc-0.6b-ja
       stream_chunk_duration: 1.0
+    tinyasr:
+      language: ja
+      model: ja
     whisper:
       chunk_length: 1.0
       device: auto
@@ -794,6 +815,7 @@ reasoning:
     dependencies: 0.3
     conditional: 0.2
     data_transformation: 0.2
+# edition:personal begin voice
 tts:
   speed_adjustment: 1.0
   synthesis_timeout: 30.0
@@ -814,6 +836,9 @@ tts:
       cevio: detect_only
       nijivoice: detect_only
       gemini_tts: detect_only
+      drama3_tts: detect_only
+# edition:personal end voice
+# edition:personal begin voice
 tts_settings:
   voicevox:
     host: 127.0.0.1
@@ -873,6 +898,28 @@ tts_settings:
     language_code: ""
     timeout: 180.0
     max_chars_per_request: 600
+  drama3_tts:
+    # The Drama3 service owns model/voice caches and is managed separately.
+    # URL/launcher may be overridden by AOITALK_DRAMA3_* environment values.
+    base_url: http://127.0.0.1:18767
+    model: drama3-small
+    voice: none
+    response_format: wav
+    timeout: 900.0
+    startup_timeout: 30.0
+    auto_start: false
+    launcher: ""
+    v2:
+      # Drama-3-Japanese-v2 runs on a separate loopback service (default 18768).
+      # URL/launcher may be overridden by AOITALK_DRAMA3_V2_* environment values.
+      base_url: http://127.0.0.1:18768
+      launcher: ""
+      auto_start: false
+      startup_timeout: 30.0
+      temperature: 0.7
+      top_p: 0.7
+      top_k: 30
+# edition:personal end voice
 moderations: false
 use_tools: true
 rag:
@@ -907,6 +954,16 @@ web_interface:
   host: 127.0.0.1
   port: 3000
   auto_open_browser: true
+  memory:
+    maintenance:
+      enabled: true
+      interval_hours: 24
+      stale_days: 90
+      low_importance_max: 4
+      grace_days: 14
+      closed_task_days: 30
+      agent_memory_keep: 200
+      agent_memory_max_days: 180
   video_http_server:
     enabled: false
     host: 127.0.0.1
@@ -945,10 +1002,12 @@ os_operations:
 agents:
   filesystem:
     enabled: true
+# edition:personal begin media
 comfyui:
   url: http://127.0.0.1:8188
   default_workflow: config/comfyui_workflows/aoitalk_auto_sdxl.json
   timeout_seconds: 180
+# edition:personal end media
 knowledge:
   sources:
     default_include_patterns:
@@ -966,10 +1025,6 @@ knowledge:
   organizer:
     default_dry_run: true
     batch_size: 200
-local_agent_tasks:
-  command_workspace_unconfined:
-    user_ids: []
-    agent_calls: []
 mobile_ui:
   enabled: true
   default_view: chat
@@ -993,20 +1048,20 @@ mobile_ui:
 """
 
 
-def load_default_config() -> Dict[str, Any]:
+@lru_cache(maxsize=1)
+def _parsed_seed() -> Dict[str, Any]:
     sanitized = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]", "", DEFAULT_CONFIG_YAML)
-    config = yaml.safe_load(sanitized) or {}
-    # P5 no longer seeds the retired Team/Director/Subagent envelope or
-    # Execution Profiles.  Existing persisted values are archived by
-    # ``app_config_store`` before these branches are removed.
-    config.pop("agent_team", None)
-    config.pop("execution_profiles", None)
-    routing_profiles = config.get("routing_profiles")
-    free_team = routing_profiles.get("free-team") if isinstance(routing_profiles, dict) else None
-    if isinstance(free_team, dict):
-        free_team.pop("agent_team_enabled", None)
-        free_team.pop("llm_profiles", None)
-    config["app_config_schema_version"] = 3
+    return yaml.safe_load(sanitized) or {}
+
+
+def load_default_config() -> Dict[str, Any]:
+    # Only the static YAML is shared. Project the current profile and apply DB
+    # overrides to an independent tree, including nested lists and mappings.
+    config = deepcopy(_parsed_seed())
+    config["app_config_schema_version"] = 12
+    from .jobs.model_selection import validate as default_selection
+
+    config["agent_jobs"]["model_selection"] = default_selection({})
     # User/Project Files semantic index (search.files_index).  The canonical
     # default lives beside its validator; existing DB rows receive the new
     # branch through the store's missing-key default fill without touching

@@ -1,0 +1,242 @@
+:root {
+  --text-body: .875rem;
+  --text-item: .875rem;
+  --text-support: .8125rem;
+  --text-label: .8125rem;
+  --text-heading: 1rem;
+  --text-title: 1.125rem;
+  --text-dialog-title: 1.375rem;
+  /* One motion system (see shell/motion.ts). All durations and easings use these tokens.
+     quick: exits, hover/focus/selection, press, disclosure arrows. enter: overlays, notices, reveals.
+     slide: panels that come in from a screen edge and progress/metric bars. pulse: loading skeletons.
+     drift, idle: slow loops of the marks for getting ready, waiting and resting. */
+  --motion-quick: 150ms;
+  --motion-enter: 200ms;
+  --motion-slide: 240ms;
+  --motion-turn: 1600ms linear;
+  --motion-pulse: 1400ms ease-in-out;
+  --motion-drift: 7000ms linear;
+  --motion-idle: 4500ms ease-in-out;
+  --ease-enter: cubic-bezier(.2,.8,.3,1);
+  --ease-exit: cubic-bezier(.4,0,1,1);
+  --motion-rise: 4px;
+  color-scheme: light dark;
+  --background: light-dark(#fff, #25292f);
+  --foreground: light-dark(#172033, #f0f2f5);
+  --sidebar: light-dark(#f1f4f8, #2b3038);
+  --muted: light-dark(#f7f9fb, #333942);
+  --muted-foreground: light-dark(#536176, #b5bfce);
+  --border: light-dark(#dae1e9, #454e59);
+  --input: light-dark(#8290a3, #808c9c);
+  --primary: light-dark(#006e71, #44ddc1);
+  --primary-foreground: light-dark(#fff, #132f2b);
+  --accent: light-dark(#d7efef, #21484a);
+  --accent-foreground: light-dark(#075d60, #9ceee1);
+  --destructive: light-dark(#ae2631, #ffb4ab);
+  --ok: light-dark(#11663f, #6ee7b7);
+  --warn: light-dark(#8a5300, #fcd34d);
+  --surface: light-dark(#ffffff, #2b3038);
+  --shell-surface: var(--sidebar);
+  --shell-divider: 1px solid var(--border);
+  --shell-inset: 16px;
+  --shell-bar-height: max(42px, 1.5rem + 17px);
+  --shell-field: color-mix(in srgb, var(--foreground) 4%, var(--shell-surface));
+  --shell-field-border: color-mix(in srgb, var(--foreground) 12%, var(--input));
+  --shell-hover: color-mix(in srgb, var(--primary) 7%, var(--shell-surface));
+  --shell-selected: color-mix(in srgb, var(--primary) 6%, var(--accent));
+  --radius: 8px;
+  --menu-radius: 12px;
+  --menu-shadow: 0 8px 28px light-dark(rgb(18 35 52 / 16%), rgb(0 0 0 / 34%));
+  --control-focus: color-mix(in srgb, var(--primary) 6%, var(--background));
+  --menu-hover: color-mix(in srgb,var(--foreground) 7%,var(--background));
+  font-family: Inter, 'Yu Gothic UI', 'Hiragino Sans', 'Noto Sans JP', system-ui, sans-serif;
+  color: var(--foreground);
+  background: var(--background);
+  caret-color: var(--primary);
+  scrollbar-color: var(--input) transparent;
+}
+
+:root[data-theme='light'] { color-scheme: light; }
+:root[data-theme='dark'] { color-scheme: dark; }
+* { box-sizing: border-box; }
+body { margin: 0; font-size: var(--text-body); line-height: 1.55; }
+::selection { color: var(--primary-foreground); background: var(--primary); }
+h1, h2, p, dl, dd { margin: 0; }
+h1, h2 { font-size: var(--text-title); text-wrap: pretty; }
+button, input, textarea, select { font: inherit; color: inherit; background: transparent; }
+h3 { font-size: var(--text-heading); }
+small { font-size: var(--text-support); }
+button, option, [role=menu], [role=listbox] { font-size: var(--text-item); }
+input, textarea, select { font-size: var(--text-body); }
+svg { flex: none; }
+button, select { cursor: pointer; touch-action: manipulation; }
+button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: var(--radius);
+  font-weight: 500;
+}
+button, a, [role=option] { transition: background-color var(--motion-quick), color var(--motion-quick); }
+@media (prefers-reduced-motion:reduce) { button, a, [role=option] { transition:none; } }
+button:enabled:hover { background: var(--muted); }
+button:disabled { cursor: default; color: var(--muted-foreground); }
+:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
+::placeholder { color: var(--muted-foreground); }
+input, textarea, select[name='credential_source'] { border: 1px solid var(--input); border-radius: var(--radius); padding: 8px 12px; }
+input, textarea, select { background-color: var(--background); min-width: 0; }
+.primary { background: var(--primary); color: var(--primary-foreground); }
+.primary:enabled:hover { background: color-mix(in srgb, var(--primary), var(--foreground) 12%); }
+.primary:disabled { background: var(--muted); }
+.outline { border: 1px solid var(--input); }
+.icon { padding: 7px; color: var(--muted-foreground); }
+.icon:enabled:hover { color: var(--primary); }
+[role='alert'] { color: var(--destructive); font-size: var(--text-support); overflow-wrap: anywhere; }
+button, input, select, textarea { min-height: 2rem; }
+input[type="checkbox"], input[type="radio"] { min-height: 0; accent-color: var(--primary); }
+select { border: 1px solid var(--input); border-radius: var(--radius); padding: 6px 8px; }
+:is(input:not([type=checkbox],[type=radio],[type=range],[type=color]), textarea, select, button.outline):focus-visible {
+  outline-offset: -2px;
+  border-color: var(--primary);
+  background-color: var(--control-focus);
+}
+button[aria-haspopup]:enabled:active { transform: none; }
+/* Keep native form semantics for small fixed enumerations. */
+@supports (appearance: base-select) {
+  select:not([multiple],[size]), select:not([multiple],[size])::picker(select) { appearance: base-select; }
+  select:not([multiple],[size]) { align-items: center; gap: 6px; }
+  select:not([multiple],[size])::picker-icon {
+    content: '';
+    width: 16px;
+    height: 16px;
+    margin-inline-start: auto;
+    flex: none;
+    background-color: var(--muted-foreground);
+    mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E") center / contain no-repeat;
+  }
+  select:not([multiple],[size]):is(:focus-visible,:open)::picker-icon { background-color: var(--primary); }
+  select:not([multiple],[size]):open::picker-icon { transform: rotate(180deg); }
+  select:not([multiple],[size])::picker(select) {
+    margin-block: 4px;
+    width: anchor-size(width);
+    min-width: min(10rem, 95vw);
+    max-width: min(24rem, 95vw);
+    max-height: min(22rem, 55dvh);
+    padding: 4px;
+    scrollbar-width: thin;
+    overscroll-behavior: contain;
+    border: 1px solid var(--border);
+    border-radius: var(--menu-radius);
+    box-shadow: var(--menu-shadow);
+    background: var(--background);
+    color: var(--foreground);
+  }
+  select:not([multiple],[size]) option {
+    background: transparent;
+    color: var(--foreground);
+    border-radius: var(--radius);
+    padding: 6px 8px;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  select:not([multiple],[size]) option:checked { background: var(--accent); color: var(--accent-foreground); }
+  select:not([multiple],[size]) option:enabled:hover { background: var(--muted); }
+  select:not([multiple],[size]) option:disabled { color: var(--muted-foreground); }
+  select:not([multiple],[size]) option:focus-visible { outline-offset: -2px; }
+}
+@media (forced-colors: active) {
+  @supports (appearance: base-select) {
+    select:not([multiple],[size])::picker-icon { background-color: ButtonText; }
+  }
+}
+a { color: var(--primary); text-underline-offset: .18em; }
+a:hover { text-decoration-thickness: 2px; }
+.comboField { display: grid; min-width: 0; gap: 5px; font-size: var(--text-support); }
+.comboField > button[aria-haspopup=listbox] { width: 100%; }
+.muted { color: var(--muted-foreground); }
+.brand, .appearance { display: flex; align-items: center; gap: 8px; }
+.brand { font-size: var(--text-heading); font-weight: 700; letter-spacing: -.035em; }
+.brand svg { color: var(--primary); }
+.appearance, .logout { font-size: var(--text-item); color: var(--muted-foreground); }
+.appearance { padding-inline: 10px; border-radius: var(--radius); }
+.appearance select { padding: 8px 0; flex: 1; color: inherit; background: transparent; border: 0; }
+.appearance option { color: var(--foreground); background: var(--background); }
+
+.login form, .login label:not(.appearance) { display: grid; gap: 8px; }
+.login { position: relative; isolation: isolate; min-height: 100dvh; display: grid; align-content: center; justify-items: center; padding: 24px; }
+.login-grid {
+  position: absolute; inset: 0; z-index: -1; pointer-events: none;
+  color: var(--primary);
+  background: linear-gradient(currentColor 1px, transparent 1px) center / 40px 40px,
+              linear-gradient(90deg,currentColor 1px, transparent 1px) center / 40px 40px;
+  mask-image: radial-gradient(ellipse at center, transparent 32%, #000 55%, transparent 85%);
+  opacity: .055;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .login-grid::before, .login-grid::after {
+    content: ''; position: absolute; inset: 0;
+    background: conic-gradient(at 40px 40px, transparent 75%, currentColor 0) center / 280px 200px;
+    animation: loginCells 5.75s ease-in-out infinite;
+  }
+  .login-grid::after {
+    background-size: 360px 280px;
+    animation-delay: -2.875s;
+  }
+}
+@keyframes loginCells { 0%, 78%, 100% { opacity: 0; } 39% { opacity: 1; } }
+.login form { width: min(100%, 21rem); gap: 20px; }
+.login .brand { margin-bottom: 8px; }
+.login .primary { min-height: 40px; }
+.login .appearance { justify-self: center; }
+.login input { width: 100%; }
+
+@media (prefers-reduced-motion: no-preference) {
+  button {
+    transition:
+      transform var(--motion-quick) var(--ease-enter),
+      background-color var(--motion-quick) var(--ease-enter),
+      border-color var(--motion-quick) var(--ease-enter),
+      color var(--motion-quick) var(--ease-enter);
+  }
+  /* Controls locked for the length of a short save do not blink; they dim only when the wait is noticeable. */
+  button:disabled { transition-delay: var(--motion-slide); }
+  button:enabled:active { transform: translateY(1px); }
+  a {
+    transition:
+      background-color var(--motion-quick) var(--ease-enter),
+      color var(--motion-quick) var(--ease-enter),
+      box-shadow var(--motion-quick) var(--ease-enter);
+  }
+  :is(input, textarea, select) {
+    transition:
+      border-color var(--motion-quick) var(--ease-enter),
+      background-color var(--motion-quick) var(--ease-enter);
+  }
+  @supports (appearance: base-select) {
+    select:not([multiple],[size])::picker-icon {
+      transition:
+        transform var(--motion-quick) var(--ease-enter),
+        background-color var(--motion-quick) var(--ease-enter);
+    }
+  }
+  [role='alert'] {
+    animation: enter-rise var(--motion-enter) var(--ease-enter);
+  }
+}
+
+.centered { display: flex; min-height: 0; flex-direction: column; align-items: center; justify-content: center; gap: 12px; padding: 24px; overflow: auto; }
+body > .centered { min-height: 100dvh; }
+.password-form { display: grid; gap: 20px; width: min(100%, 21rem); }
+.password-form label { display: grid; gap: 8px; }
+
+/* Shared row ordering */
+[data-reorder-list] { position: relative; }
+[data-reorder-list][tabindex="0"] { cursor: grab; }
+[data-reorder-list]:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
+[data-reorder-dragging="true"] { background: var(--shell-selected); cursor: grabbing; opacity: .7; user-select: none; }
+[data-reorder-before="true"]::before, [data-reorder-after="true"]::after { content: ""; position: absolute; inset-inline: 0; height: 2px; background: var(--primary); pointer-events: none; z-index: 2; }
+[data-reorder-before="true"]::before { top: 0; }
+[data-reorder-after="true"]::after { bottom: 0; }

@@ -2,7 +2,7 @@
 
 The history filter needs one state that is shared by the Web and native
 clients.  The state is deliberately derived at read time from the existing
-conversation/run/dialogue rows; it is not a second lifecycle column on a
+conversation, run, and Job rows; it is not a second lifecycle column on a
 session.  ``project_conversation_statuses`` performs a bounded number of
 queries for the complete visible page and never performs a query per
 conversation.
@@ -39,8 +39,6 @@ from sqlalchemy.sql.functions import FunctionElement
 
 from ..memory.database import get_database_manager
 from ..memory.models import (
-    AgentDialogue,
-    AgentDialogueInput,
     AgentRun,
     ConversationMessage,
 )
@@ -62,21 +60,13 @@ _FAILURE_RUN_STATES = frozenset(
 )
 _AUTO_CLEARING_FAILURE_RUN_STATES = frozenset({"failed", "uncertain"})
 FAILURE_ATTENTION_TTL = timedelta(hours=24)
-_TERMINAL_DIALOGUE_STATES_EXCLUDING_PENDING = frozenset({"cancelled", "expired"})
 _IGNORED_ASSISTANT_GENERATION_STATES = frozenset(
     {"cancelled", "failed", "error", "partial", "input_pending", "awaiting_input"}
 )
 _ASSISTANT_COMPLETION_MARKERS = (
-    "agent_dialogue_input_id",
-    "dialogue_input_id",
     "input_id",
     "agent_question",
     "human_question",
-    "root_control_turn",
-    "root_agent_control_relay",
-    "agent_dialogue_control_relay",
-    "agent_control_actor",
-    "source_human_control",
     "budget_blocked",
     "restart_recovery_state",
     "safe_error_code",
@@ -309,24 +299,14 @@ def _assistant_is_completion(
     if any(
         metadata.get(key) not in (None, "", False)
         for key in (
-            "agent_dialogue_input_id",
-            "dialogue_input_id",
-            "input_id",
+                            "input_id",
             "agent_question",
             "human_question",
-            "root_control_turn",
-            "root_agent_control_relay",
-            "agent_dialogue_control_relay",
-            "agent_control_actor",
-            "source_human_control",
-            "budget_blocked",
+                                                    "budget_blocked",
             "restart_recovery_state",
             "safe_error_code",
         )
     ):
-        return False
-    dialogue_metadata = metadata.get("agent_dialogue")
-    if isinstance(dialogue_metadata, Mapping) and dialogue_metadata.get("failure"):
         return False
     if metadata.get("input_type") not in (None, "", False):
         return False
@@ -385,33 +365,23 @@ def project_conversation_status_projection(
     last_read_at: Any = None,
     runs: Sequence[Any] = (),
     assistant_messages: Sequence[Any] = (),
-    human_inputs: Sequence[Any] = (),
+    has_waiting_card: bool = False,
     now: datetime | None = None,
 ) -> ConversationStatusProjection:
     """Project one session into the four shared history filter states.
 
     ``runs`` contains the Run rows for this session.  Run creation order is
     used for failure supersession: a newer successful Run clears an older
-    failed Run, even if the older row receives a late update.  ``human_inputs``
-    contains only the latest input revision for each dialogue after the batch
-    loader has collapsed revisions.
+    failed Run, even if the older row receives a late update. Waiting Jobs
+    associated with the session require attention.
     """
 
     normalized_runs = list(runs)
-    normalized_inputs = tuple(_collapse_latest_inputs(human_inputs).values())
     completion_at = _latest_completion_at(
         runs=normalized_runs,
         assistant_messages=assistant_messages,
     )
-    has_human_attention = any(
-        str(_row_value(item, "state", "") or "").casefold() == "pending"
-        and str(_row_value(item, "input_kind", "") or "").casefold() == "human_question"
-        and _row_value(item, "answer_message_id") in (None, "")
-        and str(_row_value(item, "dialogue_state", "") or "").casefold()
-        not in _TERMINAL_DIALOGUE_STATES_EXCLUDING_PENDING
-        for item in normalized_inputs
-    )
-    if has_human_attention:
+    if has_waiting_card:
         return ConversationStatusProjection("needs_attention", completion_at)
 
     # A failed attempt remains actionable while a retry is active.  A newer
@@ -473,7 +443,7 @@ def project_conversation_status(
     last_read_at: Any = None,
     runs: Sequence[Any] = (),
     assistant_messages: Sequence[Any] = (),
-    human_inputs: Sequence[Any] = (),
+    has_waiting_card: bool = False,
     now: datetime | None = None,
 ) -> ConversationStatus:
     """Return only the four-state value for callers that do not need a fence."""
@@ -482,27 +452,11 @@ def project_conversation_status(
         last_read_at=last_read_at,
         runs=runs,
         assistant_messages=assistant_messages,
-        human_inputs=human_inputs,
+        has_waiting_card=has_waiting_card,
         now=now,
     ).status
 
 
-def _collapse_latest_inputs(rows: Sequence[Any]) -> dict[str, Any]:
-    """Keep the latest input revision so answered/cancelled rows clear stale pending rows."""
-
-    latest: dict[str, Any] = {}
-    for row in rows:
-        dialogue_id = _id(_row_value(row, "dialogue_id"))
-        if dialogue_id is None:
-            continue
-        previous = latest.get(dialogue_id)
-        revision = int(_row_value(row, "revision", 0) or 0)
-        previous_revision = int(_row_value(previous, "revision", 0) or 0) if previous is not None else -1
-        if previous is None or revision > previous_revision or (
-            revision == previous_revision and _created_key(row) > _created_key(previous)
-        ):
-            latest[dialogue_id] = row
-    return latest
 
 
 async def project_conversation_statuses(
@@ -532,13 +486,11 @@ async def project_conversation_statuses(
         return {}
 
     own_session = db_session is None
-    db = db_session
-    if own_session:
-        db = await get_database_manager().get_session()
+    db = await get_database_manager().get_session() if db_session is None else db_session
 
     runs: list[Any] = []
     messages: list[Any] = []
-    input_rows: list[Any] = []
+    waiting_sessions: set[str] = set()
     try:
         # A fixed batch is deliberately used rather than a query per session.
         # Columns are selected explicitly so encrypted message bodies never
@@ -662,7 +614,6 @@ async def project_conversation_statuses(
                 ~_json_marker_is_active(message_metadata, (marker,))
                 for marker in _ASSISTANT_COMPLETION_MARKERS
             ),
-            ~_json_value_is_truthy(message_metadata, ("agent_dialogue", "failure")),
             ~_json_marker_is_active(message_metadata, ("input_type",)),
             ~_json_value_is_truthy(message_metadata, ("partial",)),
         )
@@ -723,110 +674,11 @@ async def project_conversation_statuses(
                 }
             )
 
-        input_rank = func.row_number().over(
-            partition_by=AgentDialogueInput.dialogue_id,
-            order_by=(
-                desc(AgentDialogueInput.revision).nulls_last(),
-                desc(AgentDialogueInput.created_at).nulls_last(),
-                desc(AgentDialogueInput.id).nulls_last(),
-            ),
-        ).label("status_rank")
-        input_latest = (
-            select(
-                AgentDialogueInput.id,
-                AgentDialogueInput.dialogue_id,
-                AgentDialogueInput.input_kind,
-                AgentDialogueInput.state,
-                AgentDialogueInput.answer_message_id,
-                AgentDialogueInput.source_run_id,
-                AgentDialogueInput.revision,
-                AgentDialogueInput.created_at,
-                AgentDialogue.root_session_id,
-                AgentDialogue.worker_session_id,
-                AgentRun.session_id.label("source_session_id"),
-                AgentDialogue.state.label("dialogue_state"),
-                input_rank,
-            )
-            .join(
-                AgentDialogue,
-                AgentDialogue.id == AgentDialogueInput.dialogue_id,
-            )
-            .outerjoin(
-                AgentRun,
-                AgentRun.id == AgentDialogueInput.source_run_id,
-            )
-            .where(
-                or_(
-                    AgentDialogue.root_session_id.in_(normalized_ids),
-                    AgentDialogue.worker_session_id.in_(normalized_ids),
-                )
-            )
-            .subquery()
-        )
-        input_latest = select(input_latest).where(
-            input_latest.c.status_rank == 1
-        ).cte("latest_dialogue_inputs")
-        answer_message_id = cast(input_latest.c.answer_message_id, String)
-        input_allowed = and_(
-            func.lower(input_latest.c.input_kind) == "human_question",
-            func.lower(input_latest.c.state) == "pending",
-            or_(
-                input_latest.c.answer_message_id.is_(None),
-                answer_message_id == literal(""),
-            ),
-            or_(
-                input_latest.c.dialogue_state.is_(None),
-                ~func.lower(input_latest.c.dialogue_state).in_(
-                    _TERMINAL_DIALOGUE_STATES_EXCLUDING_PENDING
-                ),
-            ),
-        )
-        input_columns = [
-            input_latest.c[column_name]
-            for column_name in (
-                "id",
-                "dialogue_id",
-                "input_kind",
-                "state",
-                "answer_message_id",
-                "source_run_id",
-                "source_session_id",
-                "revision",
-                "created_at",
-                "root_session_id",
-                "worker_session_id",
-                "dialogue_state",
-                "status_rank",
-            )
-        ]
-        root_inputs = select(
-            *input_columns,
-            input_latest.c.root_session_id.label("projected_session_id"),
-        ).where(
-            input_latest.c.root_session_id.in_(normalized_ids),
-            input_allowed,
-        )
-        worker_inputs = select(
-            *input_columns,
-            input_latest.c.worker_session_id.label("projected_session_id"),
-        ).where(
-            input_latest.c.worker_session_id.in_(normalized_ids),
-            input_latest.c.source_session_id == input_latest.c.worker_session_id,
-            input_allowed,
-        )
-        visible_inputs = union_all(root_inputs, worker_inputs).subquery()
-        visible_input_rank = func.row_number().over(
-            partition_by=visible_inputs.c.projected_session_id,
-            order_by=(
-                desc(visible_inputs.c.revision).nulls_last(),
-                desc(visible_inputs.c.created_at).nulls_last(),
-                desc(visible_inputs.c.id).nulls_last(),
-            ),
-        ).label("session_rank")
-        input_source = select(visible_inputs, visible_input_rank).subquery()
-        input_rows = await fetch_rows(
-            select(input_source).where(input_source.c.session_rank == 1)
-        )
+        from ..memory.models import KanbanCard
+
+        waiting_rows = await fetch_rows(select(KanbanCard.conversation_id).where(
+            KanbanCard.folded_into.is_(None), KanbanCard.conversation_id.in_(normalized_ids), KanbanCard.status == "blocked"))
+        waiting_sessions = {str(_row_value(row, "conversation_id")) for row in waiting_rows}
     finally:
         if own_session:
             await db.close()
@@ -843,31 +695,13 @@ async def project_conversation_statuses(
         if session_id is not None:
             messages_by_session[session_id].append(row)
 
-    latest_inputs = _collapse_latest_inputs(input_rows)
-    inputs_by_session: dict[str, list[Any]] = defaultdict(list)
-    for row in latest_inputs.values():
-        root_session_id = _id(_row_value(row, "root_session_id"))
-        worker_session_id = _id(_row_value(row, "worker_session_id"))
-        source_session_id = _id(_row_value(row, "source_session_id"))
-        if root_session_id in normalized_text_ids:
-            inputs_by_session[root_session_id].append(row)
-        # A worker-side status is only projected from an input whose durable
-        # source Run belongs to that worker session.  This prevents a
-        # participant-visible child session from learning a pending input
-        # attached solely to an inaccessible/private root.
-        if (
-            worker_session_id in normalized_text_ids
-            and source_session_id == worker_session_id
-        ):
-            inputs_by_session[worker_session_id].append(row)
-
     read_map = last_read_at_by_session or {}
     return {
         session_id: project_conversation_status_projection(
             last_read_at=read_map.get(session_id),
             runs=runs_by_session.get(session_id, ()),
             assistant_messages=messages_by_session.get(session_id, ()),
-            human_inputs=inputs_by_session.get(session_id, ()),
+            has_waiting_card=session_id in waiting_sessions,
         )
         for session_id in normalized_text_ids
     }

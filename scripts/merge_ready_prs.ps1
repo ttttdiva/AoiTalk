@@ -4,7 +4,8 @@ param(
     [ValidateSet("merge", "squash", "rebase")]
     [string]$Method = "merge",
     [switch]$Execute,
-    [switch]$SkipChecks
+    [switch]$SkipChecks,
+    [string[]]$VerifiedHead = @()
 )
 
 $ErrorActionPreference = "Stop"
@@ -69,7 +70,7 @@ if ($Pr.Count -gt 0) {
     $prs = foreach ($number in $Pr) {
         Read-GhJson @(
             "pr", "view", "$number",
-            "--json", "number,title,isDraft,mergeStateStatus,headRefName,baseRefName"
+            "--json", "number,title,isDraft,headRefName,baseRefName,headRefOid"
         )
     }
 } else {
@@ -77,7 +78,7 @@ if ($Pr.Count -gt 0) {
         "pr", "list",
         "--state", "open",
         "--base", $Base,
-        "--json", "number,title,isDraft,mergeStateStatus,headRefName,baseRefName"
+        "--json", "number,title,isDraft,headRefName,baseRefName,headRefOid"
     )
 }
 
@@ -94,7 +95,9 @@ foreach ($prInfo in $prs) {
     "TITLE=$($prInfo.title)"
     "HEAD=$($prInfo.headRefName)"
     "BASE=$($prInfo.baseRefName)"
-    "MERGE_STATE=$($prInfo.mergeStateStatus)"
+    $headSha = [string]$prInfo.headRefOid
+    if ($headSha -notmatch '^[0-9a-f]{40}$') { throw "PR #$number head SHA unavailable" }
+    "HEAD_SHA=$headSha"
 
     if ($prInfo.isDraft) {
         throw "PR #$number is draft"
@@ -105,15 +108,18 @@ foreach ($prInfo in $prs) {
         throw "PR #$number requires release handling; do not use fast-path gh merge"
     }
 
-    if (-not $SkipChecks) {
-        Invoke-Checked gh @("pr", "checks", "$number", "--watch=false")
+    # Hosted Actions are intentionally disabled. Verify the exact PR head locally.
+    # -SkipChecks is retained for CLI compatibility, not to bypass local verification.
+    if ($Execute -and $VerifiedHead -notcontains $headSha) {
+        throw "PR #$($number): run local verification on head $headSha, then pass -VerifiedHead $headSha."
     }
+    if (!$Execute) { "LOCAL_VERIFICATION_HEAD=$headSha" }
 
     if ($Execute) {
-        Invoke-Checked gh @("pr", "merge", "$number", "--$Method", "--delete-branch")
+        Invoke-Checked gh @("pr", "merge", "$number", "--$Method", "--delete-branch", "--match-head-commit", $headSha)
         "MERGED=#$number"
     } else {
-        "DRY_RUN=gh pr merge $number --$Method --delete-branch"
+        "DRY_RUN=gh pr merge $number --$Method --delete-branch --match-head-commit $headSha"
     }
 }
 

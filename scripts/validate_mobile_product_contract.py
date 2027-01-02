@@ -1,26 +1,30 @@
 #!/usr/bin/env python3
 """Validate the native Mobile Product Contract.
 
-The product contract is intentionally small: it is a P0 capability registry,
-not an inventory of every backend route.  This validator checks the invariants
-that make the registry useful in CI:
+This local gate checks the Expo migration baseline and Kotlin/Compose bindings.
+Static source checks do not replace device acceptance.
+
 
 * API references are OpenAPI ``operationId`` values, never raw routes.
 * critical capabilities cannot cross a Next.js BFF transport.
-* every declared native route exists exactly once and every screen file is
-  represented (orphan routes are therefore detected).
+* Expo routes stay protected and every Android destination is dispatched.
+* every route, entry point, capability and operation has Android evidence.
 * tabs, entry points, capability routes, and implementation files are
   reachable and internally consistent.
 * scope/permission metadata is explicit and cannot silently become public.
 
+New Compose capabilities link every acceptance scenario to a Kotlin test.
 No server is started and no network is used.  The command is deterministic and
 can be run from a clean checkout with the committed OpenAPI artifact.
 """
 from __future__ import annotations
 
 import argparse
+from functools import cache
 import json
+import re
 import sys
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
@@ -37,6 +41,19 @@ class ContractValidationError(ValueError):
     """Raised by :func:`validate_or_raise` when the contract is invalid."""
 
 
+def read_openapi(path: Path) -> dict[str, Any]:
+    """共有の契約に、同じ場所へ分けて置いた任意モジュールの契約を重ねて返す。"""
+    openapi = _read_json(path)
+    for extra in sorted(path.parent.glob("*.json")):
+        if path.name != DEFAULT_OPENAPI.name or extra.name == path.name:
+            continue
+        part = _read_json(extra)
+        for route, item in part.get("paths", {}).items():
+            openapi["paths"][route] = {**openapi["paths"].get(route, {}), **item}
+        openapi["components"]["schemas"].update(part.get("components", {}).get("schemas", {}))
+    return openapi
+
+
 def _read_json(path: Path) -> dict[str, Any]:
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
@@ -47,6 +64,25 @@ def _read_json(path: Path) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ContractValidationError(f"JSON root must be an object: {path}")
     return value
+
+
+def load_openapi(path: Path = DEFAULT_OPENAPI) -> dict[str, Any]:
+    """共有契約に、同じフォルダの個人版の機能の契約を足して読む。
+
+    Mobile は個人版の機能も呼ぶため、配布版と共有する契約だけでは照合できない。
+    個人版の機能を持たない配布には personal-features.json が無い。
+    """
+
+    openapi = _read_json(path)
+    personal = path.with_name("personal-features.json")
+    if path.name == DEFAULT_OPENAPI.name and personal.is_file():
+        fragment = _read_json(personal)
+        paths = openapi.setdefault("paths", {})
+        for route, item in fragment.get("paths", {}).items():
+            paths[route] = {**paths.get(route, {}), **item}
+        schemas = openapi.setdefault("components", {}).setdefault("schemas", {})
+        schemas.update(fragment.get("components", {}).get("schemas", {}))
+    return openapi
 
 
 def _type_name(value: Any) -> str:
@@ -112,14 +148,14 @@ def _shape_errors(contract: Mapping[str, Any]) -> list[str]:
 
     The checked-in JSON Schema remains the normative structure for tooling that
     has ``jsonschema`` installed.  Keeping this equivalent minimum check here
-    makes the CI gate usable without adding a runtime dependency to the app.
+    keeps the local gate usable without adding a runtime dependency to the app.
     """
 
     errors: list[str] = []
-    _allowed(contract, ["$schema", "contract_version", "product", "navigation", "capabilities"], "$", errors)
-    _required(contract, ["contract_version", "product", "navigation", "capabilities"], "$", errors)
-    if contract.get("contract_version") != "mobile-product-contract/v1":
-        errors.append("$.contract_version: must be mobile-product-contract/v1")
+    _allowed(contract, ["$schema", "contract_version", "product", "navigation", "capabilities", "android"], "$", errors)
+    _required(contract, ["contract_version", "product", "navigation", "capabilities", "android"], "$", errors)
+    if contract.get("contract_version") != "mobile-product-contract/v2":
+        errors.append("$.contract_version: must be mobile-product-contract/v2")
 
     product = _expect_object(contract.get("product"), "$.product", errors)
     if product is not None:
@@ -172,6 +208,8 @@ def _shape_errors(contract: Mapping[str, Any]) -> list[str]:
             _string(route.get("path"), f"{location}.path", errors)
             if not isinstance(route.get("auth_required"), bool):
                 errors.append(f"{location}.auth_required: expected boolean")
+            elif not route["auth_required"] and rid not in {"root", "auth.login", "native-intent", "tabs.settings.server_power"}:
+                errors.append(f"{location}: authenticated route cannot become public")
             if not isinstance(route.get("tab"), bool):
                 errors.append(f"{location}.tab: expected boolean")
             route_entries = route.get("entry_points")
@@ -188,6 +226,8 @@ def _shape_errors(contract: Mapping[str, Any]) -> list[str]:
             location = f"$.navigation.entry_points[{eid!r}]"
             _allowed(entry, ["id", "kind", "target", "from", "notes"], location, errors)
             _required(entry, ["kind", "target"], location, errors)
+            if "from" in entry and entry.get("from") not in entry_index and entry.get("from") not in route_index:
+                errors.append(f"{location}: unknown source {entry.get('from')!r}")
             if entry.get("target") not in route_index:
                 errors.append(f"{location}.target: unknown route {entry.get('target')!r}")
 
@@ -234,16 +274,41 @@ def _shape_errors(contract: Mapping[str, Any]) -> list[str]:
             )
             if cap.get("criticality") not in {"p0", "p1", "p2"}:
                 errors.append(f"{location}.criticality: invalid value")
-            if cap.get("transport") not in {"fastapi", "sync", "local", "external", "next_bff"}:
+            if cap.get("transport") not in {"axum", "sync", "local", "external", "next_bff"}:
                 errors.append(f"{location}.transport: invalid value")
             if not isinstance(cap.get("operations"), list):
                 errors.append(f"{location}.operations: expected array")
             mobile = _expect_object(cap.get("mobile"), f"{location}.mobile", errors)
             if mobile is not None:
+                for key in ("routes", "entry_points"):
+                    values = mobile.get(key)
+                    if not isinstance(values, list) or not values or not all(isinstance(v, str) and v for v in values):
+                        errors.append(f"{location}.mobile.{key}: expected non-empty string array")
                 _allowed(mobile, ["routes", "entry_points", "implementation"], f"{location}.mobile", errors)
                 _required(mobile, ["routes", "entry_points", "implementation"], f"{location}.mobile", errors)
-            _expect_object(cap.get("scope"), f"{location}.scope", errors)
-            _expect_object(cap.get("offline"), f"{location}.offline", errors)
+            scope = _expect_object(cap.get("scope"), f"{location}.scope", errors)
+            if scope is not None:
+                _required(scope, ["kind", "visibility"], f"{location}.scope", errors)
+                if cid != "auth.login" and ("public" in (scope.get("kind"), scope.get("visibility"))
+                        or (isinstance(cap.get("roles"), list) and "anonymous" in cap["roles"])
+                        or (isinstance(cap.get("permissions"), list) and "public" in cap["permissions"])):
+                    errors.append(f"{location}: private capability cannot become public")
+            offline = _expect_object(cap.get("offline"), f"{location}.offline", errors)
+            if offline is not None:
+                _required(offline, ["read", "mutation", "reconnect"], f"{location}.offline", errors)
+                if cap.get("mutation") in {"local_first", "outbox_replay"} and (
+                    offline.get("mutation") != "queue" or offline.get("reconnect") not in {"resume", "replay_outbox"}
+                    or (cap.get("persistence") not in {"sqlite_and_outbox", "outbox"}
+                        and not (cid == "operations.aoidots_resident" and cap.get("persistence") == "async_storage_cache"))
+                ):
+                    errors.append(f"{location}: local edits require durable scoped replay")
+                if cap.get("mutation") == "direct_online" and offline.get("mutation") == "queue":
+                    errors.append(f"{location}: online operation cannot be queued for replay")
+            for key in ("roles", "permissions"):
+                values = cap.get(key)
+                if isinstance(values, list) and (not all(isinstance(v, str) and v for v in values)
+                                                or len(set(values)) != len(values)):
+                    errors.append(f"{location}.{key}: expected unique role or permission names")
             for key in ("roles", "permissions", "acceptance"):
                 if not isinstance(cap.get(key), list) or not cap.get(key):
                     errors.append(f"{location}.{key}: expected non-empty array")
@@ -314,6 +379,344 @@ def _physical_mobile_routes(repo_root: Path) -> set[str] | None:
     return result
 
 
+_KOTLIN_ROOT = Path("apps/mobile/app/src/main/java/com/aoitalk/mobile")
+_TEST_ROOT = Path("apps/mobile/app/src/test/java/com/aoitalk/mobile")
+_ANDROID_PREFIX = _KOTLIN_ROOT.as_posix() + "/"
+_TEST_METHOD = re.compile(
+    r"(?m)^[ \t]*@(?:org\.junit\.)?Test(?:\([^\n]*\))?\s+(?:public\s+)?fun\s+([a-zA-Z_]\w*)\s*\("
+)
+_SITE = re.compile(r"(?:[a-zA-Z_]\w*/)*[a-zA-Z_]\w*\.kt#[a-zA-Z_]\w*", re.ASCII)
+_SOURCE_TOKEN = re.compile(
+    r'""".*?"""|"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|(?P<comment>//[^\n]*|/\*.*?\*/)', re.S
+)
+_DECLARATION = re.compile(
+    r"^(?P<indent>[ \t]*)(?:(?:internal|public|private|protected|override|suspend|inline|data|open|abstract|sealed)\s+)*"
+    r"(?:fun\s+(?:<[^>\n]+>\s+)?(?:[A-Za-z0-9_<>]+\.)?|class\s+|object\s+|const\s+val\s+)(?P<name>[A-Za-z_]\w*)\b", re.M
+)
+
+
+def _kotlin_code(text: str) -> str:
+    """Ignore comments while preserving URL and template literals verbatim."""
+    return _SOURCE_TOKEN.sub(
+        lambda m: "\n" * m.group().count("\n") if m.lastgroup == "comment" else m.group(), text
+    )
+
+
+def _kotlin_body(text: str, name: str) -> str:
+    """Select the declared owner, including nested local functions, never sibling declarations."""
+    code = _SOURCE_TOKEN.sub(lambda m: re.sub(r"[^\n]", " ", m.group()), text)
+    declarations = list(_DECLARATION.finditer(code))
+    for index, declaration in enumerate(declarations):
+        if declaration["name"] != name:
+            continue
+        indent = len(declaration["indent"])
+        end = next((other.start() for other in declarations[index + 1:] if len(other["indent"]) <= indent), len(text))
+        return text[declaration.start():end]
+    return ""
+
+
+def _compact(text: str) -> str:
+    return re.sub(r"\s+", "", text)
+
+
+def _android_shell(shell: str, navigation: Mapping[str, Any], android: dict, errors: list[str]) -> None:
+    """Navigation 3 top-level keys can own several logical detail screens."""
+    def keys(name: str) -> list[str]:
+        match = re.search(rf"\bval\s+{name}\s*=\s*linkedMapOf\((.*?)\)", shell, re.S)
+        return re.findall(r'"([\w-]+)"\s+to\b', match[1]) if match else []
+
+    tabs = keys("primaryTabs")
+    if tabs != navigation.get("tabs") or tabs != ["today", "chat", "tasks", "docs", "filer", "apps"]:
+        errors.append(f"android bottom-tab order or membership changed: {tabs}")
+    drawer = keys("entries")
+    routes = android["routes"]
+    for entry in navigation.get("entry_points", []):
+        if not isinstance(entry, dict) or entry.get("kind") not in {"sidebar", "tab"}:
+            continue
+        target = routes.get(entry.get("target"))
+        if not isinstance(target, dict):
+            continue
+        destinations = tabs if entry["kind"] == "tab" else drawer
+        if target.get("destination") not in destinations:
+            errors.append(f"android entry {entry.get('id')!r} missing from {entry['kind']}")
+
+    dispatch = re.search(r"when\s*\(\s*key\.substringBefore\('/'\)\s*\)\s*\{(.*?)\n\s*}\s*\n\s*}", shell, re.S)
+    branches: dict[str, str] = {}
+    if dispatch:
+        rows = list(re.finditer(r'(?m)^\s*((?:"[\w-]+"\s*,\s*)*"[\w-]+")\s*->', dispatch[1]))
+        for index, row in enumerate(rows):
+            end = rows[index + 1].start() if index + 1 < len(rows) else len(dispatch[1])
+            for key in re.findall(r'"([\w-]+)"', row[1]):
+                if key in branches:
+                    errors.append(f"android duplicate destination {key!r}")
+                branches[key] = dispatch[1][row.end():end]
+    actual = set(branches)
+    expected = set(android["destinations"])
+    for key in sorted(actual - expected):
+        errors.append(f"android orphan destination {key!r}")
+    used = {route.get("destination") for route in routes.values() if isinstance(route, dict)
+            and isinstance(route.get("destination"), str)}
+    for key in sorted(expected - used):
+        errors.append(f"android destination {key!r} has no product route")
+    for key, site in android["destinations"].items():
+        name = str(site).partition("#")[2]
+        if key not in branches or not re.search(rf"\b{re.escape(name)}\s*\(", branches[key]):
+            errors.append(f"android destination {key!r} is not dispatched to {name!r}")
+
+
+def _android_manifest(root: Path, errors: list[str]) -> None:
+    manifest = root / "apps/mobile/app/src/release/AndroidManifest.xml"
+    try:
+        tree = ET.parse(manifest)
+    except (ET.ParseError, OSError):
+        errors.append("android release intent manifest is missing or invalid")
+        return
+    ns = "{http://schemas.android.com/apk/res/android}"
+    intents = [intent for activity in tree.findall("application/activity")
+               if activity.get(ns + "name") == ".MainActivity" for intent in activity.findall("intent-filter")
+               if any(action.get(ns + "name") == "android.intent.action.VIEW" for action in intent.findall("action"))
+               and any(category.get(ns + "name") == "android.intent.category.BROWSABLE"
+                       for category in intent.findall("category"))]
+    # Android dispatches both exact paths and the registered Expo prefix.
+    # The application validates the exact callback path and state separately.
+    def endpoint(item):
+        paths = [item.get(ns + name) for name in ("path", "pathPrefix", "pathPattern", "pathAdvancedPattern")
+                 if item.get(ns + name) is not None]
+        if len(paths) > 1 or item.get(ns + "pathPattern") or item.get(ns + "pathAdvancedPattern"):
+            errors.append("android Gateway callback has ambiguous paths")
+        return item.get(ns + "scheme"), item.get(ns + "host"), (paths[0] if paths else None)
+
+    endpoints = {endpoint(item) for intent in intents for item in intent.findall("data")}
+    verified = {endpoint(item) for intent in intents if intent.get(ns + "autoVerify") == "true"
+                for item in intent.findall("data")}
+    if ("https", "az-vnetspace.com", "/.gateway/mobile/callback/aoitalk") not in verified:
+        errors.append("android authenticated Gateway callback missing")
+    if ("aoitalk", None, None) not in endpoints:
+        errors.append("android aoitalk scheme missing")
+    try:
+        release = _read_json(root / "apps/mobile/release.json")
+        baseline = _read_json(root / "mobile/app.json")
+        if release["applicationId"] != baseline["expo"]["android"]["package"]:
+            errors.append("android applicationId differs from the installed Expo package")
+        signer = release["certificateSha256"]
+        if not isinstance(signer, str) or not re.fullmatch(r"[0-9a-f]{64}", signer):
+            errors.append("android release signing certificate is invalid")
+    except (KeyError, TypeError, ContractValidationError):
+        errors.append("android release identity is missing")
+
+
+def _android_features(root: Path, errors: list[str]) -> None:
+    """Check the declarations that gate device behavior outside Compose."""
+    manifest = root / "apps/mobile/app/src/main/AndroidManifest.xml"
+    try:
+        tree = ET.parse(manifest)
+    except (ET.ParseError, OSError):
+        errors.append("android main manifest is missing or invalid")
+        return
+    ns = "{http://schemas.android.com/apk/res/android}"
+    permissions = {node.get(ns + "name") for node in tree.findall("uses-permission")}
+    for suffix in ("INTERNET", "POST_NOTIFICATIONS", "RECEIVE_BOOT_COMPLETED", "RECORD_AUDIO", "REQUEST_INSTALL_PACKAGES"):
+        if f"android.permission.{suffix}" not in permissions:
+            errors.append(f"android main manifest: missing permission {suffix}")
+    application = tree.find("application")
+    if application is None or application.get(ns + "allowBackup") != "false":
+        errors.append("android main manifest: backup policy missing")
+    receivers = [node for node in tree.findall("application/receiver")
+                 if node.get(ns + "name") == ".notifications.TaskReminderReceiver"]
+    if len(receivers) != 1 or receivers[0].get(ns + "exported") != "false":
+        errors.append("android reminder receiver must be private")
+    else:
+        actions = {node.get(ns + "name") for node in receivers[0].findall("intent-filter/action")}
+        for name in ("BOOT_COMPLETED", "MY_PACKAGE_REPLACED", "TIME_SET", "TIMEZONE_CHANGED"):
+            if "android.intent.action." + name not in actions:
+                errors.append(f"android reminder receiver: missing {name}")
+    providers = [node for node in tree.findall("application/provider")
+                 if node.get(ns + "authorities") == "${applicationId}.updates"]
+    if (len(providers) != 1 or providers[0].get(ns + "name") != "androidx.core.content.FileProvider"
+            or providers[0].get(ns + "exported") != "false"
+            or providers[0].get(ns + "grantUriPermissions") != "true"):
+        errors.append("android update provider must be private and scoped to the application")
+
+
+def _android_errors(contract: Mapping[str, Any], operations: dict[str, tuple[str, str]],
+                    root: Path | None) -> list[str]:
+    """Validate the independent Android binding for every public identity in the baseline."""
+    errors: list[str] = []
+    android = _expect_object(contract.get("android"), "$.android", errors)
+    if android is None:
+        return errors
+    sections = ("destinations", "routes", "entry_points", "capabilities", "operations")
+    _allowed(android, sections, "$.android", errors)
+    if any(not isinstance(android.get(section), dict) or not android[section] for section in sections):
+        return ["$.android: destinations, routes, entry_points, capabilities and operations are required"]
+    navigation = contract.get("navigation")
+    if not isinstance(navigation, dict):
+        return errors
+    caps = contract.get("capabilities")
+    if not isinstance(caps, list):
+        return errors
+    indexes = {
+        "routes": navigation.get("routes"), "entry_points": navigation.get("entry_points"),
+        "capabilities": caps,
+        "operations": [op for cap in caps if isinstance(cap, dict) and isinstance(cap.get("operations"), list)
+                       for op in cap["operations"]],
+    }
+    for section, rows in indexes.items():
+        field = "operation_id" if section == "operations" else "id"
+        declared = {item[field] for item in (rows or []) if isinstance(item, dict) and isinstance(item.get(field), str)}
+        bound = set(android[section])
+        for ident in sorted(declared - bound):
+            errors.append(f"android.{section}: no binding for {ident!r}")
+        for ident in sorted(bound - declared):
+            errors.append(f"android.{section}: orphan binding {ident!r}")
+
+    kotlin: dict[str, str] = {}
+    invoked: set[str] = set()
+    if root is not None:
+        package = root / _KOTLIN_ROOT
+        if not package.is_dir() or not package.resolve().is_relative_to(root.resolve()):
+            errors.append(f"android source root not found or not owned: {_KOTLIN_ROOT}")
+        else:
+            for source in package.rglob("*.kt"):
+                if not source.resolve().is_relative_to(package.resolve()):
+                    errors.append(f"android source outside package: {source.name}")
+                    continue
+                kotlin[source.relative_to(package).as_posix()] = _kotlin_code(source.read_text(encoding="utf-8"))
+        _android_manifest(root, errors)
+        _android_features(root, errors)
+        _android_shell(kotlin.get("AppShell.kt", ""), navigation, dict(android), errors)
+        # Unreferenced functions and comments must not keep a removed detail screen green.
+        executable = "\n".join(_DECLARATION.sub("", _SOURCE_TOKEN.sub(
+            lambda m: re.sub(r"[^\n]", " ", m.group()), text
+        )) for text in kotlin.values())
+        invoked = set(re.findall(r"\b([a-zA-Z_]\w*)\s*\(", executable))
+        invoked.update(re.findall(r"::\s*([a-zA-Z_]\w*)", executable))
+
+    @cache
+    def body(site: str) -> str:
+        filename, _, symbol = site.partition("#")
+        return _compact(_kotlin_body(kotlin.get(filename, ""), symbol))
+
+    def inspect(section: str, name: str, anchor: Any) -> None:
+        where = f"android.{section}.{name}"
+        if not isinstance(anchor, dict):
+            errors.append(f"{where}: invalid Kotlin binding")
+            return
+        keys = ["site", "requires"]
+        api = ""
+        if section == "routes":
+            keys.append("destination")
+            destination = anchor.get("destination")
+            allowed = {"activity"} if name in {"root", "auth.login", "native-intent"} else set(android["destinations"])
+            if not isinstance(destination, str) or destination not in allowed:
+                errors.append(f"{where}: unknown Android destination {destination!r}")
+        if section == "operations":
+            keys += ["via", "reason"]
+            via = anchor.get("via", name)
+            if "via" in anchor or "reason" in anchor:
+                if not isinstance(via, str) or via == name or not str(anchor.get("reason") or "").strip():
+                    errors.append(f"{where}: replacement operation needs a reason and a distinct ID")
+                    return
+            if via not in operations:
+                errors.append(f"{where}: operationId {via!r} is absent from OpenAPI")
+            else:
+                verb, route = operations[via]
+                api = route.partition("{")[0]
+                if (operations.get(name, ("", ""))[0] == "GET") != (verb == "GET"):
+                    errors.append(f"{where}: replacement changes read/write boundary")
+        _allowed(anchor, keys, where, errors)
+        site = anchor.get("site")
+        if not isinstance(site, str) or not _SITE.fullmatch(site):
+            errors.append(f"{where}: invalid Kotlin site {site!r}")
+            return
+        markers = anchor.get("requires", [])
+        if (not isinstance(markers, list) or not all(isinstance(v, str) and v.strip() for v in markers)
+                or len(set(markers)) != len(markers)
+                or (not markers and section in {"operations", "entry_points"})):
+            errors.append(f"{where}: missing or invalid implementation evidence")
+            return
+        if section != "operations" and any("{api}" in marker for marker in markers):
+            errors.append(f"{where}: API marker needs an operationId")
+            return
+        if root is None:
+            return
+        code = body(site)
+        if not code:
+            errors.append(f"{where}: missing Kotlin declaration {site}")
+            return
+        symbol = site.partition("#")[2]
+        if section == "routes" and name != "root" and symbol not in invoked:
+            errors.append(f"{where}: unreachable Kotlin screen {site}")
+        if section == "routes" and anchor.get("destination") == "device":
+            key = name.rsplit(".", 1)[-1]
+            menu = kotlin.get("settings/NativeSettings.kt", "")
+            ui = body("settings/NativeSettings.kt#NativeSettings")
+            package = ".".join(site.split("/")[:-1])
+            qualified = f"com.aoitalk.mobile.{package}.{symbol}"
+            if (not any(f'"{key}"->{target}(' in ui for target in (symbol, qualified))
+                    or not re.search(rf'"{re.escape(key)}"\s+to\b', menu)):
+                errors.append(f"{where}: missing settings entry for {key!r}")
+        for marker in markers:
+            if _compact(marker.replace("{api}", api)) not in code:
+                errors.append(f"{where}: {site} does not contain {marker!r}")
+
+    for key, site in android["destinations"].items():
+        inspect("destinations", key, {"site": site})
+    for section in ("routes", "entry_points", "operations"):
+        for key, binding in android[section].items():
+            inspect(section, key, binding)
+    for key, bindings in android["capabilities"].items():
+        if not isinstance(bindings, list) or not bindings:
+            errors.append(f"android.capabilities.{key}: implementation required")
+            continue
+        for binding in bindings:
+            inspect("capabilities", key, binding)
+
+    @cache
+    def unit_cases(filename: str) -> set[str]:
+        if root is None:
+            return set()
+        package = root / _TEST_ROOT
+        source = package / filename
+        if (not package.resolve().is_relative_to(root.resolve()) or
+                not source.resolve().is_relative_to(package.resolve()) or not source.is_file()):
+            return set()
+        # Quoted examples and comments are not executable JUnit tests.
+        code = _SOURCE_TOKEN.sub(lambda m: re.sub(r"[^\n]", " ", m.group()), source.read_text(encoding="utf-8"))
+        return set(_TEST_METHOD.findall(code))
+
+    for cap in caps:
+        if not isinstance(cap, dict) or not isinstance(cap.get("mobile"), dict):
+            continue
+        key = cap.get("id")
+        source = cap["mobile"].get("implementation")
+        compose = isinstance(source, str) and source.startswith(_ANDROID_PREFIX)
+        if compose and isinstance(key, str):
+            sites = android["capabilities"].get(key)
+            if not isinstance(sites, list) or not any(
+                isinstance(item, dict) and isinstance(item.get("site"), str)
+                and item["site"].partition("#")[0] == source[len(_ANDROID_PREFIX):]
+                and item.get("requires")
+                for item in sites
+            ):
+                errors.append(f"android.capabilities.{key}: missing Compose implementation binding")
+        cases = cap.get("acceptance")
+        if not isinstance(cases, list):
+            continue
+        for case in cases:
+            if not isinstance(case, dict) or (not compose and "android_test" not in case):
+                continue
+            target = case.get("android_test")
+            where = f"android.acceptance.{key}.{case.get('id')}"
+            if not isinstance(target, str) or not _SITE.fullmatch(target):
+                errors.append(f"{where}: invalid or missing Android test")
+                continue
+            filename, _, method = target.partition("#")
+            if root is not None and method not in unit_cases(filename):
+                errors.append(f"{where}: missing JUnit test {target}")
+    return errors
+
+
 def validate_contract(
     contract: Mapping[str, Any],
     openapi: Mapping[str, Any],
@@ -340,10 +743,13 @@ def validate_contract(
         if isinstance(item, dict) and isinstance(item.get("id"), str)
     }
     operation_index = _operation_index(openapi, errors)
+    errors.extend(_android_errors(contract, operation_index, repo_root if check_routes else None))
 
     if check_routes and repo_root is not None and route_index:
         physical_routes = _physical_mobile_routes(repo_root)
-        if physical_routes is not None:
+        if physical_routes is None:
+            errors.append("Expo migration baseline mobile/src/app is missing")
+        else:
             declared_paths = {
                 route.get("path")
                 for route in route_index.values()
@@ -351,8 +757,17 @@ def validate_contract(
             }
             for path in sorted(physical_routes - declared_paths):
                 errors.append(f"navigation orphan route: {path}")
-            for path in sorted(declared_paths - physical_routes):
-                errors.append(f"navigation route has no screen file: {path}")
+            # Native-only routes have no Expo file. Their exact Kotlin site is checked above.
+            android = contract.get("android")
+            bindings = android.get("routes") if isinstance(android, dict) else None
+            for rid, route in route_index.items():
+                path = route.get("path")
+                if not isinstance(path, str) or path in physical_routes:
+                    continue
+                binding = bindings.get(rid) if isinstance(bindings, dict) else None
+                site = binding.get("site") if isinstance(binding, dict) else None
+                if not path.endswith(".kt") or not isinstance(site, str) or site.partition("#")[0] != path:
+                    errors.append(f"navigation route has no screen file: {path}")
 
     capabilities = contract.get("capabilities")
     if not isinstance(capabilities, list):
@@ -374,6 +789,7 @@ def validate_contract(
         declared_transports: set[str] = set()
         for op_index, raw_operation in enumerate(operations):
             if not isinstance(raw_operation, dict):
+                errors.append(f"{location}.operations[{op_index}]: expected object")
                 continue
             op_location = f"{location}.operations[{op_index}]"
             _allowed(raw_operation, ["operation_id", "transport", "method", "role"], op_location, errors)
@@ -381,12 +797,15 @@ def validate_contract(
                 errors.append(f"{route_location}: raw route is forbidden; reference operationId instead ({route_value!r})")
             operation_id = raw_operation.get("operation_id")
             transport = raw_operation.get("transport")
-            declared_transports.add(transport)
-            if not isinstance(operation_id, str) or not operation_id:
+            if not isinstance(transport, str) or not isinstance(operation_id, str) or not operation_id:
+                errors.append(f"{op_location}: operation_id and transport are required")
                 continue
+            declared_transports.add(transport)
+            if raw_operation.get("method") not in _HTTP_METHODS and transport in {"axum", "sync"}:
+                errors.append(f"{op_location}: explicit HTTP method required")
             if transport == "next_bff" and criticality == "p0":
                 errors.append(f"{location}: critical operation {operation_id!r} uses next_bff")
-            if transport in {"fastapi", "sync"}:
+            if transport in {"axum", "sync"}:
                 if operation_id not in operation_index:
                     errors.append(f"{location}: operationId {operation_id!r} is absent from OpenAPI")
                 expected_method = raw_operation.get("method")
@@ -403,7 +822,7 @@ def validate_contract(
                         errors.append(f"{location}: sync operation {operation_id!r} is not under /api/sync/")
             elif transport == "local" and operation_id:
                 errors.append(f"{location}: local operation must not carry operationId")
-            elif transport not in {"local", "external", "next_bff", "fastapi", "sync"}:
+            elif transport not in {"local", "external", "next_bff", "axum", "sync"}:
                 errors.append(f"{location}: unknown transport {transport!r}")
         if operations and cap_transport not in declared_transports:
             errors.append(
@@ -445,10 +864,21 @@ def validate_contract(
                             break
                 if not reachable:
                     errors.append(f"{location}: no declared entry point reaches a capability route")
-            if repo_root is not None and isinstance(implementation, str) and implementation:
-                implementation_path = repo_root / implementation
-                if not implementation_path.is_file():
-                    errors.append(f"{location}: implementation file does not exist: {implementation}")
+            if not isinstance(implementation, str) or not implementation:
+                errors.append(f"{location}: missing Mobile implementation")
+            else:
+                compose = implementation.startswith(_ANDROID_PREFIX)
+                base = _KOTLIN_ROOT if compose else Path("mobile/src")
+                relative = Path(implementation)
+                if (not relative.is_relative_to(base) or ".." in relative.parts
+                        or relative.as_posix() != implementation
+                        or (compose and relative.suffix != ".kt")):
+                    errors.append(f"{location}: invalid Mobile implementation: {implementation}")
+                elif repo_root is not None:
+                    path = repo_root / relative
+                    if (not path.resolve().is_relative_to((repo_root / base).resolve())
+                            or not path.resolve().is_relative_to(repo_root.resolve()) or not path.is_file()):
+                        errors.append(f"{location}: implementation file does not exist: {implementation}")
 
         scope = raw_capability.get("scope")
         if isinstance(scope, dict):
@@ -471,11 +901,14 @@ def validate_contract(
 
         acceptance = raw_capability.get("acceptance")
         if isinstance(acceptance, list):
+            _unique_ids(acceptance, f"{location}.acceptance", errors)
             for acceptance_index, scenario in enumerate(acceptance):
                 if isinstance(scenario, dict):
+                    for key in ("given", "when", "then"):
+                        _string(scenario.get(key), f"{location}.acceptance[{acceptance_index}].{key}", errors)
                     _allowed(
                         scenario,
-                        ["id", "given", "when", "then"],
+                        ["id", "given", "when", "then", "android_test"],
                         f"{location}.acceptance[{acceptance_index}]",
                         errors,
                     )
@@ -507,7 +940,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--schema", type=Path, default=DEFAULT_SCHEMA)
     parser.add_argument("--openapi", type=Path, default=DEFAULT_OPENAPI)
     parser.add_argument("--repo-root", type=Path, default=REPO_ROOT)
-    parser.add_argument("--skip-route-files", action="store_true", help="skip physical Expo route/orphan checks")
+    parser.add_argument("--skip-route-files", action="store_true", help="skip Android and Expo physical source checks (structure only)")
     args = parser.parse_args(argv)
 
     try:
@@ -515,7 +948,7 @@ def main(argv: list[str] | None = None) -> int:
         # Read the schema even though the dependency-free structural check is
         # authoritative here; a malformed schema must fail the gate as well.
         _read_json(args.schema)
-        openapi = _read_json(args.openapi)
+        openapi = read_openapi(args.openapi)
         errors = validate_contract(
             contract,
             openapi,
@@ -531,9 +964,11 @@ def main(argv: list[str] | None = None) -> int:
             print(f"- {error}", file=sys.stderr)
         return 1
     print(
-        "Mobile Product Contract: PASS "
+        ("Mobile Product Contract: STRUCTURE ONLY " if args.skip_route_files else "Mobile Product Contract: STATIC PASS ") +
         f"({len(contract.get('capabilities', []))} capabilities, "
-        f"{len(contract.get('navigation', {}).get('routes', []))} routes)"
+        f"{len(contract.get('navigation', {}).get('routes', []))} routes, "
+        f"{len(contract['android']['operations'])} operations, "
+        f"{sum(len(cap['acceptance']) for cap in contract['capabilities'])} scenarios)"
     )
     return 0
 

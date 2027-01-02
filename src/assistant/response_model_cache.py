@@ -271,6 +271,20 @@ async def _drain_and_release(owner: Any, entry: ResponseModelCacheEntry) -> None
         if isinstance(clients, dict) and clients.get(entry.key) is entry.client:
             clients.pop(entry.key, None)
 
+    client_config = getattr(entry.client, "config", None)
+    client_model = str(getattr(entry.client, "model_name", "") or "").strip()
+    if client_config is not None and client_model:
+        try:
+            from src.jobs import local_runtime_release
+
+            await local_runtime_release.request_release(
+                client_config,
+                "openai_compatible_local",
+                client_model,
+            )
+        except Exception:
+            logger.debug("local runtime release request after cache retire failed", exc_info=True)
+
 
 def schedule_response_model_retire(owner: Any, entry: ResponseModelCacheEntry) -> None:
     if entry.release_task is not None and not entry.release_task.done():

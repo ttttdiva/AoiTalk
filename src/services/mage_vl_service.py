@@ -33,6 +33,7 @@ import httpx
 from openai import AsyncOpenAI
 from PIL import Image
 
+from src.runtime_paths import HOME_ROOT
 from src.llm.conversation_context import normalize_usage
 from src.services.runtime_policy_utils import config_get
 from src.services.turn_context import get_turn_context
@@ -542,7 +543,7 @@ class MageVLService:
 
     def _start_process(self) -> None:
         command = self._server_command()
-        root = Path(__file__).resolve().parents[2]
+        root = HOME_ROOT
         logger.info("Mage-VLサーバーを起動します: %s", command)
         popen_kwargs: dict[str, Any] = {
             "cwd": str(root),

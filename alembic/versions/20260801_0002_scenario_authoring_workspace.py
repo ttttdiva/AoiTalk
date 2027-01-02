@@ -1,4 +1,4 @@
-"""Docs正本のシナリオ執筆基盤と会話フォークを追加する。"""
+"""会話フォークと、それを使う Docs 正本の執筆基盤を追加する。"""
 
 from __future__ import annotations
 
@@ -44,6 +44,7 @@ def upgrade() -> None:
         ["parent_session_id"],
     )
 
+    # edition:personal begin character
     for table_name in (
         "scenarios",
         "scenario_episodes",
@@ -193,9 +194,11 @@ def upgrade() -> None:
         "scenario_play_sessions",
         ["source_scenario_node_id"],
     )
+    # edition:personal end character
 
 
 def downgrade() -> None:
+    # edition:personal begin character
     op.drop_index(
         "ix_scenario_play_sessions_source_scenario_node_id",
         table_name="scenario_play_sessions",
@@ -256,6 +259,7 @@ def downgrade() -> None:
             type_="foreignkey",
         )
         op.drop_column(table_name, "knowledge_node_id")
+    # edition:personal end character
 
     op.drop_index(
         "ix_conversation_sessions_parent_session_id",

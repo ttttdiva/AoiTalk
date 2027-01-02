@@ -7,24 +7,27 @@ import concurrent.futures
 import http.client
 import ipaddress
 import logging
-import math
 import socket
 import ssl
 import threading
 import time
 from typing import Any, TYPE_CHECKING, Mapping
-from urllib.parse import SplitResult, urlencode, urljoin, urlsplit
+from urllib.parse import SplitResult, urljoin, urlsplit
 
-from fastapi import Depends, FastAPI, HTTPException, Query
-from fastapi.responses import JSONResponse, Response
+from src.api.operations import Depends, Application, Query
+from starlette.exceptions import HTTPException
+from starlette.responses import JSONResponse, Response
 
 import certifi
 import httpx
 
+from ... import feature_modules
 from ..router_helpers import cookie_auth_dependency
 from ...services.outbound_privacy_service import (
     EgressDescriptor,
+    ExternalProviderBlocked,
     OutboundPrivacyGateway,
+    PrivacyError,
     get_privacy_policy_context,
 )
 
@@ -57,90 +60,6 @@ _OGP_MEDIA_CONTENT_TYPES = frozenset(
         "image/webp",
     }
 )
-
-_BASE36_DIGITS = "0123456789abcdefghijklmnopqrstuvwxyz"
-
-
-def _base36_integer(value: int) -> str:
-    if value == 0:
-        return "0"
-
-    digits: list[str] = []
-    while value:
-        value, digit = divmod(value, 36)
-        digits.append(_BASE36_DIGITS[digit])
-    return "".join(reversed(digits))
-
-
-def _increment_base36(value: str) -> str:
-    digits = list(value)
-    for index in range(len(digits) - 1, -1, -1):
-        digit = _BASE36_DIGITS.index(digits[index])
-        if digit < 35:
-            digits[index] = _BASE36_DIGITS[digit + 1]
-            return "".join(digits)
-        digits[index] = "0"
-    return "1" + "".join(digits)
-
-
-def _x_syndication_token(post_id: str) -> str:
-    """Match react-tweet's JS Number/id token for public X syndication."""
-
-    if not post_id or not post_id.isascii() or not post_id.isdigit():
-        raise ValueError("X post id must contain only ASCII digits")
-
-    # Preserve the exact JS evaluation order and binary64 rounding.
-    value = (float(post_id) / 1e15) * math.pi
-    if not math.isfinite(value):
-        raise ValueError("X post id is outside the supported numeric range")
-
-    integer = math.floor(value)
-    fraction = value - integer
-    whole = _base36_integer(integer)
-    fractional: list[str] = []
-
-    # V8 DoubleToRadixCString stops when the remaining base-36 tail is within
-    # half an ULP of the original double, rounding the last digit when needed.
-    delta = 0.5 * (math.nextafter(value, math.inf) - value)
-    for _ in range(64):
-        if fraction == 0:
-            break
-        fraction *= 36
-        delta *= 36
-        digit = int(fraction)
-        fraction -= digit
-        fractional.append(_BASE36_DIGITS[digit])
-
-        if fraction > 0.5:
-            if fraction + delta >= 1:
-                index = len(fractional) - 1
-                while index >= 0 and fractional[index] == "z":
-                    fractional[index] = "0"
-                    index -= 1
-                if index >= 0:
-                    fractional[index] = _BASE36_DIGITS[
-                        _BASE36_DIGITS.index(fractional[index]) + 1
-                    ]
-                else:
-                    whole = _increment_base36(whole)
-                break
-        elif fraction <= delta:
-            break
-    else:
-        raise ValueError("X syndication token did not converge")
-
-    token = whole
-    if fractional:
-        token += "." + "".join(fractional).rstrip("0")
-        token = token.rstrip(".")
-    return token.replace("0", "").replace(".", "")
-
-
-def _x_syndication_url(post_id: str) -> str:
-    return "https://cdn.syndication.twimg.com/tweet-result?" + urlencode(
-        {"id": post_id, "lang": "ja", "token": _x_syndication_token(post_id)}
-    )
-
 
 class OGPFetchError(ValueError):
     """Expected, safe-to-report failures while fetching an OGP page."""
@@ -611,6 +530,8 @@ async def _safe_ogp_get(
     privacy_gateway: OutboundPrivacyGateway | None = None,
     user_id: str | None = None,
     session_id: str | None = None,
+    action: str = "ogp.get",
+    source_kind: str = "ogp_fetch",
 ) -> httpx.Response:
     """GET a URL with DNS pinning and validation on every redirect."""
 
@@ -660,13 +581,13 @@ async def _safe_ogp_get(
             active_payload,
             provider="ogp_fetch",
             descriptor=EgressDescriptor(
-                action="ogp.get",
+                action=action,
                 transport="http.client",
                 destination=parts.geturl(),
                 provider="ogp_fetch",
             ),
             base_url=parts.geturl(),
-            source_kind="ogp_fetch",
+            source_kind=source_kind,
             sender=_send,
         )
         if not response.is_redirect:
@@ -680,17 +601,22 @@ async def _safe_ogp_get(
         # A redirect is a NEW outbound transaction. Bind its payload to the
         # new destination before the next loop validates DNS and invokes the
         # privacy gateway again. Reusing the previous URL incorrectly rejects
-        # legitimate redirects (publish.twitter.com now redirects to X).
+        # legitimate redirects (some providers redirect to another host).
         active_payload = {**approved_payload.get("value", {}), "url": next_url}
         current = next_url
     raise OGPFetchError("リダイレクト回数が上限を超えました")
 
 
-def register_ogp_routes(app: FastAPI, server: "WebChatServer") -> None:
+def register_ogp_routes(app: Application, server: "WebChatServer") -> None:
     """OGP メタデータ取得ルートを登録する"""
     require_auth = cookie_auth_dependency(server._enforce_cookie_auth)
 
-    async def _safe_fetch(target_url: str) -> httpx.Response:
+    async def _safe_fetch(
+        target_url: str,
+        *,
+        action: str | None = None,
+        source_kind: str | None = None,
+    ) -> httpx.Response:
         """Route wrapper that binds the app privacy policy when available.
 
         The small indirection keeps the helper source-compatible with tests
@@ -712,6 +638,10 @@ def register_ogp_routes(app: FastAPI, server: "WebChatServer") -> None:
             kwargs["user_id"] = str(user_id)
         if session_id:
             kwargs["session_id"] = str(session_id)
+        if action is not None:
+            kwargs["action"] = action
+        if source_kind is not None:
+            kwargs["source_kind"] = source_kind
         return await _safe_ogp_get(target_url, **kwargs)
 
     @app.get("/api/ogp/media")
@@ -767,7 +697,6 @@ def register_ogp_routes(app: FastAPI, server: "WebChatServer") -> None:
     @app.get("/api/ogp")
     async def ogp_fetch(url: str = Query(...), _: None = Depends(require_auth)):
         """Fetch OGP metadata from a URL"""
-        import re
 
         try:
             from bs4 import BeautifulSoup
@@ -776,114 +705,14 @@ def register_ogp_routes(app: FastAPI, server: "WebChatServer") -> None:
                 status_code=503, detail="beautifulsoup4 is not installed"
             )
 
-        def is_x_status_url(value: str) -> bool:
-            try:
-                parsed = urlsplit(value)
-            except ValueError:
-                return False
-            if parsed.username is not None or parsed.password is not None:
-                return False
-            host = (parsed.hostname or "").casefold().rstrip(".")
-            if host not in {
-                "x.com",
-                "www.x.com",
-                "twitter.com",
-                "www.twitter.com",
-                "mobile.twitter.com",
-            }:
-                return False
-            return re.match(r"^/[^/]+/status(?:es)?/\d+(?:/|$)", parsed.path) is not None
-
         try:
             # Validate the requested URL before contacting the X oEmbed service
             # (the service would otherwise receive an attacker-controlled URL).
             await _resolve_public_ogp_endpoint(url)
 
-            async def fetch_x_photo(post_id: str):
-                # Optional enrichment: any failure leaves the text card as-is.
-                try:
-                    enrich_resp = await _safe_fetch(_x_syndication_url(post_id))
-                    enrich_resp.raise_for_status()
-                    enrich = enrich_resp.json()
-                    if str(enrich.get("id_str") or enrich.get("id") or "") != post_id:
-                        return None
-                    items = enrich.get("mediaDetails")
-                    items = items if isinstance(items, list) else []
-                    photo_url = next(
-                        (
-                            item.get("media_url_https")
-                            for item in items
-                            if isinstance(item, dict) and item.get("type") == "photo"
-                        ),
-                        None,
-                    )
-                    return _sanitize_metadata_url(photo_url, url)
-                except Exception as exc:
-                    logger.warning("X photo enrichment skipped (%s)", type(exc).__name__)
-                    return None
-
-            if is_x_status_url(url):
-                try:
-                    # Canonical URL strips tracking parameters and uses the
-                    # hostname understood by the public oEmbed endpoint.
-                    parsed_x = urlsplit(url)
-                    post_path = re.match(r"^/([^/]+)/status(?:es)?/(\d+)", parsed_x.path)
-                    canonical_x = f"https://twitter.com/{post_path[1]}/status/{post_path[2]}"
-                    oembed_url = "https://publish.twitter.com/oembed?" + urlencode(
-                        {"url": canonical_x, "omit_script": "true", "dnt": "true", "hide_thread": "true"}
-                    )
-                    oembed_resp = await _safe_fetch(oembed_url)
-                    oembed_resp.raise_for_status()
-                    oembed = oembed_resp.json()
-                    embed_html = oembed.get("html")
-                    if embed_html:
-                        embed_soup = BeautifulSoup(str(embed_html), "html.parser")
-                        for unsafe in embed_soup.find_all(["script", "style", "iframe", "object"]):
-                            unsafe.decompose()
-                        paragraph = embed_soup.find("p")
-                        description = paragraph.get_text(" ", strip=True) if paragraph else ""
-                        if not description:
-                            raise OGPFetchError("X post body unavailable")
-                        author = oembed.get("author_name")
-                        title = f"{author} on X" if author else "X post"
-                        x_image = await fetch_x_photo(post_path[2])
-                        return JSONResponse(
-                            {
-                                "success": True,
-                                "title": title,
-                                "description": description[:12000],
-                                "image": x_image,
-                                "url": url,
-                                "favicon": "https://abs.twimg.com/favicons/twitter.3.ico",
-                                "embed_type": "x-post",
-                                # Consumers render data, never remote scripts.
-                                "embed_html": str(embed_soup),
-                                "provider_name": oembed.get("provider_name")
-                                or "Twitter",
-                            }
-                        )
-                except Exception as exc:
-                    logger.warning(
-                        "X oEmbed fetch failed for %s (%s)",
-                        _redact_url_for_log(url),
-                        type(exc).__name__,
-                    )
-
-                # Public structured fallback, with exact ID matching. No login
-                # cookies or operator credentials are used by link previews.
-                try:
-                    tweet_id = re.match(r"^/[^/]+/status(?:es)?/(\d+)", urlsplit(url).path)[1]
-                    syndication_resp = await _safe_fetch(_x_syndication_url(tweet_id))
-                    syndication_resp.raise_for_status()
-                    post = syndication_resp.json()
-                    body = post.get("text")
-                    if str(post.get("id_str") or post.get("id") or "") == tweet_id and isinstance(body, str) and body.strip():
-                        author = post.get("user") if isinstance(post.get("user"), dict) else {}
-                        media = post.get("mediaDetails") if isinstance(post.get("mediaDetails"), list) else []
-                        photo = next((item.get("media_url_https") for item in media if isinstance(item, dict) and item.get("type") == "photo"), None)
-                        return JSONResponse({"success": True, "title": f"{author.get('name') or author.get('screen_name') or 'X'} on X", "description": body[:12000], "image": _sanitize_metadata_url(photo, url), "url": url, "embed_type": "x-post", "provider_name": "X"}, headers={"Cache-Control": "private, max-age=300"})
-                except Exception as exc:
-                    logger.warning("X public preview unavailable (%s)", type(exc).__name__)
+            preview = await feature_modules.link_preview(url, _safe_fetch)
+            if preview is not None:
+                return preview
 
             resp = await _safe_fetch(url)
             resp.raise_for_status()
@@ -909,8 +738,11 @@ def register_ogp_routes(app: FastAPI, server: "WebChatServer") -> None:
                 response_url = url
             image_meta = og("image")
             if not image_meta:
-                twitter_image = soup.find("meta", attrs={"name": "twitter:image"}) or soup.find("meta", property="twitter:image")
-                image_meta = twitter_image.get("content") if twitter_image else None
+                for _, name in feature_modules.card_meta_keys("image"):
+                    card = soup.find("meta", attrs={"name": name}) or soup.find("meta", property=name)
+                    image_meta = card.get("content") if card else None
+                    if image_meta:
+                        break
             image = _sanitize_metadata_url(image_meta, response_url)
 
             # favicon
@@ -933,6 +765,14 @@ def register_ogp_routes(app: FastAPI, server: "WebChatServer") -> None:
                     "image": image,
                     "url": url,
                     "favicon": favicon,
+                }
+            )
+        except (ExternalProviderBlocked, PrivacyError):
+            return JSONResponse(
+                {
+                    "success": False,
+                    "error": "外部送信がプライバシーポリシーで拒否されました",
+                    "url": url,
                 }
             )
         except OGPTimeoutError:

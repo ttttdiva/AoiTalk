@@ -9,35 +9,39 @@ resolution while leaving direct submodule imports unchanged.
 
 from __future__ import annotations
 
-from importlib import import_module
-from typing import Final
-
-
 __all__ = [
     "BaseAssistant",
+    # edition:personal begin voice
     "VoiceHandler",
+    # edition:personal end voice
     "ResponseHandler",
     "TerminalMode",
+    # edition:personal begin voice
     "VoiceChatMode",
+    # edition:personal end voice
 ]
-
-_LAZY_EXPORTS: Final[dict[str, tuple[str, str]]] = {
-    "BaseAssistant": (".base", "BaseAssistant"),
-    "VoiceHandler": (".voice_handler", "VoiceHandler"),
-    "ResponseHandler": (".response_handler", "ResponseHandler"),
-    "TerminalMode": (".modes.terminal_mode", "TerminalMode"),
-    "VoiceChatMode": (".modes.voice_chat_mode", "VoiceChatMode"),
-}
 
 
 def __getattr__(name: str):
     """Resolve historic package exports on first access and cache them."""
 
-    export = _LAZY_EXPORTS.get(name)
-    if export is None:
+    # import は静的に書く。配布物の import 閉包の検査が追えるようにするため。
+    if name == "BaseAssistant":
+        from .base import BaseAssistant as value
+    # edition:personal begin voice
+    elif name == "VoiceHandler":
+        from .voice_handler import VoiceHandler as value
+    # edition:personal end voice
+    elif name == "ResponseHandler":
+        from .response_handler import ResponseHandler as value
+    elif name == "TerminalMode":
+        from .modes.terminal_mode import TerminalMode as value
+    # edition:personal begin voice
+    elif name == "VoiceChatMode":
+        from .modes.voice_chat_mode import VoiceChatMode as value
+    # edition:personal end voice
+    else:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    module_name, attribute_name = export
-    value = getattr(import_module(module_name, __name__), attribute_name)
     globals()[name] = value
     return value
 

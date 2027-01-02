@@ -8,6 +8,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { HelpPopover } from "@/components/ui/help-popover";
+import { describeSettingsSaveError } from "@/components/settings/settings-connection";
 import type { components } from "@/lib/api-types.gen";
 
 const API_PREFIX = "/api/python-proxy";
@@ -167,11 +168,7 @@ export function GeminiVoiceSettings({
       previewUrlRef.current = url;
       setPreviewUrl(url);
     } catch (previewError) {
-      setError(
-        previewError instanceof Error
-          ? previewError.message
-          : "試聴音声の生成に失敗しました",
-      );
+      setError(describeSettingsSaveError(previewError, "試聴音声の生成に失敗しました"));
     } finally {
       setPreviewLoading(false);
     }

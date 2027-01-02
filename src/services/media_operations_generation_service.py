@@ -11,13 +11,49 @@ from __future__ import annotations
 
 import inspect
 import json
+import logging
+import math
 import re
+from contextvars import ContextVar
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
 from typing import Any, Protocol
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
+
+
+_H3_DURATION_CONSTRAINTS = {"fps": 24, "frame_multiple": 17, "frame_remainder": 5, "min_frames": 5}
+
+
+def _valid_h3_duration_settings(settings: Any) -> bool:
+    """Match 73's H3 integer-millisecond duration and 24 fps contract."""
+    if not isinstance(settings, Mapping):
+        return False
+    duration, fps = settings.get("duration_ms"), settings.get("fps")
+    if type(duration) is not int or not 1 <= duration <= 86_400_000:
+        return False
+    if isinstance(fps, bool) or not isinstance(fps, (int, float)) or not math.isfinite(fps) or fps != 24:
+        return False
+    frames = max(5, round(duration * 24 / 1000))
+    frames += (5 - frames) % 17
+    return abs(duration - round(frames * 1000 / 24)) <= 0.5
+
+
+def _h3_duration_is_exact(request: Mapping[str, Any]) -> bool:
+    settings = request.get("media_settings")
+    if not _valid_h3_duration_settings(settings):
+        return False
+    seconds = request.get("duration_seconds")
+    if seconds is None:
+        return True
+    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
+        return False
+    try:
+        return Decimal(str(seconds)) * 1000 == settings["duration_ms"]
+    except (InvalidOperation, ValueError):
+        return False
 
 from sqlalchemy import func, inspect as sa_inspect, select
 from sqlalchemy.exc import IntegrityError
@@ -69,6 +105,9 @@ from .media_operations_service import (
     _validated_sha256,
     sha256_json,
 )
+
+logger = logging.getLogger(__name__)
+_video_diagnostic = ContextVar("video_submit_diagnostic", default=None)
 
 
 class GenerationStudioAdapter(Protocol):
@@ -140,23 +179,6 @@ class StudioScope:
     base_url: str | None = None
 
 
-@dataclass(frozen=True, slots=True)
-class _AgentGenerationExecution:
-    """Pinned execution context for the internal AgentWork generation lane.
-
-    Legacy Generation* rows keep ``owner_user_id``/``created_by`` as User
-    foreign keys.  The AgentWork lane therefore carries both identities:
-    the live Agent assignment below, and the owner User resolved from the
-    plan for the legacy ACL joins.  They must never be collapsed into a
-    synthetic human actor.
-    """
-
-    work_item_id: UUID
-    agent_id: UUID
-    agent_revision_id: UUID
-    project_id: UUID | None
-    space_id: UUID | None
-    persona_id: UUID
 
 
 class UnavailableGenerationStudioAdapter:
@@ -279,6 +301,9 @@ class HttpGenerationStudioAdapter:
                             "Authorization": f"Bearer {token}",
                         },
                     )
+                diagnostic = _video_diagnostic.get()
+                if diagnostic is not None:
+                    logger.info("video_submit phase=%s correlation=%s http_status=%d", *diagnostic, response.status_code)
                 if response.status_code != 401:
                     break
         except GenerationStudioUnavailableError as exc:
@@ -570,8 +595,34 @@ class HttpGenerationStudioAdapter:
         # Resolve every workflow/version/model binding through the public
         # profile catalog.  The caller supplies only the opaque selector ID;
         # AoiTalk never persists or forwards provider-internal IDs directly.
+        async def phase(name: str, operation_key: str | None, operation: Any) -> Any:
+            # Only fixed phase names, a one-way correlation digest, and an
+            # allowlisted error class may leave this boundary. Never log the
+            # request, exception text, URL, credential, or provider response.
+            correlation = sha256_json({"operation_key": operation_key})
+            context_token = _video_diagnostic.set((name, correlation))
+            try:
+                result = await operation
+            except Exception as exc:
+                cause = exc.__cause__ or exc
+                kind = next((cls.__name__ for cls in (
+                    httpx.ReadTimeout, httpx.ConnectTimeout, httpx.ConnectError,
+                    httpx.HTTPError, GenerationStudioUnavailableError,
+                    MediaOperationsValidationError,
+                ) if isinstance(cause, cls)), "other")
+                logger.warning("video_submit phase=%s correlation=%s outcome=exception error_class=%s", name, correlation, kind)
+                raise
+            finally:
+                _video_diagnostic.reset(context_token)
+            outcome = "response"
+            status = result.get("status") if isinstance(result, Mapping) else None
+            if type(status) is str and status in {"unavailable", "failed"}:
+                outcome = status
+            logger.info("video_submit phase=%s correlation=%s outcome=%s", name, correlation, outcome)
+            return result
+
         workflow_selection = None
-        catalog = await self.get_video_catalog(binding)
+        catalog = await phase("catalog", None, self.get_video_catalog(binding))
         profiles = catalog.get("items") if isinstance(catalog, Mapping) else None
         profiles = profiles if isinstance(profiles, Sequence) and not isinstance(profiles, (str, bytes)) else ()
         for profile in profiles:
@@ -610,6 +661,10 @@ class HttpGenerationStudioAdapter:
                 for key, value in workflow_selection.items()
                 if value is not None
             }
+            if (profile.get("native_h3") is True and profile.get("enabled") is True
+                    and profile.get("verification") == "verified"
+                    and not _h3_duration_is_exact(request)):
+                return {"status": "unavailable", "reason_code": "video_h3_settings_unsupported"}
             break
         if not isinstance(workflow_selection, Mapping):
             return {"status": "unavailable", "reason_code": "video_selector_unavailable"}
@@ -634,7 +689,7 @@ class HttpGenerationStudioAdapter:
             "media_settings": dict(request.get("media_settings") or {}),
             "idempotency_key": request["idempotency_key"],
         }
-        plan_body = await self._json_request("POST", binding, "/api/v1/video/plans/manual", payload=payload)
+        plan_body = await phase("plan", request["idempotency_key"], self._json_request("POST", binding, "/api/v1/video/plans/manual", payload=payload))
         if plan_body.get("status") == "unavailable" and plan_body.get("reason_code"):
             return plan_body
         plan_id = plan_body.get("video_plan_id")
@@ -642,31 +697,32 @@ class HttpGenerationStudioAdapter:
         if not isinstance(plan_id, str) or not isinstance(plan_checksum, str):
             raise RuntimeError("generation_studio_video_invalid_plan")
         preview_key = "video-preview-" + sha256_json({"plan": plan_id, "key": request["idempotency_key"]})[:48]
-        preview = await self._json_request(
+        preview = await phase("preview", preview_key, self._json_request(
             "POST",
             binding,
             f"/api/v1/video/plans/{plan_id}/preview",
             payload={"idempotency_key": preview_key, "expected_plan_checksum": plan_checksum},
-        )
+        ))
         preview_id = preview.get("video_preview_id")
         preview_checksum = preview.get("preview_checksum")
         if not isinstance(preview_id, str) or not isinstance(preview_checksum, str):
             raise RuntimeError("generation_studio_video_invalid_preview")
-        application = await self._json_request(
+        apply_key = "video-apply-" + sha256_json({"preview": preview_id, "key": request["idempotency_key"]})[:48]
+        application = await phase("apply", apply_key, self._json_request(
             "POST",
             binding,
             f"/api/v1/video/previews/{preview_id}/apply",
             payload={
-                "idempotency_key": "video-apply-" + sha256_json({"preview": preview_id, "key": request["idempotency_key"]})[:48],
+                "idempotency_key": apply_key,
                 "expected_preview_checksum": preview_checksum,
                 "confirmed": True,
             },
-        )
+        ))
         application_id = application.get("video_application_id")
         proposal_checksum = application.get("proposal_checksum") or application.get("application_checksum")
         if not isinstance(application_id, str) or not isinstance(proposal_checksum, str):
             raise RuntimeError("generation_studio_video_invalid_application")
-        job = await self._json_request(
+        job = await phase("run", request["idempotency_key"], self._json_request(
             "POST",
             binding,
             f"/api/v1/video/applications/{application_id}/run",
@@ -674,7 +730,7 @@ class HttpGenerationStudioAdapter:
                 "proposal_checksum": proposal_checksum,
                 "idempotency_key": request["idempotency_key"],
             },
-        )
+        ))
         if job.get("status") == "unavailable" and job.get("reason_code"):
             return job
         return self._project_video(job)
@@ -1285,8 +1341,7 @@ def _normalize_recipe_revision(*, recipe_type: Any, workflow_id: Any = None, mod
                                negative_requirements: Any = None, reference_asset_ids: Any = None,
                                aspect_ratio: Any = None, width: Any = None, height: Any = None,
                                duration_seconds: Any = None, frame_count: Any = None, storyboard: Any = None,
-                               candidate_count: Any = 1, cost_policy: Any = None,
-                               provenance_retention_policy: Any = None, human_review_policy: Any = None) -> dict[str, Any]:
+                               candidate_count: Any = 1, cost_policy: Any = None) -> dict[str, Any]:
     recipe_type_value = _normalize_recipe_type(recipe_type)
     generation_kind = "video" if recipe_type_value in _VIDEO_RECIPE_TYPES else "image"
     prompt = _required_text(prompt_template, "prompt_template", 8000)
@@ -1374,10 +1429,6 @@ def _normalize_recipe_revision(*, recipe_type: Any, workflow_id: Any = None, mod
         "storyboard": None if storyboard is None else _safe_json(storyboard, "storyboard"),
         "candidate_count": candidates,
         "cost_policy": {} if cost_policy is None else _safe_json(cost_policy, "cost_policy"),
-        "provenance_retention_policy": (
-            {} if provenance_retention_policy is None else _safe_json(provenance_retention_policy, "provenance_retention_policy")
-        ),
-        "human_review_policy": {} if human_review_policy is None else _safe_json(human_review_policy, "human_review_policy"),
     }
 
 
@@ -1582,6 +1633,7 @@ class MediaOperationsGenerationService(MediaOperationsService):
         result: list[dict[str, Any]] = []
         claimed_video_selectors: set[str] = set()
         for item in items[:100]:
+            verified_h3 = False
             if kind_value == "video" and isinstance(item, Mapping) and any(
                 key in item for key in ("video_profile_id", "workspace_id", "project_id")
             ):
@@ -1601,6 +1653,9 @@ class MediaOperationsGenerationService(MediaOperationsService):
                     isinstance(option, Mapping) and option.get("id") == first_model
                     for option in options
                 )
+                verified_h3 = (item.get("native_h3") is True and item.get("enabled") is True
+                               and item.get("verification") == "verified" and resolved
+                               and item.get("purpose") == "video_prompt")
                 item = {
                     "workflow_selector_id": item.get("workflow_selector_id"),
                     "label": item.get("label"),
@@ -1658,6 +1713,8 @@ class MediaOperationsGenerationService(MediaOperationsService):
                     "display_name": display_name,
                     "status": status,
                 }
+                if verified_h3:
+                    normalized["video_duration_constraints"] = dict(_H3_DURATION_CONSTRAINTS)
             except (MediaOperationsValidationError, TypeError, ValueError):
                 continue
             result.append(normalized)
@@ -1938,7 +1995,7 @@ class MediaOperationsGenerationService(MediaOperationsService):
             raise MediaOperationsConflictError("CreativeRecipe revision history is incomplete")
         return {**recipe.to_safe_dict(), "current_revision": revisions[0].to_safe_dict(), "revisions": [item.to_safe_dict() for item in revisions[:100]], "revision_history_truncated": len(revisions) > 100}
 
-    async def create_creative_recipe(self, session: Any | None = None, actor: Any | None = None, *, persona_id: UUID | str, persona_revision_id: UUID | str | None = None, project_id: UUID | str | None = None, name: Any = None, recipe_type: Any, workflow_id: Any = None, model_selection_id: Any = None, image_model_selection_id: Any = None, identity_pack_id: Any = None, prompt_schema_id: Any = None, prompt_template: Any, negative_requirements: Any = None, reference_asset_ids: Any = None, aspect_ratio: Any = None, width: Any = None, height: Any = None, duration_seconds: Any = None, frame_count: Any = None, storyboard: Any = None, candidate_count: Any = 1, cost_policy: Any = None, provenance_retention_policy: Any = None, human_review_policy: Any = None, idempotency_key: Any) -> dict[str, Any]:
+    async def create_creative_recipe(self, session: Any | None = None, actor: Any | None = None, *, persona_id: UUID | str, persona_revision_id: UUID | str | None = None, project_id: UUID | str | None = None, name: Any = None, recipe_type: Any, workflow_id: Any = None, model_selection_id: Any = None, image_model_selection_id: Any = None, identity_pack_id: Any = None, prompt_schema_id: Any = None, prompt_template: Any, negative_requirements: Any = None, reference_asset_ids: Any = None, aspect_ratio: Any = None, width: Any = None, height: Any = None, duration_seconds: Any = None, frame_count: Any = None, storyboard: Any = None, candidate_count: Any = 1, cost_policy: Any = None, idempotency_key: Any) -> dict[str, Any]:
         session = self._resolve_session(session)
         if actor is None:
             raise MediaOperationsValidationError("actor is required")
@@ -1956,8 +2013,7 @@ class MediaOperationsGenerationService(MediaOperationsService):
             identity_pack_id=identity_pack_id, prompt_schema_id=prompt_schema_id, prompt_template=prompt_template,
             negative_requirements=negative_requirements, reference_asset_ids=reference_asset_ids, aspect_ratio=aspect_ratio,
             width=width, height=height, duration_seconds=duration_seconds, frame_count=frame_count, storyboard=storyboard,
-            candidate_count=candidate_count, cost_policy=cost_policy, provenance_retention_policy=provenance_retention_policy,
-            human_review_policy=human_review_policy,
+            candidate_count=candidate_count, cost_policy=cost_policy,
         )
         parsed_revision_id = _as_uuid(persona_revision_id, "persona_revision_id", required=False)
         if parsed_revision_id is None:
@@ -2000,7 +2056,6 @@ class MediaOperationsGenerationService(MediaOperationsService):
             negative_requirements=content["negative_requirements"], reference_asset_ids=content["reference_asset_ids"], aspect_ratio=content["aspect_ratio"],
             width=content["width"], height=content["height"], duration_seconds=content["duration_seconds"], frame_count=content["frame_count"],
             storyboard_json=content["storyboard"], candidate_count=content["candidate_count"], cost_policy=content["cost_policy"],
-            provenance_retention_policy=content["provenance_retention_policy"], human_review_policy=content["human_review_policy"],
             content_hash=sha256_json({"persona_revision_id": str(persona_revision_id), **dict(content)}), idempotency_key=idempotency_key, created_by=actor_id,
         )
 
@@ -2024,7 +2079,7 @@ class MediaOperationsGenerationService(MediaOperationsService):
         await self._assert_entity_access(session, actor, recipe, permission="read")
         return await self._recipe_detail(session, recipe)
 
-    async def append_creative_recipe_revision(self, session: Any | None = None, actor: Any | None = None, recipe_id: UUID | str | None = None, *, expected_version: Any, persona_revision_id: UUID | str | None = None, recipe_type: Any, workflow_id: Any = None, model_selection_id: Any = None, image_model_selection_id: Any = None, identity_pack_id: Any = None, prompt_schema_id: Any = None, prompt_template: Any, negative_requirements: Any = None, reference_asset_ids: Any = None, aspect_ratio: Any = None, width: Any = None, height: Any = None, duration_seconds: Any = None, frame_count: Any = None, storyboard: Any = None, candidate_count: Any = 1, cost_policy: Any = None, provenance_retention_policy: Any = None, human_review_policy: Any = None, idempotency_key: Any) -> dict[str, Any]:
+    async def append_creative_recipe_revision(self, session: Any | None = None, actor: Any | None = None, recipe_id: UUID | str | None = None, *, expected_version: Any, persona_revision_id: UUID | str | None = None, recipe_type: Any, workflow_id: Any = None, model_selection_id: Any = None, image_model_selection_id: Any = None, identity_pack_id: Any = None, prompt_schema_id: Any = None, prompt_template: Any, negative_requirements: Any = None, reference_asset_ids: Any = None, aspect_ratio: Any = None, width: Any = None, height: Any = None, duration_seconds: Any = None, frame_count: Any = None, storyboard: Any = None, candidate_count: Any = 1, cost_policy: Any = None, idempotency_key: Any) -> dict[str, Any]:
         session = self._resolve_session(session)
         if actor is None or recipe_id is None:
             raise MediaOperationsValidationError("actor and recipe_id are required")
@@ -2040,8 +2095,7 @@ class MediaOperationsGenerationService(MediaOperationsService):
             identity_pack_id=identity_pack_id, prompt_schema_id=prompt_schema_id, prompt_template=prompt_template,
             negative_requirements=negative_requirements, reference_asset_ids=reference_asset_ids, aspect_ratio=aspect_ratio,
             width=width, height=height, duration_seconds=duration_seconds, frame_count=frame_count, storyboard=storyboard,
-            candidate_count=candidate_count, cost_policy=cost_policy, provenance_retention_policy=provenance_retention_policy,
-            human_review_policy=human_review_policy,
+            candidate_count=candidate_count, cost_policy=cost_policy,
         )
         key = _idempotency_key(idempotency_key)
         persona_revision = current.persona_revision_id
@@ -2170,7 +2224,6 @@ class MediaOperationsGenerationService(MediaOperationsService):
         return [await self._plan_detail(session, row) for row in rows]
 
     async def _plan_detail(self, session: Any, plan: GenerationPlan) -> dict[str, Any]:
-        intent = await self._scalar(session, select(GenerationRunIntent).where(GenerationRunIntent.plan_id == plan.id).limit(1))
         run = await self._scalar(session, select(GenerationRun).where(GenerationRun.plan_id == plan.id).limit(1))
         recipe_revision = await self._scalar(
             session,
@@ -2191,7 +2244,6 @@ class MediaOperationsGenerationService(MediaOperationsService):
         result = {
             **plan.to_safe_dict(),
             "generation_kind": generation_kind,
-            "intent": intent.to_safe_dict() if intent else None,
             "run": await self._run_detail(session, run) if run else None,
         }
         # ``request_spec`` predates the generic selector key.  Normalize the
@@ -2206,6 +2258,43 @@ class MediaOperationsGenerationService(MediaOperationsService):
                 spec.pop("image_model_selection_id", None)
         result["request_spec"] = spec
         return result
+
+    @staticmethod
+    def _authorized_generation_cost(
+        plan: GenerationPlan,
+        recipe_revision: CreativeRecipeRevision,
+        acknowledge_metered_generation: bool,
+    ) -> Mapping[str, Any]:
+        """Use identical billing guards on submit and either recovery path."""
+        spec = dict(plan.request_spec or {})
+        cost_policy = (
+            recipe_revision.cost_policy
+            if isinstance(recipe_revision.cost_policy, Mapping)
+            else {}
+        )
+        metered = bool(
+            spec.get("accept_metered_generation")
+            or cost_policy.get("metered")
+            or cost_policy.get("requires_metered_ack")
+        )
+        if metered and not spec.get("accept_metered_generation"):
+            raise MediaOperationsValidationError(
+                "metered generation requires an explicit request hint"
+            )
+        if metered and not acknowledge_metered_generation:
+            raise MediaOperationsAuthorizationError(
+                "metered generation requires explicit acknowledgement"
+            )
+        return cost_policy
+
+    @staticmethod
+    def _intent_in_scope(plan: GenerationPlan, intent: GenerationRunIntent) -> bool:
+        # A project writer can submit another member's shared plan. A personal
+        # plan and its dispatch intent must share the same owner.
+        return (
+            intent.plan_id == plan.id and intent.project_id == plan.project_id
+            and (plan.project_id is not None or intent.owner_user_id == plan.owner_user_id)
+        )
 
     @staticmethod
     def _intent_request_hash(
@@ -2243,7 +2332,38 @@ class MediaOperationsGenerationService(MediaOperationsService):
             raise MediaOperationsValidationError("actor and plan_id are required")
         plan = await self._get_row(session, GenerationPlan, plan_id, "plan_id")
         await self._assert_entity_access(session, actor, plan, permission="read")
-        return await self._plan_detail(session, plan)
+        detail = await self._plan_detail(session, plan)
+        # Plan summaries are readable by project viewers. The recovery proof
+        # belongs only to a principal already entitled to reconcile this plan.
+        if _actor_field(actor, "is_agent", False) or not self._human_or_admin(actor):
+            return detail
+        intent = await self._scalar(
+            session,
+            select(GenerationRunIntent).where(GenerationRunIntent.plan_id == plan.id),
+        )
+        if intent is None:
+            return detail
+        if not self._intent_in_scope(plan, intent):
+            return detail
+        try:
+            await self._assert_entity_access(session, actor, plan, permission="write")
+            workspace = await self._get_row(
+                session, GenerationWorkspace, plan.workspace_id, "workspace_id"
+            )
+            await self._assert_entity_access(session, actor, workspace, permission="read")
+        except (MediaOperationsAuthorizationError, MediaOperationsNotFoundError):
+            return detail
+        if workspace.project_id != plan.project_id or not workspace.external_project_id:
+            return detail
+        # Internal Job polling needs the original intent even on completed
+        # runs. Only the unresolved request digest crosses the HTTP boundary.
+        detail["intent"] = {"status": intent.status, "request_hash": intent.request_hash}
+        if (
+            intent.status in {"pending", "uncertain"}
+            or (intent.status == "submitted" and not detail["run"])
+        ) and re.fullmatch(r"[a-f0-9]{64}", intent.request_hash or ""):
+            detail["intent_request_hash"] = intent.request_hash
+        return detail
 
     def _adapter_request(
         self,
@@ -2385,43 +2505,6 @@ class MediaOperationsGenerationService(MediaOperationsService):
             return method(scope, request)
         # Preserve the legacy request-first fallback for opaque mocks.
         return method(request, scope=scope)
-
-    @staticmethod
-    def _call_get_run_adapter(
-        adapter: GenerationStudioAdapter,
-        scope: StudioScope,
-        run_id: str,
-        *,
-        kind: str = "image",
-    ) -> Any:
-        method = getattr(
-            adapter,
-            "reconcile_video" if kind == "video" else "get_run",
-            None,
-        )
-        if not callable(method):
-            return {"status": "unavailable", "reason_code": f"{kind}_adapter_unavailable"}
-        try:
-            parameters = list(inspect.signature(method).parameters.values())
-        except (TypeError, ValueError):
-            parameters = []
-        names = {parameter.name for parameter in parameters}
-        if "scope" in names:
-            return method(run_id, scope=scope)
-        if "binding" in names or "studio_scope" in names:
-            return method(scope, run_id)
-        positional = [
-            parameter
-            for parameter in parameters
-            if parameter.kind
-            in {
-                inspect.Parameter.POSITIONAL_ONLY,
-                inspect.Parameter.POSITIONAL_OR_KEYWORD,
-            }
-        ]
-        if len(positional) >= 2:
-            return method(scope, run_id)
-        return method(run_id, scope=scope)
 
     @staticmethod
     def _call_get_run_by_idempotency_adapter(
@@ -2918,170 +3001,6 @@ class MediaOperationsGenerationService(MediaOperationsService):
             raise MediaOperationsValidationError(f"Generation Studio {label} has too many items")
         return [_opaque_id(item, prefix, f"{label}[{index}]") for index, item in enumerate(value)]
 
-    async def _prepare_agent_generation_execution(
-        self,
-        session: Any,
-        *,
-        plan_id: UUID | str,
-        expected_plan_hash: Any,
-        origin_work_item_id: Any,
-        agent_id: UUID | str,
-        agent_revision_id: UUID | str,
-        project_id: UUID | str | None,
-        space_id: UUID | str | None,
-        persona_id: UUID | str,
-        authority_resolver: Callable[..., Any] | None,
-    ) -> tuple[User, _AgentGenerationExecution]:
-        """Re-read every AgentWork/Media pin before entering the core body."""
-
-        expected_hash = _validated_sha256(expected_plan_hash, "expected_plan_hash")
-        plan = await self._get_row(session, GenerationPlan, plan_id, "plan_id")
-        if plan.plan_hash != expected_hash:
-            raise MediaOperationsConflictError(
-                "GenerationPlan changed; refresh before submitting"
-            )
-        project_uuid = _as_uuid(project_id, "project_id", required=False)
-        if project_uuid != plan.project_id:
-            raise MediaOperationsAuthorizationError(
-                "generation Agent project scope does not match the plan"
-            )
-        persona_uuid = _as_uuid(persona_id, "persona_id")
-        persona_revision = await self._get_row(
-            session,
-            PersonaRevision,
-            plan.persona_revision_id,
-            "persona_revision_id",
-        )
-        if (
-            persona_revision.persona_id != persona_uuid
-            or persona_revision.project_id != plan.project_id
-        ):
-            raise MediaOperationsAuthorizationError(
-                "generation Agent Persona scope does not match the plan"
-            )
-        agent_uuid = _as_uuid(agent_id, "agent_id")
-        revision_uuid = _as_uuid(agent_revision_id, "agent_revision_id")
-        work_uuid = _as_uuid(origin_work_item_id, "origin_work_item_id")
-        space_uuid = _as_uuid(space_id, "space_id", required=False)
-
-        # This is the same source/budget validator used by the submit body,
-        # but it runs before resolving the legacy owner User.  A stale or
-        # unrelated work id therefore cannot borrow an owner's ACL.
-        from .media_generation_budget import validate_generation_work
-
-        work = await validate_generation_work(
-            session,
-            work_uuid,
-            source_type="media.generation.plan",
-            source_id=plan.id,
-            source_revision=plan.plan_hash,
-            project_id=plan.project_id,
-        )
-        if (
-            work.assigned_agent_id != agent_uuid
-            or work.agent_revision_id != revision_uuid
-            or work.persona_id != persona_uuid
-            or work.space_id != space_uuid
-        ):
-            raise MediaOperationsAuthorizationError(
-                "generation AgentWork identity pin changed"
-            )
-
-        resolver = authority_resolver
-        if resolver is None:
-            raise MediaOperationsAuthorizationError(
-                "generation Agent authority is unavailable"
-            )
-        if not callable(resolver):
-            resolver = (
-                getattr(resolver, "resolve", None)
-                or getattr(resolver, "check", None)
-                or getattr(resolver, "authorize", None)
-            )
-        if not callable(resolver):
-            raise MediaOperationsAuthorizationError(
-                "generation Agent authority is unavailable"
-            )
-        from .media_work_sources import _call_compatible
-
-        try:
-            decision = await _call_compatible(
-                resolver,
-                kwargs={
-                    "agent_id": agent_uuid,
-                    "revision_id": revision_uuid,
-                    "project_id": plan.project_id,
-                    "space_id": space_uuid,
-                    "persona_id": persona_uuid,
-                    "required_capability": "media",
-                    "requested_capabilities": ["media"],
-                    "capabilities": ["media"],
-                    "tool_capabilities": ["media"],
-                    "harness_capabilities": ["media"],
-                    "session": session,
-                },
-            )
-        except Exception as exc:
-            raise MediaOperationsAuthorizationError(
-                "generation Agent authority is unavailable"
-            ) from exc
-        if isinstance(decision, Mapping):
-            allowed = decision.get("allowed", decision.get("is_allowed", False))
-            reason = decision.get("reason") or decision.get("deny_reasons")
-            observed = {
-                key: decision.get(key)
-                for key in ("agent_id", "agent_revision_id", "project_id", "space_id", "persona_id")
-            }
-        elif isinstance(decision, bool):
-            allowed = decision
-            reason = None
-            observed = {
-                "agent_id": None,
-                "agent_revision_id": None,
-                "project_id": None,
-                "space_id": None,
-                "persona_id": None,
-            }
-        else:
-            allowed = getattr(decision, "allowed", getattr(decision, "is_allowed", False))
-            reason = getattr(decision, "reason", None) or getattr(decision, "deny_reasons", None)
-            observed = {
-                key: getattr(decision, key, None)
-                for key in ("agent_id", "agent_revision_id", "project_id", "space_id", "persona_id")
-            }
-        if not allowed:
-            if isinstance(reason, (list, tuple)):
-                reason = reason[0] if reason else None
-            raise MediaOperationsAuthorizationError(
-                str(reason or "generation Agent authority denied")
-            )
-        expected_scope = {
-            "agent_id": agent_uuid,
-            "agent_revision_id": revision_uuid,
-            "project_id": plan.project_id,
-            "space_id": space_uuid,
-            "persona_id": persona_uuid,
-        }
-        for key, expected in expected_scope.items():
-            value = observed.get(key)
-            if value not in (None, "") and str(value) != str(expected):
-                raise MediaOperationsAuthorizationError(
-                    "generation Agent authority scope changed"
-                )
-
-        owner = await session.get(User, plan.owner_user_id)
-        if owner is None or getattr(owner, "is_active", True) is False:
-            raise MediaOperationsAuthorizationError(
-                "generation plan owner is unavailable"
-            )
-        return owner, _AgentGenerationExecution(
-            work_item_id=work_uuid,
-            agent_id=agent_uuid,
-            agent_revision_id=revision_uuid,
-            project_id=project_uuid,
-            space_id=space_uuid,
-            persona_id=persona_uuid,
-        )
 
     async def _execution_guard_result(
         self,
@@ -3140,58 +3059,6 @@ class MediaOperationsGenerationService(MediaOperationsService):
             origin_work_item_id=origin_work_item_id,
         )
 
-    async def submit_generation_plan_for_agent(
-        self,
-        session: Any | None = None,
-        plan_id: UUID | str | None = None,
-        *,
-        expected_plan_hash: Any,
-        acknowledge_metered_generation: Any = False,
-        idempotency_key: Any | None = None,
-        origin_work_item_id: Any,
-        agent_id: UUID | str,
-        agent_revision_id: UUID | str,
-        project_id: UUID | str | None,
-        space_id: UUID | str | None,
-        persona_id: UUID | str,
-        authority_resolver: Callable[..., Any] | None,
-        execution_guard: Callable[..., Any] | None = None,
-    ) -> dict[str, Any]:
-        """Submit a pinned plan from the trusted AgentWork execution lane.
-
-        This entry point is intentionally separate from the human command
-        method above.  It resolves the owner User for legacy MediaOps ACL
-        joins, but authorizes the actual operation as the assigned Agent by
-        rechecking the durable work source, Agent/revision pins and the live
-        ``media`` authority.  No caller-provided human/admin marker is used.
-        """
-
-        session = self._resolve_session(session)
-        if plan_id is None:
-            raise MediaOperationsValidationError("plan_id is required")
-        owner, execution = await self._prepare_agent_generation_execution(
-            session,
-            plan_id=plan_id,
-            expected_plan_hash=expected_plan_hash,
-            origin_work_item_id=origin_work_item_id,
-            agent_id=agent_id,
-            agent_revision_id=agent_revision_id,
-            project_id=project_id,
-            space_id=space_id,
-            persona_id=persona_id,
-            authority_resolver=authority_resolver,
-        )
-        return await self._submit_generation_plan_core(
-            session,
-            owner,
-            plan_id,
-            expected_plan_hash=expected_plan_hash,
-            acknowledge_metered_generation=acknowledge_metered_generation,
-            idempotency_key=idempotency_key,
-            origin_work_item_id=execution.work_item_id,
-            auto_ingest=True,
-            execution_guard=execution_guard,
-        )
 
     async def _submit_generation_plan_core(
         self,
@@ -3244,20 +3111,9 @@ class MediaOperationsGenerationService(MediaOperationsService):
             "external_project_id",
         )
         spec = dict(plan.request_spec or {})
-        cost_policy = recipe_revision.cost_policy if isinstance(recipe_revision.cost_policy, Mapping) else {}
-        metered = bool(
-            spec.get("accept_metered_generation")
-            or cost_policy.get("metered")
-            or cost_policy.get("requires_metered_ack")
+        cost_policy = self._authorized_generation_cost(
+            plan, recipe_revision, acknowledge_metered_generation
         )
-        if metered and not spec.get("accept_metered_generation"):
-            raise MediaOperationsValidationError(
-                "metered generation requires an explicit request hint"
-            )
-        if metered and not acknowledge_metered_generation:
-            raise MediaOperationsAuthorizationError(
-                "metered generation requires explicit acknowledgement"
-            )
         intent_request_hash = self._intent_request_hash(
             plan,
             recipe_revision,
@@ -3996,6 +3852,12 @@ class MediaOperationsGenerationService(MediaOperationsService):
         )
         if intent is None:
             raise MediaOperationsConflictError("generation intent is missing")
+        if (
+            not self._intent_in_scope(plan, intent)
+            or run.project_id != plan.project_id
+            or run.workspace_id != plan.workspace_id
+        ):
+            raise MediaOperationsConflictError("generation run and plan scope differ")
         if intent.request_hash != expected_intent:
             raise MediaOperationsConflictError(
                 "GenerationRunIntent changed; refresh before reconciling"
@@ -4006,30 +3868,16 @@ class MediaOperationsGenerationService(MediaOperationsService):
             plan.creative_recipe_revision_id,
             "creative_recipe_revision_id",
         )
-        spec = dict(plan.request_spec or {})
-        cost_policy = (
-            recipe_revision.cost_policy
-            if isinstance(recipe_revision.cost_policy, Mapping)
-            else {}
+        cost_policy = self._authorized_generation_cost(
+            plan, recipe_revision, acknowledge_metered_generation
         )
-        metered = bool(
-            spec.get("accept_metered_generation")
-            or cost_policy.get("metered")
-            or cost_policy.get("requires_metered_ack")
-        )
-        if metered and not spec.get("accept_metered_generation"):
-            raise MediaOperationsValidationError(
-                "metered generation requires an explicit request hint"
-            )
-        if metered and not acknowledge_metered_generation:
-            raise MediaOperationsAuthorizationError(
-                "metered generation requires explicit acknowledgement"
-            )
         generation_kind = "video" if recipe_revision.recipe_type == "video" else "image"
         workspace = await self._get_row(
             session, GenerationWorkspace, run.workspace_id, "workspace_id"
         )
         await self._assert_entity_access(session, actor, workspace, permission="read")
+        if workspace.project_id != plan.project_id:
+            raise MediaOperationsConflictError("generation workspace scope changed")
         if workspace.external_project_id is None:
             raise MediaOperationsValidationError(
                 "Generation Studio project scope is required before reconcile"
@@ -4106,7 +3954,16 @@ class MediaOperationsGenerationService(MediaOperationsService):
             )
             .limit(1),
         )
-        await observe_generation_cost(session,slot=f"generation:{plan.id}",request_hash=intent.request_hash,external_key=intent.external_idempotency_key,external_run_id=run.external_run_id,status=normalized["status"],root_id=origin_work_item_id)
+        cost_root = None
+        if origin_work_item_id is not None:
+            cost_root = await reserve_generation_cost(
+                session, work_item_id=origin_work_item_id, source_type="media.generation.plan",
+                source_id=plan.id, source_revision=plan.plan_hash, project_id=plan.project_id,
+                slot=f"generation:{plan.id}", request_hash=intent.request_hash,
+                external_key=intent.external_idempotency_key, cost_policy=cost_policy,
+                existing_only=True,
+            )
+        await observe_generation_cost(session,slot=f"generation:{plan.id}",request_hash=intent.request_hash,external_key=intent.external_idempotency_key,external_run_id=run.external_run_id,status=normalized["status"],root_id=cost_root)
         if existing is None:
             session.add(
                 GenerationRunObservation(
@@ -4199,95 +4056,7 @@ class MediaOperationsGenerationService(MediaOperationsService):
             auto_ingest=True,
         )
 
-    async def reconcile_generation_plan_for_agent(
-        self,
-        session: Any | None = None,
-        plan_id: UUID | str | None = None,
-        *,
-        expected_plan_hash: Any,
-        expected_intent_request_hash: Any,
-        acknowledge_metered_generation: Any = False,
-        idempotency_key: Any | None = None,
-        origin_work_item_id: Any,
-        agent_id: UUID | str,
-        agent_revision_id: UUID | str,
-        project_id: UUID | str | None,
-        space_id: UUID | str | None,
-        persona_id: UUID | str,
-        authority_resolver: Callable[..., Any] | None,
-        execution_guard: Callable[..., Any] | None = None,
-    ) -> dict[str, Any]:
-        """Reconcile a pinned AgentWork receipt without resubmitting it."""
 
-        session = self._resolve_session(session)
-        if plan_id is None:
-            raise MediaOperationsValidationError("plan_id is required")
-        owner, _execution = await self._prepare_agent_generation_execution(
-            session,
-            plan_id=plan_id,
-            expected_plan_hash=expected_plan_hash,
-            origin_work_item_id=origin_work_item_id,
-            agent_id=agent_id,
-            agent_revision_id=agent_revision_id,
-            project_id=project_id,
-            space_id=space_id,
-            persona_id=persona_id,
-            authority_resolver=authority_resolver,
-        )
-        return await self._reconcile_generation_plan_core(
-            session,
-            owner,
-            plan_id,
-            expected_plan_hash=expected_plan_hash,
-            expected_intent_request_hash=expected_intent_request_hash,
-            acknowledge_metered_generation=acknowledge_metered_generation,
-            idempotency_key=idempotency_key,
-            auto_ingest=True,
-            execution_guard=execution_guard,
-            origin_work_item_id=origin_work_item_id,
-        )
-
-    async def recover_generation_plan_for_agent(
-        self,
-        session: Any | None = None,
-        plan_id: UUID | str | None = None,
-        *,
-        expected_plan_hash: Any,
-        expected_intent_request_hash: Any,
-        acknowledge_metered_generation: Any = False,
-        idempotency_key: Any | None = None,
-        origin_work_item_id: Any,
-        agent_id: UUID | str,
-        agent_revision_id: UUID | str,
-        project_id: UUID | str | None,
-        space_id: UUID | str | None,
-        persona_id: UUID | str,
-        authority_resolver: Callable[..., Any] | None,
-        execution_guard: Callable[..., Any] | None = None,
-    ) -> dict[str, Any]:
-        """Read-only same-intent recovery for a pinned AgentWork item.
-
-        Keep this name separate from ordinary run reconciliation so the common
-        runtime can classify a missing local receipt as recovery work while
-        preserving the same source/work pins and authorization checks.
-        """
-
-        return await self.reconcile_generation_plan_for_agent(
-            session=session,
-            plan_id=plan_id,
-            expected_plan_hash=expected_plan_hash,
-            expected_intent_request_hash=expected_intent_request_hash,
-            acknowledge_metered_generation=acknowledge_metered_generation,
-            idempotency_key=idempotency_key,
-            origin_work_item_id=origin_work_item_id,
-            agent_id=agent_id,
-            agent_revision_id=agent_revision_id,
-            project_id=project_id,
-            space_id=space_id,
-            persona_id=persona_id,
-            authority_resolver=authority_resolver,
-            execution_guard=execution_guard,
-        )
 
     async def _recover_missing_generation_run(
         self,
@@ -4338,6 +4107,12 @@ class MediaOperationsGenerationService(MediaOperationsService):
         workspace = await self._get_row(
             session, GenerationWorkspace, plan.workspace_id, "workspace_id"
         )
+        cost_policy = self._authorized_generation_cost(
+            plan, recipe_revision, acknowledge_metered_generation
+        )
+        await self._assert_entity_access(session, actor, workspace, permission="read")
+        if workspace.project_id != plan.project_id or not self._intent_in_scope(plan, intent):
+            raise MediaOperationsConflictError("generation recovery scope changed")
         if workspace.external_project_id is None:
             raise MediaOperationsValidationError(
                 "Generation Studio project scope is required before recovery"
@@ -4453,6 +4228,16 @@ class MediaOperationsGenerationService(MediaOperationsService):
         # Keep the same AgentWork-root reservation ledger used by submit and
         # ordinary reconcile.  A recovered external receipt spends the
         # existing hold; it never creates a new quote or reservation.
+        cost_root = None
+        if origin_work_item_id is not None:
+            cost_root = await reserve_generation_cost(
+                session, work_item_id=origin_work_item_id, source_type="media.generation.plan",
+                source_id=plan.id, source_revision=plan.plan_hash, project_id=plan.project_id,
+                slot=f"generation:{plan.id}", request_hash=intent.request_hash,
+                external_key=intent.external_idempotency_key,
+                cost_policy=cost_policy,
+                existing_only=True,
+            )
         await observe_generation_cost(
             session,
             slot=f"generation:{plan.id}",
@@ -4460,7 +4245,7 @@ class MediaOperationsGenerationService(MediaOperationsService):
             external_key=intent.external_idempotency_key,
             external_run_id=normalized_run_id,
             status=normalized["status"],
-            root_id=origin_work_item_id,
+            root_id=cost_root,
         )
 
         # The intent row is already the durable duplicate fence.  Update its

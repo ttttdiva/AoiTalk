@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>琴葉葵・3D</title>
+<link rel="icon" href="data:,">
+<style>
+  :root { --ink: #39457f; --line: #c9d0ee; --blue: #2f6bd0; --paper: #ffffff; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; }
+  body {
+    color: var(--ink);
+    font: 500 14px/1.4 "Yu Gothic UI", "Hiragino Sans", "Noto Sans JP", system-ui, sans-serif;
+    background: radial-gradient(90% 70% at 50% 42%, #ffffff 0%, #f6f8ff 55%, #e6ebfb 100%);
+  }
+  #c { position: fixed; inset: 0; display: block; cursor: grab; touch-action: none; }
+  #c:active { cursor: grabbing; }
+  #loading { position: fixed; inset: 0; margin: auto; width: 8em; height: 1.5em; text-align: center; }
+  .ready #loading { display: none; }
+  nav {
+    position: fixed; left: 50%; bottom: max(16px, env(safe-area-inset-bottom)); transform: translateX(-50%);
+    display: flex; flex-wrap: wrap; justify-content: center; gap: 8px 14px; width: max-content; max-width: calc(100vw - 24px);
+  }
+  .group { display: flex; align-items: stretch; background: var(--paper); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+  button { font: inherit; color: inherit; background: none; border: 0; border-right: 1px solid var(--line); padding: 9px 13px; cursor: pointer; white-space: nowrap; }
+  .group > :last-child { border-right: 0; }
+  button:hover { background: #eef2ff; }
+  button:focus-visible, input:focus-visible { outline: 2px solid var(--blue); outline-offset: -2px; }
+  button[aria-pressed="true"] { background: var(--blue); color: #fff; }
+  label { display: flex; align-items: center; gap: 8px; padding: 0 13px; white-space: nowrap; }
+  input[type=range] { width: 110px; accent-color: var(--blue); }
+  @media (max-width: 720px) { button { padding: 8px 9px; font-size: 13px; } label { display: none; } }
+</style>
+</head>
+<body>
+<canvas id="c" aria-label="琴葉葵の3Dモデル。ドラッグで回転、ホイールやピンチで拡大"></canvas>
+<p id="loading">読み込み中</p>
+<nav aria-label="表示">
+  <div class="group" role="group" aria-label="視点">
+    <button data-view="front">正面</button><button data-view="quarter">斜め</button><button data-view="side">側面</button><button data-view="back">背面</button><button data-view="face">顔</button><button data-view="face34">顔 斜め</button>
+  </div>
+  <div class="group" role="group" aria-label="表示切替">
+    <button id="spin">自動回転</button><button id="line">輪郭線</button><button id="follow">光をカメラに追従</button>
+    <label>光の向き <input id="az" type="range" min="-80" max="80" value="-24"></label>
+  </div>
+</nav>
+<script src="model.js"></script>
+<script type="module" src="engine.js"></script>
+<script src="home.js"></script>
+</body>
+</html>

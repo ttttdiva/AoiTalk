@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Page, type Request as PlaywrightRequest } from "@playwright/test";
 import { addAuthCookie, mockAuthenticatedApis } from "./support/auth";
 
 const E2E_SNIPPET = {
@@ -494,9 +494,27 @@ test.describe("chat composer fenced editing", () => {
     await expect(page).toHaveURL(/\/chat\?s=session-e2e$/);
 
     await input.fill(secondDraft);
+    // The settled dispatch refreshes session-scoped panels (context snapshot,
+    // generation status). Let those GETs finish so the reload below does not
+    // abort them and report the test's own navigation as a failed request.
+    const inFlightSessionGets = new Set<PlaywrightRequest>();
+    const trackStart = (request: PlaywrightRequest) => {
+      if (request.method() === "GET" && new URL(request.url()).pathname.startsWith("/api/python-proxy/conversations/session-e2e/")) inFlightSessionGets.add(request);
+    };
+    const trackEnd = (request: PlaywrightRequest) => { inFlightSessionGets.delete(request); };
+    page.on("request", trackStart);
+    page.on("requestfinished", trackEnd);
+    page.on("requestfailed", trackEnd);
+    const refreshedSnapshot = page.waitForResponse(
+      (response) => response.url().includes("/api/python-proxy/conversations/session-e2e/context-snapshot"),
+      { timeout: 5_000 },
+    ).catch(() => null);
     releaseDispatch();
     await dispatchResponse;
     await expect(input).toHaveValue(secondDraft);
+    await refreshedSnapshot;
+    await expect.poll(() => inFlightSessionGets.size).toBe(0);
+    page.off("request", trackStart);
 
     await page.reload();
     await expect(input).toBeVisible();

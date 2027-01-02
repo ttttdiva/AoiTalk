@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from .docs_consistency import is_postgres
+from .project_docs_labels import PROJECT_HUB_TITLE, PROJECT_HUB_TITLES
+
+import logging
 import os
 import re
 import uuid
@@ -14,7 +18,7 @@ from typing import Any, Iterable
 from sqlalchemy import String, and_, case, cast, delete, func, literal, or_, select, text, union_all
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import aliased
+from sqlalchemy.orm import aliased, selectinload
 from sqlalchemy import inspect as sa_inspect
 
 from ..memory.models import (
@@ -23,6 +27,7 @@ from ..memory.models import (
     KnowledgeFieldValue,
     KnowledgeNode,
     KnowledgeNodePlacement,
+    KnowledgeNodeShare,
     KnowledgeNodeSupertag,
     KnowledgeRevision,
     KnowledgeSearchIndex,
@@ -51,6 +56,7 @@ from .clip_ingest_policy import is_film_docs_node
 from .docs_scope import DocsScope
 from .docs_consistency import docs_id_predicate
 from .task_management_service import TaskManagementError, TaskManagementService
+from .task_management.effective_state import effective_states
 
 
 SYSTEM_TASK_TAG = "task"
@@ -327,7 +333,7 @@ def _parse_outline_text(outline_text: str) -> list[ParsedOutlineLine]:
     return lines
 
 
-def _notify_docs_node_changed(docs_library_id: uuid.UUID, node_id: uuid.UUID) -> None:
+def _notify_docs_node_changed(docs_library_id: uuid.UUID, node_id: uuid.UUID) -> bool:
     """Best-effort hook to mark a Docs node for RAG re-indexing.
 
     Kept fully guarded: when the Docs RAG index is disabled (the default) or the
@@ -338,8 +344,86 @@ def _notify_docs_node_changed(docs_library_id: uuid.UUID, node_id: uuid.UUID) ->
         from ..rag.docs_index import enqueue_docs_reindex
 
         enqueue_docs_reindex(docs_library_id, node_id)
+        return True
     except Exception:
-        return
+        logging.getLogger(__name__).warning("Docs reindex notification failed", exc_info=True)
+        return False
+
+
+class FilmWarehouseTagError(ValueError):
+    """A user-visible tag constraint shared by REST and sync."""
+
+    def __init__(self):
+        super().__init__("Film配下へ倉庫Supertagは付けられません")
+
+
+class DocsCanonicalSectionProtected(ValueError):
+    """通常の Docs 操作では案件情報の正本をアーカイブできない。"""
+
+    safe_code = "docs_canonical_section_protected"
+    safe_hint = "この節は案件情報の正本です。節そのものはアーカイブできません。中身を消すには、節の中のノードを指定するか、patch_project_information_doc の operation=replace で内容を入れ替えてください。"
+    safe_system_failure = False
+
+    def __init__(self):
+        super().__init__(self.safe_hint)
+
+
+class DocsRelocationRejected(ValueError):
+    """所有者限定の再配置・復元が、不変条件に反するため拒否された。
+
+    ``code`` は拒否理由の安定した識別子で、呼び出し側のスクリプトや試験が
+    メッセージ文言に依存せず判定できる。
+    """
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+@dataclass(frozen=True)
+class DocsSubtreePlan:
+    """``relocate_subtree`` / ``restore_subtree`` の検証結果と適用結果。
+
+    ``rollback`` は適用前の状態（ID・親・並び順・題名・project_id・root_page_id）で、
+    呼び出し側がJob成果物などへ保存し、同じ操作で元へ戻せるようにする。
+    """
+
+    operation: str
+    root_id: uuid.UUID
+    applied: bool
+    node_count: int
+    changed_count: int
+    source_project_ids: tuple[uuid.UUID, ...] = ()
+    target_project_id: uuid.UUID | None = None
+    old_parent_id: uuid.UUID | None = None
+    new_parent_id: uuid.UUID | None = None
+    explicit_share_count: int = 0
+    rollback: tuple[dict[str, Any], ...] = ()
+
+
+# Subtree traversal never follows a chain deeper than this, matching archive_subtree.
+_SUBTREE_MAX_DEPTH = 512
+
+
+def _paragraph_if_empty_typed_block(body: dict[str, Any]) -> dict[str, Any]:
+    """Whitespace-only markdown/code is residue, not a visible body.
+
+    Outline rows suppress the title for typed blocks, so persisting the empty
+    envelope hides the node name.  Store an ordinary paragraph instead (other
+    metadata retained), matching the TS writer and docs_sync normalizer.
+    """
+    if (
+        body.get("format") == "doc_block"
+        and body.get("block_type") in ("markdown", "code")
+        and isinstance(body.get("content"), str)
+        and not body["content"].strip()
+    ):
+        return {
+            **{k: v for k, v in body.items() if k not in ("content", "label")},
+            "format": "doc_block",
+            "block_type": "paragraph",
+        }
+    return body
 
 
 class DocsGraphService:
@@ -401,7 +485,7 @@ class DocsGraphService:
             parent is None
             or parent.docs_library_id != library.id
             or parent.system_key != "project_information_root"
-            or parent.title != "案件情報"
+            or parent.title not in PROJECT_HUB_TITLES
             or parent.parent_id is not None
             or parent.root_page_id not in (None, parent.id)
             or parent.archived_at is not None
@@ -462,11 +546,21 @@ class DocsGraphService:
         workspace_root: str | os.PathLike[str] | None = None,
     ):
         self.session = session
+        self.index_pending = False
         # Docs から App library へ書き戻す処理（app_readme など）が使う実効 root。
         # ここを 1 本の正本にしておかないと、ロック取得側と実ファイル操作側で
         # root が食い違い、別ロックで同じファイルを触る事故になる。
         # ``None`` は app_storage の既定解決（AOITALK_WORKSPACES_DIR）に委ねる。
         self.workspace_root = workspace_root
+
+    def notify_reindex(self, node: KnowledgeNode) -> None:
+        # PostgreSQL's docs_record_change trigger queues the revision in this
+        # transaction. A CLI writer must not import Qdrant/NumPy or start a
+        # process-local indexer while it holds graph and library row locks.
+        if is_postgres(self.session):
+            return
+        if _notify_docs_node_changed(node.docs_library_id, node.id) is False:
+            self.index_pending = True
 
     async def ensure_library(self, user_id: uuid.UUID | None):
         return await ensure_docs_library(self.session, owner_user_id=user_id)
@@ -851,7 +945,7 @@ class DocsGraphService:
                 created_by=user_id,
             )
         )
-        _notify_docs_node_changed(node.docs_library_id, node.id)
+        self.notify_reindex(node)
 
     async def _next_sort_order(self, parent_id: uuid.UUID | None, docs_library_id: uuid.UUID) -> float:
         result = await self.session.execute(
@@ -892,6 +986,8 @@ class DocsGraphService:
         system_key: str | None = None,
         day_date: date | None = None,
         source_refs: list[dict[str, Any]] | None = None,
+        description: str = "",
+        display_props: dict[str, Any] | None = None,
     ) -> KnowledgeNode:
         docs_library_id = _resolve_docs_library_id(docs_library_id, workspace_id)
         if parent is not None and parent.docs_library_id != docs_library_id:
@@ -924,13 +1020,13 @@ class DocsGraphService:
                     raise PermissionError("Docs workspaceへの書き込み権限がありません")
         if project_id is not None and parent is None:
             raise ValueError(
-                "Project-scoped Docs nodes require a parent under 案件情報"
+                "Project-scoped Docs nodes require a parent under プロジェクト"
             )
         root_page_id = None
         if parent is not None:
             root_page_id = parent.root_page_id or parent.id
         clean_title = _title_mirror(title)
-        normalized_body_json = (
+        normalized_body_json = _paragraph_if_empty_typed_block(
             dict(body_json) if isinstance(body_json, dict) else {}
         )
         explicit_blank = is_explicit_blank_paragraph(
@@ -977,6 +1073,8 @@ class DocsGraphService:
             project_id=project_id,
             system_key=system_key,
             title=clean_title,
+            description=description,
+            display_props=dict(display_props or {}),
             is_explicit_blank=explicit_blank and not bool(system_key),
             body_text=body_text_value,
             body_json=normalized_body_json,
@@ -1166,7 +1264,7 @@ class DocsGraphService:
             # retry a stale rename/blank clear, but the canonical root is
             # normalized back to the current Project name and never receives
             # an ordinary paragraph blank envelope.
-            title = str(canonical_project.name or "").strip() or "案件情報"
+            title = str(canonical_project.name or "").strip() or PROJECT_HUB_TITLE
             if isinstance(body_json, dict) and is_explicit_blank_paragraph(
                 "", body_json, getattr(node, "node_type", "node")
             ):
@@ -1191,7 +1289,7 @@ class DocsGraphService:
                 raise ValueError(
                     "stale案件情報の正本nodeは専用クリーンアップ/修復経路でのみ変更できます"
                 )
-            title = str(title or "").strip() or str(node.title or "").strip() or "案件情報"
+            title = str(title or "").strip() or str(node.title or "").strip() or PROJECT_HUB_TITLE
             if isinstance(body_json, dict) and is_explicit_blank_paragraph(
                 "", body_json, getattr(node, "node_type", "node")
             ):
@@ -1200,6 +1298,8 @@ class DocsGraphService:
         # blank paragraph.  Existing metadata is copied before we mutate it
         # so a nonblank transition removes only ``blank`` and never loses
         # provenance/display fields.
+        if isinstance(body_json, dict):
+            body_json = _paragraph_if_empty_typed_block(dict(body_json))
         supplied_body_json = isinstance(body_json, dict)
         current_body_json = (
             dict(node.body_json) if isinstance(node.body_json, dict) else {}
@@ -1272,6 +1372,14 @@ class DocsGraphService:
             if explicit_blank:
                 node.body_json = blank_paragraph_body_json(body_json)
             elif next_title:
+                if (
+                    body_json.get("format") == "doc_block"
+                    and body_json.get("block_type") in ("markdown", "code")
+                    and isinstance(body_json.get("content"), str)
+                    and body_json["content"].strip()
+                ):
+                    # title is the typed-block label mirror; sync on rename.
+                    body_json = {**body_json, "label": next_title}
                 # A nonblank title is authoritative.  If the client sent a
                 # stale blank marker, clear only that marker while retaining
                 # all other body metadata.
@@ -1281,7 +1389,17 @@ class DocsGraphService:
                 # request carries the canonical marker.
                 raise ValueError("空paragraphの更新にはblank markerが必要です")
         elif title is not None and next_title:
-            if current_body_json.get("blank") is True:
+            if (
+                current_body_json.get("format") == "doc_block"
+                and current_body_json.get("block_type") in ("markdown", "code")
+                and isinstance(current_body_json.get("content"), str)
+                and current_body_json["content"].strip()
+                and current_body_json.get("label") != next_title
+            ):
+                node.body_json = clear_blank_paragraph_marker(
+                    {**current_body_json, "label": next_title}
+                )
+            elif current_body_json.get("blank") is True:
                 node.body_json = clear_blank_paragraph_marker(current_body_json)
         elif title is None and not next_title and current_body_json.get("blank") is not True:
             # A legacy malformed blank row must not be silently made valid by
@@ -1343,7 +1461,7 @@ class DocsGraphService:
             if locked_node is None:
                 raise ValueError("Docs node not found")
             if await is_film_docs_node(self.session, locked_node):
-                raise ValueError("Film配下へ倉庫Supertagは付けられません")
+                raise FilmWarehouseTagError()
             node = locked_node
         await self._ensure_write_access(
             node,
@@ -1429,7 +1547,7 @@ class DocsGraphService:
             title=node.title or "Untitled",
             description=node.description or None,
             source="docs",
-            status="todo",
+            status="open",
             priority="medium",
             task_metadata={"source": "docs", "knowledge_node_id": str(node.id)},
             commit=False,
@@ -1567,8 +1685,9 @@ class DocsGraphService:
         self,
         *,
         node: KnowledgeNode,
-        values: dict[str, Any],
+        values: dict[str, Any] | dict[uuid.UUID, Any],
         user_id: uuid.UUID | None,
+        expected_task_updated_at: datetime | None = None,
     ) -> dict[str, str]:
         node_identity = sa_inspect(node).identity
         node_id = node_identity[0] if node_identity else node.id
@@ -1590,8 +1709,12 @@ class DocsGraphService:
         task_updates: dict[str, Any] = {}
         for field_ref, raw_value in values.items():
             field = fields_by_ref.get(str(field_ref).casefold())
-            if field is None:
+            # An explicit ID cannot be redirected by a same-name field on
+            # another tag, or by an alias that happens to look like a UUID.
+            if field is None or (isinstance(field_ref, uuid.UUID) and field.id != field_ref):
                 raise ValueError(f"field not found on node tags: {field_ref}")
+            if expected_task_updated_at is not None and field.system_key not in TASK_FIELD_TO_TASK_UPDATE:
+                raise TaskManagementError("Task属性の定義が変わりました", status_code=409)
             if field.system_key in TASK_FIELD_TO_TASK_UPDATE:
                 task_updates[TASK_FIELD_TO_TASK_UPDATE[field.system_key]] = self._coerce_task_field_value(
                     field.system_key,
@@ -1602,11 +1725,20 @@ class DocsGraphService:
             await self._set_field_value(node=node, field=field, raw_value=raw_value, user_id=user_id)
             updated[field.name] = "docs"
         if task_updates:
-            await self._update_bound_task(node=node, user_id=user_id, updates=task_updates)
+            await self._update_bound_task(
+                node=node, user_id=user_id, updates=task_updates,
+                expected_updated_at=expected_task_updated_at,
+            )
         await self.session.flush()
         return updated
 
     def _coerce_task_field_value(self, system_key: str, raw_value: Any) -> Any:
+        # Docs option controls send arrays. A Task status or priority has
+        # exactly one slot, so never convert a list into a string literal.
+        if system_key in {"task_status", "task_priority"} and isinstance(raw_value, list):
+            if len(raw_value) != 1:
+                raise ValueError("Taskの状態・優先度は1つだけ指定してください")
+            raw_value = raw_value[0]
         if raw_value in ("", None):
             return None
         if system_key in {"task_due", "task_start"}:
@@ -1621,6 +1753,7 @@ class DocsGraphService:
         node: KnowledgeNode,
         user_id: uuid.UUID | None,
         updates: dict[str, Any],
+        expected_updated_at: datetime | None = None,
     ) -> None:
         if user_id is None:
             raise ValueError("user_id is required for task field updates")
@@ -1628,6 +1761,11 @@ class DocsGraphService:
             select(Task).where(Task.knowledge_node_id == node.id, Task.deleted_at.is_(None)).limit(1)
         )
         task = result.scalar_one_or_none()
+        if expected_updated_at is not None:
+            if task is None:
+                raise TaskManagementError("Taskの関連付けが変わりました", status_code=409)
+            if not await self._can_read_bound_task_metadata(node=node, task=task, user_id=user_id):
+                raise TaskManagementError("Taskの参照権限がありません", status_code=403)
         if task is None:
             raise ValueError("node is not bound to a task")
         await TaskManagementService().update_task(
@@ -1635,6 +1773,7 @@ class DocsGraphService:
             user_id=user_id,
             task_id=task.id,
             updates=updates,
+            expected_updated_at=expected_updated_at,
             commit=False,
         )
 
@@ -1650,6 +1789,10 @@ class DocsGraphService:
             KnowledgeFieldValue,
             {"node_id": node.id, "field_id": field.id},
         )
+        if raw_value in ("", None):
+            if row is not None:
+                await self.session.delete(row)
+            return
         if row is None:
             row = KnowledgeFieldValue(node_id=node.id, field_id=field.id)
             self.session.add(row)
@@ -1658,9 +1801,6 @@ class DocsGraphService:
         row.value_number = None
         row.value_datetime = None
         row.target_node_id = None
-        if raw_value in ("", None):
-            await self.session.delete(row)
-            return
         field_type = str(field.field_type or "text")
         if field_type == "number":
             row.value_number = float(raw_value)
@@ -1668,6 +1808,18 @@ class DocsGraphService:
             row.value_datetime = _parse_datetime(raw_value)
         elif field_type == "checkbox":
             row.value_json = {"value": bool(raw_value)}
+        elif field_type == "options":
+            values = raw_value if isinstance(raw_value, list) else [raw_value]
+            values = [str(value) for value in values if value is not None and str(value)]
+            options = dict(field.options_json or {})
+            existing = list(options.get("values") or [])
+            for value in values:
+                if value not in existing:
+                    existing.append(value)
+            options["values"] = existing
+            field.options_json = options
+            row.value_json = values if isinstance(raw_value, list) else raw_value
+            row.value_text = "; ".join(values)
         elif field_type == "reference":
             target = await self.resolve_node(
                 docs_library_id=node.docs_library_id,
@@ -1679,7 +1831,12 @@ class DocsGraphService:
         else:
             row.value_text = str(raw_value)
         row.updated_by = user_id
-        row.updated_at = _now()
+        # Consume the compared version even on the same clock tick, when
+        # saving the same value, or if the server clock moved backwards.
+        stamp = _now()
+        if row.updated_at is not None and stamp <= row.updated_at:
+            stamp = row.updated_at + timedelta(microseconds=1)
+        row.updated_at = stamp
 
     async def create_nodes_from_outline(
         self,
@@ -1690,6 +1847,7 @@ class DocsGraphService:
         parent: KnowledgeNode,
         outline_text: str,
         project_id: uuid.UUID | None = None,
+        reuse_parent_title: bool = True,
     ) -> list[KnowledgeNode]:
         docs_library_id = _resolve_docs_library_id(docs_library_id, workspace_id)
         parsed_lines = _parse_outline_text(outline_text)
@@ -1700,7 +1858,7 @@ class DocsGraphService:
             while parent_depth not in stack and parent_depth >= -1:
                 parent_depth -= 1
             parent_node = stack.get(parent_depth, parent)
-            if normalize_docs_title_identity(parsed.title) == normalize_docs_title_identity(parent_node.title):
+            if reuse_parent_title and normalize_docs_title_identity(parsed.title) == normalize_docs_title_identity(parent_node.title):
                 # Markdown/OneNote exports commonly repeat the section label
                 # as the first paragraph.  Reuse the existing parent so that
                 # following indented lines remain attached to the real node.
@@ -1741,7 +1899,7 @@ class DocsGraphService:
         if identity_system_key == "project_information_root" or identity_system_key.startswith(
             "project_information:"
         ):
-            raise ValueError("案件情報hubは通常のDocs moveでは移動できません")
+            raise ValueError("プロジェクトルートは通常のDocs moveでは移動できません")
         # Moving an ancestor rewrites root_page_id for its complete subtree.
         # Protect identity-bearing descendants even when a legacy row lost its
         # reverse Project pointer; otherwise a stale canonical child can be
@@ -1864,7 +2022,7 @@ class DocsGraphService:
         if getattr(new_parent, "archived_at", None) is not None:
             raise ValueError("アーカイブ済みnodeの下には移動できません")
         if str(getattr(new_parent, "system_key", "") or "").strip() == "project_information_root":
-            raise ValueError("案件情報hub直下への通常のDocs moveはできません")
+            raise ValueError("プロジェクトルート直下への通常のDocs moveはできません")
         await self._ensure_write_access(
             new_parent,
             user_id,
@@ -1965,7 +2123,7 @@ class DocsGraphService:
             or await self._project_pointer_for_node(node.id) is not None
             or await self._canonical_project_for_node(node.id) is not None
         ):
-            raise ValueError("案件情報の正本/stale nodeはアーカイブできません")
+            raise DocsCanonicalSectionProtected()
         await self._ensure_write_access(
             node,
             user_id,
@@ -2002,17 +2160,17 @@ class DocsGraphService:
             await self._project_pointer_for_node(root_id) is not None
             or await self._canonical_project_for_node(root_id) is not None
         ):
-            raise ValueError("案件情報の正本/stale nodeはアーカイブできません")
+            raise DocsCanonicalSectionProtected()
         identity_system_key = str(getattr(root, "system_key", "") or "").strip()
         if identity_system_key == "project_information_root" or identity_system_key.startswith("project_information:"):
-            raise ValueError("案件情報の正本/stale nodeはアーカイブできません")
+            raise DocsCanonicalSectionProtected()
         await self._ensure_write_access(
             root,
             user_id,
             project_id=_coerce_uuid(getattr(root, "project_id", None)),
         )
         library_id = root.docs_library_id
-        root_id = root_id
+        expected_project = root.project_id
 
         async def snapshot_closure() -> list[tuple[uuid.UUID, int]]:
             result = await self.session.execute(
@@ -2071,6 +2229,8 @@ class DocsGraphService:
             raise ValueError("Docs subtreeが同時変更されたためアーカイブを中止しました")
         if next(node for node in locked_nodes if node.id == root_id).archived_at is not None:
             return []
+        if any(node.archived_at is None and node.project_id != expected_project for node in locked_nodes):
+            raise ValueError("所属の異なるDocsを含むためアーカイブできません")
         depth_by_id = {item_id: depth for item_id, depth in closure_snapshot}
         ordered = sorted(locked_nodes, key=lambda item: (depth_by_id.get(item.id, 0), item.id))
         if any(
@@ -2092,6 +2252,678 @@ class DocsGraphService:
                 archived.append(node)
         return archived
 
+    async def delete_subtree_permanently(
+        self,
+        *,
+        root: KnowledgeNode,
+        user_id: uuid.UUID | None,
+    ) -> list[uuid.UUID]:
+        """root とその配下の全ノードを物理削除し、削除したノード ID 一覧を返す。"""
+
+        root_identity = sa_inspect(root).identity
+        root_id = root_identity[0] if root_identity else root.id
+        if (
+            await self._project_pointer_for_node(root_id) is not None
+            or await self._canonical_project_for_node(root_id) is not None
+        ):
+            raise DocsCanonicalSectionProtected()
+        identity_system_key = str(getattr(root, "system_key", "") or "").strip()
+        if identity_system_key == "project_information_root" or identity_system_key.startswith("project_information:"):
+            raise DocsCanonicalSectionProtected()
+        await self._ensure_write_access(
+            root,
+            user_id,
+            project_id=_coerce_uuid(getattr(root, "project_id", None)),
+        )
+        library_id = root.docs_library_id
+        expected_project = root.project_id
+
+        async def snapshot_closure() -> list[tuple[uuid.UUID, int]]:
+            if is_postgres(self.session):
+                result = await self.session.execute(
+                    text(
+                        """
+                        with recursive descendants as (
+                            select id, parent_id, array[id]::uuid[] as visited_path, 0 as depth
+                            from knowledge_nodes
+                            where id = :node_id and docs_library_id = :library_id
+                            union all
+                            select child.id, child.parent_id,
+                                   parent.visited_path || array[child.id]::uuid[],
+                                   parent.depth + 1
+                            from knowledge_nodes child
+                            join descendants parent on child.parent_id = parent.id
+                            where child.docs_library_id = :library_id
+                              and parent.depth < 512
+                              and not child.id = any(parent.visited_path)
+                        )
+                        select id, depth from descendants order by depth asc, id asc
+                        """
+                    ),
+                    {"node_id": root_id, "library_id": library_id},
+                )
+                return [(row.id, int(row.depth)) for row in result]
+            rows: list[tuple[uuid.UUID, int]] = []
+            seen: set[uuid.UUID] = set()
+            frontier: list[uuid.UUID] = [root_id]
+            depth = 0
+            while frontier:
+                if depth >= 512:
+                    rows.append((frontier[0], depth))
+                    break
+                next_frontier: list[uuid.UUID] = []
+                res = await self.session.execute(
+                    select(KnowledgeNode.id).where(
+                        KnowledgeNode.docs_library_id == library_id,
+                        docs_id_predicate(KnowledgeNode.id, frontier, self.session),
+                    )
+                )
+                present_ids = [r[0] for r in res.all() if r[0] not in seen]
+                for nid in sorted(present_ids):
+                    seen.add(nid)
+                    rows.append((nid, depth))
+                if not present_ids:
+                    break
+                child_res = await self.session.execute(
+                    select(KnowledgeNode.id).where(
+                        KnowledgeNode.docs_library_id == library_id,
+                        docs_id_predicate(KnowledgeNode.parent_id, present_ids, self.session),
+                    )
+                )
+                for (cid,) in child_res.all():
+                    if cid not in seen:
+                        next_frontier.append(cid)
+                frontier = next_frontier
+                depth += 1
+            return rows
+
+        closure_snapshot = await snapshot_closure()
+        if any(depth >= 512 for _item_id, depth in closure_snapshot):
+            raise ValueError("Docs subtreeが安全確認の深さ上限を超えるため削除できません")
+        closure_ids = [item_id for item_id, _depth in closure_snapshot]
+        if not closure_ids:
+            raise ValueError("Docs subtreeが見つかりません")
+
+        pointer_stmt = (
+            select(Project.id)
+            .where(docs_id_predicate(Project.knowledge_node_id, closure_ids, self.session))
+            .order_by(Project.id)
+        )
+        if is_postgres(self.session):
+            pointer_stmt = pointer_stmt.with_for_update()
+        pointer_result = await self.session.execute(pointer_stmt)
+        if pointer_result.first() is not None:
+            raise ValueError("Projectが参照するDocs nodeを含むため削除できません")
+
+        locked_stmt = (
+            select(KnowledgeNode)
+            .where(
+                KnowledgeNode.docs_library_id == library_id,
+                docs_id_predicate(KnowledgeNode.id, closure_ids, self.session),
+            )
+            .order_by(KnowledgeNode.id)
+            .execution_options(populate_existing=True)
+        )
+        if is_postgres(self.session):
+            locked_stmt = locked_stmt.with_for_update()
+        locked_nodes = list((await self.session.execute(locked_stmt)).scalars().all())
+        if len(locked_nodes) != len(closure_ids):
+            raise ValueError("Docs subtreeが同時変更されたため削除を中止しました")
+        if any(node.archived_at is None and node.project_id != expected_project for node in locked_nodes):
+            raise ValueError("所属の異なるDocsを含むため削除できません")
+        if any(
+            item.id != root_id
+            and (
+                str(getattr(item, "system_key", "") or "").strip() == "project_information_root"
+                or str(getattr(item, "system_key", "") or "").strip().startswith("project_information:")
+            )
+            for item in locked_nodes
+        ):
+            raise ValueError("Project canonical/stale identityを含むDocs subtreeは削除できません")
+
+        depth_by_id = {item_id: depth for item_id, depth in closure_snapshot}
+        # 葉ノードから先に削除し、外部キー制約や SQLite 環境でも孤児を残さない。
+        bottom_up_ids = [
+            item.id
+            for item in sorted(locked_nodes, key=lambda n: (-depth_by_id.get(n.id, 0), n.id))
+        ]
+        # 参照・検索インデックス・属性・タグ関連を先に掃除する（CASCADE 非有効環境にも対応）。
+        await self.session.execute(
+            delete(KnowledgeSearchIndex).where(
+                docs_id_predicate(KnowledgeSearchIndex.node_id, bottom_up_ids, self.session)
+            )
+        )
+        await self.session.execute(
+            delete(KnowledgeFieldValue).where(
+                docs_id_predicate(KnowledgeFieldValue.node_id, bottom_up_ids, self.session)
+            )
+        )
+        await self.session.execute(
+            delete(KnowledgeNodeSupertag).where(
+                docs_id_predicate(KnowledgeNodeSupertag.node_id, bottom_up_ids, self.session)
+            )
+        )
+        await self.session.execute(
+            delete(KnowledgeNodePlacement).where(
+                or_(
+                    docs_id_predicate(KnowledgeNodePlacement.node_id, bottom_up_ids, self.session),
+                    docs_id_predicate(KnowledgeNodePlacement.parent_node_id, bottom_up_ids, self.session),
+                )
+            )
+        )
+        await self.session.execute(
+            delete(KnowledgeNodeShare).where(
+                docs_id_predicate(KnowledgeNodeShare.node_id, bottom_up_ids, self.session)
+            )
+        )
+        await self.session.execute(
+            delete(KnowledgeEdge).where(
+                or_(
+                    docs_id_predicate(KnowledgeEdge.source_node_id, bottom_up_ids, self.session),
+                    docs_id_predicate(KnowledgeEdge.target_node_id, bottom_up_ids, self.session),
+                )
+            )
+        )
+        await self.session.execute(
+            delete(KnowledgeRevision).where(
+                docs_id_predicate(KnowledgeRevision.node_id, bottom_up_ids, self.session)
+            )
+        )
+        for nid in bottom_up_ids:
+            await self.session.execute(
+                delete(KnowledgeNode).where(KnowledgeNode.id == nid)
+            )
+        await self.session.flush()
+        return bottom_up_ids
+
+    async def _project_lifecycle_nodes(
+        self, *, project_id: uuid.UUID, archived_at: datetime | None,
+    ) -> list[KnowledgeNode]:
+        state = (KnowledgeNode.archived_at.is_(None) if archived_at is None
+                 else KnowledgeNode.archived_at == archived_at)
+        result = await self.session.execute(
+            select(KnowledgeNode).where(KnowledgeNode.project_id == project_id, state).with_for_update()
+        )
+        level = list(result.scalars().all())
+        seen: set[uuid.UUID] = set()
+        ordered: list[tuple[int, KnowledgeNode]] = []
+        depth = 0
+        while level:
+            next_parents = []
+            for node in sorted(level, key=lambda item: item.id):
+                key = node.system_key or ""
+                if (node.id in seen or key == "project_information_root"
+                    or (key.startswith("project_information:")
+                        and key != f"project_information:{project_id}")):
+                    continue
+                if depth > 512:
+                    raise ValueError("Docs subtreeが安全確認の深さ上限を超えるため処理できません")
+                seen.add(node.id)
+                ordered.append((depth, node))
+                next_parents.append(node.id)
+            if not next_parents:
+                break
+            result = await self.session.execute(
+                select(KnowledgeNode).where(
+                    docs_id_predicate(KnowledgeNode.parent_id, next_parents, self.session), state,
+                ).with_for_update()
+            )
+            level = list(result.scalars().all())
+            depth += 1
+        # A node and its parent can both be seeds.  Recompute depths within
+        # the collected forest so parents precede children in that case too.
+        by_id = {node.id: node for _, node in ordered}
+        depths: dict[uuid.UUID, int] = {}
+        for node in by_id.values():
+            path: list[uuid.UUID] = []
+            current = node.id
+            visited: set[uuid.UUID] = set()
+            while current in by_id and current not in depths and current not in visited:
+                visited.add(current)
+                path.append(current)
+                current = by_id[current].parent_id
+            depth = depths.get(current, -1)
+            for node_id in reversed(path):
+                depth += 1
+                if depth > 512:
+                    raise ValueError("Docs subtreeが安全確認の深さ上限を超えるため処理できません")
+                depths[node_id] = depth
+        return sorted(by_id.values(), key=lambda node: (depths[node.id], node.id))
+
+    async def archive_project_nodes(
+        self, *, project_id: uuid.UUID, archived_at: datetime,
+        changed_at: datetime | None = None,
+    ) -> list[KnowledgeNode]:
+        nodes = await self._project_lifecycle_nodes(project_id=project_id, archived_at=None)
+        for node in nodes:
+            node.archived_at = archived_at
+            node.updated_at = changed_at or archived_at
+            node.updated_by = None
+            await self.record_node_change(node, None, "プロジェクトの削除でnodeをアーカイブ", sync_references=False)
+        await self.session.flush()
+        return nodes
+
+    async def restore_project_nodes(
+        self, *, project_id: uuid.UUID, archived_at: datetime,
+        changed_at: datetime | None = None,
+    ) -> list[KnowledgeNode]:
+        nodes = await self._project_lifecycle_nodes(project_id=project_id, archived_at=archived_at)
+        for node in nodes:
+            node.archived_at = None
+            node.updated_at = changed_at or _now()
+            node.updated_by = None
+            await self.record_node_change(node, None, "プロジェクトの復元でnodeを戻す", sync_references=False)
+        await self.session.flush()
+        return nodes
+
+    async def _require_personal_library_owner(
+        self, library_id: uuid.UUID, user_id: uuid.UUID | None, *, operation: str
+    ) -> DocsLibrary:
+        """所有者限定操作の入口。個人Docs Libraryの所有者本人だけを通す。"""
+
+        if user_id is None:
+            raise PermissionError(f"{operation}には所有者のユーザーIDが必要です")
+        library = await self.session.get(DocsLibrary, library_id)
+        if (
+            library is None
+            or str(getattr(library, "library_type", "personal") or "personal").lower() != "personal"
+            or _coerce_uuid(getattr(library, "owner_user_id", None)) != _coerce_uuid(user_id)
+        ):
+            raise PermissionError(f"{operation}は個人Docs Libraryの所有者だけが実行できます")
+        return library
+
+    async def _lock_node_row(
+        self, node: KnowledgeNode | uuid.UUID, *, nowait: bool = False,
+    ) -> KnowledgeNode | None:
+        """行ロックを取り、他の操作で古くなったORM状態を読み直したnodeを返す。"""
+
+        if isinstance(node, uuid.UUID):
+            node_id = node
+        else:
+            identity = sa_inspect(node).identity
+            node_id = identity[0] if identity else node.id
+        result = await self.session.execute(
+            select(KnowledgeNode)
+            .where(KnowledgeNode.id == node_id)
+            .with_for_update(nowait=nowait)
+            .execution_options(populate_existing=True)
+        )
+        return result.scalar_one_or_none()
+
+    async def _collect_subtree(
+        self,
+        *,
+        root: KnowledgeNode,
+        only_archived_at: datetime | None = None,
+    ) -> list[KnowledgeNode]:
+        """root配下を幅優先で行ロックしながら集める（rootを先頭に含む）。
+
+        ``only_archived_at`` を指定すると、その時刻にまとめてアーカイブされた
+        子孫だけをたどる。独立にアーカイブされた枝は、その下も含めて対象外になり、
+        復元後にアーカイブ済みの親の下へ有効なnodeが残ることはない。
+        """
+
+        library_id = root.docs_library_id
+        ordered: list[KnowledgeNode] = [root]
+        seen: set[uuid.UUID] = {root.id}
+        frontier: list[uuid.UUID] = [root.id]
+        depth = 0
+        while frontier:
+            depth += 1
+            if depth > _SUBTREE_MAX_DEPTH:
+                raise DocsRelocationRejected(
+                    "too_deep", "Docs subtreeが安全確認の深さ上限を超えるため処理できません"
+                )
+            conditions: list[Any] = [
+                KnowledgeNode.docs_library_id == library_id,
+                docs_id_predicate(KnowledgeNode.parent_id, frontier, self.session),
+            ]
+            if only_archived_at is not None:
+                conditions.append(KnowledgeNode.archived_at == only_archived_at)
+            result = await self.session.execute(
+                select(KnowledgeNode)
+                .where(*conditions)
+                .order_by(KnowledgeNode.id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            frontier = []
+            for row in result.scalars().all():
+                if row.id in seen:
+                    continue
+                seen.add(row.id)
+                ordered.append(row)
+                frontier.append(row.id)
+        return ordered
+
+    async def _reject_protected_subtree(
+        self, closure: list[KnowledgeNode], *, forbid_system_keys: bool
+    ) -> None:
+        """Projectの正本・Project参照・専用経路のnodeを含むsubtreeを拒否する。"""
+
+        from .managed_docs_policy import policy_for_node
+
+        for item in closure:
+            key = str(getattr(item, "system_key", "") or "").strip()
+            if key == "project_information_root" or key.startswith("project_information:"):
+                raise DocsRelocationRejected(
+                    "canonical_identity",
+                    "Projectの正本hubまたは正本rootを含むsubtreeは再配置・復元できません",
+                )
+        closure_ids = [item.id for item in closure]
+        pointer_result = await self.session.execute(
+            select(Project.id)
+            .where(docs_id_predicate(Project.knowledge_node_id, closure_ids, self.session))
+            .order_by(Project.id)
+            .with_for_update()
+        )
+        if pointer_result.first() is not None:
+            raise DocsRelocationRejected(
+                "project_pointer", "Projectが参照するDocs nodeを含むため処理できません"
+            )
+        for item in closure:
+            if policy_for_node(item) is not None:
+                raise DocsRelocationRejected(
+                    "managed_node",
+                    "専用経路で管理されるnode（Inbox・メール・ファイル参照・AoiTalk案内など）を含むため処理できません",
+                )
+        if forbid_system_keys:
+            keyed = [item.id for item in closure if str(getattr(item, "system_key", "") or "").strip()]
+            if keyed:
+                raise DocsRelocationRejected(
+                    "system_key",
+                    "システム識別子(system_key)を持つnodeを含むため再配置できません: "
+                    + ", ".join(str(item) for item in keyed[:5]),
+                )
+
+    async def _reject_managed_ancestry(self, node: KnowledgeNode) -> None:
+        """nodeとその祖先に専用経路のnodeがあれば拒否する（親チェーン全体を確認する）。"""
+
+        from .managed_docs_policy import assert_managed_docs_tree_mutation_allowed
+
+        try:
+            await assert_managed_docs_tree_mutation_allowed(
+                self.session, node, tool_name="docs_relocate_subtree"
+            )
+        except PermissionError as exc:
+            raise DocsRelocationRejected(
+                "managed_node", f"専用経路で管理される階層の中は処理できません: {exc}"
+            ) from exc
+
+    async def relocate_subtree(
+        self,
+        *,
+        node: KnowledgeNode,
+        new_parent: KnowledgeNode,
+        user_id: uuid.UUID | None,
+        dry_run: bool = False,
+    ) -> DocsSubtreePlan:
+        """所有者限定: nodeを配下ごと別のProject／個人領域の親の下へ、同一IDのまま移す。
+
+        許可するのは Project→別Project と Project→個人領域（project_id NULL）、およびその
+        subtree内の誤った project_id を移動先に揃える同一親での再配置のみ。個人領域のnodeを
+        Projectへ昇格させる操作（閲覧範囲の拡大）は拒否する。移動元・移動先の両Projectの
+        書込権限が必要で、同一Docs Library内に限る。
+
+        拒否する: Projectの正本hub・正本root・Projectが参照するnode、専用経路のnode
+        （project_inbox_item / workspace_file_reference / aoitalk_guide / project_mail ほか
+        ``managed_docs_policy`` の対象）、system_keyを持つnode、アーカイブ済みの親、循環、
+        移動先と異なるProjectのTaskに連携中のnode。
+
+        subtree全体の project_id と（親が変わる場合は）root_page_id を同じ操作で揃え、変更した
+        各nodeに検索index・リビジョン・RAG再索引通知を記録する。共有・参照・連携Taskは
+        変更しない。``dry_run=True`` は検証と差分の算出だけを行い、何も書かない。
+        """
+
+        fresh_node = await self._lock_node_row(node)
+        fresh_parent = await self._lock_node_row(new_parent)
+        if fresh_node is None or fresh_parent is None:
+            raise DocsRelocationRejected("not_found", "再配置対象または移動先が見つかりません")
+        library_id = fresh_node.docs_library_id
+        await self._require_personal_library_owner(
+            library_id, user_id, operation="Docsのsubtree再配置"
+        )
+        if fresh_parent.docs_library_id != library_id:
+            raise DocsRelocationRejected("cross_library", "異なるDocs Library間では再配置できません")
+        if fresh_node.archived_at is not None or fresh_parent.archived_at is not None:
+            raise DocsRelocationRejected("archived", "アーカイブ済みのnodeは再配置対象にも移動先にもできません")
+        if str(getattr(fresh_parent, "system_key", "") or "").strip() == "project_information_root":
+            raise DocsRelocationRejected(
+                "project_hub", "プロジェクトルート直下へのDocs再配置はできません"
+            )
+
+        closure = await self._collect_subtree(root=fresh_node)
+        closure_ids = [item.id for item in closure]
+        if fresh_parent.id in set(closure_ids):
+            raise DocsRelocationRejected("cycle", "nodeを自分自身または子孫の下へは移動できません")
+        await self._reject_protected_subtree(closure, forbid_system_keys=True)
+        await self._reject_managed_ancestry(fresh_node)
+        await self._reject_managed_ancestry(fresh_parent)
+
+        target_project_id = _coerce_uuid(fresh_parent.project_id)
+        source_project_ids = tuple(
+            sorted(
+                {pid for pid in (_coerce_uuid(item.project_id) for item in closure) if pid is not None},
+                key=str,
+            )
+        )
+        old_parent_id = fresh_node.parent_id
+        parent_changes = old_parent_id != fresh_parent.id
+        if parent_changes and all(_coerce_uuid(item.project_id) == target_project_id for item in closure):
+            raise DocsRelocationRejected(
+                "not_project_relocation",
+                "Project境界を越えない移動には通常のmove_nodeを使ってください",
+            )
+        if target_project_id is not None and any(_coerce_uuid(item.project_id) is None for item in closure):
+            raise DocsRelocationRejected(
+                "personal_promotion",
+                "個人領域のnodeをProjectへ移す操作は閲覧範囲を広げるため対象外です",
+            )
+        if target_project_id is not None:
+            target_project = await self.session.get(Project, target_project_id)
+            if (
+                target_project is None
+                or target_project.deleted_at is not None
+                or bool(getattr(target_project, "is_completed", False))
+            ):
+                raise DocsRelocationRejected(
+                    "project_unavailable", "移動先のProjectが削除済みまたは完了済みです"
+                )
+        write_project_ids = {*source_project_ids}
+        if target_project_id is not None:
+            write_project_ids.add(target_project_id)
+        for project_id in sorted(write_project_ids, key=str):
+            if not await ProjectRepository.has_permission(
+                self.session, project_id=project_id, user_id=user_id, permission="write"
+            ):
+                raise PermissionError(f"Project {project_id} への書き込み権限がありません")
+        for side in (fresh_node, fresh_parent):
+            if not await can_write_node(self.session, side, user_id):
+                raise PermissionError("Docs nodeへの書き込み権限がありません")
+
+        bound_tasks = (
+            await self.session.execute(
+                select(Task.id, Task.project_id).where(
+                    docs_id_predicate(Task.knowledge_node_id, closure_ids, self.session),
+                    Task.deleted_at.is_(None),
+                )
+            )
+        ).all()
+        if any(_coerce_uuid(row.project_id) != target_project_id for row in bound_tasks):
+            raise DocsRelocationRejected(
+                "bound_task",
+                "移動先と異なるProjectのTaskに連携しているnodeを含むため再配置できません",
+            )
+        try:
+            await self._ensure_parent_title_available(
+                docs_library_id=library_id, parent=fresh_parent, title=fresh_node.title
+            )
+        except ValueError as exc:
+            raise DocsRelocationRejected("title_conflict", str(exc)) from exc
+
+        new_root_page = fresh_parent.root_page_id or fresh_parent.id
+        changed: list[KnowledgeNode] = []
+        rollback: list[dict[str, Any]] = []
+        for item in closure:
+            differs = (
+                _coerce_uuid(item.project_id) != target_project_id
+                or (parent_changes and item.root_page_id != new_root_page)
+                or (parent_changes and item.id == fresh_node.id)
+            )
+            if not differs:
+                continue
+            changed.append(item)
+            rollback.append(
+                {
+                    "id": str(item.id),
+                    "parent_id": str(item.parent_id) if item.parent_id else None,
+                    "root_page_id": str(item.root_page_id) if item.root_page_id else None,
+                    "project_id": str(item.project_id) if item.project_id else None,
+                    "sort_order": float(item.sort_order or 0),
+                    "title": item.title,
+                }
+            )
+        explicit_share_count = int(
+            await self.session.scalar(
+                select(func.count())
+                .select_from(KnowledgeNodeShare)
+                .where(docs_id_predicate(KnowledgeNodeShare.node_id, closure_ids, self.session))
+            )
+            or 0
+        )
+        plan = {
+            "operation": "relocate",
+            "root_id": fresh_node.id,
+            "node_count": len(closure),
+            "changed_count": len(changed),
+            "source_project_ids": source_project_ids,
+            "target_project_id": target_project_id,
+            "old_parent_id": old_parent_id,
+            "new_parent_id": fresh_parent.id,
+            "explicit_share_count": explicit_share_count,
+            "rollback": tuple(rollback),
+        }
+        if dry_run or not changed:
+            return DocsSubtreePlan(applied=False, **plan)
+
+        now = _now()
+        if parent_changes:
+            fresh_node.parent_id = fresh_parent.id
+            fresh_node.sort_order = await self._next_sort_order(fresh_parent.id, library_id)
+        for item in changed:
+            item.project_id = target_project_id
+            if parent_changes:
+                item.root_page_id = new_root_page
+            item.updated_by = user_id
+            item.updated_at = now
+        await self.session.flush()
+        for item in changed:
+            await self.record_node_change(
+                item,
+                user_id,
+                "nodeを所有者操作で別のProject／個人領域へ再配置",
+                sync_references=False,
+            )
+        await self.session.flush()
+        return DocsSubtreePlan(applied=True, **plan)
+
+    async def restore_subtree(
+        self,
+        *,
+        root: KnowledgeNode,
+        user_id: uuid.UUID | None,
+        dry_run: bool = False,
+    ) -> DocsSubtreePlan:
+        """所有者限定: ``archive_subtree`` でまとめてアーカイブしたsubtreeを同一IDのまま戻す。
+
+        rootと同じ ``archived_at`` を持つ子孫だけを戻し、別の時点で独立にアーカイブされた枝は
+        そのまま残す。親がアーカイブ済み、Projectが削除済み、Projectの正本・専用経路のnodeを
+        含む場合は拒否する（Project削除に伴う復元は ``restore_project_nodes``、専用経路のnodeは
+        各専用ツールが担当する）。連携Taskの解除はアーカイブ時に一方向で行われるため復元しない。
+        各nodeに検索index・リビジョンを記録し、参照edgeは変更しない。
+        """
+
+        fresh = await self._lock_node_row(root)
+        if fresh is None:
+            raise DocsRelocationRejected("not_found", "復元対象が見つかりません")
+        library_id = fresh.docs_library_id
+        await self._require_personal_library_owner(
+            library_id, user_id, operation="Docsのアーカイブ復元"
+        )
+        stamp = fresh.archived_at
+        if stamp is None:
+            return DocsSubtreePlan(
+                operation="restore", root_id=fresh.id, applied=False, node_count=0, changed_count=0,
+                old_parent_id=fresh.parent_id, new_parent_id=fresh.parent_id,
+            )
+        parent = await self._lock_node_row(fresh.parent_id) if fresh.parent_id is not None else None
+        if fresh.parent_id is not None and (parent is None or parent.archived_at is not None):
+            raise DocsRelocationRejected(
+                "parent_archived", "親がアーカイブ済みのため復元できません。先に親を復元してください"
+            )
+        closure = await self._collect_subtree(root=fresh, only_archived_at=stamp)
+        await self._reject_protected_subtree(closure, forbid_system_keys=False)
+        await self._reject_managed_ancestry(fresh)
+        project_ids = sorted(
+            {pid for pid in (_coerce_uuid(item.project_id) for item in closure) if pid is not None},
+            key=str,
+        )
+        for project_id in project_ids:
+            project = await self.session.get(Project, project_id)
+            if project is None or project.deleted_at is not None:
+                raise DocsRelocationRejected(
+                    "project_unavailable", "所属Projectが削除済みのためnodeを復元できません"
+                )
+            if not await ProjectRepository.has_permission(
+                self.session, project_id=project_id, user_id=user_id, permission="write"
+            ):
+                raise PermissionError(f"Project {project_id} への書き込み権限がありません")
+        if not await can_write_node(self.session, fresh, user_id, include_archived=True):
+            raise PermissionError("Docs nodeへの書き込み権限がありません")
+        if parent is not None:
+            try:
+                await self._ensure_parent_title_available(
+                    docs_library_id=library_id, parent=parent, title=fresh.title
+                )
+            except ValueError as exc:
+                raise DocsRelocationRejected("title_conflict", str(exc)) from exc
+
+        rollback = tuple(
+            {
+                "id": str(item.id),
+                "archived_at": item.archived_at.isoformat(),
+                "parent_id": str(item.parent_id) if item.parent_id else None,
+                "project_id": str(item.project_id) if item.project_id else None,
+                "title": item.title,
+            }
+            for item in closure
+        )
+        plan = {
+            "operation": "restore",
+            "root_id": fresh.id,
+            "node_count": len(closure),
+            "changed_count": len(closure),
+            "source_project_ids": tuple(project_ids),
+            "target_project_id": _coerce_uuid(fresh.project_id),
+            "old_parent_id": fresh.parent_id,
+            "new_parent_id": fresh.parent_id,
+            "rollback": rollback,
+        }
+        if dry_run:
+            return DocsSubtreePlan(applied=False, **plan)
+        now = _now()
+        for item in closure:
+            item.archived_at = None
+            item.updated_by = user_id
+            item.updated_at = now
+        await self.session.flush()
+        for item in closure:
+            await self.record_node_change(
+                item, user_id, "nodeをアーカイブから復元", sync_references=False
+            )
+        await self.session.flush()
+        return DocsSubtreePlan(applied=True, **plan)
+
     async def set_field_by_id(
         self,
         *,
@@ -2099,23 +2931,13 @@ class DocsGraphService:
         field_id: uuid.UUID,
         value: Any,
         user_id: uuid.UUID | None,
+        expected_task_updated_at: datetime | None = None,
     ) -> dict[str, str]:
-        """push/REST の field_value 更新（field_id 直指定）。
-
-        field を id で取得し、ノードのタグ定義に属することを検証したうえで
-        ``{field.name: value}`` を組んで既存 ``set_fields`` に委譲する
-        （task 系 system_key の連携タスク更新・型別格納をそのまま再利用）。
-        """
-        await self._ensure_write_access(
-            node,
-            user_id,
-            project_id=_coerce_uuid(getattr(node, "project_id", None)),
+        """REST・同期が照合した属性IDのまま、権限と有効なタグ定義を検証して保存する。"""
+        return await self.set_fields(
+            node=node, values={field_id: value}, user_id=user_id,
+            expected_task_updated_at=expected_task_updated_at,
         )
-        field = await self.session.get(KnowledgeField, field_id)
-        if field is None or field.docs_library_id != node.docs_library_id:
-            raise ValueError(f"field not found: {field_id}")
-        # set_fields が resolve_node_fields でノードのタグ定義に属すかを検証する。
-        return await self.set_fields(node=node, values={field.name: value}, user_id=user_id)
 
     async def _ensure_system_node(
         self,
@@ -2156,9 +2978,12 @@ class DocsGraphService:
             conditions.append(KnowledgeNode.parent_id == parent_id)
         result = await self.session.execute(
             select(KnowledgeNode).where(*conditions).order_by(KnowledgeNode.created_at).limit(1)
+            .with_for_update(nowait=True).execution_options(populate_existing=True)
         )
         existing = result.scalar_one_or_none()
         if existing is not None:
+            if existing.project_id is not None:
+                raise ValueError("日誌の親は個人領域に限られます")
             await self._ensure_write_access(
                 existing,
                 user_id,
@@ -2239,9 +3064,13 @@ class DocsGraphService:
             )
             .order_by(KnowledgeNode.created_at)
             .limit(1)
+            .with_for_update(nowait=True)
+            .execution_options(populate_existing=True)
         )
         day_node = existing_result.scalar_one_or_none()
         if day_node is not None:
+            if day_node.project_id is not None:
+                raise ValueError("日誌の保存先は個人領域に限られます")
             await self._ensure_write_access(
                 day_node,
                 user_id,
@@ -2276,6 +3105,62 @@ class DocsGraphService:
         node_supertags = list(tags_result.scalars().all())
         return day_node, day_tag, node_supertags
 
+    @staticmethod
+    def _require_child_scope(parent: KnowledgeNode, child: KnowledgeNode) -> None:
+        if (
+            child.parent_id != parent.id or child.archived_at is not None
+            or child.docs_library_id != parent.docs_library_id
+            or child.project_id != parent.project_id
+        ):
+            raise ValueError("Docsの親と保存先の所属が一致しません")
+
+    async def find_child_for_update(
+        self, *, parent: KnowledgeNode, title: str, user_id: uuid.UUID | None,
+        child_id: uuid.UUID | None = None, normalize: bool = False,
+    ) -> KnowledgeNode | None:
+        """Lock the parent and reuse only an unambiguous child in the same scope.
+
+        Personal rows have a NULL project, which is a scope in its own right.
+        A stale explicit target must never fall back to a different sibling.
+        """
+        await self.session.flush()
+        expected = (parent.docs_library_id, parent.project_id, parent.parent_id)
+        fresh = await self._lock_node_row(parent)
+        if fresh is None or fresh.archived_at is not None or (
+            fresh.docs_library_id, fresh.project_id, fresh.parent_id
+        ) != expected:
+            raise ValueError("Docsの保存先が変更されました")
+        await self._ensure_write_access(fresh, user_id, include_archived=False, project_id=fresh.project_id)
+
+        def matches(value: str) -> bool:
+            if normalize:
+                return normalize_docs_title_identity(value) == normalize_docs_title_identity(title)
+            return value == title
+
+        if child_id is None:
+            query = select(KnowledgeNode.id, KnowledgeNode.title).where(
+                KnowledgeNode.parent_id == fresh.id, KnowledgeNode.archived_at.is_(None),
+            )
+            if not normalize:
+                query = query.where(KnowledgeNode.title == title)
+            ids = [key for key, name in await self.session.execute(query) if matches(name)]
+            if not ids:
+                return None
+            if len(ids) != 1:
+                raise ValueError("Docsの保存先を同名の候補から特定できません")
+            # An interactive rename takes child then parent locks. Do not wait
+            # in the opposite order. The caller rolls back and retries 55P03.
+            target = await self._lock_node_row(ids[0], nowait=True)
+            if target is None or not matches(target.title):
+                raise ValueError("Docsの保存先が変更されました")
+        else:
+            target = await self._lock_node_row(child_id, nowait=True)
+            if target is None:
+                raise ValueError("Docsの保存先が変更されました")
+        self._require_child_scope(fresh, target)
+        await self._ensure_write_access(target, user_id, include_archived=False, project_id=fresh.project_id)
+        return target
+
     async def ensure_child_sections(
         self,
         *,
@@ -2284,19 +3169,9 @@ class DocsGraphService:
         user_id: uuid.UUID | None,
         body_by_title: dict[str, str] | None = None,
     ) -> list[KnowledgeNode]:
-        existing_result = await self.session.execute(
-            select(KnowledgeNode)
-            .where(
-                KnowledgeNode.docs_library_id == parent.docs_library_id,
-                KnowledgeNode.parent_id == parent.id,
-                KnowledgeNode.archived_at.is_(None),
-            )
-            .order_by(KnowledgeNode.sort_order, KnowledgeNode.created_at)
-        )
-        existing_by_title = {node.title: node for node in existing_result.scalars().all()}
         sections: list[KnowledgeNode] = []
         for title in titles:
-            section = existing_by_title.get(title)
+            section = await self.find_child_for_update(parent=parent, title=title, user_id=user_id)
             if section is None:
                 section = await self.create_node(
                     docs_library_id=parent.docs_library_id,
@@ -2350,9 +3225,12 @@ class DocsGraphService:
                 KnowledgeNode.archived_at.is_(None),
             )
             .limit(1)
+            .with_for_update(nowait=True)
+            .execution_options(populate_existing=True)
         )
         container = result.scalar_one_or_none()
         if container is not None:
+            self._require_child_scope(section, container)
             return container
         return await self.create_node(
             docs_library_id=section.docs_library_id,
@@ -2382,36 +3260,42 @@ class DocsGraphService:
         body = str(text or "").strip()
         if not body:
             return section
-        content_parent = await self._ensure_section_content_container(
-            section=section,
-            user_id=user_id,
+        result = await self.session.execute(
+            select(KnowledgeNode).where(
+                KnowledgeNode.docs_library_id == section.docs_library_id,
+                KnowledgeNode.parent_id == section.id,
+                KnowledgeNode.archived_at.is_(None),
+            ).order_by(KnowledgeNode.sort_order, KnowledgeNode.created_at)
+            .with_for_update(nowait=True)
+            .execution_options(populate_existing=True)
         )
-        if (section.body_text or "").strip() not in {"", _title_mirror(section.title)}:
+        children = list(result.scalars().all())
+        replacing = str(operation or "append").casefold() == "replace"
+        if replacing:
+            for child in children:
+                self._require_child_scope(section, child)
+            for child in children:
+                # archive_subtree locks and reloads the closure. Release an
+                # old container's unique slot only after that refresh and
+                # only in the same transaction as a successful archive.
+                archived = await self.archive_subtree(root=child, user_id=user_id)
+                if archived and child.system_key == f"docs_section_content:{section.id}":
+                    child.system_key = f"docs_section_content_archived:{section.id}:{child.id}"
+            section.description = ""
+        elif (section.body_text or "").strip() not in {"", _title_mirror(section.title)}:
             legacy_body = section.body_text
             await self.create_nodes_from_outline(
-                docs_library_id=parent.docs_library_id,
-                user_id=user_id,
-                parent=content_parent,
-                outline_text=legacy_body,
-                project_id=parent.project_id,
-            )
-            section.body_text = _title_mirror(section.title)
-        if str(operation or "append").casefold() == "replace":
-            content_parent.system_key = f"docs_section_content_archived:{section.id}:{content_parent.id}"
-            await self.archive_subtree(
-                root=content_parent,
-                user_id=user_id,
-            )
-            content_parent = await self._ensure_section_content_container(
-                section=section,
-                user_id=user_id,
+                docs_library_id=parent.docs_library_id, user_id=user_id,
+                parent=section, outline_text=legacy_body, project_id=parent.project_id,
+                reuse_parent_title=False,
             )
         await self.create_nodes_from_outline(
             docs_library_id=parent.docs_library_id,
             user_id=user_id,
-            parent=content_parent,
+            parent=section,
             outline_text=body,
             project_id=parent.project_id,
+            reuse_parent_title=False,
         )
         section.body_text = _title_mirror(section.title)
         section.updated_by = user_id
@@ -2473,8 +3357,10 @@ class DocsGraphService:
                 )
                 .exists()
             )
+            from .docs_page_lookup import alias_matches
             lexical_match = or_(
                 KnowledgeNode.title.ilike(like_term),
+                alias_matches(self.session, like_term),
                 KnowledgeSearchIndex.title_text.ilike(like_term),
                 KnowledgeSearchIndex.body_text_plain.ilike(like_term),
                 email_body_match,
@@ -2659,6 +3545,7 @@ class DocsGraphService:
         depth: int = 3,
         node_filter: Callable[[KnowledgeNode], Awaitable[bool]] | None = None,
         user_id: uuid.UUID | None = None,
+        returned_node_ids: list[uuid.UUID] | None = None,
     ) -> list[str]:
         max_depth = max(0, min(int(depth or 3), 8))
         if user_id is not None and not await can_read_node(self.session, root, user_id):
@@ -2725,6 +3612,8 @@ class DocsGraphService:
             suffix = f" {tags}" if tags else ""
             indent = "\t" * current_depth
             lines.append(f"{indent}{_short_id(node.id)} {node.title}{suffix}")
+            if returned_node_ids is not None:
+                returned_node_ids.append(node.id)
             for child in children.get(node.id, []):
                 await visit(child, current_depth + 1)
 
@@ -2913,9 +3802,25 @@ class DocsGraphService:
 
     async def _get_bound_task(self, node: KnowledgeNode) -> Task | None:
         result = await self.session.execute(
-            select(Task).where(Task.knowledge_node_id == node.id, Task.deleted_at.is_(None)).limit(1)
+            select(Task).options(selectinload(Task.recurrence_rule)).where(
+                Task.knowledge_node_id == node.id, Task.deleted_at.is_(None)
+            ).limit(1)
         )
         return result.scalar_one_or_none()
+
+    async def _bound_task_state(self, task: Task):
+        return (await effective_states(self.session, [task]))[task.id]
+
+    @staticmethod
+    def _recurring_task_metadata(state) -> dict[str, Any]:
+        if not state.is_recurring:
+            return {}
+        return {
+            "is_recurring": True,
+            "next_occurrence_at": state.next_occurrence_at.isoformat() if state.next_occurrence_at else None,
+            "last_occurrence_start_at": state.last_occurrence_start_at.isoformat() if state.last_occurrence_start_at else None,
+            "last_occurrence_status": state.last_occurrence_status,
+        }
 
     async def _can_read_bound_task_metadata(
         self,
@@ -2954,13 +3859,37 @@ class DocsGraphService:
             and _coerce_uuid(getattr(library, "owner_user_id", None)) == user_id
         )
 
+    async def task_editor_fields(
+        self, *, node: KnowledgeNode, fields: Iterable[KnowledgeField], user_id: uuid.UUID,
+    ) -> list[KnowledgeFieldValue]:
+        """Project editable Task values with the version of their sole stored row."""
+        managed = [field for field in fields if field.system_key in TASK_FIELD_TO_TASK_UPDATE]
+        if not managed:
+            return []
+        task = await self._get_bound_task(node)
+        if task is None or not await self._can_read_bound_task_metadata(
+            node=node, task=task, user_id=user_id,
+        ):
+            return []
+        result = []
+        for field in managed:
+            raw = getattr(task, TASK_FIELD_TO_TASK_UPDATE[field.system_key])
+            # Even an unset due date belongs to a versioned Task. These rows
+            # are detached projections, never added to the SQLAlchemy session.
+            result.append(KnowledgeFieldValue(
+                node_id=node.id, field_id=field.id, updated_at=task.updated_at,
+                value_datetime=raw if isinstance(raw, datetime) else None,
+                value_text=None if raw is None or isinstance(raw, datetime) else str(raw),
+            ))
+        return result
+
     async def get_node_field_values(
         self,
         node: KnowledgeNode,
         *,
         user_id: uuid.UUID | None = None,
         turn_project_id: uuid.UUID | None = None,
-    ) -> dict[str, str]:
+    ) -> dict[str, Any]:
         """Return current field name -> display value for a node.
 
         Includes Docs-native field values (``KnowledgeFieldValue``) and, when the
@@ -2976,7 +3905,7 @@ class DocsGraphService:
             )
             .order_by(KnowledgeField.sort_order, KnowledgeField.created_at)
         )
-        values: dict[str, str] = {}
+        values: dict[str, Any] = {}
         for field, value in result.all():
             if (
                 str(field.field_type or "") == "reference"
@@ -2996,13 +3925,15 @@ class DocsGraphService:
             task=task,
             user_id=user_id,
         ):
+            state = await self._bound_task_state(task)
+            values.update(self._recurring_task_metadata(state))
             fields_by_ref = await self.resolve_node_fields(node)
             if any(key in fields_by_ref for key in TASK_FIELD_TO_TASK_UPDATE):
                 for system_key, task_attr in TASK_FIELD_TO_TASK_UPDATE.items():
                     field = fields_by_ref.get(system_key)
                     if field is None:
                         continue
-                    raw = getattr(task, task_attr, None)
+                    raw = state.status if task_attr == "status" else getattr(task, task_attr, None)
                     if raw in (None, ""):
                         continue
                     values[field.name] = raw.isoformat() if isinstance(raw, datetime) else str(raw)
@@ -3389,6 +4320,7 @@ class DocsGraphService:
         if task is not None and await self._can_read_bound_task_metadata(
             node=node, task=task, user_id=user_id
         ):
+            state = await self._bound_task_state(task)
             definitions = await self.session.execute(
                 select(KnowledgeField)
                 .join(KnowledgeNodeSupertag,
@@ -3401,7 +4333,7 @@ class DocsGraphService:
             )
             for field in definitions.scalars().unique().all():
                 task_attr = TASK_FIELD_TO_TASK_UPDATE[field.system_key.casefold()]
-                raw = getattr(task, task_attr, None)
+                raw = state.status if task_attr == "status" else getattr(task, task_attr, None)
                 if raw not in (None, ""):
                     entries[field.id] = (
                         field, raw.isoformat() if isinstance(raw, datetime) else str(raw)

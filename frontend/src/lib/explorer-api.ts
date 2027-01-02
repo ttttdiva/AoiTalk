@@ -428,6 +428,28 @@ function splitUploadRelativePath(
   };
 }
 
+// A folder may be uploading while a deployment restarts both Next and Python.
+// Wait for the same item instead of immediately advancing through the folder.
+// At most ~115 seconds of backoff; a sustained outage stops the batch.
+const UPLOAD_RECOVERY_DELAYS_MS = [1000, 2000, 4000, 8000, ...Array(10).fill(10000)] as readonly number[];
+
+async function canRetryUploadResponse(
+  response: Response,
+  overwrite: boolean,
+  folderUpload: boolean,
+): Promise<boolean> {
+  if (![502, 503, 504].includes(response.status)) return false;
+  const payload = await response.clone().json().catch(() => null);
+  if (response.status === 503 && payload?.code === "upload_upstream_connection_refused") {
+    return true;
+  }
+  // A gateway failure may have happened after the write. New uploads use an
+  // atomic no-overwrite publication; a committed file will return 409 on
+  // replay and go through the existing conflict confirmation. Never replay
+  // an ambiguous overwrite or a known configuration/permission failure.
+  return folderUpload && !overwrite && !payload?.code;
+}
+
 export interface ExplorerUploadOptions {
   confirmOverwrite?: (options: ConfirmOptions) => Promise<boolean>;
   /** Only for an intentional editor save, never for new files or imports. */
@@ -445,6 +467,37 @@ export async function explorerUpload(
   const itemResults: Array<unknown | undefined> = new Array(items.length);
   const itemFailures: Array<ExplorerUploadFailure | undefined> = new Array(items.length);
   const skippedItems = new Set<number>();
+  const folderUpload = items.length > 1 || items.some(
+    (item) => /[\\/]/.test(item.relativePath || ""),
+  );
+  let recoveryExhausted = false;
+
+  async function sendWithRecovery(
+    sendOnce: (overwrite: boolean) => Promise<Response>,
+    overwrite: boolean,
+  ): Promise<Response> {
+    let response = await sendOnce(overwrite);
+    for (const delay of UPLOAD_RECOVERY_DELAYS_MS) {
+      if (!(await canRetryUploadResponse(response, overwrite, folderUpload))) return response;
+      await response.body?.cancel().catch(() => undefined);
+      await new Promise<void>((resolve) => setTimeout(resolve, delay));
+      response = await sendOnce(overwrite);
+    }
+    if (await canRetryUploadResponse(response, overwrite, folderUpload)) {
+      recoveryExhausted = true;
+    }
+    return response;
+  }
+
+  function unavailableFailure(item: ExplorerUploadFile): ExplorerUploadFailure {
+    return {
+      name: item.file.name,
+      relativePath: item.relativePath,
+      status: 503,
+      message: "サーバーの復旧待ちがタイムアウトしたため、未送信です",
+    };
+  }
+
   const conflicts: Array<{
     index: number;
     item: ExplorerUploadFile;
@@ -452,6 +505,10 @@ export async function explorerUpload(
   }> = [];
 
   for (const [index, item] of items.entries()) {
+    if (recoveryExhausted) {
+      itemFailures[index] = unavailableFailure(item);
+      continue;
+    }
     try {
       const uploadRelativePath = splitUploadRelativePath(
         item.relativePath,
@@ -475,7 +532,7 @@ export async function explorerUpload(
       const url = projectPath
         ? `/api/python-proxy/projects/${encodeURIComponent(projectPath.projectId)}/files/upload?path=${encodeURIComponent(uploadPath)}`
         : `/api/python-proxy/explorer/upload?path=${encodeURIComponent(path)}`;
-      const send = async (overwrite: boolean) => {
+      const sendOnce = async (overwrite: boolean) => {
         const requestUrl = overwrite ? `${url}&overwrite=true` : url;
         if (
           compatibilityEnabled &&
@@ -503,6 +560,7 @@ export async function explorerUpload(
           body: nativeFormData,
         });
       };
+      const send = (overwrite: boolean) => sendWithRecovery(sendOnce, overwrite);
       const res = await send(options.overwrite === true);
       if (res.status === 409 && options.overwrite !== true) {
         const conflict = await res.clone().json().catch(() => null);
@@ -533,7 +591,11 @@ export async function explorerUpload(
     }
   }
 
-  if (conflicts.length > 0 && options.confirmOverwrite) {
+  if (recoveryExhausted) {
+    for (const { index, item } of conflicts) {
+      itemFailures[index] = unavailableFailure(item);
+    }
+  } else if (conflicts.length > 0 && options.confirmOverwrite) {
     let approved = false;
     let confirmationFailed = false;
     try {
@@ -565,6 +627,10 @@ export async function explorerUpload(
         for (const { index } of conflicts) skippedItems.add(index);
       } else {
         for (const { index, item, send } of conflicts) {
+          if (recoveryExhausted) {
+            itemFailures[index] = unavailableFailure(item);
+            continue;
+          }
           try {
             const res = await send(true);
             if (!res.ok) {
@@ -903,6 +969,7 @@ function isValidAppArchiveUrl(value: string, rawPath: string): boolean {
     "project_id",
     "include_paths",
     "latest_commit_only",
+    "fwrequest_runnable",
     "exclude_git",
     "exclude_dependencies",
     "exclude_runtime",
@@ -928,6 +995,7 @@ function isValidAppArchiveUrl(value: string, rawPath: string): boolean {
   if (!isValidArchiveIncludePaths(searchParams.get("include_paths"))) return false;
   for (const name of [
     "latest_commit_only",
+    "fwrequest_runnable",
     "exclude_git",
     "exclude_dependencies",
     "exclude_runtime",

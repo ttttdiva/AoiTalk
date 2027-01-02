@@ -6,7 +6,10 @@ from collections.abc import Mapping
 from typing import Any, Literal, Optional
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from src.api.operations import Operations, Depends, Query
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from ..services.deep_research_service import (
@@ -18,6 +21,13 @@ from ..services.deep_research_service import (
     DeepResearchManagerClosedError,
     DeepResearchQueueFullError,
 )
+
+
+class PublishDeepResearchPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    session_id: UUID
+    client_request_id: str = Field(min_length=1, max_length=128)
 
 
 class StartDeepResearchPayload(BaseModel):
@@ -230,6 +240,27 @@ async def _authorized_session_scope(
     if not include_metadata:
         return normalized, bound_project_text
     session_context = _privacy_context_from_session(conversation)
+    # The conversation's selected main route is server-owned state; Deep
+    # Research must run on the same model as the chat it was launched from.
+    try:
+        from ..services.conversation_session_selection import (
+            read_session_llm_settings,
+        )
+
+        raw_context = (
+            conversation.get("context")
+            if isinstance(conversation, Mapping)
+            else getattr(conversation, "context", None)
+        )
+        main_route = read_session_llm_settings(raw_context).get("main_route") or {}
+        if main_route.get("provider") and main_route.get("model"):
+            session_context = {
+                **session_context,
+                "_deep_research_llm_provider": str(main_route["provider"]),
+                "_deep_research_llm_model": str(main_route["model"]),
+            }
+    except Exception:
+        pass
     relationship_project = (
         conversation.get("project")
         if isinstance(conversation, Mapping)
@@ -435,8 +466,9 @@ def create_deep_research_router(
     require_auth_dependency,
     get_current_user,
     config: Any,
-) -> APIRouter:
-    router = APIRouter(prefix="/api/deep-research", tags=["deep-research"])
+    chat_admission_dependency=None,
+) -> Operations:
+    router = Operations(prefix="/api/deep-research", tags=["deep-research"])
     manager = DeepResearchManager(config=config)
     # Keep the manager discoverable for composition roots that provide an
     # explicit lifecycle hook, while also registering the APIRouter shutdown
@@ -541,7 +573,13 @@ def create_deep_research_router(
                     actor_user_id=str(user_info.get("id")) if user_info.get("id") else None,
                     is_admin=user_info.get("role") == "admin",
                     session_id=validated_session_id,
-                    session_context=session_context,
+                    llm_provider=session_context.get("_deep_research_llm_provider"),
+                    llm_model=session_context.get("_deep_research_llm_model"),
+                    session_context={
+                        k: v
+                        for k, v in session_context.items()
+                        if not k.startswith("_deep_research_")
+                    },
                     project_metadata=project_metadata,
                 ),
                 user_id=user_id,
@@ -570,6 +608,27 @@ def create_deep_research_router(
             raise HTTPException(status_code=404, detail="調査ジョブが見つかりません")
         await _authorize_job_scope(job, user_id=user_id)
         return _job_payload(job)
+
+    @router.post("/jobs/{job_id}/publish")
+    async def publish_job(
+        job_id: str,
+        body: PublishDeepResearchPayload,
+        _: None = Depends(chat_admission_dependency or require_auth_dependency),
+        user_info: dict[str, Any] = Depends(_current_user_info),
+    ):
+        from ..services.deep_research_publication import PublicationError, publish_report
+
+        try:
+            return await publish_report(
+                manager,
+                job_id=job_id,
+                actor=str(user_info.get("id") or ""),
+                actor_role=str(user_info.get("role") or ""),
+                session_id=body.session_id,
+                client_request_id=body.client_request_id,
+            )
+        except PublicationError as exc:
+            raise _api_error(exc.status, exc.code, str(exc)) from exc
 
     @router.post("/jobs/{job_id}/cancel")
     async def cancel_job(

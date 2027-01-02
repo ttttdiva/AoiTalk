@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import logging
+import re
 from datetime import datetime
 from pathlib import Path
 from uuid import UUID
+from urllib.parse import urlsplit, urlunsplit
 
 from sqlalchemy import select
 
@@ -18,21 +21,84 @@ from ...services.project_qa_candidate_service import (
 )
 from .common import (
     _clean_text,
-    _json,
+    _json as _base_json,
     _management_documents_from_project,
     _nullable_text,
     _one_of,
     _parse_datetime,
     _parse_optional_uuid,
     _project_reference_match_score,
-    _get_project_reference_candidates,
     _resolve_actor_and_project,
     _resolve_operator_user_id,
     _resolve_project,
     _run_async,
 )
 
+from ...services.task_management._shared import localize_record_times
+
+
+def _json(data):
+    return _base_json(localize_record_times(data))
+
+
 logger = logging.getLogger(__name__)
+
+
+def _reference_key(value):
+    value = value.strip()
+    try:
+        return str(UUID(value))
+    except ValueError:
+        pass
+    parts = urlsplit(value)
+    if parts.scheme.casefold() in {"http", "https"} and parts.hostname:
+        host = parts.hostname.casefold()
+        try:
+            port = parts.port
+        except ValueError:
+            return value
+        if port and not ((parts.scheme.casefold(), port) in {("http", 80), ("https", 443)}):
+            host += f":{port}"
+        return urlunsplit((parts.scheme.casefold(), host, parts.path or "/", parts.query, parts.fragment))
+    return value
+
+
+async def _project_tree_revisions(session, root, *, lock=False):
+    """Hash each subtree so edits to content below a heading change its revision."""
+    from ...memory.models import KnowledgeNode
+    stmt = select(KnowledgeNode).where(
+        KnowledgeNode.project_id == root.project_id,
+        KnowledgeNode.docs_library_id == root.docs_library_id,
+        KnowledgeNode.archived_at.is_(None),
+    ).order_by(KnowledgeNode.id).execution_options(populate_existing=True)
+    if lock:
+        stmt = stmt.with_for_update()
+    rows = list((await session.execute(stmt)).scalars().all())
+    by_parent = {}
+    for row in rows:
+        by_parent.setdefault(row.parent_id, []).append(row)
+    result = {}
+    visiting = set()
+    def visit(row):
+        if row.id in visiting:
+            raise ValueError("案件情報の構造が循環しています。")
+        visiting.add(row.id)
+        children = sorted((visit(child) for child in by_parent.get(row.id, [])))
+        payload = [str(row.id), str(row.parent_id), row.title, row.description,
+                   row.body_json, row.body_text, row.sort_order, children]
+        digest = hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True,
+                                           default=str).encode("utf-8")).hexdigest()
+        result[str(row.id)] = digest
+        visiting.remove(row.id)
+        return digest
+    visit(root)
+    return result, rows
+
+
+class _ProjectInfoToolError(ValueError):
+    def __init__(self, message: str, *, error_code: str = "") -> None:
+        super().__init__(message)
+        self.error_code = error_code
 
 
 project_qa_statuses = {
@@ -141,6 +207,7 @@ def _compact_project_information_payload(
         else []
     )
     return {
+        "document": payload.get("document"),
         "project": {
             "id": project.get("id"),
             "name": project.get("name"),
@@ -168,6 +235,7 @@ def _compact_project_information_payload(
                 "question": _clip_project_info_text(item.get("question"), 180),
                 "answer": _clip_project_info_text(item.get("answer"), 220),
                 "status": item.get("status"),
+                "archived": item.get("archived", False),
                 "review_state": item.get("review_state"),
                 "asked_count": item.get("asked_count"),
             }
@@ -181,6 +249,85 @@ def _compact_project_information_payload(
             "必要な場合だけ detail_level='full' で全文を取得してください。"
         ),
     }
+
+
+async def _project_information_document(session, node, user_id, project_id, *, full, node_chars):
+    """Use the same authorized, paged document projection as docs_read."""
+    from ...services.docs_graph_service import DocsGraphService
+    from ...services.docs_read_projection import build_docs_read_projection
+
+    depth = 32 if full else 3
+    cursor = ""
+    nodes = []
+    by_id = {}
+    total = 0
+    truncated = False
+    continuation = None
+    coverage_reasons = set()
+    while True:
+        page = await build_docs_read_projection(
+            DocsGraphService(session), node, user_id, turn_project_id=project_id,
+            depth=depth, cursor=cursor, page_chars=32000,
+        )
+        coverage_reasons.update(page["coverage_reasons"])
+        for segment in page["segments"]:
+            node_id = segment["node_id"]
+            kind = segment["kind"]
+            if kind == "title" and node_id not in by_id:
+                item = {"node_id": node_id, "title": "", "depth": segment["depth"],
+                        "parent_id": segment.get("parent_id"), "body": ""}
+                nodes.append(item)
+                by_id[node_id] = item
+            item = by_id.get(node_id)
+            if item is None or kind not in {"title", "description", "content"}:
+                continue
+            text = segment["text"]
+            key = "title" if kind == "title" else "body"
+            if key == "body":
+                available_node = max(0, (node_chars if full else 200) - len(item[key]))
+                if len(text) > available_node:
+                    truncated = True
+                    if continuation is None:
+                        continuation = {"target": node_id, "view": "document", "depth": 0,
+                                        "kind": kind, "offset": segment["offset"] + available_node}
+                text = text[:available_node]
+            available = max(0, 60000 - total) if full else len(text)
+            if len(text) > available:
+                truncated = True
+                if continuation is None:
+                    continuation = {"target": node_id, "view": "document", "depth": 0,
+                                    "kind": kind, "offset": segment["offset"] + available}
+                text = text[:available]
+            item[key] += text
+            total += len(text)
+            if full and total >= 60000:
+                break
+        if (full and total >= 60000) or not page["has_more"]:
+            if page["has_more"] and not continuation:
+                truncated = True
+                continuation = {"target": str(node.id), "view": "document", "depth": depth,
+                                "instruction": "Read pages with docs_read until the next unread segment."}
+            break
+        cursor = page["next_cursor"]
+    if coverage_reasons:
+        truncated = True
+    revisions, _ = await _project_tree_revisions(session, node)
+    for item in nodes:
+        item["revision"] = revisions.get(item["node_id"])
+    if not full and len(nodes) > 150:
+        # A summary must show every top-level section before any deeper node: keep the shallowest 150 nodes
+        # (document order within a depth) instead of the first 150 in reading order.
+        ranked = sorted(range(len(nodes)), key=lambda index: (nodes[index]["depth"], index))[:150]
+        keep = set(ranked)
+        nodes = [item for index, item in enumerate(nodes) if index in keep]
+        truncated = True
+    if truncated and continuation is None:
+        # The outline was cut by the projection's own limits: tell the reader how to go deeper instead of
+        # leaving it to assume this is the whole document.
+        continuation = {"target": str(node.id), "view": "document",
+                        "instruction": "This is a partial outline. Call docs_read with the node_id of the section you need to read its full subtree."}
+    return {"nodes": nodes, "truncated": truncated, "continuation": continuation,
+            "coverage_reasons": sorted(coverage_reasons)}
 
 
 def _empty_project_information_node() -> dict:
@@ -257,35 +404,64 @@ def build_project_info_tools() -> list:
 
     @tool
     def list_projects(project: str = "") -> str:
-        """List accessible projects and optionally filter by UUID, slug, or project name."""
+        """List accessible project IDs, names, slugs and states. Filter by UUID, slug, name or alias.
+        Use get_project_context or list_project_information for details.
+        """
+
         from ...memory.database import get_database_manager
+        from ...memory.models import Project, User
+        from ...memory.project_repository import ProjectRepository, is_foreign_default_inbox_project
 
         async def _list():
             db = get_database_manager()
             session = await db.get_session()
             try:
                 operator_user_id = await _resolve_operator_user_id(session)
-                projects = await _get_project_reference_candidates(
-                    session,
-                    operator_user_id,
-                    permission="read",
-                )
+                user = await session.get(User, operator_user_id)
+                is_admin = user.role == "admin"
                 project_filter = (project or "").strip()
-                if not project_filter:
-                    return projects
-                matches = [
-                    item
-                    for item in projects
-                    if _project_reference_match_score(item, project_filter) > 0
-                ]
-                if matches:
-                    return matches
-
-                return []
+                columns = (
+                    Project.id, Project.name, Project.slug, Project.is_completed,
+                    Project.space_id, Project.owner_id,
+                )
+                if project_filter:
+                    # Only a filtered lookup needs aliases. Existing aliases may reside
+                    # in either column and old metadata may have been written as a string.
+                    columns += (Project.aliases, Project.project_metadata)
+                query = (
+                    select(*columns)
+                    .where(Project.deleted_at.is_(None))
+                    .order_by(Project.updated_at.desc(), Project.id)
+                )
+                if not is_admin:
+                    visible = await ProjectRepository.get_accessible_project_ids(session, operator_user_id)
+                    query = query.where(Project.id.in_(visible))
+                projects = []
+                for item in (await session.execute(query)).all():
+                    if not is_admin and is_foreign_default_inbox_project(item, operator_user_id):
+                        continue
+                    summary = {
+                        "id": str(item.id), "name": item.name, "slug": item.slug,
+                        "is_completed": bool(item.is_completed),
+                        "space_id": str(item.space_id) if item.space_id else None,
+                    }
+                    if project_filter and not _project_reference_match_score(
+                        {
+                            **summary, "aliases": item.aliases, "metadata": item.project_metadata,
+                            "project_metadata": item.project_metadata,
+                        },
+                        project_filter,
+                    ):
+                        continue
+                    projects.append(summary)
+                return projects
             finally:
                 await session.close()
 
-        return _json(_run_async(_list()))
+        projects = _run_async(_list())
+        from ...services.turn_task_visibility import note_projects_seen_in_turn
+        note_projects_seen_in_turn(item["id"] for item in projects)
+        return json.dumps(projects, ensure_ascii=False, separators=(",", ":"))
 
     @tool
     def list_project_information(
@@ -296,12 +472,14 @@ def build_project_info_tools() -> list:
         limit_record_tables: int = 8,
         docs_node_chars: int = 2000,
     ) -> str:
-        """Read the canonical project information Docs source of truth before answering or editing project facts. Prefer detail_level='full' before a write. The response includes Docs body, accepted Q&A, record tables, and references; review-only candidates are exposed only through the dedicated candidate queue. Use it as grounded evidence and do not invent missing facts."""
+        """Read the canonical project information Docs source of truth before answering or editing project facts. Prefer detail_level='full' before a write. Summary returns a heading tree and excerpts; full returns document content with limits. Continue with docs_read using the indicated node and position. The response includes accepted Q&A, record tables, and references; review-only candidates are exposed only through the dedicated candidate queue. Use it as grounded evidence and do not invent missing facts."""
         from ...memory.database import get_database_manager
         from ...memory.models import KnowledgeNode, Project, ProjectQaEntry, RecordTable
         from ...services.project_information_docs import (
             serialize_project_information_node,
         )
+        from ...services.docs_acl import can_read_node
+        from ...services.docs_graph_service import get_project_docs_library
 
         async def _list():
             db = get_database_manager()
@@ -342,6 +520,20 @@ def build_project_info_tools() -> list:
                     )
                     node = node_result.scalar_one_or_none()
 
+                library = await get_project_docs_library(
+                    session, project_id=resolved_project_id, actor_user_id=user_id,
+                )
+                if node and (not library or node.docs_library_id != library.id
+                             or not await can_read_node(session, node, user_id)):
+                    node = None
+                is_full = str(detail_level or "summary").strip().casefold() in {
+                    "full", "all", "detail", "detailed"
+                }
+                document = (await _project_information_document(
+                    session, node, user_id, resolved_project_id, full=is_full,
+                    node_chars=max(1, int(docs_node_chars or 2000)),
+                )) if node else None
+
                 record_tables_result = await session.execute(
                     select(RecordTable)
                     .where(
@@ -352,15 +544,15 @@ def build_project_info_tools() -> list:
                 )
                 qa_stmt = select(ProjectQaEntry).where(
                     ProjectQaEntry.project_id == resolved_project_id,
-                    ProjectQaEntry.deleted_at.is_(None),
                     ProjectQaEntry.review_state == "accepted",
                 )
                 if not include_archived:
-                    qa_stmt = qa_stmt.where(ProjectQaEntry.status != "archived")
+                    qa_stmt = qa_stmt.where(ProjectQaEntry.status != "archived", ProjectQaEntry.deleted_at.is_(None))
                 qa_entries_result = await session.execute(
                     qa_stmt.order_by(ProjectQaEntry.updated_at.desc())
                 )
                 payload = {
+                    "document": document,
                     "project": project_obj.to_dict(),
                     "node": (
                         serialize_project_information_node(node)
@@ -383,7 +575,7 @@ def build_project_info_tools() -> list:
                         for table in record_tables_result.scalars().all()
                     ],
                     "qa_entries": [
-                        entry.to_dict()
+                        {**entry.to_dict(), "archived": bool(entry.deleted_at or entry.status == "archived")}
                         for entry in qa_entries_result.scalars().all()
                     ],
                 }
@@ -413,7 +605,13 @@ def build_project_info_tools() -> list:
                 await session.close()
 
         try:
-            return _json(_run_async(_list()))
+            payload = _run_async(_list())
+            rendered = _json(payload)
+            from ...services.turn_docs_visibility import note_docs_seen
+            document = payload.get("document") or {}
+            node = payload.get("node") or {}
+            note_docs_seen([node.get("id"), *(item.get("node_id") for item in document.get("nodes", ()) if isinstance(item, dict))])
+            return rendered
         except Exception as exc:
             return _json({"success": False, "error": str(exc)})
 
@@ -425,11 +623,13 @@ def build_project_info_tools() -> list:
         append_text: str = "",
         section_heading: str = "",
         operation: str = "append",
+        expected_revision: str = "",
+        reference_target: str = "",
         change_summary: str = "",
         source_refs_json: str = "",
         update_reason: str = "案件情報Docs正本を更新",
     ) -> str:
-        """Patch the canonical project information Docs source of truth. Respect existing headings; use section_heading with operation='append' or 'replace' for section/block edits, and only use body_text for deliberate full-document replacement. Always provide change_summary and source_refs_json (JSON array) when evidence exists; unsupported claims belong in a 要確認 section or a candidate Q&A entry."""
+        """案件情報のDocs正本を更新する。既定の operation は追記（append）。「足す・追記する・書き加える」の依頼は必ず operation='append' を使う（expected_revision は不要）。operation='replace' は利用者が節の内容を丸ごと入れ替えると明言したときだけ使い、list_project_information が返した節の revision を expected_revision に渡す。1 つの値（例: 納期の日付）を変えるときは、節の置き換えではなく docs_read で対象ノードを読んで docs_update_node で更新する。根拠がある場合は change_summary と source_refs_json (JSON array) を渡す。"""
         from ...memory.database import get_database_manager
         from ...memory.models import Project
         from ...services.project_information_docs import (
@@ -452,8 +652,73 @@ def build_project_info_tools() -> list:
                 project_obj = await session.get(Project, resolved_project_id)
                 if project_obj is None:
                     raise ValueError("Project not found.")
-                if not body_text.strip() and not append_text.strip() and not title.strip():
+                if operation == "replace" and not body_text.strip() and not append_text.strip():
+                    raise ValueError("入れ替え後の本文が空です。")
+                if not body_text.strip() and not append_text.strip() and not title.strip() and operation != "delete":
                     raise ValueError("body_text, append_text, or title is required.")
+                replacing = operation == "delete" or bool(body_text.strip() and (not section_heading.strip() or operation == "replace")) or (operation == "replace" and bool(append_text.strip()))
+                root = None
+                if replacing or reference_target:
+                    if replacing and not expected_revision.strip():
+                        raise ValueError("置き換えには expected_revision が必要です。")
+                    from ...services.project_information_docs import ensure_project_information_doc
+                    root = await ensure_project_information_doc(session, project=project_obj, user_id=user_id)
+                from ...services.turn_context import get_turn_context
+                from ...services.agent_authority_guard import _direct_human_turn
+                if _direct_human_turn(get_turn_context()) and getattr(get_turn_context(), "agent_execution_binding", None):
+                    from ...services.project_information_docs import ensure_project_information_doc
+                    from ...services.tool_mutation_resource_guard import require_docs_target_in_turn
+                    if root is None:
+                        root = await ensure_project_information_doc(session, project=project_obj, user_id=user_id)
+                    _, target_rows = await _project_tree_revisions(session, root, lock=True)
+                    heading = section_heading.strip() or "概要"
+                    target_section = next((row for row in target_rows if row.parent_id == root.id and row.title == heading), None)
+                    require_docs_target_in_turn(
+                        target_section.id if target_section is not None else root.id,
+                        structural=operation == "delete",
+                    )
+                old_descendants = set()
+                if replacing:
+                    revisions, rows = await _project_tree_revisions(session, root, lock=True)
+                    heading = section_heading.strip() or "概要"
+                    section = next((row for row in rows if row.parent_id == root.id and row.title == heading), None)
+                    if section is None or revisions.get(str(section.id)) != expected_revision:
+                        raise _ProjectInfoToolError(
+                            "読み取ったあとに内容が変わっています。読み直してからやり直してください。",
+                            error_code="revision_conflict",
+                        )
+                    descendants = {section.id}
+                    while True:
+                        expanded = descendants | {row.id for row in rows if row.parent_id in descendants}
+                        if expanded == descendants:
+                            break
+                        descendants = expanded
+                    old_descendants = descendants - {section.id}
+                    if operation == "delete":
+                        from ...services.docs_graph_service import DocsGraphService
+                        await DocsGraphService(session).archive_subtree(root=section, user_id=user_id)
+                        await session.commit()
+                        return {"success": True, "node": serialize_project_information_node(root)}
+                if reference_target:
+                    if root:
+                        _, rows = await _project_tree_revisions(session, root, lock=True)
+                        section = next((row for row in rows if row.parent_id == root.id and row.title == "概要"), None)
+                        descendants = {section.id} if section else set()
+                        while True:
+                            expanded = descendants | {row.id for row in rows if row.parent_id in descendants}
+                            if expanded == descendants:
+                                break
+                            descendants = expanded
+                        target_key = _reference_key(reference_target)
+                        for row in rows:
+                            if row.id not in descendants:
+                                continue
+                            content = " ".join([row.title or "", row.description or "", str((row.body_json or {}).get("content") or "")])
+                            candidates = re.findall(r"`([^`]+)`|\]\((https?://[^\s)]+)\)|\[\[([^\]|]+)", content)
+                            if any(_reference_key(value) == target_key for group in candidates for value in group if value):
+                                serialized = serialize_project_information_node(root)
+                                await session.rollback()
+                                return {"success": True, "already_present": True, "node": serialized}
                 source_refs = _json_array(source_refs_json) if source_refs_json.strip() else []
                 summary = _clean_text(
                     change_summary or update_reason,
@@ -471,10 +736,24 @@ def build_project_info_tools() -> list:
                     change_summary=summary,
                     source_refs=source_refs,
                 )
+                counts = {}
+                if operation == "replace":
+                    _, rows_after = await _project_tree_revisions(session, node)
+                    descendants = {section.id}
+                    while True:
+                        expanded = descendants | {row.id for row in rows_after if row.parent_id in descendants}
+                        if expanded == descendants:
+                            break
+                        descendants = expanded
+                    new_descendants = descendants - {section.id}
+                    counts = {"archived_count": len(old_descendants - new_descendants),
+                              "added_count": len(new_descendants - old_descendants)}
                 await session.commit()
                 return {
                     "success": True,
+                    **counts,
                     "node": serialize_project_information_node(node),
+                    "index_pending": bool(getattr(node, "index_pending", False)),
                 }
             except Exception:
                 await session.rollback()
@@ -484,6 +763,11 @@ def build_project_info_tools() -> list:
 
         try:
             return _json(_run_async(_patch()))
+        except _ProjectInfoToolError as exc:
+            payload = {"success": False, "error": str(exc)}
+            if exc.error_code:
+                payload["error_code"] = exc.error_code
+            return _json(payload)
         except Exception as exc:
             return _json({"success": False, "error": str(exc)})
 
@@ -496,11 +780,12 @@ def build_project_info_tools() -> list:
         append_text: str = "",
         section_heading: str = "",
         operation: str = "append",
+        expected_revision: str = "",
         change_summary: str = "",
         source_refs_json: str = "",
         update_reason: str = "案件情報Docs正本を更新",
     ) -> str:
-        """Patch the canonical project information Docs source of truth. Respect existing headings; use section_heading with operation='append' or 'replace' for section/block edits, and only use body_text for deliberate full-document replacement. Always provide change_summary and source_refs_json (JSON array) when evidence exists; unsupported claims belong in a 要確認 section or a candidate Q&A entry."""
+        """案件情報を更新する。Docsに残す依頼で検索・確認しても話題に合うノードがない場合、適切な節に append する。section_heading は更新対象の既存の節名。body_text は入れ替え後の本文であり、節名ではない。title は案件の題名に関する引数で、本文や対象節の指定には使わない。節の題名は replace では変わらず、変更は docs_update_node を使う。既定は追記（operation='append'）。追記は append_text に本文を渡す。operation='replace' は節の内容を丸ごと入れ替えると明言したときだけ使い、body_text に空でない本文を渡し、list_project_information が返した節の revision を expected_revision に渡す（delete も同様）。1 つの値は docs_read で読み docs_update_node で更新する。根拠があれば change_summary と source_refs_json を渡す。"""
         return _patch_project_information_doc_impl(
             project=project,
             project_id=project_id,
@@ -509,6 +794,7 @@ def build_project_info_tools() -> list:
             append_text=append_text,
             section_heading=section_heading,
             operation=operation,
+            expected_revision=expected_revision,
             change_summary=change_summary,
             source_refs_json=source_refs_json,
             update_reason=update_reason,
@@ -541,6 +827,7 @@ def build_project_info_tools() -> list:
             project=project,
             project_id=project_id,
             append_text=append_text,
+            reference_target=target,
             update_reason="案件情報Docs正本へ参照を追加",
         )
 
@@ -553,7 +840,7 @@ def build_project_info_tools() -> list:
         use_llm: bool = True,
         max_files: int = 80,
     ) -> str:
-        """Scan a project filer folder and organize the result into the canonical Docs node."""
+        """Scan a project filer folder and organize it into Docs. If degraded is true, tell the user that only part of the material could be organized."""
         from ...config import Config
         from ...memory.database import get_database_manager
         from ...memory.models import Project
@@ -781,6 +1068,10 @@ def build_project_info_tools() -> list:
                 entry.knowledge_node_id = node.id
                 entry.question = target_question
                 entry.normalized_question_hash = question_hash
+                was_archived = bool(entry.deleted_at or entry.status == "archived")
+                entry.deleted_at = None
+                if was_archived:
+                    entry.status = "answered" if entry.answer else "unanswered"
                 _apply_project_qa_content_update(
                     entry,
                     is_new_entry=is_new_entry,
@@ -893,7 +1184,9 @@ def build_project_info_tools() -> list:
                 if resolved_project_id is None:
                     raise ValueError("No project could be resolved.")
                 checkpoint = _parse_datetime(changed_after)
-                stmt = select(Task).where(
+                from sqlalchemy.orm import selectinload
+                from ...services.task_management.effective_state import effective_states
+                stmt = select(Task).options(selectinload(Task.recurrence_rule)).where(
                     Task.project_id == resolved_project_id,
                     Task.archived_at.is_(None),
                     Task.deleted_at.is_(None),
@@ -905,6 +1198,7 @@ def build_project_info_tools() -> list:
                 )
                 result = await session.execute(stmt)
                 tasks = list(result.scalars().all())
+                states = await effective_states(session, tasks)
                 next_checkpoint = checkpoint
                 for task in tasks:
                     if task.updated_at and (
@@ -925,6 +1219,8 @@ def build_project_info_tools() -> list:
                             "title": task.title,
                             "description": task.description,
                             "status": task.status,
+                            "effective_status": states[task.id].status,
+                            **({"recurrence": states[task.id].recurrence(task.recurrence_rule)} if states[task.id].is_recurring else {}),
                             "priority": task.priority,
                             "source": task.source,
                             "created_at": (

@@ -4,15 +4,15 @@
 
 | 用途 | 入口 / 参照先 |
 | --- | --- |
-| セットアップ・起動 | ルートの `setup.bat` / `setup.sh`、`run.bat` / `run.sh`。[セットアップガイド](../docs/setup_guide.md) |
+| セットアップ・起動 | ルートの `setup.bat` / `setup.sh`、`run.bat` / `run.sh`。[セットアップガイド](../engineering/setup_guide.md) |
 | DB初期化 | `init_db_schema.py`。schemaの正本は `alembic/versions/` |
 | DB確認 | `check_db.py`。接続情報はローカル設定から取得する |
-| Schema整合性 | `check_schema_drift.py`。[スキーマドリフト](../docs/schema_drift_check.md) |
-| API契約 | `generate_openapi.py` → `contracts/openapi/fastapi.json`。[型生成手順](../docs/openapi_typegen.md) |
-| Mobile契約 | `validate_mobile_product_contract.py`。[Mobile Product Contract](../docs/mobile_product_contract.md) |
+| Schema整合性 | `check_schema_drift.py`。[スキーマドリフト](../engineering/schema_drift_check.md) |
+| API契約 | `generate_openapi.py` → `contracts/openapi/fastapi.json`。[型生成手順](../engineering/openapi_typegen.md) |
+| Mobile契約 | `validate_mobile_product_contract.py`。[Mobile Product Contract](../engineering/mobile_product_contract.md) |
 | 手動フル検証 | `run_canonical_verification.ps1`。明示的な手動実行用で、通常作業のターゲット検証と区別する |
 | Enterprise配布 | ルートの `Enterprise.bat` → `build_enterprise_handoff.ps1`。`origin/main` の固定snapshotを使用する。既定のWindows handoff生成はDocker/BuildKit不要で、対象Linux buildは必須。正本は `README.enterprise.md` |
-| ChatGPT Web Director | `chatgpt_web_director.py` / `chatgpt_web_director.ps1`。[利用手順](../docs/chatgpt_web_director.md) |
+| ChatGPT Web Director | `chatgpt_web_director.py` / `chatgpt_web_director.ps1`。[利用手順](../engineering/chatgpt_web_director.md) |
 | Project Management CLI | `agent_project_management_tool.py`。既存Agentのツール定義を呼び出す |
 
 `maintenance/` は運用保守、`migrations/` は明示的なデータ移行、`verification/` は再利用する実環境検証に使用する。各CLIの引数・対象・副作用は実装と `--help` を確認する。これらを通常起動時に一括実行しない。

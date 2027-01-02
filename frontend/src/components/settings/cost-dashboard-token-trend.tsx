@@ -320,7 +320,11 @@ export function TokenTrendChartView({
         data-testid="cost-dashboard-token-trend-chart"
         role="group"
       >
-        <ResponsiveContainer width="100%" height="100%">
+        <ResponsiveContainer
+          width="100%"
+          height="100%"
+          initialDimension={{ width: 640, height: 224 }}
+        >
           <LineChart
             accessibilityLayer
             data={chart.data}

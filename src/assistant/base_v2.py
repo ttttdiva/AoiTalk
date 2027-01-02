@@ -8,7 +8,6 @@ import platform
 import os
 from abc import ABC, abstractmethod
 from typing import Optional, Dict, Any
-from pathlib import Path
 
 # WSL2環境の自動設定
 if platform.system() == 'Linux':
@@ -16,7 +15,8 @@ if platform.system() == 'Linux':
         with open('/proc/version', 'r') as f:
             if 'microsoft' in f.read().lower():
                 from dotenv import load_dotenv
-                load_dotenv()
+                from src.runtime_paths import HOME_ROOT
+                load_dotenv(HOME_ROOT / ".env")
                 
                 pulse_runtime_path = os.getenv('PULSE_RUNTIME_PATH', '/mnt/wslg/runtime-dir/pulse')
                 if os.path.exists(pulse_runtime_path):
@@ -26,8 +26,12 @@ if platform.system() == 'Linux':
     except:
         pass
 
+# edition:personal begin voice
 from ..audio.interfaces import AudioInputInterface, AudioOutputInterface
+# edition:personal end voice
+# edition:personal begin voice
 from ..audio.pipeline.tts_pipeline import TTSPipeline
+# edition:personal end voice
 from ..session.base import BaseSession
 
 
@@ -66,7 +70,9 @@ class EnhancedBaseAssistant(ABC):
     def _init_common_components(self):
         """Initialize components common to all modes"""
         # LLM client initialization
+        # edition:personal begin voice
         from src.llm.manager import create_llm_client
+        # edition:personal end voice
         
         use_tools = self.config.get('use_tools', True)
         if use_tools:
@@ -74,7 +80,9 @@ class EnhancedBaseAssistant(ABC):
         else:
             print("[標準モード] 基本的なLLMクライアントを使用します")
         
-        self.llm_client = create_llm_client(self.config)
+        from ..llm.route_billing import apply_main_route_billing
+        from ..services.model_roles_service import resolve_execution_main_route
+        self.llm_client = create_llm_client(apply_main_route_billing(self.config, resolve_execution_main_route(self.config)))
         
         # Set LLM system prompt
         personality = self.character_config.get('personality', {})
@@ -82,14 +90,23 @@ class EnhancedBaseAssistant(ABC):
         self.llm_client.set_system_prompt(system_prompt)
         
         # Initialize TTS pipeline
+        # edition:personal begin voice
         from src.tts.manager import TTSManager
+        # edition:personal end voice
         tts_manager = TTSManager(self.config.config)
         self.tts_pipeline = TTSPipeline(tts_manager, self.audio_output)
         
         # Initialize speech recognition (if needed)
         self.speech_recognition = None
-        if self.mode in ['voice_chat', 'discord']:
+        if self.mode in [
+            'voice_chat',
+            # edition:personal begin voice
+            'discord',
+            # edition:personal end voice
+        ]:
+            # edition:personal begin voice
             from src.audio.manager import SpeechRecognitionManager
+            # edition:personal end voice
             speech_config = self.config.get('speech_recognition', {})
             current_engine = speech_config.get('current_engine', 'whisper')
             self.speech_recognition = SpeechRecognitionManager(current_engine, speech_config)
@@ -100,7 +117,7 @@ class EnhancedBaseAssistant(ABC):
         Returns:
             bool: True if initialization succeeded
         """
-        print(f"初期化中... (キャラクター: {self.character_name})")
+        print(f"初期化中... (担当: {self.character_name})")
         
         # Initialize audio interfaces
         try:

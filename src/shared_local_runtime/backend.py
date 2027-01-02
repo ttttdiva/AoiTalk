@@ -15,6 +15,8 @@ def is_managed(config, model, core):
     if deployment is not None and deployment.backend == "external":
         return False
     runtime = core.managed_local_runtime_for_model(config, model)
+    if runtime == "basalt":
+        return core._IS_WINDOWS
     if runtime == "strata":
         settings = core.strata_settings(config, model=model)
     elif runtime == "freetoken":
@@ -44,12 +46,39 @@ class LifecycleBackend:
         service_manager._shared_runtime_direct_backend = True
         self.core = service_manager
 
-    def prepare(self, config, model):
+    def prepare(self, config, model, *, verify=False):
+        """Build the frozen launch target (argv, endpoint, artifact identity).
+
+        ``verify`` selects whether Strata's source tree and engine version are
+        verified while planning. Acquisition leaves it off: the spawn path
+        (``_ensure_strata_server``) always verifies right before a process is
+        started, so repeating a full source hash for every lease only delays
+        reuse of an already running worker. The UI preflight (``validate``)
+        asks for ``verify=True`` to surface a broken installation early.
+        """
         core = self.core
         if not is_managed(config, model, core):
             raise ValueError("Profile is external or auto_start is disabled")
         runtime = core.managed_local_runtime_for_model(config, model)
-        if runtime == "llama_cpp":
+        if runtime == "basalt":
+            from src.llm.basalt_profile import (
+                basalt_base_url, basalt_installation, build_config, executable_at, server_python,
+            )
+
+            installation = basalt_installation(model)
+            if installation is None:
+                raise ValueError("Basalt runtime or verified model is missing")
+            root, path, pack = installation
+            exe = executable_at(root)
+            # Plan without writing the serve config or hashing model weights.
+            # Only the lifecycle owner materialises the config during spawn.
+            plan = build_config(path, pack, pack["context_length"], 0)
+            settings = {"model_path": path, "runtime_profile": plan}
+            args = [str(exe), "serve", "--python", str(server_python(exe))]
+            cwd = root
+            base_url = basalt_base_url(model)
+            alias = model
+        elif runtime == "llama_cpp":
             settings = core._llama_cpp_settings(config, model=model, is_windows=core._IS_WINDOWS)
             args, cwd = core._llama_cpp_launch_plan(config, model=model, is_windows=core._IS_WINDOWS)
             base_url = core._llama_cpp_base_url(config, model=model, is_windows=core._IS_WINDOWS)
@@ -66,7 +95,7 @@ class LifecycleBackend:
             # that storage migration has already completed through preparation.
             from src.services.strata_runtime import relocate_strata_artifact_paths
             relocate_strata_artifact_paths(settings, apply=False)
-            args, cwd = core.strata_launch_plan(config, model=model)
+            args, cwd = core.strata_launch_plan(config, model=model, verify=bool(verify))
             base_url = core.strata_base_url(config, model=model)
             alias = model
         parsed = urlsplit(base_url)
@@ -125,7 +154,13 @@ class LifecycleBackend:
         # Never adopt an existing same-alias listener, including after broker crash.
         owned = core._owned_local_process_at(target["base_url"], runtime=target["runtime"])
         if core._is_port_open(host, port, timeout_seconds=0.2) and not owned:
-            raise RuntimeError("The runtime port belongs to an untracked process; no process was adopted or stopped")
+            # A verified external Basalt listener can serve requests. Never
+            # register its PID or try to replace it. The direct ensure checks
+            # readiness again under the lifecycle lock.
+            if target["runtime"] != "basalt" or force_restart or not core._basalt_ready(
+                target["base_url"], target["model"]
+            ):
+                raise RuntimeError("The runtime port belongs to an untracked process; no process was adopted or stopped")
         return core.ensure_openai_compatible_local_server(
             target["config"], model=target["profile_id"], raise_on_launch_error=True,
             force_restart=force_restart, wait_for_model_ready=wait_for_model_ready,

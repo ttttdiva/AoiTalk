@@ -14,7 +14,11 @@ from datetime import datetime
 from typing import Any, Literal
 from uuid import UUID
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
+from ...security.handoff import interactive_owner
+from src.api.operations import Depends, Application, Query
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from ...services.personal_ledger_service import (
@@ -112,6 +116,7 @@ class PersonalLedgerInventoryOut(BaseModel):
     subject_key: str
     balances: list[PersonalLedgerBalanceOut]
     needs_review: list[str]
+    label: str | None = None
 
 
 class PersonalLedgerStateResponse(BaseModel):
@@ -153,53 +158,16 @@ def _http_error(exc: LedgerError) -> HTTPException:
 
 
 async def require_interactive_owner(server, request: Request) -> str:
-    """本人の対話的Webセッションだけを受け入れ、その user id を返す。
-
-    Bearer / 長期APIトークン / 内部転送マーカーのみの要求 / Agent・service 主体は受け付けない。
-    ``require_confirmation_actor`` と同じく、署名済みNext Cookieを既存の認証実装で再検証する。
-    管理者権限は要求しない（owner は本人のみ）。
-    """
-
-    if "authorization" in request.headers or not request.headers.get("cookie"):
-        raise HTTPException(401, "本人のWebセッションが必要です")
-    next_cookie = server._get_request_cookie(request, server.next_cookie_name)
-    if not next_cookie:
-        raise HTTPException(401, "本人のNext Webセッションが必要です")
-    scope = dict(request.scope)
-    scope["headers"] = [
-        (key, value)
-        for key, value in request.scope.get("headers", [])
-        if key.lower() not in {b"x-internal-auth", b"cookie"} and not key.lower().startswith(b"x-forwarded-")
-    ]
-    scope["headers"].append((b"cookie", f"{server.next_cookie_name}={next_cookie}".encode("latin1")))
-    authenticated_request = Request(scope)
-    try:
-        next_subject = server._get_next_user_id_from_request(authenticated_request, raise_on_db_error=True)
-        if not next_subject:
-            raise HTTPException(401, "本人のNext Webセッションが必要です")
-        user = await server._get_user_info_from_request(authenticated_request, raise_on_db_error=True)
-    except ValueError as exc:
-        raise HTTPException(401, "WebセッションのユーザーIDが不正です") from exc
-    if not user:
-        raise HTTPException(401, "本人のWebセッションが必要です")
-    if (
-        getattr(server, "auth_enabled", True) is False
-        or user.get("_authority_source") != "web_session"
-        or user.get("is_agent")
-        or any(user.get(key) not in {None, "", "human", "user"} for key in ("actor_type", "principal_kind"))
-    ):
-        raise HTTPException(403, "個人台帳は本人のWebセッションからのみ操作できます")
-    try:
-        owner_id = str(UUID(str(user["id"])))
-        if owner_id != str(UUID(str(next_subject))):
-            raise HTTPException(403, "Webセッションの主体が一致しません")
-        return owner_id
-    except (KeyError, ValueError, TypeError) as exc:
-        raise HTTPException(403, "永続ユーザーIDが必要です") from exc
+    owner = await interactive_owner(server, request, admin=False)
+    # A second tab may have switched the cookie since this form was opened.
+    expected = request.headers.getlist("x-aoitalk-personal-owner")
+    if expected and expected != [owner]:
+        raise HTTPException(403, "ログイン中のアカウントが変わりました")
+    return owner
 
 
 def register_personal_ledger_routes(
-    app: FastAPI, server, *, service: PersonalLedgerService | None = None
+    app: Application, server, *, service: PersonalLedgerService | None = None
 ) -> None:
     ledger_service = service or PersonalLedgerService(lambda: server._db_manager.get_session())
 
@@ -240,6 +208,7 @@ def register_personal_ledger_routes(
             inventory=[
                 PersonalLedgerInventoryOut(
                     subject_key=item.subject_key,
+                    label=item.label,
                     balances=[PersonalLedgerBalanceOut(unit=unit, balance=balance) for unit, balance in item.balances],
                     needs_review=list(item.needs_review),
                 )

@@ -1,4 +1,4 @@
-"""Add Discord source-message idempotency across session rotation.
+"""Add external source-message idempotency across session rotation.
 
 Revision ``20260808_0014`` is already deployed in environments where the
 Scoped Memory principal settings table exists, so the job-column change lives
@@ -60,6 +60,7 @@ def upgrade() -> None:
             "scoped_memory_jobs",
             ["source_message_id"],
         )
+    # edition:personal begin voice
     if "uq_scoped_memory_jobs_external_message" not in indexes:
         op.create_index(
             "uq_scoped_memory_jobs_external_message",
@@ -73,6 +74,7 @@ def upgrade() -> None:
                 "user_id LIKE 'discord:%' AND source_message_id IS NOT NULL"
             ),
         )
+    # edition:personal end voice
 
 
 def downgrade() -> None:
@@ -80,10 +82,12 @@ def downgrade() -> None:
         # In offline mode no catalog queries are available, so emit the full
         # reverse DDL for the linear 0014 -> 0016 chain rather than silently
         # generating an empty migration.
+        # edition:personal begin voice
         op.drop_index(
             "uq_scoped_memory_jobs_external_message",
             table_name="scoped_memory_jobs",
         )
+        # edition:personal end voice
         op.drop_index(
             "ix_scoped_memory_jobs_source_message_id",
             table_name="scoped_memory_jobs",

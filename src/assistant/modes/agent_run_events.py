@@ -34,15 +34,13 @@ from ...llm.tool_policy import (
 )
 from ...services.agent_run_service import (
     AgentRunService,
-    PreproviderFailureProof,
     sanitize_assistant_display_text,
     sanitize_durable_error_text,
     sanitize_stream_display_payload,
     sanitize_tool_audit_payload,
 )
 from ...services.turn_context import get_turn_context
-from ...tools.core import safe_argument_rejection, safe_authority_denial
-from ...tools.agent_dialogue import AGENT_WORK_TOOL_SAFE_ERROR_CODES
+from ...tools.core import SAFE_CODE_RE, safe_argument_rejection, safe_authority_denial
 
 
 _SEARCH_TOOL_URL_RE = re.compile(r"https?://[^\s<>()\[\]{}\"'、。]+")
@@ -77,9 +75,32 @@ _SAFE_TOOL_ERROR_CODES = frozenset(
         "read_path_not_found",
         "unexpected_task_mutation",
         "duplicate_search_required",
+        "browser_managed_exit_unknown",
+        "browser_managed_worker_failed",
+        "browser_lease_confirming",
+        "browser_timeout",
     }
 )
-_SAFE_AGENT_WORK_ERROR_CODES = AGENT_WORK_TOOL_SAFE_ERROR_CODES
+_SAFE_TOOL_OUTCOMES = frozenset(
+    {
+        "needs_user",
+        "review_required",
+        "user_cancelled",
+        "user_timeout",
+        "nonzero_exit",
+        "rejected_by_policy",
+        "not_applicable",
+        "invalid_input",
+        "timeout",
+    }
+)
+_STATUS_TO_SAFE_OUTCOME = {
+    "review_required": "review_required",
+    "needs_user_choice": "needs_user",
+    "needs_workspace": "needs_user",
+    "duplicate_candidates_found": "needs_user",
+    "needs_user": "needs_user",
+}
 _SEARCH_URL_LIMIT = 20
 _MUTATION_TOOL_NAMES = (
     PROJECT_MANAGEMENT_MUTATION_TOOL_NAMES
@@ -149,9 +170,7 @@ _PLAIN_INCOMPLETE_REPLY_HINTS = (
 _SHARED_INTEGRATION_TOOLS = {
     "media_assistant": "media",
 }
-AGENT_RUN_DELEGATION_TOOL_SUBAGENTS = {
-    "agent_team_delegate": "agent_team",
-}
+# edition:personal begin media
 _SPOTIFY_TOOL_NAMES = frozenset(
     {
         "setup_spotify_auth", "set_spotify_auth_code", "search_spotify_activity",
@@ -165,6 +184,7 @@ _SPOTIFY_TOOL_NAMES = frozenset(
         "play_playlist",
     }
 )
+# edition:personal end media
 _PROVIDER_MODEL_KEYS = {
     "openai": ("openai.model",),
     "gemini": ("gemini.model",),
@@ -176,6 +196,9 @@ _PROVIDER_MODEL_KEYS = {
     "openrouter": ("openrouter.model", "openrouter_model"),
     "deepseek": ("deepseek.model", "deepseek_model"),
     "deepinfra": ("deepinfra.model", "deepinfra_model"),
+    # edition:personal begin free-team
+    "hiapi": ("hiapi.model", "hiapi_model"),
+    # edition:personal end free-team
     "ollama": ("ollama.model", "ollama_model"),
     "codex-cli": ("codex_cli.model",),
     "claude-cli": ("claude_cli.model",),
@@ -231,40 +254,11 @@ def _agent_run_tool_context(config: Any, data: dict[str, Any]) -> dict[str, str]
     if not tool_name:
         return {}
 
-    if tool_name == "agent_team_delegate":
-        # Retired Team events are historical projections only. Read actor and
-        # route metadata already present in the event payload; never resolve
-        # a current Team/Subagent route from App Config.
-        tool_args = data.get("tool_args") if isinstance(data.get("tool_args"), dict) else {}
-        tool_result = data.get("tool_result") if isinstance(data.get("tool_result"), dict) else {}
-        requested_id = str(
-            tool_args.get("subagent")
-            or tool_result.get("subagent_id")
-            or data.get("subagent_id")
-            or ""
-        ).strip()
-        if not requested_id:
-            return {}
-        return {
-            "actor_type": "agent_team",
-            "actor_key": requested_id,
-            "actor_label": str(
-                tool_result.get("actor_label")
-                or data.get("actor_label")
-                or requested_id
-            ),
-            "team_id": str(tool_args.get("team") or data.get("team_id") or "").strip() or None,
-            "provider": str(tool_result.get("provider") or data.get("provider") or "").strip(),
-            "model": str(tool_result.get("model") or data.get("model") or "").strip(),
-            "subagent_id": requested_id,
-            "route_source": str(
-                tool_result.get("route_source") or data.get("route_source") or "historical"
-            ).strip() or "historical",
-        }
-
     integration_key = _SHARED_INTEGRATION_TOOLS.get(tool_name)
+    # edition:personal begin media
     if not integration_key and tool_name in _SPOTIFY_TOOL_NAMES:
         integration_key = "spotify"
+    # edition:personal end media
     if integration_key:
         return {
             "actor_type": "integration",
@@ -272,7 +266,9 @@ def _agent_run_tool_context(config: Any, data: dict[str, Any]) -> dict[str, str]
             "actor_label": {
                 "utility": "補助機能",
                 "media": "メディア連携",
+                # edition:personal begin media
                 "spotify": "Spotify連携",
+                # edition:personal end media
             }.get(integration_key, integration_key),
             "provider": _main_agent_run_provider(config),
             "model": _main_agent_run_model(config, _main_agent_run_provider(config)),
@@ -293,10 +289,6 @@ def _enrich_agent_run_event_payload(
 
     payload.setdefault("actor_type", context.get("actor_type"))
     payload.setdefault("actor_key", context.get("actor_key"))
-    if context.get("subagent_id"):
-        payload.setdefault("subagent_id", context.get("subagent_id"))
-    if context.get("team_id"):
-        payload.setdefault("team_id", context.get("team_id"))
     payload.setdefault("actor_label", context.get("actor_label"))
     payload.setdefault("agent_label", context.get("actor_label"))
     payload.setdefault("provider", context.get("provider"))
@@ -304,8 +296,6 @@ def _enrich_agent_run_event_payload(
     payload.setdefault("route_source", context.get("route_source"))
     payload.setdefault("mode", context.get("mode"))
     payload.setdefault("reasoning_effort", context.get("mode"))
-    if context.get("execution_profile_id"):
-        payload.setdefault("execution_profile_id", context.get("execution_profile_id"))
 
     tool_result = payload.get("tool_result")
     if isinstance(tool_result, dict):
@@ -318,12 +308,6 @@ def _enrich_agent_run_event_payload(
         tool_result.setdefault("route_source", context.get("route_source"))
         tool_result.setdefault("mode", context.get("mode"))
         tool_result.setdefault("reasoning_effort", context.get("mode"))
-        if context.get("subagent_id"):
-            tool_result.setdefault("subagent_id", context.get("subagent_id"))
-        if context.get("team_id"):
-            tool_result.setdefault("team_id", context.get("team_id"))
-        if context.get("execution_profile_id"):
-            tool_result.setdefault("execution_profile_id", context.get("execution_profile_id"))
         payload["tool_result"] = tool_result
     return payload
 
@@ -392,16 +376,6 @@ async def _peek_client_agent_run_state(
     raw_usage = state.get("usage")
     if not isinstance(raw_usage, dict):
         return tool_calls, None, str(state.get("failure") or "")
-    dialogue_usage = getattr(client, "_agent_dialogue_usage", None)
-    if (
-        isinstance(dialogue_usage, dict)
-        and getattr(client, "_agent_dialogue_budget_scope", None) is not None
-    ):
-        # A native completed-state snapshot may have been published before a
-        # nested specialist finished.  Only the scoped dialogue budget ledger
-        # is a canonical cumulative replacement; a provider-local projection
-        # without that scope may describe only the latest generation batch.
-        raw_usage = {**raw_usage, **dialogue_usage}
     usage: dict[str, Any] = {}
     for key in (
         "input_tokens",
@@ -511,35 +485,6 @@ def _client_generation_failure(client) -> GenerationFailure | None:
     return None
 
 
-def _safe_preprovider_failure_proof(
-    value: Any,
-    *,
-    run_id: str,
-) -> dict[str, Any] | None:
-    """Keep only the server-owned proof for a zero-sender local failure."""
-
-    if not isinstance(value, PreproviderFailureProof):
-        return None
-    if value.run_id != str(run_id):
-        return None
-    if value.provider_started is not False or value.sender_attempts != 0:
-        return None
-    proof_id = value.proof_id
-    if not re.fullmatch(r"[0-9a-f]{32}", proof_id):
-        return None
-    request_type = value.request_type
-    if request_type not in {"chat", "stream", "retry", "tool"}:
-        return None
-    if value.safe_error_code != "agent_dialogue_provider_not_started":
-        return None
-    return {
-        "run_id": str(run_id),
-        "proof_id": proof_id,
-        "provider_started": False,
-        "sender_attempts": 0,
-        "request_type": request_type,
-        "safe_error_code": "agent_dialogue_provider_not_started",
-    }
 
 
 def _client_context_snapshot(client) -> dict[str, Any] | None:
@@ -607,18 +552,11 @@ def _client_agent_run_usage(client) -> dict[str, Any] | None:
         metadata = getter() or {}
         if not isinstance(metadata, dict):
             return None
-        dialogue_usage = getattr(client, "_agent_dialogue_usage", None)
-        budget_scope = getattr(client, "_agent_dialogue_budget_scope", None)
-        if isinstance(dialogue_usage, dict) and budget_scope is not None:
-            raw_usage = dialogue_usage
-        else:
-            raw_usage = metadata.get("agent_run_usage")
+        raw_usage = metadata.get("agent_run_usage")
         if not isinstance(raw_usage, dict) or not raw_usage:
             cumulative_usage = getattr(client, "_agent_run_usage", None)
             if isinstance(cumulative_usage, dict) and cumulative_usage:
                 raw_usage = cumulative_usage
-        if not isinstance(raw_usage, dict) or not raw_usage:
-            raw_usage = dialogue_usage
         if not isinstance(raw_usage, dict):
             return None
 
@@ -761,6 +699,7 @@ def _agent_run_tool_call_payload(call: Any) -> dict[str, Any]:
         lowered = str(result).strip().lower()
         successful = not (
             lowered.startswith("error:")
+            or bool(re.match(r"^error\s*\([a-z][a-z0-9_]{2,63}\):", lowered))
             or lowered.startswith("tool execution error:")
             or lowered.startswith("tool not found:")
             or "delegation error" in lowered
@@ -815,6 +754,8 @@ def _agent_run_tool_call_payload(call: Any) -> dict[str, Any]:
     # framework field below is the only source allowed into the receipt.
     metadata.pop("policy_denial", None)
     metadata.pop("error_code", None)
+    metadata.pop("outcome", None)
+    metadata.pop("system_failure", None)
     # Execution provenance is framework-owned and must survive the
     # compatibility record projection. Keep it in bounded metadata so the
     # durable AgentRun row can distinguish an actual provider execution from
@@ -850,7 +791,7 @@ def _agent_run_tool_call_payload(call: Any) -> dict[str, Any]:
         and not successful
     ):
         metadata["authority_denial"] = authority_denial
-        metadata.setdefault("error_code", "agent_authority_denied")
+        metadata.setdefault("error_code", authority_denial["code"])
     metadata.pop("budget_exceeded", None)
     metadata.pop("run_budget_failure", None)
     safe_budget_receipt: dict[str, Any] | None = None
@@ -912,54 +853,84 @@ def _agent_run_tool_call_payload(call: Any) -> dict[str, Any]:
         if re.fullmatch(r"[a-z][a-z0-9_]{2,63}", denial_code):
             metadata.setdefault("policy_denial", {"code": denial_code})
     if not successful:
-        raw_error_code = value("error_code", default=None)
-        if raw_error_code is None and isinstance(result_object, Mapping):
-            raw_error_code = result_object.get("error_code")
-        candidate_code = (
-            str(raw_error_code or "").strip()
-            if isinstance(raw_error_code, str)
+        typed_error_code = value("error_code", default=None)
+        typed_candidate = (
+            str(typed_error_code or "").strip()
+            if isinstance(typed_error_code, str)
+            else ""
+        )
+        raw_result_code = None
+        if isinstance(result_object, Mapping):
+            raw_result_code = (
+                result_object.get("error_code")
+                or result_object.get("reason")
+                or result_object.get("reason_code")
+            )
+        result_candidate = (
+            str(raw_result_code or "").strip()
+            if isinstance(raw_result_code, str)
             else ""
         )
         safe_code = ""
-        if normalized_tool_name == "delegate_plan":
-            from ...services.delegation_failure_projection import KNOWN_DELEGATION_ERRORS, project_delegate_failure
-            projected = project_delegate_failure(result)
-            projected_code = projected.removeprefix("Error: ")
-            if projected_code in KNOWN_DELEGATION_ERRORS:
-                safe_code = projected_code
+        if normalized_tool_name == "browser_agent" and isinstance(result_object, dict):
+            from ...services.managed_browser import safe_browser_diagnostic
+
+            metadata.update(safe_browser_diagnostic(result_object))
+        if normalized_tool_name == "bm25_search":
+            from ...services.bm25_diagnostics import bm25_safe_failure
+
+            bm25_candidate = typed_candidate or result_candidate
+            diagnostic = bm25_safe_failure(bm25_candidate)
+            if diagnostic:
+                safe_code = bm25_candidate
+                metadata["source_frame"] = diagnostic["source_frame"]
+            elif typed_candidate and SAFE_CODE_RE.fullmatch(typed_candidate):
+                safe_code = typed_candidate
+            elif bm25_candidate in _SAFE_TOOL_ERROR_CODES:
+                safe_code = bm25_candidate
+        elif typed_candidate and SAFE_CODE_RE.fullmatch(typed_candidate):
+            safe_code = typed_candidate
         elif (
-            normalized_tool_name
-            in {
-                "answer_agent_work_question",
-                "resume_agent_work",
-                "escalate_agent_work_question",
-                "stop_agent_work",
-                "send_agent_work_message",
-            }
-            and candidate_code in _SAFE_AGENT_WORK_ERROR_CODES
+            _SAFE_TOOL_ERROR_CODE_RE.fullmatch(result_candidate)
+            and result_candidate in _SAFE_TOOL_ERROR_CODES
         ):
-            safe_code = candidate_code
-        elif (
-            _SAFE_TOOL_ERROR_CODE_RE.fullmatch(candidate_code)
-            and candidate_code in _SAFE_TOOL_ERROR_CODES
-        ):
-            safe_code = candidate_code
+            safe_code = result_candidate
         # Typed schema/authority/budget evidence above already set a more
         # specific fixed code. Caller metadata is discarded before this point.
         if not metadata.get("error_code"):
             metadata["error_code"] = safe_code or "tool_execution_failed"
     else:
         metadata.pop("error_code", None)
+    raw_outcome = value("outcome", default=None)
+    if (not isinstance(raw_outcome, str) or not raw_outcome.strip()) and isinstance(
+        result_object, Mapping
+    ):
+        raw_outcome = result_object.get("outcome")
+        if not isinstance(raw_outcome, str) or not raw_outcome.strip():
+            raw_status = result_object.get("status")
+            if isinstance(raw_status, str):
+                raw_outcome = _STATUS_TO_SAFE_OUTCOME.get(raw_status.strip(), "")
+    safe_outcome = (
+        raw_outcome.strip()
+        if isinstance(raw_outcome, str) and raw_outcome.strip() in _SAFE_TOOL_OUTCOMES
+        else ""
+    )
+    if safe_outcome:
+        metadata["outcome"] = safe_outcome
+    raw_system_failure = value("system_failure", default=None)
+    if not isinstance(raw_system_failure, bool) and isinstance(result_object, Mapping):
+        candidate_sf = result_object.get("system_failure")
+        if isinstance(candidate_sf, bool):
+            raw_system_failure = candidate_sf
+    if raw_system_failure is False and (not successful or safe_outcome):
+        metadata["system_failure"] = False
     if error:
         metadata.setdefault("error", error)
     if blocked_reason:
         metadata.setdefault("blocked_reason", blocked_reason)
 
-    if normalized_tool_name == "delegate_plan" and not successful:
-        from ...services.delegation_failure_projection import project_delegate_failure
-        result = project_delegate_failure(result)
-        error = None
-        metadata.pop("error", None)
+    if normalized_tool_name == "bm25_search" and not successful and safe_code:
+        arguments = {}  # A denial diagnostic never needs the private search query.
 
     safe_payload = sanitize_tool_audit_payload(
         {
@@ -1527,6 +1498,7 @@ def _append_budget_receipt(
     tool_calls: list[Any],
     *,
     run_id: str,
+    native_mcp_calls: int | None = 0,
 ) -> tuple[dict[str, Any] | None, Any | None]:
     """Attach one safe budget record and return usage/failure projections."""
 
@@ -1539,7 +1511,18 @@ def _append_budget_receipt(
     if ledger is None:
         return None, None
     usage_state = ledger.usage_state()
+    usage_state["native_mcp_tool_call_count"] = native_mcp_calls
+    if native_mcp_calls is None:
+        usage_state["tool_call_usage_state"] = "unknown"
     failure = ledger.failure
+    total = int(usage_state.get("tool_call_count") or 0) + (native_mcp_calls or 0)
+    limit = usage_state.get("tool_call_limit")
+    if failure is None and isinstance(limit, int) and total > limit:
+        from dataclasses import replace
+        failure = replace(ledger._make_failure("tool_calls"), tool_call_count=total)
+    if native_mcp_calls is None:
+        usage_state["known_tool_call_count"] = total
+        usage_state["tool_call_count"] = None
     safe_failure = safe_budget_failure_payload(failure)
     def _already_has_budget_receipt(call: Any) -> bool:
         metadata = (
@@ -1733,16 +1716,27 @@ class AgentRunEventEmitter:
         self._user_input = user_input
         self._log_prefix = log_prefix
         self.finished = False
+        self.terminal_error: str | None = None
+        self._native_mcp_usage_snapshot: int | None = None
+        self._native_mcp_usage_loaded = False
+        # Set only by our own failed freeze before this emitter launched a CLI.
         # Command handlers can persist a tool result while the stream event is
         # being emitted.  Keep the explicit marker/correlation in this
         # emitter so terminal completion does not issue a second mutation.
         self._already_recorded_tool_ids: set[str] = set()
         self._already_recorded_tool_signatures: set[str] = set()
+        # (tool_call_id, operation signature) of calls the live stream callback
+        # already persisted. The terminal flush skips exactly these, so a call
+        # is written once even though the provider lists it again at the end.
+        self._live_recorded_tool_calls: set[tuple[str, str]] = set()
         # A signature can identify one legacy event only while it is unique.
         # Once two explicit IDs share the same tool/arguments, None marks
         # the signature ambiguous and prevents a later ID-less record from
         # being incorrectly assigned to whichever ID arrived last.
         self._event_tool_call_ids_by_signature: dict[str, str | None] = {}
+        # Answer text waiting to be stored, and the write that is under way.
+        self._waiting_tokens: dict[str, Any] | None = None
+        self._token_writer: asyncio.Task[None] | None = None
         # Set when the assistant reply of this turn could not be stored.  A
         # generated-but-unsaved reply is a failed turn, never a success.
         self.assistant_persistence_failure: str | None = None
@@ -1944,6 +1938,16 @@ class AgentRunEventEmitter:
         payload = sanitize_stream_display_payload(event_type, payload)
         return payload
 
+    async def _write_tokens(self) -> None:
+        while self._waiting_tokens is not None:
+            payload, self._waiting_tokens = self._waiting_tokens, None
+            await self._store_event("stream.stream_token", payload, None, None)
+
+    async def drain_tokens(self) -> None:
+        """Wait until the answer text received so far is stored."""
+        if self._token_writer is not None:
+            await asyncio.shield(self._token_writer)
+
     async def record_event(
         self,
         event_type: str,
@@ -1960,6 +1964,17 @@ class AgentRunEventEmitter:
         if not self._agent_run_service:
             return
         payload = self._event_payload(event_type, data or {})
+        if event_type == "stream.stream_token":
+            # The answer goes on while its text is being stored; what arrives meanwhile is stored together.
+            waiting = self._waiting_tokens
+            if waiting is None:
+                self._waiting_tokens = payload
+            else:
+                waiting["content"] = str(waiting.get("content") or "") + str(payload.get("content") or "")
+            if self._token_writer is None or self._token_writer.done():
+                self._token_writer = asyncio.create_task(self._write_tokens())
+            return
+        await self.drain_tokens()
         if event_type == "stream.tool_end":
             tool_result = payload.get("tool_result")
             if isinstance(tool_result, dict):
@@ -1989,6 +2004,15 @@ class AgentRunEventEmitter:
                         # Signature fallback is safe only for legacy events
                         # that carried no explicit identity at all.
                         self._already_recorded_tool_signatures.add(signature)
+        await self._store_event(event_type, payload, status, message_text)
+
+    async def _store_event(
+        self,
+        event_type: str,
+        payload: dict[str, Any],
+        status: str | None,
+        message_text: str | None,
+    ) -> None:
         try:
             safe_message_text = (
                 sanitize_assistant_display_text(message_text)
@@ -2007,14 +2031,29 @@ class AgentRunEventEmitter:
         except Exception as exc:
             print(f"[{self._log_prefix}] AgentRun event record failed: {exc}")
 
+    def mark_tool_call_recorded(self, tool_call: dict[str, Any]) -> None:
+        """Remember a tool call the live stream callback persisted.
+
+        ``tool_call`` is the normalized record (``_agent_run_tool_call_payload``)
+        that was written. Without a correlation ID there is nothing to match
+        the provider's final listing against, so nothing is remembered.
+        """
+
+        tool_call_id = str(tool_call.get("tool_call_id") or "").strip()
+        if tool_call_id:
+            self._live_recorded_tool_calls.add(
+                (tool_call_id, _agent_run_tool_operation_signature(tool_call))
+            )
+
     async def _persist_tool_calls(self, tool_calls: list[Any]) -> None:
         """Persist provider tool records exactly once for this emitter.
 
         Event-driven command handlers may already have written a durable row;
-        explicit ``tool_result_already_recorded`` markers are authoritative.
-        Other adapters still receive the same correlation ID when one exists,
-        allowing AgentRunService's run/idempotency constraint to collapse a
-        repeated terminal observation.
+        explicit ``tool_result_already_recorded`` markers and calls remembered
+        by ``mark_tool_call_recorded`` are skipped. Whatever still reaches
+        AgentRunService carries the same correlation ID when one exists, and its
+        run/call-id idempotency collapses a repeated observation into the
+        stored row.
         """
 
         if not self._agent_run_service:
@@ -2035,6 +2074,7 @@ class AgentRunEventEmitter:
             )
             if payload["already_recorded"] or (
                 tool_call_id in self._already_recorded_tool_ids
+                or (tool_call_id, signature) in self._live_recorded_tool_calls
                 or (
                     not source_tool_call_id
                     and signature in self._already_recorded_tool_signatures
@@ -2141,6 +2181,25 @@ class AgentRunEventEmitter:
             )
         return evidence
 
+    async def _native_mcp_usage_count(self) -> int | None:
+        try:
+            run = await self._agent_run_service.get_run(self._agent_run_id, include_tool_calls=True)
+            calls = run.get("tool_calls", ()) if isinstance(run, Mapping) else ()
+            return sum(1 for call in calls if isinstance(call, Mapping)
+                       and isinstance(call.get("metadata"), Mapping)
+                       and call["metadata"].get("source") == "native_mcp_usage")
+        except Exception:
+            return None
+
+    async def budget_failure_before_completion(self) -> Any | None:
+        native_mcp_calls = await self._native_mcp_usage_count()
+        self._native_mcp_usage_snapshot = native_mcp_calls
+        self._native_mcp_usage_loaded = True
+        _, failure = _append_budget_receipt(
+            [], run_id=self._agent_run_id, native_mcp_calls=native_mcp_calls
+        )
+        return failure
+
     async def complete(
         self,
         reply: Optional[str],
@@ -2151,6 +2210,7 @@ class AgentRunEventEmitter:
     ) -> None:
         if self.finished:
             return
+        await self.drain_tokens()
         run_state = await _peek_client_agent_run_state(
             client,
             self._agent_run_id,
@@ -2168,9 +2228,15 @@ class AgentRunEventEmitter:
                 if run_state is not None
                 else _client_tool_calls(client)
             ) or [])
+            native_mcp_calls = self._native_mcp_usage_snapshot
+            if not self._native_mcp_usage_loaded:
+                native_mcp_calls = await self._native_mcp_usage_count()
+                self._native_mcp_usage_snapshot = native_mcp_calls
+                self._native_mcp_usage_loaded = True
             budget_usage, budget_failure = _append_budget_receipt(
                 tool_calls,
                 run_id=self._agent_run_id,
+                native_mcp_calls=native_mcp_calls,
             )
             await self._persist_tool_calls(tool_calls)
 
@@ -2257,12 +2323,22 @@ class AgentRunEventEmitter:
                     tool_rounds_exhausted=_client_tool_rounds_exhausted(client),
                     tool_loop_failed=_client_tool_loop_failed(client),
                 )
-            if mutation_evidence is not None:
+            if mutation_evidence is not None and not (
+                client_failure is not None
+                and client_failure.kind == "tool_failure_circuit_open"
+            ):
                 failure_message = None
             if budget_failure is not None:
                 # A budget stop is always a failed Run, even when the latest
                 # assistant text or a prior mutation otherwise looks complete.
-                failure_message = budget_failure.code
+                # A "usage unavailable" latch only says the usage could not be
+                # proven; when the run already failed for a concrete reason
+                # (provider balance/auth/connection error, ...) that reason
+                # stays the run's error, as it does on the ``fail`` path.
+                if not (
+                    budget_failure.kind == "usage_unavailable" and failure_message
+                ):
+                    failure_message = budget_failure.code
             if self.assistant_persistence_failure:
                 # The reply exists only in the stream; the conversation lost
                 # it.  Record the run as failed with the durable reason.
@@ -2304,6 +2380,8 @@ class AgentRunEventEmitter:
                 if isinstance(terminal_result, Mapping)
                 else ""
             )
+            if terminal_status == "failed":
+                self.terminal_error = failure_message or str(terminal_result.get("error") or "Agent run failed")
             if terminal_status in {"succeeded", "failed", "cancelled"}:
                 from ...llm.agent_run_budget import discard_agent_run_budget
 
@@ -2321,10 +2399,10 @@ class AgentRunEventEmitter:
         client=None,
         *,
         status: str = "failed",
-        provider_failure_proof: Mapping[str, Any] | None = None,
     ) -> None:
         if self.finished:
             return
+        await self.drain_tokens()
         run_state = await _peek_client_agent_run_state(client, self._agent_run_id)
         if not self._agent_run_service:
             await _discard_client_generation_run(client, self._agent_run_id)
@@ -2339,9 +2417,15 @@ class AgentRunEventEmitter:
                 if run_state is not None
                 else _client_tool_calls(client)
             ) or [])
+            native_mcp_calls = self._native_mcp_usage_snapshot
+            if not self._native_mcp_usage_loaded:
+                native_mcp_calls = await self._native_mcp_usage_count()
+                self._native_mcp_usage_snapshot = native_mcp_calls
+                self._native_mcp_usage_loaded = True
             budget_usage, budget_failure = _append_budget_receipt(
                 tool_calls,
                 run_id=self._agent_run_id,
+                native_mcp_calls=native_mcp_calls,
             )
             await self._persist_tool_calls(tool_calls)
 
@@ -2350,18 +2434,6 @@ class AgentRunEventEmitter:
                 search_tool_results=[],
                 tool_calls=tool_calls,
             )
-            safe_preprovider_proof = _safe_preprovider_failure_proof(
-                provider_failure_proof,
-                run_id=self._agent_run_id,
-            )
-            if safe_preprovider_proof is not None:
-                result.update(
-                    {
-                        "safe_error_code": "agent_dialogue_provider_not_started",
-                        "provider_started": False,
-                        "preprovider_proof": safe_preprovider_proof,
-                    }
-                )
             context_snapshot = _client_context_snapshot(client)
             if context_snapshot:
                 result["context_snapshot"] = context_snapshot
@@ -2386,14 +2458,6 @@ class AgentRunEventEmitter:
                 else _client_agent_run_usage(client)
             )
             failure_metadata = {"usage": usage} if usage else {}
-            if safe_preprovider_proof is not None:
-                failure_metadata.update(
-                    {
-                        "safe_error_code": "agent_dialogue_provider_not_started",
-                        "provider_started": False,
-                        "preprovider_proof": safe_preprovider_proof,
-                    }
-                )
             if not failure_metadata:
                 failure_metadata = None
             if usage:
@@ -2401,8 +2465,6 @@ class AgentRunEventEmitter:
             failure_kwargs = {"result": result}
             if failure_metadata:
                 failure_kwargs["metadata"] = failure_metadata
-            if safe_preprovider_proof is not None:
-                failure_kwargs["preprovider_proof"] = provider_failure_proof
             budget_overage = (
                 budget_failure is not None
                 and budget_failure.kind in {"tokens", "tool_calls"}
@@ -2415,17 +2477,11 @@ class AgentRunEventEmitter:
                 safe_status = "failed"
             terminal_result = await self._agent_run_service.fail_run(
                 self._agent_run_id,
-                (
-                    error_text
-                    if safe_preprovider_proof is not None
-                    else (
-                        budget_failure.code
-                        if budget_overage
-                        else run_state[2]
-                        if run_state is not None and run_state[2]
-                        else error_text
-                    )
-                ),
+                budget_failure.code
+                if budget_overage
+                else run_state[2]
+                if run_state is not None and run_state[2]
+                else error_text,
                 status=safe_status,
                 **failure_kwargs,
             )

@@ -188,12 +188,7 @@ function updateExternalExportState(
   state: ExternalExportState,
   event: FilesDownloadProgress,
 ): void {
-  if (event.state === "started") {
-    state.started = true;
-    state.finalCompleted = false;
-    state.status = null;
-    return;
-  }
+  if (event.state !== "completed") return;
   if (event.operation === "copy") {
     state.finalCompleted = true;
     state.status = "saved";
@@ -292,6 +287,17 @@ export async function exportOutboxResolutionRecord(
       },
       (event) => {
         updateExternalExportState(externalState, event);
+      },
+      undefined,
+      () => {
+        externalState.started = true;
+        externalState.finalCompleted = false;
+        externalState.status = null;
+      },
+      (deleted) => {
+        externalState.started = !deleted;
+        externalState.finalCompleted = false;
+        externalState.status = null;
       },
     );
     return { ok: true, value: { status: result.status } };

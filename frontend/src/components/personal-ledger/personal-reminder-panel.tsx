@@ -1,4 +1,5 @@
 "use client";
+import { Input } from "@/components/ui/input";
 
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
@@ -282,7 +283,7 @@ export function PersonalReminderPanel() {
             <label className="grid gap-1">
               確認済み・未完了の期限
               {/* eslint-disable-next-line no-restricted-syntax -- this owner-only deadline picker keeps native keyboard/form behavior. */}
-              <select
+              <select className="h-8 w-full min-w-0 rounded-lg border border-input bg-card px-2 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
                 aria-label="リマインダー対象の期限"
                 value={selectedCandidateId}
                 disabled={busy || eligibleDeadlines.length === 0}
@@ -305,11 +306,11 @@ export function PersonalReminderPanel() {
             )}
             <label className="grid gap-1">
               本人が選んだ通知日時（RFC3339 offset付き）
-              <input aria-label="リマインダーの日時" placeholder="2027-03-01T09:00:00+09:00" value={remindAt} disabled={busy} onChange={(event) => { setRemindAt(event.target.value); setDraft(null); setDraftReviewed(false); }} />
+              <Input aria-label="リマインダーの日時" placeholder="2027-03-01T09:00:00+09:00" value={remindAt} disabled={busy} onChange={(event) => { setRemindAt(event.target.value); setDraft(null); setDraftReviewed(false); }} />
             </label>
             <label className="grid gap-1">
               IANAタイムゾーン
-              <input aria-label="リマインダーのタイムゾーン" placeholder="Asia/Tokyo" value={timeZone} disabled={busy} onChange={(event) => { setTimeZone(event.target.value); setDraft(null); setDraftReviewed(false); }} />
+              <Input aria-label="リマインダーのタイムゾーン" placeholder="Asia/Tokyo" value={timeZone} disabled={busy} onChange={(event) => { setTimeZone(event.target.value); setDraft(null); setDraftReviewed(false); }} />
             </label>
             <Button type="button" disabled={busy || !canPropose || Boolean(pendingProposal)} onClick={propose}>
               本人が選んだ日時でreminder draftを作成

@@ -13,7 +13,6 @@ export type TimelineRowKind =
   | "tool"
   | "agent"
   | "director"
-  | "review"
   | "progress"
   | "text"
   | "thinking";
@@ -202,16 +201,9 @@ export function isToolRow(item: AgentRunTimelineItem): boolean {
   return item.source === "tool_call" || item.event_type === "tool_operation";
 }
 
-/** サブエージェント行（agent_team.instance_started/succeeded/failed） */
-export function isAgentTeamRow(item: AgentRunTimelineItem): boolean {
-  if (item.source !== "event") return false;
-  if (isAssistantTextRow(item) || isThinkingRow(item)) return false;
-  const eventType = item.event_type ?? "";
-  return (
-    eventType === "agent_operation" ||
-    eventType.startsWith("agent_team.") ||
-    item.actor_type === "agent_team"
-  );
+/** Agent 操作行 */
+export function isAgentOperationRow(item: AgentRunTimelineItem): boolean {
+  return item.source === "event" && !isAssistantTextRow(item) && !isThinkingRow(item) && item.event_type === "agent_operation";
 }
 
 export type SubagentRunStatus =
@@ -327,9 +319,7 @@ function mergeSummary(
 }
 
 /**
- * Execution Teamの開始・完了イベントを1サブエージェント1行へ集約する。
- * 既存のagent_operation集約行がある場合は、agent_team.*のライフサイクル行を
- * 同じエージェントの重複カードとして扱わない。
+ * Agent 操作の表示情報を集約する。
  */
 export function extractSubagentSummaries(
   items: AgentRunTimelineItem[],
@@ -338,8 +328,8 @@ export function extractSubagentSummaries(
   const lifecycle = new Map<string, SubagentSummary>();
   const order = new Map<string, number>();
 
-  collapseAgentLifecycleRows(items).forEach((item, index) => {
-    if (!isAgentTeamRow(item)) return;
+  items.forEach((item, index) => {
+    if (!isAgentOperationRow(item)) return;
     const key = subagentKey(item);
     order.set(key, order.has(key) ? Math.min(order.get(key)!, index) : index);
     const summary = summaryFromItem(item, key);
@@ -357,18 +347,6 @@ export function extractSubagentSummaries(
   return summaries.sort(
     (left, right) => (order.get(left.key) ?? 0) - (order.get(right.key) ?? 0),
   );
-}
-
-/** 検証ループ行（agentic_review / 進捗検証系の status_update） */
-export function isReviewRow(item: AgentRunTimelineItem): boolean {
-  if (item.source !== "event") return false;
-  const eventType = item.event_type ?? "";
-  if (eventType === "stream.agentic_review") return true;
-  if (eventType === "stream.status_update") {
-    const status = String(item.payload?.status ?? "").toLowerCase();
-    return status === "agentic_review" || status === "agentic_continue";
-  }
-  return false;
 }
 
 /** Web版ChatGPT Directorの往復・状態行 */
@@ -391,6 +369,29 @@ export function isProgressRow(item: AgentRunTimelineItem): boolean {
   return PROGRESS_EVENT_TYPES.has(item.event_type ?? "");
 }
 
+const STATUS_UPDATE_LABEL_MAX_CHARS = 80;
+
+/**
+ * アプリ自身が `stage` 付きで送る status_update（ローカルモデルの準備など）の一文。
+ * これらは既定で監査側（visibility=audit）に置かれ行にはならないため、稼働中の
+ * 見出しにだけ使う。`stage` を持たないCLI由来の内部メッセージは対象外。
+ */
+function statusUpdateLabel(item: AgentRunTimelineItem): string | null {
+  const stage = item.payload?.stage;
+  const message = item.payload?.message;
+  if (typeof stage !== "string" || !stage.trim()) return null;
+  if (typeof message !== "string") return null;
+  const text = stripToolCallControlNotation(message).displayText.trim();
+  if (!text || text.length > STATUS_UPDATE_LABEL_MAX_CHARS) return null;
+  if (
+    INTERNAL_CONTROL_STATUS_RE.test(String(item.payload?.status ?? "").trim()) ||
+    INTERNAL_CONTROL_MESSAGE_PATTERNS.some((pattern) => pattern.test(text))
+  ) {
+    return null;
+  }
+  return text;
+}
+
 /**
  * 稼働中に通常行へ変換できないイベントが続いている場合の安全な表示。
  * raw reasoning本文やCLI内部メッセージ自体は画面へ出さず、状態だけを示す。
@@ -404,6 +405,11 @@ export function liveTimelineActivityLabel(
     if (eventType === "stream.thinking" && !isReasoningSummaryRow(item)) {
       return "思考中";
     }
+    if (eventType === "stream.status_update") {
+      // 待機理由（ローカルモデルの準備など）は、稼働側が送った短い文をそのまま見せる。
+      const message = statusUpdateLabel(item);
+      if (message) return message;
+    }
     if (PROGRESS_EVENT_TYPES.has(eventType) && !isDisplayableTimelineItem(item)) {
       return eventType === "stream.steering_update" ? "追加指示を処理中" : "処理中";
     }
@@ -414,13 +420,11 @@ export function liveTimelineActivityLabel(
 export function timelineRowKind(
   item: AgentRunTimelineItem,
 ): TimelineRowKind | null {
-  // テキスト／思考は actor_type が agent_team でも本文行として扱うため先に判定する。
   if (isAssistantTextRow(item)) return "text";
   if (isThinkingRow(item)) return "thinking";
   if (isToolRow(item)) return "tool";
   if (isDirectorRow(item)) return "director";
-  if (isAgentTeamRow(item)) return "agent";
-  if (isReviewRow(item)) return "review";
+  if (isAgentOperationRow(item)) return "agent";
   if (isProgressRow(item)) return "progress";
   return null;
 }
@@ -428,15 +432,6 @@ export function timelineRowKind(
 export function isDisplayableTimelineItem(item: AgentRunTimelineItem): boolean {
   if (item.visibility === "audit") return false;
   return timelineRowKind(item) !== null;
-}
-
-function isAgentLifecycleRow(item: AgentRunTimelineItem): boolean {
-  return (
-    item.source === "event" &&
-    /^agent_team\.instance_(?:started|succeeded|failed|cancelled|completed|stopped)$/i.test(
-      String(item.event_type ?? ""),
-    )
-  );
 }
 
 function lifecyclePayloadText(
@@ -450,146 +445,14 @@ function lifecyclePayloadText(
   return "";
 }
 
-function mergeAgentLifecycleRows(
-  items: AgentRunTimelineItem[],
-): AgentRunTimelineItem {
-  const start = items.find((item) =>
-    /\.instance_started$/i.test(String(item.event_type ?? "")),
-  );
-  const end = [...items]
-    .reverse()
-    .find((item) => !/\.instance_started$/i.test(String(item.event_type ?? "")));
-  const base = end ?? start ?? items[0];
-  const status = normalizedStatus(base);
-  const startedAt = start?.started_at ?? start?.created_at ?? base.started_at;
-  const endedAt = end?.ended_at ?? end?.created_at ?? base.ended_at;
-  const startedMs = startedAt ? Date.parse(startedAt) : NaN;
-  const endedMs = endedAt ? Date.parse(endedAt) : NaN;
-  const durationMs =
-    Number.isFinite(startedMs) && Number.isFinite(endedMs) && endedMs >= startedMs
-      ? endedMs - startedMs
-      : base.duration_ms;
-  const childRunId = resolveChildRunId(end ?? start ?? base) ?? resolveChildRunId(base);
-  const mergedPayload = items.reduce<Record<string, unknown>>(
-    (payload, item) => ({ ...payload, ...(item.payload ?? {}) }),
-    {},
-  );
-  const payloadResult = lifecyclePayloadText(
-    end ?? base,
-    "result",
-    "result_preview",
-  );
-  const result =
-    end?.result ??
-    end?.result_preview ??
-    base.result ??
-    base.result_preview ??
-    (payloadResult || null);
-  const payloadError = lifecyclePayloadText(end ?? base, "error");
-  const error = end?.error ?? base.error ?? (payloadError || null);
-  return {
-    ...base,
-    id: `operation:agent:${start?.id ?? base.id}`,
-    event_type: "agent_operation",
-    status,
-    display_status: status,
-    action:
-      lifecyclePayloadText(start ?? base, "task", "objective") ||
-      end?.action ||
-      start?.action ||
-      base.action,
-    message: end?.message ?? base.message ?? null,
-    result,
-    result_preview: end?.result_preview ?? base.result_preview ?? result,
-    error,
-    success:
-      status === "succeeded" ? true : status === "failed" ? false : base.success,
-    child_run_id: childRunId,
-    payload: mergedPayload,
-    started_at: startedAt ?? null,
-    ended_at: endedAt ?? null,
-    duration_ms: durationMs,
-  };
-}
-
-/** backendが生のagent_team lifecycleを返す場合にも1作業1行へ正規化する。 */
-export function collapseAgentLifecycleRows(
-  items: AgentRunTimelineItem[],
-): AgentRunTimelineItem[] {
-  type Group = {
-    items: AgentRunTimelineItem[];
-    aggregate?: AgentRunTimelineItem;
-    explicitKey?: string;
-  };
-  const explicitGroups = new Map<string, Group>();
-  const openLegacyByActor = new Map<string, Group[]>();
-  const output: Array<AgentRunTimelineItem | Group> = [];
-
-  for (const item of items) {
-    if (isAgentLifecycleRow(item) || item.event_type === "agent_operation") {
-      const operationId = lifecyclePayloadText(item, "operation_id");
-      const childRunId = resolveChildRunId(item);
-      const explicitKey = operationId
-        ? `operation:${operationId}`
-        : childRunId
-          ? `child:${childRunId}`
-          : "";
-
-      if (item.event_type === "agent_operation") {
-        const key = explicitKey || `aggregate:${item.id}`;
-        let group = explicitGroups.get(key);
-        if (!group) {
-          group = { items: [], explicitKey: key };
-          explicitGroups.set(key, group);
-          output.push(group);
-        }
-        group.aggregate = item;
-        continue;
-      }
-
-      if (explicitKey) {
-        let group = explicitGroups.get(explicitKey);
-        if (!group) {
-          group = { items: [], explicitKey };
-          explicitGroups.set(explicitKey, group);
-          output.push(group);
-        }
-        group.items.push(item);
-        continue;
-      }
-
-      const actorKey =
-        item.actor_key?.trim() || item.actor_label?.trim() || "legacy-agent";
-      const queue = openLegacyByActor.get(actorKey) ?? [];
-      if (/\.instance_started$/i.test(String(item.event_type ?? ""))) {
-        const group: Group = { items: [item] };
-        queue.push(group);
-        openLegacyByActor.set(actorKey, queue);
-        output.push(group);
-      } else {
-        const group = queue.shift() ?? { items: [] };
-        group.items.push(item);
-        if (!output.includes(group)) output.push(group);
-        if (queue.length > 0) openLegacyByActor.set(actorKey, queue);
-        else openLegacyByActor.delete(actorKey);
-      }
-      continue;
-    }
-    output.push(item);
-  }
-
-  return output.map((entry) => {
-    if ("aggregate" in entry || "items" in entry) {
-      return entry.aggregate ?? mergeAgentLifecycleRows(entry.items);
-    }
-    return entry;
-  });
-}
-
-/** 「N件の操作」カウント対象（テキスト・思考は数えない） */
+/**
+ * 「N件の操作」カウント対象（テキスト・思考・進捗は数えない）。
+ * 完了確認（stream.agentic_review）は利用者の操作ではなく、稼働中のWS表示にも
+ * 出ない内部判定なので、行にも件数にも含めない（監査ログにだけ残る）。
+ */
 export function isOperationRow(item: AgentRunTimelineItem): boolean {
   const kind = timelineRowKind(item);
-  return kind === "tool" || kind === "agent" || kind === "director" || kind === "review";
+  return kind === "tool" || kind === "agent" || kind === "director";
 }
 
 /** 途中経過テキスト／思考の本文を取り出す */
@@ -628,7 +491,6 @@ export function timelineItemTitle(item: AgentRunTimelineItem): string {
   const kind = timelineRowKind(item);
   if (kind === "text") return item.action || "途中経過";
   if (kind === "thinking") return thinkingRowLabel(item);
-  if (kind === "review") return displayMessage || item.action || "結果を検証";
   if (kind === "progress") return displayMessage || item.action || "進捗を更新";
   if (kind === "director") return displayMessage || item.action || "旧Directorの記録";
   return item.action || item.actor_label || item.tool_name || "処理を実行";
@@ -638,7 +500,7 @@ export function timelineItemTitle(item: AgentRunTimelineItem): string {
 export function resolveChildRunId(
   item: AgentRunTimelineItem,
 ): string | null {
-  if (!isAgentTeamRow(item)) return null;
+  if (!isAgentOperationRow(item)) return null;
   const payload = item.payload ?? {};
   const candidates: unknown[] = [
     // バックエンドは集約項目のトップレベルにも child_run_id を載せる

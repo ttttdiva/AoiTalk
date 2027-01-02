@@ -25,14 +25,11 @@ _VALID_LOCAL_ERROR_CODES = frozenset(
         "browser_backend_unavailable",
         "browser_unavailable",
         "browser_restart_limit",
-        "broker_executable_missing",
-        "broker_mode_legacy",
         "broker_mode_unknown",
         "broker_start_failed",
         "broker_start_timeout",
         "broker_unavailable",
         "cdp_disconnected",
-        "gateway_root_missing",
     }
 )
 _VALID_BRIDGE_ERROR_CODES = frozenset(
@@ -47,6 +44,10 @@ _VALID_BRIDGE_ERROR_CODES = frozenset(
     }
 )
 _MISSING = object()
+# A page-level hard skip ends the scan for that page, so an unreadable or
+# cookie-less login answer is retried before the browser is called logged out.
+_LOGIN_STATE_ATTEMPTS = 3
+_LOGIN_STATE_RETRY_SECONDS = 0.5
 
 
 class BrowserBridgeProvider(Protocol):
@@ -178,6 +179,14 @@ def _logged_in_value(result: Any) -> bool | None:
     return value if type(value) is bool else None
 
 
+def _cookie_count_value(result: Any) -> int | None:
+    if isinstance(result, Mapping):
+        value = result.get("cookie_count", _MISSING)
+    else:
+        value = getattr(result, "cookie_count", _MISSING)
+    return value if type(value) is int and value >= 0 else None
+
+
 def _valid_bridge(bridge: Any, *, local: bool) -> bool:
     if not callable(getattr(bridge, "request", None)):
         return False
@@ -240,12 +249,27 @@ async def _resolve_local_browser(owner: str) -> BrowserBridgeResolution:
             return _result(backend="local", device_id=LOCAL_DEVICE_ID, reason_code=reason)
 
         site_url = "https://crowdworks.jp/"
-        if inspect.iscoroutinefunction(login_state):
-            login_result = await login_state(site_url)
-        else:
-            login_result = await asyncio.to_thread(login_state, site_url)
-        login_result = await _await_if_needed(login_result)
-        logged_in = _logged_in_value(login_result)
+        logged_in: bool | None = None
+        for attempt in range(_LOGIN_STATE_ATTEMPTS):
+            if attempt:
+                await asyncio.sleep(_LOGIN_STATE_RETRY_SECONDS * attempt)
+            try:
+                if inspect.iscoroutinefunction(login_state):
+                    login_result = await login_state(site_url)
+                else:
+                    login_result = await asyncio.to_thread(login_state, site_url)
+                login_result = await _await_if_needed(login_result)
+            except Exception:
+                continue
+            logged_in = _logged_in_value(login_result)
+            if logged_in is True:
+                break
+            if logged_in is False and _cookie_count_value(login_result) != 0:
+                break
+            # Either the answer was malformed, or the browser reported no cookies
+            # for the site at all: while the managed profile is still warming up
+            # that is not evidence that the owner signed out, so retry.
+            logged_in = None
         if logged_in is None:
             return _result(
                 backend="local",

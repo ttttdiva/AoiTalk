@@ -1,20 +1,20 @@
 """Safe, bounded provider HTTP failure metadata for terminal task outcomes.
 
-Only a structured status, a bounded Retry-After and an allowlisted provider
-error category are retained, and only when the exception truly carries them.
+Only structured status, bounded Retry-After, allowlisted provider categories,
+and typed context limits are retained when the exception carries them.
 Headers, tokens and raw bodies are never copied, and a quota cause is never
 inferred from the status alone.
 """
 
 from __future__ import annotations
 
+import json
 import math
 import re
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, Mapping
 
-from ..memory.models.agent_work import USAGE_COUNTER_KEYS as _USAGE_COUNTER_KEYS
 
 MAX_RETRY_AFTER_SECONDS = 86_400.0
 
@@ -36,6 +36,10 @@ _CATEGORY_ALLOWLIST = _QUOTA_CATEGORIES | _RATE_CATEGORIES | frozenset({
     "context_length_exceeded",
 })
 _CATEGORY_PATTERN = re.compile(r"[a-z][a-z0-9_]{2,63}")
+_CONTEXT_CODES = frozenset({"context_length", "context_length_exceeded"})
+_CONTEXT_STATUSES = frozenset({400, 413, 422})
+_MAX_ERROR_BODY_LENGTH = 65_536
+_MAX_CONTEXT_TOKENS = 2**31 - 1
 
 
 def _status(exc: BaseException) -> int | None:
@@ -72,7 +76,8 @@ def _header(exc: BaseException, name: str) -> Any:
         return None
 
 
-def _retry_after(exc: BaseException) -> float | None:
+def retry_after_seconds(exc: BaseException) -> float | None:
+    """Full provider wait for admission. Only the diagnostic projection is bounded."""
     raw = _header(exc, "retry-after")
     if raw is None:
         raw = _header(exc, "Retry-After")
@@ -92,7 +97,7 @@ def _retry_after(exc: BaseException) -> float | None:
         value = max(0.0, value)
     if not math.isfinite(value) or value < 0:
         return None
-    return min(value, MAX_RETRY_AFTER_SECONDS)
+    return value
 
 
 def _category(exc: BaseException) -> str | None:
@@ -120,100 +125,63 @@ def _category(exc: BaseException) -> str | None:
     return None
 
 
+def _error_mapping(value: Any) -> Mapping[str, Any]:
+    if isinstance(value, (str, bytes)) and len(value) <= _MAX_ERROR_BODY_LENGTH:
+        try:
+            value = json.loads(value)
+        except (ValueError, RecursionError):
+            return {}
+    return value if isinstance(value, Mapping) else {}
+
+
+def _is_context_code(value: Any) -> bool:
+    return isinstance(value, str) and value in _CONTEXT_CODES
+
+
+def _context_counts(limit: Any, actual: Any) -> dict[str, int]:
+    counts = {}
+    for key, value in (("context_window_tokens", limit), ("actual_input_tokens", actual)):
+        if type(value) is int and 0 < value <= _MAX_CONTEXT_TOKENS:
+            counts[key] = value
+    return counts
+
+
+def context_length_evidence(exc: BaseException) -> dict[str, int | str] | None:
+    """Recognize explicit context overflows and retain only code, status and token counts."""
+    status = _status(exc)
+    if status not in _CONTEXT_STATUSES:
+        return None
+    payload = _error_mapping(getattr(exc, "body", None))
+    error = _error_mapping(payload.get("error")) or payload
+    metadata = _error_mapping(error.get("metadata"))
+    raw = _error_mapping(metadata.get("raw"))
+    raw_error = _error_mapping(raw.get("error")) or raw
+    evidence: dict[str, int | str] = {"code": "context_length_exceeded", "http_status": status}
+    for item in (raw_error, error):
+        details = _error_mapping(item.get("details"))
+        if (_is_context_code(item.get("code")) or _is_context_code(item.get("type"))
+                or _is_context_code(details.get("type"))):
+            return {**evidence, **_context_counts(details.get("limit"), details.get("actual"))}
+    if _is_context_code(getattr(exc, "code", None)) or _is_context_code(getattr(exc, "type", None)):
+        return evidence
+    return None
+
+
 def extract_provider_failure(exc: BaseException) -> dict[str, Any] | None:
-    """Return ``{http_status, retry_after_seconds?, provider_error_category?, quota_indicated?}`` or None."""
+    """Return allowlisted provider failure metadata or None."""
 
     status = _status(exc)
     if status is None:
         return None
     info: dict[str, Any] = {"http_status": status}
-    retry_after = _retry_after(exc)
+    retry_after = retry_after_seconds(exc)
     if retry_after is not None:
-        info["retry_after_seconds"] = retry_after
-    category = _category(exc)
+        info["retry_after_seconds"] = min(retry_after, MAX_RETRY_AFTER_SECONDS)
+    overflow = context_length_evidence(exc)
+    category = "context_length_exceeded" if overflow else _category(exc)
     if category is not None:
         info["provider_error_category"] = category
         info["quota_indicated"] = category in _QUOTA_CATEGORIES
+    if overflow:
+        info.update(_context_counts(overflow.get("context_window_tokens"), overflow.get("actual_input_tokens")))
     return info
-
-
-_STATES = frozenset({"known", "unknown"})
-
-
-def terminal_failure_event_fields(metadata: Any) -> dict[str, Any]:
-    """Allowlisted subset of an outcome's metadata for the terminal Work event.
-
-    Nothing is blanket-copied: each field is re-validated here.
-    """
-
-    if not isinstance(metadata, Mapping):
-        return {}
-    fields: dict[str, Any] = {}
-    if (metadata.get("provider_failure_code") == "complimentary_media_unbounded"
-            and metadata.get("provider_failure_stage") == "request_budget_estimate"):
-        fields["provider_failure_code"] = "complimentary_media_unbounded"
-        fields["provider_failure_stage"] = "request_budget_estimate"
-    if (metadata.get("provider_failure_code") == "complimentary_image_budget_insufficient"
-            and metadata.get("provider_failure_stage") == "quota_reservation"):
-        fields["provider_failure_code"] = "complimentary_image_budget_insufficient"
-        fields["provider_failure_stage"] = "quota_reservation"
-    if (metadata.get("provider_failure_code") == "complimentary_image_usage_unknown"
-            and metadata.get("provider_failure_stage") == "provider_usage_settlement"):
-        fields["provider_failure_code"] = "complimentary_image_usage_unknown"
-        fields["provider_failure_stage"] = "provider_usage_settlement"
-    if (metadata.get("provider_failure_code") == "complimentary_image_cost_budget_exceeded"
-            and metadata.get("provider_failure_stage") == "request_budget_estimate"):
-        fields["provider_failure_code"] = "complimentary_image_cost_budget_exceeded"
-        fields["provider_failure_stage"] = "request_budget_estimate"
-    failure = metadata.get("provider_failure")
-    if isinstance(failure, Mapping):
-        status = failure.get("http_status")
-        if type(status) is int and 100 <= status <= 599:
-            safe: dict[str, Any] = {"http_status": status}
-            retry = failure.get("retry_after_seconds")
-            if (
-                type(retry) in (int, float)
-                and math.isfinite(retry)
-                and 0 <= retry <= MAX_RETRY_AFTER_SECONDS
-            ):
-                safe["retry_after_seconds"] = float(retry)
-            category = failure.get("provider_error_category")
-            if isinstance(category, str) and category in _CATEGORY_ALLOWLIST:
-                safe["provider_error_category"] = category
-                safe["quota_indicated"] = category in _QUOTA_CATEGORIES
-            fields["provider_failure"] = safe
-    for key in ("usage_state", "evidence_state"):
-        value = metadata.get(key)
-        if isinstance(value, str) and value in _STATES:
-            fields[key] = value
-    if metadata.get("retryable") is True:
-        fields["retryable"] = True
-    for key in ("tool_receipt_count", "tool_receipt_success_count"):
-        value = metadata.get(key)
-        if (isinstance(value, int) and not isinstance(value, bool) and value >= 0) or value == "unknown":
-            fields[key] = value
-    return fields
-
-
-USAGE_COUNTER_KEYS = _USAGE_COUNTER_KEYS
-
-
-def safe_usage_snapshot(usage: Any) -> dict[str, Any]:
-    """Allowlisted numeric usage counters.
-
-    The generic Work JSON sanitizer drops any key containing ``token``, which
-    silently erased real ``*_tokens`` usage from terminal events.
-    """
-
-    if not isinstance(usage, Mapping):
-        return {}
-    snapshot: dict[str, Any] = {}
-    for key in USAGE_COUNTER_KEYS:
-        value = usage.get(key)
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            continue
-        if isinstance(value, float) and not math.isfinite(value):
-            continue
-        if value >= 0:
-            snapshot[key] = value
-    return snapshot

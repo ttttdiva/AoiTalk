@@ -10,13 +10,18 @@ import { Button, Chip, ProgressBar, Surface, Text } from "react-native-paper";
 import type { AgentRun, ConversationMessage } from "../../../types/api";
 import { findAddedTimelineItemIds, timelineItemIds } from "../animations";
 import type { ConversationEvent, TimelineItem } from "../models";
+import {
+  answeredJobQuestionKeys,
+  isAnsweredJobQuestion,
+  jobQuestionOf,
+  type JobQuestionReplyTarget,
+} from "../job-question-reply";
 import { conversationPerformanceDiagnostics } from "../performance-diagnostics";
 import { buildConversationBranchPresentations } from "../timeline";
 import { ChatMessageRow } from "./ChatMessageRow";
 import { StreamingMessageRow } from "./StreamingMessageRow";
 import { chatScreenStyles as styles } from "./chat-screen.styles";
 import { useChatWaveTouchGuard } from "./chat-wave-touch-context";
-import type { OperationsWorkReference } from "../../../lib/operations-api";
 import { useChatTimelineFollow } from "./useChatTimelineFollow";
 
 const noop = () => undefined;
@@ -30,6 +35,14 @@ const EmptyTimeline = React.memo(function EmptyTimeline() {
     </View>
   );
 });
+
+function isAnsweredQuestionMessage(
+  message: ConversationMessage,
+  answered: ReadonlySet<string>,
+): boolean {
+  const question = jobQuestionOf(message);
+  return question !== null && isAnsweredJobQuestion(question, answered);
+}
 
 function timelineItemKey(item: TimelineItem): string {
   return item.id;
@@ -192,9 +205,14 @@ export type ChatTimelineProps = {
   onPressMessage?: (message: ConversationMessage) => void;
   onSwitchBranch: (message: ConversationMessage, nextIndex: number) => void;
   onRetryAgentRun: (runId: string) => void;
-  onOpenWork?: (reference: OperationsWorkReference) => void;
   onOpenAppLink?: (href: string) => boolean;
   onRespondPermission: (requestId: string, approved: boolean) => void;
+  /** 「この質問に回答」: composer を Job の質問への返信モードにする。 */
+  onReplyToJobQuestion?: (target: JobQuestionReplyTarget) => void;
+  /** 返信モード中の質問メッセージ ID。 */
+  activeJobQuestionReplyMessageId?: string | null;
+  /** Job の現在状態から見てもう回答できない質問の key（履歴の通知だけでは分からない分）。 */
+  closedJobQuestionKeys?: ReadonlySet<string>;
   actionTargetId?: string | null;
   editTargetId?: string | null;
   editContent?: string;
@@ -228,9 +246,11 @@ export const ChatTimeline = React.memo(function ChatTimeline({
   onPressMessage = noopMessage,
   onSwitchBranch,
   onRetryAgentRun,
-  onOpenWork,
   onOpenAppLink,
   onRespondPermission,
+  onReplyToJobQuestion,
+  activeJobQuestionReplyMessageId = null,
+  closedJobQuestionKeys,
   actionTargetId = null,
   editTargetId = null,
   editContent = "",
@@ -274,6 +294,11 @@ export const ChatTimeline = React.memo(function ChatTimeline({
   const branchPresentations = useMemo(() => {
     return buildConversationBranchPresentations(allMessages);
   }, [allMessages]);
+  // Job の質問のうち回答を受け付け済みのものは「この質問に回答」の対象にしない。
+  const answeredJobQuestions = useMemo(
+    () => answeredJobQuestionKeys(allMessages, closedJobQuestionKeys),
+    [allMessages, closedJobQuestionKeys],
+  );
   const retryingIds = useMemo(
     () => new Set(retryingMessageIds),
     [retryingMessageIds],
@@ -365,8 +390,13 @@ export const ChatTimeline = React.memo(function ChatTimeline({
             onInlineEditFocus={scrollMessageIntoView}
             onSwitchBranch={onSwitchBranch}
             onRetryAgentRun={onRetryAgentRun}
-            onOpenWork={onOpenWork}
             onOpenAppLink={onOpenAppLink}
+            onReplyToJobQuestion={
+              onReplyToJobQuestion && !isAnsweredQuestionMessage(item.message, answeredJobQuestions)
+                ? onReplyToJobQuestion
+                : undefined
+            }
+            jobQuestionReplyActive={activeJobQuestionReplyMessageId === item.message.id}
             onRender={onMessageRender}
           />
         </TimelineItemTransition>
@@ -375,6 +405,7 @@ export const ChatTimeline = React.memo(function ChatTimeline({
     [
       actionTargetId,
       addedIds,
+      answeredJobQuestions,
       agentRunErrors,
       agentRuns,
       branchPresentations,
@@ -392,9 +423,10 @@ export const ChatTimeline = React.memo(function ChatTimeline({
       onLongPressMessage,
       onPressMessage,
       onMessageRender,
-      onOpenWork,
-      onOpenAppLink,
+          onOpenAppLink,
       onRespondPermission,
+      onReplyToJobQuestion,
+      activeJobQuestionReplyMessageId,
       onRetryAgentRun,
       onRetryMessage,
       onRerunMessage,

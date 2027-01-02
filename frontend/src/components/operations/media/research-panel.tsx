@@ -36,6 +36,7 @@ import {
 import { HelpPopover } from "@/components/ui/help-popover";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
+import { describeSettingsSaveError } from "@/components/settings/settings-connection";
 
 
 function newIdempotencyKey(): string {
@@ -52,13 +53,7 @@ function newIdempotencyKey(): string {
 }
 
 function readableError(error: unknown): string {
-  if (
-    error instanceof Error &&
-    error.message
-  ) {
-    return error.message;
-  }
-  return "Research APIでエラーが発生しました";
+  return describeSettingsSaveError(error, "Research APIでエラーが発生しました");
 }
 
 function splitLines(value: string): string[] {

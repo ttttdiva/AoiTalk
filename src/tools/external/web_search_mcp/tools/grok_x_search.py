@@ -12,6 +12,10 @@ from typing import List, Optional, TYPE_CHECKING
 import requests
 
 from ...x_search_mcp.api_client import (
+    XAI_DEFAULT_API_BASE,
+    XAI_DEFAULT_MODEL_NAME,
+    append_x_citations,
+    build_x_search_tool,
     normalize_usage,
     normalize_xai_response_usage,
     require_protected_x_payload,
@@ -248,29 +252,13 @@ def register(mcp: FastMCP):
         freshness = freshness.lower() if freshness else 'auto'
         search_mode = search_mode.lower() if search_mode else 'auto'
 
-        tool_config = {
-            'max_results': max_results,
-            'search_mode': search_mode,
-            'freshness': freshness,
-            'language': language,
-        }
-        if allowed_handles:
-            tool_config['allowed_x_handles'] = allowed_handles
-        if excluded_handles:
-            tool_config['excluded_x_handles'] = excluded_handles
-        if parsed_from_date:
-            tool_config['from_date'] = parsed_from_date
-        if parsed_to_date:
-            tool_config['to_date'] = parsed_to_date
-        if enable_image_understanding:
-            tool_config['enable_image_understanding'] = True
-        if enable_video_understanding:
-            tool_config['enable_video_understanding'] = True
+        tool_entry = build_x_search_tool(
+            allowed_handles, excluded_handles, parsed_from_date, parsed_to_date,
+            enable_image_understanding, enable_video_understanding,
+        )
 
-        tool_entry = {'type': 'x_search', 'x_search': tool_config}
-
-        xai_api_base = os.getenv('XAI_API_BASE', 'https://api.x.ai/v1')
-        xai_model = os.getenv('XAI_GROK_MODEL', 'grok-4-0709')
+        xai_api_base = os.getenv('XAI_API_BASE', XAI_DEFAULT_API_BASE)
+        xai_model = os.getenv('XAI_GROK_MODEL', XAI_DEFAULT_MODEL_NAME)
 
         payload = {
             'model': xai_model,
@@ -364,7 +352,7 @@ def register(mcp: FastMCP):
                 pass
 
         text = _extract_text_from_response(response_payload)
-        text = str(gateway.restore_aliases(text))
+        text = str(gateway.restore_aliases(append_x_citations(text, response_payload)))
         if not text:
             text = json.dumps(response_payload, ensure_ascii=False)
 

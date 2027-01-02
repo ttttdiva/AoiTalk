@@ -109,6 +109,7 @@ test.describe("remediation acceptance smoke", () => {
         version: 3,
         viewMode: "list",
         columnWidths: { taskName: 220 },
+        columns: { project: true },
       },
     };
     await page.unroute("**/api/**");
@@ -222,6 +223,7 @@ test.describe("remediation acceptance smoke", () => {
       }
       await route.fulfill({ json: {} });
     });
+    await page.setViewportSize({ width: 1920, height: 900 });
     await page.addInitScript(() => localStorage.clear());
     await page.goto("/tasks");
     await expect(page.getByTestId("task-list-toolbar")).toBeVisible({
@@ -233,27 +235,32 @@ test.describe("remediation acceptance smoke", () => {
     }
     const resizer = page.locator('[data-column-resizer="taskName"]');
     await expect(resizer).toBeVisible();
-    const before = await page
-      .locator("col")
-      .nth(3)
-      .getAttribute("data-column-width");
-    const box = await resizer.boundingBox();
-    expect(box).not.toBeNull();
-    const patchRequest = page.waitForRequest(
-      (request) =>
-        request.url().includes("/api/users/me/settings") &&
-        request.method() === "PATCH",
-    );
-    await page.mouse.move(box!.x + 2, box!.y + box!.height / 2);
-    await page.mouse.down();
-    await page.mouse.move(box!.x + 52, box!.y + box!.height / 2);
-    await page.mouse.up();
-    await patchRequest;
+    const nameHeader = resizer.locator("..");
+    const projectHandle = page.locator('[data-column-resizer="project"]');
+    const projectHeader = projectHandle.locator("..");
+    const before = (await nameHeader.boundingBox())!.width;
+    const projectBefore = (await projectHeader.boundingBox())!.width;
+    const resize = async (handle: typeof resizer, delta: number) => {
+      const box = (await handle.boundingBox())!;
+      const saved = page.waitForResponse(
+        (response) =>
+          response.url().includes("/api/users/me/settings") &&
+          response.request().method() === "PATCH" && response.ok(),
+      );
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+      await page.mouse.down();
+      await page.mouse.move(box.x + box.width / 2 + delta, box.y + box.height / 2, { steps: 5 });
+      await page.mouse.up();
+      await saved;
+    };
+    await resize(resizer, -100);
+    await expect.poll(async () => Math.round((await nameHeader.boundingBox())!.width)).toBe(Math.round(before - 100));
+    await resize(projectHandle, 60);
+    await expect.poll(async () => Math.round((await projectHeader.boundingBox())!.width)).toBe(Math.round(projectBefore + 60));
+    await expect.poll(async () => Math.round((await nameHeader.boundingBox())!.width)).toBe(Math.round(before - 100));
     await page.reload();
-    const after = await page
-      .locator("col")
-      .nth(3)
-      .getAttribute("data-column-width");
-    expect(after).not.toBe(before);
+    await expect(resizer).toBeVisible();
+    await expect.poll(async () => Math.round((await nameHeader.boundingBox())!.width)).toBe(Math.round(before - 100));
+    await expect.poll(async () => Math.round((await projectHeader.boundingBox())!.width)).toBe(Math.round(projectBefore + 60));
   });
 });

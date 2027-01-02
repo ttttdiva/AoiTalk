@@ -14,7 +14,8 @@
   Gates:
     - mobile release gate
     - Mobile Product Contract, route inventory, and shared OpenAPI JSON parity
-    - frontend: lint, typecheck, typegen drift, vitest, build, build:production, BUILD_ID
+    - Rust/Axum, SolidJS, Android and managed browser scopes
+    - legacy client compatibility: lint, typecheck, typegen drift, vitest, build, build:production, BUILD_ID
       (including Mobile generated API typegen drift)
     - python: MCP import smoke, ruff, security boundary tests, wheel smoke
     - backend: full pytest
@@ -737,7 +738,7 @@ print(f"Shared OpenAPI JSON and {len(physical)} mobile routes: PASS")
     $ok = Invoke-Gate -Name "python install check deps" -Action {
         Install-CanonicalPythonDeps @(
             "ruff", "pytest", "pytest-asyncio",
-            "fastapi", "httpx", "sqlalchemy", "python-multipart",
+            "starlette>=1.7,<2", "pydantic>=2", "httpx", "sqlalchemy", "python-multipart",
             "certifi", "beautifulsoup4", "PyYAML", "cryptography",
             "nest-asyncio", "google-generativeai", "spotipy", "yt-dlp", "py7zr",
             "python-dateutil", "croniter", "tzdata", "itsdangerous", "PyJWT", "bcrypt", "aiosqlite",
@@ -808,8 +809,23 @@ print(f"Shared OpenAPI JSON and {len(physical)} mobile routes: PASS")
     }
     if (-not $ok) { $allPassed = $false }
 
+    # The application and the API schema use the real native extension.
+    # Keep all historical compatibility checks below as separate evidence.
+    foreach ($nativeScope in @("Rust", "Solid", "Android", "ManagedBrowser")) {
+        $ok = Invoke-Gate -Name "native $nativeScope" -Action {
+            & pwsh -NoProfile -File (Join-Path $Script:RepoRoot "scripts/check.ps1") -Scope $nativeScope
+            if ($LASTEXITCODE -ne 0) { throw "Native $nativeScope verification failed" }
+        }
+        if (-not $ok) { $allPassed = $false }
+    }
     $ok = Invoke-Gate -Name "backend full pytest" -Action {
-        Invoke-PythonGate @("-m", "pytest", "-q", "-o", "addopts=")
+        $previousProfile = $env:AOITALK_NATIVE_PROFILE
+        try {
+            $env:AOITALK_NATIVE_PROFILE = 'debug'
+            Invoke-PythonGate @("-m", "pytest", "-q", "-o", "addopts=")
+        } finally {
+            $env:AOITALK_NATIVE_PROFILE = $previousProfile
+        }
     }
     if (-not $ok) { $allPassed = $false }
 

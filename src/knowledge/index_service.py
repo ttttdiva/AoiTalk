@@ -27,7 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ..memory.models import KnowledgeChunk, KnowledgeDocument, KnowledgeSource
 from ..rag.config import RagConfig, get_rag_config
 from ..rag.embedding import EmbeddingGemma2Embedding, get_embedding
-from ..rag.qdrant_client import SharedQdrantClient, _LOCAL_INDEX_IO_LOCK
+from ..rag.qdrant_client import SharedQdrantClient, SharedQdrantServerClient, _LOCAL_INDEX_IO_LOCK
 from ..rag.index_io import run_index_io
 from ..services.embedding_feature import runtime_embedding_enabled
 
@@ -231,10 +231,12 @@ class KnowledgeIndexService:
                 self._is_local_mode = True
             else:
                 await qdrant_readiness.await_ready()
-                self.client = QdrantClient(
-                    host=self.config.qdrant.host,
-                    port=self.config.qdrant.port,
-                    api_key=self.config.qdrant.api_key,
+                # Client construction builds an SSL context; keep it off the loop.
+                self.client = await self._index_io(
+                    SharedQdrantServerClient.get_client,
+                    self.config.qdrant.host,
+                    self.config.qdrant.port,
+                    self.config.qdrant.api_key,
                 )
                 self._is_local_mode = False
             await self._index_io(self._ensure_collection)
@@ -320,6 +322,9 @@ class KnowledgeIndexService:
         async with _index_lock((*self._lock_scope(), "source", str(source_id))):
             return await self._sync_source(session, source_id)
 
+    def _index_writes_enabled(self) -> bool:
+        return _knowledge_search_enabled()
+
     async def _sync_source(self, session: AsyncSession, source_id: uuid.UUID) -> KnowledgeIndexSyncResult:
         if not await self.initialize():
             return self._initialization_failure or KnowledgeIndexSyncResult(
@@ -342,7 +347,7 @@ class KnowledgeIndexService:
         )
         chunk_rows = list(rows.all())
         if not chunk_rows:
-            if not _knowledge_search_enabled():
+            if not self._index_writes_enabled():
                 return KnowledgeIndexSyncResult(status="disabled")
             await self._index_io(self._delete_source_points, source_id)
             return KnowledgeIndexSyncResult(status="synced", indexed_chunks=0)
@@ -389,7 +394,7 @@ class KnowledgeIndexService:
 
             # A switch can turn OFF after a vector request has settled. Do not
             # publish reused or newly generated vectors after that boundary.
-            if not _knowledge_search_enabled():
+            if not self._index_writes_enabled():
                 return KnowledgeIndexSyncResult(status="disabled", indexed_chunks=indexed)
 
             points = [models.PointStruct(
@@ -413,7 +418,7 @@ class KnowledgeIndexService:
         retained = {str(chunk.id) for chunk, _, _ in chunk_rows}
         stale = sorted(set(existing) - retained)
         for index in range(0, len(stale), batch_size):
-            if not _knowledge_search_enabled():
+            if not self._index_writes_enabled():
                 return KnowledgeIndexSyncResult(status="disabled", indexed_chunks=indexed)
             await self._index_io(
                 self._delete_source_points, source_id, stale[index:index + batch_size]

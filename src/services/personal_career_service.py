@@ -19,6 +19,7 @@ limit と失敗時の方針:
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import re
 import uuid
@@ -590,8 +591,12 @@ class SqlCareerRepository:
     def __init__(self, session_factory: Any) -> None:
         self._session_factory = session_factory
 
+    async def _open(self):
+        session = self._session_factory()
+        return await session if inspect.isawaitable(session) else session
+
     async def _add(self, row: Any) -> Any:
-        async with self._session_factory() as session:
+        async with await self._open() as session:
             session.add(row)
             try:
                 await session.commit()
@@ -604,7 +609,7 @@ class SqlCareerRepository:
     async def get_source(
         self, owner_user_id: uuid.UUID, source_ref: uuid.UUID
     ) -> PersonalCareerSource | None:
-        async with self._session_factory() as session:
+        async with await self._open() as session:
             return (
                 await session.execute(
                     select(PersonalCareerSource).where(
@@ -617,7 +622,7 @@ class SqlCareerRepository:
     async def get_source_by_idempotency(
         self, owner_user_id: uuid.UUID, idempotency_key: str
     ) -> PersonalCareerSource | None:
-        async with self._session_factory() as session:
+        async with await self._open() as session:
             return (
                 await session.execute(
                     select(PersonalCareerSource).where(
@@ -633,7 +638,7 @@ class SqlCareerRepository:
     async def get_latest_selection(
         self, owner_user_id: uuid.UUID, source_id: uuid.UUID
     ) -> PersonalCareerSourceSelection | None:
-        async with self._session_factory() as session:
+        async with await self._open() as session:
             return (
                 await session.execute(
                     select(PersonalCareerSourceSelection)
@@ -649,7 +654,7 @@ class SqlCareerRepository:
     async def get_selection_by_idempotency(
         self, owner_user_id: uuid.UUID, idempotency_key: str
     ) -> PersonalCareerSourceSelection | None:
-        async with self._session_factory() as session:
+        async with await self._open() as session:
             return (
                 await session.execute(
                     select(PersonalCareerSourceSelection).where(
@@ -692,7 +697,7 @@ class SqlCareerRepository:
             .order_by(PersonalCareerSource.seq.asc())
             .limit(limit)
         )
-        async with self._session_factory() as session:
+        async with await self._open() as session:
             rows = (await session.execute(statement)).all()
         return tuple((row[0], bool(row[1])) for row in rows)
 
@@ -725,14 +730,14 @@ class SqlCareerRepository:
             .order_by(PersonalCareerSource.seq.asc())
             .limit(limit)
         )
-        async with self._session_factory() as session:
+        async with await self._open() as session:
             rows = (await session.execute(statement)).scalars().all()
         return tuple(rows)
 
     async def get_version(
         self, owner_user_id: uuid.UUID, version_id: uuid.UUID
     ) -> PersonalCareerProfileVersion | None:
-        async with self._session_factory() as session:
+        async with await self._open() as session:
             return (
                 await session.execute(
                     select(PersonalCareerProfileVersion).where(
@@ -745,7 +750,7 @@ class SqlCareerRepository:
     async def get_version_by_idempotency(
         self, owner_user_id: uuid.UUID, idempotency_key: str
     ) -> PersonalCareerProfileVersion | None:
-        async with self._session_factory() as session:
+        async with await self._open() as session:
             return (
                 await session.execute(
                     select(PersonalCareerProfileVersion).where(
@@ -756,7 +761,7 @@ class SqlCareerRepository:
             ).scalar_one_or_none()
 
     async def max_version(self, owner_user_id: uuid.UUID) -> int:
-        async with self._session_factory() as session:
+        async with await self._open() as session:
             value = (
                 await session.execute(
                     select(func.max(PersonalCareerProfileVersion.version)).where(
@@ -774,7 +779,7 @@ class SqlCareerRepository:
     async def get_confirmation(
         self, owner_user_id: uuid.UUID, version_id: uuid.UUID
     ) -> PersonalCareerProfileConfirmation | None:
-        async with self._session_factory() as session:
+        async with await self._open() as session:
             return (
                 await session.execute(
                     select(PersonalCareerProfileConfirmation).where(
@@ -788,7 +793,7 @@ class SqlCareerRepository:
     async def get_confirmation_by_idempotency(
         self, owner_user_id: uuid.UUID, idempotency_key: str
     ) -> PersonalCareerProfileConfirmation | None:
-        async with self._session_factory() as session:
+        async with await self._open() as session:
             return (
                 await session.execute(
                     select(PersonalCareerProfileConfirmation).where(
@@ -808,7 +813,7 @@ class SqlCareerRepository:
     async def list_versions(
         self, owner_user_id: uuid.UUID, limit: int
     ) -> Sequence[PersonalCareerProfileVersion]:
-        async with self._session_factory() as session:
+        async with await self._open() as session:
             rows = (
                 await session.execute(
                     select(PersonalCareerProfileVersion)
@@ -839,7 +844,7 @@ class SqlCareerRepository:
             .order_by(PersonalCareerProfileVersion.version.desc())
             .limit(limit)
         )
-        async with self._session_factory() as session:
+        async with await self._open() as session:
             rows = (await session.execute(statement)).all()
         return tuple((row[0], row[1]) for row in rows)
 

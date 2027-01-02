@@ -1,4 +1,4 @@
-"""custom_agentsテーブルを削除（キャラクターに統合済み）
+"""custom_agentsテーブルを削除（別の定義へ統合済み）
 
 Revision ID: 20260413_0001
 Revises: 20260412_0002

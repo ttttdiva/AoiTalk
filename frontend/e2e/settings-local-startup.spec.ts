@@ -59,9 +59,8 @@ test.describe("ローカルモデルの起動状態", () => {
       await mockAuthenticatedApis(page);
       const fixture = await fixtureApis(page);
       await page.clock.install();
-      await page.goto("/settings");
+      await page.goto("/settings/llm-model?tab=base");
       const section = page.locator('[data-settings-surface="language-models"]');
-      await section.getByRole("button", { name: /言語モデル/ }).click();
       await section.getByRole("combobox", { name: "LLMプロバイダー" }).click();
       await page.getByRole("option", { name: /Fixture Local/ }).click();
       await expect.poll(() => fixture.writes).toEqual(["openai_compatible_local"]);

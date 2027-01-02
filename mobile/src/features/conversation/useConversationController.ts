@@ -5,6 +5,7 @@ import AsyncStorage from "@react-native-async-storage/async-storage";
 import { getToken, getTokenAuthScope, sha256Hex } from "../../lib/auth";
 import { getConfiguredApiServerFingerprint } from "../../lib/api-client";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AppState } from "react-native";
 import type {
   AgentRun,
   ChatResponseModelOption,
@@ -109,7 +110,7 @@ import {
 import { buildReplaceableConversationFallbackTitle } from "./local-title-fallback";
 import { buildResponseModelOptions } from "./response-model-options";
 import { resolveServerModelEffort } from "./server-model-effort";
-import { isProtectedConversationRoot, resolveConversationDispatchTarget } from "./dispatch-target";
+import { snapshotServerModelTarget } from "./server-model-effort";
 import {
   attemptPendingRetry,
   findAcceptedRemoteMessage,
@@ -150,6 +151,7 @@ import {
   type StreamBuffer,
 } from "./stream-buffer";
 import { conversationPerformanceDiagnostics } from "./performance-diagnostics";
+import { hasExplicitConversationAgent } from "./agent-binding";
 import { useConversationGeneration } from "./useConversationGeneration";
 import type { GenerationIdentity } from "./generation-reducer";
 import {
@@ -161,6 +163,16 @@ import { loadConversationLocalData, loadConversationRemoteData } from "./useConv
 import { useConversationDurableTimeline } from "./useConversationTimeline";
 import { ConversationGenerationEventGate } from "./conversation-generation-events";
 import { ConversationSubmissionQueue, RetainedSubmissionError, conversationMessageIdentity, useSubmissionTimeline } from "./conversation-submissions";
+import {
+  isOwnPersistedMessage,
+  isTerminalAiState,
+  isUserPersistenceEvent,
+  parseAiStateEvent,
+  parseConversationPersistedEvent,
+  parseMessageAckEvent,
+  persistedRowAnnouncementId,
+  type RealtimeAiState,
+} from "./realtime-chat-events";
 
 function traceMobileChatRetry(
   stage: string,
@@ -485,10 +497,6 @@ function conversationSessionSignature(session: ConversationSession): string {
     session.development_status,
     session.last_read_at,
     session.is_unread,
-    session.private_agent_root,
-    session.purpose,
-    session.readonly_binding,
-    session.private_agent_root_metadata,
   ]);
 }
 
@@ -571,6 +579,7 @@ export function useConversationController(
   agentCatalogLoading: boolean;
   refreshAgentCatalog: () => Promise<void>;
   serverGenerationActive: boolean;
+  aiState: RealtimeAiState | null;
   agentRuns: Record<string, AgentRun | null>;
   agentRunErrors: Record<string, boolean>;
   retryAgentRun: (runId: string) => void;
@@ -616,8 +625,13 @@ export function useConversationController(
   focusedRef.current = isFocused;
   focusEpochRef.current = focusEpoch;
   const [session, setSession] = useState<ConversationSession | null>(null);
-  const { messages, setMessages, submitMessage, promoteMessages } = useSubmissionTimeline(sessionId ?? "");
+  const { messages, setMessages, submitMessage, promoteMessages, acknowledgeMessage } = useSubmissionTimeline(sessionId ?? "");
   const submissionQueueRef = useRef(new ConversationSubmissionQueue());
+  // Durable local saves, deduped by submission id with the same lifecycle as
+  // the submission queue: an in-flight save is shared, a successful save is
+  // retained so a duplicate send never writes twice, and a failed save is
+  // forgotten so a retry re-attempts the write.
+  const localSaveFlightsRef = useRef(new Map<string, Promise<ConversationMessage>>());
   const backgroundFlushRef = useRef<Promise<unknown> | null>(null);
   const latestSubmissionIdRef = useRef<string | null>(null);
   const promotedSubmissionSessionsRef = useRef(new Map<string, string>());
@@ -632,6 +646,7 @@ export function useConversationController(
   const [runtimeScopeSignal, setRuntimeScopeSignal] = useState(0);
   const [isStreaming, setIsStreaming] = useState(false);
   const [isWaiting, setIsWaiting] = useState(false);
+  const [aiState, setAiState] = useState<RealtimeAiState | null>(null);
   const {
     active: serverGenerationActive,
     identity: getGenerationIdentity,
@@ -741,8 +756,7 @@ export function useConversationController(
   responseModelOptionsRef.current = responseModelOptions;
   responseTargetRef.current = responseTarget;
 
-  const sessionAgentRequiresServer = (value: ConversationSession | null): boolean =>
-    Boolean(value?.agent_id || value?.agent_binding_pending);
+  const sessionAgentRequiresServer = hasExplicitConversationAgent;
 
   useEffect(() => {
     if (!sessionAgentRequiresServer(session)) return;
@@ -755,7 +769,7 @@ export function useConversationController(
     setResponseTarget(serverTarget);
     setEffectiveGeneration(null);
     setLlmSelectionMessage("Agent付きChatではServerモデルを使用します。");
-  }, [session?.agent_binding_pending, session?.agent_id]);
+  }, [session?.agent_binding_pending, session?.agent_id, session?.context?.implicit_default_chat_agent_id]);
 
   if (!streamBufferRef.current) {
     streamBufferRef.current = createStreamBuffer({
@@ -824,7 +838,6 @@ export function useConversationController(
   }, [sessionId, authOwner]);
 
   const sessionKind = useMemo(() => inferSessionKind(session), [session]);
-  const protectedConversationRoot = isProtectedConversationRoot(session);
   const effectiveProjectId = session ? session.project_id : selectedProjectId;
   const transportState = buildTransportState({
     isAuthenticated,
@@ -1639,6 +1652,7 @@ export function useConversationController(
     jobPollerStopsRef.current = {};
     jobPollFlightsRef.current.clear();
     clearServerGenerationState();
+    setAiState(null);
     setJobs([]);
     setAgentRuns({});
     setAgentRunErrors({});
@@ -1769,8 +1783,7 @@ export function useConversationController(
   const persistLlmPreferences = useCallback(
     (patch: Partial<ChatLlmPreferences>) => {
       if (
-        disableLlmPreferencePersistence ||
-        isProtectedConversationRoot(sessionStateRef.current)
+        disableLlmPreferencePersistence
       ) return;
       const scope = llmPreferenceScopeRef.current;
       if (!scope) return;
@@ -1797,13 +1810,11 @@ export function useConversationController(
       const canApplyResult = () =>
         mountedRef.current &&
         llmPreferenceScopeRef.current === scope &&
-        !disableLlmPreferencePersistence &&
-        !isProtectedConversationRoot(sessionStateRef.current);
+        !disableLlmPreferencePersistence;
       if (
         !mountedRef.current ||
         !isAuthenticated ||
-        disableLlmPreferencePersistence ||
-        isProtectedConversationRoot(sessionStateRef.current)
+        disableLlmPreferencePersistence
       ) return;
       if (force || responseModelOptionsRef.current.length === 0) {
         setResponseModelOptionsLoading(true);
@@ -1876,9 +1887,7 @@ export function useConversationController(
     (value: ChatResponseTarget) => {
       const normalized = normalizeResponseTarget(value);
       const blockedDirect = sessionAgentRequiresServer(session) && normalized.kind === "direct";
-      const target = isProtectedConversationRoot(session)
-        ? { kind: "server" } as const
-        : blockedDirect
+      const target = blockedDirect
         ? { kind: "server" } as const
         : normalized;
       if (blockedDirect) {
@@ -2220,12 +2229,10 @@ export function useConversationController(
           onSessionPromotedRef.current?.(remoteId);
         }
       };
-      // The optimistic identity is persisted before any profile/network lookup.
-      let localMessage = await conversationsRepo.appendLocalMessage(sessionId, "user", command.message.trim(), { ...optimistic.metadata, dispatch_auth_scope: scope.auth, dispatch_server_fingerprint: scope.server }, {
-        id: optimistic.id, created_at: optimistic.created_at ?? new Date().toISOString(),
-      }).catch((failure: unknown) => {
-        throw Object.assign(new Error(errorTextOf(failure, "メッセージを保存できませんでした。")), { persistenceFailed: true });
-      });
+      // The durable row was saved at send-acceptance time
+      // (sendConversationCommand), so this deliver never waits on a prior
+      // transport for the local save. `optimistic` is that saved row.
+      let localMessage = optimistic;
       let sendFailure: string | null = null;
       const reportSendError = (message: string | null) => { sendFailure = message; if (latestSubmissionIdRef.current === optimistic.id) setError(message); };
       const text = command.message.trim();
@@ -2254,8 +2261,7 @@ export function useConversationController(
           projectId: (command.projectId === undefined ? effectiveProjectId : command.projectId) ?? null,
           spaceId: useProjectStore.getState().selectedSpaceId,
         };
-      const selectedTarget = resolveConversationDispatchTarget(
-        session,
+      const selectedTarget = snapshotServerModelTarget(
         command.target ?? { kind: "server" },
         responseModelOptionsRef.current,
       );
@@ -2313,6 +2319,7 @@ export function useConversationController(
         !appContextSelected &&
         !agentRequiresServer &&
         !requiresServerFeature &&
+        !command.jobQuestionReply &&
         serverTransportUnavailable;
       if (requestedTarget.kind === "direct") {
         directSettings = await getDirectMobileLlmSettings(requestedTarget.selection);
@@ -2347,6 +2354,7 @@ export function useConversationController(
             : undefined,
         commandCapabilities: command.commandCapabilities,
         attachments: command.attachments,
+        jobQuestionReply: command.jobQuestionReply,
       });
       const deliveryMetadata = {
         submission_id: command.submissionId,
@@ -2761,6 +2769,16 @@ export function useConversationController(
       let dispatchedGeneration: ReturnType<typeof beginServerGeneration> = null;
       const onHandoff = () => {
         const previous = getGenerationIdentity();
+        if (previous && session?.is_group_chat) {
+          // 共有の通常送信では既存AIのlifecycleをcancel扱いにしない
+          // (contract §1)。世代を置き換えるとGateが旧runのtokenを
+          // 拒否し、継続中のAI streamがUIから消える。新しいturnの
+          // stream_startが既存の世代を再利用してbindするため、ここでは
+          // 世代を触らない。明示Stop/steerと個人既存挙動は別経路のため
+          // 不変。dispatch失敗時のcompleteも不要 (dispatchedGeneration
+          // はnullのまま)。
+          return;
+        }
         if (previous) {
           clearServerGenerationState("cancel", previous);
           generationEventGateRef.current.complete(previous);
@@ -2771,12 +2789,24 @@ export function useConversationController(
       };
       try {
         await assertDirectScope();
-        await dispatchPendingConversationMessage(
+        const dispatchResult = await dispatchPendingConversationMessage(
           sessionId,
           localMessage,
           pendingDispatchPayload(localMessage),
           { checkRemoteDuplicate: false, onHandoff },
         );
+        // checkRemoteDuplicate: false なので null は「既に受理済み」ではなく
+        // 「解決済みセッションに行が無く未送信」を意味する。null を ACK 扱い
+        // して dispatched へ変えると未送信の成功表示になる。行は pending
+        // のまま残し、失敗経路で再試行可能にする。
+        // dispatchPendingConversationMessage は受理時に結果オブジェクト、
+        // no-op 時に null を返す。null だけが未送信を意味する。
+        if (dispatchResult === null) {
+          throw new Error("送信結果を確認できませんでした。未送信のまま保持します。");
+        }
+        if (dispatchedGeneration) {
+          generationEventGateRef.current.bindAcceptedRun(dispatchResult.agent_run_id, dispatchedGeneration);
+        }
         setMessages((prev) =>
           prev.map((message) =>
             message.id === localMessage.id
@@ -2908,15 +2938,14 @@ export function useConversationController(
     ],
   );
 
-  const sendConversationCommand = useCallback((command: SendConversationCommand): Promise<void> => {
+  const sendConversationCommand = useCallback(async (command: SendConversationCommand): Promise<void> => {
     const text = command.message.trim();
     if (!text) return Promise.resolve();
     if (!sessionId || !sessionStateRef.current) return Promise.reject(new Error("会話を読み込んでから再試行してください。"));
     if (exclusiveOperationRef.current && exclusiveOperationRef.current !== "send" && exclusiveOperationRef.current !== "background-flush") {
       return Promise.reject(new Error("キャラクターまたはプロジェクトの変更が完了してから送信してください。"));
     }
-    const requestedTarget = resolveConversationDispatchTarget(
-      sessionStateRef.current,
+    const requestedTarget = snapshotServerModelTarget(
       command.target ?? { kind: "server" },
       responseModelOptionsRef.current,
     );
@@ -2924,7 +2953,9 @@ export function useConversationController(
     if (agentRequiresServer && command.retryMessageId && requestedTarget.kind === "direct") {
       return Promise.reject(new Error("Agent付きChatの未送信入力はDirectで再試行できません。Serverへ接続して同じ入力を再送してください。"));
     }
-    const target = agentRequiresServer && requestedTarget.kind === "direct"
+    // A reply to a Job question only means something to the server: never
+    // answer it through a device/direct model.
+    const target = (agentRequiresServer || command.jobQuestionReply) && requestedTarget.kind === "direct"
       ? { kind: "server" as const }
       : requestedTarget;
     const id = command.retryMessageId ?? command.submissionId ?? `mobile-${Date.now()}-${Math.random().toString(36).slice(2)}`;
@@ -2962,13 +2993,55 @@ export function useConversationController(
           agentMode: snapshot.agentMode ?? "confirm", editMessageId: snapshot.editMessageId,
           expectedAgentId: snapshot.expectedAgentId ?? null,
           responseModel: target.kind === "server" ? target.responseModel : undefined,
-          commandCapabilities: snapshot.commandCapabilities, attachments: snapshot.attachments }),
+          commandCapabilities: snapshot.commandCapabilities, attachments: snapshot.attachments,
+          jobQuestionReply: snapshot.jobQuestionReply }),
       },
     };
     const acceptedScope = Promise.all([getToken(), getConfiguredApiServerFingerprint()])
       .then(([token, server]) => ({ auth: getTokenAuthScope(token), server }));
     void acceptedScope.catch(() => undefined);
-    return submissionQueueRef.current.enqueue(id, (signal) => deliverConversationCommand(snapshot, optimistic, signal, acceptedScope), () => {
+    // Durable local save at acceptance: the row must exist before any prior
+    // transport settles, so a second input sent while the first dispatch is
+    // still pending is never lost on reload. The save is deduped by
+    // submission id (same lifecycle as the queue: shared while in flight,
+    // retained after success, forgotten after failure so a retry re-writes).
+    // It uses the same session resolution and scope-augmented metadata as
+    // the deliver used to, so the dispatch and flush paths see the row
+    // exactly as before.
+    const saveLocalMessage = (): Promise<ConversationMessage> => {
+      const existing = localSaveFlightsRef.current.get(id);
+      if (existing) return existing;
+      const flight = (async () => {
+        const scope = await acceptedScope;
+        const targetSessionId = promotedSubmissionSessionsRef.current.get(sessionId)
+          ?? await getPromotedConversationSessionId(sessionId).catch(() => null)
+          ?? sessionId;
+        return conversationsRepo.appendLocalMessage(
+          targetSessionId,
+          "user",
+          text,
+          { ...optimistic.metadata, dispatch_auth_scope: scope.auth, dispatch_server_fingerprint: scope.server },
+          { id, created_at: optimistic.created_at ?? new Date().toISOString() },
+        ).catch((failure: unknown) => {
+          throw Object.assign(new Error(errorTextOf(failure, "メッセージを保存できませんでした。")), { persistenceFailed: true });
+        });
+      })();
+      localSaveFlightsRef.current.set(id, flight);
+      void flight.catch(() => {
+        if (localSaveFlightsRef.current.get(id) === flight) localSaveFlightsRef.current.delete(id);
+      });
+      return flight;
+    };
+    // Reserve the delivery order at acceptance: enqueue now, and wait for
+    // the durable save inside the queued deliver. The save still starts
+    // immediately and runs in parallel with other saves; only the delivery
+    // stays in acceptance order. A save failure rejects through the same
+    // mapping below, so the optimistic bubble stays retryable.
+    const localSave = saveLocalMessage();
+    return submissionQueueRef.current.enqueue(id, async (signal) => {
+      const localMessage = await localSave;
+      return deliverConversationCommand(snapshot, localMessage, signal, acceptedScope);
+    }, () => {
       latestSubmissionIdRef.current = id;
       submitMessage(optimistic);
       setError(null);
@@ -3109,6 +3182,7 @@ export function useConversationController(
             agentMode: payload.agent_mode, commandCapabilities: payload.command_capabilities,
             expectedAgentId: payload.expected_agent_id,
             attachments: payload.attachments,
+            jobQuestionReply: payload.job_question_reply,
             target: { kind: "direct", selection: { provider: settings.provider, model: settings.model, reasoningEffort: settings.reasoningEffort } },
           });
         } catch (error) {
@@ -3175,8 +3249,8 @@ export function useConversationController(
           duplicate_check: true,
           session_is_local_only: Boolean(session?.is_local_only),
         });
-        const result = await attemptPendingRetry(() =>
-          dispatchPendingConversationMessage(
+        const result = await attemptPendingRetry(async () => {
+          const dispatched = await dispatchPendingConversationMessage(
             sessionId,
             message,
             pendingDispatchPayload(message, {
@@ -3188,8 +3262,28 @@ export function useConversationController(
               agentMode: "confirm",
             }),
             { checkRemoteDuplicate: true },
-          ),
-        );
+          );
+          // null 以外は受理結果そのもので ACK。null のときだけ下で
+          // pending を確認する。
+          if (dispatched !== null) {
+            generationEventGateRef.current.bindAcceptedRun(dispatched.agent_run_id, retryGeneration);
+            return;
+          }
+          // null は二義的：remote duplicate なら markPendingMessageQueued が
+          // pending を落としている（受理済み）。行が残って pending のまま
+          // なら未送信なので、ACK 扱いにせず失敗として扱う。昇格で移った
+          // 行も見るため、昇格先セッションも確認する。
+          const sessionsToCheck = [sessionId];
+          const promotedTo = await getPromotedConversationSessionId(sessionId).catch(() => null);
+          if (promotedTo && promotedTo !== sessionId) sessionsToCheck.push(promotedTo);
+          for (const candidateSessionId of sessionsToCheck) {
+            const current = (await conversationsRepo.listMessagesLocal(candidateSessionId))
+              .find((candidate) => candidate.id === message.id);
+            if (current?.metadata?.pending) {
+              throw new Error("送信結果を確認できませんでした。未送信のまま保持します。");
+            }
+          }
+        });
         traceMobileChatRetry("server_retry_dispatch_settled", {
           ok: result.ok,
           connectivity_failure: !result.ok && result.connectivityFailure,
@@ -3902,21 +3996,17 @@ export function useConversationController(
       !isAuthenticated ||
       disableLlmPreferencePersistence ||
       loading ||
-      protectedConversationRoot ||
       !llmPreferencesReady ||
       !scope
     ) {
       return;
     }
-    // Load the session before catalog hydration so an embedded protected root
-    // never requests or reports errors for Chat model options.
     void refreshResponseModelOptionsForScope(scope);
   }, [
     disableLlmPreferencePersistence,
     isAuthenticated,
     llmPreferencesReady,
     loading,
-    protectedConversationRoot,
     refreshResponseModelOptionsForScope,
   ]);
 
@@ -3960,6 +4050,19 @@ export function useConversationController(
     session,
     sessionId,
   ]);
+
+  // 背景にいた間に Job が差し込んだ行（質問・本人の介入・最終成果）は、生成を伴わないので
+  // 接続が生きたままでも届かないことがある。前面に戻ったとき、開いている会話の差分を取り直す。
+  useEffect(() => {
+    if (!isFocused || !sessionId || !isAuthenticated || session?.is_local_only) return;
+    let previous = AppState.currentState;
+    const subscription = AppState.addEventListener("change", (next) => {
+      const returned = next === "active" && previous !== "active";
+      previous = next;
+      if (returned) scheduleTerminalRefresh(0);
+    });
+    return () => subscription.remove();
+  }, [isAuthenticated, isFocused, scheduleTerminalRefresh, session?.is_local_only, sessionId]);
 
   useEffect(() => {
     if (!isFocused || !sessionId || !isAuthenticated || !session?.user_id || session.is_local_only) {
@@ -4083,7 +4186,19 @@ export function useConversationController(
         case "status_update":
           setActivityMessage(extractActivityMessage(msg));
           break;
+        case "job.updated":
+          // Job の配送（質問・本人の介入・最終成果）はサーバーがこの会話へ保存した直後に
+          // これを送る（進捗の通知は attempt_id を持つので対象外）。new_message を
+          // 取りこぼしても、この通知で差分を取り直す。
+          if (!msg.attempt_id) scheduleTerminalRefresh(0);
+          break;
         case "new_message":
+          // 他の書き手（Job の配送）が保存した行は保存済みの行で届く。この端末の生成や
+          // 待機とは無関係なので、待機表示は触らず差分だけ取り直す。
+          if (persistedRowAnnouncementId(msg)) {
+            scheduleTerminalRefresh(0);
+            break;
+          }
           setActivityMessage(null);
           setIsWaiting(false);
           {
@@ -4116,13 +4231,71 @@ export function useConversationController(
               );
             if (expectedIdentity) {
               generationLifecycleRef.current += 1;
-              clearServerGenerationState("terminal", expectedIdentity);
-              generationEventGateRef.current.complete(expectedIdentity);
+              // One run's persistence must not retire the other concurrent
+              // runs bound to the same generation (see stream_end).
+              const otherRunsRemain =
+                generationEventGateRef.current.completeTransport(msg, expectedIdentity);
+              if (!otherRunsRemain) {
+                clearServerGenerationState("terminal", expectedIdentity);
+              }
             }
             // グループ応答ではassistant保存イベントが複数回届くため、
             // stream_endとの順序に依存せず、最後のイベントから一度だけ
             // 取得するようdebounceする。
             scheduleTerminalRefresh(350, Boolean(expectedIdentity));
+          }
+          const persisted = parseConversationPersistedEvent(msg, sessionId);
+          if (persisted && isUserPersistenceEvent(persisted)) {
+            // Another participant's (or our own, from another device)
+            // human message: confirm our own outbox row, then pull the
+            // delta so the persisted row replaces the optimistic bubble.
+            if (
+              persisted.clientMessageId &&
+              (isOwnPersistedMessage(persisted, userId) ||
+                messagesStateRef.current.some(
+                  (message) =>
+                    message.id === persisted.clientMessageId ||
+                    message.metadata?.client_message_id ===
+                      persisted.clientMessageId,
+                ))
+            ) {
+              acknowledgeMessage(
+                persisted.clientMessageId,
+                persisted.messageId,
+              );
+            }
+            scheduleTerminalRefresh(0);
+          }
+          break;
+        }
+        case "message_ack": {
+          const ack = parseMessageAckEvent(msg, sessionId);
+          if (ack) {
+            acknowledgeMessage(ack.clientMessageId, ack.messageId);
+            scheduleTerminalRefresh(0);
+          }
+          break;
+        }
+        case "ai_state": {
+          const aiStateEvent = parseAiStateEvent(msg, sessionId);
+          if (aiStateEvent) {
+            setAiState({
+              sessionId,
+              agentRunId: aiStateEvent.agentRunId,
+              state: aiStateEvent.state,
+              reason: aiStateEvent.reason,
+              receivedAt: new Date().toISOString(),
+            });
+            // A terminal AI state never removes human messages; it only
+            // clears the local waiting indicator when no generation is
+            // still active for this session (a stale terminal for an old
+            // run must not clear a newer run's waiting state).
+            if (
+              isTerminalAiState(aiStateEvent.state) &&
+              !getGenerationIdentity()
+            ) {
+              setIsWaiting(false);
+            }
           }
           break;
         }
@@ -4179,8 +4352,15 @@ export function useConversationController(
             );
           if (expectedIdentity) {
             generationLifecycleRef.current += 1;
-            clearServerGenerationState("terminal", expectedIdentity);
-            generationEventGateRef.current.complete(expectedIdentity);
+            // One run's terminal must not retire the other concurrent runs
+            // bound to the same generation: retire only this event's
+            // transport ids and keep the identity/buffer alive while runs
+            // remain, so the survivor keeps accepting tokens.
+            const otherRunsRemain =
+              generationEventGateRef.current.completeTransport(msg, expectedIdentity);
+            if (!otherRunsRemain) {
+              clearServerGenerationState("terminal", expectedIdentity);
+            }
           }
           scheduleTerminalRefresh();
           break;
@@ -4285,6 +4465,7 @@ export function useConversationController(
     void ws.connect(sessionId);
     return () => ws.disconnect();
   }, [
+    acknowledgeMessage,
     applyGeneratedTitle,
     beginServerGeneration,
     cancelScheduledRefresh,
@@ -4304,6 +4485,7 @@ export function useConversationController(
     session?.user_id,
     sessionId,
     upsertServerMessage,
+    userId,
   ]);
 
   useEffect(() => {
@@ -4369,6 +4551,7 @@ export function useConversationController(
     agentCatalogLoading,
     refreshAgentCatalog,
     serverGenerationActive,
+    aiState,
     agentRuns,
     agentRunErrors,
     retryAgentRun,

@@ -12,6 +12,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 import inspect
+import hashlib
+import json
 from typing import Any, Iterable, Mapping
 from uuid import UUID
 
@@ -25,10 +27,15 @@ from ..memory.models import (
     AgentRevision,
     AgentSpaceAssignment,
     Organization,
+    # edition:personal begin sns
     Persona,
+    # edition:personal end sns
     PersonaOperatorAssignment,
     Project,
+    Space,
+    User,
 )
+from ..memory.project_repository import ProjectRepository
 from .agent_capabilities import AGENT_CAPABILITY_CATALOG
 from .agent_revision_v2 import revision_tool_ids
 from .project_permissions import normalize_project_member_permissions
@@ -56,6 +63,7 @@ class AuthorityDecision:
     requested_capability: str | None = None
     capabilities: frozenset[str] = field(default_factory=frozenset)
     deny_reasons: tuple[str, ...] = ()
+    permission_controls_enabled: bool = True
 
     @property
     def denied(self) -> bool:
@@ -94,6 +102,31 @@ def _parse_uuid(value: Any) -> UUID | None:
         return None
 
 
+async def owner_controls_scope_allowed(
+    session: Any, *, actor_id: Any, project: Any | None,
+    project_required: bool = False, space_id: Any | None = None,
+    project_permission: str = "manage_settings",
+) -> bool:
+    """Check whether the actor owns the scope used by controls-off authority."""
+    if actor_id is None or (project_required and project is None):
+        return False
+    project_space_id = _parse_uuid(getattr(project, "space_id", None))
+    if project is not None:
+        if (project.deleted_at is not None or project.owner_id != actor_id
+            or not await ProjectRepository.has_permission(
+                session, project.id, actor_id, project_permission
+            )):
+            return False
+        if space_id is not None and space_id != project_space_id:
+            return False
+    effective_space_id = space_id or project_space_id
+    if effective_space_id is not None:
+        space = await session.get(Space, effective_space_id)
+        if Features.is_enterprise() or space is None or space.owner_id != actor_id:
+            return False
+    return True
+
+
 def _active_window(row: Any, *, now: datetime) -> bool:
     if str(getattr(row, "state", "")) != "active":
         return False
@@ -116,42 +149,6 @@ def _required_project_permission(capability: str | None) -> str:
     normalized = _AUTHORITY_CAPABILITY_ALIASES.get(normalized, normalized)
     item = AGENT_CAPABILITY_CATALOG.get(normalized) or {}
     return "write" if item.get("access") == "write" else "read"
-
-
-def _scope_capabilities(scope: Any) -> tuple[set[str] | None, bool]:
-    """Extract an explicit capability ceiling from a trusted scope object.
-
-    ``(None, False)`` means no scope was supplied.  ``(set(), True)`` means a
-    scope was supplied but did not expose a parseable ceiling and therefore
-    must fail closed for capability-bearing decisions.
-    """
-
-    if scope is None:
-        return None, False
-    raw: Any = None
-    if isinstance(scope, Mapping):
-        raw = scope.get("capabilities", scope.get("capability_ids", scope.get("allowed_capabilities")))
-        if raw is None and isinstance(scope.get("scope"), Mapping):
-            nested = scope["scope"]
-            raw = nested.get("capabilities", nested.get("capability_ids", nested.get("allowed_capabilities")))
-    else:
-        for name in ("capabilities", "capability_ids", "allowed_capabilities"):
-            raw = getattr(scope, name, None)
-            if raw is not None:
-                break
-        if raw is None and callable(getattr(scope, "to_dict", None)):
-            try:
-                return _scope_capabilities(scope.to_dict())
-            except Exception:
-                raw = None
-    if raw is None:
-        return set(), True
-    if not isinstance(raw, (list, tuple, set, frozenset)):
-        return set(), True
-    values = {str(item).strip() for item in raw if str(item).strip()}
-    if any(item not in AGENT_CAPABILITY_CATALOG for item in values):
-        return set(), True
-    return values, True
 
 
 class AgentAuthorityResolver:
@@ -195,7 +192,10 @@ class AgentAuthorityResolver:
             item for item in ids if item in AGENT_CAPABILITY_CATALOG
         }
         try:
-            from ..llm.tool_policy import agent_capability_ids_for_tool
+            from ..llm.tool_policy import (
+                _AGENT_REVISION_TOOL_GROUPS,
+                agent_capability_ids_for_tool,
+            )
 
             for item in ids:
                 capabilities.update(
@@ -203,6 +203,21 @@ class AgentAuthorityResolver:
                     for capability in agent_capability_ids_for_tool(item)
                     if capability in AGENT_CAPABILITY_CATALOG
                 )
+                if item in AGENT_CAPABILITY_CATALOG:
+                    # A tool-group ID can share its name with a catalog ID that
+                    # its member tools are not authorized by (a feature module's tool
+                    # group whose tools run under ``external_action_propose``).  The
+                    # ID then only selects those tools, so the capabilities the
+                    # tools actually require must stay reachable; otherwise the
+                    # ceiling intersects to nothing and every call is denied.
+                    member_capabilities = {
+                        capability
+                        for member in _AGENT_REVISION_TOOL_GROUPS.get(item, ())
+                        for capability in agent_capability_ids_for_tool(member)
+                        if capability in AGENT_CAPABILITY_CATALOG
+                    }
+                    if item not in member_capabilities:
+                        capabilities.update(member_capabilities)
         except Exception:
             # Tool-policy loading is optional for read-only authority checks;
             # the stored capability ceiling remains authoritative.
@@ -270,6 +285,8 @@ class AgentAuthorityResolver:
         session: Any | None = None,
         agent_id: Any,
         revision_id: Any | None = None,
+        actor_user_id: Any | None = None,
+        permission_controls_snapshot: Any = True,
         project_id: Any | None = None,
         space_id: Any | None = None,
         persona_id: Any | None = None,
@@ -277,10 +294,10 @@ class AgentAuthorityResolver:
         tool_capabilities: Iterable[str] | None = None,
         harness_capabilities: Iterable[str] | None = None,
         tool_policy: Any | None = None,
-        harness_execution_scope: Any | None = None,
         external_action_approved: bool | None = None,
         external_action_policy: Any | None = None,
         _backend_execution_without_agent_tools: bool = False,
+        _owner_job: bool = False,
     ) -> AuthorityDecision:
         aid = _parse_uuid(agent_id)
         rid = _parse_uuid(revision_id)
@@ -308,18 +325,61 @@ class AgentAuthorityResolver:
         if owns_session:
             session = await self._session()
         try:
-            agent = await session.get(Agent, aid)
+            agent = await session.get(Agent, aid, populate_existing=True)
             if agent is None:
                 reasons.append("agent_not_found")
                 return AuthorityDecision(False, agent_id=str(aid), requested_capability=requested, deny_reasons=tuple(reasons))
             if str(agent.state or "") != "active":
                 reasons.append("agent_inactive")
+            actor_id = _parse_uuid(actor_user_id)
+            human = await session.get(User, actor_id, populate_existing=True) if actor_id else None
+            # An owner-delegated Job uses the owner's live rights independently
+            # of Chat revision preferences. Neither path crosses owner boundaries.
+            controls_off = ((_owner_job or (permission_controls_snapshot is False
+                and getattr(agent, "permission_controls_enabled", None) is False))
+                and str(agent.state or "") == "active" and actor_id is not None
+                and agent.created_by is not None and agent.created_by == actor_id
+                and human is not None and getattr(human, "is_active", None) is True)
+            # Permission controls may be disabled only in the creator's own
+            # scope. Space membership alone never grants this exception.
+            scoped_project = await session.get(Project, pid) if pid is not None else None
+            if pid is None and personaid is not None:
+                scoped_persona = None
+                # edition:personal begin sns
+                scoped_persona = await session.get(Persona, personaid)
+                # edition:personal end sns
+                inferred_id = getattr(scoped_persona, "project_id", None)
+                if inferred_id is not None:
+                    scoped_project = await session.get(Project, inferred_id)
+                    if scoped_project is None:
+                        controls_off = False
+            scoped_space_id = _parse_uuid(getattr(scoped_project, "space_id", None))
+            if controls_off:
+                controls_off = await owner_controls_scope_allowed(
+                    session, actor_id=actor_id, project=scoped_project,
+                    project_required=pid is not None, space_id=sid,
+                )
+            if controls_off and sid is None and scoped_space_id is not None:
+                sid = scoped_space_id
+
+            async def owner_project_access(project, capability):
+                if not controls_off or project is None or project.deleted_at is not None:
+                    return False
+                return (await ProjectRepository.has_permission(session, project.id, actor_id, "manage_settings")
+                    and await ProjectRepository.has_permission(session, project.id, actor_id,
+                        _required_project_permission(capability)))
             revision: AgentRevision | None
             if rid is not None:
                 revision = await session.get(AgentRevision, rid)
                 if revision is None or revision.agent_id != aid:
                     reasons.append("revision_not_bound")
                     revision = None
+                else:
+                    from .agent_revision_v2 import latest_restoration
+                    boundary = await latest_restoration(session, aid)
+                    if boundary and revision.version < boundary.version:
+                        reasons.append("revision_before_restoration")
+                        revision = None
             else:
                 revision = (await session.execute(select(AgentRevision).where(AgentRevision.agent_id == aid).order_by(AgentRevision.version.desc()))).scalars().first()
                 if revision is None:
@@ -330,17 +390,17 @@ class AgentAuthorityResolver:
             elif str(organization.autonomy_level or "disabled") == "disabled":
                 reasons.append("organization_runtime_disabled")
             if organization is not None and isinstance(getattr(organization, "policy_json", None), Mapping):
-                if requested and organization.policy_json.get("allow_agent_runtime") is False:
+                if (requested or controls_off) and organization.policy_json.get("allow_agent_runtime") is False:
                     reasons.append("organization_policy_denied")
                 if requested in {"external_action", "external_publish", "media_publish"} and organization.policy_json.get("allow_external_actions") is False:
                     reasons.append("organization_external_actions_denied")
             if requested == "external_action_propose":
-                if not (Features.virtual_company() and Features.autonomous_agent_runtime()):
-                    reasons.append("employee_runtime_disabled")
-                employee_policy = getattr(organization, "policy_json", None)
-                if not isinstance(employee_policy, Mapping) or employee_policy.get("allow_agent_runtime") is not True:
+                if not (Features.autonomous_agent_runtime()):
+                    reasons.append("agent_runtime_disabled")
+                agent_policy = getattr(organization, "policy_json", None)
+                if not isinstance(agent_policy, Mapping) or agent_policy.get("allow_agent_runtime") is not True:
                     reasons.append("organization_policy_denied")
-                if not isinstance(employee_policy, Mapping) or employee_policy.get("allow_external_actions") is not True:
+                if not isinstance(agent_policy, Mapping) or agent_policy.get("allow_external_actions") is not True:
                     reasons.append("organization_external_actions_denied")
             if revision is not None:
                 revision_caps = {
@@ -351,6 +411,9 @@ class AgentAuthorityResolver:
                 catalog_caps = self._revision_capabilities(revision)
                 effective = revision_caps & catalog_caps if revision_caps else set()
                 v2_tool_caps = self._revision_tool_capabilities(revision)
+                if controls_off and revision.agent_id == aid:
+                    effective = set(AGENT_CAPABILITY_CATALOG)
+                    v2_tool_caps = None
                 if v2_tool_caps is not None and not _backend_execution_without_agent_tools:
                     effective &= v2_tool_caps
                 org_policy = getattr(organization, "policy_json", None) if organization else None
@@ -362,7 +425,7 @@ class AgentAuthorityResolver:
                         for item in raw_org_caps
                     ):
                         reasons.append("organization_policy_invalid")
-                if org_caps is not None:
+                if org_caps is not None and not (controls_off and not Features.is_enterprise()):
                     effective &= org_caps
                 for scope_key, selected in (("spaces", sid), ("projects", pid), ("personas", personaid)):
                     allowed_scope = self._policy_scope_allows(org_policy, scope_key, selected)
@@ -390,8 +453,14 @@ class AgentAuthorityResolver:
                     sid = _parse_uuid(getattr(project, "space_id", None))
                 elif project is not None and sid != _parse_uuid(getattr(project, "space_id", None)):
                     reasons.append("space_project_mismatch")
-                grant = (await session.execute(select(AgentProjectGrant).where(AgentProjectGrant.agent_id == aid, AgentProjectGrant.project_id == pid, AgentProjectGrant.state == "active"))).scalars().first()
-                if grant is None or not _active_window(grant, now=datetime.utcnow()):
+                grant_query = select(AgentProjectGrant).where(
+                    AgentProjectGrant.agent_id == aid, AgentProjectGrant.project_id == pid,
+                    AgentProjectGrant.state == "active")
+                project_grants = (await session.execute(grant_query)).scalars().all()
+                grant = next((item for item in project_grants if item.state == "active"), None)
+                if await owner_project_access(project, requested):
+                    pass
+                elif grant is None or not _active_window(grant, now=datetime.utcnow()):
                     reasons.append("project_grant_missing")
                 else:
                     permission = _required_project_permission(requested)
@@ -401,22 +470,18 @@ class AgentAuthorityResolver:
                     if requested_catalog_capability and requested_catalog_capability not in effective:
                         reasons.append("capability_ceiling_denied")
             if sid is not None:
-                assignments = (
-                    await session.execute(
-                        select(AgentSpaceAssignment).where(
-                            AgentSpaceAssignment.agent_id == aid,
-                            AgentSpaceAssignment.space_id == sid,
-                            AgentSpaceAssignment.state == "active",
-                        )
-                    )
-                ).scalars().all()
+                assignment_query = select(AgentSpaceAssignment).where(
+                    AgentSpaceAssignment.agent_id == aid, AgentSpaceAssignment.space_id == sid,
+                    AgentSpaceAssignment.state == "active")
+                assignments = (await session.execute(assignment_query)).scalars().all()
                 active_assignments = [
                     assignment
                     for assignment in assignments
                     if _active_window(assignment, now=datetime.utcnow())
                 ]
                 if not active_assignments:
-                    reasons.append("space_assignment_missing")
+                    if not controls_off:
+                        reasons.append("space_assignment_missing")
                 else:
                     for assignment in active_assignments:
                         ceiling = self._policy_capabilities(
@@ -484,7 +549,10 @@ class AgentAuthorityResolver:
                 if profile_permission is False:
                     reasons.append("company_permission_ceiling_denied")
             if personaid is not None:
+                persona = None
+                # edition:personal begin sns
                 persona = await session.get(Persona, personaid)
+                # edition:personal end sns
                 if persona is None:
                     reasons.append("persona_not_found")
                 elif str(getattr(persona, "state", "")) in {"archived", "retired"}:
@@ -500,6 +568,8 @@ class AgentAuthorityResolver:
                     elif pid is None:
                         pid = persona_project_id
                         project = await session.get(Project, persona_project_id)
+                        if project is None or getattr(project, "deleted_at", None) is not None:
+                            reasons.append("project_not_found")
                         if sid is not None and project is not None and sid != _parse_uuid(getattr(project, "space_id", None)):
                             reasons.append("space_project_mismatch")
                         grant = (
@@ -513,7 +583,9 @@ class AgentAuthorityResolver:
                             if project is not None and persona_project_id is not None
                             else None
                         )
-                        if grant is None or not _active_window(grant, now=datetime.utcnow()):
+                        if await owner_project_access(project, requested):
+                            pass
+                        elif grant is None or not _active_window(grant, now=datetime.utcnow()):
                             reasons.append("project_grant_missing")
                         else:
                             permission = _required_project_permission(requested)
@@ -539,7 +611,8 @@ class AgentAuthorityResolver:
                                     if _active_window(item, now=datetime.utcnow())
                                 ]
                                 if not inferred_space_assignments:
-                                    reasons.append("space_assignment_missing")
+                                    if not controls_off:
+                                        reasons.append("space_assignment_missing")
                                 else:
                                     for inferred_space_assignment in inferred_space_assignments:
                                         inferred_ceiling = self._policy_capabilities(
@@ -634,12 +707,6 @@ class AgentAuthorityResolver:
                         "capabilities",
                         getattr(tool_policy, "allowed_capabilities", None),
                     )
-            if harness_capabilities is None and harness_execution_scope is not None:
-                harness_capabilities, scope_present = _scope_capabilities(
-                    harness_execution_scope
-                )
-                if scope_present and harness_capabilities == set():
-                    reasons.append("invalid_harness_scope")
             if external_action_approved is None and external_action_policy is not None:
                 if isinstance(external_action_policy, Mapping):
                     external_action_approved = external_action_policy.get("approved")
@@ -659,6 +726,7 @@ class AgentAuthorityResolver:
                 effective &= raw_harness & set(AGENT_CAPABILITY_CATALOG)
             if external_action_approved is False or (
                 requested in {"external_action", "external_publish", "media_publish"}
+                and not (_owner_job and controls_off)
                 and external_action_approved is not True
             ):
                 reasons.append("external_action_approval_required")
@@ -688,9 +756,16 @@ class AgentAuthorityResolver:
                 if catalog_entry.get("access") == "write" and not Features.autonomous_agent_runtime():
                     reasons.append("autonomous_runtime_disabled")
                 family = str(catalog_entry.get("family") or "")
-                if family in {"project", "docs"} and pid is None:
+                # A verified owner's personal Docs and Inbox have no Project.
+                # The resource service rechecks ACLs on each concrete target.
+                if family in {"project", "docs"} and pid is None and not controls_off:
                     reasons.append("project_scope_required")
-                if family in {"media", "spotify"} and personaid is None:
+                if family in {
+                    "media",
+                    # edition:personal begin media
+                    "spotify",
+                    # edition:personal end media
+                } and personaid is None:
                     reasons.append("persona_scope_required")
             if requested in {"external_action", "external_publish", "media_publish"} and pid is None and personaid is None:
                 reasons.append("external_scope_required")
@@ -705,10 +780,196 @@ class AgentAuthorityResolver:
                 requested_capability=requested,
                 capabilities=frozenset(effective),
                 deny_reasons=tuple(dict.fromkeys(reasons)),
+                permission_controls_enabled=not (controls_off and revision is not None and
+                    (pid is None or await owner_project_access(await session.get(Project, pid), requested))),
             )
         finally:
             if owns_session:
                 await session.close()
+
+
+@dataclass(frozen=True)
+class ExecutionAuthority:
+    """The effective authority one Agent revision executes with.
+
+    Chat and Job derive what they expose and what the guard allows from this
+    single value, so a permission-controls-OFF Agent has the same technical
+    ceiling in both. ``capabilities`` is the ceiling used by the guard and by
+    tool exposure; ``tool_ids`` is the revision tool-id projection (``None``
+    when controls are OFF: tools are not narrowed by id, as in Chat);
+    ``exposure_tool_ids`` records the role preference. ``job_tool_ids`` gives the callable families.
+    """
+
+    permission_controls_enabled: bool
+    capabilities: frozenset[str]
+    tool_ids: tuple[str, ...] | None
+    exposure_tool_ids: tuple[str, ...]
+    delegate_policy: Mapping[str, Any] | None
+    allowed_subagent_ids: tuple[str, ...]
+    owner_delegated: bool = False
+
+
+def _revision_ceiling(revision: Any) -> frozenset[str]:
+    """The revision ceiling normalized like ``AgentExecutionBindingSnapshot``."""
+    raw = getattr(revision, "capability_ceiling_json", None)
+    if not isinstance(raw, (list, tuple, set, frozenset)):
+        return frozenset()
+    return frozenset(token for item in list(raw)[:128] if (token := str(item or "").strip()))
+
+
+def _controls_off_exposure(capabilities: Iterable[str], revision_ids: Iterable[str] | None) -> tuple[str, ...]:
+    """Return the preferred tools of a role, independent of the Job's callable tools."""
+    from ..llm.tool_policy import _AGENT_REVISION_TOOL_GROUPS, _AGENT_TOOL_CAPABILITY_FAMILIES
+
+    allowed = set(capabilities)
+    return tuple(dict.fromkeys(
+        item for item in (revision_ids or ())
+        if (item in allowed if item in _AGENT_TOOL_CAPABILITY_FAMILIES
+            else item not in AGENT_CAPABILITY_CATALOG or item in _AGENT_REVISION_TOOL_GROUPS)
+    ))
+
+
+async def resolve_execution_authority(
+    session: Any, *, agent: Any, revision: Any, actor_user_id: Any, project_id: Any,
+    permission_controls_snapshot: Any, config: Any = None, _owner_job: bool = False,
+) -> ExecutionAuthority:
+    """Resolve the one effective authority shared by Chat turns and Job Attempts.
+
+    Controls OFF is accepted only when the resolver verifies the creator's own
+    live scope (owner, Project ACL, organization and Space ceilings); any
+    other result keeps the revision's own ceiling and tool ids.
+    """
+    from .agent_revision_v2 import revision_delegate_policy
+
+    revision_ids = revision_tool_ids(revision)
+    if _owner_job or permission_controls_snapshot is False:
+        decision = await AgentAuthorityResolver(config=config).resolve(
+            session=session, agent_id=getattr(agent, "id", None), revision_id=getattr(revision, "id", None),
+            actor_user_id=actor_user_id, permission_controls_snapshot=permission_controls_snapshot, project_id=project_id,
+            _owner_job=_owner_job,
+        )
+        if decision.allowed and decision.permission_controls_enabled is False:
+            capabilities = frozenset(decision.capabilities)
+            return ExecutionAuthority(
+                permission_controls_enabled=False, capabilities=capabilities, tool_ids=None,
+                exposure_tool_ids=_controls_off_exposure(capabilities, revision_ids),
+                owner_delegated=_owner_job,
+                delegate_policy=None, allowed_subagent_ids=(),
+            )
+    return ExecutionAuthority(
+        permission_controls_enabled=True, capabilities=_revision_ceiling(revision),
+        tool_ids=tuple(revision_ids) if revision_ids is not None else None,
+        exposure_tool_ids=tuple(revision_ids or ()),
+        delegate_policy=revision_delegate_policy(revision), allowed_subagent_ids=(),
+    )
+
+
+async def resolve_job_authority(
+    session: Any, *, agent: Any, revision: Any, actor_user_id: Any, project_id: Any,
+    config: Any = None,
+) -> ExecutionAuthority:
+    """Resolve a server-verified owner delegation, independently of the Chat snapshot."""
+    return await resolve_execution_authority(
+        session, agent=agent, revision=revision, actor_user_id=actor_user_id, project_id=project_id,
+        config=config, permission_controls_snapshot=None, _owner_job=True,
+    )
+
+
+# These registered tools have no Chat revision family. Resolve them only
+# for delegated Jobs and only when installed by the runtime registry.
+JOB_COMMAND_GROUPS = {"job_command_execute": frozenset({"write_command_input"})}
+JOB_WORKSPACE_GROUPS = {
+    "job_workspace_read": frozenset({"get_workspace_file_info", "list_workspace_tree"}),
+    "job_workspace_write": frozenset({
+        "create_workspace_directory", "upload_workspace_file", "delete_workspace_item",
+        "move_workspace_item", "copy_workspace_item", "append_to_file", "insert_to_file", "undo_edit",
+    }),
+}
+
+
+def job_tool_ids(authority: ExecutionAuthority) -> tuple[str, ...]:
+    """Expose all available families for a verified controls-off owner.
+
+    Revision preferences and planner declarations are not grants. The
+    registry, live call guard and actual workspace still apply per call.
+    """
+    from ..llm.tool_policy import _AGENT_TOOL_CAPABILITY_FAMILIES
+
+    if authority.permission_controls_enabled is not False:
+        return authority.exposure_tool_ids
+    families = (key for key in _AGENT_TOOL_CAPABILITY_FAMILIES if key in authority.capabilities)
+    preferred = authority.exposure_tool_ids
+    extra = ()
+    if getattr(authority, "owner_delegated", False):
+        preferred = tuple(tool for tool in preferred if not tool.startswith("deny:"))
+        extra = tuple(group for group in (*JOB_WORKSPACE_GROUPS, *JOB_COMMAND_GROUPS)
+                      if group.removeprefix("job_") in authority.capabilities)
+    return tuple(dict.fromkeys((*preferred, *families, *extra)))
+
+
+def authority_grants(authority: ExecutionAuthority, capability: str, *, shown_only: bool = False) -> bool:
+    """The one judgement of whether an authority really provides ``capability``.
+
+    The capability must be in the ceiling. With controls OFF that is enough
+    (the Attempt receives all permitted families via ``job_tool_ids``).
+    With controls ON, or with ``shown_only`` (does the Agent's own role show
+    it?), a capability with a tool family also needs at least one of its
+    tools exposed by ``exposure_tool_ids``.
+    """
+    from ..llm.tool_policy import _AGENT_TOOL_CAPABILITY_FAMILIES
+
+    if capability not in authority.capabilities:
+        return False
+    if not shown_only and authority.permission_controls_enabled is False:
+        return True
+    family = _AGENT_TOOL_CAPABILITY_FAMILIES.get(capability)
+    if not family:
+        return True
+    from ..jobs.executors.tool_bridge import exposed_tool_names
+
+    return bool(set(family) & set(exposed_tool_names(authority.exposure_tool_ids)))
+
+
+async def capability_available(
+    session: Any, *, agent: Any, revision: Any, actor_user_id: Any, project_id: Any,
+    permission_controls_snapshot: Any, capability: str, config: Any = None,
+) -> bool:
+    """Whether the effective authority permits using this capability."""
+    authority = await resolve_execution_authority(
+        session, agent=agent, revision=revision, actor_user_id=actor_user_id, project_id=project_id,
+        permission_controls_snapshot=permission_controls_snapshot, config=config,
+    )
+    return authority_grants(authority, capability)
+
+
+async def graph_individual_controls_off(session: Any, *, agent_id: Any, revision_id: Any,
+                                        actor_user_id: Any, project_id: Any,
+                                        permission_controls_snapshot: Any = True,
+                                        config: Any = None) -> bool:
+    """Recheck a graph actor's live owner and project boundaries before relaxing its policy."""
+    decision = await AgentAuthorityResolver(config=config).resolve(
+        session=session, agent_id=agent_id, revision_id=revision_id,
+        actor_user_id=actor_user_id, project_id=project_id,
+        permission_controls_snapshot=permission_controls_snapshot,
+        required_capability="workspace_read",
+    )
+    return decision.allowed and getattr(decision, "permission_controls_enabled", True) is False
+
+
+def run_permission_controls_snapshot(run: Any) -> bool:
+    """Return OFF only from an intact persisted manifest; all unknowns stay ON."""
+    manifest = getattr(run, "resolved_execution_manifest", None)
+    if not isinstance(manifest, dict) or manifest.get("permission_controls_enabled") is not False:
+        return True
+    for key in ("agent_id", "agent_revision_id"):
+        value = getattr(run, key, None)
+        if not value or str(manifest.get(key) or "") != str(value):
+            return True
+    try:
+        encoded = json.dumps(manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError):
+        return True
+    return hashlib.sha256(encoded).hexdigest() != getattr(run, "execution_manifest_hash", None)
 
 
 async def resolve_agent_authority(*args: Any, **kwargs: Any) -> AuthorityDecision:
@@ -729,6 +990,11 @@ AgentAuthorityResolver.resolve_effective = AgentAuthorityResolver.resolve  # typ
 __all__ = [
     "AuthorityDecision",
     "AgentAuthorityResolver",
+    "ExecutionAuthority",
+    "resolve_execution_authority",
+    "capability_available",
+    "authority_grants",
+    "job_tool_ids",
     "resolve_agent_authority",
     "resolve_effective_agent_authority",
     "resolve_effective_authority",

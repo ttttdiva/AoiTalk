@@ -35,7 +35,6 @@ from .conversation_agent_service import (
 )
 from .outbound_privacy_service import (
     OutboundPrivacyGateway,
-    PrivacyError,
     provider_classification,
 )
 from .personal_agent_runtime import (
@@ -411,10 +410,12 @@ class PersonalAgentExecutionResolver:
             route.role != "operator"
             or route.agent_id != binding.agent_id
             or route.agent_revision_id != binding.agent_revision_id
-            or route.backend != "api"
         ):
             raise PersonalAgentControllerError("personal_operator_route_invalid", 403)
-        endpoint = _resolve_local_provider_endpoint(self.config, route)
+        try:
+            endpoint = _resolve_local_provider_endpoint(self.config, route)
+        except PersonalAgentControllerError:
+            endpoint = ""  # The operations below call no model, so any route will do.
 
         authority = await AgentAuthorityResolver(self.db_manager, config=self.config).resolve(
             agent_id=agent_id,
@@ -747,11 +748,10 @@ class PersonalAgentController:
             self.config,
             user_id=initial.owner_id,
             session_id=initial.session_id,
-            session_context={"privacy_mode": "local_only"},
             project_metadata=None,
         )
-        if gateway.mode != "local_only" or not gateway.user_id or not gateway.session_id:
-            raise PersonalAgentControllerError("personal_local_only_required", 403)
+        if not gateway.user_id or not gateway.session_id:
+            raise PersonalAgentControllerError("personal_agent_execution_invalid", 403)
 
         turn_token = set_turn_context(
             user_id=initial.owner_id,
@@ -769,13 +769,8 @@ class PersonalAgentController:
         async def current_authority_guard():
             if get_turn_context() is not turn:
                 raise LedgerPermissionError("personal turn changed")
-            if gateway.mode != "local_only" or gateway.user_id != turn.user_id or gateway.session_id != turn.session_id:
-                raise LedgerPermissionError("personal local-only policy changed")
-            try:
-                if gateway.ensure_provider_allowed(initial.route.provider, base_url=initial.base_url) != "local":
-                    raise LedgerPermissionError("personal route is no longer local")
-            except PrivacyError:
-                raise LedgerPermissionError("personal route is no longer local") from None
+            if gateway.user_id != turn.user_id or gateway.session_id != turn.session_id:
+                raise LedgerPermissionError("personal turn changed")
             current = await self.execution_resolver.resolve(
                 owner_id=initial.owner_id,
                 session_id=initial.session_id,

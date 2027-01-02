@@ -43,6 +43,7 @@ import {
   bootstrapPrimaryIdentity,
   getRequestAuthHeaders,
 } from "../../lib/auth-headers";
+import { releaseServerPowerHold } from "../../lib/server-power/hold";
 import { CredentialTargetError } from "../../lib/credential-target";
 import { useNetworkStore } from "../../stores/network";
 
@@ -378,6 +379,8 @@ export default function LoginScreen() {
     setError("");
 
     try {
+      // ログインは明示的な利用なので、このアプリで停止した後でも接続を再開する。
+      await releaseServerPowerHold();
       validateLoginEndpoint(normalizedApiUrl);
       const effectiveApiUrl = await getEffectiveLoginApiUrl(normalizedApiUrl, {
         mode: routeMode,
@@ -429,6 +432,7 @@ export default function LoginScreen() {
     setIdentityChecking(true);
     setError("");
     try {
+      await releaseServerPowerHold();
       const primary = apiUrl.trim() ? requireConfiguredApiUrl(apiUrl) : "";
       const portalRoot = normalizePortalUrl(portalUrl);
       const portalTarget = `${portalRoot.replace(/\/+$/, "")}${DEFAULT_GATEWAY_SERVICE_PATH}`;
@@ -589,6 +593,14 @@ export default function LoginScreen() {
                 アプリを開く
               </Button>
             ) : null}
+            <Button
+              mode="text"
+              icon="power"
+              onPress={() => router.push("/(tabs)/settings/server-power" as never)}
+              disabled={guestLoading || loading || routingSaving}
+            >
+              PCサーバーの起動・停止
+            </Button>
           </Surface>
 
           <Surface style={styles.routingPanel} elevation={0}>

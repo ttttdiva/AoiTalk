@@ -7,41 +7,36 @@
 from sqlalchemy.orm import configure_mappers
 
 from .base import Base
+# edition:personal begin integrations
+from .contact_media import ContactMediaAsset, ContactMediaShare
+# edition:personal end integrations
+from .docs_album import DocsAlbumAsset, DocsAlbumCover, DocsAlbumImport, DocsAlbumItem
+# edition:personal begin personal
 from .personal_draft import PersonalDraftEvent
+# edition:personal end personal
+# edition:personal begin personal
 from .personal_reminder import PersonalReminderEvent
+# edition:personal end personal
+# edition:personal begin personal
 from .personal_finance_receipt import PersonalFinanceReceiptCandidate
+# edition:personal end personal
 from .task_api_receipts import TaskApiOperationReceipt
-from .dots_dialogue import (
-    DotsDialogueBinding,
-    DotsDialogueSubscription,
-    DotsDialogueRequest,
-    DotsDialogueOutbox,
-    DotsDialogueOperationReceipt,
-)
 from .auth_handoff import (
     AuthHandoffClientTransaction,
     AuthHandoffRateLimit,
     AuthHandoffTransaction,
 )
-from .agent_team_graph import AgentTeamGraph, AgentTeamGraphRevision
-from .agent_delegation import AgentDelegation, AgentDelegationArtifact, AgentDelegationBudgetReservation
 from .daily_capture import DocsDailyCapture
 from .agent_automation import (
-    AgentAutomationRule, AgentAutomationRuleRevision, AgentAutomationRuleAction,
     AgentAutomationEvent, AgentActionPolicy, AgentActionPolicyRevision,
-    AgentAutomationDiscoveryCursor, AgentAutomationRuleDiscoveryCursor,
-    AGENT_AUTOMATION_RULE_STATES, AGENT_AUTOMATION_CONDITION_MODES,
     AGENT_AUTOMATION_EVENT_ACTOR_KINDS, AGENT_ACTION_POLICY_STATES,
-    AGENT_ACTION_POLICY_AUTHORIZATION_MODES, AGENT_ACTION_POLICY_FALLBACK_BEHAVIORS,
 )
-from .integration_credentials import (
-    IntegrationCredential, IntegrationCredentialAuditEvent,
-    INTEGRATION_CREDENTIAL_STATUSES, INTEGRATION_CREDENTIAL_AUDIT_EVENTS,
-)
+# edition:personal begin voice
 from .telephony import (
     TelephonyRoute, TelephonyCall, TELEPHONY_ROUTE_STATES,
     TELEPHONY_CALL_STATES, TELEPHONY_FALLBACK_MODES,
 )
+# edition:personal end voice
 from .conversations import (
     ConversationSession,
     AgentExecutionBinding,
@@ -52,15 +47,17 @@ from .conversations import (
     public_session_context,
     _session_iso,
 )
+# edition:personal begin media
 from .generated_media import GeneratedMedia
+# edition:personal end media
 from .audit import ContentDeletionEvent
 from .agent_runs import (
     AgentRun,
-    AgentRunEdge,
     AgentRunEvent,
     AgentRunToolCall,
-    ConversationDispatchOutbox,
 )
+from .chats import ChatAsk, ChatDecision, ChatDelivery, ChatInput, ChatMade, ChatMember, ChatTurn, DayEffect, DayEntry, LibrarianReadMessage
+from .kanban import CardSkill, KanbanCard
 from .agent_work import (
     AGENT_WORK_ACTOR_KINDS,
     AGENT_WORK_ITEM_STATES,
@@ -90,16 +87,17 @@ from .agent_identity import (
 )
 from .skill_learning import (
     SkillProposal,
-    SkillProposalHistory,
-    SkillUsageReceipt,
+    SkillSuggestionCandidate,
+    SkillSuggestionState,
 )
-from .skill_execution import SkillExecution
 from .users import (
     User,
     ExternalIdentityBinding,
     ScopedMemoryPrincipal,
     LongLivedApiToken,
+    # edition:personal begin sns
     UserXCookieCredential,
+    # edition:personal end sns
     WebUILoginLog,
     AppConfigSetting,
     FileExplorerBookmark,
@@ -109,11 +107,8 @@ from .users import (
     WebexSpaceSelection,
     Feedback,
 )
+from .automation_platform import AutomationDefinition, AutomationRun as PlatformAutomationRun
 from .automation import HeartbeatRunState
-from .media_operations_automation import (
-    AUTOMATION_EXECUTION_MODE_VALUES, AUTOMATION_RUN_STATE_VALUES, AUTOMATION_NOVELTY_POLICY_VALUES,
-    AutomationProgram, AutomationProgramRevision, AutomationRun,
-)
 from .heartbeat_history import (
     HEARTBEAT_HISTORY_STATUSES,
     HeartbeatHistoryEntry,
@@ -121,10 +116,12 @@ from .heartbeat_history import (
     HeartbeatRunRecord,
 )
 from .enterprise import EnterpriseBootstrapState
+# edition:personal begin media
 from .spotify import (
     SpotifyActivityLog,
     SpotifySessionSummary,
 )
+# edition:personal end media
 from .projects import (
     Space,
     Project,
@@ -136,6 +133,7 @@ from .projects import (
     ScopedMemoryJob,
     DreamingMemoryState,
     DreamingMemoryRun,
+    MemoryMaintenanceRun,
     ProjectMember,
     ProjectQaEntry,
     ProjectJoinRequest,
@@ -158,25 +156,10 @@ from .knowledge_capture import (
     validate_question_transition,
 )
 from .meeting_processing import MeetingProcessingJob
-from .agent_dialogue import (
-    AGENT_PRIVATE_ROOT_PURPOSES,
-    AGENT_PRIVATE_ROOT_STATES,
-    AGENT_DIALOGUE_STATES,
-    AGENT_DIALOGUE_DELIVERY_KINDS,
-    AGENT_DIALOGUE_DELIVERY_STATES,
-    AGENT_DIALOGUE_INPUT_KINDS,
-    AGENT_DIALOGUE_INPUT_STATES,
-    AgentPrivateRoot,
-    AgentDialogue,
-    AgentDialogueBudgetRoot,
-    AgentDialogueReservation,
-    AgentDialogueUsage,
-    AgentDialogueDelivery,
-    AgentDialogueInput,
-)
 from .workspace_files import (
     WorkspaceFileEntry, WorkspaceFileRootObservation, WORKSPACE_FILE_SCOPES, WORKSPACE_FILE_STATUSES,
 )
+# edition:personal begin personal
 from .personal_ledger import (
     PERSONAL_LEDGER_ACTOR_KINDS,
     PERSONAL_LEDGER_ENTRY_TYPES,
@@ -184,17 +167,25 @@ from .personal_ledger import (
     PERSONAL_LEDGER_USER_ONLY_ENTRY_TYPES,
     PersonalLedgerEntry,
 )
+# edition:personal end personal
+# edition:personal begin personal
 from .personal_career import (
     PersonalCareerProfileConfirmation,
     PersonalCareerProfileVersion,
     PersonalCareerSource,
     PersonalCareerSourceSelection,
 )
+# edition:personal end personal
+# edition:personal begin personal
 from .personal_finance import (
     PersonalFinanceDataset,
     PersonalFinanceDatasetMember,
     PersonalFinanceEntry,
+    PersonalFinanceImportBatch,
+    PersonalFinanceImportDecision,
+    PersonalFinanceImportRow,
 )
+# edition:personal end personal
 from .records import (
     RecordTable,
     RecordField,
@@ -228,6 +219,7 @@ from .notifications import (
     ProjectNotificationSetting,
     NotificationDelivery,
     WebPushSubscription,
+    ConversationNotificationMute,
 )
 from .docs_agent import (
     DocsAuthorityState, DocsLibraryRevision, DocsIndexQueue, DocsReadLease,
@@ -237,6 +229,7 @@ from .docs_agent import (
 from .knowledge import (
     ClipIngestReceipt,
     DocsClipIngestJob,
+    DocsClipIngestKey,
     DocsCandidate,
     KnowledgeAiSuggestion,
     KnowledgeAttachment,
@@ -267,13 +260,20 @@ from .knowledge import (
 from .remote import (
     RemoteServerProfile,
 )
+# edition:personal begin free-team
 from .free_team import (
+    CreditAllowancePool,
+    CreditAllowanceReservation,
     FreeTeamCandidateModel,
     FreeTeamCredentialProfile,
+    FreeTeamGeminiCreditEvidence,
     FreeTeamQuotaPool,
     FreeTeamReservation,
 )
+# edition:personal end free-team
+# edition:personal begin voice
 from .yomi import YomiDictionaryEntry, YomiDictionarySync, YomiUnresolvedCandidate
+# edition:personal end voice
 from .apps import (
     App,
     AppArtifact,
@@ -324,7 +324,11 @@ from .operations import (
     ActionReceipt,
     OperationEvent,
     TimelineEvent,
+    # edition:personal begin crowdworks
+    CrowdWorksScanItem,
+    # edition:personal end crowdworks
 )
+# edition:personal begin sns
 from .media_operations import (
     MEDIA_PLATFORM_VALUES,
     MediaPlatform,
@@ -340,8 +344,6 @@ from .media_operations_setup import (
     DraftFactState,
     PlatformCapabilityStatus,
     PlatformCredentialStatus,
-    PersonaBulkDraft,
-    PersonaBulkDraftSlot,
     PlatformAccount,
     PlatformAccountRevision,
 )
@@ -419,43 +421,7 @@ from .media_operations_content import (
     QAAssessment,
     RightsAssessment,
 )
-from .media_operations_metrics import (
-    MetricSnapshotSource,
-    METRIC_SNAPSHOT_SOURCE_VALUES,
-    MetricCompleteness,
-    METRIC_COMPLETENESS_VALUES,
-    MetricIngestionStatus,
-    METRIC_INGESTION_STATUS_VALUES,
-    ExperimentStatus,
-    EXPERIMENT_STATUS_VALUES,
-    ExperimentResultStatus,
-    EXPERIMENT_RESULT_STATUS_VALUES,
-    ExperimentAnalysisDesign,
-    EXPERIMENT_ANALYSIS_DESIGN_VALUES,
-    DEFAULT_EXPERIMENT_ANALYSIS_METHOD,
-    DEFAULT_EXPERIMENT_ANALYSIS_VERSION,
-    RevenueEventType,
-    REVENUE_EVENT_TYPE_VALUES,
-    MetricSnapshot,
-    MetricsSnapshot,
-    MetricIngestionRunStatus,
-    METRIC_INGESTION_RUN_STATUS_VALUES,
-    MediaMetricIngestionRun,
-    Experiment,
-    ExperimentResult,
-    ExperimentResultMetricInput,
-    ExperimentResultInput,
-    ExperimentMetricInput,
-    MetricSnapshotInput,
-    RevenueEvent,
-    RevenueCostRecord,
-)
-from .media_operations_costs import MediaCostEntry, MediaCostAllocation
-from .media_operations_learning import (
-    LearningProposalStatus,
-    LEARNING_PROPOSAL_STATUS_VALUES,
-    LearningProposal,
-)
+# edition:personal end sns
 from .verification import (
     VERIFICATION_ARTIFACT_CLEANUP_STATUSES,
     VERIFICATION_CLEANUP_ITEM_STATUSES,
@@ -479,12 +445,19 @@ except (ImportError, AttributeError):
     # will finish defining Character immediately after this package returns;
     # avoid publishing a misleading ``Character = None`` sentinel.
     pass
+from .app_repositories import AppRepository, AppRepositoryParent
+from .app_external_work import AppExternalWork
 configure_mappers()
 
 
 def __getattr__(name):
     """Lazily expose ECC Character after an import-order cycle."""
 
+    if name in {"AgentJob", "AgentJobArtifact", "AgentJobDelivery", "AgentJobEvent", "AgentMemory", "TaskJobLink", "AgentJobDocsNode", "ModelPriorityRule"}:
+        from src.jobs import models as job_models
+        value = getattr(job_models, name)
+        globals()[name] = value
+        return value
     if name == "Character":
         from ...models.ecc_models import Character as _Character
 
@@ -493,27 +466,20 @@ def __getattr__(name):
     raise AttributeError(name)
 
 __all__ = [
-    "AgentDelegation",
-    "AgentDelegationArtifact",
-    "AgentDelegationBudgetReservation",
+    "AutomationDefinition", "PlatformAutomationRun",
+    "AgentJob", "AgentJobArtifact", "AgentJobDelivery", "AgentJobEvent", "AgentMemory", "TaskJobLink", "AgentJobDocsNode", "ModelPriorityRule",
     "DocsAuthorityState", "DocsLibraryRevision", "DocsIndexQueue", "DocsReadLease",
     "DocsEditReadSession",
     "DocsMutationReceipt", "DocsCoverageRun",
-    "AgentAutomationRule", "AgentAutomationRuleRevision", "AgentAutomationRuleAction",
     "AgentAutomationEvent", "AgentActionPolicy", "AgentActionPolicyRevision",
-    "AgentAutomationDiscoveryCursor", "AgentAutomationRuleDiscoveryCursor",
-    "IntegrationCredential", "IntegrationCredentialAuditEvent", "TelephonyRoute", "TelephonyCall",
-    "AGENT_AUTOMATION_RULE_STATES", "AGENT_AUTOMATION_CONDITION_MODES",
+    "TelephonyRoute", "TelephonyCall",
     "AGENT_AUTOMATION_EVENT_ACTOR_KINDS", "AGENT_ACTION_POLICY_STATES",
-    "AGENT_ACTION_POLICY_AUTHORIZATION_MODES", "AGENT_ACTION_POLICY_FALLBACK_BEHAVIORS",
-    "INTEGRATION_CREDENTIAL_STATUSES", "INTEGRATION_CREDENTIAL_AUDIT_EVENTS",
+
     "TELEPHONY_ROUTE_STATES", "TELEPHONY_CALL_STATES", "TELEPHONY_FALLBACK_MODES",
     "Organization",
     "OrganizationSettings",
     "Agent",
     "AgentRevision",
-    "AgentTeamGraph",
-    "AgentTeamGraphRevision",
     "AgentOrganizationProfile",
     "AgentSpaceAssignment",
     "AgentProjectGrant",
@@ -528,10 +494,20 @@ __all__ = [
     "AUTONOMY_LEVELS",
     "EMPLOYMENT_STATES",
     "AgentRun",
-    "AgentRunEdge",
+    "CardSkill",
+    "ChatAsk",
+    "ChatDecision",
+    "ChatDelivery",
+    "ChatInput",
+    "ChatMade",
+    "ChatMember",
+    "ChatTurn",
+    "DayEffect",
+    "DayEntry",
+    "LibrarianReadMessage",
+    "KanbanCard",
     "AgentRunEvent",
     "AgentRunToolCall",
-    "ConversationDispatchOutbox",
     "AgentWorkItem",
     "AgentWorkEvent",
     "AGENT_WORK_STATES",
@@ -539,9 +515,8 @@ __all__ = [
     "AGENT_WORK_OUTCOME_CLASSES",
     "AGENT_WORK_ACTOR_KINDS",
     "SkillProposal",
-    "SkillProposalHistory",
-    "SkillUsageReceipt",
-    "SkillExecution",
+    "SkillSuggestionCandidate",
+    "SkillSuggestionState",
     "AppConfigSetting",
     "Base",
     "AuthHandoffClientTransaction",
@@ -551,10 +526,13 @@ __all__ = [
     "ContextMemoryAudit",
     "DreamingMemoryState",
     "DreamingMemoryRun",
+    "MemoryMaintenanceRun",
     "ConversationArchive",
     "ConversationHistory",
     "ConversationMessage",
+    # edition:personal begin media
     "GeneratedMedia",
+    # edition:personal end media
     "ContentDeletionEvent",
     "ConversationParticipant",
     "ConversationSession",
@@ -564,18 +542,21 @@ __all__ = [
     "EnterpriseBootstrapState",
     "FileExplorerBookmark",
     "FileExplorerLauncher",
+    # edition:personal begin free-team
+    "CreditAllowancePool",
+    "CreditAllowanceReservation",
+    # edition:personal end free-team
+    # edition:personal begin free-team
     "FreeTeamCandidateModel",
     "FreeTeamCredentialProfile",
     "FreeTeamQuotaPool",
     "FreeTeamReservation",
+    # edition:personal end free-team
     "GoogleCalendarConnection",
     "HeartbeatRunState",
-    "AUTOMATION_EXECUTION_MODE_VALUES",
-    "AUTOMATION_RUN_STATE_VALUES",
-    "AUTOMATION_NOVELTY_POLICY_VALUES",
-    "AutomationProgram",
-    "AutomationProgramRevision",
-    "AutomationRun",
+    
+    
+    
     "HeartbeatRunHistory",
     "HeartbeatRunRecord",
     "HeartbeatHistoryEntry",
@@ -583,6 +564,7 @@ __all__ = [
     "KnowledgeAnnotation",
     "ClipIngestReceipt",
     "DocsClipIngestJob",
+    "DocsClipIngestKey",
     "DocsDailyCapture",
     "DocsCandidate",
     "KnowledgeAiSuggestion",
@@ -608,6 +590,10 @@ __all__ = [
     "KnowledgeSupertag",
     "KnowledgeSupertagField",
     "DocsLibrary",
+    "DocsAlbumAsset",
+    "DocsAlbumCover",
+    "DocsAlbumImport",
+    "DocsAlbumItem",
     "KnowledgeWorkspace",
     "LocalTask",
     "LongLivedApiToken",
@@ -633,20 +619,6 @@ __all__ = [
     "validate_candidate_transition",
     "validate_question_transition",
     "MeetingProcessingJob",
-    "AGENT_PRIVATE_ROOT_PURPOSES",
-    "AGENT_PRIVATE_ROOT_STATES",
-    "AGENT_DIALOGUE_STATES",
-    "AGENT_DIALOGUE_DELIVERY_KINDS",
-    "AGENT_DIALOGUE_DELIVERY_STATES",
-    "AGENT_DIALOGUE_INPUT_KINDS",
-    "AGENT_DIALOGUE_INPUT_STATES",
-    "AgentPrivateRoot",
-    "AgentDialogue",
-    "AgentDialogueBudgetRoot",
-    "AgentDialogueReservation",
-    "AgentDialogueUsage",
-    "AgentDialogueDelivery",
-    "AgentDialogueInput",
     "WorkspaceFileEntry",
     "WorkspaceFileRootObservation",
     "WORKSPACE_FILE_SCOPES",
@@ -654,6 +626,7 @@ __all__ = [
     "ProjectMember",
     "ProjectNotificationSetting",
     "ProjectQaEntry",
+    # edition:personal begin personal
     "PERSONAL_LEDGER_ACTOR_KINDS",
     "PERSONAL_LEDGER_ENTRY_TYPES",
     "PERSONAL_LEDGER_KINDS",
@@ -666,7 +639,11 @@ __all__ = [
     "PersonalFinanceDataset",
     "PersonalFinanceDatasetMember",
     "PersonalFinanceEntry",
+    "PersonalFinanceImportBatch",
+    "PersonalFinanceImportDecision",
+    "PersonalFinanceImportRow",
     "PersonalFinanceReceiptCandidate",
+    # edition:personal end personal
     "RecordAttachment",
     "RecordEvent",
     "RecordField",
@@ -676,8 +653,10 @@ __all__ = [
     "RemoteServerProfile",
     "Space",
     "ScopedMemoryJob",
+    # edition:personal begin media
     "SpotifyActivityLog",
     "SpotifySessionSummary",
+    # edition:personal end media
     "Tag",
     "Task",
     "ProjectSchedulePhase",
@@ -699,13 +678,17 @@ __all__ = [
     "User",
     "ExternalIdentityBinding",
     "ScopedMemoryPrincipal",
+    # edition:personal begin sns
     "UserXCookieCredential",
+    # edition:personal end sns
     "WebexConnection",
     "WebexSpaceSelection",
     "WebUILoginLog",
+    # edition:personal begin voice
     "YomiDictionaryEntry",
     "YomiDictionarySync",
     "YomiUnresolvedCandidate",
+    # edition:personal end voice
     "App",
     "AppArtifact",
     "AppGrant",
@@ -749,6 +732,10 @@ __all__ = [
     "ActionReceipt",
     "OperationEvent",
     "TimelineEvent",
+    # edition:personal begin crowdworks
+    "CrowdWorksScanItem",
+    # edition:personal end crowdworks
+    # edition:personal begin sns
     "MEDIA_PLATFORM_VALUES",
     "MediaPlatform",
     "Persona",
@@ -761,8 +748,7 @@ __all__ = [
     "DraftFactState",
     "PlatformCapabilityStatus",
     "PlatformCredentialStatus",
-    "PersonaBulkDraft",
-    "PersonaBulkDraftSlot",
+    
     "PlatformAccount",
     "PlatformAccountRevision",
     "MEDIA_CREDENTIAL_AUDIT_EVENTS",
@@ -781,9 +767,7 @@ __all__ = [
     "MediaCapabilitySnapshot",
     "MediaProviderCapabilitySnapshot",
     "ProviderCapabilitySnapshot",
-    "MetricIngestionRunStatus",
-    "METRIC_INGESTION_RUN_STATUS_VALUES",
-    "MediaMetricIngestionRun",
+    
     "RESEARCH_FINDING_KIND_VALUES",
     "ResearchFindingKind",
     "ResearchRoutine",
@@ -831,37 +815,22 @@ __all__ = [
     "ContentVariantRevision",
     "QAAssessment",
     "RightsAssessment",
-    "MetricSnapshotSource",
-    "METRIC_SNAPSHOT_SOURCE_VALUES",
-    "MetricCompleteness",
-    "METRIC_COMPLETENESS_VALUES",
-    "MetricIngestionStatus",
-    "METRIC_INGESTION_STATUS_VALUES",
-    "ExperimentStatus",
-    "EXPERIMENT_STATUS_VALUES",
-    "ExperimentResultStatus",
-    "EXPERIMENT_RESULT_STATUS_VALUES",
-    "ExperimentAnalysisDesign",
-    "EXPERIMENT_ANALYSIS_DESIGN_VALUES",
-    "DEFAULT_EXPERIMENT_ANALYSIS_METHOD",
-    "DEFAULT_EXPERIMENT_ANALYSIS_VERSION",
-    "RevenueEventType",
-    "REVENUE_EVENT_TYPE_VALUES",
-    "MetricSnapshot",
-    "MetricsSnapshot",
-    "Experiment",
-    "ExperimentResult",
-    "ExperimentResultMetricInput",
-    "ExperimentResultInput",
-    "ExperimentMetricInput",
-    "MetricSnapshotInput",
-    "RevenueEvent",
-    "RevenueCostRecord",
-    "MediaCostEntry",
-    "MediaCostAllocation",
-    "LearningProposalStatus",
-    "LEARNING_PROPOSAL_STATUS_VALUES",
-    "LearningProposal",
+    # edition:personal end sns
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
     "VERIFICATION_ARTIFACT_CLEANUP_STATUSES",
     "VERIFICATION_CLEANUP_ITEM_STATUSES",
     "VERIFICATION_CLEANUP_STATUSES",
@@ -872,3 +841,38 @@ __all__ = [
     "VerificationCleanupRun",
     "VerificationRun",
 ]
+
+# Direct import of src.jobs.models can reach this package while that module is
+# still initialising. Register the tables when safe; __getattr__ handles that cycle.
+import sys as _sys
+if "src.jobs.models" not in _sys.modules:
+    from src.jobs.models import AgentJob, AgentJobArtifact, AgentJobDelivery, AgentJobEvent, AgentMemory, TaskJobLink, AgentJobDocsNode
+
+from .shared_resources import Resource, ResourceRequest, ResourceEvent
+
+# edition:personal begin personal
+from .health_drive import GoogleDriveHealthConnection, GoogleDriveHealthExport
+# edition:personal end personal
+# edition:personal begin personal
+from .personal_health import (
+    DEFAULT_HEALTH_ALLOWED_DOMAINS,
+    PersonalHealthCheckup,
+    PersonalHealthLog,
+    PersonalHealthMeal,
+    PersonalHealthPlan,
+    PersonalHealthPreference,
+    decrypt_health_payload,
+    encrypt_health_payload,
+    health_record_aad,
+)
+# edition:personal end personal
+# edition:personal begin personal
+from .personal_document_intake import (
+    GoogleDriveDocumentConnection, GoogleDriveDocumentReceipt, PersonalDocumentFollowup,
+)
+# edition:personal end personal
+# edition:personal begin personal
+from .personal_clip_intake import (
+    PersonalClipIntakeRecord, PersonalClipIntakeHint, PersonalPersonEntity,
+)
+# edition:personal end personal

@@ -226,13 +226,10 @@ def resolve_reasoning_effort(
     config: Any | None,
     model: str,
     requested: Any = None,
-    *,
-    agent_team_route: bool = False,
 ) -> str:
     """Resolve one effort value without mapping metadata to another mode.
 
-    An explicit Agent Team route is fail-closed when its effort is absent or
-    unsupported.  For ordinary requests, metadata-backed profiles also fail
+    Metadata-backed profiles also fail
     closed; the legacy provider default is retained only when no model profile
     was projected.
     """
@@ -242,13 +239,13 @@ def resolve_reasoning_effort(
         return ""
     value = str(requested or "").strip().lower()
     if not value:
-        return "" if agent_team_route else reasoning_effort_default(config, model, options)
+        return reasoning_effort_default(config, model, options)
     if value in options:
         return value
     metadata = model_capabilities(config, model)
     if metadata:
         return ""
-    return "" if agent_team_route else reasoning_effort_default(config, model, options)
+    return reasoning_effort_default(config, model, options)
 
 
 def normalize_model_id(model: Any, *, default_if_empty: bool = False) -> str:

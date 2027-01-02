@@ -1,36 +1,7 @@
 import { expect, test } from "@playwright/test";
-import { SignJWT } from "jose";
-import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
-import { SESSION_COOKIE_NAME } from "../src/lib/session-cookie";
+import { addAuthCookie, E2E_USER_ID } from "./support/auth";
 
 const LAST_SESSION_KEY = "aoitalk_last_session_id";
-
-function readEnvValue(key: string) {
-  const envPath = resolve(process.cwd(), ".env");
-  try {
-    const line = readFileSync(envPath, "utf8")
-      .split(/\r?\n/)
-      .find((item) => item.startsWith(`${key}=`));
-    return line?.slice(key.length + 1).trim();
-  } catch {
-    return undefined;
-  }
-}
-
-const SECRET = new TextEncoder().encode(
-  process.env.NEXTAUTH_SECRET || readEnvValue("NEXTAUTH_SECRET") || "fallback-secret",
-);
-
-async function createSessionToken(userId: string) {
-  return await new SignJWT({ sub: userId })
-    .setProtectedHeader({ alg: "HS256" })
-    .setIssuedAt()
-    .setJti(randomUUID())
-    .setExpirationTime("7d")
-    .sign(SECRET);
-}
 
 async function mockCommonApis(page: import("@playwright/test").Page) {
   await page.route("**/api/**", async (route) => {
@@ -40,7 +11,7 @@ async function mockCommonApis(page: import("@playwright/test").Page) {
       await route.fulfill({
         json: {
           authenticated: true,
-          user: { id: "user-1", username: "tester", role: "admin" },
+          user: { id: E2E_USER_ID, username: "tester", role: "admin" },
         },
       });
       return;
@@ -66,7 +37,7 @@ async function mockCommonApis(page: import("@playwright/test").Page) {
         json: {
           session: {
             id: "session-normal",
-            user_id: "user-1",
+            user_id: E2E_USER_ID,
             title: "通常チャット",
             character_name: "aoi",
             message_count: 0,
@@ -86,15 +57,7 @@ async function mockCommonApis(page: import("@playwright/test").Page) {
 
 test.describe("チャットの最終セッション復元", () => {
   test.beforeEach(async ({ page }) => {
-    const token = await createSessionToken("user-1");
-    await page.context().addCookies([
-      {
-      name: SESSION_COOKIE_NAME,
-        value: token,
-        domain: "127.0.0.1",
-        path: "/",
-      },
-    ]);
+    await addAuthCookie(page);
     await mockCommonApis(page);
   });
 

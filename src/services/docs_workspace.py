@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from .project_docs_labels import PROJECT_HUB_TITLES
+
 from typing import Any
 from uuid import UUID
 
@@ -11,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..memory.models import (
     KnowledgeField,
+    KnowledgeFieldValue,
     KnowledgeNode,
     KnowledgeNodeSupertag,
     KnowledgeSupertag,
@@ -236,7 +239,7 @@ async def get_canonical_project_information_node(
         if hub_root_page_id is not sentinel and hub_root_page_id not in (None, hub.id):
             return None
         hub_title = getattr(hub, "title", sentinel)
-        if hub_title is not sentinel and str(hub_title or "").strip() != "案件情報":
+        if hub_title is not sentinel and str(hub_title or "").strip() not in PROJECT_HUB_TITLES:
             return None
         hub_node_type = getattr(hub, "node_type", sentinel)
         if hub_node_type is not sentinel and str(hub_node_type or "") != "node":
@@ -276,6 +279,31 @@ async def get_canonical_project_information_node(
     return node
 
 DEFAULT_DOCS_SUPERTAGS: list[dict[str, Any]] = [
+    {
+        "name": "アルバム",
+        "system_key": "album",
+        "base_type": "record",
+        "description": "写真とイベントの参加記録",
+        "icon": "images",
+        "color": "#0e7490",
+        "pinned_field_names": ["開催日", "場所"],
+        "fields": [
+            {"name": "関連イベント", "system_key": "album_event", "field_type": "reference"},
+            {"name": "関連人物", "system_key": "album_person", "field_type": "reference"},
+            {"name": "開催日", "system_key": "album_date", "field_type": "date"},
+            {"name": "場所", "system_key": "album_place", "field_type": "text"},
+        ],
+        "ai_instructions": "イベントや訪問の写真を1つのアルバムにまとめ、参加メモはDocs本文へ書く。イベントや人物は既存ノードを参照する。",
+    },
+    {"name": "Card", "system_key": "card", "base_type": "record", "fields": [{"name": "出典", "field_type": "url"}], "config_json": {"default_layout": "cards", "clip_eligible": True}, "ai_instructions": "1 つの情報を 1 枚のカードにする。タイトルは短い名称、descriptionは1文のリード、要点は3行以内。"},
+    {"name": "生成プロンプト", "system_key": "generation_prompt", "parent_system_key": "card", "base_type": "record", "fields": [
+        {"name": "用途", "field_type": "options", "options_json": {"values": ["画像", "動画"]}},
+        {"name": "ツール", "field_type": "text"}, {"name": "モデル", "field_type": "text"},
+        {"name": "プロンプト", "field_type": "long_text", "options_json": {"verbatim": True}},
+        {"name": "ネガティブ", "field_type": "long_text", "options_json": {"verbatim": True}},
+        {"name": "パラメータ", "field_type": "long_text"}, {"name": "ジャンル", "field_type": "options", "options_json": {"values": []}}, {"name": "LoRA", "field_type": "text"}],
+     "config_json": {"default_layout": "cards", "clip_eligible": True}, "ai_instructions": "画像・動画生成のプロンプトと作例を1ノードで管理する。プロンプトとネガティブは原文のまま。作例画像は子の画像行。ジャンルは短い名詞。"},
+
     {
         "name": "Task",
         "system_key": "task",
@@ -335,6 +363,212 @@ DEFAULT_DOCS_SUPERTAGS: list[dict[str, Any]] = [
         ],
         "ai_instructions": "人物情報は所属・連絡先・役割を区別して扱う。",
     },
+    {
+        "name": "Contact", "system_key": "contact", "base_type": "person",
+        "description": "知人連絡帳の人物", "icon": "user", "color": "#ec4899",
+        "pinned_field_names": ["関係", "所属"],
+        "fields": [
+            {"name": "関係", "system_key": "contact_relationship", "field_type": "text"},
+            {"name": "所属", "system_key": "contact_affiliation", "field_type": "text"},
+            {"name": "連絡先", "system_key": "contact_details", "field_type": "text"},
+            {"name": "知り合った経緯", "system_key": "contact_met", "field_type": "long_text"},
+        ],
+        "ai_instructions": "知人を1人1ノードで管理する。推測で同一人物を結合せず、曖昧な候補は確認する。アカウントと交流は別ノードで人物を参照する。",
+    },
+    {
+        "name": "ContactAccount", "system_key": "contact_account", "base_type": "record",
+        "description": "知人が共有したアカウント", "icon": "at-sign", "color": "#8b5cf6",
+        "pinned_field_names": ["人物", "サービス", "ID"],
+        "fields": [
+            {"name": "人物", "system_key": "contact_account_person", "field_type": "reference"},
+            {"name": "サービス", "system_key": "contact_account_platform", "field_type": "text"},
+            {"name": "ID", "system_key": "contact_account_handle", "field_type": "text"},
+            {"name": "URL", "system_key": "contact_account_url", "field_type": "url"},
+            {"name": "役割", "system_key": "contact_account_role", "field_type": "text"},
+        ],
+        "ai_instructions": "ユーザーが知るアカウントを1件1ノードで記録し人物を参照する。未公開の別名義を推測しない。",
+    },
+    {
+        "name": "ContactInteraction", "system_key": "contact_interaction", "base_type": "record",
+        "description": "知人との交流・共有記録", "icon": "message-circle", "color": "#0ea5e9",
+        "pinned_field_names": ["人物", "日時"],
+        "fields": [
+            {"name": "人物", "system_key": "contact_interaction_person", "field_type": "reference"},
+            {"name": "日時", "system_key": "contact_interaction_date", "field_type": "date"},
+            {"name": "出典URL", "system_key": "contact_interaction_source_url", "field_type": "url"},
+            {"name": "出典", "system_key": "contact_interaction_source", "field_type": "reference"},
+            {"name": "元の内容", "system_key": "contact_interaction_original", "field_type": "long_text"},
+            {"name": "要約・メモ", "system_key": "contact_interaction_summary", "field_type": "long_text"},
+        ],
+        "ai_instructions": "交流や共有を1件ずつ記録し、元の内容と要約を分ける。添付や出典を保持し、共有者を作者と決めつけない。",
+    },
+    {
+        "name": "モデルベンチマーク",
+        "system_key": "model_benchmark",
+        "base_type": "record",
+        "description": "モデル性能の計測1回=1レコード。数値は型付きフィールドで保持し表・グラフで比較する",
+        "icon": "gauge",
+        "color": "#8b5cf6",
+        "pinned_field_names": ["モデル名", "生成速度 (tok/s)", "応答完了時間 (秒)", "VRAM使用量 (GB)", "タスク所要時間 (秒)", "タスク成功率 (%)"],
+        "config_json": {
+            "default_layout": "dashboard",
+            "accent_color": "#8b5cf6",
+            "amount_field_key": "model_benchmark_tokens_per_second",
+            "category_field_key": "model_benchmark_model_name",
+            "date_field_key": "model_benchmark_measured_at",
+            "dashboard_aggregation": "average",
+        },
+        "fields": [
+            {"name": "モデル名", "system_key": "model_benchmark_model_name", "field_type": "text", "required": True},
+            {"name": "生成速度 (tok/s)", "system_key": "model_benchmark_tokens_per_second", "field_type": "number"},
+            {"name": "応答完了時間 (秒)", "system_key": "model_benchmark_completion_seconds", "field_type": "number"},
+            {"name": "TTFT (秒)", "system_key": "model_benchmark_ttft_seconds", "field_type": "number"},
+            {"name": "VRAM使用量 (GB)", "system_key": "model_benchmark_vram_gb", "field_type": "number"},
+            {"name": "タスク所要時間 (秒)", "system_key": "model_benchmark_task_seconds", "field_type": "number"},
+            {"name": "タスク成功率 (%)", "system_key": "model_benchmark_task_success_rate", "field_type": "number"},
+            {"name": "ツール呼び出し数", "system_key": "model_benchmark_tool_calls", "field_type": "number"},
+            {"name": "ツールエラー数", "system_key": "model_benchmark_tool_errors", "field_type": "number"},
+            {"name": "計測日時", "system_key": "model_benchmark_measured_at", "field_type": "date"},
+            # edition:personal begin character
+            {"name": "キャラクター名", "system_key": "model_benchmark_character_name", "field_type": "text"},
+            # edition:personal end character
+            {"name": "試験種別", "system_key": "model_benchmark_suite_type", "field_type": "text"},
+            {"name": "ロード時間 (秒)", "system_key": "model_benchmark_load_seconds", "field_type": "number"},
+            {"name": "平均返答字数", "system_key": "model_benchmark_average_reply_chars", "field_type": "number"},
+            {"name": "継続率 (%)", "system_key": "model_benchmark_continue_rate", "field_type": "number"},
+            {"name": "拒否率 (%)", "system_key": "model_benchmark_refusal_rate", "field_type": "number"},
+            {"name": "行為中反応率 (%)", "system_key": "model_benchmark_reaction_rate", "field_type": "number"},
+            {"name": "最短返答字数", "system_key": "model_benchmark_min_chars", "field_type": "number"},
+            {"name": "最長返答字数", "system_key": "model_benchmark_max_chars", "field_type": "number"},
+            {"name": "reasoning字数", "system_key": "model_benchmark_reasoning_chars", "field_type": "number"},
+        ],
+        "ai_instructions": (
+            "モデル性能の計測は1回=1ノードで記録する。生Markdown（見出し・表）を本文へ貼らない。モデル名・生成速度・応答完了時間・VRAM使用量・TTFT・タスク所要時間・タスク成功率・ツール呼び出し数・ツールエラー数・計測日時は必ず型付きフィールドへ入れ、数値は単位なしの数値で保存する。試験種別・"
+            # edition:personal begin character
+            "キャラクター名・"
+            # edition:personal end character
+            "ロード時間・平均返答字数は、該当する計測だけ型付きフィールドへ入れる。"
+        ),
+    },
+    # edition:personal begin personal
+    {
+        "name": "個人書類",
+        "system_key": "personal_document",
+        "base_type": "record",
+        "description": "個人書類1通=1レコード。発行元・日付・金額は型付きフィールドで持ち、表で一覧する",
+        "icon": "file-text",
+        "color": "#38bdf8",
+        "pinned_field_names": ["発行元", "交付・発行日", "金額 (円)", "有効期限"],
+        "config_json": {"default_layout": "table"},
+        "fields": [
+            {"name": "発行元", "system_key": "personal_document_issuer", "field_type": "text"},
+            {"name": "交付・発行日", "system_key": "personal_document_issued", "field_type": "date"},
+            {"name": "領収日", "system_key": "personal_document_receipt_date", "field_type": "date"},
+            {"name": "記載日", "system_key": "personal_document_printed_date", "field_type": "date"},
+            {"name": "契約日", "system_key": "personal_document_contract_date", "field_type": "date"},
+            {"name": "有効期限", "system_key": "personal_document_expiry", "field_type": "date"},
+            {"name": "支払期日", "system_key": "personal_document_due", "field_type": "date"},
+            {"name": "金額 (円)", "system_key": "personal_document_amount", "field_type": "number"},
+            {"name": "月額賃料 (円)", "system_key": "personal_document_rent", "field_type": "number"},
+            {"name": "敷金 (円)", "system_key": "personal_document_deposit", "field_type": "number"},
+            {"name": "対象期間", "system_key": "personal_document_period", "field_type": "text"},
+            {"name": "手続き", "system_key": "personal_document_procedure", "field_type": "text"},
+            {"name": "要点", "system_key": "personal_document_summary", "field_type": "text"},
+            {"name": "対応事項", "system_key": "personal_document_actions", "field_type": "text"},
+            {"name": "読取確度", "system_key": "personal_document_confidence", "field_type": "text"},
+            {"name": "読取メモ", "system_key": "personal_document_recognition_note", "field_type": "long_text"},
+        ],
+        "ai_instructions": (
+            "書類1通=1ノード。ノード名は書類名だけにし、読取の確度・候補・判読状態などの付記を名前や本文に書かない。"
+            "確度は 読取確度 / 読取メモ フィールドに入れる。日付はdate、金額は単位なしのnumber。"
+            "要点は読み取れた事実だけ、対応事項は書類に記載された手続きだけを入れ、氏名・口座等の機微情報や全文は入れない。"
+            "期限・再確認の提案は本人が選ぶフォローアップとして別に扱い、対応事項と混ぜない。"
+        ),
+    },
+    # edition:personal end personal
+    # edition:personal begin personal
+    {
+        "name": "家計簿",
+        "system_key": "ledger_entry",
+        "base_type": "record",
+        "description": "日々の支出・収入とレシートを記録する家計簿レコード",
+        "icon": "wallet",
+        "color": "#10b981",
+        "pinned_field_names": ["取引日", "金額", "区分", "カテゴリ"],
+        "config_json": {
+            "default_layout": "dashboard",
+            "accent_color": "#10b981",
+            "theme_preset": "emerald",
+            "date_field_key": "ledger_date",
+            "amount_field_key": "ledger_amount",
+            "category_field_key": "ledger_category",
+            "kind_field_key": "ledger_kind",
+        },
+        "fields": [
+            {"name": "取引日", "system_key": "ledger_date", "field_type": "date", "required": True, "options_json": {"default": "today"}},
+            {"name": "金額", "system_key": "ledger_amount", "field_type": "number", "required": True, "options_json": {"currency": "JPY", "integer": True}},
+            {"name": "区分", "system_key": "ledger_kind", "field_type": "options", "required": True, "options_json": {"values": ["支出", "収入"]}, "default_value_json": "支出"},
+            {
+                "name": "カテゴリ",
+                "system_key": "ledger_category",
+                "field_type": "options",
+                "options_json": {
+                    "values": [
+                        "食費", "日用品", "交通費", "住居・光熱", "通信",
+                        "趣味・娯楽", "交際費", "医療・健康", "衣服・美容",
+                        "教育・書籍", "旅行・イベント", "給与・収入", "その他",
+                    ]
+                },
+                "default_value_json": "食費",
+            },
+            {"name": "店舗・購入先", "system_key": "ledger_merchant", "field_type": "text"},
+            {
+                "name": "支払い方法",
+                "system_key": "ledger_payment_method",
+                "field_type": "options",
+                "options_json": {"values": ["現金", "クレジットカード", "電子マネー", "QR決済", "口座振替", "その他"]},
+            },
+            {"name": "関連ノード", "system_key": "ledger_related_node", "field_type": "reference"},
+            {"name": "重複防止キー", "system_key": "ledger_dedupe_key", "field_type": "text"},
+        ],
+        "ai_instructions": (
+            "1取引=1ノードとして家計簿に記録する。金額は必ず整数円（JPY）で保存し、"
+            "不明な店舗名や支払い方法は推測で補完せず空のままにする。訂正時は既存ノードを更新する。"
+        ),
+    },
+    {
+        "name": "家計簿予算",
+        "system_key": "ledger_budget",
+        "base_type": "record",
+        "description": "月別・カテゴリ別の家計簿予算設定",
+        "icon": "piggy-bank",
+        "color": "#0ea5e9",
+        "pinned_field_names": ["対象月", "カテゴリ", "予算額"],
+        "config_json": {
+            "default_layout": "table",
+            "accent_color": "#0ea5e9",
+        },
+        "fields": [
+            {"name": "対象月", "system_key": "ledger_budget_month", "field_type": "text", "required": True},
+            {
+                "name": "カテゴリ",
+                "system_key": "ledger_budget_category",
+                "field_type": "options",
+                "required": True,
+                "options_json": {
+                    "values": [
+                        "全体", "食費", "日用品", "交通費", "住居・光熱", "通信",
+                        "趣味・娯楽", "交際費", "医療・健康", "衣服・美容",
+                        "教育・書籍", "旅行・イベント", "その他",
+                    ]
+                },
+                "default_value_json": "全体",
+            },
+            {"name": "予算額", "system_key": "ledger_budget_amount", "field_type": "number", "required": True, "options_json": {"currency": "JPY", "integer": True}},
+        ],
+        "ai_instructions": "月別・カテゴリ別の予算を1設定=1ノードで管理する。対象月はYYYY-MMまたはdefault。予算額は整数円。",
+    },
+    # edition:personal end personal
     {
         "name": "案件情報",
         "system_key": "project_info",
@@ -476,7 +710,154 @@ DEFAULT_DOCS_SUPERTAGS: list[dict[str, Any]] = [
         ],
         "ai_instructions": "リスクは影響・状態・対策を分けて記録する。",
     },
+    {
+        "name": "人物",
+        "system_key": "personal_person",
+        "base_type": "person",
+        "description": "個人台帳で管理する人物。関係・接点・会社/所属・連絡先を型付きフィールドで絞り込む",
+        "icon": "user",
+        "color": "#ec4899",
+        "pinned_field_names": ["関係", "接点", "会社・所属"],
+        "fields": [
+            {"name": "関係", "system_key": "person_relation", "field_type": "text"},
+            {
+                "name": "接点",
+                "system_key": "person_channels",
+                "field_type": "text",
+                "options_json": {
+                    "multi_value": True,
+                    "suggestions": [
+                        # edition:personal begin voice
+                        "Discord",
+                        # edition:personal end voice
+                        "X",
+                        "仕事",
+                        "学校",
+                        "イベント",
+                        "リアル",
+                    ],
+                },
+            },
+            {"name": "会社・所属", "system_key": "person_affiliation", "field_type": "text"},
+            {"name": "連絡先", "system_key": "person_contact", "field_type": "text"},
+        ],
+        "ai_instructions": "人物は個人台帳>人物配下にフラットに置き、関係・接点・会社・連絡先をフィールドに記録する。説明文は分類名だけでなく本人を識別できる要約にする。",
+    },
+    {
+        "name": "契約・サブスク",
+        "system_key": "personal_contract",
+        "base_type": "record",
+        "description": "契約・サブスクリプションの要約台帳。原本は個人書類に置き、ここは一覧・絞り込み用",
+        "icon": "file-signature",
+        "color": "#0ea5e9",
+        "pinned_field_names": ["契約先", "料金", "更新日"],
+        "fields": [
+            {"name": "契約先", "system_key": "contract_provider", "field_type": "text"},
+            {"name": "料金", "system_key": "contract_price", "field_type": "text"},
+            {"name": "更新日", "system_key": "contract_renewal_date", "field_type": "text"},
+            {"name": "解約条件", "system_key": "contract_cancellation_terms", "field_type": "text"},
+        ],
+        "ai_instructions": "契約・サブスクの契約先・料金・更新日・解約条件をフィールドに記録し、契約書原本は個人書類へ保管して二重持ちしない。",
+    },
+    {
+        "name": "購入品・家電",
+        "system_key": "personal_purchase",
+        "base_type": "record",
+        "description": "購入品・家電の要約台帳。領収書原本は個人書類に置き、ここは一覧・保証管理用",
+        "icon": "shopping-bag",
+        "color": "#f59e0b",
+        "pinned_field_names": ["購入日", "価格", "保証期限"],
+        "fields": [
+            {"name": "購入日", "system_key": "purchase_date", "field_type": "text"},
+            {"name": "価格", "system_key": "purchase_price", "field_type": "text"},
+            {"name": "保証期限", "system_key": "purchase_warranty_until", "field_type": "text"},
+        ],
+        "ai_instructions": "購入品・家電の購入日・価格・保証期限をフィールドに記録し、領収書原本は個人書類へ保管して二重持ちしない。",
+    },
 ]
+
+# edition:personal begin personal
+_ADOPTABLE_PERSONAL_LEDGER_TAG_KEYS = frozenset({
+    "personal_person",
+    "personal_contract",
+    "personal_purchase",
+})
+# edition:personal end personal
+
+# edition:personal begin personal
+PERSONAL_LEDGER_ROOT_KEY = "personal_ledger"
+# edition:personal end personal
+# edition:personal begin personal
+PERSONAL_LEDGER_ROOT_TITLE = "個人台帳"
+# edition:personal end personal
+# edition:personal begin personal
+PERSONAL_LEDGER_SECTION_SPECS: tuple[tuple[str, str], ...] = (
+    ("personal_ledger_people", "人物"),
+    ("personal_ledger_contracts", "契約・サブスク"),
+    ("personal_ledger_purchases", "購入品・家電"),
+)
+# edition:personal end personal
+
+
+# 最小化で外した model_benchmark の旧フィールド。既存ライブラリでは
+# 値が無いものだけ削除し、値があるものはリンクとpinを外して保持する。
+_RETIRED_MODEL_BENCHMARK_FIELD_KEYS = {
+    "model_benchmark_model_id",
+    "model_benchmark_kind",
+    "model_benchmark_environment",
+    "model_benchmark_conditions",
+    "model_benchmark_notes",
+}
+_OLD_MODEL_BENCHMARK_PINNED_NAMES = {"モデル名", "生成速度 (tok/s)", "応答完了時間 (秒)", "計測日時"}
+# タスク指標追加前の既定pin。利用者が編集したpinは触らず、この既定のままなら新既定へ移す。
+_PREVIOUS_MODEL_BENCHMARK_PINNED_NAMES = {"モデル名", "生成速度 (tok/s)", "応答完了時間 (秒)", "VRAM使用量 (GB)"}
+
+
+async def _prune_retired_model_benchmark_fields(session, tag, spec, fields) -> None:
+    retired = [f for f in fields if f.system_key in _RETIRED_MODEL_BENCHMARK_FIELD_KEYS]
+    if tag.ai_instructions != spec.get("ai_instructions"):
+        tag.ai_instructions = spec.get("ai_instructions")
+    merged_config = {**(tag.config_json or {}), **(spec.get("config_json") or {})}
+    if tag.config_json != merged_config:
+        tag.config_json = merged_config
+    name_by_id = {str(f.id): f.name for f in fields}
+    pinned = [str(pid) for pid in (tag.pinned_field_ids or [])]
+    if {name_by_id.get(pid) for pid in pinned} in (
+        _OLD_MODEL_BENCHMARK_PINNED_NAMES,
+        _PREVIOUS_MODEL_BENCHMARK_PINNED_NAMES,
+    ):
+        by_name = {f.name: f for f in fields}
+        tag.pinned_field_ids = [
+            str(by_name[name].id)
+            for name in spec.get("pinned_field_names", [])
+            if name in by_name
+        ]
+    elif retired:
+        retired_id_strs = {str(f.id) for f in retired}
+        tag.pinned_field_ids = [pid for pid in pinned if pid not in retired_id_strs]
+    if not retired:
+        await session.flush()
+        return
+    retired_ids = [f.id for f in retired]
+    valued_ids = set(
+        (
+            await session.execute(
+                select(KnowledgeFieldValue.field_id).where(
+                    KnowledgeFieldValue.field_id.in_(retired_ids)
+                )
+            )
+        ).scalars().all()
+    )
+    for field in retired:
+        link = await session.get(
+            KnowledgeSupertagField,
+            {"supertag_id": tag.id, "field_id": field.id},
+        )
+        if link is not None:
+            await session.delete(link)
+        if field.id not in valued_ids:
+            await session.delete(field)
+    await session.flush()
 
 
 async def seed_default_docs_supertags(session: AsyncSession, library: DocsLibrary) -> None:
@@ -493,10 +874,22 @@ async def seed_default_docs_supertags(session: AsyncSession, library: DocsLibrar
         system_key = spec.get("system_key")
         if system_key:
             # system_key だけが system 所有の証拠。同名の利用者作成タグは採用も上書きもしない。
+            # ただし個人台帳の3タグ（人物 / 契約・サブスク / 購入品・家電）は既存の同名無印タグを冪等に紐付ける。
             tag = tags_by_system_key.get(system_key)
+            # edition:personal begin personal
+            if tag is None and system_key in _ADOPTABLE_PERSONAL_LEDGER_TAG_KEYS:
+                candidate = tags_by_name.get(spec["name"])
+                if candidate is not None and not candidate.system_key:
+                    candidate.system_key = system_key
+                    await session.flush()
+                    tag = candidate
+                    tags_by_system_key[system_key] = tag
+            # edition:personal end personal
         else:
             tag = tags_by_name.get(spec["name"])
         created = tag is None
+        if not created and system_key in {"card", "generation_prompt"}:
+            continue
         if tag is None:
             name = spec["name"]
             if name in tags_by_name:
@@ -507,6 +900,11 @@ async def seed_default_docs_supertags(session: AsyncSession, library: DocsLibrar
             tag = KnowledgeSupertag(
                 docs_library_id=library.id,
                 system_key=system_key,
+                definition_role=(
+                    "app_record" if system_key in {"album", "contact", "contact_account", "contact_interaction", "ledger_entry", "ledger_budget"}
+                    else "record_schema" if system_key else "label"
+                ),
+                parent_supertag_id=tags_by_system_key[spec["parent_system_key"]].id if spec.get("parent_system_key") else None,
                 name=name,
                 base_type=spec["base_type"],
                 description=spec.get("description"),
@@ -574,6 +972,9 @@ async def seed_default_docs_supertags(session: AsyncSession, library: DocsLibrar
                     )
                 )
 
+        if system_key == "model_benchmark" and not created:
+            await _prune_retired_model_benchmark_fields(session, tag, spec, fields)
+
         if created:
             # pin は利用者が編集できるため、初回作成時だけ既定値を入れる。
             tag.pinned_field_ids = [
@@ -583,6 +984,226 @@ async def seed_default_docs_supertags(session: AsyncSession, library: DocsLibrar
             ]
 
     await session.flush()
+
+
+# edition:personal begin personal
+async def seed_personal_ledger_nodes(
+    session: AsyncSession,
+    library: DocsLibrary,
+    owner_user_id: UUID | None,
+) -> dict[str, KnowledgeNode]:
+    """個人ライブラリに「個人台帳 > 人物 / 契約・サブスク / 購入品・家電」を冪等にシードする。
+
+    既存の同名ノード（system_key 未設定）があれば新規二重作成せず system_key を結ぶ。
+    軽量なセッションダブル（AsyncSession 以外）ではスキップする。
+    """
+
+    if (
+        owner_user_id is None
+        or not isinstance(session, AsyncSession)
+        or getattr(library, "library_type", "personal") != "personal"
+    ):
+        return {}
+
+    async def _find_or_create(
+        *,
+        system_key: str,
+        title: str,
+        parent: KnowledgeNode | None,
+        sort_order: int,
+    ) -> KnowledgeNode:
+        existing = await session.scalar(
+            select(KnowledgeNode).where(
+                KnowledgeNode.docs_library_id == library.id,
+                KnowledgeNode.system_key == system_key,
+                KnowledgeNode.archived_at.is_(None),
+            )
+        )
+        if existing is not None:
+            return existing
+
+        parent_cond = (
+            KnowledgeNode.parent_id.is_(None)
+            if parent is None
+            else KnowledgeNode.parent_id == parent.id
+        )
+        by_title = await session.scalar(
+            select(KnowledgeNode).where(
+                KnowledgeNode.docs_library_id == library.id,
+                parent_cond,
+                KnowledgeNode.title == title,
+                KnowledgeNode.archived_at.is_(None),
+            )
+        )
+        if by_title is not None:
+            if not by_title.system_key:
+                by_title.system_key = system_key
+                await session.flush()
+            return by_title
+
+        try:
+            async with session.begin_nested():
+                node = KnowledgeNode(
+                    docs_library_id=library.id,
+                    parent_id=parent.id if parent is not None else None,
+                    root_page_id=(parent.root_page_id or parent.id) if parent is not None else None,
+                    title=title,
+                    node_type="page" if parent is None else "node",
+                    sort_order=sort_order,
+                    system_key=system_key,
+                    created_by=owner_user_id,
+                    updated_by=owner_user_id,
+                )
+                session.add(node)
+                await session.flush()
+                if parent is None and node.root_page_id is None:
+                    node.root_page_id = node.id
+                    await session.flush()
+            return node
+        except IntegrityError:
+            winner = await session.scalar(
+                select(KnowledgeNode).where(
+                    KnowledgeNode.docs_library_id == library.id,
+                    KnowledgeNode.system_key == system_key,
+                    KnowledgeNode.archived_at.is_(None),
+                )
+            )
+            if winner is not None:
+                return winner
+            raise
+
+    root = await _find_or_create(
+        system_key=PERSONAL_LEDGER_ROOT_KEY,
+        title=PERSONAL_LEDGER_ROOT_TITLE,
+        parent=None,
+        sort_order=10,
+    )
+    seeded: dict[str, KnowledgeNode] = {
+        PERSONAL_LEDGER_ROOT_KEY: root,
+    }
+    for idx, (section_key, section_title) in enumerate(PERSONAL_LEDGER_SECTION_SPECS):
+        seeded[section_key] = await _find_or_create(
+            system_key=section_key,
+            title=section_title,
+            parent=root,
+            sort_order=idx,
+        )
+    return seeded
+
+
+async def seed_personal_document_archive_nodes(
+    session: AsyncSession,
+    library: DocsLibrary,
+    owner_user_id: UUID | None,
+) -> dict[str, KnowledgeNode]:
+    """本人の個人ライブラリに「個人書類」ページと分類ページを冪等に用意する。
+
+    system_key だけで同定し、同名の利用者ページを転用しない。アーカイブ済み
+    ノードは復活させず、既存ノードの所有者・親・タイトルも付け替えない。
+    """
+
+    if (
+        owner_user_id is None
+        or not isinstance(session, AsyncSession)
+        or getattr(library, "library_type", "personal") != "personal"
+        or library.owner_user_id != owner_user_id
+    ):
+        return {}
+    from .clip_ingest.private_documents import CATEGORIES
+    from .docs_ledger_sources import DOCUMENT_ARCHIVE_KEY
+
+    async def _ensure_node(
+        *,
+        system_key: str,
+        title: str,
+        parent: KnowledgeNode | None,
+        sort_order: int,
+    ) -> KnowledgeNode | None:
+        existing = await session.scalar(
+            select(KnowledgeNode).where(
+                KnowledgeNode.docs_library_id == library.id,
+                KnowledgeNode.system_key == system_key,
+            )
+        )
+        if existing is not None:
+            # アーカイブ済みの既存キーは復活させず、そのままにする。
+            return existing if existing.archived_at is None else None
+        parent_cond = (
+            KnowledgeNode.parent_id.is_(None)
+            if parent is None
+            else KnowledgeNode.parent_id == parent.id
+        )
+        same_title = await session.scalar(
+            select(KnowledgeNode).where(
+                KnowledgeNode.docs_library_id == library.id,
+                parent_cond,
+                KnowledgeNode.title == title,
+                KnowledgeNode.archived_at.is_(None),
+            )
+        )
+        name = title
+        if same_title is not None:
+            # 同名の無関係なページは転用せず、衝突しない名前で用意する。
+            name = f"{title} ({system_key})"
+            while await session.scalar(
+                select(KnowledgeNode).where(
+                    KnowledgeNode.docs_library_id == library.id,
+                    parent_cond,
+                    KnowledgeNode.title == name,
+                    KnowledgeNode.archived_at.is_(None),
+                )
+            ) is not None:
+                name = f"{name}_"
+        try:
+            async with session.begin_nested():
+                node = KnowledgeNode(
+                    docs_library_id=library.id,
+                    parent_id=parent.id if parent is not None else None,
+                    root_page_id=parent.id if parent is not None else None,
+                    title=name,
+                    node_type="page",
+                    sort_order=sort_order,
+                    system_key=system_key,
+                    created_by=owner_user_id,
+                    updated_by=owner_user_id,
+                )
+                session.add(node)
+                await session.flush()
+                if parent is None:
+                    node.root_page_id = node.id
+                    await session.flush()
+            return node
+        except IntegrityError:
+            winner = await session.scalar(
+                select(KnowledgeNode).where(
+                    KnowledgeNode.docs_library_id == library.id,
+                    KnowledgeNode.system_key == system_key,
+                )
+            )
+            if winner is not None:
+                return winner if winner.archived_at is None else None
+            raise
+
+    root = await _ensure_node(
+        system_key=DOCUMENT_ARCHIVE_KEY,
+        title="個人書類",
+        parent=None,
+        sort_order=20,
+    )
+    if root is None:
+        return {}
+    seeded: dict[str, KnowledgeNode] = {DOCUMENT_ARCHIVE_KEY: root}
+    for idx, (category, title) in enumerate(CATEGORIES.items()):
+        child = await _ensure_node(
+            system_key=f"{DOCUMENT_ARCHIVE_KEY}:{category}",
+            title=title,
+            parent=root,
+            sort_order=idx,
+        )
+        if child is not None:
+            seeded[f"{DOCUMENT_ARCHIVE_KEY}:{category}"] = child
+    return seeded
+# edition:personal end personal
 
 
 async def ensure_docs_library(
@@ -644,6 +1265,10 @@ async def ensure_docs_library(
             raise RuntimeError("Personal Docs Library could not be created")
         await seed_default_docs_supertags(session, library)
         await _ensure_aoitalk_guide_for_library(session, library, owner_user_id)
+        # edition:personal begin personal
+        await seed_personal_ledger_nodes(session, library, owner_user_id)
+        await seed_personal_document_archive_nodes(session, library, owner_user_id)
+        # edition:personal end personal
         return library
 
     changed = False
@@ -667,6 +1292,10 @@ async def ensure_docs_library(
         await session.flush()
     await seed_default_docs_supertags(session, library)
     await _ensure_aoitalk_guide_for_library(session, library, owner_user_id)
+    # edition:personal begin personal
+    await seed_personal_ledger_nodes(session, library, owner_user_id)
+    await seed_personal_document_archive_nodes(session, library, owner_user_id)
+    # edition:personal end personal
     return library
 
 

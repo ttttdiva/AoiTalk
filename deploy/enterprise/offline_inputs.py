@@ -2,10 +2,12 @@
 """Validation and hydration for restricted-network Enterprise build inputs.
 
 The Enterprise application handoff contains source only.  A separately
-transported, source-bound companion contains the immutable build inputs that a
-target without Internet egress needs (OCI archives, APT metadata/packages,
-NodeSource metadata, Python wheels, and the npm cache).  This module is kept
-dependency-free so it can run on the target before Docker is invoked.
+transported dependency ZIP (the "companion") contains the immutable build inputs
+that a target without Internet egress needs (OCI archives, APT metadata and
+packages, NodeSource metadata, Python wheels, and the npm cache).  It is bound to
+the dependency definitions, not to a source commit, so it is reused until those
+definitions change (see dependency_set).  This module is kept dependency-free so
+it can run on the target before Docker is invoked.
 """
 
 from __future__ import annotations
@@ -29,9 +31,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import zipfile
 import lzma
 
+from dependency_set import (
+    DependencySetError, dependency_key, differences, inputs_for_source, select_image_pins,
+)
+
 
 FORMAT_SUFFIX = "-enterprise-offline-inputs"
-VERSION = 1
+VERSION = 2
 MAX_UNCOMPRESSED_BYTES = 64 * 1024 * 1024 * 1024
 REQUIRED_CATEGORIES = {
     "oci-images": "images/",
@@ -202,15 +208,6 @@ def source_tree_digest(source_root: Path) -> str:
     return hashlib.sha256("".join(records).encode("utf-8")).hexdigest()
 
 
-def handoff_binding_digest(handoff: dict) -> str:
-    """Digest the immutable handoff contract without circular offline fields."""
-    canonical = dict(handoff)
-    canonical.pop("offline_build", None)
-    canonical.pop("generated_at_utc", None)
-    payload = json.dumps(canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-    return hashlib.sha256(payload).hexdigest()
-
-
 def _required_records(document: dict) -> dict[str, tuple[int, str]]:
     rows = document.get("files")
     if not isinstance(rows, list) or not rows:
@@ -253,7 +250,7 @@ def _verify_file_coverage(root: Path, document: dict) -> dict[str, tuple[int, st
     return expected
 
 
-def _verify_image_pins(document: dict, handoff: dict, files: dict[str, tuple[int, str]], root: Path) -> None:
+def _verify_image_pins(document: dict, expected_pins: dict, files: dict[str, tuple[int, str]], root: Path) -> None:
     rows = document.get("image_pins")
     if not isinstance(rows, list) or not rows:
         _fail("offline input image_pins are missing")
@@ -290,15 +287,10 @@ def _verify_image_pins(document: dict, handoff: dict, files: dict[str, tuple[int
         else:
             _fail(f"offline input image must use a verified OCI layout: {name}")
 
-    handoff_pins = {
-        row.get("name"): row.get("ref")
-        for row in handoff.get("image_pins", [])
-        if isinstance(row, dict) and row.get("kind") in {"dependency", "build-base"}
-    }
-    if set(image_by_name) != set(handoff_pins):
+    if set(image_by_name) != set(expected_pins):
         _fail("offline input image pin set does not match handoff dependency/base pins")
     for name, (ref, _archive, _platform_manifest, _config_digest) in image_by_name.items():
-        if handoff_pins.get(name) != ref:
+        if expected_pins.get(name) != ref:
             _fail(f"offline input image pin does not match handoff: {name}")
         if _archive.startswith("images/"):
             _verify_oci_layout(root, _archive, ref, _platform_manifest, _config_digest, files)
@@ -466,14 +458,12 @@ def serve_registry(root: Path, port: int = 51181, host: str = "127.0.0.1", token
     # Registry serving only needs the OCI closure; APT/Python/npm categories
     # are validated by verify_companion before the launcher starts the server.
     files = _file_records(root)
-    synthetic_handoff = {
-        "image_pins": [
-            {"name": row.get("name"), "kind": "dependency", "ref": row.get("ref")}
-            for row in document.get("image_pins", [])
-            if isinstance(row, dict)
-        ]
+    declared = {
+        row.get("name"): row.get("ref")
+        for row in document.get("image_pins", [])
+        if isinstance(row, dict)
     }
-    _verify_image_pins(document, synthetic_handoff, files, root)
+    _verify_image_pins(document, declared, files, root)
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "EnterpriseOfflineRegistry/1"
@@ -883,7 +873,25 @@ def _verify_npm(
     bound_lock = ((handoff.get("offline_build") or {}).get("npm_lock_sha256") or "").lower()
     if bound_lock != lock:
         _fail("offline npm package-lock SHA256 binding disagrees with the handoff")
-    lock_path = handoff_root / "source" / "frontend" / "package-lock.json"
+    source = handoff_root / "source"
+    configured = handoff["offline_build"].get("native_runtime")
+    if configured is not None or any((source / name).exists() for name in ("Cargo.lock", "rust-toolchain.toml", "apps/web")):
+        if configured != {"platform": "linux/amd64", "rust": "native-rust", "cargo_lock": "Cargo.lock",
+                          "web_lock": "apps/web/pnpm-lock.yaml", "browser_lock": "apps/browser/pnpm-lock.yaml",
+                          "native_transport": "Axum", "frontend": "Solid"}:
+            _fail("offline native runtime contract is missing or incompatible")
+        if handoff["offline_build"].get("npm_lock_path") != configured["web_lock"]:
+            _fail("offline native Web lock path mismatch")
+        lock_path = source / configured["web_lock"]
+        if lock_path.is_symlink() or not lock_path.is_file() or _hash_file(lock_path)[1] != lock:
+            _fail("offline pnpm lock SHA256 mismatch")
+        from native_inputs import validate
+        try:
+            validate(source, companion_root)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            _fail(f"offline Rust/pnpm closure failed ({type(error).__name__})")
+        return
+    lock_path = source / "frontend" / "package-lock.json"
     if lock_path.is_symlink() or not lock_path.is_file():
         _fail("offline npm package-lock.json is missing or symlinked")
     if _hash_file(lock_path)[1] != lock:
@@ -923,6 +931,28 @@ def _verify_npm(
     # still allowing npm to add its normal _cacache metadata files.
     if not any(path.startswith("npm-cache/") for path in files):
         _fail("offline npm cache is empty")
+
+
+def _verify_dependency_binding(document: dict, handoff: dict, offline: dict, source: Path) -> dict:
+    """Reject a dependency ZIP whose definitions differ from this source.
+
+    Returns the image pins the selected inference backends require.
+    """
+    backends = offline.get("backends")
+    if not isinstance(backends, list) or not backends:
+        _fail("offline inference backend selection is missing")
+    try:
+        inputs = inputs_for_source(source, handoff, backends)
+        pins = select_image_pins(handoff, backends)
+    except (DependencySetError, OSError) as exc:
+        _fail(f"offline dependency identity cannot be computed: {exc}")
+    key = dependency_key(inputs)
+    if offline.get("dependency_key") != key:
+        _fail("offline dependency_key does not match the dependency definitions of the handoff source")
+    if document.get("dependency_key") != key or document.get("dependency_inputs") != inputs:
+        reasons = differences(document.get("dependency_inputs"), inputs) or ["dependency_key differs"]
+        _fail("dependency ZIP was built for different dependencies: " + "; ".join(reasons))
+    return {row["name"]: row.get("ref") for row in pins}
 
 
 def verify_companion(root: Path, handoff_manifest: Path, *, archive: Path | None = None) -> dict:
@@ -967,23 +997,17 @@ def verify_companion(root: Path, handoff_manifest: Path, *, archive: Path | None
     expected_format = str(offline.get("format") or "")
     if not expected_format.endswith(FORMAT_SUFFIX) or document.get("format") != expected_format or int(document.get("version", 0)) != VERSION:
         _fail("offline input manifest format/version is unsupported")
-    if offline.get("source_commit") != source_commit or document.get("source_commit") != source_commit:
+    if offline.get("source_commit") != source_commit:
         _fail("offline input source_commit does not match the handoff")
-    expected_handoff_binding = str(offline.get("handoff_binding_sha256") or "").lower()
-    document_handoff_binding = str(document.get("handoff_binding_sha256") or "").lower()
-    if not HEX64.fullmatch(expected_handoff_binding) or document_handoff_binding != expected_handoff_binding:
-        _fail("offline handoff binding SHA256 is missing or inconsistent")
-    if handoff_binding_digest(handoff) != expected_handoff_binding:
-        _fail("offline handoff binding SHA256 does not match the immutable handoff contract")
     source_tree = handoff.get("source_tree")
     if not isinstance(source_tree, dict) or source_tree.get("path") != "source" or source_tree.get("commit") != source_commit:
         _fail("handoff source tree binding is missing")
     source_digest = str(offline.get("source_tree_sha256", "")).lower()
-    document_source_digest = str(document.get("source_tree_sha256", "")).lower()
-    if not HEX64.fullmatch(source_digest) or document_source_digest != source_digest:
+    if not HEX64.fullmatch(source_digest):
         _fail("offline source tree SHA256 binding is missing or invalid")
     if source_tree_digest(handoff_manifest.parent / "source") != source_digest:
         _fail("offline source tree SHA256 does not match the handoff source")
+    expected_pins = _verify_dependency_binding(document, handoff, offline, handoff_manifest.parent / "source")
     if document.get("platform") != "linux/amd64":
         _fail("offline input platform is not linux/amd64")
     expected_manifest_sha = str(offline.get("manifest_sha256") or "").lower()
@@ -1016,7 +1040,7 @@ def verify_companion(root: Path, handoff_manifest: Path, *, archive: Path | None
             _fail("offline companion archive SHA256 mismatch")
 
     files = _verify_file_coverage(root, document)
-    _verify_image_pins(document, handoff, files, root)
+    _verify_image_pins(document, expected_pins, files, root)
     _verify_nodesource(document, handoff, files, root)
     _verify_apt(document, files, root, handoff)
     _verify_python(document, files, handoff_manifest.parent, root, handoff)
@@ -1043,15 +1067,12 @@ def validate_payload(root: Path) -> dict:
         _fail("offline input root must contain exactly one offline manifest")
     document = _load_json(manifests[0])
     files = _verify_file_coverage(root, document)
-    synthetic_handoff = {
-        "image_pins": [
-            {"name": row.get("name"), "kind": "build-base" if str(row.get("name", "")).startswith("dockerfile-") else "dependency", "ref": row.get("ref")}
-            for row in document.get("image_pins", [])
-            if isinstance(row, dict)
-        ],
-        "build_reproducibility": {"nodesource_setup": document.get("nodesource", {})},
+    declared = {
+        row.get("name"): row.get("ref")
+        for row in document.get("image_pins", [])
+        if isinstance(row, dict)
     }
-    _verify_image_pins(document, synthetic_handoff, files, root)
+    _verify_image_pins(document, declared, files, root)
     _verify_apt(document, files, root)
     _verify_python(document, files, None, root, None)
     return document

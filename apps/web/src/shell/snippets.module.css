@@ -1,0 +1,8 @@
+.suggestions { overflow:auto; max-height:min(12rem,25dvh); overscroll-behavior:contain; background:var(--background); border:1px solid var(--border); border-radius:var(--radius); }
+.suggestions button { width:100%; display:flex; gap:12px; padding:6px 10px; justify-content:flex-start; }
+.suggestions button[aria-selected=true] { background:var(--accent); color:var(--accent-foreground); }
+.suggestions span, .suggestions strong { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+.suggestions strong { max-width:50%; flex:none; }
+.suggestions span { font-size:var(--text-item); }
+.quick { display:flex; gap:4px; align-items:center; overflow:auto; padding-block:4px; }
+.quick button { font-size:var(--text-item); white-space:nowrap; padding:4px 8px; }

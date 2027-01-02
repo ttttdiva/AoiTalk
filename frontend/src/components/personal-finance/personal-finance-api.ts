@@ -16,6 +16,25 @@ export type ReceiptCandidateProposal = components["schemas"]["ReceiptCandidatePr
 export type ReceiptCandidateProposalOut = components["schemas"]["ReceiptCandidateProposalOut"];
 export type ReceiptConfirmationPreview = components["schemas"]["ReceiptConfirmationPreview"];
 export type ReceiptConfirmationPreviewOut = components["schemas"]["ReceiptConfirmationPreviewOut"];
+export type FinanceImportBatch = components["schemas"]["FinanceImportBatchOut"];
+export type FinanceImportBatchSummary = components["schemas"]["FinanceImportBatchSummary"];
+export type FinanceImportCreate = components["schemas"]["FinanceImportCreate"];
+export type FinanceImportRow = components["schemas"]["FinanceImportRowOut"];
+export type FinanceImportRowPage = components["schemas"]["FinanceImportRowPage"];
+export type FinanceImportCandidate = components["schemas"]["FinanceImportCandidateOut"];
+export type FinanceImportPreview = components["schemas"]["FinanceImportPreview"];
+export type FinanceImportRegister = components["schemas"]["FinanceImportRegister"];
+export type FinanceImportSelection = components["schemas"]["FinanceImportSelection"];
+export type FinanceImportRegisterPreview = components["schemas"]["FinanceImportRegisterPreviewOut"];
+export type FinanceImportRegisterResult = components["schemas"]["FinanceImportRegisterOut"];
+export type FinanceImportExclude = components["schemas"]["FinanceImportExclude"];
+export type FinanceReceiptLinkRequest = components["schemas"]["FinanceReceiptLinkRequest"];
+export type FinanceReceiptLinkConfirm = components["schemas"]["FinanceReceiptLinkConfirm"];
+export type FinanceReceiptLinkPreview = components["schemas"]["FinanceReceiptLinkPreviewOut"];
+export type FinanceEntryCorrectionValues = components["schemas"]["FinanceEntryCorrectionValues"];
+export type FinanceEntryCorrectionPreview = components["schemas"]["FinanceEntryCorrectionPreviewOut"];
+export type FinanceEntryCorrectionConfirm = components["schemas"]["FinanceEntryCorrectionConfirm"];
+export type FinanceEntrySource = components["schemas"]["FinanceEntrySourceOut"];
 export type PersonalAgentProfile = components["schemas"]["PersonalAgentProfileOut"];
 export type PersonalAgentProfiles = components["schemas"]["PersonalAgentProfilesOut"];
 export type PersonalAgentInvokeRequest = components["schemas"]["PersonalAgentInvokeRequest"];
@@ -101,6 +120,46 @@ export const personalFinanceApi = {
   confirmReceipt: (candidateRef: string, body: ReceiptCandidateConfirmation) => financeFetch<ReceiptCandidateAcceptanceOut>(
     `/receipts/candidates/${encodeURIComponent(candidateRef)}/confirm`,
     { method: "POST", body: JSON.stringify(body) },
+  ),
+  imports: (signal?: AbortSignal) => financeFetch<components["schemas"]["FinanceImportBatchPage"]>("/imports?limit=50", { signal }),
+  createImport: (body: FinanceImportCreate) => financeFetch<FinanceImportBatch>(
+    "/imports", { method: "POST", body: JSON.stringify(body) },
+  ),
+  importRows: (batchRef: string, signal?: AbortSignal) => financeFetch<FinanceImportRowPage>(
+    `/imports/${encodeURIComponent(batchRef)}/rows?limit=500`, { signal },
+  ),
+  importRowSource: (batchRef: string, lineNo: number, signal?: AbortSignal) => financeFetch<components["schemas"]["FinanceSourceTextOut"]>(
+    `/imports/${encodeURIComponent(batchRef)}/rows/${lineNo}/source`, { signal },
+  ),
+  previewImportRegister: (batchRef: string, body: FinanceImportPreview) => financeFetch<FinanceImportRegisterPreview>(
+    `/imports/${encodeURIComponent(batchRef)}/register/preview`, { method: "POST", body: JSON.stringify(body) },
+  ),
+  registerImport: (batchRef: string, body: FinanceImportRegister) => financeFetch<FinanceImportRegisterResult>(
+    `/imports/${encodeURIComponent(batchRef)}/register`, { method: "POST", body: JSON.stringify(body) },
+  ),
+  excludeImportRow: (batchRef: string, lineNo: number, body: FinanceImportExclude) => financeFetch<components["schemas"]["FinanceImportExcludeOut"]>(
+    `/imports/${encodeURIComponent(batchRef)}/rows/${lineNo}/exclude`, { method: "POST", body: JSON.stringify(body) },
+  ),
+  previewReceiptLink: (batchRef: string, lineNo: number, body: FinanceReceiptLinkRequest) => financeFetch<FinanceReceiptLinkPreview>(
+    `/imports/${encodeURIComponent(batchRef)}/rows/${lineNo}/receipt-link/preview`, { method: "POST", body: JSON.stringify(body) },
+  ),
+  linkReceipt: (batchRef: string, lineNo: number, body: FinanceReceiptLinkConfirm) => financeFetch<components["schemas"]["FinanceReceiptLinkOut"]>(
+    `/imports/${encodeURIComponent(batchRef)}/rows/${lineNo}/receipt-link`, { method: "POST", body: JSON.stringify(body) },
+  ),
+  previewReceiptUnlink: (batchRef: string, lineNo: number, body: FinanceReceiptLinkRequest) => financeFetch<FinanceReceiptLinkPreview>(
+    `/imports/${encodeURIComponent(batchRef)}/rows/${lineNo}/receipt-unlink/preview`, { method: "POST", body: JSON.stringify(body) },
+  ),
+  unlinkReceipt: (batchRef: string, lineNo: number, body: FinanceReceiptLinkConfirm) => financeFetch<components["schemas"]["FinanceReceiptLinkOut"]>(
+    `/imports/${encodeURIComponent(batchRef)}/rows/${lineNo}/receipt-unlink`, { method: "POST", body: JSON.stringify(body) },
+  ),
+  entrySources: (rowRef: string, signal?: AbortSignal) => financeFetch<components["schemas"]["FinanceEntrySourcePage"]>(
+    `/entries/${encodeURIComponent(rowRef)}/sources`, { signal },
+  ),
+  previewCorrection: (rowRef: string, values: FinanceEntryCorrectionValues) => financeFetch<FinanceEntryCorrectionPreview>(
+    `/entries/${encodeURIComponent(rowRef)}/correction/preview`, { method: "POST", body: JSON.stringify({ row: values }) },
+  ),
+  correctEntry: (rowRef: string, body: FinanceEntryCorrectionConfirm) => financeFetch<components["schemas"]["FinanceEntryCorrectionOut"]>(
+    `/entries/${encodeURIComponent(rowRef)}/correction`, { method: "POST", body: JSON.stringify(body) },
   ),
   invokePersonalAgent: (body: PersonalAgentInvokeRequest) => ownerFetch<PersonalAgentInvokeResponse>(
     AGENT_BASE, "/invoke", { method: "POST", body: JSON.stringify(body) },

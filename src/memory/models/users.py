@@ -115,6 +115,10 @@ class User(Base):
         Args:
             include_sensitive: Include sensitive fields (password_hash)
         """
+        private_settings = {"companion_rooms"}
+        # edition:personal begin crowdworks
+        private_settings.add("crowdworks_applicant_profile")
+        # edition:personal end crowdworks
         result = {
             "id": str(self.id),
             "username": self.username,
@@ -130,7 +134,10 @@ class User(Base):
             "created_at": self.created_at.isoformat() if self.created_at else None,
             "updated_at": self.updated_at.isoformat() if self.updated_at else None,
             "last_login": self.last_login.isoformat() if self.last_login else None,
-            "settings": self.user_settings,
+            # Owner-only fields are exposed only by /users/me/settings.
+            "settings": {k: v for k, v in (self.user_settings or {}).items()
+                         if k not in private_settings}
+            if isinstance(self.user_settings, dict) else {},
         }
         if include_sensitive:
             result["password_hash"] = self.password_hash
@@ -232,8 +239,8 @@ class ExternalIdentityBinding(Base):
 class ScopedMemoryPrincipal(Base):
     """Durable settings for a non-``users`` Scoped Memory principal.
 
-    Integrations such as Discord use an immutable, namespaced principal key
-    (for example ``discord:<guild_id>:<user_id>``).  They must not be forced
+    External chat integrations use an immutable, namespaced principal key
+    (for example ``<integration>:<scope_id>:<user_id>``).  They must not be forced
     through the authenticated ``users`` table or represented by a synthetic
     User row.  The memory rows themselves continue to carry the canonical key
     in their existing string owner column; this small store only keeps
@@ -262,6 +269,7 @@ class ScopedMemoryPrincipal(Base):
         }
 
 
+# edition:personal begin sns
 class UserXCookieCredential(Base):
     """One encrypted X Cookie credential (or an explicit disabled tombstone).
 
@@ -305,6 +313,7 @@ class UserXCookieCredential(Base):
             "disabled": bool(self.disabled),
             "updated_at": self.updated_at.isoformat() if self.updated_at else None,
         }
+# edition:personal end sns
 
 
 class LongLivedApiToken(Base):

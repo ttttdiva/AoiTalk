@@ -1,21 +1,14 @@
 """Administrator-only immutable action policy management."""
 from contextlib import asynccontextmanager
-from datetime import datetime
 import inspect
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from src.api.operations import Operations, Depends
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
 from pydantic import BaseModel, ConfigDict, Field
 
-from ..services.agent_action_policy_service import AgentActionPolicyService
-from ..services.integration_action_registry import ActionPolicyError
-
-
-class PolicyCreate(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-    agent_id: str
-    display_name: str = Field(min_length=1, max_length=160)
-    idempotency_key: str = Field(min_length=1, max_length=255)
+from ..services.agent_action_policy_service import ActionPolicyError, AgentActionPolicyService
 
 
 class PolicyUpdate(BaseModel):
@@ -31,13 +24,8 @@ class PolicyRevisionCreate(BaseModel):
     idempotency_key: str = Field(min_length=1, max_length=255)
     action_type: str = Field(min_length=1, max_length=80)
     connection_id: str
-    authorization_mode: Literal["human_approval", "bounded_auto"]
     constraints: dict
     rate_limit: dict
-    dedupe_window_seconds: int = Field(ge=0, le=31536000, strict=True)
-    fallback_behavior: Literal["require_approval", "block"] = "block"
-    active_from: datetime | None = None
-    active_until: datetime | None = None
 
 
 async def policy_actor(request, get_user):
@@ -80,26 +68,14 @@ def create_agent_action_policy_router(get_db_manager, get_user_from_request, req
                                       *, policy_service=None, config=None):
     manager = get_db_manager() if callable(get_db_manager) else get_db_manager
     service = policy_service or AgentActionPolicyService(manager, config=config)
-    router = APIRouter(prefix="/api/agent-action-policies", tags=["agent-action-policies"], dependencies=[Depends(require_auth_dependency)])
+    router = Operations(prefix="/api/agent-action-policies", tags=["agent-action-policies"], dependencies=[Depends(require_auth_dependency)])
 
     @router.get("")
-    async def list_policies(request: Request, agent_id: str):
+    async def list_policies(request: Request, connection_id: str):
         actor = await policy_actor(request, get_user_from_request)
         async with policy_session(get_db_manager) as session:
-            rows = await service.list_policies(session, actor_user_id=actor, agent_id=agent_id)
+            rows = await service.list_policies(session, actor_user_id=actor, connection_id=connection_id)
             return {"success": True, "policies": rows, "total": len(rows)}
-
-    @router.post("", status_code=201)
-    async def create_policy(request: Request, payload: PolicyCreate):
-        actor = await policy_actor(request, get_user_from_request)
-        async with policy_session(get_db_manager) as session:
-            return {"success": True, "policy": await service.create_policy(session, actor_user_id=actor, **payload.model_dump())}
-
-    @router.get("/{policy_id}")
-    async def get_policy(request: Request, policy_id: str):
-        actor = await policy_actor(request, get_user_from_request)
-        async with policy_session(get_db_manager) as session:
-            return {"success": True, "policy": await service.get_policy(session, policy_id, actor_user_id=actor)}
 
     @router.patch("/{policy_id}")
     async def update_policy(request: Request, policy_id: str, payload: PolicyUpdate):

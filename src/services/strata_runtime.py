@@ -6,6 +6,8 @@ same serve/server.py command emitted by upstream write_run_script(), never setup
 
 from __future__ import annotations
 
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import errno
 import hashlib
 import importlib
@@ -16,6 +18,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -35,6 +38,12 @@ from src.llm.openai_compatible_local_profiles import (
     STRATA_SOURCE_REPOSITORY,
     STRATA_SOURCE_REVISION,
     STRATA_DEEPSEEK_MODEL_ID,
+    STRATA_HY4_MODEL_ID,
+    STRATA_QWEN4_MODEL_ID,
+    # edition:personal begin personal
+    STRATA_QWEN4_UD_MODEL_ID,
+    # edition:personal end personal
+    STRATA_QWEN4_UNBOUND_MODEL_ID,
     _config_get,
     normalize_openai_compatible_base_url,
     strata_model_profile,
@@ -42,7 +51,7 @@ from src.llm.openai_compatible_local_profiles import (
 
 SOURCE_URL = STRATA_MANIFEST.archive_url
 ENGINE_URL = STRATA_MANIFEST.engine_url
-MAX_SOURCE_BYTES = 128 * 1024 * 1024
+MAX_SOURCE_BYTES = 192 * 1024 * 1024
 # The setup source is small enough to pin as an archive and a canonical
 # extracted-tree digest.  The latter lets an already extracted managed cache
 # be verified without trusting the revision-only marker.
@@ -55,6 +64,11 @@ SOURCE_TREE_FILE_COUNT = STRATA_MANIFEST.file_count
 SOURCE_TREE_BYTES = STRATA_MANIFEST.tree_bytes
 SOURCE_TREE_BYTES_NORMALIZED = STRATA_MANIFEST.tree_bytes_normalized
 _SOURCE_MARKER_NAME = ".aoitalk-strata-source.json"
+# The tree digest is I/O bound (thousands of small files). Reading ahead on a
+# pool keeps the disk busy while the single hashing thread consumes files in
+# the canonical sorted order, so the digest is byte-for-byte the serial one.
+_SOURCE_DIGEST_READ_WORKERS = 16
+_SOURCE_DIGEST_READ_AHEAD = 64
 _GGUF_SHARD_RE = re.compile(
     r"^(?P<prefix>.+)-(?P<index>\d{5})-of-(?P<count>\d{5})\.gguf$",
     re.IGNORECASE,
@@ -334,11 +348,15 @@ def _canonical_model_root(config: Any, value: Any, *, label: str) -> Path:
 
 
 def _is_reparse_point(path: Path) -> bool:
+    # One lstat answers every case: POSIX/Windows symlinks (S_ISLNK) and
+    # Windows junctions or other reparse points (attribute 0x400). An entry
+    # that cannot be examined is never trusted.
     try:
-        attributes = int(getattr(os.lstat(str(path)), "st_file_attributes", 0))
+        info = os.lstat(str(path))
+        attributes = int(getattr(info, "st_file_attributes", 0))
     except (OSError, ValueError):
         return True
-    return path.is_symlink() or os.path.islink(str(path)) or bool(attributes & 0x400)
+    return stat.S_ISLNK(info.st_mode) or bool(attributes & 0x400)
 
 
 def _source_bytes_digest(
@@ -362,7 +380,9 @@ def _source_bytes_digest(
         if _is_reparse_point(root):
             raise ValueError("Strata source tree cannot contain symlinks or junctions")
         if source_files is None:
-            entries = list(root.rglob("*"))
+            entries = [
+                (path.relative_to(root).as_posix(), path) for path in root.rglob("*")
+            ]
         else:
             # The marker's path list is untrusted. Its aggregate digest and
             # count must match the compiled manifest; runtime-generated files
@@ -389,41 +409,71 @@ def _source_bytes_digest(
                 path = root / value
                 if not path.is_file():
                     raise ValueError("Strata source treeのfileが不足しています")
-                entries.append(path)
-        for entry in entries:
+                entries.append((value, path))
+        for _relative, entry in entries:
             if entry.name != _SOURCE_MARKER_NAME and _is_reparse_point(entry):
                 raise ValueError("Strata source tree cannot contain symlinks or junctions")
         files = sorted(
-            (path for path in entries if path.is_file()),
-            key=lambda path: path.relative_to(root).as_posix(),
+            ((relative, path) for relative, path in entries if path.is_file()),
+            key=lambda item: item[0],
         )
-        for path in files:
+        # Every file and every ancestor directory is checked for links before
+        # any content is hashed. A directory shared by many files is examined
+        # once per verification (never remembered across calls).
+        directory_is_link: dict[str, bool] = {}
+        hashed: list[tuple[Path, str]] = []
+        for relative, path in files:
             if path.name == _SOURCE_MARKER_NAME:
                 continue
-            relative_path = path.relative_to(root)
-            if _is_reparse_point(path) or any(
-                _is_reparse_point(root / parent)
-                for parent in relative_path.parents
-                if str(parent) != "."
-            ):
+            parts = relative.split("/")
+            if _is_reparse_point(path):
                 raise ValueError("Strata source tree cannot contain symlinks or junctions")
-            relative = relative_path.as_posix()
-            data = path.read_bytes()
-            if normalize_windows_text and path.suffix.casefold() in {
-                ".bat",
-                ".cmd",
-                ".ps1",
-                ".sh",
-            }:
-                data = data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
-            file_count += 1
-            total_bytes += len(data)
-            digest.update(relative.encode("utf-8"))
-            digest.update(b"\0")
-            digest.update(str(len(data)).encode("ascii"))
-            digest.update(b"\0")
-            digest.update(data)
-            digest.update(b"\0")
+            for depth in range(1, len(parts)):
+                ancestor = "/".join(parts[:depth])
+                linked = directory_is_link.get(ancestor)
+                if linked is None:
+                    linked = _is_reparse_point(root.joinpath(*parts[:depth]))
+                    directory_is_link[ancestor] = linked
+                if linked:
+                    raise ValueError(
+                        "Strata source tree cannot contain symlinks or junctions"
+                    )
+            hashed.append((path, relative))
+        if hashed:
+            with ThreadPoolExecutor(
+                max_workers=min(_SOURCE_DIGEST_READ_WORKERS, len(hashed)),
+                thread_name_prefix="strata-source-digest",
+            ) as pool:
+                window: deque = deque()
+                position = 0
+                try:
+                    while position < len(hashed) or window:
+                        while (
+                            position < len(hashed)
+                            and len(window) < _SOURCE_DIGEST_READ_AHEAD
+                        ):
+                            window.append(pool.submit(hashed[position][0].read_bytes))
+                            position += 1
+                        path, relative = hashed[position - len(window)]
+                        data = window.popleft().result()
+                        if normalize_windows_text and path.suffix.casefold() in {
+                            ".bat",
+                            ".cmd",
+                            ".ps1",
+                            ".sh",
+                        }:
+                            data = data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+                        file_count += 1
+                        total_bytes += len(data)
+                        digest.update(relative.encode("utf-8"))
+                        digest.update(b"\0")
+                        digest.update(str(len(data)).encode("ascii"))
+                        digest.update(b"\0")
+                        digest.update(data)
+                        digest.update(b"\0")
+                finally:
+                    for pending in window:
+                        pending.cancel()
     except (OSError, RuntimeError, ValueError) as exc:
         if isinstance(exc, ValueError) and "source tree" in str(exc):
             raise
@@ -446,7 +496,7 @@ def _check_source_extras(root: Path, source_files: list[str], allowed: set[str])
     for directory, dirs, names in os.walk(root, followlinks=False):
         relative_dir = Path(directory).relative_to(root).as_posix()
         dirs[:] = [name for name in dirs if name != "__pycache__" and not (
-            relative_dir == "." and (
+            relative_dir in {".", "terminal"} and (
                 name in {
                     ".git",
                     ".venv",
@@ -456,11 +506,11 @@ def _check_source_extras(root: Path, source_files: list[str], allowed: set[str])
                 }
                 or name.startswith("build-")
             )
-        ) and not (relative_dir == "third_party" and name == "llama.cpp")]
+        ) and not (relative_dir == "terminal" and name == "python") and not (relative_dir == "third_party" and name == "llama.cpp")]
         for name in names:
             path = Path(directory) / name
             relative = path.relative_to(root).as_posix()
-            generated_script = relative_dir == "." and (
+            generated_script = relative_dir in {".", "terminal"} and (
                 name.startswith("run-") or name.startswith("build-")
             ) and path.suffix in {".bat", ".sh"}
             if relative not in inventory and relative not in allowed and not generated_script and path.suffix.casefold() in {
@@ -516,7 +566,7 @@ def _source_tree_matches_pin(
         if manifest is not None and manifest != STRATA_MANIFEST:
             _check_source_extras(root, source_files, set())
             return True
-        candidate_root = "engine-feed/engine/0.1.55-windows-x86_64-cuda-cuda13/"
+        candidate_root = "engine-feed/engine/0.1.56-windows-x86_64-cuda-cuda13/"
         candidates = {candidate_root + name for name in ("strata_kq.dll", "cublas64_13.dll", "cublasLt64_13.dll")}
         _check_source_extras(root, source_files, candidates)
         allowed = _verified_generated_component_files(root)
@@ -552,6 +602,9 @@ def normalize_strata_settings(raw: Any) -> dict[str, Any]:
         "prefill",
         "vram_reserve_mib",
         "expert_cache",
+        "mtp_enabled",
+        "ple_io",
+        "mtp_spec",
     }
     if set(raw) - allowed:
         raise ValueError("Strataの未対応設定です")
@@ -606,6 +659,14 @@ def normalize_strata_settings(raw: Any) -> dict[str, Any]:
                 )
         elif key == "auto_start" and not isinstance(value, bool):
             raise ValueError("strata.auto_start は真偽値で指定してください")
+        elif key == "ple_io":
+            if not isinstance(value, str) or value not in {"direct", "mmap", "ram"}:
+                raise ValueError("strata.ple_io must be direct, mmap or ram")
+        elif key == "mtp_spec":
+            if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= 8:
+                raise ValueError("strata.mtp_spec must be an integer from 1 to 8")
+        elif key == "mtp_enabled" and not isinstance(value, bool):
+            raise ValueError("strata.mtp_enabled は真偽値で指定してください")
         result[key] = value
     if result.get("vision", "none") not in {"none", "cpu", "gpu"}:
         raise ValueError("strata.vision はnone/cpu/gpuで指定してください")
@@ -616,17 +677,48 @@ def normalize_strata_settings(raw: Any) -> dict[str, Any]:
     return result
 
 
+def strata_config_key(model: str) -> str:
+    if model.casefold() == "hy4-flash-sq-96":
+        return "openai_compatible_local.strata.hy4"
+    if model.casefold() == STRATA_QWEN4_MODEL_ID:
+        return "openai_compatible_local.strata.qwen4"
+    if model.casefold() == STRATA_QWEN4_UNBOUND_MODEL_ID:
+        return "openai_compatible_local.strata.qwen4_unbound"
+    # edition:personal begin personal
+    if model.casefold() == STRATA_QWEN4_UD_MODEL_ID:
+        return "openai_compatible_local.strata.qwen4_ud"
+    # edition:personal end personal
+    return "openai_compatible_local.strata"
+
+
 def strata_settings(
     config: Any, *, model: str, platform_name: str | None = None
 ) -> dict[str, Any]:
     profile = strata_model_profile(model)
     if profile is None:
         raise ValueError("未対応のStrata profileです")
-    manifest = _strata_manifest_for_profile(profile)
-    deepseek = _is_deepseek_profile(profile)
-    raw = _config_get(config, "openai_compatible_local.strata", {})
+    raw = _config_get(config, strata_config_key(model), {})
     raw = raw if isinstance(raw, dict) else {}
     platform_name = platform_name or sys.platform
+    if model.casefold() == "hy4-flash-sq-96":
+        from .strata_hy4 import settings_for
+        return settings_for(config, raw, profile, platform_name)
+    if model.casefold() == STRATA_QWEN4_MODEL_ID:
+        from .strata_qwen4 import qwen4_settings
+
+        return qwen4_settings(config, raw, profile, platform_name)
+    if model.casefold() == STRATA_QWEN4_UNBOUND_MODEL_ID:
+        from .strata_qwen4_unbound import settings_for
+
+        return settings_for(config, raw, profile, platform_name)
+    # edition:personal begin personal
+    if model.casefold() == STRATA_QWEN4_UD_MODEL_ID:
+        from .strata_qwen4_ud import settings_for
+
+        return settings_for(config, raw, profile, platform_name)
+    # edition:personal end personal
+    manifest = _strata_manifest_for_profile(profile)
+    deepseek = _is_deepseek_profile(profile)
     if deepseek:
         source = str(
             os.getenv("STRATA_DEEPSEEK_SOURCE_ROOT")
@@ -650,6 +742,21 @@ def strata_settings(
             )
     else:
         source_root = _canonical_source_root(config, source)
+        # The previous AoiTalk-managed Qwen pin is persisted as an absolute
+        # directory. Upgrade that exact revision slot, never an arbitrary
+        # operator-selected checkout or the independently pinned DeepSeek.
+        if (
+            not deepseek
+            and source_root.name == "ffa80d73133ea5c548aefe57889a16e8085a938f"
+            and source_root.parent.name == "strata"
+            and not os.getenv("STRATA_SOURCE_ROOT")
+        ):
+            source_root = _canonical_source_root(
+                config, str(source_root.parent / STRATA_SOURCE_REVISION)
+            )
+    # v0.2.16 moved the source checkout's runtime/configuration into terminal/.
+    # DeepSeek's separately pinned v0.2.4 stays on the original layout.
+    control_root = source_root if deepseek else source_root / "terminal"
     data_dir = str(os.getenv("STRATA_DATA_DIR") or raw.get("data_dir") or "").strip()
     if not data_dir:
         from src.services.local_llm_paths import resolve_llama_cpp_model_root
@@ -725,15 +832,19 @@ def strata_settings(
             "runtime_profile": profile,
             "source_manifest": manifest,
             "engine_version": _strata_engine_version_for_profile(profile),
-            "config_path": str(source_root / profile["config_filename"]),
+            "config_path": str(control_root / profile["config_filename"]),
+            "qwen_control_root": str(control_root),
             "python": str(
                 _deepseek_control_python(source_root, profile)
                 if deepseek
-                else source_root
-                / (
-                    ".venv/Scripts/python.exe"
-                    if platform_name.startswith("win")
-                    else ".venv/bin/python"
+                else (
+                    control_root / "python/python.exe"
+                    if platform_name.startswith("win") and (control_root / "python/python.exe").is_file()
+                    else control_root / (
+                        ".venv/Scripts/python.exe"
+                        if platform_name.startswith("win")
+                        else ".venv/bin/python"
+                    )
                 )
             ),
             "platform_supported": (
@@ -764,7 +875,7 @@ def strata_base_url(config: Any, *, model: str) -> str:
         and deployment.effective_base_url
     ):
         return normalize_openai_compatible_base_url(deployment.effective_base_url)
-    raw = _config_get(config, "openai_compatible_local.strata", {})
+    raw = _config_get(config, strata_config_key(model), {})
     raw = raw if isinstance(raw, dict) else {}
     configured = str(
         os.getenv("OPENAI_COMPATIBLE_LOCAL_BASE_URL")
@@ -777,7 +888,8 @@ def strata_base_url(config: Any, *, model: str) -> str:
     if configured and not managed:
         return normalize_openai_compatible_base_url(configured)
     host = str(raw.get("host") or "127.0.0.1")
-    port = raw.get("port", 8080)
+    profile = strata_model_profile(model) or {}
+    port = raw.get("port", profile.get("default_port", 8080))
     normalize_strata_settings({"host": host, "port": port})
     if ":" in host:
         host = f"[{host}]"
@@ -1045,6 +1157,7 @@ def verify_strata_engine(
         result = subprocess.run(
             [str(executable), "--version"], cwd=root, env=env,
             capture_output=True, text=True, timeout=15, check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except OSError as exc:
         elapsed_ms = (time.monotonic_ns() - started_ns) // 1_000_000
@@ -1107,14 +1220,25 @@ def _strata_config_path_values(
         options = {
             "--pack": "gguf" if deepseek and use_gguf_root else "data",
             "--mtp": "data",
+            "--draft-model": "data",
+            "--mtp-draft-vocab": "data",
             "--native": "gguf" if use_gguf_root else "data",
+            "--model": "gguf" if use_gguf_root else "data",
             "--ple-gguf": "gguf" if use_gguf_root else "data",
         }
+        if config.get("arch") == "hy4flash":
+            options["--engram"] = "data"
+        if config.get("arch") in {"hy4flash", "qwen4exp_q4_lite"}:
+            options["--vision"] = "data"
         for index, value in enumerate(args[:-1]):
             role = options.get(value)
             if role is None or args[index + 1].startswith("--"):
                 continue
             slots.append((role, args, index + 1, args[index + 1]))
+    if config.get("arch") == "qwen4exp_q4_lite":
+        mtp = config.get("qwen4_mtp")
+        if isinstance(mtp, str):
+            slots.append(("gguf" if use_gguf_root else "data", config, "qwen4_mtp", mtp))
     tokenizer = config.get("tokenizer")
     if isinstance(tokenizer, str):
         slots.append(
@@ -1159,6 +1283,14 @@ def relocate_strata_artifact_paths(
     an existing external tree are candidates for relocation.
     """
 
+    offline_ids = {STRATA_HY4_MODEL_ID, STRATA_QWEN4_UNBOUND_MODEL_ID}
+    # edition:personal begin personal
+    offline_ids.add(STRATA_QWEN4_UD_MODEL_ID)
+    # edition:personal end personal
+    if (settings.get("runtime_profile") or {}).get("id") in offline_ids:
+        # This config binds generated files separately from the shared originals.
+        # A path change requires offline preparation, never a legacy rewrite.
+        return {}
     config_path = Path(settings["config_path"])
     source_root = Path(settings["source_root"])
     data_root = Path(settings["data_dir"])
@@ -1221,7 +1353,7 @@ def relocate_strata_artifact_paths(
                     external.append(path.resolve(strict=False))
             except (OSError, RuntimeError):
                 continue
-        if not external:
+        if not external or all(_strata_path_is_within(path, target_root) for path in external):
             continue
         try:
             old_root = Path(os.path.commonpath([str(path) for path in external]))
@@ -1279,13 +1411,31 @@ def strata_prepared_config(settings: dict[str, Any]) -> dict[str, Any]:
     root = Path(settings["source_root"])
     profile = settings.get("runtime_profile")
     profile = profile if isinstance(profile, dict) else {}
+    if profile.get("id") == "hy4-flash-sq-96":
+        from .strata_hy4 import prepared
+        return prepared(settings)
     deepseek = _is_deepseek_profile(profile)
+    if profile.get("id") == STRATA_QWEN4_MODEL_ID:
+        from .strata_qwen4 import qwen4_prepared_config
+
+        return qwen4_prepared_config(settings)
+    if profile.get("id") == STRATA_QWEN4_UNBOUND_MODEL_ID:
+        from .strata_qwen4_unbound import prepared
+
+        return prepared(settings)
+    # edition:personal begin personal
+    if profile.get("id") == STRATA_QWEN4_UD_MODEL_ID:
+        from .strata_qwen4_ud import prepared
+
+        return prepared(settings)
+    # edition:personal end personal
     expected_engine_version = _strata_engine_version_for_profile(profile)
     if not settings["platform_supported"]:
         raise ValueError("Strata managed runtimeはWindows/Linux x86-64向けです")
+    control_root = Path(settings.get("qwen_control_root") or root)
     for path in (
         Path(settings["python"]),
-        root / "serve/server.py",
+        control_root / "serve/server.py",
         Path(settings["config_path"]),
     ):
         if not path.is_file():
@@ -1336,7 +1486,7 @@ def strata_prepared_config(settings: dict[str, Any]) -> dict[str, Any]:
             "Strata engine/GGUFが不足しています。セットアップを再実行してください"
         )
     selected_executable = resolved_path(cfg["exe"])
-    executable_within = _strata_path_is_within(selected_executable, root)
+    executable_within = _strata_path_is_within(selected_executable, control_root)
     if deepseek:
         executable_within = _strata_path_is_within(
             selected_executable,
@@ -1345,7 +1495,7 @@ def strata_prepared_config(settings: dict[str, Any]) -> dict[str, Any]:
                 or _deepseek_component_root(root, profile)
             ),
         )
-    if Path(str(cfg.get("cwd") or "")).resolve() != root.resolve() or not executable_within:
+    if Path(str(cfg.get("cwd") or "")).resolve() != control_root.resolve() or not executable_within:
         raise ValueError("Strata engine/cwdは固定source_root配下で指定してください")
     _strata_engine_metadata(
         selected_executable, expected_version=expected_engine_version
@@ -1462,15 +1612,41 @@ def strata_prepared_config(settings: dict[str, Any]) -> dict[str, Any]:
             raise ValueError(
                 "Strata pack artifactが不完全です。セットアップを再実行してください"
             )
-        if not mtp_value or not present(mtp_value, kind="dir"):
-            raise ValueError(
-                "Strata MTP artifactが不足しています。セットアップを再実行してください"
-            )
-        mtp = resolved_path(mtp_value)
-        if not (mtp / "experts.bin").is_file():
-            raise ValueError(
-                "Strata MTP artifactが不完全です。セットアップを再実行してください"
-            )
+        if str(cfg.get("drafting") or "").strip().casefold() == "dflash2":
+            # Upstream resolves the drafter under the same model-data root as
+            # --pack; a DFlash2-only setup has no MTP tensor directory.
+            draft_root = pack.parent.parent / "dflash2"
+            if not _strata_path_is_within(draft_root, Path(settings["data_dir"])):
+                raise ValueError("Strata DFlash2 artifact must be under data_dir")
+            draft_files = {
+                "qwen3.8-flash-next-dflash2.q4_0.pack": 522458112,
+                "qwen3.8-flash-next-dflash2.q4_0-selq4.pack": 339694592,
+            }
+            if not any(
+                (draft_root / name).is_file()
+                and not _is_reparse_point(draft_root / name)
+                and (draft_root / name).stat().st_size == size
+                for name, size in draft_files.items()
+            ):
+                raise ValueError("Strata DFlash2 artifact is missing or incomplete")
+            if not any(
+                path.is_file() and path.stat().st_size > 0
+                for path in (
+                    draft_root / "draft_vocab.bin",
+                    control_root / "data" / "draft_vocab.bin",
+                )
+            ):
+                raise ValueError("Strata DFlash2 draft vocabulary is missing")
+        else:
+            if not mtp_value or not present(mtp_value, kind="dir"):
+                raise ValueError(
+                    "Strata MTP artifactが不足しています。セットアップを再実行してください"
+                )
+            mtp = resolved_path(mtp_value)
+            if not (mtp / "experts.bin").is_file():
+                raise ValueError(
+                    "Strata MTP artifactが不完全です。セットアップを再実行してください"
+                )
         if not profile_value or not present(profile_value, kind="file"):
             raise ValueError(
                 "Strata expert profileが不足しています。セットアップを再実行してください"
@@ -1509,8 +1685,23 @@ def strata_prepared_config(settings: dict[str, Any]) -> dict[str, Any]:
 
 
 def strata_launch_plan(
-    config: Any, *, model: str, platform_name: str | None = None
+    config: Any,
+    *,
+    model: str,
+    platform_name: str | None = None,
+    verify: bool = True,
 ) -> tuple[list[str], Path]:
+    """Return the managed Strata launch argv and working directory.
+
+    ``verify=True`` is the spawn gate: the pinned source tree and the engine
+    version are verified before any process may be started. ``verify=False``
+    only skips those two expensive checks (a full SHA-256 pass over the
+    source tree and a ``--version`` subprocess); settings, artifact
+    relocation, the prepared config and the returned argv/cwd are identical,
+    so a caller that only needs the plan (e.g. a launch fingerprint) can read
+    it cheaply and leave the verification to the spawn path.
+    """
+
     import logging
 
     stage = "settings"
@@ -1519,35 +1710,70 @@ def strata_launch_plan(
         if not settings["auto_start"]:
             raise ValueError("Strata endpointはoperator管理です")
         profile = settings.get("runtime_profile")
-        stage = "sourceverify"
-        if _is_deepseek_profile(profile):
-            verify_strata_source(
-                Path(settings["source_root"]),
-                manifest=_strata_manifest_for_profile(profile),
-            )
-        else:
-            # Keep the established one-argument call shape for existing Qwen
-            # integrations and their source-integrity gate.
-            verify_strata_source(Path(settings["source_root"]))
+        qwen4 = model.casefold() == STRATA_QWEN4_MODEL_ID
+        qwen4_unbound = model.casefold() == STRATA_QWEN4_UNBOUND_MODEL_ID
+        qwen4_ud = False
+        # edition:personal begin personal
+        qwen4_ud = model.casefold() == STRATA_QWEN4_UD_MODEL_ID
+        # edition:personal end personal
+        hy4 = model.casefold() == "hy4-flash-sq-96"
+        if verify and hy4:
+            from .strata_hy4 import verify_install
+            verify_install(settings, full=True)
+        elif verify and qwen4:
+            from .strata_qwen4 import verify_qwen4_control
+
+            verify_qwen4_control(settings)
+        elif verify and not (qwen4_unbound or qwen4_ud):
+            stage = "sourceverify"
+            if _is_deepseek_profile(profile):
+                verify_strata_source(
+                    Path(settings["source_root"]),
+                    manifest=_strata_manifest_for_profile(profile),
+                )
+            else:
+                # Keep the established one-argument call shape for existing Qwen
+                # integrations and their source-integrity gate.
+                verify_strata_source(Path(settings["source_root"]))
         stage = "relocate"
-        relocate_strata_artifact_paths(settings)
+        if not hy4:
+            relocate_strata_artifact_paths(settings)
         stage = "prepared"
         prepared = strata_prepared_config(settings)
-        stage = "version"
-        if _is_deepseek_profile(profile):
-            verify_strata_engine(
-                prepared,
-                expected_version=_strata_engine_version_for_profile(profile),
-                expected_program=str(profile.get("engine_probe_name") or "strata-dsv41"),
-                expected_build_id=str(profile.get("engine_probe_build") or "d2d198a49"),
-            )
-        else:
-            verify_strata_engine(prepared)
+        if verify:
+            stage = "version"
+            if hy4:
+                from .strata_hy4 import verify_engine
+                verify_engine(settings)
+            elif qwen4:
+                from .strata_qwen4 import verify_qwen4_engine
+
+                verify_qwen4_engine(settings)
+            elif qwen4_unbound:
+                from .strata_qwen4_unbound import verify_launch
+
+                verify_launch(settings)
+            # edition:personal begin personal
+            elif qwen4_ud:
+                from .strata_qwen4_ud import verify_launch
+
+                verify_launch(settings)
+            # edition:personal end personal
+            elif _is_deepseek_profile(profile):
+                verify_strata_engine(
+                    prepared,
+                    expected_version=_strata_engine_version_for_profile(profile),
+                    expected_program=str(profile.get("engine_probe_name") or "strata-dsv41"),
+                    expected_build_id=str(profile.get("engine_probe_build") or "d2d198a49"),
+                )
+            else:
+                verify_strata_engine(prepared)
         stage = "arguments"
         # Matches upstream setup.py write_run_script(), omitting only --open.
+        control_root = Path(settings.get("qwen_control_root") or settings["source_root"])
         args = [
             settings["python"],
-            str(Path(settings["source_root"]) / "serve/server.py"),
+            str(control_root / "serve/server.py"),
             "--engine",
             "strata",
             "--config",
@@ -1561,7 +1787,7 @@ def strata_launch_plan(
         # vision keeps the existing eager initialization contract.
         if not strata_vision_enabled(settings, prepared):
             args.append("--lazy")
-        return args, Path(settings["source_root"])
+        return args, control_root
     except Exception as exc:
         try:
             logging.getLogger("src.service_manager").warning(
@@ -1616,13 +1842,10 @@ def _strata_lifecycle_lease_count(config: Any, *, model: str) -> int:
         return 0
 
 
-def strata_api_key(config: Any) -> str:
-    return str(
-        os.getenv("OPENAI_COMPATIBLE_LOCAL_API_KEY")
-        or _config_get(config, "openai_compatible_local.api_key", "")
-        or _config_get(config, "openai_compatible_local_api_key", "")
-        or ""
-    ).strip()
+def strata_api_key(config: Any, endpoint: str) -> str:
+    from ..llm.openai_compatible_local_profiles import local_api_key_for_url
+
+    return local_api_key_for_url(config, endpoint).strip()
 
 
 def _is_http_loopback_url(url: str) -> bool:
@@ -1667,7 +1890,7 @@ def strata_readiness(
     startup_log_path: Path | None = None,
 ) -> dict[str, Any]:
     base_url = strata_base_url(config, model=model)
-    key = strata_api_key(config)
+    key = strata_api_key(config, base_url)
     managed_deepseek_loopback = (
         str(model).casefold() == STRATA_DEEPSEEK_MODEL_ID.casefold()
         and _is_http_loopback_url(base_url)
@@ -1680,6 +1903,11 @@ def strata_readiness(
         with urlopen(Request(url, headers=headers), timeout=2) as response:
             return json.load(response)
 
+    # 同梱の準備済み profile は、自分の既定コンテキスト長を使う。
+    prepared_ids = [STRATA_QWEN4_UNBOUND_MODEL_ID]
+    # edition:personal begin personal
+    prepared_ids.append(STRATA_QWEN4_UD_MODEL_ID)
+    # edition:personal end personal
     try:
         health = (fetch_json or fetch)(base_url.removesuffix("/v1") + "/health")
         models = (fetch_json or fetch)(base_url + "/models")
@@ -1696,11 +1924,11 @@ def strata_readiness(
             and isinstance(health.get("loaded"), bool)
         )
         health_context = health.get("max_context") if isinstance(health, dict) else None
-        profile = strata_model_profile(model)
+        profile = strata_model_profile(model) or {}
         raw_context = _config_get(
             config,
-            "openai_compatible_local.strata.context_size",
-            32768,
+            f"{strata_config_key(model)}.context_size",
+            profile["default_context_size"] if model.casefold() in prepared_ids else 32768,
         )
         configured_context = (
             profile.get("default_context_size", 32768)
@@ -1737,7 +1965,7 @@ def strata_readiness(
             and health_ok
             and context_ok
             and health.get("loaded") is False
-            and health.get("model") == model
+            and health.get("model") == profile.get("canonical_model", model)
             and isinstance(rows, list)
             and not rows
             and str(getattr(owned_process, "_aoi_local_runtime", "") or "")
@@ -1820,6 +2048,23 @@ def strata_setup_plan(
     platform_name = platform_name or sys.platform
     root = Path(settings["source_root"])
     profile = settings["runtime_profile"]
+    if profile.get("id") == "hy4-flash-sq-96":
+        raise ValueError("Hy4 setup はローカルファイル検証後に実行してください")
+    if profile.get("id") == STRATA_QWEN4_UNBOUND_MODEL_ID:
+        raise ValueError("Qwen4 Unbound はダウンロードを伴わないローカル準備を使用します")
+    # edition:personal begin personal
+    if profile.get("id") == STRATA_QWEN4_UD_MODEL_ID:
+        raise ValueError("Qwen4 UD はダウンロードを伴わないローカル準備を使用します")
+    # edition:personal end personal
+    if profile.get("id") == STRATA_QWEN4_MODEL_ID:
+        return [
+            settings["python"], str(root / "setup.py"), "--setup", "--no-start", "--yes",
+            "--family", profile["setup_family"], "--model", profile["setup_model"],
+            "--ple", "q8", "--mtp", "on", "--vision", "no",
+            "--context", str(settings["context_size"]), "--host", settings["host"],
+            "--port", str(settings["port"]), "--data-dir", settings["data_dir"],
+            *(["--gguf-dir", settings["gguf_dir"]] if settings.get("gguf_dir") else []),
+        ]
     prebuilt_url = _strata_manifest_for_profile(profile).engine_url
     args = [
         "--setup",
@@ -1844,6 +2089,8 @@ def strata_setup_plan(
     ]
     if settings.get("gguf_dir"):
         args += ["--gguf-dir", settings["gguf_dir"]]
+    if profile.get("setup_family") == "qwen" and profile.get("setup_model") == "IQ3_XXS":
+        args += ["--drafter", "dflash2"]
     if settings.get("vram_reserve_mib") is not None:
         args += ["--vram-reserve-mib", str(settings["vram_reserve_mib"])]
     if platform_name.startswith("win"):
@@ -2007,7 +2254,7 @@ def _load_control_modules(control_root: Path):
     return engine_component, signing
 
 def _verified_generated_component_files(root: Path) -> set[str]:
-    relative_root = Path("engine-feed/engine/0.1.55-windows-x86_64-cuda-cuda13")
+    relative_root = Path("engine-feed/engine/0.1.56-windows-x86_64-cuda-cuda13")
     folder = root / relative_root
     names = {"strata_kq.dll", "cublas64_13.dll", "cublasLt64_13.dll"}
     # No candidate means normal pre-setup source, with no verifier needed.
@@ -2021,8 +2268,8 @@ def _verified_generated_component_files(root: Path) -> set[str]:
         component = component_module.read_manifest(folder)
         if (component.id, component.version, component.platform, component.backend,
             component.variant, component.build_id) != (
-                "strata-engine", "0.1.55", "windows-x86_64", "cuda",
-                "cuda13", "99866a47a2b8+cuda13.0"):
+                "strata-engine", "0.1.56", "windows-x86_64", "cuda",
+                "cuda13", "06698c674673+cuda13.0"):
             raise ValueError("component identity mismatch")
         keys = signing.load_trusted_keys(environ={})
         if not keys:
@@ -2507,7 +2754,10 @@ def install_strata_source(
                 # call retains the same extraction boundary on that runtime.
                 bundle.extractall(unpacked, members=members)
         sources = list(unpacked.iterdir())
-        if len(sources) != 1 or not (sources[0] / "setup.py").is_file():
+        if len(sources) != 1 or not (
+            (sources[0] / "setup.py").is_file()
+            or (sources[0] / "terminal" / "setup.py").is_file()
+        ):
             raise ValueError("Strata source archiveの構成が不正です")
         tree_sha, file_count, tree_bytes = _canonical_tree_digest(sources[0])
         normalized_sha, normalized_count, normalized_bytes = _canonical_tree_digest(
@@ -2620,6 +2870,23 @@ def run_strata_setup(
     on_process_finished: Callable[[subprocess.Popen], None] | None = None,
 ) -> None:
     """Called exclusively by a confirmed setup task, never readiness/startup."""
+    if (settings.get("runtime_profile") or {}).get("id") == "hy4-flash-sq-96":
+        from .strata_hy4 import prepare
+        prepare(settings, cancel_event=cancel_event)
+        return
+    if (settings.get("runtime_profile") or {}).get("id") == STRATA_QWEN4_UNBOUND_MODEL_ID:
+        from .strata_qwen4_unbound import prepare
+
+        prepare(settings, cancel_event=cancel_event)
+        return
+    # edition:personal begin personal
+    if (settings.get("runtime_profile") or {}).get("id") == STRATA_QWEN4_UD_MODEL_ID:
+        from .strata_qwen4_ud import prepare
+
+        prepare(settings, cancel_event=cancel_event, on_process_started=on_process_started,
+                on_process_finished=on_process_finished)
+        return
+    # edition:personal end personal
     from src.services.local_llm_paths import repository_root
 
     repo = repository_root().resolve()
@@ -2655,7 +2922,14 @@ def run_strata_setup(
         else strata_setup_plan(effective_settings, platform_name=platform_name)
     )
     previous_config = _read_strata_user_config(Path(effective_settings["config_path"]))
-    if deepseek:
+    qwen4 = (profile or {}).get("id") == STRATA_QWEN4_MODEL_ID
+    if qwen4:
+        from .strata_qwen4 import verify_qwen4_control, verify_qwen4_engine
+
+        verify_qwen4_control(effective_settings)
+        verify_qwen4_engine(effective_settings)
+        Path(effective_settings["config_path"]).parent.mkdir(parents=True, exist_ok=True)
+    elif deepseek:
         install_strata_source(
             root,
             manifest=_strata_manifest_for_profile(profile),
@@ -2698,7 +2972,10 @@ def run_strata_setup(
                 "stdin": subprocess.DEVNULL,
                 # Some upstream repair paths consult this env instead of
                 # argv. Pin both, even when the parent process chose latest.
-                "env": {**os.environ, "STRATA_PREBUILT_URL": ENGINE_URL},
+                "env": {
+                    **os.environ,
+                    **(effective_settings["process_env"] if qwen4 else {"STRATA_PREBUILT_URL": ENGINE_URL}),
+                },
             }
             if (platform_name or sys.platform).startswith("win"):
                 kwargs["creationflags"] = getattr(
@@ -2716,6 +2993,9 @@ def run_strata_setup(
                 raise RuntimeError(
                     "Strata公式setupが失敗しました。logs/models/strata-setup.logを確認し、同じ設定で再試行してください"
                 )
+        if qwen4:
+            strata_prepared_config(effective_settings)
+            return
         _restore_strata_user_config(Path(effective_settings["config_path"]), previous_config)
         _restore_strata_performance_args(effective_settings)
         relocate_strata_artifact_paths(effective_settings)

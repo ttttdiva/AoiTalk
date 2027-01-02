@@ -74,6 +74,10 @@ class BrowserAgentSettings(BaseModel):
     enabled: bool = True
     jev_enabled: bool = True
     dedicated_enabled: bool = False
+    moltskin_enabled: bool = False
+    moltskin_launch_backend: Literal["manager", "verified_portable"] = "manager"
+    moltskin_profile_id: str = Field(default="", max_length=128)
+    moltskin_fallback_to_managed: bool = True
     max_steps: int = Field(default=24, ge=1, le=60)
     timeout_seconds: int = Field(default=300, ge=15, le=900)
     jev_model: str = JEV_DEFAULT_MODEL

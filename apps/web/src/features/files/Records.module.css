@@ -1,0 +1,8 @@
+.editor { max-height:55%; overflow:auto; padding:10px 12px; background:var(--muted); border-bottom:1px solid var(--border); }
+.editor h3 { font-size:var(--text-heading); margin:0 0 8px; }
+.editor form { display:flex; flex-wrap:wrap; align-items:end; gap:8px; }
+.editor label { flex:1 1 12rem; min-width:0; }
+.editor label:has(input[type=checkbox]) { flex:none; flex-direction:row; align-items:center; }
+.editor input:not([type=checkbox]),.editor textarea,.editor select { width:100%; min-width:0; }
+.editor textarea { max-height:8rem; }
+.editor form > :last-child { margin-left:auto; }

@@ -1,11 +1,10 @@
-"""Shared cross-process Skill target synchronization and atomic publication."""
+"""Shared cross-process lock and atomic publication for Skill files."""
 
 from __future__ import annotations
 
 import asyncio
 import errno
 import hashlib
-import json
 import math
 import os
 import stat
@@ -20,6 +19,7 @@ from typing import Any, Optional
 
 from .app_operation_lock import ACQUIRE_TIMEOUT_ENV_KEY, DEFAULT_ACQUIRE_TIMEOUT
 from .app_storage import get_workspaces_root
+from .workspace_private_storage import workspace_lock_directory
 
 _POLL_INTERVAL = 0.05
 
@@ -30,10 +30,6 @@ class SkillTargetIOError(RuntimeError):
 
 class SkillTargetLockTimeout(SkillTargetIOError):
     """The per-target cross-process lock could not be acquired in time."""
-
-
-class SkillTargetTransitionPending(SkillTargetIOError):
-    """A proposal file/DB transition has not yet been reconciled."""
 
 
 class _SkillTargetAcquireCancelled(Exception):
@@ -60,13 +56,16 @@ def _target_key(path: str | os.PathLike[str]) -> str:
 
 
 def _lock_root() -> Path:
-    root = get_workspaces_root() / ".locks"
-    if _is_link_or_reparse(root):
+    try:
+        root = workspace_lock_directory(get_workspaces_root())
+    except OSError as exc:
+        raise SkillTargetIOError("Unsafe workspace lock directory") from exc
+    if _is_link_or_reparse(root) or _is_link_or_reparse(root.parent):
         raise SkillTargetIOError(
             "Skill lock directory cannot be a link/reparse point"
         )
     root.mkdir(parents=True, exist_ok=True)
-    if _is_link_or_reparse(root):
+    if _is_link_or_reparse(root) or _is_link_or_reparse(root.parent):
         raise SkillTargetIOError(
             "Skill lock directory cannot be a link/reparse point"
         )
@@ -75,10 +74,6 @@ def _lock_root() -> Path:
 
 def skill_target_lock_path(path: str | os.PathLike[str]) -> Path:
     return _lock_root() / f"skill_target_{_target_key(path)}.lock"
-
-
-def skill_transition_journal_path(path: str | os.PathLike[str]) -> Path:
-    return _lock_root() / f"skill_target_{_target_key(path)}.journal.json"
 
 
 def _resolve_timeout(timeout: float | None) -> float:
@@ -350,93 +345,16 @@ def read_target_text(path: str | os.PathLike[str]) -> Optional[str]:
         return None
 
 
-def read_target_hash(path: str | os.PathLike[str]) -> Optional[str]:
-    text = read_target_text(path)
-    if text is None:
-        return None
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
-def read_skill_transition_journal(
-    path: str | os.PathLike[str],
-) -> Optional[dict[str, Any]]:
-    journal_path = skill_transition_journal_path(path)
-    try:
-        raw = journal_path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return None
-    try:
-        payload = json.loads(raw)
-    except (TypeError, ValueError, json.JSONDecodeError) as exc:
-        raise SkillTargetTransitionPending(
-            f"Skill transition journal is unreadable: {Path(path)}"
-        ) from exc
-    if (
-        not isinstance(payload, dict)
-        or payload.get("version") != 1
-        or not str(payload.get("proposal_id") or "").strip()
-        or payload.get("transition") not in {"apply", "rollback"}
-    ):
-        raise SkillTargetTransitionPending(
-            f"Skill transition journal is invalid: {Path(path)}"
-        )
-    return payload
-
-
-def assert_skill_target_stable(path: str | os.PathLike[str]) -> None:
-    if read_skill_transition_journal(path) is not None:
-        raise SkillTargetTransitionPending(
-            f"Skill target has an unfinished transition: {Path(path)}"
-        )
-
-
-def read_stable_skill_text(path: str | os.PathLike[str]) -> Optional[str]:
-    """Read an atomic target only if no transition exists before or after read."""
-    assert_skill_target_stable(path)
-    text = read_target_text(path)
-    assert_skill_target_stable(path)
-    return text
-
-
-def write_skill_transition_journal(
-    path: str | os.PathLike[str],
-    *,
-    proposal_id: str,
-    transition: str,
-    before_hash: Optional[str],
-    after_hash: Optional[str],
-) -> None:
-    if transition not in {"apply", "rollback"}:
-        raise ValueError("invalid Skill transition")
-    payload = {
-        "version": 1,
-        "proposal_id": str(proposal_id),
-        "transition": transition,
-        "before_hash": before_hash,
-        "after_hash": after_hash,
-    }
-    atomic_replace_text(
-        skill_transition_journal_path(path),
-        json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n",
-    )
-
-
-def clear_skill_transition_journal(path: str | os.PathLike[str]) -> None:
-    atomic_remove(skill_transition_journal_path(path))
-
-
 def publish_skill_text(path: str | os.PathLike[str], text: str) -> None:
-    """Direct writer publication: lock, reject in-flight proposal, atomic replace."""
-    with skill_target_lock(skill_namespace_lock_key(path)), skill_target_lock(path):
-        assert_skill_target_stable(path)
+    """Publish one Skill file while its directory's names are locked."""
+    with skill_target_lock(skill_namespace_lock_key(path)):
         assert_skill_aliases_available(path, text)
         atomic_replace_text(path, text)
 
 
 def delete_skill_text(path: str | os.PathLike[str]) -> bool:
-    """Direct writer deletion under the same per-target lock."""
-    with skill_target_lock(skill_namespace_lock_key(path)), skill_target_lock(path):
-        assert_skill_target_stable(path)
+    """Delete one Skill file under the same lock."""
+    with skill_target_lock(skill_namespace_lock_key(path)):
         target = Path(path)
         existed = target.exists()
         atomic_remove(target)
@@ -444,11 +362,7 @@ def delete_skill_text(path: str | os.PathLike[str]) -> bool:
 
 
 def skill_namespace_lock_key(path: str | os.PathLike[str]) -> Path:
-    """Reuse the existing cross-process lock for the canonical namespace.
-
-    Lock order is always namespace, then target. This is a lock key, not an
-    additional registry/file format. Project markdown has no alias metadata.
-    """
+    """Lock key shared by every writer of one Skill directory."""
     target = Path(path)
     root = target.parent.parent if target.name == "SKILL.md" else target.parent
     return root / ".skill-publication-namespace"
@@ -476,7 +390,7 @@ def assert_skill_aliases_available(path: str | os.PathLike[str], text: str) -> N
     for peer in sorted([*target.parent.glob("*.yaml"), *target.parent.glob("*.yml")]):
         if peer.resolve() == target.resolve():
             continue
-        content = read_stable_skill_text(peer)
+        content = read_target_text(peer)
         if content is not None and wanted & identities(peer, content):
             raise SkillTargetIOError("Skill canonical name or alias already belongs to another Skill")
 
@@ -484,22 +398,14 @@ def assert_skill_aliases_available(path: str | os.PathLike[str], text: str) -> N
 __all__ = [
     "SkillTargetIOError",
     "SkillTargetLockTimeout",
-    "SkillTargetTransitionPending",
     "assert_skill_aliases_available",
     "skill_namespace_lock_key",
     "async_skill_target_lock",
-    "assert_skill_target_stable",
     "atomic_remove",
     "atomic_replace_text",
-    "clear_skill_transition_journal",
     "delete_skill_text",
     "publish_skill_text",
-    "read_stable_skill_text",
-    "read_skill_transition_journal",
-    "read_target_hash",
     "read_target_text",
     "skill_target_lock",
     "skill_target_lock_path",
-    "skill_transition_journal_path",
-    "write_skill_transition_journal",
 ]

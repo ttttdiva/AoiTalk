@@ -19,7 +19,7 @@ import stat
 import uuid
 from pathlib import Path
 from collections.abc import Mapping
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, List
 from urllib.parse import urlsplit
 
 import aiohttp
@@ -520,6 +520,10 @@ class ComfyUIService:
         }
         if extra_data:
             payload["extra_data"] = json.loads(json.dumps(extra_data, ensure_ascii=False))
+        from .shared_resources.comfyui import ensure_context, local_target, submit
+        if local_target(self.base_url):
+            with ensure_context():
+                return await submit(self, payload, timeout_seconds)
         result = await self._request_json(
             "POST", "/prompt", payload=payload, timeout_seconds=timeout_seconds
         )
@@ -716,7 +720,10 @@ class ComfyUIService:
         return await self._request_json("GET", f"/history{suffix}")
 
     @staticmethod
-    def output_locators(history_entry: Mapping[str, Any]) -> list[dict[str, Any]]:
+    def output_locators(
+        history_entry: Mapping[str, Any], *, keys: tuple[str, ...] = ("images",)
+    ) -> list[dict[str, Any]]:
+        """Return output file locators; video callers also pass ``gifs``/``videos``."""
         locators: list[dict[str, Any]] = []
         outputs = history_entry.get("outputs")
         if not isinstance(outputs, Mapping):
@@ -725,8 +732,8 @@ class ComfyUIService:
             node_output = outputs[node_id]
             if not isinstance(node_output, Mapping):
                 continue
-            images = node_output.get("images")
-            if not isinstance(images, list):
+            images = [item for key in keys if isinstance(node_output.get(key), list) for item in node_output[key]]
+            if not images:
                 continue
             for index, image in enumerate(images):
                 if not isinstance(image, Mapping) or not image.get("filename"):
@@ -768,6 +775,10 @@ class ComfyUIService:
         if isinstance(entry, Mapping):
             status = entry.get("status") if isinstance(entry.get("status"), Mapping) else {}
             status_str = str(status.get("status_str") or "").lower()
+            if status.get("completed"):
+                from .shared_resources.comfyui import complete, ensure_context
+                with ensure_context():
+                    await complete(self, normalized)
             if status_str in {"error", "failed", "execution_error"}:
                 return {
                     "state": "error",
@@ -858,7 +869,7 @@ class ComfyUIService:
             f"ComfyUI prompt {prompt_id} の待機が{timeout:g}秒でtimeoutしました"
         )
 
-    async def view_bytes(self, locator: Mapping[str, Any]) -> bytes:
+    async def view_bytes(self, locator: Mapping[str, Any], *, allow_video: bool = False) -> bytes:
         params = {
             "filename": str(locator.get("filename") or ""),
             "subfolder": str(locator.get("subfolder") or ""),
@@ -894,7 +905,9 @@ class ComfyUIService:
                                 f"ComfyUI /view 失敗: HTTP {response.status}"
                             )
                         content_type = str(response.headers.get("Content-Type") or "")
-                        if not content_type.lower().startswith("image/"):
+                        if not content_type.lower().startswith(
+                            ("image/", "video/") if allow_video else ("image/",)
+                        ):
                             raise ComfyUIError("ComfyUI /view がimage content-typeではありません")
                         declared = response.content_length
                         if declared is not None and declared > self.max_download_bytes:
@@ -1061,6 +1074,7 @@ class ComfyUIService:
         prompt = self._workflow_to_api_prompt(
             workflow, positive_prompt, negative_prompt, overrides
         )
+        await self._resolve_prompt_checkpoints(prompt)
 
         # ジョブ投入
         prompt_id = await self._queue_prompt(prompt)
@@ -1103,21 +1117,78 @@ class ComfyUIService:
         logger.info("ComfyUI 標準ワークフローを作成しました: %s", target)
         return str(target)
 
-    async def _select_available_checkpoint(self) -> str:
-        """ComfyUI に登録されている checkpoint から実在するものを選ぶ。"""
-        try:
-            info = await self.object_info("CheckpointLoaderSimple")
-        except ComfyUIError:
-            raise
-        except Exception as e:
-            raise ComfyUIError(f"checkpoint 一覧取得失敗: {e}") from e
+    @staticmethod
+    def _match_checkpoint_choice(requested: str, choices: List[str]) -> Optional[str]:
+        """要求された checkpoint 名を ComfyUI の実選択肢へ解決する（サブフォルダ配下も許容）。"""
+        target = str(requested or "").strip()
+        if not target or not choices:
+            return None
+        if target in choices:
+            return target
+        norm_target = target.replace("\\", "/")
+        norm_target_lower = norm_target.lower()
+        for choice in choices:
+            norm_choice = str(choice).replace("\\", "/")
+            if norm_choice == norm_target or norm_choice.lower() == norm_target_lower:
+                return str(choice)
+        target_name = Path(norm_target).name.lower()
+        for choice in choices:
+            norm_choice = str(choice).replace("\\", "/")
+            if Path(norm_choice).name.lower() == target_name:
+                return str(choice)
+        return None
 
+    async def _list_available_checkpoints(self) -> List[str]:
+        """ComfyUI の CheckpointLoaderSimple に登録されている checkpoint 一覧を返す。"""
+        info = await self.object_info("CheckpointLoaderSimple")
         choices = (
             info.get("CheckpointLoaderSimple", {})
             .get("input", {})
             .get("required", {})
             .get("ckpt_name", [[]])[0]
         )
+        return [str(c) for c in choices] if isinstance(choices, list) else []
+
+    async def _resolve_prompt_checkpoints(self, prompt: Dict[str, Any]) -> None:
+        """API prompt 内の CheckpointLoaderSimple.ckpt_name を ComfyUI 実一覧へ解決する。"""
+        ckpt_nodes = [
+            node
+            for node in prompt.values()
+            if isinstance(node, dict)
+            and node.get("class_type") == "CheckpointLoaderSimple"
+            and isinstance(node.get("inputs"), dict)
+            and str(node["inputs"].get("ckpt_name") or "").strip()
+        ]
+        if not ckpt_nodes:
+            return
+        try:
+            choices = await self._list_available_checkpoints()
+        except Exception:
+            return
+        if not choices:
+            return
+        for node in ckpt_nodes:
+            requested = str(node["inputs"]["ckpt_name"]).strip()
+            if requested in choices:
+                continue
+            matched = self._match_checkpoint_choice(requested, choices)
+            if matched:
+                logger.info(
+                    "ComfyUI checkpoint 名を実登録パスへ解決しました: %s -> %s",
+                    requested,
+                    matched,
+                )
+                node["inputs"]["ckpt_name"] = matched
+
+    async def _select_available_checkpoint(self) -> str:
+        """ComfyUI に登録されている checkpoint から実在するものを選ぶ。"""
+        try:
+            choices = await self._list_available_checkpoints()
+        except ComfyUIError:
+            raise
+        except Exception as e:
+            raise ComfyUIError(f"checkpoint 一覧取得失敗: {e}") from e
+
         if not choices:
             raise ComfyUIError("ComfyUI に利用可能な checkpoint がありません")
 
@@ -1126,8 +1197,9 @@ class ComfyUIService:
             "pornmaster_proSDXLV8.safetensors",
         ]
         for name in preferred:
-            if name in choices:
-                return name
+            matched = self._match_checkpoint_choice(name, choices)
+            if matched:
+                return matched
         return str(choices[0])
 
     def _build_default_txt2img_workflow(

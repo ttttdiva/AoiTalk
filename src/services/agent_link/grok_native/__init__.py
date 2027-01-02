@@ -5,17 +5,13 @@ from .dpapi import DPAPIUnprotector, WindowsDPAPIUnprotector
 from .link import GrokDiagnostic, GrokLink
 from .profile import PROFILE_FILES, ProfileReader, WindowsProfileReader
 from .route import (
-    ENSURE_SANDBOX_URL,
     MAX_RESPONSE_BYTES,
     REQUEST_TIMEOUT_S,
-    GatewayRoute,
     GrokLinkFailure,
     GrokRouteProvider,
     HttpResponse,
     HttpTransport,
     HttpxTransport,
-    route_from_ensure_response,
-    validate_gateway_url,
 )
 from .secrets import (
     AccountPin,
@@ -28,8 +24,6 @@ from .secrets import (
 __all__ = [
     "AccountPin",
     "DPAPIUnprotector",
-    "ENSURE_SANDBOX_URL",
-    "GatewayRoute",
     "GrokCredentials",
     "GrokDiagnostic",
     "GrokGatewayClient",
@@ -48,6 +42,4 @@ __all__ = [
     "assert_account_pin",
     "decrypt_v10_secret",
     "read_credentials",
-    "route_from_ensure_response",
-    "validate_gateway_url",
 ]

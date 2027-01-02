@@ -138,6 +138,7 @@ def safe_verified_media_read_url(
         ):
             return value
 
+    # edition:personal begin sns
     operations_prefix = "/api/operations/media/assets/"
     if parts.path.startswith(operations_prefix) and parts.path.endswith("/preview"):
         asset_id = parts.path[len(operations_prefix) : -len("/preview")]
@@ -149,4 +150,5 @@ def safe_verified_media_read_url(
             and _CITATION_HASH_RE.fullmatch(query[0][1] or "")
         ):
             return value
+    # edition:personal end sns
     return None

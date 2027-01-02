@@ -1,7 +1,9 @@
 import asyncio
 from typing import Any, Awaitable, Callable, TypeVar
 
-from fastapi import Depends, HTTPException, Request
+from src.api.operations import Depends
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
 
 from ..services.admin_restart_admission import (
     AdminRestartPendingError,
@@ -37,7 +39,7 @@ async def await_task_completion_before_cancellation(awaitable: Awaitable[T]) -> 
 
 
 def cookie_auth_dependency(enforce_cookie_auth: Callable[[Request], None]):
-    """Build a FastAPI dependency that delegates to the app cookie auth guard."""
+    """Delegate the operation to the app cookie authentication guard."""
 
     def require_auth(request: Request) -> None:
         enforce_cookie_auth(request)

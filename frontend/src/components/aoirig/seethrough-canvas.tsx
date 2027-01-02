@@ -6,6 +6,7 @@ import { sampleLip } from "@/lib/aoirig/lip-sync";
 import { rigConversation, rigReaction, type ConversationState } from "@/lib/aoirig/conversation";
 import { RigFrameLoop } from "@/lib/seethrough-rig/frame-loop";
 import { fetchManifest } from "@/lib/seethrough-rig/manifest";
+import { rigLoadFailure, type RigLoadState } from "@/lib/seethrough-rig/api";
 import type { ReactionCue } from "@/lib/aoirig/reactions";
 import { filterPlaybackSettings, type RigRuntime, type PlaybackSettings } from "@aoitalk/seethrough-rig-runtime";
 
@@ -26,6 +27,8 @@ type SeeThroughCanvasProps = {
   faceZoomScale?: number;
   playbackSettings?: PlaybackSettings;
   onCapabilities?: (value: Record<string, unknown>) => void;
+  /** Reported once per load: ready, or a failure that says whether reloading can help. */
+  onLoadState?: (state: RigLoadState) => void;
 };
 
 /** Chat has an explicit cursor-follow default; old packages commonly export
@@ -39,7 +42,7 @@ function applyPlayback(current: RigRuntime, settings: PlaybackSettings | undefin
 
 const CANVAS_HEIGHT = "min(24rem, 60vh)";
 type LoadGeneration = { url: string; character: string };
-type LoadStatus = { url: string; character: string; generation: LoadGeneration; error?: string };
+type LoadStatus = { url: string; character: string; generation: LoadGeneration; error?: string; retryable?: boolean };
 
 export function SeeThroughCanvas({
   url,
@@ -57,6 +60,7 @@ export function SeeThroughCanvas({
   faceZoomScale = 1,
   onCapabilities,
   playbackSettings,
+  onLoadState,
 }: SeeThroughCanvasProps) {
   const generation = useMemo<LoadGeneration>(() => ({ url, character }), [url, character]);
   const canvas = useRef<HTMLCanvasElement>(null);
@@ -66,7 +70,9 @@ export function SeeThroughCanvas({
   const inputs = useRef({ state, expression, focus, paused, cue, previewEyes, previewJitome, previewMouth, faceZoomScale, pointerTracking });
   const [status, setStatus] = useState<LoadStatus | null>(null);
   const capsCallback = useRef(onCapabilities);
+  const loadCallback = useRef(onLoadState);
   const playback = useRef(playbackSettings);
+  const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
     playback.current = playbackSettings;
@@ -76,7 +82,8 @@ export function SeeThroughCanvas({
 
   useEffect(() => {
     capsCallback.current = onCapabilities;
-  }, [onCapabilities]);
+    loadCallback.current = onLoadState;
+  }, [onCapabilities, onLoadState]);
 
   useEffect(() => {
     inputs.current = { state, expression, focus, paused, cue, previewEyes, previewJitome, previewMouth, faceZoomScale, pointerTracking };
@@ -209,20 +216,27 @@ export function SeeThroughCanvas({
           interaction?.dispose(); interaction = null;
           created.dispose();
           if (runtime.current === created) runtime.current = null;
-          setStatus({ url, character, generation, error: error instanceof Error ? error.message : "モデルを描画できません" });
+          setStatus({ url, character, generation, error: rigLoadFailure(error, "モデルを描画できません。再読込してください。").message, retryable: true });
         },
       );
       created.resize();
       created.step(0);
       loop.current = scheduler;
       setStatus({ url, character, generation });
+      loadCallback.current?.({ ok: true });
       update();
     })().catch((error) => {
       interaction?.dispose(); interaction = null;
       scheduler?.dispose();
       instance?.dispose();
       if (runtime.current === instance) runtime.current = null;
-      if (!controller.signal.aborted) setStatus({ url, character, generation, error: error instanceof Error ? error.message : "モデルを読み込めません" });
+      if (!controller.signal.aborted) {
+        // Server answers and transport errors are shown as safe Japanese text; an
+        // unavailable model (files gone) cannot be fixed by reloading.
+        const failure = rigLoadFailure(error);
+        setStatus({ url, character, generation, error: failure.message, retryable: !failure.unavailable });
+        loadCallback.current?.({ ok: false, ...failure });
+      }
     });
 
     return () => {
@@ -236,7 +250,7 @@ export function SeeThroughCanvas({
       if (runtime.current === instance) runtime.current = null;
       if (loop.current === scheduler) loop.current = null;
     };
-  }, [url, character, generation, interactive]);
+  }, [url, character, generation, interactive, attempt]);
 
   const currentStatus = status?.generation === generation ? status : null;
   const ready = Boolean(currentStatus && !currentStatus.error);
@@ -265,7 +279,19 @@ export function SeeThroughCanvas({
         style={{ height: `var(--ao-rig-height, ${CANVAS_HEIGHT})`, maxHeight: "var(--ao-rig-max-height, 24rem)", opacity: ready ? 1 : 0, visibility: ready ? "visible" : "hidden", transformOrigin: "50% 75%", touchAction: interactive ? "pan-y" : undefined }}
         className={`block w-full object-contain ${interactive ? "select-none cursor-grab active:cursor-grabbing focus-visible:outline focus-visible:outline-primary" : ""}`}
       />
-      {error && <p role="status" className="absolute inset-x-2 top-1/2 -translate-y-1/2 text-center text-xs text-muted-foreground">{error}</p>}
+      {error && (
+        <p role="status" className="absolute inset-x-2 top-1/2 -translate-y-1/2 text-center text-xs text-muted-foreground">
+          {error}
+          {currentStatus?.retryable && (
+            <>
+              {" "}
+              <button type="button" className="underline" onClick={() => { setStatus(null); setAttempt((value) => value + 1); }}>
+                再読込
+              </button>
+            </>
+          )}
+        </p>
+      )}
     </div>
   );
 }

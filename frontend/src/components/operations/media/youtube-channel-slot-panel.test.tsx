@@ -83,7 +83,7 @@ describe("YouTubeChannelSlot", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     currentAccount = { ...placeholderSlot };
-    vi.mocked(mediaOperationsSetupApi.getPlatformCredential).mockRejectedValue({ status: 404 });
+    vi.mocked(mediaOperationsSetupApi.getPlatformCredential).mockResolvedValue(null);
     vi.mocked(mediaOperationsSetupApi.updateYouTubeChannelSlot).mockImplementation(async (_id, input) => {
       currentAccount = {
         ...currentAccount,
@@ -159,6 +159,13 @@ describe("YouTubeChannelSlot", () => {
     vi.mocked(mediaOperationsSetupApi.getPlatformCredential).mockResolvedValue({ id: "credential-1" } as never);
     renderSlot();
     expect(await screen.findByText("この枠には既存の認証情報があるため、この画面から変更できません。")).toBeInTheDocument();
+    expect(screen.getByLabelText(/YouTube channel ID/)).toBeDisabled();
+  });
+
+  it("does not read an unknown account (404) as an absent credential", async () => {
+    vi.mocked(mediaOperationsSetupApi.getPlatformCredential).mockRejectedValue({ status: 404 });
+    renderSlot();
+    expect(await screen.findByText("認証状態を取得できません。状態を再取得してください。")).toBeInTheDocument();
     expect(screen.getByLabelText(/YouTube channel ID/)).toBeDisabled();
   });
 

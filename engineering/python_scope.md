@@ -1,0 +1,22 @@
+# Python を使う範囲
+
+このリポジトリは Rust を優先する(AGENTS.md の「技術選定」)。Python を残す所と新しく使う所は、理由と適用範囲をここに書く。
+
+| 範囲 | 現在の実装 | Python を残す理由と適用範囲 |
+| --- | --- | --- |
+| Web 世代の静的配信 | Rust（Axum の `web_catalog`）。旧 `scripts/web_origin.py` と Web 子は廃止 | なし |
+| Supervisor（`scripts/windows_supervisor.py`） | Rust（`aoitalk-supervisor`）へ委譲する入口 | `--is-configured`（exe 未生成でも `run.bat` が直接起動へ切り替わらないため）、切替前の Python 世代が使う `--child`、`restart_aoitalk.py` / `setup_native.py` が同一プロセスで使う関数だけ |
+| 起動（`scripts/start_native.py`） | Rust（`aoitalk-launcher`）へ委譲する入口。世代検証も Rust | venv の Python で動いていることの照合と、`restart_aoitalk.py` が同一プロセスで使う `backup_start_gate` / `launch_environment` だけ。`apps/supervisor/src/launcher/{gate,env}.rs` と同じ挙動を保つ |
+| ソース固定と世代の構築・選択（`scripts/runtime_snapshot.py`、`scripts/build_native_runtime.py`） | Python | 世代を作る工程は `aoitalk-py`（PyO3）を本番の Python で import して ABI・CPU の適合を確かめる必要があり、`restart_aoitalk.py` と同一プロセスで動くため。cargo・pnpm の実行は外部プロセスに任せる。起動時の検証は Rust が担い、判定の一致は `tests/fixtures/build/verifier_parity.json` で固定する |
+| Rust 実行ファイルの配置（`scripts/native_bins.py`） | Python（標準ライブラリのみ）。cargo のビルドは外部プロセス | `restart_aoitalk.py` / `setup_native.py` が停止前・世代選択前に同一プロセスで呼ぶビルド工程で、`windows_supervisor.py --child` を動かす基底の Python からも import できる必要があるため。`aoitalk-supervisor.exe` / `aoitalk-launcher.exe` を `cache/native-bin/<ソースのダイジェスト>/` に複製し、入口は選択済みのコミットに対応する exe だけを実行する |
+| 仕事の監視（`scripts/aoitalk_work_supervisor.py` → `src/jobs/gateway_orchestration/work_supervisor.py`） | Python | 80 の `home_mcp_gateway.jobs` / `codex_app_server` と SQLite 台帳に依存し、80 との責務境界の調整が先に必要なため。境界確定まで新規の処理を足さない |
+| アプリ本体（`main.py`、`src/api/`、`src/services/` などの業務処理） | 入口・HTTP・WS・TLS は Rust、`crates/py` の listener が操作登録表から Python の ASGI ハンドラへ委譲 | 認証・DB トランザクション・業務処理・AI ライブラリの既存資産が Python で、移行は対象を限った個別 Job で行うため。新規のサーバー処理・AI 通信は Rust を優先する |
+| Job 転送・MCP 連携（`src/jobs/executors/gateway_worker_http.py`、`remote_worker_gateway.py`、`result_submission.py`、AoiTalk Plugin の MCP サーバー） | Python（80_HomeMCPGateway との接続部。`gateway_worker_http.py` は Python の `mcp` SDK による試行単位の MCP 窓口） | Gateway の Job 実行と MCP 基盤は 80 が Rust で所有する。41 で別に Rust 化すると二重実装になるため、41 側は接続部を最小限に保つ |
+| クリップ取り込みの個人向け多経路振り分け（`src/services/personal_clip_intake/`、`src/api/routes/personal_clip_intake_routes.py`） | Python | 既存の Python の ClipIngest・Docs・家計簿（personal_finance）・Files・タスク管理サービスおよび SQLAlchemy セッションを同一プロセス内で再利用し、二重実装を避けるため。適用範囲は個人版限定の受付台帳・多経路振り分け・人物エンティティ・横断検索に限定する |
+| AoiDotsによる会話と作業の実行（`apps/terrarium/`、`src/services/terrarium/`、`src/services/aoidots_*.py`） | Python | 上流のエージェント本体が Python で、無変更の KT を別プロセスで動かすため。AoiTalk 側は既存の Python の選出・利用枠台帳・会話・Task のサービスを同一プロセス内で再利用する。適用範囲は個人版の通常の会話・AoiDots との会話・仕事の受付と結果反映・CLIとWeb版の担当の接続に限定する。構成は engineering/aoidots-runtime.md |
+| 仕事のチャット（`src/services/chats/`、`src/api/routes/chat_work_routes.py`） | Python | 既存の会話・タスク・担当の実行器を再利用し、発言と配達を同じ SQLAlchemy トランザクションで保存するため。個人版で AoiDots を使う時の仕事の会話・担当の実行と復旧・質問・成果・日記に限定する |
+| プロジェクトの盤面（`src/services/project_board.py`、`src/api/routes/project_board_routes.py`） | Python | 既存の Python の `ProjectRepository`・タスク管理サービス・仕事の状態・SQLAlchemy セッションを同一プロセス内で再利用し、権限判定の二重実装を避けるため。適用範囲は並行するプロジェクトの集計とバッティング判定に限定する |
+| 包括的パーソナル健康管理（`src/api/routes/personal_health_routes.py`、`src/services/personal_health_*.py`、`src/services/clip_ingest/document_vision.py`、`src/tools/personal_health_tools.py`） | Python | 既存の `GoogleDriveHealthService`・`field_crypto`・`OutboundPrivacyGateway`・無料枠 OpenAI Vision 経路・SQLAlchemy セッションおよび通常チャット向けツールレジストリを同一プロセス内で再利用し、二重実装を避けるため。適用範囲は個人版限定の健康データ管理（健診・食事・体調ログ・計画・インサイト・AI 参照/記録ツール）に限定する |
+| 会社サーバーの新規構築ツール（`deploy/enterprise/setup/`） | Python（標準ライブラリのみ） | 会社サーバーへの配布はビルド済み実行ファイルを含まない source ZIP で、構築前のサーバーで追加の依存やビルドなしに動く必要があり、同梱の `offline_inputs.py`（配布物の照合）と `durable_state.py`（旧環境の復元）を同一プロセスで再利用するため。適用範囲は新規構築の確認・計画・退避・構築・画面確認・復元・作業メモに限定する |
+| 会社版だけで動く頻出依頼のスキル提案（`src/services/skill_suggestion_service.py`、`src/services/skill_learning_service.py`、`src/services/user_skill_scope.py`、`src/api/skill_routes.py` の `/suggestions` と `/proposals`） | Python | 既存の Python の `OutboundPrivacyGateway`・EmbeddingGemma 2 の呼び出し・SQLAlchemy セッションを同一プロセス内で再利用し、二重実装を避けるため。適用範囲は本人の依頼の検知、ローカルLLMによる下書き、本人専用スキルの提案と置き場所に限定する |
+| Drama-3-Japanese-v2 サービスの薄い起動口（`scripts/drama3_v2_service.py`） | Python（標準ライブラリのみ） | 導入済みの Drama 3 サービス（`tools/drama3/service.py`）が Python で実装されており、同一プロセス内で動的 import してモデル定義・worker version の差し替えとアイドル自動解放だけを重ねることで二重実装を避けるため。75_Irodori_Studio_diva の共有サービスが v2 に対応したら削除し、接続先を切り替える |

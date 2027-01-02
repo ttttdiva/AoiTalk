@@ -1,13 +1,8 @@
 """Server owned Muse session bindings and remote target ports.
 
 The remote Muse adapter deliberately has no access to application settings or
-database models.  This module is the small integration boundary that supplies
-those values while keeping credential and provider state private to the
-ConversationSession row.
-
-``ConversationSession.context`` is already durable JSON, so a separate schema
-or migration is unnecessary for the side-thread binding.  The public model
-projection removes the ``muse_remote`` key before a session is serialized.
+database models. This integration boundary stores bindings in a conversation
+context or, for jobs without a conversation, in a private job binding row.
 """
 
 from __future__ import annotations
@@ -22,6 +17,7 @@ from typing import Any, Mapping
 
 from sqlalchemy import select
 
+from ..jobs.models import AgentJobMuseBinding
 from ..memory.models import ConversationSession
 from .muse_remote_execution import (
     MuseBindingError,
@@ -118,7 +114,7 @@ def _binding_from_context(value: Any) -> MuseBinding:
 
 
 class MuseRemoteSessionStore:
-    """Durable ``MuseBindingStore`` keyed by ConversationSession UUID."""
+    """Durable ``MuseBindingStore`` keyed by conversation or job binding UUID."""
 
     def __init__(self, db_manager: Any | None = None) -> None:
         self._db_manager = db_manager
@@ -154,7 +150,7 @@ class MuseRemoteSessionStore:
     def _session_id(binding_key: Any) -> uuid.UUID:
         value = _safe_uuid(binding_key)
         if value is None:
-            raise ValueError("Muse binding key must be a ConversationSession UUID")
+            raise ValueError("Muse binding key must be a UUID")
         return uuid.UUID(value)
 
     @staticmethod
@@ -166,7 +162,12 @@ class MuseRemoteSessionStore:
         db = await self._session()
         try:
             row = await db.get(ConversationSession, self._session_id(binding_key))
-            if row is None or getattr(row, "deleted_at", None) is not None:
+            if row is None:
+                job_row = await db.get(AgentJobMuseBinding, self._session_id(binding_key))
+                if job_row is None or job_row.binding is None:
+                    return None
+                return _binding_from_context(job_row.binding)
+            if getattr(row, "deleted_at", None) is not None:
                 return None
             raw_context = getattr(row, "context", None)
             if not isinstance(raw_context, Mapping):
@@ -190,7 +191,17 @@ class MuseRemoteSessionStore:
                 select(ConversationSession).where(ConversationSession.id == sid).with_for_update()
             )
             row = result.scalars().first()
-            if row is None or getattr(row, "deleted_at", None) is not None:
+            if row is None:
+                result = await db.execute(
+                    select(AgentJobMuseBinding).where(AgentJobMuseBinding.binding_key == sid).with_for_update()
+                )
+                job_row = result.scalars().first()
+                if job_row is None:
+                    raise ValueError("ConversationSession is unavailable")
+                job_row.binding = _binding_dict(normalized)
+                await db.commit()
+                return
+            if getattr(row, "deleted_at", None) is not None:
                 raise ValueError("ConversationSession is unavailable")
             context = self._context(row)
             context[MUSE_REMOTE_CONTEXT_KEY] = {"binding": _binding_dict(normalized)}
@@ -227,7 +238,15 @@ class MuseRemoteSessionStore:
             )
             row = result.scalars().first()
             if row is None:
-                await db.rollback()
+                result = await db.execute(
+                    select(AgentJobMuseBinding).where(AgentJobMuseBinding.binding_key == sid).with_for_update()
+                )
+                job_row = result.scalars().first()
+                if job_row is None:
+                    await db.rollback()
+                    return
+                job_row.binding = None
+                await db.commit()
                 return
             context = self._context(row)
             context.pop(MUSE_REMOTE_CONTEXT_KEY, None)
@@ -248,8 +267,9 @@ class MuseRemoteTargetResolver:
     the explicit ``remote_targets.muse`` server configuration.
     """
 
-    def __init__(self, config: Any | None = None) -> None:
+    def __init__(self, config: Any | None = None, *, job_team_allowed: bool = False) -> None:
         self.config = config
+        self.job_team_allowed = job_team_allowed
 
     def _target(self) -> Mapping[str, Any]:
         return _as_mapping(_config_get(self.config, "remote_targets.muse", {}))
@@ -288,7 +308,9 @@ class MuseRemoteTargetResolver:
             raise MuseError(MuseErrorCode.CURRENT_AUTH_MISMATCH)
         if not _allowlisted(owner, target.get("allowed_owner_ids")):
             raise MuseError(MuseErrorCode.CURRENT_AUTH_MISMATCH)
-        if not _allowlisted(agent, target.get("allowed_agent_ids")):
+        from src.jobs.team_composition import harness_paused
+        job_allowed = self.job_team_allowed and not harness_paused(self.config, "muse")
+        if not job_allowed and not _allowlisted(agent, target.get("allowed_agent_ids")):
             raise MuseError(MuseErrorCode.CURRENT_AUTH_MISMATCH)
         capabilities = {str(item).strip() for item in (required_capabilities or ()) if str(item).strip()}
         if capabilities != {REMOTE_AGENT_DELEGATE}:
@@ -395,3 +417,29 @@ __all__ = [
     "MuseRemoteSessionStore",
     "MuseRemoteTargetResolver",
 ]
+
+
+def muse_target_is_current(resolver: object) -> bool:
+    """Reject a production resolver whose process-local target is stale."""
+    if not isinstance(resolver, MuseRemoteTargetResolver):
+        return True  # Explicitly injected resolver owns its own validation.
+    try:
+        from sqlalchemy import select
+
+        from ..app_config_store import GLOBAL_CONFIG_KEY, _db_deps
+        from ..security.field_crypto import decrypt_json_secret_leaves
+
+        _, get_db, model = _db_deps()
+        with get_db().get_sync_session() as session:
+            parent = session.execute(
+                select(model.value["remote_targets"]).where(model.key == GLOBAL_CONFIG_KEY)
+            ).scalar_one_or_none()
+        if not isinstance(parent, dict) or not isinstance(parent.get("muse"), dict):
+            return False
+        decoded = decrypt_json_secret_leaves(
+            {"remote_targets": {"muse": parent["muse"]}},
+            aad_prefix="app_config_settings.value",
+        )
+        return resolver._target() == decoded["remote_targets"]["muse"]
+    except Exception:
+        return False

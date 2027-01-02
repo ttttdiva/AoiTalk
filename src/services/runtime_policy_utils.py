@@ -10,12 +10,24 @@ import re
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+from ..llm.provider_extensions import PROVIDER_IDS as EXTENSION_PROVIDER_IDS
+
 MODEL_PROVIDER_IDS = {
     "openai",
     "openrouter",
     "deepseek",
     "deepinfra",
+    # edition:personal begin free-team
+    "hiapi",
+    # edition:personal end free-team
+    "opencode-go",
+    "mistral",
+    "mistral-vibe-cli",
+    "opencode-free-cli",
     "kimi",
+    # edition:personal begin free-team
+    *EXTENSION_PROVIDER_IDS,
+    # edition:personal end free-team
     "gemini",
     "ollama",
     "openai_compatible_local",
@@ -26,13 +38,22 @@ MODEL_PROVIDER_IDS = {
     "grok-cli",
 }
 MODEL_ROUTING_PROVIDERS = MODEL_PROVIDER_IDS | {"claude", "grok"}
-AGENT_HARNESS_PROVIDERS = {"codex-cli", "claude-cli"}
 MODEL_EXTERNAL_APPROVAL_PROVIDERS = {
     "openai",
     "openrouter",
     "deepseek",
     "deepinfra",
+    # edition:personal begin free-team
+    "hiapi",
+    # edition:personal end free-team
+    "opencode-go",
+    "mistral",
+    "mistral-vibe-cli",
+    "opencode-free-cli",
     "kimi",
+    # edition:personal begin free-team
+    *EXTENSION_PROVIDER_IDS,
+    # edition:personal end free-team
     "gemini",
     "antigravity-cli",
     "claude-cli",
@@ -172,6 +193,7 @@ _SAFE_DOCS_DIAGNOSTIC_OPERATIONS = frozenset(
         "docs_update_node",
         "docs_move_node",
         "docs_archive_node",
+        "docs_delete_node",
         "docs_ensure_inbox",
         "docs_attach_workspace_file",
         "docs_place_workspace_file",
@@ -282,8 +304,10 @@ def tool_failure_family(tool_name: Any) -> str:
         return "media_search"
     if name == "media_read":
         return "media_read"
+    # edition:personal begin media
     if name.startswith(("media_", "spotify_")):
         return "media"
+    # edition:personal end media
     # A provider-controlled function name is not an operator-controlled
     # diagnostic namespace. Never use it verbatim as a breaker key or in a
     # circuit-open message: names can contain arbitrary text (including
@@ -524,11 +548,6 @@ class AgentContinuationState:
         if text and any(token in text.lower() for token in ("やめて", "中止", "キャンセル", "cancel", "stop")):
             self.explicit_cancelled = True
         return self
-
-    @property
-    def can_resume(self) -> bool:
-        return not self.explicit_cancelled and self.mutation_state not in {"completed", "cancelled"}
-
 
 _CURRENT_CONTINUATION_STATE: contextvars.ContextVar[AgentContinuationState | None] = (
     contextvars.ContextVar("aoitalk_current_continuation_state", default=None)

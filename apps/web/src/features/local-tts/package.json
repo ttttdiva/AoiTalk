@@ -1,0 +1,9 @@
+{
+  "name": "@aoitalk/web-local-tts",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "chibi-runtime": "0.6.0"
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "source": "112_Opus5.6_NormalMap3D models/b（2体目、リグなし）",
+  "branch": "model-b-3d",
+  "commit": "4d52a0f3c500acdf0634d458dda1c707be8627c0",
+  "sha256": {
+    "engine.js": "e8f203a02acd3ae5edbb62740f809fe92d82ce6eff1692bff0b0f63ecb70e614",
+    "model.js": "da190ed400d51c38dec6eb764d1dded3681c5eb087efc5d55a1272ad4fdd553e"
+  }
+}

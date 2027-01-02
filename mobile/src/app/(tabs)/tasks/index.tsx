@@ -37,6 +37,9 @@ import {
   TextInput,
 } from "react-native-paper";
 import { useFocusEffect, useRouter } from "expo-router";
+import { TaskExecutionBadge, useTaskExecutionMap } from "../../../features/tasks/task-execution-view";
+import type { ExecutionSummary } from "../../../lib/jobs-api";
+import { useNetworkStore } from "../../../stores/network";
 import { tasksRepo } from "../../../repositories";
 import { useSyncStatusStore } from "../../../stores/sync-status";
 import { runSync } from "../../../sync/engine";
@@ -267,6 +270,7 @@ const TASK_TOUCH_SLOP = 8;
 
 type TaskCardProps = {
   item: Task;
+  execution?: ExecutionSummary;
   selected: boolean;
   selectedProjectId: string | null;
   statusOption: ReturnType<typeof getTaskStatusOption>;
@@ -313,6 +317,7 @@ function readTouchPosition(event: unknown): {
  */
 function TaskCard({
   item,
+  execution,
   selected,
   selectedProjectId,
   statusOption,
@@ -528,6 +533,7 @@ function TaskCard({
                   </Text>
                 ) : null}
               </Text>
+              {execution ? <View style={{ maxWidth: "45%" }}><TaskExecutionBadge execution={execution} /></View> : null}
               {item.tags?.slice(0, 2).map((tag) => (
                 <View
                   key={tag.id}
@@ -619,6 +625,7 @@ export default function TaskListScreen() {
     refreshProjects,
   } = useProject();
   const { isAuthenticated, isAnonymous, user } = useAuth();
+  const online = useNetworkStore(state => state.connected ?? state.online);
   const authScope = isAuthenticated
     ? `auth:${user?.user_id ?? "unknown"}`
     : isAnonymous
@@ -831,6 +838,8 @@ export default function TaskListScreen() {
 
     return sortTasksCanonical(applyTaskDateFilter(result, dateFilter));
   }, [dateFilter, filter, search, showFuture, tasks]);
+
+  const taskExecution = useTaskExecutionMap(filteredTasks.map(task => task.id), scopeKey, Boolean(isAuthenticated && online));
 
   useEffect(() => {
     tasksRef.current = tasks;
@@ -1227,6 +1236,7 @@ export default function TaskListScreen() {
     return (
       <TaskCard
         item={item}
+        execution={taskExecution?.[item.id]}
         selected={selectedIds.has(item.id)}
         selectedProjectId={selectedProjectId}
         statusOption={getTaskStatusOption(item.status)}

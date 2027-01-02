@@ -1,48 +1,9 @@
 import { expect, test } from "@playwright/test";
-import { SignJWT } from "jose";
-import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
-import { SESSION_COOKIE_NAME } from "../src/lib/session-cookie";
-
-function readEnvValue(key: string) {
-  const envPath = resolve(process.cwd(), ".env");
-  try {
-    const line = readFileSync(envPath, "utf8")
-      .split(/\r?\n/)
-      .find((item) => item.startsWith(`${key}=`));
-    return line?.slice(key.length + 1).trim();
-  } catch {
-    return undefined;
-  }
-}
-
-const SECRET = new TextEncoder().encode(
-  process.env.NEXTAUTH_SECRET ||
-    readEnvValue("NEXTAUTH_SECRET") ||
-    "fallback-secret",
-);
-
-async function createSessionToken(userId: string) {
-  return await new SignJWT({ sub: userId })
-    .setProtectedHeader({ alg: "HS256" })
-    .setIssuedAt()
-    .setJti(randomUUID())
-    .setExpirationTime("7d")
-    .sign(SECRET);
-}
+import { addAuthCookie, E2E_USER_ID } from "./support/auth";
 
 test("opens a conversation from sidebar history", async ({ page }) => {
   const sessionId = "session-history";
-  const token = await createSessionToken("user-1");
-  await page.context().addCookies([
-    {
-      name: SESSION_COOKIE_NAME,
-      value: token,
-      domain: "127.0.0.1",
-      path: "/",
-    },
-  ]);
+    await addAuthCookie(page);
 
   await page.route("**/api/**", async (route) => {
     const url = new URL(route.request().url());
@@ -51,7 +12,7 @@ test("opens a conversation from sidebar history", async ({ page }) => {
       await route.fulfill({
         json: {
           authenticated: true,
-          user: { id: "user-1", username: "tester", role: "admin" },
+          user: { id: E2E_USER_ID, username: "tester", role: "admin" },
         },
       });
       return;
@@ -108,7 +69,7 @@ test("opens a conversation from sidebar history", async ({ page }) => {
           conversations: [
             {
               id: sessionId,
-              user_id: "user-1",
+              user_id: E2E_USER_ID,
               title: "History item",
               character_name: "aoi",
               last_activity: "2026-05-04T10:00:00.000Z",
@@ -124,12 +85,20 @@ test("opens a conversation from sidebar history", async ({ page }) => {
       return;
     }
 
+    if (url.pathname === `/api/conversations/${sessionId}/messages`) {
+      await route.fulfill({ json: { messages: [
+        { id: "msg-user", session_id: sessionId, role: "user", content: "Previous question", created_at: "2026-05-04T10:00:00Z", metadata: {}, branch_index: 0, is_active_branch: true },
+        { id: "msg-assistant", session_id: sessionId, role: "assistant", content: "Previous answer", created_at: "2026-05-04T10:00:01Z", metadata: {}, branch_index: 0, is_active_branch: true },
+      ] } });
+      return;
+    }
+
     if (url.pathname === `/api/conversations/${sessionId}/resume`) {
       await route.fulfill({
         json: {
           session: {
             id: sessionId,
-            user_id: "user-1",
+            user_id: E2E_USER_ID,
             title: "History item",
             character_name: "aoi",
             message_count: 2,

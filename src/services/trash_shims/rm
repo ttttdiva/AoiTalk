@@ -1,0 +1,3 @@
+#!/bin/bash
+# "find -exec rm" and "xargs rm" find this one before the real rm.
+exec "$AOITALK_PYTHON" -I -S "$AOITALK_TRASH" rm < <(printf '%s\0' "$@")

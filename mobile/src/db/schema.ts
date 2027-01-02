@@ -701,6 +701,7 @@ export const knowledgeSupertags = sqliteTable('knowledge_supertags', {
   workspaceId: text('workspace_id'),
   parentSupertagId: text('parent_supertag_id'),
   systemKey: text('system_key'),
+  definitionRole: text('definition_role').notNull().default('label'),
   name: text('name').notNull(),
   baseType: text('base_type'),
   description: text('description'),
@@ -1249,6 +1250,14 @@ export const pendingClipIngests = sqliteTable(
     ).on(t.operationKey),
   }),
 );
+
+// Device-only duplicate index; never synchronized to the server.
+export const localClipIngestKeys = sqliteTable('local_clip_ingest_keys', {
+  authScope: text('auth_scope').notNull(),
+  targetId: text('target_id').notNull(),
+  key: text('key').notNull(),
+  nodeId: text('node_id').notNull(),
+}, (t) => ({ pk: primaryKey({ columns: [t.authScope, t.targetId, t.key, t.nodeId] }) }));
 
 // ---------- clip_ingest_target_cache（取り込み先設定のオフラインキャッシュ） ----------
 // サーバー `GET /api/users/me/settings` の clip_ingest.targets をオンライン時に

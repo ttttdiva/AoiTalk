@@ -23,8 +23,8 @@
   "protocol": 1,
   "material_state_guard": 3,
   "controller_sha256": {
-    "background.js": "a179baed15d66cebe11dfe154afc65f088eb48c0f82d77164f4553cf1cfbf275",
-    "content.js": "1bfe44a42b82daa1fc8b24802fe386ed6c19ba03a265c7880fdd0e633b6bf620"
+    "background.js": "85f9b5975a532330a7bd070a058ff93ef0210e0bb4c9b50a485e443dce1a9830",
+    "content.js": "70e513bc6b5693a125421231b6bce31b51087fa17a939ab711a96f1dc78917a6"
   },
   "jev_provenance_sha256": "182b51358bcacd2015140228d1a58944f1952eb47d5ea0897a9c868528c25c96"
 }

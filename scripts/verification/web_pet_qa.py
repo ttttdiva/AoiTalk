@@ -17,7 +17,7 @@ import shutil
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from scripts.verification import ai_employee_qa as qa
+from scripts.verification import ai_agent_qa as qa
 
 
 def pet_environment(manifest: dict, private: dict) -> dict[str, str]:

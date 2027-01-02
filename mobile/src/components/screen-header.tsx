@@ -2,11 +2,11 @@
  * 共通スクリーンヘッダー
  *
  * 各タブ画面（Chat / Tasks / Calendar / Files / Docs）の自前ヘッダを統一し、
- * 操作行に常設の歯車ボタン（設定 Stack への導線）を加える。
+ * 操作行に常設の AoiDots ボタン（常駐会話への入口）と歯車ボタン（設定 Stack への導線）を加える。
  * 画面固有のアクション（検索・追加・表示範囲切替など）は `right` に渡す。
  */
 
-import React, { useCallback, useContext, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Alert,
   BackHandler,
@@ -19,9 +19,10 @@ import {
 import { useFocusEffect, useRouter } from "expo-router";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { IconButton, Portal, Surface, Text } from "react-native-paper";
+import { AoiDotsHeaderButton } from "./aoidots-header-button";
 import { useAppSidebar } from "./app-sidebar-context";
 import { SyncStatusIndicator } from "./sync-status-indicator";
-import { AoiDotsContext, AoiDotsTrigger } from "../features/aoidots/context";
+import { useOnboardingGuideTarget } from "../features/onboarding-guide/target-registry";
 
 const TEXT = "#cdd6f4";
 const MUTED = "#a6adc8";
@@ -53,6 +54,8 @@ export type ScreenHeaderProps = {
   subtitle?: string;
   /** 画面固有アクション（検索/追加/表示範囲切替 等）。歯車の左に並ぶ。 */
   right?: React.ReactNode;
+  /** 画面固有の主要操作。狭い幅でもMoreへ移動せず常時表示する。 */
+  primaryAction?: React.ReactNode;
   /** 歯車押下時の遷移。既定は /(tabs)/settings。 */
   onSettings?: () => void;
   /** Optional bounded diagnostic events for settings interaction delivery. */
@@ -63,6 +66,8 @@ export type ScreenHeaderProps = {
   showMenu?: boolean;
   /** Settings root itself can hide the self-referential settings action. */
   showSettings?: boolean;
+  /** AoiDots の入口（Web のヘッダーと同じ）。AoiDots 画面自身では隠す。 */
+  showAoiDots?: boolean;
   /** 本文中心の画面ではsafe areaを保ったまま上下の余白を抑える。 */
   compact?: boolean;
 };
@@ -71,20 +76,35 @@ export function ScreenHeader({
   title,
   subtitle,
   right,
+  primaryAction,
   onSettings,
   onSettingsInteraction,
   onBack,
   showMenu = true,
   showSettings = true,
+  showAoiDots = true,
   compact = false,
 }: ScreenHeaderProps) {
   const router = useRouter();
   const insets = useSafeAreaInsets();
   const sidebar = useAppSidebar();
-  const aoiDots = useContext(AoiDotsContext);
   const { width: windowWidth, height: windowHeight } = useWindowDimensions();
   const [overflowOpen, setOverflowOpen] = useState(false);
+  const [headerFocused, setHeaderFocused] = useState(true);
   const settingsNavigationPending = useRef(false);
+  const showMenuButton = !onBack && showMenu && Boolean(sidebar);
+  const menuTarget = useOnboardingGuideTarget("sidebar-menu", {
+    active: headerFocused,
+    enabled: showMenuButton,
+  });
+  const aoidotsTarget = useOnboardingGuideTarget("aoidots-button", {
+    active: headerFocused,
+    enabled: showAoiDots,
+  });
+  const settingsTargetRef = useOnboardingGuideTarget("settings-button", {
+    active: headerFocused,
+    enabled: showSettings,
+  });
   const overflowActions = Boolean(right)
     && Number.isFinite(windowWidth)
     && windowWidth <= NARROW_HEADER_WIDTH;
@@ -97,23 +117,23 @@ export function ScreenHeader({
 
   useFocusEffect(
     useCallback(() => {
+      setHeaderFocused(true);
       settingsNavigationPending.current = false;
-      return () => setOverflowOpen(false);
+      return () => {
+        setHeaderFocused(false);
+        setOverflowOpen(false);
+      };
     }, []),
   );
 
   useEffect(() => {
     if (!overflowOpen) return undefined;
     const subscription = BackHandler.addEventListener("hardwareBackPress", () => {
-      if (aoiDots?.isOpen) {
-        aoiDots.close();
-        return true;
-      }
       setOverflowOpen(false);
       return true;
     });
     return () => subscription.remove();
-  }, [aoiDots, overflowOpen]);
+  }, [overflowOpen]);
 
   const reportSettingsInteraction = (event: ScreenHeaderInteractionEvent) => {
     try {
@@ -204,14 +224,20 @@ export function ScreenHeader({
             accessibilityLabel="戻る"
           />
         ) : showMenu && sidebar ? (
-          <IconButton
-            icon="menu"
-            size={22}
-            iconColor={TEXT}
-            style={styles.backButton}
-            onPress={sidebar.openSidebar}
-            accessibilityLabel="メニューを開く"
-          />
+          <View
+            ref={menuTarget.ref}
+            onLayout={menuTarget.onLayout}
+            collapsable={false}
+          >
+            <IconButton
+              icon="menu"
+              size={22}
+              iconColor={TEXT}
+              style={styles.backButton}
+              onPress={sidebar.openSidebar}
+              accessibilityLabel="メニューを開く"
+            />
+          </View>
         ) : null}
         <View style={styles.copy}>
           <View style={styles.titleLine}>
@@ -243,6 +269,7 @@ export function ScreenHeader({
         </View>
         <SyncStatusIndicator />
         <View testID="screen-header-actions" style={styles.actions}>
+          {primaryAction}
           {overflowActions ? (
             <IconButton
               icon="dots-horizontal"
@@ -258,10 +285,19 @@ export function ScreenHeader({
           ) : (
             right
           )}
-          <AoiDotsTrigger compact />
-          {/* Keep the neighboring AoiDots target out of a queued gear tap's
-              position when the Settings root hides its own gear. */}
+          {showAoiDots ? (
+            <View
+              ref={aoidotsTarget.ref}
+              onLayout={aoidotsTarget.onLayout}
+              collapsable={false}
+            >
+              <AoiDotsHeaderButton />
+            </View>
+          ) : null}
           <View
+            ref={settingsTargetRef.ref}
+            onLayout={settingsTargetRef.onLayout}
+            collapsable={false}
             testID="screen-header-settings-slot"
             style={styles.settingsButton}
             pointerEvents={showSettings ? "auto" : "none"}

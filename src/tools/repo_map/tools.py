@@ -38,49 +38,6 @@ def _repo_map_path_is_within(path: Path, root: Path) -> bool:
         return False
 
 
-def _active_private_agent_read_root() -> tuple[Optional[Path], Optional[str]]:
-    """Return the bound non-native AgentDialogue read root, if present."""
-
-    try:
-        from ..os_operations.tools import _agent_dialogue_read_root
-    except ImportError:
-        # Stripped embeddings without AgentDialogue support retain the legacy
-        # Personal RepoMap lane.
-        return None, None
-    try:
-        return _agent_dialogue_read_root()
-    except Exception as exc:  # pragma: no cover - defensive boundary guard
-        return None, f"Agent workspace boundary cannot be inspected: {exc}"
-
-
-def _resolve_private_agent_read_path(raw: str) -> tuple[Optional[str], Optional[str]]:
-    """Resolve one RepoMap root through a bound private Agent workspace."""
-
-    private_root, boundary_error = _active_private_agent_read_root()
-    if boundary_error:
-        return None, boundary_error
-    if private_root is None:
-        return None, None
-
-    try:
-        from ..os_operations.tools import _resolve_read_target
-        from ..file_explorer.file_explorer_service import (
-            is_safe_workspace_path,
-        )
-
-        resolved, _is_absolute, error = _resolve_read_target(raw)
-        if error or not resolved:
-            return None, error or "Agent workspace path cannot be resolved"
-        candidate = Path(resolved).resolve(strict=False)
-        if not is_safe_workspace_path(private_root, candidate):
-            return None, "Path is outside the Agent workspace"
-        if not _repo_map_path_is_within(candidate, private_root):
-            return None, "Path is outside the Agent workspace"
-        return str(candidate), None
-    except (OSError, RuntimeError, TypeError, ValueError, PermissionError) as exc:
-        return None, f"Agent workspace path cannot be resolved: {exc}"
-
-
 def _resolve_repo_map_path(path: str) -> str:
     """Resolve a RepoMap root through the active execution boundary.
 
@@ -114,9 +71,6 @@ def _resolve_repo_map_path(path: str) -> str:
 
     try:
         from ...security.agent_run_scope import AgentRunScope, get_current_run_scope
-        from ...security.harness_execution_scope import (
-            get_current_harness_execution_scope,
-        )
     except Exception as exc:  # pragma: no cover - stripped-build safeguard
         # A missing scope implementation means an Enterprise call cannot
         # establish its repository boundary.  Personal mode can still retain
@@ -133,17 +87,6 @@ def _resolve_repo_map_path(path: str) -> str:
         return raw
 
     scope = get_current_run_scope()
-    if scope is None:
-        # A trusted HarnessExecutionScope is an upper capability.  Adapt it
-        # to the repository-specific read contract rather than falling back
-        # to Enterprise's shared-identity ACL lane when a lower scope has not
-        # yet been bound by the caller.
-        upper_scope = get_current_harness_execution_scope()
-        if upper_scope is not None:
-            try:
-                scope = upper_scope.to_agent_run_scope()
-            except Exception as exc:
-                raise ValueError("invalid HarnessExecutionScope") from exc
     if scope is not None:
         if not isinstance(scope, AgentRunScope):
             raise ValueError("invalid AgentRunScope")
@@ -153,12 +96,6 @@ def _resolve_repo_map_path(path: str) -> str:
             return str(scope.assert_read_allowed(raw))
         except Exception as exc:
             raise ValueError(f"run-scope denied repo map path: {exc}") from exc
-
-    private_path, private_error = _resolve_private_agent_read_path(raw)
-    if private_error:
-        raise ValueError(f"Agent workspace denied repo map path: {private_error}")
-    if private_path is not None:
-        return private_path
 
     try:
         from ...features import Features
@@ -175,13 +112,11 @@ def _resolve_repo_map_path(path: str) -> str:
 
     try:
         from ..os_operations.tools import (
-            _native_employee_capability,
             _resolve_read_target,
         )
 
         resolved, _is_absolute, error = _resolve_read_target(
             raw,
-            allow_native_employee=_native_employee_capability() is not None,
         )
     except Exception as exc:
         raise ValueError("Enterprise repo map path cannot be authorized") from exc
@@ -203,7 +138,6 @@ def _authorize_repo_map_descendant(
     *,
     scope: Any = None,
     enterprise: bool = False,
-    private_root: Path | None = None,
 ) -> Optional[str]:
     """Authorize one source file before RepoMap is allowed to read it.
 
@@ -219,30 +153,16 @@ def _authorize_repo_map_descendant(
             # The run scope is the authority for coding/worker calls.  It also
             # rejects escaping symlink/junction/reparse components.
             authorised = Path(scope.assert_read_allowed(str(candidate)))
-        elif private_root is not None:
-            # Bound non-native AgentDialogue turns must use the same private
-            # read resolver as the root selection.  Without this branch a
-            # descendant callback could re-enter RepoMap's Personal fallback.
-            from ..os_operations.tools import _resolve_read_target
-
-            resolved, _is_absolute, error = _resolve_read_target(str(candidate))
-            if error or not resolved:
-                return None
-            authorised = Path(resolved)
         elif enterprise:
             # Ordinary Enterprise reads must use the same user/workspace ACL
             # resolver as read_file/list_directory/search_files.  Importing
             # lazily avoids a repo_map <-> os_operations cycle at discovery.
             from ..os_operations.tools import (
-                _native_employee_capability,
-                _resolve_read_target,
+                    _resolve_read_target,
             )
 
             resolved, _is_absolute, error = _resolve_read_target(
                 str(candidate),
-                allow_native_employee=(
-                    _native_employee_capability() is not None
-                ),
             )
             if error or not resolved:
                 return None
@@ -264,8 +184,6 @@ def _authorize_repo_map_descendant(
 
 def _collect_authorized_repo_files(
     root: Path,
-    *,
-    private_root: Path | None = None,
 ) -> Optional[List[str]]:
     """Enumerate only descendants safe for a scoped/Enterprise RepoMap call.
 
@@ -276,15 +194,7 @@ def _collect_authorized_repo_files(
     """
 
     scope, enterprise = _repo_map_boundary_context()
-    if scope is None and private_root is None:
-        private_root, private_error = _active_private_agent_read_root()
-        if private_error:
-            raise ValueError(private_error)
-
-    if private_root is not None and not _repo_map_path_is_within(root, private_root):
-        raise ValueError("RepoMap root is outside the Agent workspace")
-
-    if scope is None and not enterprise and private_root is None:
+    if scope is None and not enterprise:
         # Personal mode has no new boundary and must preserve RepoMap's
         # historical os.walk behavior, including its singleton/cache path.
         return None
@@ -315,7 +225,6 @@ def _collect_authorized_repo_files(
                     root,
                     scope=scope,
                     enterprise=enterprise,
-                    private_root=private_root,
                 )
                 if not authorised:
                     continue
@@ -340,20 +249,6 @@ def _repo_map_boundary_context() -> tuple[Any, bool]:
         scope = get_current_run_scope()
     except Exception:
         scope = None
-    if scope is None:
-        try:
-            from ...security.harness_execution_scope import (
-                get_current_harness_execution_scope,
-            )
-
-            upper_scope = get_current_harness_execution_scope()
-        except Exception:
-            upper_scope = None
-        if upper_scope is not None:
-            try:
-                scope = upper_scope.to_agent_run_scope()
-            except Exception as exc:
-                raise RuntimeError("invalid HarnessExecutionScope") from exc
     try:
         from ...features import Features
 
@@ -396,18 +291,8 @@ def get_repo_map(
         authorized_path = _resolve_repo_map_path(path)
         root = Path(authorized_path)
         scope, enterprise = _repo_map_boundary_context()
-        private_root = None
-        if scope is None:
-            private_root, private_error = _active_private_agent_read_root()
-            if private_error:
-                raise ValueError(private_error)
-            if private_root is not None and not _repo_map_path_is_within(
-                root, private_root
-            ):
-                raise ValueError("RepoMap root is outside the Agent workspace")
-
         rm = get_repo_map_instance(authorized_path)
-        if private_root is not None:
+        if scope is not None or enterprise:
             expected_root = root.resolve(strict=False)
             try:
                 actual_root = Path(getattr(rm, "root")).resolve(strict=False)
@@ -426,7 +311,6 @@ def get_repo_map(
         rm.max_tokens = max_tokens
         authorized_files = _collect_authorized_repo_files(
             root,
-            private_root=private_root,
         )
 
         if authorized_files is None:
@@ -441,7 +325,6 @@ def get_repo_map(
                 root,
                 scope=scope,
                 enterprise=enterprise,
-                private_root=private_root,
             )
 
         with repo_map_read_authorizer(authorizer):

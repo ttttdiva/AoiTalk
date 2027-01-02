@@ -37,9 +37,7 @@ _SAFE_EXECUTION_MANIFEST_KEYS = frozenset(
         "agent_id",
         "agent_revision_id",
         "agent_revision_version",
-        "team_id",
-        "execution_profile_id",
-        "subagent_id",
+        "permission_controls_enabled",
         "capabilities",
         "project_id",
         "task_id",
@@ -51,7 +49,6 @@ _SAFE_EXECUTION_MANIFEST_KEYS = frozenset(
         "authority_hash",
         "source",
         "route_snapshot",
-        "execution_selection",
     }
 )
 
@@ -62,24 +59,11 @@ def _safe_execution_manifest(value: Any) -> dict[str, Any] | None:
     if not isinstance(value, dict):
         return None
     result: dict[str, Any] = {}
-    legacy: dict[str, Any] = {}
     for key, item in value.items():
         name = str(key)
         if name not in _SAFE_EXECUTION_MANIFEST_KEYS:
             continue
-        legacy_name = {
-            "team_id": "agent_team_id",
-            "execution_profile_id": "execution_profile_id",
-            "subagent_id": "acting_subagent_id",
-        }.get(name)
-        if legacy_name:
-            if item is None or (
-                isinstance(item, str)
-                and len(item) <= 512
-                and "/" not in item
-                and "\\" not in item
-            ):
-                legacy[legacy_name] = item
+        if name == "permission_controls_enabled" and type(item) is not bool:
             continue
         if name == "route_snapshot":
             try:
@@ -90,16 +74,6 @@ def _safe_execution_manifest(value: Any) -> dict[str, Any] | None:
                 snapshot = {}
             if snapshot:
                 result[name] = snapshot
-            continue
-        if name == "execution_selection":
-            try:
-                from ...services.agent_model_routing import safe_execution_selection
-
-                selection = safe_execution_selection(item)
-            except Exception:
-                selection = None
-            if selection:
-                legacy[name] = selection
             continue
         if isinstance(item, str):
             if len(item) > 512 or "/" in item or "\\" in item:
@@ -117,8 +91,6 @@ def _safe_execution_manifest(value: Any) -> dict[str, Any] | None:
             ):
                 continue
             result[name] = list(item)[:128]
-    if legacy:
-        result["legacy"] = legacy
     return result or None
 
 
@@ -128,6 +100,30 @@ class AgentRun(Base):
     __tablename__ = "agent_runs"
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    executor_id = Column(String(32))
+    route_json = Column(JSON)
+    side_effects = Column(String(16), nullable=False, default="none", server_default=text("'none'"))
+    resume_handle_json = Column(JSON)
+    failure_class = Column(String(32))
+    progress_json = Column(JSON)
+    quota_scope = Column(String(128))
+    # Durable delivery state for ordinary Chat turns lives with the Run.
+    dispatch_payload = Column(JSON, nullable=True)
+    dispatch_status = Column(String(32), nullable=True, index=True)
+    dispatch_attempts = Column(Integer, nullable=False, default=0, server_default=text("0"))
+    dispatch_lease_owner = Column(String(64), nullable=True)
+    dispatch_lease_token = Column(String(64), nullable=True)
+    dispatch_lease_expires_at = Column(DateTime, nullable=True, index=True)
+    dispatch_delivered_at = Column(DateTime, nullable=True)
+    dispatch_updated_at = Column(DateTime, nullable=True)
+    job_id = Column(UUID(as_uuid=True), nullable=True, index=True)
+    # Which member of a chat this turn is. The chat itself is ``session_id``.
+    chat_member_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("chat_members.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     root_run_id = Column(
         UUID(as_uuid=True),
         ForeignKey("agent_runs.id"),
@@ -199,7 +195,6 @@ class AgentRun(Base):
     # paired with a partial unique index below; legacy conversational runs
     # keep it NULL and are unaffected.
     work_item_attempt = Column(Integer, nullable=True, index=True)
-    acting_subagent_id = Column(String(100), nullable=True, index=True)
     previous_attempt_run_id = Column(
         UUID(as_uuid=True),
         ForeignKey("agent_runs.id", ondelete="SET NULL"),
@@ -338,7 +333,6 @@ class AgentRun(Base):
         *,
         include_events: bool = False,
         include_tool_calls: bool = False,
-        include_edges: bool = False,
     ) -> Dict[str, Any]:
         metadata = self.run_metadata if isinstance(self.run_metadata, dict) else {}
         result = self.result if isinstance(self.result, dict) else {}
@@ -397,70 +391,15 @@ class AgentRun(Base):
             "ended_at": _dt(self.ended_at),
             "last_event_at": _dt(self.last_event_at),
         }
-        legacy = dict(payload.get("legacy") or {})
-        if self.acting_subagent_id:
-            legacy["acting_subagent_id"] = self.acting_subagent_id
-        if legacy:
-            payload["legacy"] = legacy
         if include_events:
             payload["events"] = [event.to_dict() for event in self.events or []]
         if include_tool_calls:
             payload["tool_calls"] = [
                 tool_call.to_dict() for tool_call in self.tool_calls or []
             ]
-        if include_edges:
-            payload["child_edges"] = [
-                edge.to_dict() for edge in getattr(self, "child_edges", []) or []
-            ]
-            payload["parent_edges"] = [
-                edge.to_dict() for edge in getattr(self, "parent_edges", []) or []
-            ]
         return payload
 
 
-class ConversationDispatchOutbox(Base):
-    """Durable hand-off from an idempotent REST dispatch to the in-process worker."""
-
-    __tablename__ = "conversation_dispatch_outbox"
-
-    run_id = Column(
-        UUID(as_uuid=True),
-        ForeignKey("agent_runs.id", ondelete="CASCADE"),
-        primary_key=True,
-    )
-    session_id = Column(
-        UUID(as_uuid=True),
-        ForeignKey("conversation_sessions.id", ondelete="CASCADE"),
-        nullable=False,
-        index=True,
-    )
-    user_id = Column(String(200), nullable=False)
-    client_message_id = Column(String(512), nullable=False)
-    client_message_key = Column(String(64), nullable=False)
-    request_fingerprint = Column(String(64), nullable=False)
-    payload = Column(JSON, nullable=False, default=dict)
-    status = Column(String(32), nullable=False, default="pending", index=True)
-    lease_owner = Column(String(64), nullable=True)
-    lease_token = Column(String(64), nullable=True)
-    lease_expires_at = Column(DateTime, nullable=True, index=True)
-    attempts = Column(Integer, nullable=False, default=0)
-    delivered_at = Column(DateTime, nullable=True)
-    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
-    updated_at = Column(
-        DateTime,
-        nullable=False,
-        default=datetime.utcnow,
-        onupdate=datetime.utcnow,
-    )
-
-    __table_args__ = (
-        UniqueConstraint(
-            "session_id",
-            "user_id",
-            "client_message_key",
-            name="uq_conversation_dispatch_outbox_session_user_client_key",
-        ),
-    )
 
 
 class AgentRunEvent(Base):
@@ -560,60 +499,4 @@ class AgentRunToolCall(Base):
             "ended_at": _dt(self.ended_at),
             "duration_ms": self.duration_ms,
             "created_at": _dt(self.created_at),
-        }
-
-
-class AgentRunEdge(Base):
-    """Parent-child relationship between durable agent runs."""
-
-    __tablename__ = "agent_run_edges"
-
-    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    parent_run_id = Column(
-        UUID(as_uuid=True),
-        ForeignKey("agent_runs.id", ondelete="CASCADE"),
-        nullable=False,
-        index=True,
-    )
-    child_run_id = Column(
-        UUID(as_uuid=True),
-        ForeignKey("agent_runs.id", ondelete="CASCADE"),
-        nullable=False,
-        index=True,
-    )
-    purpose = Column(String(160), nullable=True)
-    status = Column(String(32), nullable=False, default="open", index=True)
-    edge_metadata = Column(JSON, default=dict)
-    created_at = Column(DateTime, default=datetime.utcnow, nullable=False, index=True)
-    closed_at = Column(DateTime, nullable=True)
-
-    parent_run = relationship(
-        "AgentRun",
-        foreign_keys=[parent_run_id],
-        backref="child_edges",
-    )
-    child_run = relationship(
-        "AgentRun",
-        foreign_keys=[child_run_id],
-        backref="parent_edges",
-    )
-
-    __table_args__ = (
-        UniqueConstraint(
-            "parent_run_id",
-            "child_run_id",
-            name="uq_agent_run_edges_parent_child",
-        ),
-    )
-
-    def to_dict(self) -> Dict[str, Any]:
-        return {
-            "id": str(self.id),
-            "parent_run_id": str(self.parent_run_id),
-            "child_run_id": str(self.child_run_id),
-            "purpose": self.purpose,
-            "status": self.status,
-            "metadata": self.edge_metadata or {},
-            "created_at": _dt(self.created_at),
-            "closed_at": _dt(self.closed_at),
         }

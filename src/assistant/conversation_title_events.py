@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 import inspect
 import logging
 from typing import Any, Optional
@@ -58,8 +57,6 @@ async def generate_title_with_session_route(
     クライアントへは落とさない。
     """
 
-    from ..llm.manager import create_llm_client
-    from ..llm.response_model_effort import apply_response_model_effort
     from ..services.conversation_session_selection import (
         read_session_llm_settings,
         session_main_route_override_for_binding,
@@ -69,20 +66,14 @@ async def generate_title_with_session_route(
         return None
     settings = read_session_llm_settings(getattr(session, "context", None))
     route = session_main_route_override_for_binding(settings) or {}
-    provider = str(route.get("provider") or "").strip()
-    model = str(route.get("model") or "").strip()
-    effort = str(route.get("effort") or "").strip()
+    return await _generate_title_with_route(config, route, prompt)
+
+
+async def _generate_title_with_route(config: Any, route: dict, prompt: str) -> Optional[str]:
+    from ..services.model_fallback import client_for_route
+
     try:
-        cloned = copy.copy(config)
-        cloned.config = copy.deepcopy(config.config)
-        cloned.set("llm_provider", provider)
-        cloned.set("llm_model", model)
-        cloned.set("response_model_selection_active", True)
-        for key in _provider_model_config_keys(provider):
-            cloned.set(key, model)
-        if effort:
-            apply_response_model_effort(cloned, provider, model, effort)
-        client = create_llm_client(cloned)
+        client = client_for_route(config, route)
     except Exception:
         logger.warning(
             "Session route title client was not created",
@@ -100,6 +91,116 @@ async def generate_title_with_session_route(
                     await result
             except Exception:
                 logger.debug("Title client cleanup failed", exc_info=True)
+
+
+async def generate_title_with_configured_routes(
+    config: Any,
+    prompt: str,
+    fallback=None,
+    *,
+    owner_user_id: Optional[str] = None,
+    llm_client: Any = None,
+    session: Any = None,
+    allow_aux: bool = True,
+) -> Optional[str]:
+    """補助経路（優先時）、設定の題名モデル、呼び出し元の従来の作り方、次の無料モデルの順で題名を作る。"""
+    from ..llm import aux_text
+    from ..services.model_roles_service import _config_get
+    from ..services.outbound_privacy_service import PrivacyError, PrivacyReviewDenied
+
+    project_metadata = None
+    use_aux = False
+    if allow_aux:
+        if getattr(session, "project_id", None) not in (None, ""):
+            try:
+                loaded, ok = await aux_text.resolve_session_project_metadata(session)
+            except Exception:
+                logger.debug("Title aux project privacy lookup failed", exc_info=True)
+                loaded, ok = None, False
+            project_metadata = loaded if ok else aux_text.PROJECT_PRIVACY_UNRESOLVED
+        use_aux = await aux_text.should_use(
+            config,
+            owner_user_id=owner_user_id,
+            llm_client=llm_client,
+            session=session,
+            project_metadata=project_metadata,
+        )
+    if use_aux:
+        try:
+            title = await aux_text.complete(
+                config,
+                system=None,
+                user=prompt,
+                max_tokens=128,
+                timeout=20.0,
+                privacy_direct_confirmed=True,
+                session_context=getattr(session, "context", None),
+                project_metadata=project_metadata,
+            )
+            logger.info("Title generation completed via=%s", aux_text.LOG_NAME)
+            return title
+        except (PrivacyError, PrivacyReviewDenied):
+            raise
+        except Exception as exc:
+            logger.warning(
+                "Aux title generation failed (%s); falling back to existing route",
+                type(exc).__name__,
+            )
+
+    try:
+        roles = _config_get(config, "model_roles.roles", {}) or {}
+        routes = (roles.get("title") or {}).get("routes", [])
+        for route in routes:
+            try:
+                title = await _generate_title_with_route(config, route, prompt)
+                if title and title.strip():
+                    logger.info("Title generation completed via=configured_route")
+                    return title
+            except Exception:
+                logger.warning("Title route failed", exc_info=True)
+    except Exception:
+        logger.warning("Title routes could not be read", exc_info=True)
+    try:
+        result = await fallback(prompt) if fallback else None
+    except (PrivacyError, PrivacyReviewDenied):
+        raise
+    except Exception:
+        logger.warning("Title fallback failed", exc_info=True)
+        result = None
+    if result and str(result).strip():
+        logger.info("Title generation completed via=fallback")
+        return result
+    return await _generate_title_with_free_models(prompt, owner_user_id=owner_user_id, session=session)
+
+
+async def _generate_title_with_free_models(prompt: str, *, owner_user_id: Any, session: Any) -> Optional[str]:
+    from ..llm import aux_text
+    from ..services.model_fallback import NoModelAnswered, ask_free_models
+    from ..services.outbound_privacy_service import reset_privacy_policy_context, set_privacy_policy_context
+
+    project_metadata = None
+    project_id = getattr(session, "project_id", None)
+    token = None
+    try:
+        if project_id not in (None, ""):
+            project_metadata, ok = await aux_text.resolve_session_project_metadata(session)
+            if not ok:
+                return None
+        token = set_privacy_policy_context(
+            session_context=getattr(session, "context", None), project_metadata=project_metadata,
+        )
+        title, _model = await ask_free_models(
+            prompt, owner=owner_user_id or getattr(session, "user_id", None), project_id=project_id,
+        )
+        return title
+    except NoModelAnswered as error:
+        logger.warning("題名を作れるモデルがありません: %s", error)
+    except Exception:
+        logger.warning("Title free models failed", exc_info=True)
+    finally:
+        if token is not None:
+            reset_privacy_policy_context(token)
+    return None
 
 
 async def maybe_generate_and_broadcast_session_title(
@@ -120,13 +221,42 @@ async def maybe_generate_and_broadcast_session_title(
     ):
         return
 
+    async def _llm_generator(prompt: str) -> Optional[str]:
+        session_obj = None
+        lookup_ok = True
+        try:
+            session_obj = await repo.get_session_by_id(session_id, with_messages=False)
+        except TypeError:
+            try:
+                session_obj = await repo.get_session_by_id(session_id)
+            except Exception:
+                logger.debug("Title session lookup failed", exc_info=True)
+                lookup_ok = False
+        except Exception:
+            logger.debug("Title session lookup failed", exc_info=True)
+            lookup_ok = False
+        if not lookup_ok or session_obj is None:
+            # Session privacy cannot be confirmed. Keep the previous title path only.
+            return await generate_title_with_configured_routes(
+                config,
+                prompt,
+                lambda value: _generate_title_with_turn_client(llm_client, value),
+                allow_aux=False,
+            )
+        return await generate_title_with_configured_routes(
+            config,
+            prompt,
+            lambda value: _generate_title_with_turn_client(llm_client, value),
+            owner_user_id=getattr(session_obj, "user_id", None),
+            llm_client=llm_client,
+            session=session_obj,
+        )
+
     try:
         generated = await ensure_conversation_title(
             repo=repo,
             session_id=session_id,
-            llm_generator=lambda prompt: _generate_title_with_turn_client(
-                llm_client, prompt
-            ),
+            llm_generator=_llm_generator,
         )
         if not generated:
             return

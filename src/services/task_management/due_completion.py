@@ -118,6 +118,7 @@ class DueCompletionMixin:
         session: AsyncSession,
         *,
         task_id: UUID,
+        now: datetime | None = None,
     ) -> list[Task]:
         # Parent and child rows are locked in the same transaction.  This is
         # important when a user closes a child concurrently with the worker:
@@ -125,16 +126,22 @@ class DueCompletionMixin:
         # authoritative completion state.
         result = await session.execute(
             select(Task)
+            .options(selectinload(Task.recurrence_rule))
             .where(
                 Task.parent_task_id == task_id,
                 Task.deleted_at.is_(None),
+                Task.archived_at.is_(None),
             )
             .with_for_update()
         )
+        from .effective_state import effective_states
+
+        children = _all_rows(result)
+        states = await effective_states(session, children, now=now)
         return [
-            child
-            for child in _all_rows(result)
-            if not _is_closed_status(getattr(child, "status", "todo"))
+            child for child in children
+            if states[child.id].status != "waiting_next_occurrence"
+            and not _is_closed_status(states[child.id].status)
         ]
 
     @staticmethod
@@ -279,7 +286,7 @@ class DueCompletionMixin:
                 continue
             task_id = task.id
             incomplete = await self._incomplete_direct_children(
-                session, task_id=task_id
+                session, task_id=task_id, now=current_time
             )
             if incomplete:
                 stats["skipped_incomplete_subtasks"] += 1
@@ -341,7 +348,7 @@ class DueCompletionMixin:
             if task_id not in child_cache:
                 child_cache[task_id] = bool(
                     await self._incomplete_direct_children(
-                        session, task_id=task_id
+                        session, task_id=task_id, now=current_time
                     )
                 )
             if child_cache[task_id]:

@@ -36,11 +36,7 @@ def _config_get(config: Any, key: str, default: Any = None) -> Any:
     return default
 
 
-_DEFAULT_ALLOWED_MODES = (
-    VoiceSessionMode.PIPELINE.value,
-    VoiceSessionMode.REALTIME_NATIVE.value,
-    VoiceSessionMode.REALTIME_CHARACTER_TTS.value,
-)
+_DEFAULT_ALLOWED_MODES = (VoiceSessionMode.PIPELINE.value,)
 
 
 class VoiceSessionPolicyResolver:
@@ -77,9 +73,9 @@ class VoiceSessionPolicyResolver:
             _config_get(
                 config,
                 "voice_sessions.default_mode",
-                VoiceSessionMode.REALTIME_NATIVE.value,
+                VoiceSessionMode.PIPELINE.value,
             )
-            or VoiceSessionMode.REALTIME_NATIVE.value
+            or VoiceSessionMode.PIPELINE.value
         ).strip()
         mode_raw = str(requested_mode or default_mode).strip()
         alias_map = {

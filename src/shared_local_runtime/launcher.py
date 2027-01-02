@@ -8,9 +8,10 @@ from __future__ import annotations
 
 import ntpath
 import os
-from pathlib import Path
 import subprocess
 import sys
+
+from src.runtime_paths import HOME_ROOT, module_environment
 
 _WINDOWS = os.name == "nt"
 
@@ -23,7 +24,7 @@ def uses_windows_venv():
 def python_launch_spec(arguments):
     """Use only this interpreter's metadata, never HTTP-supplied paths/commands."""
     executable = sys.executable
-    environment = os.environ.copy()
+    environment = module_environment()
     if _WINDOWS:
         environment.pop("__PYVENV_LAUNCHER__", None)
         if uses_windows_venv():
@@ -35,7 +36,7 @@ def python_launch_spec(arguments):
 
 
 def launch_coordinator():
-    root = Path(__file__).resolve().parents[2]
+    root = HOME_ROOT
     logs = root / "logs" / "shared_local_runtime"
     logs.mkdir(parents=True, exist_ok=True)
     command, environment = python_launch_spec([

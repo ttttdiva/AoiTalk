@@ -3,30 +3,10 @@ from __future__ import annotations
 
 import os
 import uuid
-from dataclasses import dataclass
 from pathlib import Path
 
 from .storage_io import StorageError, StorageUnavailable, check_io_cancelled, storage_io
-from .storage_roots import StorageRoot, assert_no_links, lexical_path, read_registry, relative_parts
-
-
-@dataclass(frozen=True)
-class MediaRoot(StorageRoot):
-    mount: StorageRoot | None = None
-    legacy_default: bool = False
-
-    def require_online(self, *, write: bool = False) -> Path:
-        if self.mount is not None:
-            self.mount.require_online(write=write)
-        if self.legacy_default:
-            # Preserve existing no-configuration first-run behavior only.
-            assert_no_links(self.path, allow_missing=True)
-            self.path.mkdir(parents=True, exist_ok=True)
-        return super().require_online(write=write)
-
-    @property
-    def io_key(self) -> str:
-        return self.mount.io_key if self.mount else super().io_key
+from .storage_roots import MediaRoot, assert_no_links, lexical_path, read_registry, relative_parts
 
 
 def get_media_root(default: Path | str = "data/generated_media") -> MediaRoot:

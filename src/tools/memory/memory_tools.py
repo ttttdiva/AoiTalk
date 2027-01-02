@@ -193,18 +193,18 @@ async def semantic_memory_search(
         resolved_character_name = character_name or _current_character_name.get()
         if not resolved_character_name:
             try:
-                from src.tools.keyword.character_manager import get_character_manager
+                from src.persona_slot import switch_manager
 
-                resolved_character_name = get_character_manager().get_current_character()
+                resolved_character_name = switch_manager().get_current_character()
             except Exception:
                 resolved_character_name = None
         if not resolved_character_name:
             resolved_character_name = "aoi"
         if not character_name:
             try:
-                from src.services.character_service import get_character_for_prompt
+                from src.persona_slot import current as persona
 
-                character = await get_character_for_prompt(resolved_character_name)
+                character = await persona().fetch_record_async(resolved_character_name)
                 resolved_character_name = str(
                     (character or {}).get("slug") or resolved_character_name
                 ).strip()

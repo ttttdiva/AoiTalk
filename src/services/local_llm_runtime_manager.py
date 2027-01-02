@@ -28,6 +28,10 @@ from huggingface_hub import hf_hub_download, snapshot_download
 
 from src.llm.openai_compatible_local_profiles import (
     FREETOKEN_MINIMUM_VERSION,
+    LLAMA_CPP_RUNTIME_DISTRIBUTION_GLIMMER_CVEC,
+    # edition:personal begin personal
+    LLAMA_CPP_RUNTIME_DISTRIBUTION_FREEWEIGHTS,
+    # edition:personal end personal
     LLAMA_CPP_RUNTIME_DISTRIBUTION_PRISMML,
     LLAMA_CPP_RUNTIME_DISTRIBUTION_STOCK,
     freetoken_model_profile,
@@ -44,6 +48,7 @@ from .local_llm_paths import (
     llama_cpp_executable_setting,
     llama_cpp_model_discovery_roots,
     resolve_llama_cpp_model_root,
+    llama_cpp_saved_profile_settings,
     resolve_managed_runtime_root,
     validate_managed_child,
     _contains_symlink,
@@ -84,17 +89,47 @@ _LLAMA_CPP_RUNTIME_DISTRIBUTIONS: dict[str, dict[str, Any]] = {
         "release_policy": "latest_compatible",
         "release_pin": "",
     },
+    LLAMA_CPP_RUNTIME_DISTRIBUTION_GLIMMER_CVEC: {
+        "id": LLAMA_CPP_RUNTIME_DISTRIBUTION_GLIMMER_CVEC,
+        # Pinned to the upstream base of the locally built b13532 that the
+        # edama-petit profile uses.  A fresh download of this tag alone is
+        # the stock build, not the local build.
+        "repository": "ggml-org/llama.cpp",
+        "release_api": (
+            "https://api.github.com/repos/ggml-org/llama.cpp/releases/"
+            "tags/b13526"
+        ),
+        "recent_releases_api": "",
+        "release_policy": "pinned",
+        "release_pin": "b13526",
+    },
+    # edition:personal begin personal
+    LLAMA_CPP_RUNTIME_DISTRIBUTION_FREEWEIGHTS: {
+        "id": LLAMA_CPP_RUNTIME_DISTRIBUTION_FREEWEIGHTS,
+        # Locally built llama.cpp master 26d4e03 + freeweights 8351b76.
+        # No downloadable release exists; the marker release pin below is
+        # the exact local-build identity and install attempts fail closed
+        # (local_only) rather than fetching a stock build that lacks
+        # --decensor support.
+        "repository": "ggml-org/llama.cpp",
+        "release_api": "",
+        "recent_releases_api": "",
+        "release_policy": "pinned",
+        "release_pin": "local-26d4e03+freeweights-8351b76",
+        "local_only": True,
+    },
+    # edition:personal end personal
     LLAMA_CPP_RUNTIME_DISTRIBUTION_PRISMML: {
         "id": LLAMA_CPP_RUNTIME_DISTRIBUTION_PRISMML,
         "repository": "PrismML-Eng/llama.cpp",
         "release_api": (
             "https://api.github.com/repos/PrismML-Eng/llama.cpp/releases/"
-            "tags/prism-b10683-d8f26ee"
+            "tags/prism-b12178-03ec600"
         ),
         "recent_releases_api": "",
         "release_policy": "pinned",
-        "release_pin": "prism-b10683-d8f26ee",
-        "required_commit": "d8f26eec76da6d09bb708bcba51ef64b8cd868a3",
+        "release_pin": "prism-b12178-03ec600",
+        "required_commit": "03ec60072cdd32a03ae931969af62e57bfb0c8dc",
         "asset_templates": {
             "windows_cuda": (
                 "llama-{tag}-bin-win-cuda-13.3-x64.zip",
@@ -271,6 +306,8 @@ def validate_llama_cpp_executable(
             timeout=probe_timeout,
             check=False,
             shell=False,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            env={key: value for key, value in os.environ.items() if key.upper() != "JEV_API_KEY"},
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise RuntimeError(f"failed to execute llama-server --version: {exc}") from exc
@@ -742,8 +779,8 @@ class ManagedLocalRuntimeManager:
         # executable tree.  Keep the profile-specific subdirectory layout so
         # sharded artifacts and MTP companions remain isolated.
         if runtime == "llama_cpp":
-            configured_root = self._configured_llama_cpp_model_root()
             profile = profile or llama_cpp_model_profile(model)
+            configured_root = self._configured_llama_cpp_model_root(profile)
             if profile is not None:
                 profile_id = str(profile.get("id") or model).strip()
                 if profile_id and Path(profile_id).name == profile_id:
@@ -784,8 +821,14 @@ class ManagedLocalRuntimeManager:
             kind="model",
         )
 
-    def _configured_llama_cpp_model_root(self) -> Path:
+    def _configured_llama_cpp_model_root(self, profile: dict[str, Any] | None = None) -> Path:
         """Return the one canonical writable GGUF root."""
+        profile_id = str((profile or {}).get("id") or "")
+        raw_settings = self._config_get("openai_compatible_local.llama_cpp", {})
+        if profile_id and isinstance(raw_settings, dict):
+            saved = llama_cpp_saved_profile_settings(raw_settings, profile_id)
+            if str(saved.get("model_root") or "").strip():
+                return resolve_llama_cpp_model_root(self.config, profile_id=profile_id).path
         if self._runtime_root_explicit:
             raw = self._config_get(
                 "openai_compatible_local.llama_cpp.model_root",
@@ -856,8 +899,8 @@ class ManagedLocalRuntimeManager:
         except OSError:
             return False
 
-    def _llama_cpp_discovery_roots(self) -> list[Path]:
-        return llama_cpp_model_discovery_roots(self.config)
+    def _llama_cpp_discovery_roots(self, profile: dict[str, Any]) -> list[Path]:
+        return llama_cpp_model_discovery_roots(self.config, profile_id=profile.get("id"))
 
     @staticmethod
     def _llama_cpp_mtp_companion_contract(
@@ -1046,7 +1089,7 @@ class ManagedLocalRuntimeManager:
             artifact for artifact in auxiliaries if artifact.get("required")
         ]
         seen: set[str] = set()
-        for root in self._llama_cpp_discovery_roots():
+        for root in self._llama_cpp_discovery_roots(profile):
             try:
                 if not root.is_dir():
                     continue
@@ -1136,16 +1179,13 @@ class ManagedLocalRuntimeManager:
                         auxiliary_paths.append(auxiliary_path)
                 except (OSError, RuntimeError, ValueError):
                     continue
-                if verify_artifacts:
-                    try:
-                        for artifact in required_auxiliaries:
-                            self._verify_hf_artifact(
-                                parent / str(artifact["filename"]),
-                                expected_size=artifact.get("size_bytes"),
-                                expected_sha256=artifact.get("sha256"),
-                            )
-                    except (OSError, RuntimeError):
+                try:
+                    if verify_artifacts:
+                        self._verify_hf_artifact(safe_candidate, expected_size=profile.get("gguf_size_bytes"), expected_sha256=profile.get("gguf_sha256"))
+                    elif not self._cheap_artifact_file(safe_candidate, expected_size=profile.get("gguf_size_bytes")):
                         continue
+                except (OSError, RuntimeError):
+                    continue
                 return safe_candidate.resolve(strict=True)
         return None
 
@@ -1895,12 +1935,15 @@ class ManagedLocalRuntimeManager:
                 or ""
             ).strip().casefold()
             nvidia_detected = (
-                preference in {"cuda", "nvidia", "cuda-13.3", "cuda-12.4"}
+                preference in {"cuda", "nvidia", "cuda-13.5", "cuda-13.3", "cuda-12.4"}
                 or shutil.which("nvidia-smi") is not None
             )
-            cuda_versions = ("13.3", "12.4")
-            if preference.endswith("12.4"):
-                cuda_versions = ("12.4", "13.3")
+            cuda_versions = ("13.5", "13.3", "12.4")
+            preferred_cuda = preference.removeprefix("cuda-")
+            if preferred_cuda in cuda_versions:
+                cuda_versions = (preferred_cuda, *(
+                    version for version in cuda_versions if version != preferred_cuda
+                ))
             cuda_patterns = (
                 *(
                     re.compile(
@@ -1980,7 +2023,7 @@ class ManagedLocalRuntimeManager:
             )
             return asset, runtime_asset
         match = re.fullmatch(
-            r"llama-b\d+-bin-win-cuda-(13\.3|12\.4)-x64\.zip",
+            r"llama-b\d+-bin-win-cuda-(13\.5|13\.3|12\.4)-x64\.zip",
             name,
         )
         if not match:
@@ -2097,6 +2140,14 @@ class ManagedLocalRuntimeManager:
         """
 
         contract = self._llama_cpp_distribution(profile)
+        if contract.get("local_only"):
+            raise RuntimeError(
+                f"{contract['id']} runtime is a local build with no "
+                "downloadable release; place the built llama-server and "
+                "its install marker under the managed runtime tree "
+                f"(runtimes/llama_cpp/{contract['id']}/current) instead "
+                "of installing from a release"
+            )
         if contract.get("release_policy") == "pinned":
             latest = (
                 self._release_provider()
@@ -2306,6 +2357,12 @@ class ManagedLocalRuntimeManager:
             raise ValueError(
                 "runtime-only release selection supports official stock profiles only"
             )
+        return self._install_pinned_llama_cpp_runtime(profile, release_tag, backend)
+
+    def _install_pinned_llama_cpp_runtime(
+        self, profile: dict[str, Any], release_tag: str, backend: str
+    ) -> dict[str, Any]:
+        model = profile["id"]
         tag = str(release_tag or "").strip().lower()
         if parse_llama_cpp_release_build(tag) is None:
             raise ValueError("release_tag must be an exact bNNNNN official release tag")
@@ -2709,7 +2766,8 @@ class ManagedLocalRuntimeManager:
             error = None
             if not external and supported:
                 try:
-                    relocate_strata_artifact_paths(settings, apply=False)
+                    if canonical_model != "hy4-flash-sq-96":
+                        relocate_strata_artifact_paths(settings, apply=False)
                     strata_prepared_config(settings)
                     installed = True
                 except (OSError, ValueError) as exc:
@@ -3539,7 +3597,7 @@ class ManagedLocalRuntimeManager:
 
         destination = self._model_dir(runtime, model)
         model_storage_root = (
-            self._configured_llama_cpp_model_root()
+            self._configured_llama_cpp_model_root(trusted)
             if runtime == "llama_cpp"
             else (
                 self.root / "models"
@@ -3646,30 +3704,42 @@ class ManagedLocalRuntimeManager:
                         (artifact_metadata or {}).get("repository_subdir") or ""
                     ).strip()
                     is_mtp_companion = filename in companions
+                    # An auxiliary artifact pinned to its own repository
+                    # (e.g. a control vector) must not inherit the main
+                    # repository's subdirectory layout.
+                    artifact_repository = str(
+                        (artifact_metadata or {}).get("source_repository") or ""
+                    ).strip()
                     effective_subdir = (
                         companion_repository_subdir
                         if is_mtp_companion and companion_repository_subdir
-                        else artifact_subdir or repository_subdir
+                        else artifact_subdir
+                        or ("" if artifact_repository else repository_subdir)
                     )
+                    source_name = (artifact_metadata or {}).get("repository_filename", filename)
                     repository_filename = (
-                        f"{effective_subdir}/{filename}"
+                        f"{effective_subdir}/{source_name}"
                         if effective_subdir
-                        else filename
+                        else source_name
                     )
                     download_repository = (
                         companion_repository
                         if is_mtp_companion and companion_repository
-                        else repository
+                        else artifact_repository or repository
                     )
                     download_kwargs: dict[str, Any] = {
                         "repo_id": download_repository,
                         "filename": repository_filename,
                         "local_dir": str(download_root),
                     }
+                    artifact_revision = str(
+                        (artifact_metadata or {}).get("source_revision") or ""
+                    ).strip()
                     source_revision = (
                         companion_revision
                         if is_mtp_companion and companion_revision
-                        else str(trusted.get("source_revision") or "").strip()
+                        else artifact_revision
+                        or str(trusted.get("source_revision") or "").strip()
                     )
                     if source_revision:
                         download_kwargs["revision"] = source_revision

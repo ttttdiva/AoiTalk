@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from datetime import datetime
+import logging
 from typing import Any
 from uuid import UUID
 
 from sqlalchemy import func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from ..memory.models import (
     KnowledgeNode,
@@ -18,9 +20,18 @@ from ..memory.models import (
     DocsLibrary,
     Project,
 )
+from .project_docs_labels import (
+    LEGACY_PROJECT_HUB_TITLE,
+    LEGACY_PROJECT_LIST_TITLE,
+    PROJECT_HUB_TITLE,
+    PROJECT_HUB_TITLES,
+    PROJECT_LIST_TITLE,
+)
 from .docs_workspace import ensure_project_docs_library
 from .docs_graph_service import DocsGraphService
 
+
+logger = logging.getLogger(__name__)
 
 PROJECT_INFORMATION_SUPERTAG = "案件情報"
 PROJECT_INFORMATION_SYSTEM_KEY = "project_info"
@@ -75,7 +86,7 @@ async def ensure_project_information_root(
         != "personal"
         or owner_id is None
     ):
-        raise ValueError("案件情報hubはowner付きPersonal Docs Libraryに限られます")
+        raise ValueError("プロジェクトルートはowner付きPersonal Docs Libraryに限られます")
 
     await session.execute(
         text("select pg_advisory_xact_lock(hashtext(:lock_key))"),
@@ -96,12 +107,12 @@ async def ensure_project_information_root(
         # create/edit project-bound children, but may not bootstrap or repair
         # this hub on behalf of the owner.
         if not is_owner:
-            raise PermissionError("案件情報hubの作成・修復はPersonal Library所有者のみ許可されています")
+            raise PermissionError("プロジェクトルートの作成・修復はPersonal Library所有者のみ許可されています")
         root_creator = owner_id or user_id
         root = await DocsGraphService(session).create_node(
             docs_library_id=docs_library_id,
             user_id=root_creator,
-            title="案件情報",
+            title=PROJECT_HUB_TITLE,
             system_key=PROJECT_INFORMATION_ROOT_SYSTEM_KEY,
             body_json={"format": "project_information_collection"},
             sort_order=1,
@@ -117,13 +128,15 @@ async def ensure_project_information_root(
             or getattr(root, "is_explicit_blank", False) is True
         )
         if root_needs_repair and not is_owner:
-            raise PermissionError("案件情報hubの修復はPersonal Library所有者のみ許可されています")
+            raise PermissionError("プロジェクトルートの修復はPersonal Library所有者のみ許可されています")
         # A valid hub is owner-private metadata.  Project members may resolve
         # it as a read-only parent for their project-bound child, but must not
         # rewrite its title/body, updated_by, search index, or timestamps.
-        if not root_needs_repair and not is_owner:
+        # Keep a valid legacy hub intact until the explicit owner migration
+        # can update it and the Home search in the same transaction.
+        if not root_needs_repair and (not is_owner or root.title == LEGACY_PROJECT_HUB_TITLE):
             return root
-    root.title = "案件情報"
+    root.title = PROJECT_HUB_TITLE
     root.body_text = root.title
     root.parent_id = None
     root.root_page_id = root.id
@@ -164,6 +177,151 @@ async def _upsert_search_index(session: AsyncSession, node: KnowledgeNode) -> No
     row.title_text = node.title or ""
     row.body_text_plain = node.body_text or ""
     row.updated_at = datetime.utcnow()
+
+
+def _default_project_query(query: Any) -> bool:
+    return isinstance(query, dict) and query.get("limit") in (30, 100) and query == {
+        "and": [
+            {"tag_system_key": "project_info"},
+            {"field": "Page Role", "op": "=", "value": "canonical"},
+        ],
+        "limit": query["limit"],
+        "sort": "updated_desc",
+    }
+
+
+async def migrate_project_navigation_titles(
+    session: AsyncSession, *, docs_library_id: UUID, user_id: UUID, root_id: UUID,
+    apply: bool = False,
+) -> list[UUID]:
+    """Preview or rename the owner's managed rows. The caller owns the transaction."""
+    library = await session.get(DocsLibrary, docs_library_id, with_for_update=True, populate_existing=True)
+    if not user_id or not library or library.library_type != "personal" or library.owner_user_id != user_id:
+        raise PermissionError("Personal Library所有者のみ移行できます")
+    await session.execute(
+        text("select pg_advisory_xact_lock(hashtext(:lock_key))"),
+        {"lock_key": f"{docs_library_id}:project-information-root"},
+    )
+    roots = (await session.scalars(
+        select(KnowledgeNode).where(
+            KnowledgeNode.docs_library_id == docs_library_id,
+            func.btrim(KnowledgeNode.system_key).in_((PROJECT_INFORMATION_ROOT_SYSTEM_KEY, "home")),
+            KnowledgeNode.archived_at.is_(None),
+        ).with_for_update().execution_options(populate_existing=True)
+    )).all()
+    hubs = [row for row in roots if row.system_key == PROJECT_INFORMATION_ROOT_SYSTEM_KEY]
+    homes = [row for row in roots if row.system_key == "home"]
+    if len(hubs) != 1 or hubs[0].id != root_id or hubs[0].title not in PROJECT_HUB_TITLES:
+        raise ValueError("プロジェクトルートのIDまたはタイトルが不一致です")
+    if len(homes) > 1 or len(roots) != len(homes) + 1 or any(
+        row.parent_id or row.project_id or row.root_page_id not in (None, row.id)
+        or row.is_explicit_blank or row.node_type != "node"
+        for row in roots
+    ):
+        raise ValueError("Docsルートの構造を確認してください")
+    changes = []
+    if hubs[0].title == LEGACY_PROJECT_HUB_TITLE:
+        changes.append((hubs[0], PROJECT_HUB_TITLE))
+    if homes:
+        home = homes[0]
+        rows = (await session.scalars(
+            select(KnowledgeNode).where(
+                KnowledgeNode.docs_library_id == docs_library_id,
+                KnowledgeNode.parent_id == home.id,
+                KnowledgeNode.archived_at.is_(None),
+                KnowledgeNode.title.in_((LEGACY_PROJECT_LIST_TITLE, PROJECT_LIST_TITLE)),
+            ).with_for_update().execution_options(populate_existing=True)
+        )).all()
+        if len(rows) == 1:
+            row = rows[0]
+            if (
+                row.title == LEGACY_PROJECT_LIST_TITLE and row.node_type == "search"
+                and row.root_page_id == home.id and not row.system_key and not row.project_id
+                and not row.is_explicit_blank and _default_project_query(row.query_json)
+            ):
+                changes.append((row, PROJECT_LIST_TITLE))
+    for row, _ in changes:
+        if row.body_text not in ("", row.title):
+            raise ValueError("タイトルと検索ミラーが一致しません")
+    if apply and changes:
+        for row, title in changes:
+            session.add(_revision(row, user_id=user_id, change_summary="ナビゲーション改名前"))
+            row.title = row.body_text = title
+            row.updated_by = user_id
+            row.updated_at = datetime.utcnow()
+            await _upsert_search_index(session, row)
+            session.add(_revision(row, user_id=user_id, change_summary="ナビゲーション改名"))
+        await session.flush()
+    return [row.id for row, _ in changes]
+
+
+async def backfill_project_navigation_titles(db_manager: Any) -> dict[str, int]:
+    """Apply the owner navigation rename to every Personal Library still on legacy titles.
+
+    Libraries whose hub and Home list already use the current titles are not
+    opened.  Each candidate runs in its own transaction, so a library with an
+    unexpected structure or a user-chosen custom title stays unchanged and does
+    not block the others.  The rename is cosmetic: the caller logs the result
+    and never refuses to start because of it.
+    """
+
+    summary = {"libraries": 0, "renamed": 0, "skipped": 0, "failed": 0}
+    if db_manager is None:
+        return summary
+    home = aliased(KnowledgeNode)
+    scan = await db_manager.get_session()
+    try:
+        hubs = (await scan.execute(
+            select(DocsLibrary.id, DocsLibrary.owner_user_id, KnowledgeNode.id, KnowledgeNode.title)
+            .join(KnowledgeNode, KnowledgeNode.docs_library_id == DocsLibrary.id)
+            .where(
+                DocsLibrary.library_type == "personal",
+                DocsLibrary.owner_user_id.is_not(None),
+                func.btrim(KnowledgeNode.system_key) == PROJECT_INFORMATION_ROOT_SYSTEM_KEY,
+                KnowledgeNode.archived_at.is_(None),
+            )
+        )).all()
+        legacy_lists = set((await scan.scalars(
+            select(KnowledgeNode.docs_library_id)
+            .join(home, home.id == KnowledgeNode.parent_id)
+            .where(
+                KnowledgeNode.title == LEGACY_PROJECT_LIST_TITLE,
+                KnowledgeNode.node_type == "search",
+                KnowledgeNode.archived_at.is_(None),
+                func.btrim(home.system_key) == "home",
+                home.docs_library_id == KnowledgeNode.docs_library_id,
+            )
+            .distinct()
+        )).all())
+    finally:
+        await scan.close()
+
+    by_library: dict[UUID, list[tuple[UUID, UUID, str]]] = {}
+    for library_id, owner_id, hub_id, title in hubs:
+        by_library.setdefault(library_id, []).append((owner_id, hub_id, title))
+    for library_id, entries in by_library.items():
+        if not any(title == LEGACY_PROJECT_HUB_TITLE for _, _, title in entries) and library_id not in legacy_lists:
+            continue
+        summary["libraries"] += 1
+        owner_id, hub_id, _ = entries[0]
+        session = await db_manager.get_session()
+        try:
+            changed = await migrate_project_navigation_titles(
+                session, docs_library_id=library_id, user_id=owner_id, root_id=hub_id, apply=True,
+            )
+            await session.commit()
+            summary["renamed"] += len(changed)
+        except (PermissionError, ValueError) as exc:
+            await session.rollback()
+            summary["skipped"] += 1
+            logger.info("Project navigation rename skipped for library %s: %s", library_id, exc)
+        except Exception:  # noqa: BLE001 - per-library isolation is intentional
+            await session.rollback()
+            summary["failed"] += 1
+            logger.exception("Project navigation rename failed for library %s", library_id)
+        finally:
+            await session.close()
+    return summary
 
 
 async def ensure_project_information_doc(
@@ -315,6 +473,7 @@ async def ensure_project_information_doc(
         supertag = KnowledgeSupertag(
             docs_library_id=library.id,
             system_key=PROJECT_INFORMATION_SYSTEM_KEY,
+            definition_role="record_schema",
             name=PROJECT_INFORMATION_SUPERTAG,
             base_type="project_information",
             description="案件概要、進捗、課題管理、決定事項、参照、Q&Aをまとめる正本ページ",
@@ -417,7 +576,7 @@ async def ensure_project_information_doc(
         await session.flush()
         created = True
 
-    canonical_title = (str(project.name or "").strip() or "案件情報")
+    canonical_title = (str(project.name or "").strip() or PROJECT_HUB_TITLE)
     node.title = canonical_title
     node.parent_id = root.id
     node.root_page_id = root.id
@@ -482,6 +641,12 @@ async def ensure_project_information_doc(
                 updated_at = now()
             where id in (select id from descendants)
               and id <> :node_id
+              and (
+                  root_page_id is null
+                  or root_page_id <> :root_id
+                  or project_id is null
+                  or project_id <> :project_id
+              )
             """
         ),
         {
@@ -515,6 +680,7 @@ async def ensure_project_information_doc(
             supertag = KnowledgeSupertag(
                 docs_library_id=node.docs_library_id,
                 system_key=PROJECT_INFORMATION_SYSTEM_KEY,
+                definition_role="record_schema",
                 name=PROJECT_INFORMATION_SUPERTAG,
                 base_type="project_information",
                 description="案件概要、進捗、課題管理、決定事項、参照、Q&Aをまとめる正本ページ",
@@ -588,24 +754,44 @@ async def update_project_information_doc(
     title: str | None = None,
     change_summary: str = "案件情報Docs正本を更新",
     source_refs: list[Any] | None = None,
+    decided_on: str | None = None,
+    approval_state: str = "auto_extracted",
+    decision_metadata: dict[str, Any] | None = None,
 ) -> KnowledgeNode:
+    from .docs_decision_canonical import is_decision_section, upsert_decision_entries
+
     node = await ensure_project_information_doc(session, project=project, user_id=user_id)
     service = DocsGraphService(session)
     # Project.name is the sole canonical label authority.  Historical callers
     # may still pass a proposed title, but accepting it would let an agent or
     # stale mobile retry silently diverge the Project pointer identity.
-    canonical_title = str(project.name or "").strip() or "案件情報"
+    canonical_title = str(project.name or "").strip() or PROJECT_HUB_TITLE
     node.title = canonical_title
     node.body_text = canonical_title
 
     if section_heading and (body_text is not None or append_text is not None):
-        await service.append_to_section(
-            parent=node,
-            section_title=section_heading,
-            text=body_text if body_text is not None else append_text or "",
-            operation=operation,
-            user_id=user_id,
-        )
+        payload_text = body_text if body_text is not None else append_text or ""
+        if is_decision_section(section_heading) and str(operation or "append").casefold() != "replace":
+            await upsert_decision_entries(
+                session,
+                parent=node,
+                section_title=section_heading,
+                text=payload_text,
+                user_id=user_id,
+                change_summary=change_summary,
+                source_refs=source_refs,
+                decided_on=decided_on,
+                approval_state=approval_state,
+                decision_metadata=decision_metadata,
+            )
+        else:
+            await service.append_to_section(
+                parent=node,
+                section_title=section_heading,
+                text=payload_text,
+                operation=operation,
+                user_id=user_id,
+            )
     elif body_text is not None:
         await service.append_to_section(
             parent=node,
@@ -636,6 +822,7 @@ async def update_project_information_doc(
         )
     )
     await session.flush()
+    node.index_pending = bool(getattr(service, "index_pending", False))
     return node
 
 

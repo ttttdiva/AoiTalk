@@ -19,6 +19,8 @@ from pathlib import Path
 from typing import Any, Generator, Optional
 
 
+from src.runtime_paths import HOME_ROOT
+
 TOKEN_PATTERN = re.compile(r"<\|s_(\d+)\|>")
 AUDIO_EXTENSIONS = (".wav", ".flac", ".ogg", ".mp3", ".m4a")
 
@@ -58,7 +60,7 @@ class MioTTSEngine:
         best_of_n_n: int = 1,
         runtime: Optional[Any] = None,
     ):
-        self.repo_root = Path(__file__).resolve().parents[3]
+        self.repo_root = HOME_ROOT
         self.model_id = model_id or self.DEFAULT_MODEL_ID
         self.codec_model_id = codec_model_id or self.DEFAULT_CODEC_MODEL_ID
         self.refs_dir = self._resolve_path(refs_dir or "config/miotts_refs")

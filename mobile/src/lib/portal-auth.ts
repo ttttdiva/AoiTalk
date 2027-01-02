@@ -25,6 +25,7 @@ import {
   STORAGE_KEYS,
 } from "../constants/config";
 import { protectedFetch } from "./protected-fetch";
+import { assertServerPowerAllows } from "./server-power/hold";
 import type { SafeLifecycle } from "../stores/network";
 
 export { isGatewayCallbackUrl } from "../constants/config";
@@ -506,6 +507,8 @@ export async function awaitGatewayServiceReady(
   options: GatewayServiceReadyOptions = {},
 ): Promise<GatewayServiceReadyResult> {
   if (options.signal?.aborted) throw startupAbortError();
+  // このアプリから停止したサーバーを、通常の通信の起動待ちで起こさない。
+  await assertServerPowerAllows();
   const serviceUrl = serviceUrlForTarget(target);
   const cached = gatewayReadyCache.get(serviceUrl);
   if (cached && Date.now() - cached.readyAt <= GATEWAY_READY_TTL_MS) {
@@ -616,13 +619,24 @@ export function isGatewayTarget(
   }
 }
 
+export interface GatewayHeaderOptions {
+  /**
+   * PCサーバーの起動・停止画面の操作だけが指定する。停止ホールド中でも状態確認と
+   * 停止の依頼に必要な資格を発行する。
+   */
+  powerControl?: boolean;
+}
+
 export async function getGatewayRequestHeaders(
   target: string | URL,
   serviceUrl?: string,
+  options: GatewayHeaderOptions = {},
 ): Promise<Record<string, string>> {
   if (!isGatewayTarget(target, serviceUrl)) {
     throw gatewayError("target_invalid", "target is outside the Gateway service");
   }
+  // 公開経路は要求の中継で停止中のサービスを起動するため、資格を発行しない。
+  if (!options.powerControl) await assertServerPowerAllows();
   try {
     const client = await clientForTarget(target);
     const headers = await client.getHeaders(target);
@@ -648,8 +662,9 @@ export async function getGatewayRequestHeaders(
 export async function getGatewayProbeHeaders(
   target: string | URL,
   serviceUrl?: string,
+  options: GatewayHeaderOptions = {},
 ): Promise<Record<string, string>> {
-  const headers = await getGatewayRequestHeaders(target, serviceUrl);
+  const headers = await getGatewayRequestHeaders(target, serviceUrl, options);
   const safe: Record<string, string> = {};
   for (const [name, value] of Object.entries(headers)) {
     if (name.toLowerCase() !== "authorization") safe[name] = value;

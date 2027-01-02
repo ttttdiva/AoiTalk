@@ -129,7 +129,7 @@ function canonicalTitleForProject(
   fallback: string,
 ) {
   const title = typeof project.name === "string" ? project.name.trim() : "";
-  return title || fallback || "案件情報";
+  return title || fallback || "プロジェクト";
 }
 
 

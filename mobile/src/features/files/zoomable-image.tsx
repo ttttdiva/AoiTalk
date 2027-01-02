@@ -1,250 +1,278 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useRef, type ReactNode } from "react";
 import {
+  Animated,
   Image,
-  type LayoutChangeEvent,
   PanResponder,
-  Pressable,
   StyleSheet,
+  View,
+  type GestureResponderEvent,
 } from "react-native";
-import { filesApi } from "../../lib/files-api";
+import type { FilesMediaSource } from "../../lib/files-types";
 
-type MediaSource = Awaited<ReturnType<typeof filesApi.getMediaSource>>;
+type Size = { width: number; height: number };
+type Point = { x: number; y: number };
+type Pose = Point & { scale: number };
+type Touch = GestureResponderEvent["nativeEvent"]["touches"][number];
 
-const DOUBLE_TAP_DELAY_MS = 260;
-const DOUBLE_TAP_SCALE = 2.5;
+const FIT: Pose = { x: 0, y: 0, scale: 1 };
+const DOUBLE_TAP_DELAY = 260;
+const clamp = (value: number, min: number, max: number) =>
+  Math.min(max, Math.max(min, value));
 
-function clamp(value: number, min: number, max: number): number {
-  return Math.min(max, Math.max(min, value));
+function boundPose(pose: Pose, frame: Size, image: Size | null): Pose {
+  if (!image || pose.scale <= 1.03) return FIT;
+  const fit = Math.min(frame.width / image.width, frame.height / image.height);
+  const x = Math.max(0, (image.width * fit * pose.scale - frame.width) / 2);
+  const y = Math.max(0, (image.height * fit * pose.scale - frame.height) / 2);
+  return { x: clamp(pose.x, -x, x), y: clamp(pose.y, -y, y), scale: pose.scale };
 }
 
-function touchDistance(
-  touches: Array<{ pageX: number; pageY: number }>,
-): number {
-  if (touches.length < 2) return 0;
-  const [first, second] = touches;
-  return Math.hypot(second.pageX - first.pageX, second.pageY - first.pageY);
+function point(touch: Touch): Point {
+  return { x: touch.pageX, y: touch.pageY };
 }
 
-export function ZoomableImage({
-  source,
-  onError,
-  onLoad,
-  onSingleTap,
-  onSwipeLeft,
-  onSwipeRight,
-  onSwipeDown,
-}: {
-  source: MediaSource;
+function pinch(first: Touch, second: Touch) {
+  return {
+    x: (first.pageX + second.pageX) / 2,
+    y: (first.pageY + second.pageY) / 2,
+    distance: Math.max(1, Math.hypot(first.pageX - second.pageX, first.pageY - second.pageY)),
+    fingers: [first.identifier, second.identifier].sort().join(":"),
+  };
+}
+
+type Gesture = {
+  start: Point;
+  origin: Point;
+  moved: boolean;
+  consumesSwipe: boolean;
+  hadMultipleTouches: boolean;
+  single: Touch["identifier"] | null;
+  pinch: (ReturnType<typeof pinch> & { pose: Pose }) | null;
+  pose: Pose;
+};
+
+type Props = {
+  source: FilesMediaSource | null;
+  direction: number;
+  hasPrevious: boolean;
+  hasNext: boolean;
+  onLoad: () => void;
   onError: () => void;
-  onLoad?: () => void;
-  onSingleTap?: () => void;
-  onSwipeLeft: () => void;
-  onSwipeRight: () => void;
-  onSwipeDown?: () => void;
-}) {
-  const [scale, setScale] = useState(1);
-  const [translate, setTranslate] = useState({ x: 0, y: 0 });
-  const [viewport, setViewport] = useState({ width: 1, height: 1 });
-  const scaleRef = useRef(1);
-  const translateRef = useRef({ x: 0, y: 0 });
-  const lastTapAtRef = useRef(0);
-  const singleTapTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const gestureRef = useRef({
-    startDistance: 0,
-    startScale: 1,
-    startTranslateX: 0,
-    startTranslateY: 0,
-  });
+  onSingleTap: () => void;
+  onPage: (delta: number) => void;
+  onClose: () => void;
+  children?: ReactNode;
+};
 
-  const clampTranslate = useCallback(
-    (nextScale: number, x: number, y: number) => {
-      if (nextScale <= 1) return { x: 0, y: 0 };
-      const maxX = (viewport.width * (nextScale - 1)) / 2;
-      const maxY = (viewport.height * (nextScale - 1)) / 2;
-      return {
-        x: clamp(x, -maxX, maxX),
-        y: clamp(y, -maxY, maxY),
-      };
-    },
-    [viewport.height, viewport.width],
-  );
+export function ZoomableImage(props: Props) {
+  const latest = useRef(props);
+  latest.current = props;
+  const frame = useRef<Size>({ width: 1, height: 1 });
+  const image = useRef<Size | null>(null);
+  const pose = useRef(FIT);
+  const gesture = useRef<Gesture | null>(null);
+  const tap = useRef<{ at: number; point: Point; timer: ReturnType<typeof setTimeout> } | null>(null);
+  const pageX = useRef(new Animated.Value(props.direction * 44)).current;
+  const imageX = useRef(new Animated.Value(0)).current;
+  const imageY = useRef(new Animated.Value(0)).current;
+  const zoom = useRef(new Animated.Value(1)).current;
 
-  const applyTransform = useCallback(
-    (nextScale: number, x: number, y: number) => {
-      const boundedScale = clamp(nextScale, 1, 5);
-      const boundedTranslate = clampTranslate(boundedScale, x, y);
-      scaleRef.current = boundedScale;
-      translateRef.current = boundedTranslate;
-      setScale(boundedScale);
-      setTranslate(boundedTranslate);
-    },
-    [clampTranslate],
-  );
+  function apply(next: Pose) {
+    pose.current = boundPose(next, frame.current, image.current);
+    imageX.setValue(pose.current.x);
+    imageY.setValue(pose.current.y);
+    zoom.setValue(pose.current.scale);
+  }
 
-  const resetZoom = useCallback(() => {
-    applyTransform(1, 0, 0);
-  }, [applyTransform]);
+  function settlePage() {
+    Animated.timing(pageX, { toValue: 0, duration: 150, useNativeDriver: true }).start();
+  }
+
+  function cancelTap() {
+    if (tap.current) clearTimeout(tap.current.timer);
+    tap.current = null;
+  }
+
+  function zoomAt(start: Pose, scale: number, from: Point, to: Point, origin: Point) {
+    const nextScale = clamp(scale, 1, 5);
+    const ratio = nextScale / start.scale;
+    const centerX = origin.x + frame.current.width / 2;
+    const centerY = origin.y + frame.current.height / 2;
+    apply({
+      scale: nextScale,
+      x: to.x - centerX - (from.x - centerX - start.x) * ratio,
+      y: to.y - centerY - (from.y - centerY - start.y) * ratio,
+    });
+  }
+
+  const responder = useRef<ReturnType<typeof PanResponder.create> | null>(null);
+  if (!responder.current) {
+    responder.current = PanResponder.create({
+      onStartShouldSetPanResponder: () => true,
+      onPanResponderGrant: ({ nativeEvent }) => {
+        const start = point(nativeEvent);
+        gesture.current = {
+          start,
+          origin: { x: start.x - nativeEvent.locationX, y: start.y - nativeEvent.locationY },
+          moved: false,
+          consumesSwipe: pose.current.scale > 1,
+          hadMultipleTouches: false,
+          single: nativeEvent.identifier,
+          pinch: null,
+          pose: pose.current,
+        };
+      },
+      onPanResponderStart: ({ nativeEvent }) => {
+        if (!gesture.current || nativeEvent.touches.length < 2) return;
+        gesture.current.consumesSwipe = true;
+        gesture.current.hadMultipleTouches = true;
+        gesture.current.single = null;
+        gesture.current.pinch = null;
+        cancelTap();
+        pageX.setValue(0);
+      },
+      onPanResponderMove: ({ nativeEvent }) => {
+        const active = gesture.current;
+        const [first, second] = nativeEvent.touches;
+        if (!active || !first) return;
+
+        if (second) {
+          active.consumesSwipe = true;
+          active.hadMultipleTouches = true;
+          active.single = null;
+          const current = pinch(first, second);
+          if (active.pinch?.fingers !== current.fingers) {
+            active.pinch = { ...current, pose: pose.current };
+          }
+          const baseline = active.pinch;
+          zoomAt(baseline.pose, baseline.pose.scale * current.distance / baseline.distance,
+            baseline, current, active.origin);
+          return;
+        }
+
+        if (active.single !== first.identifier) {
+          active.single = first.identifier;
+          active.pinch = null;
+          active.start = point(first);
+          active.pose = pose.current;
+        }
+        const dx = first.pageX - active.start.x;
+        const dy = first.pageY - active.start.y;
+        if (Math.hypot(dx, dy) > 8) {
+          active.moved = true;
+          cancelTap();
+        }
+        if (active.consumesSwipe) {
+          apply({ ...active.pose, x: active.pose.x + dx, y: active.pose.y + dy });
+        } else if (Math.abs(dx) > 10 && Math.abs(dx) > Math.abs(dy) * 1.3) {
+          const hasNeighbor = dx < 0 ? latest.current.hasNext : latest.current.hasPrevious;
+          const limit = frame.current.width * (hasNeighbor ? 0.35 : 0.08);
+          pageX.setValue(clamp(dx * (hasNeighbor ? 0.75 : 0.2), -limit, limit));
+        } else {
+          pageX.setValue(0);
+        }
+      },
+      onPanResponderRelease: ({ nativeEvent }) => {
+        const active = gesture.current;
+        gesture.current = null;
+        settlePage();
+        if (!active || active.hadMultipleTouches || nativeEvent.identifier !== active.single) return;
+        const x = nativeEvent.pageX - active.start.x;
+        const y = nativeEvent.pageY - active.start.y;
+        if (!active.consumesSwipe) {
+          if (Math.abs(x) > 50 && Math.abs(x) > Math.abs(y) * 1.3) {
+            if (x < 0 && latest.current.hasNext) latest.current.onPage(1);
+            if (x > 0 && latest.current.hasPrevious) latest.current.onPage(-1);
+            return;
+          }
+          if (y > 80 && y > Math.abs(x) * 1.3) {
+            latest.current.onClose();
+            return;
+          }
+        }
+        if (active.moved || Math.hypot(x, y) > 8) {
+          cancelTap();
+          return;
+        }
+        // A second tap zooms around the tap position. A pan or pinch always
+        // cancels the delayed single-tap action.
+        const now = Date.now();
+        const end = point(nativeEvent);
+        if (tap.current && now - tap.current.at <= DOUBLE_TAP_DELAY &&
+            Math.hypot(tap.current.point.x - end.x, tap.current.point.y - end.y) < 36) {
+          cancelTap();
+          if (pose.current.scale > 1) apply(FIT);
+          else zoomAt(FIT, 2.5, end, end, active.origin);
+          return;
+        }
+        cancelTap();
+        tap.current = {
+          at: now,
+          point: end,
+          timer: setTimeout(() => {
+            tap.current = null;
+            latest.current.onSingleTap();
+          }, DOUBLE_TAP_DELAY),
+        };
+      },
+      onPanResponderTerminate: () => {
+        gesture.current = null;
+        cancelTap();
+        settlePage();
+      },
+      onPanResponderTerminationRequest: () => false,
+    });
+  }
 
   useEffect(() => {
-    resetZoom();
-  }, [resetZoom, source.uri]);
-
-  useEffect(
-    () => () => {
-      if (singleTapTimerRef.current) {
-        clearTimeout(singleTapTimerRef.current);
-      }
-    },
-    [],
-  );
-
-  const handlePress = useCallback(() => {
-    const now = Date.now();
-    if (
-      lastTapAtRef.current > 0 &&
-      now - lastTapAtRef.current <= DOUBLE_TAP_DELAY_MS
-    ) {
-      if (singleTapTimerRef.current) {
-        clearTimeout(singleTapTimerRef.current);
-        singleTapTimerRef.current = null;
-      }
-      lastTapAtRef.current = 0;
-      if (scaleRef.current > 1.03) {
-        resetZoom();
-      } else {
-        applyTransform(DOUBLE_TAP_SCALE, 0, 0);
-      }
-      return;
-    }
-
-    lastTapAtRef.current = now;
-    if (!onSingleTap) return;
-    singleTapTimerRef.current = setTimeout(() => {
-      singleTapTimerRef.current = null;
-      lastTapAtRef.current = 0;
-      onSingleTap();
-    }, DOUBLE_TAP_DELAY_MS);
-  }, [applyTransform, onSingleTap, resetZoom]);
-
-  const panResponder = useMemo(
-    () =>
-      PanResponder.create({
-        onStartShouldSetPanResponder: (event) =>
-          event.nativeEvent.touches.length >= 2,
-        onMoveShouldSetPanResponder: (event, gesture) =>
-          event.nativeEvent.touches.length >= 2 ||
-          (scaleRef.current > 1 &&
-            (Math.abs(gesture.dx) > 2 || Math.abs(gesture.dy) > 2)) ||
-          (scaleRef.current <= 1 &&
-            ((Math.abs(gesture.dx) > 12 &&
-              Math.abs(gesture.dx) > Math.abs(gesture.dy) * 1.4) ||
-              (gesture.dy > 18 &&
-                Math.abs(gesture.dy) > Math.abs(gesture.dx) * 1.25))),
-        onPanResponderGrant: (event) => {
-          const touches = event.nativeEvent.touches;
-          gestureRef.current = {
-            startDistance: touchDistance(touches),
-            startScale: scaleRef.current,
-            startTranslateX: translateRef.current.x,
-            startTranslateY: translateRef.current.y,
-          };
-        },
-        onPanResponderMove: (event, gesture) => {
-          const touches = event.nativeEvent.touches;
-          const gestureStart = gestureRef.current;
-
-          if (touches.length >= 2 && gestureStart.startDistance > 0) {
-            const ratio = touchDistance(touches) / gestureStart.startDistance;
-            applyTransform(
-              gestureStart.startScale * ratio,
-              gestureStart.startTranslateX,
-              gestureStart.startTranslateY,
-            );
-            return;
-          }
-
-          if (scaleRef.current > 1) {
-            applyTransform(
-              scaleRef.current,
-              gestureStart.startTranslateX + gesture.dx,
-              gestureStart.startTranslateY + gesture.dy,
-            );
-          }
-        },
-        onPanResponderRelease: (_, gesture) => {
-          if (scaleRef.current <= 1.03) {
-            if (
-              gesture.dy > 80 &&
-              Math.abs(gesture.dy) > Math.abs(gesture.dx) * 1.25
-            ) {
-              onSwipeDown?.();
-              resetZoom();
-              return;
-            }
-            if (
-              Math.abs(gesture.dx) > 50 &&
-              Math.abs(gesture.dx) > Math.abs(gesture.dy) * 1.4
-            ) {
-              if (gesture.dx < 0) onSwipeLeft();
-              else onSwipeRight();
-              return;
-            }
-            resetZoom();
-            return;
-          }
-          if (Math.abs(gesture.dx) < 6 && Math.abs(gesture.dy) < 6) {
-            return;
-          }
-          const currentScale = scaleRef.current;
-          const currentTranslate = translateRef.current;
-          applyTransform(currentScale, currentTranslate.x, currentTranslate.y);
-        },
-        onPanResponderTerminationRequest: () => false,
-      }),
-    [applyTransform, onSwipeDown, onSwipeLeft, onSwipeRight, resetZoom],
-  );
-
-  const handleLayout = (event: LayoutChangeEvent) => {
-    const { width, height } = event.nativeEvent.layout;
-    setViewport({ width: Math.max(1, width), height: Math.max(1, height) });
-  };
+    const entryAnimation = Animated.timing(pageX, { toValue: 0, duration: 150, useNativeDriver: true });
+    entryAnimation.start();
+    return () => {
+      entryAnimation.stop();
+      cancelTap();
+    };
+  }, [pageX]);
 
   return (
-    <Pressable
+    <View
       testID="zoomable-image-surface"
-      style={styles.zoomSurface}
-      onLayout={handleLayout}
-      onPress={handlePress}
-      {...panResponder.panHandlers}
+      style={styles.stage}
+      {...responder.current.panHandlers}
+      onLayout={({ nativeEvent: { layout } }) => {
+        if (frame.current.width === layout.width && frame.current.height === layout.height) return;
+        const firstLayout = frame.current.width === 1;
+        frame.current = layout;
+        if (firstLayout) return;
+        gesture.current = null;
+        apply(FIT);
+        pageX.setValue(0);
+      }}
     >
-      <Image
-        testID="zoomable-image"
-        source={source}
-        style={[
-          styles.viewerImage,
-          {
-            transform: [
-              { translateX: translate.x },
-              { translateY: translate.y },
-              { scale },
-            ],
-          },
-        ]}
-        resizeMode="contain"
-        onLoad={onLoad}
-        onError={onError}
-      />
-    </Pressable>
+      <Animated.View pointerEvents="none" style={[StyleSheet.absoluteFill, { transform: [{ translateX: pageX }] }]}>
+        {props.source ? (
+          <Animated.View style={[StyleSheet.absoluteFill, {
+            transform: [{ translateX: imageX }, { translateY: imageY }, { scale: zoom }],
+          }]}>
+            <Image
+              testID="zoomable-image"
+              source={props.source}
+              style={styles.image}
+              resizeMode="contain"
+              onLoad={({ nativeEvent: { source } }) => {
+                image.current = source.width && source.height ? source : null;
+                props.onLoad();
+              }}
+              onError={props.onError}
+            />
+          </Animated.View>
+        ) : null}
+      </Animated.View>
+      {props.children}
+    </View>
   );
 }
 
 const styles = StyleSheet.create({
-  zoomSurface: {
-    flex: 1,
-    alignSelf: "stretch",
-    overflow: "hidden",
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  viewerImage: { width: "100%", height: "100%" },
+  stage: { flex: 1, overflow: "hidden" },
+  image: { width: "100%", height: "100%" },
 });

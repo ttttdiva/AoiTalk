@@ -18,6 +18,7 @@ import re
 import time
 import zipfile
 from collections.abc import Iterator
+from pathlib import Path
 from typing import IO
 
 from lxml import etree
@@ -115,7 +116,7 @@ def _cell_value(cell, shared: list[str]) -> str:
     return value.text
 
 
-def iter_xlsx_text(content: bytes, *, timeout: float | None = None) -> Iterator[str]:
+def iter_xlsx_text(content: bytes | Path, *, timeout: float | None = None) -> Iterator[str]:
     """Yield the workbook's non-empty cell text, one sheet heading/row at a time."""
     _preflight_zip_archive(
         content,
@@ -125,7 +126,7 @@ def iter_xlsx_text(content: bytes, *, timeout: float | None = None) -> Iterator[
     )
     deadline = time.monotonic() + (STREAM_TIMEOUT_SECONDS if timeout is None else timeout)
     emitted = 0
-    with zipfile.ZipFile(io.BytesIO(content)) as archive:
+    with zipfile.ZipFile(content if isinstance(content, Path) else io.BytesIO(content)) as archive:
         try:
             sheets = _sheet_members(archive)
             shared = _shared_strings(archive)

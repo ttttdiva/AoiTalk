@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from dateutil.relativedelta import relativedelta
+from dateutil.rrule import rrulestr
 from typing import Any, Iterable, Optional
 from uuid import UUID, uuid4
 
@@ -43,6 +45,7 @@ from ...task_time import DEFAULT_TASK_TIMEZONE, normalize_task_timezone
 from ..project_color_service import extract_project_color
 from ..task_reference_service import attach_agent_run_source_reference
 from ._shared import (
+    MAX_EXPANDED_OCCURRENCES,
     DEFAULT_MEMBER_PERMISSIONS,
     DEFAULT_USER_NOTIFICATION_MINUTES,
     DISALLOWED_PLACEHOLDER_TITLES,
@@ -207,6 +210,7 @@ class OccurrenceMixin:
         skip_holiday: bool = False,
         skip_mode: Optional[str] = None,
         schedule_segments: Optional[Iterable[Any]] = None,
+        recurrence_end: Optional[datetime] = None,
     ) -> None:
         segments = await self._load_recurrence_schedule_segments(
             session, task, schedule_segments=schedule_segments
@@ -236,6 +240,8 @@ class OccurrenceMixin:
                 canonical_occurrence.original_start_at
                 or canonical_occurrence.start_at
             )
+            if recurrence_end is not None and canonical_start > recurrence_end:
+                continue
             applied = apply_recurrence_schedule_segment(
                 canonical_start=canonical_start,
                 canonical_end=canonical_start
@@ -262,6 +268,11 @@ class OccurrenceMixin:
 
         stale_occurrences: list[TaskOccurrence] = []
         for occurrence in existing_occurrences:
+            if getattr(occurrence, "deleted_at", None) is not None:
+                # Sync tombstones must neither be physically deleted nor replaced
+                # with another row at the same unique slot.
+                expected_starts.pop(self._occurrence_canonical_start(occurrence), None)
+                continue
             # ユーザーが個別の回に加えた例外（「この回だけ削除」＝recurrence_skip、
             # 「この回だけ別日へ移動」＝ro:）は materialize の管理対象外。
             # 以前は source_kind を planned のもので上書きしていたため、
@@ -417,6 +428,7 @@ class OccurrenceMixin:
                 Task.project_id.in_(participating_project_ids),
                 Task.deleted_at.is_(None),
                 TaskOccurrence.deleted_at.is_(None),
+                TaskOccurrence.source_kind != "recurrence_skip",
             )
             .order_by(TaskOccurrence.start_at.asc())
         )
@@ -426,7 +438,228 @@ class OccurrenceMixin:
             stmt = stmt.where(TaskOccurrence.start_at <= end_to)
 
         result = await session.execute(stmt)
-        return [occurrence.to_dict() for occurrence in result.scalars().all()]
+        # Contract support, not an access grant. Cancellation rechecks the
+        # actor, project, original slot and version inside the write transaction.
+        return [
+            {
+                **row.to_dict(),
+                "can_cancel_occurrence": bool(
+                    row.updated_at and row.start_at and (
+                        row.source_kind == "recurrence"
+                        or is_recurrence_override_source_kind(row.source_kind)
+                    )
+                ),
+            }
+            for row in result.scalars().all()
+        ]
+
+    async def list_occurrences_with_generated(
+        self, session: AsyncSession, *, user_id: UUID,
+        project_id: Optional[UUID] = None,
+        start_from: Optional[datetime] = None, end_to: Optional[datetime] = None,
+    ) -> dict[str, Any]:
+        """Read stored occurrences and preview future recurrence without writing."""
+        from .due_completion import _auto_close_now
+        start = start_from or (end_to - timedelta(days=90) if end_to else _auto_close_now())
+        limit = start + relativedelta(years=2)
+        end = end_to or min(start + timedelta(days=90), limit)
+        clipped = end > limit
+        end = min(end, limit)
+        if end < start:
+            raise TaskManagementError("end_to must be after start_from", status_code=400)
+        project_ids = await self.resolve_read_project_ids(
+            session, user_id=user_id, project_id=project_id
+        )
+        if not project_ids:
+            return {"occurrences": [], "range_clipped": clipped, "has_more": False}
+        stored_stmt = (
+            select(TaskOccurrence).join(Task)
+            .options(
+                selectinload(TaskOccurrence.task).selectinload(Task.project),
+                selectinload(TaskOccurrence.task).selectinload(Task.task_tags).selectinload(TaskTag.tag),
+            )
+            .where(Task.project_id.in_(project_ids), Task.deleted_at.is_(None),
+                   TaskOccurrence.deleted_at.is_(None), TaskOccurrence.source_kind != "recurrence_skip",
+                   TaskOccurrence.end_at >= start,
+                   TaskOccurrence.start_at <= end)
+        )
+        stored = (await session.execute(stored_stmt)).scalars().all()
+        rows = [item.to_dict() for item in stored]
+        task_stmt = (
+            select(Task).join(TaskRecurrenceRule)
+            .options(selectinload(Task.recurrence_rule), selectinload(Task.project),
+                     selectinload(Task.task_tags).selectinload(TaskTag.tag),
+                     selectinload(Task.recurrence_schedule_segments))
+            .where(Task.project_id.in_(project_ids), Task.deleted_at.is_(None),
+                   Task.archived_at.is_(None))
+        )
+        tasks = (await session.execute(task_stmt)).scalars().all()
+        if tasks:
+            existing_stmt = select(TaskOccurrence).where(
+                TaskOccurrence.task_id.in_([task.id for task in tasks])
+            )
+            existing = (await session.execute(existing_stmt)).scalars().all()
+            by_task: dict[UUID, list[TaskOccurrence]] = {}
+            for item in existing:
+                by_task.setdefault(item.task_id, []).append(item)
+            for task in tasks:
+                rule = task.recurrence_rule
+                if not task.start_at or not task.end_at or not rule.rrule:
+                    continue
+                previous = by_task.get(task.id, [])
+                latest = max((item.start_at for item in previous), default=None)
+                identities = {value for item in previous for value in
+                              (item.start_at, item.original_start_at, item.canonical_start_at())
+                              if value is not None}
+                segments = task.recurrence_schedule_segments or []
+                padding = get_recurrence_segment_envelope_seconds(segments)
+                schedule = build_occurrence_schedule(
+                    start_at=task.start_at, end_at=task.end_at,
+                    recurrence_rrule=rule.rrule, all_day=bool(task.all_day),
+                    base_now=end - timedelta(days=1), horizon_days=1,
+                    skip_weekend=bool(rule.skip_weekend), skip_holiday=bool(rule.skip_holiday),
+                    skip_mode=normalize_skip_mode(rule.skip_mode), window_padding=padding,
+                )
+                cutoff = None
+                if rule.recur_forever is False and rule.end_count is not None:
+                    if rule.end_count <= 0:
+                        continue
+                    if rule.end_count <= MAX_EXPANDED_OCCURRENCES:
+                        canonical_rule = rrulestr(rule.rrule, dtstart=task.start_at)
+                        cutoff = next(iter(canonical_rule[rule.end_count - 1:rule.end_count]), None)
+                        if cutoff is None:
+                            cutoff = datetime.max
+                for item in schedule:
+                    canonical = item.original_start_at or item.start_at
+                    if cutoff is not None and canonical > cutoff:
+                        continue
+                    if rule.recur_forever is False and rule.end_date and canonical > rule.end_date:
+                        continue
+                    applied = apply_recurrence_schedule_segment(
+                        canonical_start=canonical, canonical_end=canonical + (task.end_at - task.start_at),
+                        base_start_at=item.start_at, base_end_at=item.end_at,
+                        base_all_day=bool(task.all_day), segments=segments,
+                    )
+                    if (applied.start_at < start or applied.start_at > end or
+                        (latest is not None and applied.start_at <= latest) or
+                        canonical in identities or item.start_at in identities or applied.start_at in identities):
+                        continue
+                    generated = {
+                        "task_id": str(task.id), "project_id": str(task.project_id),
+                        "project_name": task.project.name if task.project else None,
+                        "project_color": extract_project_color(task.project.project_metadata) if task.project else None,
+                        "title": task.title, "status": rule.reset_status_to or "open",
+                        "start_at": applied.start_at.isoformat(), "end_at": applied.end_at.isoformat(),
+                        "original_start_at": canonical.isoformat(), "all_day": applied.all_day,
+                        "auto_close_on_due": bool(task.auto_close_on_due),
+                        "reminder_offsets": list(task.reminder_offsets or []),
+                        "tags": [{**tt.tag.to_dict(), "project_id": str(task.project_id)}
+                                 for tt in task.task_tags if tt.tag is not None],
+                        "source_kind": "recurrence", "is_generated": True, "generated": True,
+                    }
+                    rows.append(generated)
+        rows.sort(key=lambda row: row["start_at"])
+        return {"occurrences": rows[:500], "range_clipped": clipped, "has_more": len(rows) > 500}
+
+    async def cancel_occurrence(
+        self,
+        session: AsyncSession,
+        *,
+        user_id: UUID,
+        task_id: UUID,
+        occurrence_id: UUID,
+        mode: str,
+        original_start_at: datetime | None,
+        expected_updated_at: datetime | None,
+    ) -> dict[str, Any]:
+        """Cancel by canonical slot, never the displayed time of a moved occurrence."""
+        if mode not in {"single", "future"} or not original_start_at or not expected_updated_at:
+            raise TaskManagementError("Invalid occurrence boundary", status_code=400)
+        task = (await session.execute(
+            select(Task).where(
+                Task.id == task_id, Task.deleted_at.is_(None), Task.archived_at.is_(None)
+            ).with_for_update().execution_options(populate_existing=True)
+        )).scalar_one_or_none()
+        if task is None:
+            raise TaskManagementError("Task not found", status_code=404)
+        await self.require_project_permission(
+            session, project_id=task.project_id, user_id=user_id, permission="write"
+        )
+        rule = (await session.execute(
+            select(TaskRecurrenceRule).where(TaskRecurrenceRule.task_id == task.id)
+            .with_for_update().execution_options(populate_existing=True)
+        )).scalar_one_or_none()
+        if rule is None or not rule.rrule:
+            raise TaskManagementError("繰り返し設定が変更されました。", status_code=409)
+        rows = (await session.execute(
+            select(TaskOccurrence).where(
+                TaskOccurrence.task_id == task.id, TaskOccurrence.deleted_at.is_(None)
+            ).order_by(TaskOccurrence.id).with_for_update().execution_options(populate_existing=True)
+        )).scalars().all()
+        chosen = next((row for row in rows if row.id == occurrence_id), None)
+        if (
+            chosen is None or chosen.source_kind == "recurrence_skip"
+            or chosen.updated_at != expected_updated_at
+            or self._occurrence_canonical_start(chosen) != original_start_at
+        ):
+            raise TaskManagementError("予定が更新されました。再読み込みしてください。", status_code=409)
+        cutoff = original_start_at
+        if mode == "future":
+            base = task.start_at or task.end_at
+            if not base or cutoff <= base:
+                raise TaskManagementError(
+                    "初回以降は全体が対象です。タスク詳細で系列全体の削除を確認してください。",
+                    status_code=409,
+                )
+            end = cutoff - timedelta(microseconds=1)
+            if rule.recur_forever is False and rule.end_date:
+                end = min(end, rule.end_date)
+            rule.end_date = end
+            rule.recur_forever = False
+            await session.execute(
+                delete(TaskRecurrenceScheduleSegment).where(
+                    TaskRecurrenceScheduleSegment.task_id == task.id,
+                    TaskRecurrenceScheduleSegment.effective_from >= cutoff,
+                )
+            )
+        affected = [
+            row for row in rows
+            if self._occurrence_canonical_start(row) == cutoff
+            or (mode == "future" and self._occurrence_canonical_start(row) > cutoff)
+        ]
+        # A moved slot can already have a skip marker. Keep exactly one marker
+        # for single cancellation, and retain tombstones for device sync.
+        marker = None
+        if mode == "single":
+            marker = next((r for r in affected if r.source_kind == "recurrence_skip"), chosen)
+        stamp = datetime.now(timezone.utc).replace(tzinfo=None)
+        duration = self._occurrence_duration(task=task, occurrence=chosen)
+        for row in affected:
+            if row is marker:
+                row.source_kind = "recurrence_skip"
+                # Offline reminder queues also consume raw sync rows.
+                row.status = "cancelled"
+                row.original_start_at = cutoff
+                row.start_at = cutoff
+                row.end_at = cutoff + duration
+                row.reminder_offsets = []
+            else:
+                row.deleted_at = stamp
+            row.updated_at = stamp
+        ids = [row.id for row in affected]
+        for model in (NotificationDelivery, TimeEntry):
+            await session.execute(
+                update(model).where(model.occurrence_id.in_(ids)).values(occurrence_id=None)
+            )
+        task.updated_at = stamp
+        await self._record_activity(
+            session, task_id=task.id, user_id=user_id, activity_type="occurrence_cancelled",
+            payload={"mode": mode, "original_start_at": cutoff.isoformat(), "occurrence_id": str(occurrence_id)},
+        )
+        await session.commit()
+        result = {"task_id": str(task_id), "mode": mode, "occurrence_id": str(occurrence_id)}
+        await self._broadcast("task_occurrence_cancelled", result)
+        return {**result, "affected_occurrence_ids": [str(row_id) for row_id in ids]}
 
     async def update_occurrence(
         self,
@@ -448,8 +681,11 @@ class OccurrenceMixin:
             .where(
                 TaskOccurrence.id == occurrence_id,
                 TaskOccurrence.deleted_at.is_(None),
+                TaskOccurrence.source_kind != "recurrence_skip",
                 Task.deleted_at.is_(None),
             )
+            .with_for_update()
+            .execution_options(populate_existing=True)
         )
         occurrence = result.scalar_one_or_none()
         if occurrence is None or occurrence.task is None:
@@ -572,27 +808,11 @@ class OccurrenceMixin:
                 enqueue_kwargs["task_activity_id"] = activity_id
             await enqueue_for_completed_task(session, task, **enqueue_kwargs)
         await session.commit()
-        # A future/single mutation may replace the originally selected row
-        # with a generated/override row.  Refresh only when it remains
-        # persistent; otherwise fetch the boundary row before serializing.
-        try:
-            await session.refresh(occurrence)
-        except Exception:
-            if task.recurrence_rule is None:
-                raise
-            canonical_start = self._occurrence_canonical_start(occurrence)
-            refreshed = await session.execute(
-                select(TaskOccurrence)
-                .where(
-                    TaskOccurrence.task_id == task.id,
-                    TaskOccurrence.original_start_at == canonical_start,
-                    TaskOccurrence.deleted_at.is_(None),
-                )
-                .order_by(TaskOccurrence.start_at.asc())
-            )
-            occurrence = refreshed.scalars().first()
-            if occurrence is None:
-                raise TaskManagementError("Occurrence not found", status_code=404)
+        await session.refresh(occurrence)
+        await session.refresh(occurrence, attribute_names=["task"])
+        await session.refresh(occurrence.task, attribute_names=["project", "task_tags"])
+        for task_tag in occurrence.task.task_tags:
+            await session.refresh(task_tag, attribute_names=["tag"])
         payload = occurrence.to_dict()
         await self._broadcast("task_occurrence_updated", payload)
         return payload
@@ -861,6 +1081,11 @@ class OccurrenceMixin:
         for row in boundary_exceptions:
             await self._detach_occurrence_references(session, row.id)
             await session.delete(row)
+        # Production sessions disable autoflush.  Flush boundary exception
+        # deletions before rematerializing so _materialize_occurrences does not
+        # read stale ro:/recurrence_skip rows and skip recreating the boundary.
+        if boundary_exceptions:
+            await session.flush()
 
         await self._materialize_occurrences(
             session,
@@ -871,7 +1096,11 @@ class OccurrenceMixin:
             skip_holiday=bool(rule.skip_holiday) if rule else False,
             skip_mode=rule.skip_mode if rule else None,
             schedule_segments=[*retained_segments, segment],
+            recurrence_end=rule.end_date if rule and rule.recur_forever is False else None,
         )
+        # Flush newly materialized rows before querying the boundary row so the
+        # lookup works even when autoflush is disabled.
+        await session.flush()
 
         # Resolve the generated boundary row (materialization may have
         # replaced the selected exception row).
@@ -881,18 +1110,25 @@ class OccurrenceMixin:
                 TaskOccurrence.task_id == task.id,
                 TaskOccurrence.original_start_at == canonical_start,
                 TaskOccurrence.deleted_at.is_(None),
+                TaskOccurrence.source_kind != "recurrence_skip",
             )
             .order_by(TaskOccurrence.start_at.asc())
         )
         materialized = result.scalars().first()
-        if materialized is not None and boundary_state is not None:
+        if materialized is None:
+            await session.rollback()
+            raise TaskManagementError(
+                "対象の回は現在の繰り返し設定から生成できないため、「この回と以降」の変更を適用できません。",
+                status_code=400,
+            )
+        if boundary_state is not None:
             # Promoting a boundary exception to a schedule segment changes
             # only its datetime/all-day semantics; preserve status and
             # reminder metadata so a completed/specially reminded occurrence
             # is not silently reset to the task defaults.
             materialized.status = boundary_state.status
             materialized.reminder_offsets = boundary_state.reminder_offsets
-        return materialized or occurrence
+        return materialized
 
     @staticmethod
     def _format_override_source_kind(canonical_start: datetime) -> str:

@@ -16,6 +16,7 @@ class SpeechRecognitionManager:
         'parakeet': '.engines.parakeet_recognizer.ParakeetRecognizer',
         'google': '.engines.google_speech_recognizer.GoogleSpeechRecognizer',
         'gemini': '.engines.gemini_recognizer.GeminiSpeechRecognizer',
+        'tinyasr': '.engines.tinyasr_recognizer.TinyAsrRecognizer',
     }
     
     # Cache for loaded engine classes
@@ -207,6 +208,19 @@ class SpeechRecognitionManager:
         """
         return list(cls._engine_registry.keys())
     
+    @classmethod
+    def local_engines(cls) -> list[str]:
+        """Engines on this PC that can be used right now, best choice for voice input first."""
+        from importlib.util import find_spec
+
+        from . import tinyasr
+
+        return [
+            name
+            for name, ready in (('tinyasr', tinyasr.installed()), ('whisper', find_spec('whisper') is not None))
+            if ready
+        ]
+
     def _is_valid_audio(self, audio_data: bytes, sample_rate: int = 16000, 
                        channels: int = 1, sample_width: int = 2) -> bool:
         """Check if audio contains valid speech content (common validation)

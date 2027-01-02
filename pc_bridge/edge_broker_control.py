@@ -80,13 +80,9 @@ class BrokerBrowserEndpoint:
 
 
 def _local_pipe_suffix() -> str:
-    identity = "\\".join(
-        (
-            os.environ.get("USERDOMAIN", ""),
-            os.environ.get("USERNAME", ""),
-            os.environ.get("LOCALAPPDATA", ""),
-        )
-    )
+    # Match cdp_broker: USERDOMAIN/USERNAME are not present in every
+    # AoiTalk process environment, LOCALAPPDATA is.
+    identity = os.environ.get("LOCALAPPDATA", "")
     return hashlib.sha256(identity.casefold().encode("utf-8", "replace")).hexdigest()[:24]
 
 
@@ -126,7 +122,7 @@ def _read_control_config() -> tuple[str, bytes]:
         or len(address) > 240
         or not address.casefold().startswith(prefix.casefold())
         or not _PIPE_SUFFIX.fullmatch(suffix)
-        or address.casefold() != _expected_pipe_address().casefold()
+        or not re.fullmatch(r"AoiTalk\.BrowserBroker\.[0-9a-f]{24}", suffix, re.IGNORECASE)
     ):
         _raise("edge_broker_invalid_control")
     authkey = _read_bounded(directory / _AUTHKEY_FILE, 64)
@@ -269,7 +265,7 @@ class EdgeBrokerControlClient:
         timeout = _validate_timeout(timeout_sec)
         return _validated_status(await self._request({"op": "status"}, timeout))
 
-    async def ensure_browser(self, timeout_sec: float = 30.0) -> str:
+    async def ensure_browser(self, timeout_sec: float = 30.0, *, visible: bool = False) -> str:
         """Ask the broker to (re)connect to its Edge and wait up to ``timeout_sec``.
 
         ``get_browser_endpoint`` deliberately sends nothing unless the broker is
@@ -277,10 +273,22 @@ class EdgeBrokerControlClient:
         connection calls this first.  Returns the broker phase.
         """
         timeout = _validate_timeout(timeout_sec)
-        response = await self._request({"op": "ensure_browser", "wait_sec": timeout}, timeout)
+        request: dict[str, Any] = {"op": "ensure_browser", "wait_sec": timeout}
+        if visible:
+            request["visible"] = True
+        response = await self._request(request, timeout)
         phase = response.get("phase") if isinstance(response, dict) else None
         if phase not in _PHASES:
             _raise("edge_broker_invalid_response")
+        if phase == "failed":
+            # The broker reports its failure as a string code, not an exception.
+            # Returning just the phase would squash every reason (for example
+            # edge_broker_profile_in_use) into a generic unavailable at the caller
+            # and leave AoiTalk publishing a stale ready state.
+            code = response.get("error") if isinstance(response, dict) else None
+            if isinstance(code, str) and _SAFE_ERROR_CODE.fullmatch(code):
+                _raise(code)
+            _raise("edge_broker_failed")
         return phase
 
     async def get_browser_endpoint(self, timeout_sec: float = 30.0) -> BrokerBrowserEndpoint:

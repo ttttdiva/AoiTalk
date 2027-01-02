@@ -151,7 +151,7 @@ async def run_owned_cli_worker(operation: Callable[[], Any], *, on_cancel: Calla
     owned = None
     token = None
     if handle is None and receipt is not None:
-        # Direct FreeTeam helpers may have no conversation-run handle. Give
+        # Direct lease helpers may have no conversation-run handle. Give
         # this invocation its own cooperative stop event, never a global one.
         owned = register_generation_cancellation(f"cli-lease-{receipt.reservation_id}-{uuid.uuid4()}")
         token = set_current_generation_cancellation(owned)
@@ -246,31 +246,6 @@ class PlanningInteractionTerminated(RuntimeError):
         super().__init__(normalized_reason)
 
 
-class AgentDialogueInputPending(PlanningInteractionTerminated):
-    """Stop a worker turn after durably recording a human input request.
-
-    Agent dialogue workers cannot wait on the process-local human interaction
-    Future used by the root Chat lane.  The service first stores the encrypted
-    question and the blocked Run/Work/Input ledger state, then this signal
-    ends provider execution.  It intentionally carries only bounded IDs and a
-    safe display message; the question body remains in ConversationMessage.
-    """
-
-    def __init__(
-        self,
-        *,
-        input_id: str,
-        dialogue_id: str | None = None,
-        reason: str = "dialogue_input_pending",
-        user_message: str = "担当Agentからの質問を受け付けました。回答を待っています。",
-    ) -> None:
-        self.input_id = str(input_id or "").strip()
-        self.dialogue_id = str(dialogue_id or "").strip() or None
-        super().__init__(
-            reason=reason,
-            agent_run_status="failed",
-            user_message=user_message,
-        )
 
 
 @dataclass
@@ -323,7 +298,7 @@ class GenerationInterrupted(RuntimeError):
             if str(instruction).strip()
         ]
         self.reservations = list(reservations or [])
-        # Agent Team interruptions carry the bounded continuation snapshot out
+        # Job Step interruptions carry the bounded continuation snapshot out
         # of the generation-attempt ContextVar.  The parent response handler
         # can therefore reset attempt-local state without losing the IDs and
         # pending destination needed to build the retry prompt.
@@ -343,13 +318,36 @@ class GenerationInterrupted(RuntimeError):
         ]
 
 
+class _WorkerCompletion(threading.Event):
+    """Latch one late stop observer without parking a task or executor thread."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._lock = threading.Lock()
+        self._observer: Callable[[], None] | None = None
+
+    def notify_once(self, callback: Callable[[], None]) -> None:
+        with self._lock:
+            if not self.is_set():
+                self._observer = callback
+                return
+        callback()
+
+    def set(self) -> None:
+        with self._lock:
+            super().set()
+            callback, self._observer = self._observer, None
+        if callback is not None:
+            callback()
+
+
 @dataclass
 class GenerationCancellationHandle:
     run_id: str
     cancel_requested: threading.Event = field(default_factory=threading.Event)
     interrupt_requested: threading.Event = field(default_factory=threading.Event)
     worker_started: threading.Event = field(default_factory=threading.Event)
-    worker_completed: threading.Event = field(default_factory=threading.Event)
+    worker_completed: _WorkerCompletion = field(default_factory=_WorkerCompletion)
     _worker_lock: threading.Lock = field(default_factory=threading.Lock)
     _interrupt_lock: threading.Lock = field(default_factory=threading.Lock)
     _interrupt_reservations: list[GenerationInterruptReservation] = field(
@@ -358,6 +356,13 @@ class GenerationCancellationHandle:
     _cancel_callbacks: list[Callable[[], Any]] = field(default_factory=list, repr=False)
     _active_workers: int = 0
     _accepting_interrupts: bool = True
+    _superseded: bool = False
+
+    def superseded(self) -> bool:
+        # Normal coroutine exit releases the registry entry before the stop
+        # loop necessarily observes completion. A replacement is a different run.
+        with _handles_lock:
+            return self._superseded or _handles.get(self.run_id, self) is not self
 
     def mark_worker_started(self) -> None:
         with self._worker_lock:
@@ -527,6 +532,9 @@ def register_generation_cancellation(
         return None
     handle = GenerationCancellationHandle(normalized)
     with _handles_lock:
+        previous = _handles.get(normalized)
+        if previous is not None:
+            previous._superseded = True
         _handles[normalized] = handle
     return handle
 

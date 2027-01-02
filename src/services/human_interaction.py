@@ -228,14 +228,14 @@ class HumanInteractionManager:
                 if request.agent_run_id == run_id:
                     self._resolve_request(
                         request,
-                        result={"cancelled": True},
+                        result={"status": "cancelled", "cancelled": True},
                         status=HumanInteractionStatus.CANCELLED,
                     )
                     self._schedule_interaction_event(
                         request,
                         "interaction.cancelled",
                         status="cancelled",
-                        result={"cancelled": True},
+                        result={"status": "cancelled", "cancelled": True},
                     )
                     self._pending.pop(request_id, None)
 
@@ -355,7 +355,10 @@ class HumanInteractionManager:
     ) -> Any:
         if self._broadcast_callback is None:
             logger.warning("[HumanInteraction] No broadcast callback; denying")
-            return None
+            return {
+                "status": "unavailable",
+                "error_code": "interaction_transport_unavailable",
+            }
 
         run_id = str(agent_run_id or "").strip()
 
@@ -364,7 +367,10 @@ class HumanInteractionManager:
         effective_session_id = session_id or scope_session_id or ""
         if scope_session_id and session_id and session_id != scope_session_id:
             logger.warning("[HumanInteraction] Cross-session request rejected")
-            return None
+            return {
+                "status": "unavailable",
+                "error_code": "interaction_cross_session",
+            }
 
         request_id = str(uuid.uuid4())
         loop = asyncio.get_event_loop()
@@ -384,7 +390,10 @@ class HumanInteractionManager:
         with self._pending_lock:
             if run_id and run_id in self._terminalized_run_ids:
                 logger.warning("[HumanInteraction] Run already terminalized: %s", run_id)
-                return None
+                return {
+                    "status": "unavailable",
+                    "error_code": "interaction_run_terminalized",
+                }
             if kind == HumanInteractionKind.PLAN_APPROVAL and effective_session_id:
                 duplicate = any(
                     pending.kind == HumanInteractionKind.PLAN_APPROVAL
@@ -400,7 +409,10 @@ class HumanInteractionManager:
                         "[HumanInteraction] Plan approval already pending for session: %s",
                         effective_session_id,
                     )
-                    return None
+                    return {
+                        "status": "unavailable",
+                        "error_code": "interaction_already_pending",
+                    }
             self._pending[request_id] = request
 
         # Persist the request before broadcasting it.  A websocket disconnect
@@ -431,7 +443,7 @@ class HumanInteractionManager:
                     return await future
                 if future.done() and not future.cancelled():
                     return future.result()
-                return {"cancelled": True}
+                return {"status": "cancelled", "cancelled": True}
             await self._broadcast_callback(self._request_envelope(request))
             return await asyncio.wait_for(future, timeout=self._timeout_seconds if timeout_seconds is None else timeout_seconds)
         except asyncio.CancelledError:
@@ -448,7 +460,7 @@ class HumanInteractionManager:
                 "interaction.timeout",
                 status="timeout",
             )
-            return None
+            return {"status": "timeout", "timed_out": True}
         finally:
             with self._pending_lock:
                 self._pending.pop(request_id, None)

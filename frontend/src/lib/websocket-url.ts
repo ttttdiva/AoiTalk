@@ -22,11 +22,13 @@ export function buildPcBridgeServerUrl(): string {
   return `${isHttps ? "https:" : "http:"}//${resolveWebSocketAuthority()}${path}`;
 }
 
-export function buildWebSocketUrl(sessionId: string): string {
+export function buildWebSocketUrl(sessionId: string, resume?: { epoch: string; seq: number }): string {
   const protocol = resolveWebSocketProtocol();
   const authority = resolveWebSocketAuthority();
   const path = withBasePath("/ws");
-  return `${protocol}//${authority}${path}?session_id=${encodeURIComponent(sessionId)}`;
+  const query = `session_id=${encodeURIComponent(sessionId)}` +
+    (resume ? `&resume_epoch=${encodeURIComponent(resume.epoch)}&resume_seq=${resume.seq}` : "");
+  return `${protocol}//${authority}${path}?${query}`;
 }
 
 export function buildPlayWebSocketUrl(sessionId: string): string {

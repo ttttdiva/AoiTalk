@@ -1,0 +1,41 @@
+{
+  "schema": 1,
+  "note": "router に置くモデルの固定一覧。取得元・版・SHA-256 を固定する。required は配布版の router 契約に含まれるもの、candidate は主モデル候補で site.json で選んだ時だけ置く。",
+  "models": [
+    {
+      "id": "qwen3.8-27b",
+      "role": "required",
+      "repository": "unsloth/Qwen3.8-27B-GGUF",
+      "revision": "4af51b3542f775b0a8e4b310bfb3f17e01c306c9",
+      "args": {"ctx-size": "32768", "jinja": "true"},
+      "files": [
+        {"name": "Qwen3.8-27B-UD-Q4_K_XL.gguf", "path": "Qwen3.8-27B-UD-Q4_K_XL.gguf", "size": 17659407264, "sha256": "2a5f3565f39cf885103da591182c1266da64745737b42b452fd3e675369f1211", "arg": "model"}
+      ]
+    },
+    {
+      "id": "qwen3.8-flash-next",
+      "role": "required",
+      "repository": "unsloth/Qwen3.8-Flash-Next-GGUF",
+      "revision": "38bb39ee97821de2c9009abb7e93950eec396e66",
+      "args": {"ctx-size": "16384", "jinja": "true"},
+      "files": [
+        {"name": "Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00003.gguf", "path": "UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00003.gguf", "size": 10946624, "sha256": "5ce89370720f8bf90890f439361282104c1aa1482d4013bb9a50923e758e71a4", "arg": "model"},
+        {"name": "Qwen3.8-Flash-Next-UD-IQ4_XS-00002-of-00003.gguf", "path": "UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00002-of-00003.gguf", "size": 49835229856, "sha256": "577a38a2392b40ca2193cea502e1d92f60b8cd370675d308e0ec21885d9daaa7", "arg": ""},
+        {"name": "Qwen3.8-Flash-Next-UD-IQ4_XS-00003-of-00003.gguf", "path": "UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS-00003-of-00003.gguf", "size": 43836407744, "sha256": "d4634e6d84f0ebb0940be15c90d3790bf6464e3dea3a1cddc567dc0e83ad8833", "arg": ""}
+      ]
+    },
+    {
+      "id": "muse-glimmer-1.5-30b-q4k",
+      "role": "candidate",
+      "repository": "meta-models/Muse-Glimmer-1.5-30B-GGUF",
+      "revision": "916bf4e6737f6e99751310a7d4c569f21da516aa",
+      "runtime_note": "llama.cpp に Muse Glimmer 1.5 対応(upstream PR 35153 と 35154 相当)が必要。起動後の応答確認で判定する。",
+      "args": {"ctx-size": "32768", "jinja": "true", "flash-attn": "on", "n-gpu-layers": "999", "spec-type": "draft-dflash", "spec-draft-n-max": "15", "n-gpu-layers-draft": "999", "image-max-tokens": "4096"},
+      "files": [
+        {"name": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", "path": "Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", "size": 15686273440, "sha256": "ded20b3bb3e98b9872a53e6e4c59b4b2e4c77d793c9559ac5c534d415addeb91", "arg": "model"},
+        {"name": "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf", "path": "mmproj-Muse-Glimmer-1.5-30B-INT4.gguf", "size": 1664293760, "sha256": "7b7ccaf0d05732d42c6c41add16616086cffdf426c7c55b9460db82429da2827", "arg": "mmproj"},
+        {"name": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", "path": "dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf", "size": 1883980192, "sha256": "f60ab6dee1087d830cea161e8b9aa0190fe4e1dd857a78caa892aa2664f461d2", "arg": "model-draft"}
+      ]
+    }
+  ]
+}

@@ -115,7 +115,7 @@ function summarizeText(text) {
   return normalized.length > 80 ? `${normalized.slice(0, 77)}...` : normalized;
 }
 
-const sql = postgres(getConnectionString(), { max: 1 });
+const sql = postgres(getConnectionString(), { max: 1, connection: { jit: "off" } });
 
 try {
   const candidates = workspaceId

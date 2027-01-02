@@ -12,8 +12,9 @@ from typing import Any
 
 
 LAYOUT_SCHEMA_VERSION = 1
-MAX_SECTIONS = 8
-MAX_SECTION_MEMORY_IDS = 12
+# The prompt can show 48 memories, individually or grouped under one heading.
+MAX_SECTION_MEMORY_IDS = 48
+MAX_SECTIONS = MAX_SECTION_MEMORY_IDS
 MAX_GRAPH_NODES = 24
 MAX_GRAPH_EDGES = 48
 MAX_GRAPH_IDENTIFIER_LENGTH = 120
@@ -41,6 +42,10 @@ _FORBIDDEN_TEXT_RE = re.compile(
 
 class ProjectOverviewLayoutError(ValueError):
     """Generated layout violates the closed Project Overview schema."""
+
+    def __init__(self, message: str, *, reason: str = "invalid_layout") -> None:
+        super().__init__(message)
+        self.reason = reason
 
 
 def _require_only_keys(
@@ -80,21 +85,21 @@ def _plain_text(
 ) -> str:
     if value in (None, ""):
         if required:
-            raise ProjectOverviewLayoutError(f"{field} is required")
+            raise ProjectOverviewLayoutError(f"{field} is required", reason="missing_field")
         return ""
     if not isinstance(value, str):
         raise ProjectOverviewLayoutError(f"{field} must be a string")
 
     clean = " ".join(value.replace("\x00", "").split()).strip()
     if required and not clean:
-        raise ProjectOverviewLayoutError(f"{field} is required")
+        raise ProjectOverviewLayoutError(f"{field} is required", reason="missing_field")
     if len(clean) > max_length:
         raise ProjectOverviewLayoutError(
-            f"{field} exceeds {max_length} characters"
+            f"{field} exceeds {max_length} characters", reason="text_too_long"
         )
     if clean and _FORBIDDEN_TEXT_RE.search(clean):
         raise ProjectOverviewLayoutError(
-            f"{field} contains forbidden presentation content"
+            f"{field} contains forbidden presentation content", reason="unsafe_text"
         )
     return clean
 
@@ -113,7 +118,7 @@ def _graph_identifier(
 
     if value in (None, ""):
         if required:
-            raise ProjectOverviewLayoutError(f"{field} is required")
+            raise ProjectOverviewLayoutError(f"{field} is required", reason="missing_field")
         return ""
     if not isinstance(value, str):
         raise ProjectOverviewLayoutError(f"{field} must be a string")
@@ -121,15 +126,15 @@ def _graph_identifier(
     clean = value.replace("\x00", "").strip()
     if not clean:
         if required:
-            raise ProjectOverviewLayoutError(f"{field} is required")
+            raise ProjectOverviewLayoutError(f"{field} is required", reason="missing_field")
         return ""
     if len(clean) > MAX_GRAPH_IDENTIFIER_LENGTH:
         raise ProjectOverviewLayoutError(
-            f"{field} exceeds {MAX_GRAPH_IDENTIFIER_LENGTH} characters"
+            f"{field} exceeds {MAX_GRAPH_IDENTIFIER_LENGTH} characters", reason="id_too_long"
         )
     if any(ord(character) < 32 or ord(character) == 127 for character in clean):
         raise ProjectOverviewLayoutError(
-            f"{field} contains control characters"
+            f"{field} contains control characters", reason="invalid_id"
         )
     return clean
 
@@ -220,8 +225,8 @@ def validate_project_overview_layout(
     and missing edge endpoints are rejected.
 
     Node and edge IDs are opaque stable strings. Only ``memory_ids`` are UUIDs.
-    Relationship edges require active referenced-memory evidence shared with
-    both endpoints.
+    Each node and edge has its own active evidence. A relationship can cite
+    a different memory from the ones introducing its endpoints.
     """
 
     if not isinstance(value, Mapping):
@@ -246,7 +251,7 @@ def validate_project_overview_layout(
         raise ProjectOverviewLayoutError("sections must be an array")
     if len(raw_sections) > MAX_SECTIONS:
         raise ProjectOverviewLayoutError(
-            f"sections exceeds {MAX_SECTIONS} entries"
+            f"sections exceeds {MAX_SECTIONS} entries", reason="item_limit"
         )
 
     sections: list[dict[str, Any]] = []
@@ -353,16 +358,15 @@ def validate_project_overview_layout(
         raise ProjectOverviewLayoutError("graph.edges must be an array")
     if len(raw_nodes) > MAX_GRAPH_NODES:
         raise ProjectOverviewLayoutError(
-            f"graph.nodes exceeds {MAX_GRAPH_NODES} entries"
+            f"graph.nodes exceeds {MAX_GRAPH_NODES} entries", reason="item_limit"
         )
     if len(raw_edges) > MAX_GRAPH_EDGES:
         raise ProjectOverviewLayoutError(
-            f"graph.edges exceeds {MAX_GRAPH_EDGES} entries"
+            f"graph.edges exceeds {MAX_GRAPH_EDGES} entries", reason="item_limit"
         )
 
     nodes: list[dict[str, Any]] = []
     node_ids: set[str] = set()
-    node_memory_ids: dict[str, set[str]] = {}
 
     for index, raw in enumerate(raw_nodes):
         if not isinstance(raw, Mapping):
@@ -390,7 +394,7 @@ def validate_project_overview_layout(
         )
         if node_id in node_ids:
             raise ProjectOverviewLayoutError(
-                f"duplicate graph node id: {node_id}"
+                f"duplicate graph node id: {node_id}", reason="duplicate_id"
             )
 
         kind = str(raw.get("kind") or "").strip()
@@ -410,7 +414,6 @@ def validate_project_overview_layout(
             )
 
         node_ids.add(node_id)
-        node_memory_ids[node_id] = set(refs)
         nodes.append(
             {
                 "id": node_id,
@@ -486,17 +489,6 @@ def validate_project_overview_layout(
         if not refs:
             raise ProjectOverviewLayoutError(
                 f"graph.edges[{index}] requires active Project Memory evidence"
-            )
-
-        common_evidence = (
-            set(refs)
-            & node_memory_ids[source]
-            & node_memory_ids[target]
-        )
-        if not common_evidence:
-            raise ProjectOverviewLayoutError(
-                f"graph.edges[{index}] lacks referenced-memory evidence "
-                "shared by both endpoints"
             )
 
         normalized_edge: dict[str, Any] = {

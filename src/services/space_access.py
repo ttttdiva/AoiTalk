@@ -15,7 +15,7 @@ from __future__ import annotations
 from typing import Any, Mapping, Optional
 from uuid import UUID
 
-from sqlalchemy import and_, select
+from sqlalchemy import and_, inspect, or_, select
 
 from ..api.uuid_http import parse_uuid_or_400
 from ..memory.models import Project, ProjectMember, Space
@@ -66,6 +66,7 @@ class SpaceAccessPolicy:
             .where(
                 Project.space_id.isnot(None),
                 Project.deleted_at.is_(None),
+                or_(Project.owner_id == user_id, ProjectMember.user_id == user_id),
             )
         )
         return {
@@ -141,10 +142,29 @@ class SpaceAccessPolicy:
         space_id: str | UUID,
         user_id: UUID,
         user_info: Mapping[str, Any],
+        loaded_space: Space | None = None,
     ) -> tuple[bool, Optional[Space]]:
-        """既存 Space write semantics に従い ``(allowed, space)`` を返す。"""
+        """Evaluate a point read or a Space already selected by this request."""
 
-        space = await self.load_space(session, space_id)
+        if loaded_space is None:
+            space = await self.load_space(session, space_id)
+        else:
+            # Only reuse a clean, live ORM row from this exact session. Do not
+            # trust a caller-supplied ID or grant from a different request.
+            parsed = parse_uuid_or_400(str(space_id), "space_id")
+            state = inspect(loaded_space, raiseerr=False)
+            if (
+                not isinstance(loaded_space, Space)
+                or state is None
+                or not state.persistent
+                or state.async_session is not session
+                or state.identity != (parsed,)
+                or loaded_space in session.deleted
+                or state.modified
+                or state.unloaded.intersection({"id", "slug", "owner_id"})
+            ):
+                return False, None
+            space = loaded_space
         if space is None:
             return False, None
         if self.is_inbox_space(space):
@@ -203,6 +223,7 @@ async def can_write_space(
     space_id: str | UUID,
     user_id: UUID,
     user_info: Mapping[str, Any],
+    loaded_space: Space | None = None,
 ) -> tuple[bool, Optional[Space]]:
     """デフォルト共有ポリシーへ委譲する。"""
 
@@ -211,6 +232,7 @@ async def can_write_space(
         space_id=space_id,
         user_id=user_id,
         user_info=user_info,
+        loaded_space=loaded_space,
     )
 
 

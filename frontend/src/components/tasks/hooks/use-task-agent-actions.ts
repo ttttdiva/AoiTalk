@@ -2,6 +2,8 @@
 
 import { useCallback, useRef, useState } from "react";
 
+import { useSWRConfig } from "swr";
+import { dispatchAoiDotsTask } from "@/lib/aoidots-api";
 import { useRouter } from "next/navigation";
 import { toast } from "sonner";
 
@@ -46,6 +48,10 @@ export function useTaskAgentActions({
   const chatSessions = useChatSessionsOptional();
   const [openingChat, setOpeningChat] = useState(false);
   const [triagingAgent, setTriagingAgent] = useState(false);
+  const [dispatchingTask, setDispatchingTask] = useState(false);
+  const dispatchKey = useRef<{ signature: string; id: string } | null>(null);
+  const dispatchBusy = useRef(false);
+  const { mutate } = useSWRConfig();
   const openingChatRef = useRef(false);
 
   const handleOpenInChat = useCallback(async () => {
@@ -189,7 +195,33 @@ export function useTaskAgentActions({
     }
   }, [effectiveTaskId, fetchTask, setTask]);
 
+  const handleDispatchTask = useCallback(async () => {
+    if (!effectiveTaskId || !task || dispatchBusy.current || ["closed", "done", "completed", "cancelled"].includes(task.status)) return;
+    const title = normalizeTaskTitle(editTitle || task.title);
+    if (!title) return;
+    const content = "この既存Taskを、現在の要件・完了条件に従って進めてください。" + (editDescription.trim() ? "\n\n" + editDescription.trim() : "");
+    const signature = JSON.stringify([effectiveTaskId, title, content]);
+    if (dispatchKey.current?.signature !== signature) dispatchKey.current = { signature, id: crypto.randomUUID() };
+    dispatchBusy.current = true;
+    setDispatchingTask(true);
+    try {
+      await dispatchAoiDotsTask({ task_id: effectiveTaskId, title, content, client_message_id: dispatchKey.current.id });
+      dispatchKey.current = null;
+      await mutate(["task-records", effectiveTaskId]);
+      void mutate((key) => Array.isArray(key) && key[0] === "task-execution");
+      await fetchTask();
+      toast.success("AoiDotsに着手を依頼しました");
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "着手できませんでした");
+    } finally {
+      dispatchBusy.current = false;
+      setDispatchingTask(false);
+    }
+  }, [effectiveTaskId, task, editTitle, editDescription, fetchTask, mutate]);
+
   return {
+    dispatchingTask,
+    handleDispatchTask,
     openingChat,
     triagingAgent,
     handleOpenInChat,

@@ -392,15 +392,17 @@ class FileEditor:
         end_line: Optional[int] = None,
         *,
         max_file_size: Optional[int] = None,
+        max_lines: int = DISPLAY_MAX_LINES,
     ) -> ViewWindow:
         """
         View file contents with line numbers.
-        
+
         Args:
             path: Path to the file.
             start_line: Starting line (1-indexed, inclusive).
             end_line: Ending line (1-indexed, inclusive). Use -1 for end of file.
-            
+            max_lines: Display cap for the rendered window.
+
         Returns:
             A ``ViewWindow`` whose ``text`` is the rendered file content with
             line numbers and whose ``start_line`` / ``end_line`` /
@@ -439,7 +441,7 @@ class FileEditor:
                     file_path,
                     start_line=start,
                     end_line=end,
-                    max_selected_lines=101,
+                    max_selected_lines=max_lines + 1,
                     max_bytes=size_limit,
                     known_text_extensions=TEXT_EXTENSIONS,
                 )
@@ -459,6 +461,7 @@ class FileEditor:
                 str(file_path),
                 init_line=start,
                 total_lines=n_lines,
+                max_lines=max_lines,
             )
 
         content = self._read_file(file_path)
@@ -470,6 +473,7 @@ class FileEditor:
             str(file_path),
             init_line=init_line,
             total_lines=len(view_lines),
+            max_lines=max_lines,
         )
 
     def create(self, path: str, content: str) -> str:

@@ -14,12 +14,18 @@ def upgrade():
     def ref(name, table, *, nullable=False, ondelete="RESTRICT", primary_key=False):
         return sa.Column(name, postgresql.UUID(as_uuid=True), sa.ForeignKey(table + ".id", ondelete=ondelete), nullable=nullable, primary_key=primary_key)
 
+    persona_reference = []
+    # edition:personal begin sns
+    persona_reference = [sa.ForeignKey("media_personas.id", ondelete="CASCADE")]
+    # edition:personal end sns
+
     op.create_table("agent_delegations",
         sa.Column("id", postgresql.UUID(as_uuid=True), primary_key=True),
         ref("delegator_agent_id", "agents"), ref("delegator_revision_id", "agent_revisions"),
         ref("worker_agent_id", "agents"), ref("worker_revision_id", "agent_revisions"),
         ref("reviewer_agent_id", "agents"), ref("reviewer_revision_id", "agent_revisions"),
-        ref("project_id", "projects", ondelete="CASCADE"), ref("persona_id", "media_personas", nullable=True, ondelete="CASCADE"),
+        ref("project_id", "projects", ondelete="CASCADE"),
+        sa.Column("persona_id", postgresql.UUID(as_uuid=True), *persona_reference, nullable=True),
         ref("parent_delegation_id", "agent_delegations", nullable=True), ref("linked_work_item_id", "agent_work_items", nullable=True),
         sa.Column("linked_work_binding", sa.JSON(), nullable=False),
         sa.Column("title", sa.String(160), nullable=False), sa.Column("work_role", sa.String(32), nullable=False),

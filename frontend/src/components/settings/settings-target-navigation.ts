@@ -8,6 +8,17 @@ function requestTargetFrame(callback: () => void): number {
   return window.setTimeout(callback, 0);
 }
 
+const HIGHLIGHT_MS = 1_600;
+
+/** Briefly mark the row a search result or deep link opened. */
+function highlightSettingsTarget(target: HTMLElement) {
+  target.removeAttribute("data-settings-highlight");
+  // Restart the animation when the same row is opened twice in a row.
+  void target.offsetWidth;
+  target.setAttribute("data-settings-highlight", "true");
+  window.setTimeout(() => target.removeAttribute("data-settings-highlight"), HIGHLIGHT_MS);
+}
+
 /**
  * Open and focus a settings target after a direct settings hash has
  * been resolved. The DOM lookup is intentionally scoped to the page so a
@@ -61,6 +72,7 @@ export function openSettingsTarget(
     ) ||
     target;
   focusTarget.focus({ preventScroll: true });
+  highlightSettingsTarget(target);
 
   let attempts = 0;
   const settleTarget = () => {

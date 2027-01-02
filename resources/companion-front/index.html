@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="ja"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src data: blob:; media-src data:; connect-src data: blob:">
+<title>鳴花ヒメ・正面</title>
+<style>
+:root { color-scheme: light dark; font: 15px system-ui; color:#1f2c44; background:#dfe8f5 }
+/* On the body: Android WebView can measure the root as zero high and drop its gradient. */
+body { background:radial-gradient(ellipse at 50% 36%,#fafcff,#dfe8f5); position:relative; margin:0; height:100dvh; display:grid; grid-template-rows:minmax(0,1fr) auto; overflow:hidden;
+  box-sizing:border-box;padding:var(--top,0px) 0 var(--bottom,0px) }
+main { position:relative; min-height:0 }
+canvas { position:absolute;inset:0;width:100%;height:100%;touch-action:none;user-select:none;-webkit-user-select:none }
+#fx { pointer-events:none }
+#shadow { position:absolute;transform:translate(-50%,-50%);pointer-events:none;
+  background:radial-gradient(closest-side,#3a4a6e4d,#3a4a6e00) }
+output { position:absolute;left:50%;transform:translateX(-50%);pointer-events:none;bottom:calc(74px + var(--bottom,0px));
+  background:#16203aed;color:white;padding:10px 20px;border-radius:20px;max-width:85%;width:max-content;box-sizing:border-box }
+output:empty {display:none}
+output::after { content:''; position:absolute; top:-9px; left:50%; transform:translateX(-50%);
+  border:9px solid transparent; border-bottom-color:#16203aed; border-top:0 }
+.dots { display:inline-flex; align-items:center; gap:5px; height:18px; vertical-align:middle }
+.dots i { display:block; width:7px; height:7px; border-radius:50%; background:currentColor; opacity:.45;
+  animation:dotBounce 1.1s infinite ease-in-out }
+.dots i:nth-child(2) { animation-delay:.16s }
+.dots i:nth-child(3) { animation-delay:.32s }
+@keyframes dotBounce { 0%,80%,100% { transform:translateY(0); opacity:.35 } 40% { transform:translateY(-4px); opacity:1 } }
+@media (prefers-reduced-motion:reduce) { .dots i { animation:none; opacity:.7 } }
+.embedded footer { display:none }
+.behind canvas { top:calc(-1 * var(--top,0px));bottom:auto;height:calc(100% + var(--top,0px) + var(--bottom,0px)) }
+.embedded output { bottom:calc(28px + var(--bottom,0px)) }
+footer { display:flex;align-items:center;justify-content:center;gap:8px;padding:8px }
+footer div { display:flex }
+button { font:inherit;min-height:44px;border:1px solid #7c8fae;border-radius:12px;padding:4px 10px;background:#f8fbffb8;color:inherit;white-space:nowrap }
+button:focus-visible { outline:2px solid #2f6fd0;outline-offset:2px }
+div button { border-radius:0;margin-left:-1px }
+div button:first-child { border-radius:12px 0 0 12px }
+div button:last-child { border-radius:0 12px 12px 0 }
+button[aria-pressed=true] { background:#2f6fd0;border-color:#2f6fd0;color:white }
+@media (prefers-color-scheme:dark) {
+  :root { color:#e8f0ff; background:#171e2c }
+  body { background:radial-gradient(ellipse at 50% 36%,#2c3b56,#171e2c) }
+  button { background:#212c42b8 }
+  #shadow { background:radial-gradient(closest-side,#060a1480,#060a1400) }
+}
+</style>
+<main><div id="shadow"></div><canvas aria-label="鳴花ヒメに触れる"></canvas><canvas id="fx" aria-hidden="true"></canvas></main>
+<output>ヒメを読み込み中…</output>
+<footer>
+<div role="group" aria-label="表示範囲"><button data-view="full" aria-pressed="false">全身</button><button data-view="knee" aria-pressed="true">膝上</button><button data-view="upper" aria-pressed="false">上半身</button><button data-view="face" aria-pressed="false">顔</button></div>
+<button id="mute" aria-pressed="false">消音</button>
+</footer>
+<script src="reaction.js"></script><script src="home.js"></script><script src="voice.js"></script></html>

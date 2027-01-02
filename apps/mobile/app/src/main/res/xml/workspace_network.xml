@@ -1,0 +1,9 @@
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="true">route.aoitalk.invalid</domain>
+        <!-- Resolved only by the isolated signed LAN power client. -->
+        <domain includeSubdomains="false">power.aoitalk.invalid</domain>
+    </domain-config>
+</network-security-config>

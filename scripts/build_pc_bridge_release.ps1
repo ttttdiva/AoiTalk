@@ -57,7 +57,7 @@ if (-not [string]::IsNullOrWhiteSpace($WindowsRuntimeRedist)) {
     $runtimeArguments = @("--windows-runtime-redist", [IO.Path]::GetFullPath($WindowsRuntimeRedist))
 }
 $bundleArguments = @()
-if ([string]::IsNullOrWhiteSpace($AgentBrowserBundle)) {
+if ([string]::IsNullOrWhiteSpace($AgentBrowserBundle) -and [string]::IsNullOrWhiteSpace($EnterpriseLegacyBrand)) {
     throw "PC Bridge distribution candidates require -AgentBrowserBundle."
 }
 $distributionArguments = @("--require-distribution-notices")

@@ -37,7 +37,9 @@ from typing import Any, BinaryIO, Dict, List, Optional, Tuple
 import py7zr
 from py7zr.io import Py7zIO, WriterFactory
 
-from ..text_content import TextContentError, read_safe_text
+from ...services.workspace_private_storage import UnsafeManagementDirectory, private_directory
+from ..text_content import TextContentError, decode_text_bytes, read_safe_text
+from . import editor
 
 logger = logging.getLogger(__name__)
 
@@ -308,9 +310,9 @@ def is_safe_workspace_path(root: Path | str, candidate: Path | str) -> bool:
     return True
 
 
-def _find_folder_preview(
+def _folder_details(
     folder: Path, root: Optional[Path] = None
-) -> Tuple[Optional[str], bool]:
+) -> Tuple[int, Optional[str], bool]:
     """フォルダの代表サムネ用ファイル（画像）パスを返す。
 
     優先順位:
@@ -318,7 +320,7 @@ def _find_folder_preview(
       2. フォルダ直下の最初の画像（名前順。サブフォルダは辿らない）
 
     Returns:
-        (preview_path, has_explicit_thumb) のタプル。
+        (item_count, preview_path, has_explicit_thumb) のタプル。
         - preview_path: フロントエンドで画像サムネAPI に渡せるパス文字列。
           ワークスペース内ならルート基準の相対、外なら絶対。見つからなければ None。
         - has_explicit_thumb: `.folder-thumb` で明示的に設定されているなら True。
@@ -344,10 +346,31 @@ def _find_folder_preview(
                 pass
         return str(target).replace("\\", "/")
 
+    count = 0
+    first = None
+    explicit = False
+    try:
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                name = entry.name
+                if not _is_protected_explorer_entry_name(name, folder):
+                    count += 1
+                if name.casefold() == FOLDER_THUMB_FILE.casefold():
+                    explicit = True
+                if name.startswith(".") or os.path.splitext(name)[1].lower() not in IMAGE_EXTENSIONS:
+                    continue
+                try:
+                    if (first is None or name.lower() < first.lower()) and entry.is_file(follow_symlinks=False):
+                        first = name
+                except OSError:
+                    continue
+    except OSError:
+        count, first, explicit = 0, None, True
+
     # 1. .folder-thumb を確認
     thumb_file = folder / FOLDER_THUMB_FILE
     try:
-        if thumb_file.is_file():
+        if explicit and thumb_file.is_file():
             raw = thumb_file.read_text(encoding="utf-8").strip()
             if raw:
                 candidate = Path(raw)
@@ -355,35 +378,11 @@ def _find_folder_preview(
                     candidate = (folder / raw).resolve()
                 resolved = _to_serve_path(candidate)
                 if resolved is not None:
-                    return resolved, True
+                    return count, resolved, True
     except OSError:
         pass
 
-    # 2. 最初の画像ファイル（名前順、先頭 1 件で打ち切り）
-    try:
-        entries = []
-        with os.scandir(folder) as it:
-            for entry in it:
-                if entry.name.startswith("."):
-                    continue
-                try:
-                    if not entry.is_file(follow_symlinks=False):
-                        continue
-                except OSError:
-                    continue
-                ext = Path(entry.name).suffix.lower()
-                if ext in IMAGE_EXTENSIONS:
-                    entries.append(entry.name)
-        if entries:
-            entries.sort(key=str.lower)
-            first = folder / entries[0]
-            served = _to_serve_path(first)
-            if served is not None:
-                return served, False
-    except OSError:
-        return None, False
-
-    return None, False
+    return count, _to_serve_path(folder / first) if first else None, False
 
 
 def set_folder_thumbnail(
@@ -434,8 +433,33 @@ def clear_folder_thumbnail(folder_path: str, is_admin: bool = False) -> Dict[str
     return {"success": True, "folder_path": folder_path}
 
 
-def _is_protected_explorer_entry_name(name: str) -> bool:
-    return name.casefold() in {".git", ".trash"}
+def is_managed_workspace_entry(parts: list[str] | tuple[str, ...]) -> bool:
+    """Reserved entries are not ordinary children, even when their parent is writable."""
+    if len(parts) == 1:
+        return parts[0].casefold() in {
+            "_projects", "_users", "_apps", "_docs", "_app_instances", "_app_artifacts", ".aoitalk",
+        }
+    if len(parts) != 2:
+        return False
+    namespace, child = parts
+    return namespace.casefold() == "_users" or (
+        namespace.casefold() == "_projects" and child.casefold().startswith("project_")
+    )
+
+
+def _is_protected_explorer_entry_name(name: str, parent: Optional[Path] = None) -> bool:
+    folded = name.casefold()
+    return folded in {".git", ".trash"} or (
+        folded == ".aoitalk" and parent is not None and parent == get_root_dir()
+    )
+
+
+def _inside_workspace_private(path: Path, root: Path) -> bool:
+    try:
+        parts = path.relative_to(root).parts
+    except ValueError:
+        return False
+    return bool(parts and parts[0].casefold() == ".aoitalk")
 
 
 def _sanitize_name(name: str) -> str:
@@ -589,6 +613,8 @@ def _resolve_upload_target_context(
     except ValueError:
         return None, None, "無効なアップロード先です"
     file_path = target_dir.joinpath(*safe_dirs, safe_name)
+    if _inside_workspace_private(file_path, workspace_root):
+        return None, None, "無効なアップロード先です"
 
     # The destination directory is the boundary for an administrator's
     # absolute upload.  All other calls remain workspace-root constrained;
@@ -628,7 +654,7 @@ def _resolve_path(relative_path: str, is_admin: bool = False) -> Tuple[Path, boo
     # Admin mode: allow absolute paths (including Windows UNC paths).
     if is_admin and _is_absolute_input(relative_path):
         target = Path(relative_path).resolve()
-        return target, True
+        return target, not _inside_workspace_private(target, root)
 
     if _is_absolute_input(relative_path):
         return root, False
@@ -658,6 +684,8 @@ def _resolve_path(relative_path: str, is_admin: bool = False) -> Tuple[Path, boo
 
     # Resolve to absolute path only after the component-level link check.
     target = lexical_target.resolve()
+    if _inside_workspace_private(target, root):
+        return root, False
 
     # Security check: ensure path is within root (skip for admin)
     if is_admin:
@@ -882,7 +910,7 @@ def _list_drives() -> Dict[str, Any]:
     }
 
 
-def list_directory(path: str = "", is_admin: bool = False) -> Dict[str, Any]:
+def list_directory(path: str = "", is_admin: bool = False, *, details: bool = True) -> Dict[str, Any]:
     """
     List contents of a directory.
 
@@ -935,22 +963,21 @@ def list_directory(path: str = "", is_admin: bool = False) -> Dict[str, Any]:
         is_outside_root = True
 
     try:
-        for item in sorted(
-            target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower())
-        ):
-            if _is_protected_explorer_entry_name(item.name):
+        with os.scandir(target) as entries:
+            children = sorted(entries, key=lambda entry: entry.name.lower())
+        for entry in children:
+            if _is_protected_explorer_entry_name(entry.name, target):
                 continue
-
-            # Never expose metadata or navigation for aliases inside a
-            # project workspace.  ``stat()`` would otherwise follow a link.
-            if not is_outside_root and _is_link_or_reparse(item):
-                continue
-
             try:
-                stat = item.stat()
-            except (PermissionError, OSError):
-                # Skip items we can't access
+                info = entry.stat(follow_symlinks=is_outside_root)
+            except OSError:
                 continue
+            if not is_outside_root and (
+                stat.S_ISLNK(info.st_mode)
+                or getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+            ):
+                continue
+            item = Path(entry.path)
 
             # Use absolute path when outside root (admin mode)
             if is_outside_root:
@@ -961,7 +988,7 @@ def list_directory(path: str = "", is_admin: bool = False) -> Dict[str, Any]:
             # Resolve .lnk shortcuts (keep item_path as the .lnk location so serving
             # routes through resolve_file_path which re-resolves on demand)
             shortcut_target: Optional[Path] = None
-            if item.is_file() and item.suffix.lower() == SHORTCUT_EXTENSION:
+            if stat.S_ISREG(info.st_mode) and item.suffix.lower() == SHORTCUT_EXTENSION:
                 resolved = _resolve_shortcut(item)
                 if resolved is None or not resolved.exists():
                     # Broken shortcut — skip so we don't show a dead icon
@@ -970,32 +997,25 @@ def list_directory(path: str = "", is_admin: bool = False) -> Dict[str, Any]:
 
             # Classify as directory if the item (or its resolved target) is a directory
             effective = shortcut_target if shortcut_target is not None else item
-            if effective.is_dir():
+            if (effective.is_dir() if shortcut_target else stat.S_ISDIR(info.st_mode)):
                 # For folder shortcuts, navigation should go to the target absolute path
                 if shortcut_target is not None:
                     nav_path = str(shortcut_target).replace("\\", "/")
                 else:
                     nav_path = item_path
-                try:
-                    item_count = sum(
-                        1
-                        for _ in effective.iterdir()
-                        if not _is_protected_explorer_entry_name(_.name)
-                    )
-                except (PermissionError, OSError):
-                    item_count = 0
-
                 dir_entry: Dict[str, Any] = {
                     "name": item.name,
                     "path": nav_path,
                     "icon": "📁",
-                    "item_count": item_count,
-                    "modified_at": datetime.fromtimestamp(stat.st_mtime).isoformat(),
+                    "modified_at": datetime.fromtimestamp(info.st_mtime).isoformat(),
                 }
                 if shortcut_target is not None:
                     dir_entry["is_shortcut"] = True
                     dir_entry["shortcut_path"] = item_path
-                preview, has_explicit = _find_folder_preview(effective, root)
+                preview = None
+                if details:
+                    count, preview, has_explicit = _folder_details(effective, root)
+                    dir_entry["item_count"] = count
                 if preview is not None:
                     dir_entry["preview_path"] = preview
                     if has_explicit:
@@ -1004,10 +1024,10 @@ def list_directory(path: str = "", is_admin: bool = False) -> Dict[str, Any]:
             else:
                 try:
                     target_stat = (
-                        effective.stat() if shortcut_target is not None else stat
+                        effective.stat() if shortcut_target is not None else info
                     )
                 except (PermissionError, OSError):
-                    target_stat = stat
+                    target_stat = info
                 extension = effective.suffix.lower()
                 file_entry: Dict[str, Any] = {
                     "name": item.name,
@@ -1017,7 +1037,7 @@ def list_directory(path: str = "", is_admin: bool = False) -> Dict[str, Any]:
                     "extension": extension,
                     "size_bytes": target_stat.st_size,
                     "size_display": _format_size(target_stat.st_size),
-                    "modified_at": datetime.fromtimestamp(stat.st_mtime).isoformat(),
+                    "modified_at": datetime.fromtimestamp(info.st_mtime).isoformat(),
                 }
                 if shortcut_target is not None:
                     file_entry["is_shortcut"] = True
@@ -1071,6 +1091,14 @@ def list_directory(path: str = "", is_admin: bool = False) -> Dict[str, Any]:
         return {"success": False, "error": f"ディレクトリの読み取りに失敗: {str(e)}"}
 
 
+def _created_modified_at(path: Path) -> Optional[str]:
+    # A concurrent move must not turn successful publication into a failed write.
+    try:
+        return datetime.fromtimestamp(path.lstat().st_mtime).isoformat()
+    except (OSError, OverflowError, ValueError):
+        return None
+
+
 def create_directory(path: str, name: str, is_admin: bool = False) -> Dict[str, Any]:
     """
     Create a new directory.
@@ -1087,7 +1115,7 @@ def create_directory(path: str, name: str, is_admin: bool = False) -> Dict[str, 
         return {"success": False, "error": "親ディレクトリが存在しません"}
 
     safe_name = _sanitize_name(name)
-    if _is_protected_explorer_entry_name(safe_name):
+    if _is_protected_explorer_entry_name(safe_name, parent):
         return {"success": False, "error": "無効な名前です"}
     new_dir = parent / safe_name
 
@@ -1102,6 +1130,7 @@ def create_directory(path: str, name: str, is_admin: bool = False) -> Dict[str, 
         return {
             "success": True,
             "message": f"フォルダ「{safe_name}」を作成しました",
+            "modified_at": _created_modified_at(new_dir),
             "name": safe_name,
             "path": rel_path,
         }
@@ -1112,7 +1141,7 @@ def create_directory(path: str, name: str, is_admin: bool = False) -> Dict[str, 
 def upload_file_stream(
     path: str,
     filename: str,
-    content: BinaryIO,
+    content: BinaryIO | Path,
     is_admin: bool = False,
     allow_overwrite: bool = False,
     *,
@@ -1125,7 +1154,7 @@ def upload_file_stream(
     Args:
         path: Target directory path
         filename: Name for the uploaded file
-        content: Binary stream positioned at the start of the file
+        content: Binary stream or an owned, closed staging file on this volume
     """
     file_path, boundary, error = _resolve_upload_target_context(
         path,
@@ -1150,26 +1179,50 @@ def upload_file_stream(
                 "code": "already_exists",
             }
         temp_path: Optional[Path] = None
+        owns_temp = False
         try:
-            fd, temp_name = tempfile.mkstemp(
-                prefix=".upload-", suffix=".tmp", dir=file_path.parent
-            )
-            temp_path = Path(temp_name)
-            size_bytes = 0
-            with os.fdopen(fd, "wb") as destination:
-                while True:
-                    chunk = content.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    destination.write(chunk)
-                    size_bytes += len(chunk)
+            if isinstance(content, Path):
+                if os.stat(content).st_dev != os.stat(file_path.parent).st_dev:
+                    fd, temp_name = tempfile.mkstemp(
+                        prefix=".upload-", suffix=".tmp", dir=file_path.parent
+                    )
+                    temp_path = Path(temp_name)
+                    owns_temp = True
+                    size_bytes = 0
+                    with content.open("rb") as source_file, os.fdopen(fd, "wb") as destination:
+                        while True:
+                            chunk = source_file.read(1024 * 1024)
+                            if not chunk:
+                                break
+                            destination.write(chunk)
+                            size_bytes += len(chunk)
+                else:
+                    temp_path = content
+                    size_bytes = temp_path.stat().st_size
+            else:
+                fd, temp_name = tempfile.mkstemp(
+                    prefix=".upload-", suffix=".tmp", dir=file_path.parent
+                )
+                temp_path = Path(temp_name)
+                owns_temp = True
+                size_bytes = 0
+                with os.fdopen(fd, "wb") as destination:
+                    while True:
+                        chunk = content.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        destination.write(chunk)
+                        size_bytes += len(chunk)
             publication = None
             if _publication_observer is not None:
                 # Hash the private temp file before publication.  The
                 # observer is called only after the atomic publish succeeds.
                 publication = _capture_upload_publication(temp_path, file_path)
             if allow_overwrite:
-                os.replace(temp_path, file_path)
+                with editor.writer(root, file_path):
+                    if not _is_safe_upload_boundary_path(boundary, file_path):
+                        return {"success": False, "error": "無効なアップロード先です"}
+                    os.replace(temp_path, file_path)
             else:
                 try:
                     # Publish atomically without replacing a file created after
@@ -1194,7 +1247,7 @@ def upload_file_stream(
                 _cleanup_upload_temp(temp_path)
             temp_path = None
         finally:
-            if temp_path is not None:
+            if temp_path is not None and owns_temp:
                 _cleanup_upload_temp(temp_path)
         rel_path = _format_path_for_response(file_path, root)
         _hint_files_index(file_path)
@@ -1202,6 +1255,7 @@ def upload_file_stream(
         return {
             "success": True,
             "message": f"ファイル「{safe_name}」をアップロードしました",
+            "modified_at": _created_modified_at(file_path),
             "name": safe_name,
             "path": rel_path,
             "size_bytes": size_bytes,
@@ -1421,6 +1475,8 @@ def archive_items(
     root = get_root_dir()
     archive_name = _selected_archive_name(resolved_items)
     archive_path = _next_available_path(dest, _sanitize_name(archive_name))
+    if archive_path.is_relative_to(root) and is_managed_workspace_entry(archive_path.relative_to(root).parts):
+        return {"success": False, "error": "管理対象の名前では圧縮できません"}
     temporary_path: Optional[Path] = None
 
     try:
@@ -1436,7 +1492,7 @@ def archive_items(
             temporary_path, mode="w", compression=zipfile.ZIP_DEFLATED
         ) as archive:
             _write_selected_items_to_archive(archive, resolved_items)
-        os.replace(temporary_path, archive_path)
+        _atomic_rename_file_no_replace(temporary_path, archive_path)
         temporary_path = None
         _hint_files_index(archive_path)
 
@@ -1451,7 +1507,6 @@ def archive_items(
         try:
             if temporary_path is not None:
                 temporary_path.unlink(missing_ok=True)
-            archive_path.unlink(missing_ok=True)
         except OSError:
             pass
         return {"success": False, "error": f"圧縮に失敗: {str(e)}"}
@@ -1563,7 +1618,6 @@ def _extract_zip_archive(archive_path: Path, extract_root: Path) -> None:
                     raise ValueError("圧縮ファイルの展開サイズが上限を超えています")
             planned.append((member, target_path, is_dir))
 
-        extract_root.mkdir(parents=True, exist_ok=False)
         for member, target_path, is_dir in planned:
             if is_dir:
                 target_path.mkdir(parents=True, exist_ok=True)
@@ -1595,7 +1649,6 @@ def _extract_tar_archive(archive_path: Path, extract_root: Path) -> None:
                     raise ValueError("圧縮ファイルの展開サイズが上限を超えています")
             planned.append((member, target_path, member.isdir()))
 
-        extract_root.mkdir(parents=True, exist_ok=False)
         for member, target_path, is_dir in planned:
             if is_dir:
                 target_path.mkdir(parents=True, exist_ok=True)
@@ -1640,7 +1693,6 @@ def _extract_7z_archive(archive_path: Path, extract_root: Path) -> None:
                     total_size += max(0, int(member_size))
                     if total_size > MAX_ARCHIVE_UNCOMPRESSED_BYTES:
                         raise ValueError("圧縮ファイルの展開サイズが上限を超えています")
-        extract_root.mkdir(parents=True, exist_ok=False)
         for target_path in directory_targets:
             target_path.mkdir(parents=True, exist_ok=True)
         writer_factory = _SevenZipWriterFactory(file_targets)
@@ -1707,7 +1759,6 @@ def _extract_single_stream(
     output_name = _archive_stem(archive_path)
     target_path = _safe_archive_target(extract_root, output_name, is_dir=False)
     opener = {"gz": gzip.open, "bz2": bz2.open, "xz": lzma.open}[archive_format]
-    extract_root.mkdir(parents=True, exist_ok=False)
     with opener(archive_path, "rb") as source, target_path.open("wb") as out:
         _copy_stream_with_limit(source, out)
 
@@ -1759,6 +1810,10 @@ def extract_archives(
             extract_root = _next_available_path(
                 dest, _safe_archive_extract_root_name(archive_path)
             )
+            if extract_root.is_relative_to(root) and is_managed_workspace_entry(extract_root.relative_to(root).parts):
+                raise ValueError("protected workspace management directory")
+            # Only roll back a root that this request exclusively created.
+            extract_root.mkdir(exist_ok=False)
             created_roots.append(extract_root)
             if archive_format == "zip":
                 _extract_zip_archive(archive_path, extract_root)
@@ -1886,7 +1941,7 @@ def _cleanup_failed_transfer_target(path: Path, *, existed_before: bool) -> None
         pass
 
 
-def rename_item(path: str, new_name: str, is_admin: bool = False) -> Dict[str, Any]:
+def rename_item(path: str, new_name: str, is_admin: bool = False, *, no_replace: bool = False) -> Dict[str, Any]:
     """
     Rename a file or directory.
 
@@ -1906,7 +1961,7 @@ def rename_item(path: str, new_name: str, is_admin: bool = False) -> Dict[str, A
         return {"success": False, "error": "ルートディレクトリは名前変更できません"}
 
     safe_name = _sanitize_name(new_name)
-    if _is_protected_explorer_entry_name(safe_name):
+    if _is_protected_explorer_entry_name(safe_name, target.parent):
         return {"success": False, "error": "無効な名前です"}
     new_path = target.parent / safe_name
 
@@ -1914,7 +1969,16 @@ def rename_item(path: str, new_name: str, is_admin: bool = False) -> Dict[str, A
         return {"success": False, "error": f"「{safe_name}」は既に存在します"}
 
     try:
-        target.rename(new_path)
+        if not no_replace:
+            target.rename(new_path)
+        elif target.is_file():
+            _move_regular_file_no_replace(target, new_path)
+        elif target.is_dir():
+            if _tree_contains_link_or_reparse(target):
+                return {"success": False, "error": "リンクまたは特殊ファイルを含むフォルダは名前変更できません"}
+            _move_directory_no_replace(target, new_path)
+        else:
+            return {"success": False, "error": "通常のファイルまたはフォルダが必要です"}
         rel_path = _format_path_for_response(new_path, root)
         _hint_files_index(target, new_path)
 
@@ -2903,8 +2967,10 @@ def _create_move_overwrite_backup(
         )
     except OSError:
         same_volume = False
-    backup_parent = workspace_root if same_volume else target.parent
-    trash_root = backup_parent / TRASH_DIR_NAME
+    trash_root = (
+        private_directory(workspace_root, "trash", create=True)
+        if same_volume else target.parent / TRASH_DIR_NAME
+    )
     if trash_root.exists() or trash_root.is_symlink():
         if _is_link_or_reparse(trash_root) or not trash_root.is_dir():
             raise OSError("移動先の退避先が安全ではありません")
@@ -3094,6 +3160,7 @@ def move_item(
     *,
     allow_overwrite: bool = False,
     retain_overwrite_backup: bool = False,
+    require_existing_destination: bool = False,
 ) -> Dict[str, Any]:
     """
     Move a file or directory.
@@ -3133,11 +3200,15 @@ def move_item(
 
     # Ensure dest is a directory
     if not dest.exists():
+        if require_existing_destination:
+            return {"success": False, "error": "移動先のディレクトリが見つかりません"}
         dest.mkdir(parents=True, exist_ok=True)
     elif not dest.is_dir():
         return {"success": False, "error": "移動先はディレクトリである必要があります"}
 
     new_path = dest / src.name
+    if _inside_workspace_private(new_path, root):
+        return {"success": False, "error": "無効な移動・コピー先です"}
     collision = _move_item_collision_result(
         src,
         dest,
@@ -3316,6 +3387,8 @@ def copy_item(
         return {"success": False, "error": "コピー先はディレクトリである必要があります"}
 
     new_path = dest / src.name
+    if _inside_workspace_private(new_path, root):
+        return {"success": False, "error": "無効な移動・コピー先です"}
 
     # Web/UI callers keep the historical auto-rename behavior. Agent callers use
     # reuse_identical so a retry never creates _copy1/_copy2 duplicates.
@@ -3380,9 +3453,9 @@ def copy_item(
 
 
 # ── ゴミ箱（削除の取り消し用） ──────────────────────────────────────────
-# ストレージルート直下の `.trash/<token>/` に退避する。
-#   .trash/<token>/payload/<元の名前>   … 実体
-#   .trash/<token>/meta.json            … 復元用メタデータ
+# Workspace の管理領域 `.aoitalk/trash/<token>/` へ退避する。
+#   .aoitalk/trash/<token>/payload/<元の名前>   … 実体
+#   .aoitalk/trash/<token>/meta.json            … 復元用メタデータ
 TRASH_DIR_NAME = ".trash"
 TRASH_PAYLOAD_DIR_NAME = "payload"
 TRASH_META_FILE_NAME = "meta.json"
@@ -3427,8 +3500,8 @@ TRASH_RETENTION_DAYS = get_trash_retention_days()
 
 
 def _trash_root() -> Path:
-    """ゴミ箱のルートディレクトリ（ストレージルート直下の `.trash`）"""
-    return get_root_dir() / TRASH_DIR_NAME
+    """Resolve the private workspace trash without creating it."""
+    return private_directory(get_root_dir(), "trash")
 
 
 def _is_inside_root(target: Path, root: Path) -> bool:
@@ -3450,7 +3523,10 @@ def _is_hidden_under(item: Path, base: Path) -> bool:
         parts = item.relative_to(base).parts
     except ValueError:
         parts = (item.name,)
-    return any(_is_protected_explorer_entry_name(part) for part in parts)
+    return any(_is_protected_explorer_entry_name(part) for part in parts) or (
+        any(part.casefold() == ".aoitalk" for part in item.parts)
+        and _inside_workspace_private(item, get_root_dir())
+    )
 
 
 def _sanitize_trash_token(token: str) -> str:
@@ -3468,7 +3544,7 @@ def _move_to_trash(
     original_path = _format_path_for_response(target, root)
     is_directory = target.is_dir() and not target.is_symlink()
     token = uuid.uuid4().hex
-    entry_dir = _trash_root() / token
+    entry_dir = private_directory(root, "trash", create=True) / token
     payload_dir = entry_dir / TRASH_PAYLOAD_DIR_NAME
     payload_target = payload_dir / target.name
     payload_dir.mkdir(parents=True, exist_ok=True)
@@ -3528,7 +3604,7 @@ def _physical_delete(target: Path) -> None:
 def _read_trash_meta(entry_dir: Path) -> Optional[Dict[str, Any]]:
     """meta.json を読む。壊れている/無い場合は None"""
     meta_path = entry_dir / TRASH_META_FILE_NAME
-    if not meta_path.is_file():
+    if _is_link_or_reparse(meta_path) or not meta_path.is_file():
         return None
     try:
         data = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -3553,22 +3629,24 @@ def purge_trash(
     retention_days = (
         get_trash_retention_days() if days is None else _parse_retention_days(days)
     )
-    return _purge_trash_root(
-        _trash_root(),
+    try:
+        roots = (_trash_root(), get_root_dir() / TRASH_DIR_NAME)
+    except OSError as exc:
+        return {"success": False, "error": str(exc)}
+    return _purge_trash_roots(
+        roots,
         retention_days,
         max_entries=max_entries,
     )
 
 
-def _purge_trash_root(
-    trash_root: Path,
+def _purge_trash_roots(
+    roots: tuple[Path, ...],
     days: int,
     *,
     max_entries: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """指定したゴミ箱ルートを掃除する（purge_trash の実体）"""
-    if not trash_root.is_dir():
-        return {"success": True, "removed": 0}
+    """Sweep current and legacy trash under one inspection budget."""
 
     cutoff = time.time() - max(days, 0) * 86400
     removed = 0
@@ -3583,11 +3661,20 @@ def _purge_trash_root(
             return {"success": True, "removed": 0}
 
     try:
-        entries = list(trash_root.iterdir())
+        entries = []
+        for trash_root in roots:
+            if not os.path.lexists(trash_root):
+                continue
+            if _is_link_or_reparse(trash_root):
+                raise OSError("Unsafe trash directory")
+            if trash_root.is_dir():
+                entries.extend(trash_root.iterdir())
     except OSError as e:
         return {"success": False, "error": f"ゴミ箱の読み取りに失敗: {e}"}
 
     for entry in entries:
+        if entry.name == "move-transactions" or _is_link_or_reparse(entry):
+            continue
         if entry_limit is not None and inspected >= entry_limit:
             break
         inspected += 1
@@ -3627,8 +3714,16 @@ def restore_from_trash(
         return {"success": False, "error": "無効なトークンです", "code": "not_found"}
 
     root = get_root_dir()
-    entry_dir = _trash_root() / safe_token
-    if not entry_dir.is_dir():
+    try:
+        entry_dir = _trash_root() / safe_token
+        if not os.path.lexists(entry_dir):
+            legacy = root / TRASH_DIR_NAME
+            if os.path.lexists(legacy) and _is_link_or_reparse(legacy):
+                raise UnsafeManagementDirectory("Unsafe legacy trash directory")
+            entry_dir = legacy / safe_token
+    except OSError as exc:
+        return {"success": False, "error": str(exc)}
+    if _is_link_or_reparse(entry_dir) or not entry_dir.is_dir():
         return {
             "success": False,
             "error": "復元対象が見つかりません（期限切れの可能性があります）",
@@ -3637,10 +3732,10 @@ def restore_from_trash(
 
     payload_dir = entry_dir / TRASH_PAYLOAD_DIR_NAME
     try:
-        children = list(payload_dir.iterdir()) if payload_dir.is_dir() else []
+        children = list(payload_dir.iterdir()) if not _is_link_or_reparse(payload_dir) and payload_dir.is_dir() else []
     except OSError:
         children = []
-    if not children:
+    if not children or _is_link_or_reparse(children[0]):
         return {
             "success": False,
             "error": "復元対象の実体が見つかりません",
@@ -3680,12 +3775,18 @@ def restore_from_trash(
     if not _is_inside_root(dest_parent, root):
         dest_parent = root
 
+    if _inside_workspace_private(dest_parent / source.name, root):
+        return {"success": False, "code": "forbidden", "error": "無効な復元先です"}
+
     try:
         dest_parent.mkdir(parents=True, exist_ok=True)
         # 同名が既にある場合は連番で退避する
         dest_path = _next_available_path(dest_parent, source.name)
-        shutil.move(str(source), str(dest_path))
-    except OSError as e:
+        if source.is_dir():
+            _atomic_rename_directory_no_replace(source, dest_path)
+        else:
+            _atomic_rename_file_no_replace(source, dest_path)
+    except (OSError, DirectoryMoveNotSupportedError, FileMoveNotSupportedError) as e:
         return {"success": False, "error": f"復元に失敗: {e}"}
 
     try:
@@ -3712,7 +3813,7 @@ def delete_item(
     """
     Delete a file or directory.
 
-    ストレージルート配下は物理削除せず `.trash/` へ退避し、復元用トークンを返す。
+    ストレージルート配下は `.aoitalk/trash/` へ退避し、復元用トークンを返す。
     ルート外（管理者の絶対パス等）は従来どおり物理削除する。
 
     Args:
@@ -3742,6 +3843,8 @@ def delete_item(
                     root,
                     require_metadata=require_trash,
                 )
+            except UnsafeManagementDirectory:
+                raise
             except (OSError, shutil.Error):
                 if require_trash:
                     raise
@@ -3767,7 +3870,7 @@ def delete_item(
         return {"success": False, "error": f"削除に失敗: {str(e)}"}
 
 
-def get_file_info(path: str, is_admin: bool = False) -> Dict[str, Any]:
+def get_file_info(path: str, is_admin: bool = False, *, count_items: bool = True) -> Dict[str, Any]:
     """
     Get detailed file/directory information.
 
@@ -3807,11 +3910,13 @@ def get_file_info(path: str, is_admin: bool = False) -> Dict[str, Any]:
             )
         else:
             info["icon"] = "📁"
+            if not count_items:
+                return info
             try:
                 info["item_count"] = sum(
                     1
                     for _ in target.iterdir()
-                    if not _is_protected_explorer_entry_name(_.name)
+                    if not _is_protected_explorer_entry_name(_.name, _.parent)
                 )
             except:
                 info["item_count"] = 0
@@ -4067,7 +4172,7 @@ def get_directory_tree(max_depth: int = 3, root_path: str = "") -> Dict[str, Any
         try:
             children = []
             for item in sorted(path.iterdir(), key=lambda p: p.name.lower()):
-                if _is_protected_explorer_entry_name(item.name):
+                if _is_protected_explorer_entry_name(item.name, item.parent):
                     continue
                 if _is_link_or_reparse(item):
                     continue
@@ -4148,7 +4253,7 @@ def walk_workspace_tree(
             return
 
         for item in children:
-            if _is_protected_explorer_entry_name(item.name):
+            if _is_protected_explorer_entry_name(item.name, item.parent):
                 continue
             if len(entries) >= max_entries:
                 truncated = True
@@ -4173,7 +4278,7 @@ def walk_workspace_tree(
                     entry["item_count"] = sum(
                         1
                         for child in item.iterdir()
-                        if not _is_protected_explorer_entry_name(child.name)
+                        if not _is_protected_explorer_entry_name(child.name, child.parent)
                     )
                 except (OSError, PermissionError):
                     entry["item_count"] = None
@@ -4335,7 +4440,7 @@ def search_workspace_entries(
                     result["item_count"] = sum(
                         1
                         for child in item.iterdir()
-                        if not _is_protected_explorer_entry_name(child.name)
+                        if not _is_protected_explorer_entry_name(child.name, child.parent)
                     )
                 except (OSError, PermissionError):
                     result["item_count"] = None
@@ -4525,7 +4630,8 @@ MAX_EDITOR_FILE_SIZE = 1 * 1024 * 1024  # 1MB
 
 
 def save_file(
-    path: str, content: str, encoding: str = "utf-8", is_admin: bool = False
+    path: str, content: str, encoding: str = "utf-8", is_admin: bool = False,
+    *, expected_etag: str | None = None, _publication_observer=None,
 ) -> Dict[str, Any]:
     """
     Save text content to an existing file.
@@ -4551,22 +4657,32 @@ def save_file(
     if ext not in TEXT_EXTENSIONS:
         return {"success": False, "error": f"テキストファイルのみ保存可能です: {ext}"}
 
-    content_bytes = content.encode(encoding)
-    if len(content_bytes) > MAX_EDITOR_FILE_SIZE:
-        return {"success": False, "error": "ファイルサイズが1MBを超えています"}
+    def same_target() -> bool:
+        current, valid = _resolve_path(path, is_admin=is_admin)
+        return valid and current == target and _existing_components_are_safe(target.parent)
 
     try:
-        target.write_text(content, encoding=encoding)
-        stat = target.stat()
+        info = editor.replace_text(
+            get_root_dir(), target, content, encoding=encoding, expected=expected_etag,
+            limit=MAX_EDITOR_FILE_SIZE, extensions=TEXT_EXTENSIONS, recheck=same_target,
+            publication=_publication_observer, capture=_capture_upload_publication,
+        )
+        detail = target.stat()
         _hint_files_index(target)
         return {
             "success": True,
             "message": f"ファイル「{target.name}」を保存しました",
-            "size_bytes": stat.st_size,
-            "modified_at": datetime.fromtimestamp(stat.st_mtime).isoformat(),
+            "modified_at": datetime.fromtimestamp(detail.st_mtime).isoformat(),
+            **info,
         }
-    except Exception as e:
-        return {"success": False, "error": f"保存に失敗: {str(e)}"}
+    except editor.ChangedFile as exc:
+        return {"success": False, "code": "version_conflict", "error": str(exc)}
+    except (UnicodeError, LookupError):
+        return {"success": False, "error": "元の文字コードで保存できません。"}
+    except ValueError as exc:
+        return {"success": False, "error": str(exc)}
+    except OSError:
+        return {"success": False, "error": "ファイルにアクセスできません。"}
 
 
 def get_full_content(path: str, is_admin: bool = False) -> Dict[str, Any]:
@@ -4626,10 +4742,8 @@ def get_full_content(path: str, is_admin: bool = False) -> Dict[str, Any]:
                 }
             content = str(converted.get("content") or "")
         else:
-            content, encoding = read_safe_text(
-                target,
-                known_text_extensions=TEXT_EXTENSIONS,
-            )
+            raw = editor.bounded_bytes(target, MAX_EDITOR_FILE_SIZE)
+            content, encoding = decode_text_bytes(raw, path=target, known_text_extensions=TEXT_EXTENSIONS)
         return {
             "success": True,
             "content": content,
@@ -4639,7 +4753,10 @@ def get_full_content(path: str, is_admin: bool = False) -> Dict[str, Any]:
             "size_bytes": stat.st_size,
             "modified_at": datetime.fromtimestamp(stat.st_mtime).isoformat(),
             "converted": is_office or is_mail,
-            **({"encoding": encoding} if not (is_office or is_mail) else {}),
+            **({
+                "encoding": encoding, "etag": editor.digest(raw),
+                "editable": ext in TEXT_EXTENSIONS and editor.editable(raw, content, encoding),
+            } if not (is_office or is_mail) else {}),
         }
     except TextContentError as e:
         return {

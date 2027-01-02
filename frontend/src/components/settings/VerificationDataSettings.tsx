@@ -10,6 +10,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { SettingsDisclosure } from "@/components/settings/settings-disclosure";
+import { describeSettingsSaveError } from "@/components/settings/settings-connection";
 
 export const VERIFICATION_CLEANUP_CONFIRMATION = "DELETE VERIFIED TEST DATA" as const;
 const LEGACY_SELECTOR_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
@@ -190,8 +191,12 @@ function selectorKey(selector: Pick<VerificationSelector, "type" | "id">): strin
   return `${selector.type}:${selector.id}`;
 }
 
+function selectorTypeLabel(type: VerificationSelectorType): string {
+  return type === "legacy_manifest" ? "旧マニフェスト" : "検証 run";
+}
+
 function selectorLabel(selector: VerificationSelector): string {
-  return selector.label?.trim() || `${selector.type} / ${selector.id}`;
+  return selector.label?.trim() || `${selectorTypeLabel(selector.type)} / ${selector.id}`;
 }
 
 function selectorCount(selector: VerificationSelector): number | null {
@@ -476,7 +481,7 @@ export function VerificationDataSettings() {
     } catch (cause) {
       setFeedback({
         kind: "error",
-        message: cause instanceof Error ? cause.message : "削除に失敗しました。プレビューを再取得してください。",
+        message: describeSettingsSaveError(cause, "削除に失敗しました。プレビューを再取得してください。"),
       });
     } finally {
       setCleaning(false);
@@ -485,13 +490,13 @@ export function VerificationDataSettings() {
 
   return (
     <SettingsDisclosure
-      title="Verification / Test Data"
+      title="検証・テストデータ"
       icon={<ShieldAlert className="size-4" />}
       id="verification-data-card"
       targetId="verification-data"
       onOpenChange={setExpanded}
-      summary={<Badge variant="outline">admin only</Badge>}
-      help="明示的なprovenanceがあり、A判定になった検証データだけを対象にします。B/C判定や判定不能のデータは表示・操作しません。"
+      summary={<Badge variant="outline">管理者のみ</Badge>}
+      help="英語名: Verification / Test Data。明示的なprovenanceがあり、A判定になった検証データだけを対象にします。B/C判定や判定不能のデータは表示・操作しません。"
     >
       <div className="space-y-3" data-verification-data-settings>
         {isLoading && !preview ? (
@@ -501,7 +506,7 @@ export function VerificationDataSettings() {
           </div>
         ) : previewError ? (
           <div className="space-y-2 rounded-md border border-destructive/40 bg-destructive/5 p-3 text-sm text-destructive" role="alert">
-            <p>{previewError instanceof Error ? previewError.message : "プレビュー取得に失敗しました。"}</p>
+            <p>{describeSettingsSaveError(previewError, "プレビュー取得に失敗しました。")}</p>
             <Button type="button" variant="outline" size="sm" onClick={() => void loadPreview()} disabled={isLoading}>
               <RefreshCw className="size-3.5" /> 再試行
             </Button>
@@ -511,7 +516,7 @@ export function VerificationDataSettings() {
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-muted/20 px-3 py-2 text-xs">
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
                 <span>
-                  A 判定の削除対象（検証 run） <strong>{aSelectors.length}</strong> 件
+                  A 判定の削除対象（検証の実行記録） <strong>{aSelectors.length}</strong> 件
                 </span>
                 <span>
                   A 判定のエンティティ <strong>{aEntityTotal}</strong> 件
@@ -530,7 +535,7 @@ export function VerificationDataSettings() {
 
             {preview ? (
               <p className="break-all text-[11px] text-muted-foreground">
-                Preview digest: <code data-testid="verification-preview-digest">{preview.preview_digest}</code>
+                プレビューの識別コード: <code data-testid="verification-preview-digest">{preview.preview_digest}</code>
               </p>
             ) : null}
 
@@ -559,17 +564,17 @@ export function VerificationDataSettings() {
                         <span className="flex flex-wrap items-center gap-2 text-sm font-medium">
                           <span className="truncate">{selectorLabel(selector)}</span>
                           <Badge variant="destructive" className="text-[10px]">A</Badge>
-                          <Badge variant="outline" className="text-[10px]">{selector.type}</Badge>
+                          <Badge variant="outline" className="text-[10px]">{selectorTypeLabel(selector.type)}</Badge>
                         </span>
                         <span className="mt-0.5 block break-all text-[11px] text-muted-foreground">{selector.id}</span>
                         <span className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-[11px] text-muted-foreground">
-                          <span>判定根拠: explicit A provenance</span>
-                          {selector.source ? <span>source: {selector.source}</span> : null}
-                          {selector.harness ? <span>harness: {selector.harness}</span> : null}
-                          {selector.workstream ? <span>workstream: {selector.workstream}</span> : null}
-                          {selector.reason ? <span>reason: {selector.reason}</span> : null}
-                          {selector.status ? <span>status: {selector.status}</span> : null}
-                          {formatTimestamp(selector.created_at) ? <span>created: {formatTimestamp(selector.created_at)}</span> : null}
+                          <span>判定根拠: A 判定の明示的な出所情報</span>
+                          {selector.source ? <span>取得元: {selector.source}</span> : null}
+                          {selector.harness ? <span>実行環境: {selector.harness}</span> : null}
+                          {selector.workstream ? <span>作業系統: {selector.workstream}</span> : null}
+                          {selector.reason ? <span>理由: {selector.reason}</span> : null}
+                          {selector.status ? <span>状態: {selector.status}</span> : null}
+                          {formatTimestamp(selector.created_at) ? <span>作成: {formatTimestamp(selector.created_at)}</span> : null}
                         </span>
                         {selectorCountEntries(selector).length > 0 ? (
                           <span className="mt-0.5 block text-[11px] text-muted-foreground">
@@ -589,7 +594,7 @@ export function VerificationDataSettings() {
               <CardContent className="space-y-2 p-3">
                 <div className="flex items-start gap-2 text-xs text-destructive">
                   <Trash2 className="mt-0.5 size-4 shrink-0" />
-                  <p>削除は不可逆です。プレビューの digest をサーバー側で再検証し、A 判定の provenance と一致する場合だけ実行されます。</p>
+                  <p>削除は不可逆です。プレビューの識別コードをサーバー側で再検証し、A 判定の出所情報と一致する場合だけ実行されます。</p>
                 </div>
                 <div className="space-y-1">
                   <Label htmlFor="verification-cleanup-confirmation" className="text-xs font-medium">

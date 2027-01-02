@@ -1,6 +1,8 @@
+import { workspacePalette } from "../../../components/workspace-palette";
+import { JobsPanel, WorkSessionJobPanel } from "../../../features/jobs/jobs-panel";
+import { hasOriginJobDelivery, jobWorkSessionOf } from "../../../features/jobs/work-session";
 import React, {
   useCallback,
-  useContext,
   useEffect,
   useMemo,
   useRef,
@@ -26,11 +28,12 @@ import {
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useAuth } from "../../../contexts/AuthContext";
 import { useProject } from "../../../contexts/ProjectContext";
-import { AoiDotsContext } from "../../../features/aoidots/context";
 import { useConversationController } from "../../../features/conversation/useConversationController";
 import { buildDurableTimeline } from "../../../features/conversation/timeline";
 import type { TimelineItem } from "../../../features/conversation/models";
 import { ChatHeaderStatus } from "../../../features/conversation/components/ChatHeaderStatus";
+import { GroupInvite } from "../../../features/conversation/components/GroupInvite";
+import { hasExplicitConversationAgent } from "../../../features/conversation/agent-binding";
 import { ChatTimeline } from "../../../features/conversation/components/ChatTimeline";
 import { ChatTimelineFrame } from "../../../features/conversation/components/ChatTimelineFrame";
 import { parseCanonicalAppLink } from "../../../features/conversation/components/app-links";
@@ -65,9 +68,14 @@ import {
 } from "../../../features/conversation/model-picker";
 import { ChatTextInput } from "../../../features/conversation/chat-input-theme";
 import { getPendingMessageRetryRoute } from "../../../features/conversation/message-actions";
+import {
+  jobQuestionReplyPayload,
+  closedJobQuestionKeys as jobStateClosedQuestionKeys,
+  type JobQuestionReplyTarget,
+} from "../../../features/conversation/job-question-reply";
+import type { Job } from "../../../lib/jobs-api";
 import { conversationsRepo } from "../../../repositories";
 import type { ConversationAgent } from "../../../types/api";
-import type { OperationsWorkReference } from "../../../lib/operations-api";
 
 type DirectModelOption = DirectMobileLlmSelection & { label: string };
 
@@ -94,8 +102,7 @@ export default function ChatScreen() {
     selectedProjectId,
     setSelectedProjectId,
   } = useProject();
-  const aoiDots = useContext(AoiDotsContext);
-  const chatSurfaceActive = aoiDots?.isOpen !== true;
+  const chatSurfaceActive = true;
   const flatListRef = useRef<FlatList<TimelineItem>>(null);
   const promotedSessionTargetRef = useRef<string | null>(null);
   const voiceSessionAliasesRef = useRef(new Map<string, string>());
@@ -191,9 +198,7 @@ export default function ChatScreen() {
     : routeProjectId ?? selectedProjectId;
   const includeProjectContext = Boolean(currentProjectId);
   const appContextSelected = Boolean(controller.session?.app_id || routeAppId);
-  const agentBoundToServer = Boolean(
-    controller.session?.agent_id || controller.session?.agent_binding_pending,
-  );
+  const agentBoundToServer = hasExplicitConversationAgent(controller.session);
   editTargetIdRef.current = editTarget?.id ?? null;
 
   const openContextSnapshot = useCallback(() => {
@@ -476,9 +481,46 @@ export default function ChatScreen() {
     };
   }, []);
 
+  // 「この質問に回答」の返信モード。会話ごとに持ち、別の会話では無効にする。
+  // 返信指定のない発言は、質問の直後でも通常の相談として扱われる。
+  const [jobQuestionReplyState, setJobQuestionReplyState] = useState<
+    { sessionId: string; target: JobQuestionReplyTarget } | null
+  >(null);
+  const jobQuestionReply =
+    jobQuestionReplyState && jobQuestionReplyState.sessionId === sessionId
+      ? jobQuestionReplyState.target
+      : null;
+  const replyToJobQuestion = useCallback(
+    (target: JobQuestionReplyTarget) => setJobQuestionReplyState({ sessionId, target }),
+    [sessionId],
+  );
+  const clearJobQuestionReply = useCallback(() => setJobQuestionReplyState(null), []);
+  // 作業セッション・Job パネルなど別の画面で回答済みの質問は、返信先にしない。Job パネルが
+  // 取得した一覧を、会話ごとに Job の id で集める（追加の取得はしない）。
+  const [originJobs, setOriginJobs] = useState<{ sessionId: string; jobs: Record<string, Job> }>({ sessionId, jobs: {} });
+  const collectOriginJobs = useCallback(
+    (listed: Job[]) =>
+      setOriginJobs((current) => ({
+        sessionId,
+        jobs: {
+          ...(current.sessionId === sessionId ? current.jobs : {}),
+          ...Object.fromEntries(listed.map((job) => [job.id, job])),
+        },
+      })),
+    [sessionId],
+  );
+  const closedJobQuestionKeys = useMemo(
+    () => jobStateClosedQuestionKeys(originJobs.sessionId === sessionId ? Object.values(originJobs.jobs) : []),
+    [originJobs, sessionId],
+  );
+
   const sendComposerMessage = useCallback(
     (submission: ChatComposerSubmission) => {
-      return controller.sendConversationCommand({
+      const reply = jobQuestionReplyPayload(jobQuestionReply);
+      // The reference is frozen into this send (and its pending dispatch
+      // snapshot), so leaving reply mode now cannot change what a retry answers.
+      if (reply) setJobQuestionReplyState(null);
+      const sending = controller.sendConversationCommand({
           message: submission.content,
           submissionId: submission.submissionId,
           projectId: currentProjectId,
@@ -488,7 +530,17 @@ export default function ChatScreen() {
           agentMode: "confirm",
           target: controller.responseTarget,
           commandCapabilities: submission.capabilities,
+          ...(reply ? { jobQuestionReply: reply } : {}),
         });
+      if (!reply || !jobQuestionReply) return sending;
+      // A rejected acceptance restores the draft, so restore the reply mode with
+      // it. Once accepted (held in the timeline) the bubble owns the reference.
+      return Promise.resolve(sending).catch((error: unknown) => {
+        if (!(error && typeof error === "object" && "retainedInTimeline" in error && error.retainedInTimeline === true)) {
+          setJobQuestionReplyState((current) => current ?? { sessionId, target: jobQuestionReply });
+        }
+        throw error;
+      });
     },
     [
       controller.session?.app_id,
@@ -497,8 +549,10 @@ export default function ChatScreen() {
       controller.sendConversationCommand,
       currentProjectId,
       includeProjectContext,
+      jobQuestionReply,
       routeAppId,
       routeAppTargetId,
+      sessionId,
     ],
   );
 
@@ -608,14 +662,11 @@ export default function ChatScreen() {
     void controller.refreshResponseModelOptions();
   }, [controller.refreshResponseModelOptions]);
   const openLlmMode = useCallback(() => setLlmModeVisible(true), []);
-  const openWork = useCallback(
-    (reference: OperationsWorkReference) => {
-      if (reference.kind !== "work" || !reference.id) return;
-      router.push({
-        pathname: "/operations/work/[workId]",
-        params: { workId: reference.id },
-      });
-    },
+  // A delegated Job's own conversation: interventions go through its Job panel.
+  const workSession = useMemo(() => jobWorkSessionOf(controller.session), [controller.session]);
+  const showOriginJobs = !workSession && hasOriginJobDelivery(controller.messages, sessionId);
+  const openChatSession = useCallback(
+    (target: string) => router.push({ pathname: "/(tabs)/chat/[sessionId]", params: { sessionId: target } }),
     [router],
   );
   const openAppLink = useCallback(
@@ -653,6 +704,7 @@ export default function ChatScreen() {
           listRef={flatListRef}
           sessionKey={sessionId}
           header={
+            <>
             <ChatHeaderStatus
               diagnostics={controller.diagnostics}
               session={controller.session}
@@ -675,6 +727,18 @@ export default function ChatScreen() {
                 setTitleDialogVisible(true);
               }}
             />
+            {controller.session?.is_group_chat && !controller.session.is_local_only && user && (
+              user.role === "admin" || controller.session.user_id === user.user_id ||
+              controller.session.participants?.some((p) => p.participant_type === "user" && p.participant_id === user.user_id && p.status === "joined" && (p.role === "owner" || p.role === "admin"))
+            ) ? <GroupInvite
+              key={controller.session.id}
+              session={controller.session}
+              onProjectDetached={() => { void controller.changeProject(null).catch(() => undefined); }}
+            /> : null}
+            {isAuthenticated && !controller.session?.is_local_only ? (workSession
+              ? <WorkSessionJobPanel jobId={workSession.jobId} onOpenSession={openChatSession} />
+              : showOriginJobs ? <JobsPanel originRef={sessionId} source="origin" onOpenSession={openChatSession} onJobsChange={collectOriginJobs} /> : null) : null}
+            </>
           }
           items={durableTimeline}
           allMessages={controller.messages}
@@ -702,12 +766,19 @@ export default function ChatScreen() {
           onForkMessage={forkMessage}
           onSwitchBranch={switchMessageBranch}
           onRetryAgentRun={controller.retryAgentRun}
-          onOpenWork={openWork}
           onOpenAppLink={openAppLink}
           onRespondPermission={controller.respondPermission}
+          onReplyToJobQuestion={workSession ? undefined : replyToJobQuestion}
+          activeJobQuestionReplyMessageId={jobQuestionReply?.message_id ?? null}
+          closedJobQuestionKeys={closedJobQuestionKeys}
         />
       </ChatTimelineFrame>
 
+      {workSession ? (
+        <Text style={{ color: workspacePalette.muted, paddingHorizontal: 16, paddingBottom: insets.bottom + 12 }} testID="work-session-composer-notice">
+          この作業セッションへの回答・修正指示・停止・再開は、上の作業パネルから行います（相談元のチャットにも反映されます）。
+        </Text>
+      ) : (
       <ChatComposer
         voiceContext={{
           conversationKey: voiceSessionAliasesRef.current.get(sessionId) ?? sessionId,
@@ -736,12 +807,15 @@ export default function ChatScreen() {
         isAuthenticated={isAuthenticated}
         pendingCount={pendingMessages.length}
         onSend={sendComposerMessage}
+        jobQuestionReply={jobQuestionReply}
+        onClearJobQuestionReply={clearJobQuestionReply}
         onOpenResponseModel={openResponseModel}
         onOpenLlmMode={openLlmMode}
         onOpenContextDiagnostics={openContextSnapshot}
         onOpenPendingQueue={openPendingQueue}
         onStartDeepResearch={controller.startDeepResearch}
       />
+      )}
 
       <ChatDialogHost>
         <Dialog
@@ -778,7 +852,7 @@ export default function ChatScreen() {
             </ScrollView>
           </Dialog.ScrollArea>
           <Dialog.Actions>
-            <Button textColor="#a6adc8" onPress={() => setContextVisible(false)}>閉じる</Button>
+            <Button textColor={workspacePalette.muted} onPress={() => setContextVisible(false)}>閉じる</Button>
           </Dialog.Actions>
         </Dialog>
         <Dialog
@@ -897,7 +971,7 @@ export default function ChatScreen() {
                         <Button
                           compact
                           icon="content-save-outline"
-                          textColor="#a6adc8"
+                          textColor={workspacePalette.muted}
                           disabled={controller.retryingMessageIds.includes(message.id)}
                           onPress={() => {
                             setPendingQueueVisible(false);
@@ -922,7 +996,7 @@ export default function ChatScreen() {
           </Dialog.ScrollArea>
           <Dialog.Actions>
             <Button
-              textColor="#a6adc8"
+              textColor={workspacePalette.muted}
               onPress={() => setPendingQueueVisible(false)}
             >
               Close
@@ -944,7 +1018,7 @@ export default function ChatScreen() {
                 <>
                   <Button
                     icon="chevron-left"
-                    textColor="#a6adc8"
+                    textColor={workspacePalette.muted}
                     style={styles.modeButton}
                     onPress={() => setModelPickerProvider(null)}
                   >
@@ -1062,7 +1136,7 @@ export default function ChatScreen() {
             >
               更新
             </Button>
-            <Button textColor="#a6adc8" onPress={closeResponseModelDialog}>
+            <Button textColor={workspacePalette.muted} onPress={closeResponseModelDialog}>
               閉じる
             </Button>
           </Dialog.Actions>
@@ -1116,7 +1190,7 @@ export default function ChatScreen() {
           </Dialog.Content>
           <Dialog.Actions>
             <Button
-              textColor="#a6adc8"
+              textColor={workspacePalette.muted}
               onPress={() => setLlmModeVisible(false)}
             >
               Cancel
@@ -1151,7 +1225,7 @@ export default function ChatScreen() {
                 <>
                   <Button
                     icon="chevron-left"
-                    textColor="#a6adc8"
+                    textColor={workspacePalette.muted}
                     style={styles.modeButton}
                     onPress={() => setRerunPickerProvider(null)}
                   >
@@ -1197,7 +1271,7 @@ export default function ChatScreen() {
             </ScrollView>
           </Dialog.ScrollArea>
           <Dialog.Actions>
-            <Button textColor="#a6adc8" onPress={closeModelTargetDialog}>
+            <Button textColor={workspacePalette.muted} onPress={closeModelTargetDialog}>
               Cancel
             </Button>
           </Dialog.Actions>
@@ -1209,17 +1283,17 @@ export default function ChatScreen() {
 }
 
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: "#11111b" },
-  contextMetric: { color: "#cdd6f4", fontSize: 13, marginTop: 8 },
-  contextCategory: { color: "#a6adc8", fontSize: 12, marginTop: 4 },
+  container: { flex: 1, backgroundColor: workspacePalette.background },
+  contextMetric: { color: workspacePalette.text, fontSize: 13, marginTop: 8 },
+  contextCategory: { color: workspacePalette.muted, fontSize: 12, marginTop: 4 },
   loadingContainer: {
     flex: 1,
     justifyContent: "center",
     alignItems: "center",
-    backgroundColor: "#11111b",
+    backgroundColor: workspacePalette.background,
   },
-  statusChip: { backgroundColor: "#313244", marginRight: 6 },
-  statusChipText: { color: "#cdd6f4", fontSize: 11 },
+  statusChip: { backgroundColor: workspacePalette.raised, marginRight: 6 },
+  statusChipText: { color: workspacePalette.text, fontSize: 11 },
   connectionBar: {
     minHeight: 30,
     flexDirection: "row",
@@ -1228,24 +1302,24 @@ const styles = StyleSheet.create({
     paddingHorizontal: 14,
     paddingVertical: 4,
     gap: 7,
-    backgroundColor: "#181825",
-    borderBottomColor: "#313244",
+    backgroundColor: workspacePalette.low,
+    borderBottomColor: workspacePalette.raised,
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
   connectionDot: { width: 8, height: 8, borderRadius: 4, flexGrow: 0, flexShrink: 0 },
   connectionLabel: {
     minWidth: 0,
     flexShrink: 1,
-    color: "#cdd6f4",
+    color: workspacePalette.text,
     fontSize: 12,
     fontWeight: "700",
   },
   projectChip: {
     maxWidth: 132,
-    backgroundColor: "#313244",
+    backgroundColor: workspacePalette.raised,
     height: 28,
   },
-  projectChipText: { color: "#cdd6f4", fontSize: 11 },
+  projectChipText: { color: workspacePalette.text, fontSize: 11 },
   projectError: {
     color: "#f38ba8",
     backgroundColor: "#2d1822",
@@ -1260,20 +1334,20 @@ const styles = StyleSheet.create({
     paddingVertical: 3,
   },
   pendingBadgeText: { color: "#f9e2af", fontSize: 11, fontWeight: "700" },
-  commandChip: { backgroundColor: "#181825", marginRight: 6 },
-  commandChipText: { color: "#cdd6f4", fontSize: 11 },
+  commandChip: { backgroundColor: workspacePalette.low, marginRight: 6 },
+  commandChipText: { color: workspacePalette.text, fontSize: 11 },
   pendingRow: {
     flexDirection: "row",
     alignItems: "center",
     gap: 8,
-    backgroundColor: "#181825",
+    backgroundColor: workspacePalette.low,
     borderRadius: 8,
     padding: 10,
     marginBottom: 8,
   },
   pendingTextWrap: { flex: 1 },
-  pendingTitle: { color: "#cdd6f4", fontSize: 13, fontWeight: "700" },
-  pendingMeta: { color: "#a6adc8", fontSize: 11, marginTop: 2 },
+  pendingTitle: { color: workspacePalette.text, fontSize: 13, fontWeight: "700" },
+  pendingMeta: { color: workspacePalette.muted, fontSize: 11, marginTop: 2 },
   errorBanner: {
     backgroundColor: "#2d1822",
     borderBottomColor: "#f38ba8",
@@ -1283,7 +1357,7 @@ const styles = StyleSheet.create({
   errorText: { color: "#f38ba8", fontSize: 13 },
   messageList: { paddingHorizontal: 14, paddingTop: 16, paddingBottom: 12 },
   empty: { alignItems: "center", paddingTop: 60 },
-  emptyText: { color: "#a6adc8", fontSize: 14 },
+  emptyText: { color: workspacePalette.muted, fontSize: 14 },
   messageWrap: { marginBottom: 8 },
   messageBubble: {
     marginBottom: 8,
@@ -1292,14 +1366,14 @@ const styles = StyleSheet.create({
     borderRadius: 18,
     maxWidth: "88%",
   },
-  userBubble: { alignSelf: "flex-end", backgroundColor: "#2d2d3d" },
+  userBubble: { alignSelf: "flex-end", backgroundColor: workspacePalette.selected },
   assistantBubble: {
     alignSelf: "stretch",
     backgroundColor: "transparent",
     maxWidth: "100%",
     paddingHorizontal: 2,
   },
-  userText: { color: "#cdd6f4", fontSize: 15 },
+  userText: { color: workspacePalette.text, fontSize: 15 },
   cancelledLabel: {
     color: "#f9a8d4",
     fontSize: 12,
@@ -1307,8 +1381,8 @@ const styles = StyleSheet.create({
     marginBottom: 6,
   },
   cancelledLogCard: {
-    backgroundColor: "#181825",
-    borderColor: "#45475a",
+    backgroundColor: workspacePalette.low,
+    borderColor: workspacePalette.border,
     borderWidth: 1,
     borderRadius: 12,
     marginBottom: 8,
@@ -1322,14 +1396,14 @@ const styles = StyleSheet.create({
     marginBottom: 7,
   },
   cancelledLogRow: {
-    borderLeftColor: "#585b70",
+    borderLeftColor: workspacePalette.dim,
     borderLeftWidth: 2,
     marginBottom: 8,
     paddingLeft: 9,
   },
-  cancelledLogAction: { color: "#cdd6f4", fontSize: 12 },
+  cancelledLogAction: { color: workspacePalette.text, fontSize: 12 },
   cancelledLogDetail: {
-    color: "#a6adc8",
+    color: workspacePalette.muted,
     fontFamily: "monospace",
     fontSize: 11,
     marginTop: 3,
@@ -1340,34 +1414,34 @@ const styles = StyleSheet.create({
     justifyContent: "flex-end",
     marginTop: -10,
   },
-  branchText: { color: "#a6adc8", fontSize: 12 },
+  branchText: { color: workspacePalette.muted, fontSize: 12 },
   eventCard: {
-    backgroundColor: "#181825",
-    borderColor: "#313244",
+    backgroundColor: workspacePalette.low,
+    borderColor: workspacePalette.raised,
     borderWidth: 1,
     borderRadius: 8,
     padding: 12,
     marginBottom: 10,
   },
   eventHeader: { flexDirection: "row", alignItems: "center", gap: 8 },
-  eventTitle: { flex: 1, color: "#cdd6f4", fontSize: 14, fontWeight: "700" },
+  eventTitle: { flex: 1, color: workspacePalette.text, fontSize: 14, fontWeight: "700" },
   eventDescription: {
-    color: "#a6adc8",
+    color: workspacePalette.muted,
     fontSize: 13,
     lineHeight: 18,
     marginTop: 6,
   },
   eventMeta: {
-    color: "#a6adc8",
+    color: workspacePalette.muted,
     fontSize: 12,
     lineHeight: 17,
     marginTop: 8,
-    backgroundColor: "#11111b",
+    backgroundColor: workspacePalette.background,
     padding: 8,
     borderRadius: 6,
   },
-  eventChip: { backgroundColor: "#313244" },
-  eventChipText: { color: "#cdd6f4", fontSize: 10 },
+  eventChip: { backgroundColor: workspacePalette.raised },
+  eventChipText: { color: workspacePalette.text, fontSize: 10 },
   dangerText: { color: "#f38ba8" },
   eventActions: {
     flexDirection: "row",
@@ -1379,10 +1453,10 @@ const styles = StyleSheet.create({
     height: 6,
     borderRadius: 6,
     marginTop: 10,
-    backgroundColor: "#313244",
+    backgroundColor: workspacePalette.raised,
   },
   inputBar: {
-    backgroundColor: "#11111b",
+    backgroundColor: workspacePalette.background,
     paddingHorizontal: 10,
     paddingTop: 6,
   },
@@ -1392,11 +1466,11 @@ const styles = StyleSheet.create({
     marginHorizontal: 48,
     marginBottom: 2,
   },
-  composerStatusText: { flex: 1, color: "#a6adc8", fontSize: 11 },
+  composerStatusText: { flex: 1, color: workspacePalette.muted, fontSize: 11 },
   clearCommandButton: { margin: 0 },
   composerError: { color: "#f38ba8", fontSize: 12, paddingHorizontal: 6, paddingTop: 4 },
   composerSyncStatus: {
-    color: "#a6adc8",
+    color: workspacePalette.muted,
     fontSize: 11,
     paddingHorizontal: 6,
     paddingTop: 3,
@@ -1408,8 +1482,8 @@ const styles = StyleSheet.create({
     paddingTop: 3,
   },
   slashSuggestions: {
-    backgroundColor: "#181825",
-    borderColor: "#45475a",
+    backgroundColor: workspacePalette.low,
+    borderColor: workspacePalette.border,
     borderWidth: 1,
     borderRadius: 10,
     marginBottom: 4,
@@ -1421,20 +1495,20 @@ const styles = StyleSheet.create({
     gap: 8,
     paddingHorizontal: 10,
     paddingVertical: 9,
-    borderBottomColor: "#313244",
+    borderBottomColor: workspacePalette.raised,
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
   slashCommand: { color: "#c084fc", fontSize: 13, fontWeight: "700" },
-  slashDescription: { flex: 1, color: "#a6adc8", fontSize: 12 },
+  slashDescription: { flex: 1, color: workspacePalette.muted, fontSize: 12 },
   composerCard: {
-    backgroundColor: "#1e1e2e",
-    borderColor: "#45475a",
+    backgroundColor: workspacePalette.surface,
+    borderColor: workspacePalette.border,
     borderWidth: 1,
     borderRadius: 24,
     overflow: "hidden",
   },
   textInput: {
-    backgroundColor: "#1e1e2e",
+    backgroundColor: workspacePalette.surface,
     fontSize: 15,
     minHeight: 54,
     maxHeight: 120,
@@ -1460,22 +1534,22 @@ const styles = StyleSheet.create({
   composerSelectorText: {
     minWidth: 0,
     flexShrink: 1,
-    color: "#cdd6f4",
+    color: workspacePalette.text,
     fontSize: 12,
     fontWeight: "600",
   },
-  composerSelectorChevron: { color: "#a6adc8", fontSize: 13, marginLeft: 2 },
-  composerSelectorDisabled: { color: "#585b70" },
+  composerSelectorChevron: { color: workspacePalette.muted, fontSize: 13, marginLeft: 2 },
+  composerSelectorDisabled: { color: workspacePalette.dim },
   sendButton: { margin: 2, marginLeft: "auto" },
-  dialog: { backgroundColor: "#1e1e2e" },
-  dialogTitle: { color: "#cdd6f4" },
+  dialog: { backgroundColor: workspacePalette.surface },
+  dialogTitle: { color: workspacePalette.text },
   dialogError: { color: "#f38ba8", fontSize: 12, marginTop: 8 },
-  menuContent: { backgroundColor: "#1e1e2e" },
-  dialogHelp: { color: "#a6adc8", fontSize: 13, marginBottom: 8 },
+  menuContent: { backgroundColor: workspacePalette.surface },
+  dialogHelp: { color: workspacePalette.muted, fontSize: 13, marginBottom: 8 },
   modeButton: { marginTop: 8 },
   providerButtonContent: { flexDirection: "row-reverse", justifyContent: "space-between" },
   targetButton: { marginTop: 4, marginLeft: 16 },
-  dialogScrollArea: { maxHeight: 460, borderColor: "#313244" },
+  dialogScrollArea: { maxHeight: 460, borderColor: workspacePalette.raised },
   dialogScrollContent: { paddingVertical: 4 },
   modelPickerSearch: { marginBottom: 8 },
   commandRow: {
@@ -1493,9 +1567,9 @@ const styles = StyleSheet.create({
     marginTop: 4,
     marginBottom: 2,
   },
-  commandTitle: { color: "#cdd6f4", fontSize: 14, fontWeight: "600" },
-  commandDescription: { color: "#a6adc8", fontSize: 12, marginTop: 2 },
+  commandTitle: { color: workspacePalette.text, fontSize: 14, fontWeight: "600" },
+  commandDescription: { color: workspacePalette.muted, fontSize: 12, marginTop: 2 },
   quickActionContent: { justifyContent: "flex-start" },
-  diagnosticsText: { color: "#a6adc8", fontSize: 12, lineHeight: 18 },
-  innerDivider: { backgroundColor: "#313244", marginVertical: 8 },
+  diagnosticsText: { color: workspacePalette.muted, fontSize: 12, lineHeight: 18 },
+  innerDivider: { backgroundColor: workspacePalette.raised, marginVertical: 8 },
 });

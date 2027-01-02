@@ -6,16 +6,17 @@ from typing import Annotated, Any, Callable
 from uuid import UUID
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
-from fastapi.responses import StreamingResponse
+from src.api.operations import Operations, Depends, Header, Query
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import Response
+from starlette.responses import StreamingResponse
 
 from .media_asset_schemas import (
     MediaAssetCapabilitiesResponse,
     MediaAssetRegisterRequest,
     MediaAssetResponse,
     MediaAssetSourceResponse,
-    MediaProductArtifactRequest,
-    MediaProductArtifactResponse,
     MediaProductFilesResponse,
     MediaProductFileImportRequest,
     MediaProductFileArtifact,
@@ -39,7 +40,8 @@ from ..services.storage_io import StorageError
 from ..services.media_product_asset_service import MediaProductAssetService
 from ..services.media_product_file_service import MediaProductFileService
 from ..services.artifact_snapshot_storage import stream_snapshot
-from .operations_routes import MediaActionCreateRequest, ActionResponse
+from .operations_routes import ActionResponse
+from ..feature_modules.sns.operations_api import MediaActionCreateRequest
 from ..services.operations_service import OperationsError
 
 
@@ -50,7 +52,7 @@ def create_media_asset_router(
     *,
     asset_service: MediaAssetService | None = None,
 ):
-    router = APIRouter(tags=["operations-media"])
+    router = Operations(tags=["operations-media"])
     service = asset_service or MediaAssetService()
     products = MediaProductAssetService(assets=service)
     files = MediaProductFileService(assets=service)
@@ -215,24 +217,6 @@ def create_media_asset_router(
         _: Any = Depends(require_auth_dependency),
     ):
         return await call(service.get_asset, await actor(request), generation_output_id)
-
-    @router.post(
-        "/assets/{generation_output_id}/product-artifact",
-        response_model=MediaProductArtifactResponse,
-        operation_id="media_bind_product_artifact",
-    )
-    async def bind_product_artifact(
-        generation_output_id: UUID,
-        payload: MediaProductArtifactRequest,
-        request: Request,
-        _: Any = Depends(require_auth_dependency),
-    ):
-        return await call(
-            products.bind,
-            await actor(request),
-            generation_output_id,
-            **payload.model_dump(),
-        )
 
     @router.post(
         "/product-actions",

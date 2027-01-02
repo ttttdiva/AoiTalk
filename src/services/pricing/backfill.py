@@ -93,9 +93,11 @@ async def backfill_token_usage_costs(
             stmt = stmt.where(TokenUsage.provider == filt.provider)
         if filt.model:
             stmt = stmt.where(TokenUsage.model == filt.model)
-        stmt = stmt.order_by(TokenUsage.created_at.asc())
+        stmt = stmt.order_by(TokenUsage.created_at.asc(), TokenUsage.id.asc())
         if limit is not None:
             stmt = stmt.limit(int(limit))
+        if not dry_run:
+            stmt = stmt.with_for_update()
 
         rows = (await session.execute(stmt)).scalars().all()
 
@@ -114,6 +116,12 @@ async def backfill_token_usage_costs(
                 list_after += _as_decimal(getattr(row, "list_total_cost", None))
                 continue
 
+            if row.pricing_reconciliation is not None:
+                result["unchanged"] += 1
+                total_after += _as_decimal(row.total_cost)
+                list_after += _as_decimal(row.list_total_cost)
+                continue
+
             requested = getattr(row, "requested_model", None) or row.model
             usage = UsageInput(
                 provider=row.provider,
@@ -124,7 +132,10 @@ async def backfill_token_usage_costs(
                 cached_tokens=int(row.cached_tokens or 0),
                 cache_write_tokens=int(row.cache_write_tokens or 0),
                 tool_invocations=getattr(row, "tool_invocations", None) or None,
+                provider_reported_cost_details=getattr(row, "provider_reported_cost_details", None),
                 occurred_at=row.created_at,
+                reported_total_tokens=getattr(row, "total_tokens", None),
+                reasoning_tokens=int(getattr(row, "reasoning_tokens", 0) or 0),
             )
             breakdown = engine.calculate(usage)
 
@@ -132,6 +143,13 @@ async def backfill_token_usage_costs(
                 key = f"{canonical_provider(row.provider)}:{requested}"
                 unknown_models[key] = unknown_models.get(key, 0) + 1
 
+            # A later catalog may explicitly quarantine an interval. Never
+            # erase a previously known amount on an incomplete recalculation.
+            if breakdown.is_unknown and _as_decimal(row.list_total_cost) > 0:
+                result["unchanged"] += 1
+                total_after += _as_decimal(row.total_cost)
+                list_after += _as_decimal(row.list_total_cost)
+                continue
             total_after += breakdown.list_total_cost
             list_after += breakdown.list_total_cost
 

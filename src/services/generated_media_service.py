@@ -2,48 +2,31 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
-import mimetypes
-import tempfile
+import time
 import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Callable, Dict, Optional
+from typing import Any
 
 from sqlalchemy import desc, func, select
 
 from ..memory.database import get_db_session
-from ..memory.models.conversations import ConversationMessage
+from ..memory.models.conversations import ConversationMessage, ConversationSession
 from ..memory.models.generated_media import GeneratedMedia
 from .generated_media_triggers import coerce_trigger, should_generate_roleplay_image
 from .generated_media_storage import (
     ensure_media_online, get_media_root, remove_media, resolve_path, write_media,
 )
+from .outbound_privacy_service import OutboundPrivacyGateway
+from .scene_image import studio_client
 from .storage_io import StorageError
 
 logger = logging.getLogger(__name__)
 
 STORAGE_ROOT = Path("data/generated_media")
-COMFYUI_STAGING_ROOT = Path("cache/generated_media_staging")
-SUPPORTED_ENGINES = frozenset({"comfyui"})
-ComfyGenerateFunc = Callable[..., Any]
-
-
-def resolve_engine(engine: str | None) -> str | None:
-    """実装済み画像 engine のみ解決する。"""
-    normalized = str(engine or "").strip().lower()
-    if normalized in SUPPORTED_ENGINES:
-        return normalized
-    return None
-
-
-def is_comfyui_enabled(config: Any | None) -> bool:
-    if config is None:
-        return True
-    comfyui_conf = config.get("comfyui", {}) if hasattr(config, "get") else {}
-    if not isinstance(comfyui_conf, dict):
-        return True
-    return bool(comfyui_conf.get("enabled", True))
+SCENE_IMAGE_ENGINE = "studio-novelai-v5"
 
 
 def _storage_root() -> Path:
@@ -64,6 +47,110 @@ def media_public_url(media_id: str) -> str:
 
 def generated_image_tag(media_id: str) -> str:
     return f"[GENERATED_IMAGE:{media_id}]"
+
+
+def _content_contains_tag(content: str, tag: str) -> bool:
+    return bool(tag) and tag.casefold() in (content or "").casefold()
+
+
+def merge_generated_image_tags(content: str, tags: list[str]) -> str:
+    """本文末尾へ未付与の [GENERATED_IMAGE:<id>] タグを重複なく結合する。"""
+    merged = content or ""
+    for raw_tag in tags:
+        tag = str(raw_tag or "").strip()
+        if not tag or _content_contains_tag(merged, tag):
+            continue
+        merged = f"{merged}\n\n{tag}".strip() if merged else tag
+    return merged
+
+
+async def get_succeeded_media_tags_for_message(
+    session_id: str,
+    message_id: str,
+) -> list[str]:
+    """指定メッセージへ紐付く成功済み生成画像のタグ一覧を作成順で返す。"""
+    session_uid = _parse_uuid(session_id)
+    message_uid = _parse_uuid(message_id)
+    if session_uid is None or message_uid is None:
+        return []
+    async with await get_db_session() as session:
+        rows = (
+            await session.execute(
+                select(GeneratedMedia.id)
+                .where(
+                    GeneratedMedia.context_type == "conversation",
+                    GeneratedMedia.context_id == str(session_uid),
+                    GeneratedMedia.bind_type == "message",
+                    GeneratedMedia.bind_id == str(message_uid),
+                    GeneratedMedia.status == "succeeded",
+                )
+                .order_by(GeneratedMedia.created_at.asc())
+            )
+        ).scalars().all()
+        return [generated_image_tag(str(media_id)) for media_id in rows if media_id]
+
+
+async def append_generated_image_tag_to_message(
+    *,
+    session_id: str,
+    message_id: str,
+    tag: str,
+    retries: int = 6,
+    retry_delay: float = 0.15,
+) -> bool:
+    """確定済み assistant メッセージへ生成画像タグを冪等に追記保存する。
+
+    テキスト応答の永続化より先に画像生成が完了したレースに備え、
+    対象行がまだ存在しない場合は短いバックオフで再試行する。
+    """
+    session_uid = _parse_uuid(session_id)
+    message_uid = _parse_uuid(message_id)
+    clean_tag = str(tag or "").strip()
+    if session_uid is None or message_uid is None or not clean_tag:
+        return False
+
+    attempts = max(1, int(retries))
+    delay = max(0.01, float(retry_delay))
+
+    for attempt in range(attempts):
+        async with await get_db_session() as session:
+            with session.no_autoflush:
+                conversation = await session.scalar(
+                    select(ConversationSession)
+                    .where(
+                        ConversationSession.id == session_uid,
+                        ConversationSession.deleted_at.is_(None),
+                    )
+                    .with_for_update()
+                )
+                if conversation is None:
+                    return False
+
+                message = await session.scalar(
+                    select(ConversationMessage)
+                    .where(
+                        ConversationMessage.id == message_uid,
+                        ConversationMessage.session_id == session_uid,
+                        ConversationMessage.deleted_at.is_(None),
+                    )
+                    .with_for_update()
+                )
+                if message is not None:
+                    if message.role != "assistant":
+                        return False
+                    existing = message.content or ""
+                    merged = merge_generated_image_tags(existing, [clean_tag])
+                    if merged != existing:
+                        message.content = merged
+                        message.updated_at = datetime.utcnow()
+                        await session.flush()
+                        await session.commit()
+                    return True
+
+        if attempt + 1 < attempts:
+            await asyncio.sleep(delay * (2 ** min(attempt, 3)))
+
+    return False
 
 
 async def get_media_record(media_id: str) -> GeneratedMedia | None:
@@ -185,19 +272,38 @@ async def purge_stale_generated_media(
     return {"deleted_rows": deleted_rows, "deleted_files": deleted_files}
 
 
+async def get_recent_scene_selections(session_id: str, limit: int = 8) -> list[dict[str, str]]:
+    """会話で直近に使ったプロンプト仕様の選択を新しい順で返す。"""
+    async with await get_db_session() as session:
+        rows = (
+            await session.execute(
+                select(GeneratedMedia.prompt_meta)
+                .where(
+                    GeneratedMedia.context_type == "conversation",
+                    GeneratedMedia.context_id == str(session_id),
+                )
+                .order_by(desc(GeneratedMedia.created_at))
+                .limit(limit)
+            )
+        ).scalars().all()
+    selections = []
+    for meta in rows:
+        selection = meta.get("selection") if isinstance(meta, dict) else None
+        if isinstance(selection, dict):
+            selections.append(selection)
+    return selections
+
+
 async def should_attempt_roleplay_generation(
     *,
     character_data: dict[str, Any] | None,
     scene_description: str,
     session_id: str,
-    config: Any | None = None,
 ) -> bool:
     char = character_data or {}
     if not bool(char.get("auto_image_gen")):
         return False
-    if resolve_engine(char.get("image_gen_engine")) != "comfyui":
-        return False
-    if not is_comfyui_enabled(config):
+    if not studio_client.is_scene_image_studio_available():
         return False
 
     previous_scene, turns_since_last = await get_last_successful_scene_state(
@@ -221,12 +327,12 @@ async def generate_roleplay_scene_media(
     scene_description: str,
     positive_prompt: str,
     negative_prompt: str,
-    comfyui_overrides: dict[str, Any] | None = None,
-    engine: str = "comfyui",
-    config: Any | None = None,
-    comfy_generate: ComfyGenerateFunc | None = None,
+    seed: int,
+    selection: dict[str, str],
+    gateway: OutboundPrivacyGateway,
+    scene_state: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    """Roleplay シーン画像を生成し、永続 media レコードを返す。"""
+    """73 で Roleplay シーン画像を生成し、永続 media レコードを返す。"""
     if not owner_user_id or not session_id or not message_id:
         return None
 
@@ -238,9 +344,13 @@ async def generate_roleplay_scene_media(
         "scene": scene_description,
         "prompt": positive_prompt,
         "negative": negative_prompt,
-        "engine": engine,
-        "workflow": (comfyui_overrides or {}).get("workflow_path"),
+        "engine": SCENE_IMAGE_ENGINE,
+        "model": studio_client.MODEL_ID,
+        "seed": seed,
+        "selection": selection,
     }
+    if scene_state is not None:
+        prompt_meta["scene_state"] = scene_state
 
     async with await get_db_session() as session:
         record = GeneratedMedia(
@@ -261,17 +371,25 @@ async def generate_roleplay_scene_media(
         await session.refresh(record)
 
     try:
-        image_bytes, mime_type, saved_extension = await _generate_with_comfyui(
-            positive_prompt=positive_prompt,
-            negative_prompt=negative_prompt,
-            overrides=comfyui_overrides or {},
-            config=config,
-            comfy_generate=comfy_generate,
+        started = time.monotonic()
+        image = await studio_client.generate_scene_image(
+            positive_prompt,
+            negative_prompt,
+            seed=seed,
+            idempotency_key=f"aoitalk-scene:{media_id}",
+            gateway=gateway,
         )
-        if saved_extension and saved_extension != extension:
-            extension = saved_extension
+        image_bytes, mime_type = image.data, image.mime_type
+        if image.extension != extension:
+            extension = image.extension
             relative = _relative_path(storage_key, extension)
         await write_media(relative, image_bytes, STORAGE_ROOT)
+        prompt_meta = {
+            **prompt_meta,
+            "studio_run_id": image.run_id,
+            "studio_asset_id": image.asset_id,
+            "elapsed_ms": int((time.monotonic() - started) * 1000),
+        }
 
         async with await get_db_session() as session:
             persisted = await session.get(GeneratedMedia, media_id)
@@ -281,6 +399,7 @@ async def generate_roleplay_scene_media(
             persisted.mime_type = mime_type
             persisted.byte_size = len(image_bytes)
             persisted.relative_path = relative
+            persisted.prompt_meta = prompt_meta
             persisted.updated_at = datetime.utcnow()
             await session.commit()
             await session.refresh(persisted)
@@ -297,42 +416,6 @@ async def generate_roleplay_scene_media(
                 persisted.updated_at = datetime.utcnow()
                 await session.commit()
         return None
-
-
-async def _generate_with_comfyui(
-    *,
-    positive_prompt: str,
-    negative_prompt: str,
-    overrides: dict[str, Any],
-    config: Any | None,
-    comfy_generate: ComfyGenerateFunc | None,
-) -> tuple[bytes, str, str]:
-    if comfy_generate is None:
-        from .comfyui_service import generate_image as comfy_generate
-
-    COMFYUI_STAGING_ROOT.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(
-        prefix="roleplay-", dir=COMFYUI_STAGING_ROOT
-    ) as staging_dir:
-        staging_root = Path(staging_dir).resolve()
-        result = await comfy_generate(
-            prompt=positive_prompt,
-            negative_prompt=negative_prompt,
-            workflow_path=overrides.get("workflow_path"),
-            overrides=overrides,
-            output_dir=staging_dir,
-        )
-        if not isinstance(result, dict) or not result.get("success"):
-            raise RuntimeError("ComfyUI 画像生成に失敗しました")
-
-        source_path = Path(str(result.get("image_path") or "")).resolve()
-        if not source_path.is_relative_to(staging_root) or not source_path.is_file():
-            raise RuntimeError("ComfyUI 出力ファイルが一時保存領域にありません")
-
-        mime_type = mimetypes.guess_type(source_path.name)[0] or "image/png"
-        extension = source_path.suffix or ".png"
-        data = source_path.read_bytes()
-        return data, mime_type, extension
 
 
 def resolve_media_file(media: GeneratedMedia, *, create_root=True) -> Path | None:

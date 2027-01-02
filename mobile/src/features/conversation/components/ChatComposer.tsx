@@ -1,3 +1,4 @@
+import { workspacePalette } from "../../../components/workspace-palette";
 import React, { useCallback, useMemo, useLayoutEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { Keyboard, Pressable, ScrollView, View } from "react-native";
 import { Button, Dialog, Divider, IconButton, Portal, Surface, Switch, Text } from "react-native-paper";
@@ -16,6 +17,7 @@ import { appendChatIntent, type ChatIntentCandidate } from "../../../lib/chat-in
 import { ChatIntentDialog } from "./ChatIntentDialog";
 import { ChatTextInput } from "../chat-input-theme";
 import { useChatComposerDraft } from "../use-chat-composer-draft";
+import type { JobQuestionReplyTarget } from "../job-question-reply";
 import { conversationPerformanceDiagnostics } from "../performance-diagnostics";
 import { chatScreenStyles as styles } from "./chat-screen.styles";
 
@@ -57,6 +59,12 @@ export type ChatComposerProps = {
   /** Preserve the draft while a session-level route write is being confirmed. */
   blockSends?: boolean;
   modelSelectorDisabled?: boolean;
+  /**
+   * 「この質問に回答」の返信モード。送信時に質問参照を付けるのは呼び出し側
+   * （onSend）で、composer は返信先の表示と解除だけを担う。
+   */
+  jobQuestionReply?: JobQuestionReplyTarget | null;
+  onClearJobQuestionReply?: () => void;
 };
 
 export const ChatComposer = React.memo(function ChatComposer({
@@ -83,6 +91,8 @@ export const ChatComposer = React.memo(function ChatComposer({
   hideEffortSelector = false,
   blockSends = false,
   modelSelectorDisabled = false,
+  jobQuestionReply = null,
+  onClearJobQuestionReply,
 }: ChatComposerProps) {
   conversationPerformanceDiagnostics.recordRender("ChatComposer");
   const voiceRef = useRef<ChatVoiceHandle>(null);
@@ -94,6 +104,10 @@ export const ChatComposer = React.memo(function ChatComposer({
     if (intentScopeRef.current !== intentScope) retrySubmissionRef.current = null;
     intentScopeRef.current = intentScope;
   }, [intentScope]);
+  // The same text sent as an answer to another question is a different request.
+  const replyKey = jobQuestionReply
+    ? `${jobQuestionReply.job_id}:${jobQuestionReply.step_id ?? ""}`
+    : null;
   const submissionSequenceRef = useRef(0);
   const retrySubmissionRef = useRef<{ key: string; id: string } | null>(null);
   const intentDraftRevisionRef = useRef(0);
@@ -181,7 +195,7 @@ export const ChatComposer = React.memo(function ChatComposer({
     intentSubmissionRef.current = true;
     const sequence = ++submissionSequenceRef.current;
     const content = appendChatIntent(submission.content, candidate);
-    const key = JSON.stringify([content, submission.capabilities]);
+    const key = JSON.stringify([content, submission.capabilities, replyKey]);
     const id = retrySubmissionRef.current?.key === key ? retrySubmissionRef.current.id
       : `mobile-${Date.now()}-${Math.random().toString(36).slice(2)}`;
     retrySubmissionRef.current = null;
@@ -216,7 +230,7 @@ export const ChatComposer = React.memo(function ChatComposer({
       }
       return false;
     } finally { intentSubmissionRef.current = false; }
-  }, [acceptSubmission, activeCommand, beginSubmission, blockSends, directResponseActive, hydrated, input, intentScope, onSend, rejectSubmission, sendEnabled]);
+  }, [acceptSubmission, activeCommand, beginSubmission, blockSends, directResponseActive, hydrated, input, intentScope, onSend, rejectSubmission, replyKey, sendEnabled]);
   const intent = useChatIntent({
     text: input,
     scopeKey: JSON.stringify([intentScope, activeCommand, isAuthenticated, intentPreference.scope]),
@@ -252,7 +266,7 @@ export const ChatComposer = React.memo(function ChatComposer({
     if (!draftSnapshot) return;
     setComposerError(null);
     submissionRef.current = true;
-    const key = JSON.stringify([submission.content, submission.capabilities]);
+    const key = JSON.stringify([submission.content, submission.capabilities, replyKey]);
     const sequence = ++submissionSequenceRef.current;
     // Reuse an ID only for a rejected acceptance, never for a second deliberate
     // press with identical text while the previous request is still pending.
@@ -287,7 +301,7 @@ export const ChatComposer = React.memo(function ChatComposer({
       restoreRejectedDraft(error);
     }
     queueMicrotask(() => { submissionRef.current = false; });
-  }, [acceptSubmission, activeCommand, beginSubmission, blockSends, directResponseActive, hydrated, input, intent.open, intentPreference.enabled, intentPreference.loaded, intentPreference.saving, isAuthenticated, onSend, rejectSubmission, sendEnabled]);
+  }, [acceptSubmission, activeCommand, beginSubmission, blockSends, directResponseActive, hydrated, input, intent.open, intentPreference.enabled, intentPreference.loaded, intentPreference.saving, isAuthenticated, onSend, rejectSubmission, replyKey, sendEnabled]);
 
   const submitDeepResearch = useCallback(() => {
     if (blockSends) return;
@@ -330,6 +344,22 @@ export const ChatComposer = React.memo(function ChatComposer({
               ))}
             </Surface>
           ) : null}
+          {jobQuestionReply ? (
+            <View style={styles.jobQuestionReplyBanner} testID="job-question-reply-banner">
+              <Text style={styles.jobQuestionReplyBannerTitle}>質問に回答</Text>
+              <Text style={styles.jobQuestionReplyBannerText} numberOfLines={1}>
+                {jobQuestionReply.preview || "委任した作業からの質問"}
+              </Text>
+              <IconButton
+                icon="close"
+                size={16}
+                iconColor={workspacePalette.muted}
+                style={styles.clearCommandButton}
+                onPress={onClearJobQuestionReply}
+                accessibilityLabel="質問への回答を解除"
+              />
+            </View>
+          ) : null}
           {activeCommand ? (
             <View style={styles.composerStatus}>
               <Text style={styles.composerStatusText} numberOfLines={1}>
@@ -338,7 +368,7 @@ export const ChatComposer = React.memo(function ChatComposer({
               <IconButton
                 icon="close"
                 size={16}
-                iconColor="#a6adc8"
+                iconColor={workspacePalette.muted}
                 style={styles.clearCommandButton}
                 onPress={() =>
                   conversationPerformanceDiagnostics.measureInteraction(
@@ -378,7 +408,7 @@ export const ChatComposer = React.memo(function ChatComposer({
             <View style={styles.composerActions}>
               <IconButton
                 icon="plus"
-                iconColor="#cdd6f4"
+                iconColor={workspacePalette.text}
                 size={24}
                 style={styles.composerIconButton}
                 onPress={() => {
@@ -450,8 +480,8 @@ export const ChatComposer = React.memo(function ChatComposer({
               ) : null}
                 <IconButton
                   icon="arrow-up"
-                  iconColor={input.trim() && sendEnabled && hydrated ? "#11111b" : "#6c7086"}
-                  containerColor={input.trim() && sendEnabled && hydrated ? "#89b4fa" : "#313244"}
+                  iconColor={input.trim() && sendEnabled && hydrated ? workspacePalette.background : workspacePalette.dim}
+                  containerColor={input.trim() && sendEnabled && hydrated ? "#89b4fa" : workspacePalette.raised}
                   size={22}
                   style={styles.sendButton}
                   onPress={() =>
@@ -490,7 +520,7 @@ export const ChatComposer = React.memo(function ChatComposer({
               />
             </Dialog.Content>
             <Dialog.Actions>
-              <Button textColor="#a6adc8" onPress={() => setDeepResearchVisible(false)}>
+              <Button textColor={workspacePalette.muted} onPress={() => setDeepResearchVisible(false)}>
                 Cancel
               </Button>
               <Button textColor="#7c3aed" onPress={submitDeepResearch}>
@@ -527,7 +557,7 @@ export const ChatComposer = React.memo(function ChatComposer({
                 {onOpenContextDiagnostics ? (
                   <Button
                     icon="chart-box-outline"
-                    textColor="#cdd6f4"
+                    textColor={workspacePalette.text}
                     contentStyle={styles.quickActionContent}
                     disabled={!isAuthenticated}
                     onPress={() => {
@@ -540,7 +570,7 @@ export const ChatComposer = React.memo(function ChatComposer({
                 ) : null}
                 <Button
                   icon="magnify"
-                  textColor="#cdd6f4"
+                  textColor={workspacePalette.text}
                   contentStyle={styles.quickActionContent}
                   disabled={!isAuthenticated}
                   onPress={() =>
@@ -609,7 +639,7 @@ export const ChatComposer = React.memo(function ChatComposer({
               </ScrollView>
             </Dialog.ScrollArea>
             <Dialog.Actions>
-              <Button textColor="#a6adc8" onPress={() => setCommandSheetVisible(false)}>
+              <Button textColor={workspacePalette.muted} onPress={() => setCommandSheetVisible(false)}>
                 Close
               </Button>
             </Dialog.Actions>

@@ -5,7 +5,7 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Any
 from uuid import UUID, uuid4
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from ..memory.models.media_operations_content import (
     CONTENT_VARIANT_PLATFORM_VALUES, QA_ASSESSMENT_RESULT_VALUES,
@@ -13,8 +13,8 @@ from ..memory.models.media_operations_content import (
     QAAssessment, RightsAssessment,
 )
 from ..memory.models.media_operations_generation import GenerationOutput
+from ..memory.models.projects import Project
 from ..memory.models.media_operations import Persona, PersonaRevision
-from ..memory.models.media_operations_metrics import MetricSnapshot
 from ..memory.models.media_operations_research import (
     ContentItem,
     ContentItemFinding,
@@ -604,7 +604,6 @@ class MediaOperationsContentService(MediaOperationsResearchService):
             return [], [], ["analysis_evidence_missing"]
 
         rows: list[tuple[ContentItemFinding, ResearchFinding, list[ResearchFindingEvidence]]] = []
-        artifact_hashes: set[str] = set()
         for link in links:
             finding = await self._scalar(
                 session,
@@ -633,34 +632,7 @@ class MediaOperationsContentService(MediaOperationsResearchService):
                 .order_by(ResearchFindingEvidence.ordinal.asc(), ResearchFindingEvidence.id.asc())
                 .limit(20),
             )
-            for evidence in evidence_rows:
-                if evidence.evidence_type == "artifact" and evidence.artifact_sha256:
-                    artifact_hashes.add(str(evidence.artifact_sha256).lower())
             rows.append((link, finding, evidence_rows))
-
-        metric_by_hash: dict[str, MetricSnapshot] = {}
-        if artifact_hashes:
-            metric_conditions = [
-                MetricSnapshot.owner_user_id == item.owner_user_id,
-                MetricSnapshot.snapshot_hash.in_(artifact_hashes),
-                MetricSnapshot.ingestion_status == "accepted",
-            ]
-            metric_conditions.append(
-                MetricSnapshot.project_id.is_(None)
-                if item.project_id is None
-                else MetricSnapshot.project_id == item.project_id
-            )
-            metric_rows = await self._scalars(
-                session,
-                select(MetricSnapshot)
-                .where(*metric_conditions)
-                .order_by(MetricSnapshot.observed_at.desc(), MetricSnapshot.id.desc())
-                .limit(100),
-            )
-            metric_by_hash = {
-                str(row.snapshot_hash).lower(): row
-                for row in metric_rows
-            }
 
         findings: list[dict[str, Any]] = []
         snapshot_findings: list[dict[str, Any]] = []
@@ -675,16 +647,6 @@ class MediaOperationsContentService(MediaOperationsResearchService):
                         url = None
                     if url:
                         safe_evidence.append({"type": "url", "url": url})
-                elif evidence.evidence_type == "artifact" and evidence.artifact_sha256:
-                    metric = metric_by_hash.get(str(evidence.artifact_sha256).lower())
-                    if metric is not None:
-                        safe_evidence.append(
-                            {
-                                "type": "metric_snapshot",
-                                "snapshot_id": str(metric.id),
-                                "snapshot_hash": str(metric.snapshot_hash),
-                            }
-                        )
 
             kind = str(finding.kind or "").strip().lower()
             is_supported = kind in {"fact", "signal"} and bool(safe_evidence)
@@ -835,14 +797,6 @@ class MediaOperationsContentService(MediaOperationsResearchService):
             "variants": variant_projections,
             "snapshot": snapshot,
         }
-
-    async def get_stock_readiness(self, session: Any | None = None, actor: Any | None = None, content_item_id: UUID | str | None = None) -> dict[str, Any]:
-        session = self._resolve_session(session)
-        if actor is None or content_item_id is None:
-            raise MediaOperationsValidationError("actor and content_item_id are required")
-        item = await self._get_row(session, ContentItem, content_item_id, "content_item_id")
-        await self._assert_entity_access(session, actor, item, permission="read")
-        return await self._stock_readiness(session, actor, item)
 
     async def _stock_decision_response(self, decision: ContentItemStockDecision) -> dict[str, Any]:
         return decision.to_safe_dict()
@@ -1023,6 +977,11 @@ class MediaOperationsContentService(MediaOperationsResearchService):
             .where(
                 ContentItem.owner_user_id == owner_id,
                 ContentItem.status.in_(["draft", "ready"]),
+                # Items of a deleted project cannot be opened. One of them must not hide the rest of the list.
+                or_(
+                    ContentItem.project_id.is_(None),
+                    ContentItem.project_id.in_(select(Project.id).where(Project.deleted_at.is_(None))),
+                ),
             )
             .order_by(ContentItem.created_at.desc(), ContentItem.id.desc())
             .limit(page_limit)

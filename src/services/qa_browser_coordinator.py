@@ -1,8 +1,8 @@
-"""Parent-owned lifecycle wiring for the Agent Team QA browser lane.
+"""Parent-owned lifecycle wiring for the Job QA browser lane.
 
 The security primitives in :mod:`src.security.browser_scope` and
 :mod:`src.security.qa_browser_transport` intentionally do not know how an
-Agent Team run is assembled.  This module is the small parent/controller
+Job run is assembled.  This module is the small parent/controller
 facade that joins those primitives together:
 
 ``QABrowserScope`` -> transport launcher -> ``QABrowserRegistry`` -> opaque
@@ -130,7 +130,7 @@ async def _launch_transport(
 
 
 class QABrowserCoordinator:
-    """Parent-owned QA browser capability lease for one Agent Team run.
+    """Parent-owned QA browser capability lease for one Job run.
 
     The coordinator is intentionally the only object that keeps the raw
     transport.  ``inject_into_project_context`` copies an opaque capability

@@ -1,10 +1,12 @@
 "use client";
 
 import { AppSelect } from "@/components/ui/app-select";
+import { isInlineAttachmentMime, normalizedAttachmentMime } from "@/lib/docs-attachment-mime";
 
 import {
   Fragment,
   createContext,
+  memo,
   useCallback,
   useContext,
   useEffect,
@@ -23,7 +25,7 @@ import { createPortal, flushSync } from "react-dom";
 import { defaultKeymap, history, historyKeymap, redo, redoDepth, undo, undoDepth } from "@codemirror/commands";
 import { Compartment, EditorSelection, EditorState, Prec, RangeSetBuilder, Transaction } from "@codemirror/state";
 import { Decoration, drawSelection, dropCursor, EditorView, keymap, ViewPlugin, WidgetType, type DecorationSet, type ViewUpdate } from "@codemirror/view";
-import { Check, CheckSquare, ChevronDown, ChevronRight, FileText, GripVertical, ListFilter, LoaderCircle, MoreVertical } from "lucide-react";
+import { Check, CheckSquare, ChevronDown, ChevronRight, FileText, GripVertical, LoaderCircle, MoreVertical } from "lucide-react";
 import Image from "next/image";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -100,8 +102,8 @@ export type BlockCreateInput = {
   checked?: boolean;
   /** Persist an intentional empty paragraph. Empty titles without this flag remain invalid. */
   blank?: boolean;
-  /** Insert before the first sibling when afterNodeId is null. */
-  insertAtStart?: boolean;
+  /** Structural anchor for Enter at the start of a hoisted row. */
+  beforeNodeId?: string;
   focusOnCreate?: boolean;
   // Optimistic creates report a later POST failure so editor-only rows can
   // restore their text without delaying focus on the next row.
@@ -847,6 +849,27 @@ function isDragSelectClick(
   return Boolean(selection.anchorNode && event.currentTarget.contains(selection.anchorNode));
 }
 
+// Virtualization mounts overscan rows before it knows their actual height.
+// Parsing several long Markdown documents there blocks the first child paint.
+// Keep the text available for layout and selection, then format once near view.
+const OutlineMarkdown = memo(function OutlineMarkdown({ content }: { content: string }) {
+  const preview = useRef<HTMLDivElement>(null);
+  const [visible, setVisible] = useState(false);
+  const defer = !visible && content.length > 4096 && typeof IntersectionObserver !== "undefined";
+  useEffect(() => {
+    if (!defer || !preview.current) return;
+    const observer = new IntersectionObserver((entries) => {
+      if (entries.some((entry) => entry.isIntersecting)) setVisible(true);
+    }, { rootMargin: "300px" });
+    observer.observe(preview.current);
+    return () => observer.disconnect();
+  }, [defer]);
+
+  return defer
+    ? <div ref={preview} className="break-words">{content}</div>
+    : <MarkdownContent content={content} />;
+});
+
 /**
  * Render a typed multiline body and switch the same block into a raw
  * CodeMirror editor for writers.  This deliberately does not understand
@@ -910,6 +933,9 @@ function EditableTypedContentBlock({
   }, [block, editing]);
 
   if (!block) return null;
+  // Defense for legacy empty typed blocks that predate writer normalization:
+  // render nothing so the ordinary title row above stays the visible label.
+  if (!editing && block.content.trim() === "") return null;
 
   const displayContent = docsTypedContentDisplayContent(block);
 
@@ -991,7 +1017,7 @@ function EditableTypedContentBlock({
           }}
         >
           {block.block_type === "markdown" ? (
-            <MarkdownContent content={displayContent} />
+            <OutlineMarkdown content={displayContent} />
           ) : (
             <pre className="max-w-full overflow-x-auto whitespace-pre font-mono text-xs leading-relaxed">{displayContent}</pre>
           )}
@@ -1008,36 +1034,52 @@ function EditableTypedContentBlock({
  * list entirely, which previously hid clip-ingest images until a parent was
  * expanded.
  */
+function orderedAttachments(attachments: DocsAttachment[]): DocsAttachment[] {
+  return [...attachments].sort((a, b) => {
+    if (a.sort_order == null && b.sort_order != null) return 1;
+    if (a.sort_order != null && b.sort_order == null) return -1;
+    return (a.sort_order ?? 0) - (b.sort_order ?? 0) || (a.created_at ?? "").localeCompare(b.created_at ?? "");
+  });
+}
+function attachmentAlt(attachment: DocsAttachment, caption?: string): string {
+  const alt = attachment.metadata?.alt_text;
+  const metadataCaption = attachment.metadata?.caption;
+  return (typeof alt === "string" && alt.trim()) || (typeof metadataCaption === "string" && metadataCaption.trim()) || caption?.trim() || attachment.file_name;
+}
+function thumbnailUrl(id: string): string {
+  return withBasePath(`/api/python-proxy/api/docs/attachments/${id}/thumbnail?w=640`);
+}
+
+function openAttachment(attachment: DocsAttachment) {
+  const url = withBasePath(`/api/docs/attachments/${attachment.id}`);
+  if (isInlineAttachmentMime(attachment.mime_type)) {
+    window.open(url, "_blank", "noopener,noreferrer");
+  } else {
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = attachment.file_name;
+    link.click();
+  }
+}
+
 function DocumentAttachmentPreview({ attachments }: { attachments: DocsAttachment[] }) {
   if (attachments.length === 0) return null;
   return (
     <div className="grid gap-2 border-l border-border/60 py-1 pl-4" data-testid="docs-document-attachments">
-      {attachments.map((attachment) => (
-        <a
-          key={attachment.id}
-          href={withBasePath(`/api/docs/attachments/${attachment.id}`)}
-          target="_blank"
-          rel="noreferrer"
-          className="block w-fit max-w-full rounded outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 focus-visible:ring-offset-background"
-          aria-label={`${attachment.file_name}を開く`}
-          onClick={(event) => event.stopPropagation()}
-        >
-          {attachment.mime_type?.startsWith("image/") ? (
-            <Image
-              src={withBasePath(`/api/docs/attachments/${attachment.id}`)}
-              alt={attachment.file_name}
-              width={640}
-              height={480}
-              unoptimized
-              className="max-h-80 w-auto max-w-full rounded border object-contain"
-            />
-          ) : (
-            <span className="inline-flex h-7 items-center gap-1 text-xs text-primary underline underline-offset-2">
-              <FileText className="size-3.5" />
-              {attachment.file_name}
-            </span>
-          )}
-        </a>
+      {orderedAttachments(attachments).map((attachment) => (
+        isInlineAttachmentMime(attachment.mime_type) && normalizedAttachmentMime(attachment.mime_type).startsWith("video/") ? (
+          <video key={attachment.id} controls preload="metadata" src={withBasePath(`/api/docs/attachments/${attachment.id}`)} className="max-h-80 max-w-full rounded border" onClick={(event) => event.stopPropagation()} />
+        ) : (
+          <a key={attachment.id} href={withBasePath(`/api/docs/attachments/${attachment.id}`)} target={isInlineAttachmentMime(attachment.mime_type) ? "_blank" : undefined} rel="noreferrer" download={isInlineAttachmentMime(attachment.mime_type) ? undefined : attachment.file_name}
+            className="block w-fit max-w-full rounded outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 focus-visible:ring-offset-background"
+            aria-label={`${attachment.file_name}を${isInlineAttachmentMime(attachment.mime_type) ? "開く" : "ダウンロード"}`} onClick={(event) => event.stopPropagation()}>
+            {isInlineAttachmentMime(attachment.mime_type) && normalizedAttachmentMime(attachment.mime_type).startsWith("image/") ? (
+              <Image src={thumbnailUrl(attachment.id)} alt={attachmentAlt(attachment)} width={640} height={480} unoptimized className="max-h-80 w-auto max-w-full rounded border object-contain" />
+            ) : (
+              <span className="inline-flex h-7 items-center gap-1 text-xs text-primary underline underline-offset-2"><FileText className="size-3.5" />{attachment.file_name}</span>
+            )}
+          </a>
+        )
       ))}
     </div>
   );
@@ -2388,7 +2430,7 @@ export function OutlineBlockEditor({
                       afterNodeId: string | null;
                       title: string;
                       blank?: boolean;
-                      insertAtStart?: boolean;
+                      beforeNodeId?: string;
                       kind?: DocsBlockKind;
                       onPersistenceError?: (error: unknown) => void;
                     }) => {
@@ -2430,7 +2472,7 @@ export function OutlineBlockEditor({
                         afterNodeId: savedPrevious?.node.id ?? null,
                         title: "",
                         blank: true,
-                        insertAtStart: !savedPrevious,
+                        beforeNodeId: savedRow.node.id,
                         kind: "paragraph",
                         onPersistenceError: () => openPendingBlankRow(savedRow, savedPrevious?.node.id ?? null),
                       });
@@ -4341,9 +4383,9 @@ export function OutlineBlockEditor({
                             });
                           }}
                         >
-                          <ListFilter className="size-3" />
-                          Live query
-                          {searchExpanded ? <ChevronDown className="size-3" /> : <ChevronRight className="size-3" />}
+                          {searchExpanded ? <ChevronDown className="size-3.5" aria-hidden="true" /> : <ChevronRight className="size-3.5" aria-hidden="true" />}
+                          <span className="text-xs">{searchExpanded ? "結果を閉じる" : "結果を表示"}</span>
+                          <span className="sr-only">Live query</span>
                         </button>
                       ) : null}
                       {editingNodeId === row.node.id ? (
@@ -4496,17 +4538,22 @@ export function OutlineBlockEditor({
                   ) : null}
                   {fieldsExpanded && (row.attachments?.length ?? 0) > 0 ? (
                     <div className="grid gap-1 border-l border-border/60 py-1 pl-4" data-testid="docs-block-attachments">
-                      {row.attachments?.map((attachment, attachmentIndex) => (
-                        <button
+                      {orderedAttachments(row.attachments ?? []).map((attachment, attachmentIndex) => (
+                        <div
                           key={attachment.id}
-                          type="button"
+                          role="button"
+                          tabIndex={0}
                           data-docs-attachment-control
                           data-docs-attachment-id={attachment.id}
                           className="block w-fit max-w-full rounded text-left outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 focus-visible:ring-offset-background"
                           aria-label={`${attachment.file_name}。Ctrl+Cでコピー、Deleteで削除`}
-                          onClick={(event) => event.stopPropagation()}
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            if (!(isInlineAttachmentMime(attachment.mime_type) && normalizedAttachmentMime(attachment.mime_type).startsWith("video/"))) openAttachment(attachment);
+                          }}
                           onKeyDown={(event) => {
                             event.stopPropagation();
+                            if ((event.target as HTMLElement).tagName === "VIDEO") return;
                             const controls = attachmentControlsForNode(row.node.id);
                             if (event.key === "ArrowUp" || event.key === "ArrowLeft") {
                               event.preventDefault();
@@ -4545,26 +4592,28 @@ export function OutlineBlockEditor({
                             }
                             if (event.key === "Enter") {
                               event.preventDefault();
-                              window.open(withBasePath(`/api/docs/attachments/${attachment.id}`), "_blank", "noopener,noreferrer");
+                              openAttachment(attachment);
                             }
                           }}
                         >
-                          {attachment.mime_type?.startsWith("image/") ? (
+                          {isInlineAttachmentMime(attachment.mime_type) && normalizedAttachmentMime(attachment.mime_type).startsWith("image/") ? (
                             <Image
-                              src={withBasePath(`/api/docs/attachments/${attachment.id}`)}
-                              alt={attachment.file_name}
-                              width={480}
+                              src={thumbnailUrl(attachment.id)}
+                              alt={attachmentAlt(attachment, row.node.title)}
+                              width={640}
                               height={320}
                               unoptimized
                               className="max-h-64 w-auto max-w-full rounded border object-contain"
                             />
+                          ) : isInlineAttachmentMime(attachment.mime_type) && normalizedAttachmentMime(attachment.mime_type).startsWith("video/") ? (
+                            <video controls preload="metadata" src={withBasePath(`/api/docs/attachments/${attachment.id}`)} className="max-h-64 max-w-full rounded border" onClick={(event) => event.stopPropagation()} />
                           ) : (
                             <span className="inline-flex h-7 items-center gap-1 text-xs text-primary underline underline-offset-2">
                               <FileText className="size-3.5" />
                               {attachment.file_name}
                             </span>
                           )}
-                        </button>
+                        </div>
                       ))}
                     </div>
                   ) : null}

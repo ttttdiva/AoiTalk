@@ -6,8 +6,10 @@ import logging
 from typing import Any, Callable, Dict, Optional
 from uuid import UUID
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
-from fastapi.responses import JSONResponse
+from src.api.operations import Operations, Body, Depends, Query
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import JSONResponse
 
 from ...services import token_tracking_service
 from ..ecc_helpers import parse_date as _parse_date
@@ -20,10 +22,10 @@ from .usage_schemas import (
 logger = logging.getLogger(__name__)
 
 
-def build_usage_router(app_instance: Any, require_auth: Callable[..., Any]) -> APIRouter:
+def build_usage_router(app_instance: Any, require_auth: Callable[..., Any]) -> Operations:
     """トークン使用量の APIRouter を構築する。"""
 
-    usage_router = APIRouter(
+    usage_router = Operations(
         prefix="/api/usage",
         tags=["token-usage"],
     )

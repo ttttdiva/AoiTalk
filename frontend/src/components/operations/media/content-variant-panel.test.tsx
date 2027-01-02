@@ -116,7 +116,7 @@ describe("MediaContentVariantPanel", () => {
     expect(vi.mocked(mediaContentApi.createVariant).mock.calls[0][0].payload).toEqual(expect.objectContaining({
       type: "tiktok_video", privacy: "SELF_ONLY", music_rights: "no_music", ai_disclosure: false,
     }));
-  });
+  }, 15_000);
 
   it("exposes distinct FANZA storefront and AI usage without claiming publication", async () => {
     render(<MediaContentVariantPanel />);

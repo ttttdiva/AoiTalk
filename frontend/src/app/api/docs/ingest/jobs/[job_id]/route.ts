@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { getSession } from "@/lib/auth";
+import { POST as retryPost } from "./retry/route";
 import { proxyRequestToPythonApi } from "@/lib/server/python-api-proxy";
 
 const UUID_RE =
@@ -51,6 +52,5 @@ export async function GET(request: NextRequest, context: RouteContext) {
 }
 
 export async function POST(request: NextRequest, context: RouteContext) {
-  const { job_id: jobId } = await context.params;
-  return proxy(request, jobId, "retry");
+  return retryPost(request, context);
 }

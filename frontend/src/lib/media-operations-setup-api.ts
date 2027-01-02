@@ -1,4 +1,4 @@
-import type { components } from "@/lib/api-types.gen";
+import type { components } from "@/lib/api-types.personal";
 import type { MediaPlatform } from "@/lib/media-operations-api";
 
 type Schemas = components["schemas"];
@@ -407,12 +407,21 @@ export const mediaOperationsSetupApi = {
     );
   },
 
+  /** An account without a registered credential answers 200 with a null body
+   * (a normal state, so no failed request). 404 means the account is unknown. */
   async getPlatformCredential(
     accountId: string,
-  ): Promise<PlatformCredentialDetail> {
-    return request<PlatformCredentialDetail>(
+  ): Promise<PlatformCredentialDetail | null> {
+    const body = await request<PlatformCredentialDetail | null | undefined>(
       `/operations/media/platform-accounts/${encodeId(accountId)}/credential`,
     );
+    if (body === null) return null;
+    // An unreadable body must not look like "no credential": callers allow
+    // identity changes only on a confirmed absence.
+    if (!isRecord(body)) {
+      throw new MediaOperationsSetupApiError("invalid credential response", { status: 502 });
+    }
+    return body;
   },
 
   /** Create/replace a credential package for an existing account. */

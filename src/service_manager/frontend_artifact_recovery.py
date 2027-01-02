@@ -26,6 +26,7 @@ from typing import Any, Callable, Mapping
 
 import psutil
 
+from src.runtime_paths import HOME_ROOT
 from src.utils.log_layout import LogLayout
 
 
@@ -823,7 +824,7 @@ def run_existing_artifact_recovery(
     """Replace only the pinned Next process and supervise it with backend identity."""
     if os.name != "nt":
         raise RecoveryError("windows_only")
-    root = (project_root or Path(__file__).resolve().parents[2]).resolve()
+    root = (project_root or HOME_ROOT).resolve()
     frontend_dir = root / "frontend"
     if api is None:
         api = _WindowsApi()

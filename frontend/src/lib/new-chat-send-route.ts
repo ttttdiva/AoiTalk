@@ -1,9 +1,4 @@
-import {
-  fetchNewChatLlmDefaultsStrict,
-  NewChatLlmDefaultsError,
-  type FetchNewChatLlmDefaultsOptions,
-  type SessionMainRoute,
-} from "@/lib/chat-llm-settings";
+import type { SessionMainRoute } from "@/lib/chat-llm-settings";
 import {
   hasExplicitSessionRoute,
   normalizeRouteFragment,
@@ -14,21 +9,15 @@ import {
   type PendingNewChatLlmSettingsSnapshot,
 } from "@/lib/new-chat-llm-settings-store";
 
-export type NewChatSendRouteSource = "pending" | "defaults";
+/**
+ * "pending": the user picked a model for this new chat; the conversation is created with that one route.
+ * "auto" (おまかせ): no pick; the conversation is created without a route and the agent's route answers.
+ */
+export type NewChatSendRoute =
+  | { route: SessionMainRoute; source: "pending" }
+  | { route: null; source: "auto" };
 
-export type NewChatSendRoute = {
-  route: SessionMainRoute;
-  source: NewChatSendRouteSource;
-};
-
-export type NewChatSendRouteErrorCode =
-  | "partial_pending"
-  | "defaults_http"
-  | "defaults_network"
-  | "defaults_timeout"
-  | "defaults_invalid"
-  | "defaults_aborted"
-  | "defaults_unresolved";
+export type NewChatSendRouteErrorCode = "partial_pending";
 
 export class NewChatSendRouteError extends Error {
   readonly code: NewChatSendRouteErrorCode;
@@ -51,56 +40,25 @@ function normalizeExplicitRoute(route: SessionMainRoute): SessionMainRoute {
     provider: normalized.provider,
     model: normalized.model,
     ...(normalized.effort ? { effort: normalized.effort } : {}),
+    ...(normalized.billing ? { billing: normalized.billing } : {}),
   };
-}
-
-function defaultsErrorCode(error: NewChatLlmDefaultsError): NewChatSendRouteErrorCode {
-  switch (error.code) {
-    case "http":
-      return "defaults_http";
-    case "network":
-      return "defaults_network";
-    case "timeout":
-      return "defaults_timeout";
-    case "invalid":
-      return "defaults_invalid";
-    case "aborted":
-      return "defaults_aborted";
-  }
-}
-
-function defaultsErrorMessage(error: NewChatLlmDefaultsError): string {
-  switch (error.code) {
-    case "http":
-      return "モデル設定の取得に失敗しました。設定を確認してから再試行してください。";
-    case "network":
-      return "モデル設定サーバーに接続できませんでした。接続を確認してから再試行してください。";
-    case "timeout":
-      return "モデル設定の取得がタイムアウトしました。接続を確認してから再試行してください。";
-    case "invalid":
-      return "モデル設定の応答が不正です。設定を確認してから再試行してください。";
-    case "aborted":
-      return "モデル設定の取得をキャンセルしました。";
-  }
 }
 
 /**
  * Resolve the route that a normal new-chat send may use.
  *
- * A complete pending route is the captured user intent. If no pending route
- * exists, only the server's canonical effective_main may authorize creation.
- * In particular, last_used_main is diagnostic preference data and cannot be
- * promoted when server resolution returned an empty effective route.
+ * A complete pending route is the captured user intent and is sent as the
+ * conversation's route. Without one the conversation is created without a
+ * route (おまかせ): the server answers with the agent's route and never stamps
+ * a default or a previously used model onto the conversation.
  */
-export async function resolveNewChatSendRoute(
+export function resolveNewChatSendRoute(
   userId?: string | null,
-  options?: FetchNewChatLlmDefaultsOptions,
   submittedPendingSnapshot?: PendingNewChatLlmSettingsSnapshot,
-): Promise<NewChatSendRoute> {
+): NewChatSendRoute {
   // A New Chat submit captures its owner-scoped route before ChatComposer
   // clears the draft. When provided, that snapshot is the send's route
-  // authority; rehydrating the mutable store here can replace a selected
-  // Grok/DOTS route with the server's inherited default during submit.
+  // authority; rehydrating the mutable store here would read the cleared draft.
   if (!submittedPendingSnapshot) {
     hydratePendingNewChatLlmSettings(userId);
   }
@@ -121,32 +79,5 @@ export async function resolveNewChatSendRoute(
     };
   }
 
-  let defaults;
-  try {
-    defaults = await fetchNewChatLlmDefaultsStrict(userId, options);
-  } catch (error) {
-    if (error instanceof NewChatLlmDefaultsError) {
-      throw new NewChatSendRouteError(
-        defaultsErrorCode(error),
-        defaultsErrorMessage(error),
-        error,
-      );
-    }
-    throw new NewChatSendRouteError(
-      "defaults_network",
-      "モデル設定を取得できませんでした。設定を確認してから再試行してください。",
-      error,
-    );
-  }
-
-  if (!hasExplicitSessionRoute(defaults.effective_main)) {
-    throw new NewChatSendRouteError(
-      "defaults_unresolved",
-      "サーバーで Provider / Model を確定できませんでした。設定を確認してから再試行してください。",
-    );
-  }
-  return {
-    route: normalizeExplicitRoute(defaults.effective_main),
-    source: "defaults",
-  };
+  return { route: null, source: "auto" };
 }

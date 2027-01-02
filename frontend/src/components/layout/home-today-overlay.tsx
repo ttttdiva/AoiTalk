@@ -31,7 +31,7 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import { NumberTicker } from "@/components/magicui/number-ticker";
 import { taskApi } from "@/lib/task-api";
-import { TaskProposalList } from "@/components/tasks/task-proposal-card";
+import { TaskProposalList, taskProposalListVisible } from "@/components/tasks/task-proposal-card";
 import { useTaskProposals } from "@/components/tasks/hooks/use-task-proposals";
 import {
   taskProposalChatPath,
@@ -423,6 +423,7 @@ export function HomeTodayOverlay() {
                 />
               </div>
 
+              {taskProposalListVisible(proposalState) ? (
               <section className="space-y-2">
                 <div className="flex items-center justify-between gap-2">
                   <h2 className="flex items-center gap-2 text-sm font-semibold">
@@ -459,6 +460,7 @@ export function HomeTodayOverlay() {
                   heading={null}
                 />
               </section>
+              ) : null}
 
               <section className="space-y-2">
                 <div className="flex items-center justify-between gap-2">

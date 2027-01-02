@@ -10,6 +10,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { AppSelect } from "@/components/ui/app-select";
 import { mediaGenerationApi } from "@/lib/media-operations-generation-api";
 import type { PersonaWorkspaceScope } from "@/lib/persona-workspace-model";
+import { describeSettingsSaveError } from "@/components/settings/settings-connection";
 import {
   confirmRegistrationScope,
   emptyRecipeDraft,
@@ -92,11 +93,7 @@ function RegistrationForm({
       }
     } catch (cause) {
       setStorageError(true);
-      setError(
-        cause instanceof Error
-          ? cause.message
-          : "保存中の登録内容を確認できません。",
-      );
+      setError(describeSettingsSaveError(cause, "保存中の登録内容を確認できません。"));
     }
     return () => {
       active.mounted = false;
@@ -120,7 +117,7 @@ function RegistrationForm({
     } catch (cause) {
       if (current())
         setError(
-          cause instanceof Error ? cause.message : "登録を確認できません。",
+          describeSettingsSaveError(cause, "登録を確認できません。"),
         );
     } finally {
       if (current()) {

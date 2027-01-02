@@ -13,6 +13,8 @@ deployments simply have no explicit user shares.
 
 from __future__ import annotations
 
+from .project_docs_labels import PROJECT_HUB_TITLES
+
 from collections.abc import Iterable
 from typing import Any
 from uuid import UUID
@@ -291,6 +293,7 @@ def docs_readable_node_predicate(
     library_owner_id: UUID | str | None = None,
     required: str = "read",
     shared_nodes: Any | None = None,
+    project_snapshot: Any | None = None,
 ) -> ColumnElement:
     """Return a SQLAlchemy visibility predicate for a Docs node expression.
 
@@ -303,6 +306,10 @@ def docs_readable_node_predicate(
     ``shared_nodes`` may be supplied when a statement needs to authorize more
     than one node expression (for example query field reference targets), so a
     single recursive CTE is reused instead of emitting duplicate CTE names.
+
+    The tree browser can pre-resolve the same Project and Space expressions
+    once inside its dedicated read-only, repeatable-read transaction. Reject
+    a snapshot outside the original transaction or for another actor.
     """
 
     actor = _uuid(user_id)
@@ -319,11 +326,15 @@ def docs_readable_node_predicate(
         DocsLibrary.id == docs_library_id,
         DocsLibrary.owner_user_id == actor,
     ).exists()
-    project_visible = _project_permission_predicate(
-        node_model.project_id,
-        user_id=actor,
-        required=required,
-    )
+    if project_snapshot is not None and not project_snapshot.valid_for(actor):
+        return false()
+
+    def project_grant(column, permission):
+        if project_snapshot is not None:
+            return project_snapshot.permits(column, permission)
+        return _project_permission_predicate(column, user_id=actor, required=permission)
+
+    project_visible = project_grant(node_model.project_id, required)
 
     if owner_match:
         # A known Personal owner needs no share graph at all.  Discard a
@@ -350,11 +361,7 @@ def docs_readable_node_predicate(
     # project information hub is navigation metadata: its read-only shell is
     # also exposed when at least one active direct project child is readable.
     child = aliased(KnowledgeNode)
-    child_project_visible = _project_permission_predicate(
-        child.project_id,
-        user_id=actor,
-        required="read",
-    )
+    child_project_visible = project_grant(child.project_id, "read")
     hub_visible = select(literal(1)).select_from(child).where(
         child.docs_library_id == docs_library_id,
         child.parent_id == node_model.id,
@@ -402,7 +409,7 @@ def docs_readable_node_predicate(
             canonical_hub.parent_id.is_(None),
             or_(canonical_hub.root_page_id.is_(None), canonical_hub.root_page_id == canonical_hub.id),
             canonical_hub.archived_at.is_(None),
-            _sql_stripped(canonical_hub.title) == "案件情報",
+            _sql_stripped(canonical_hub.title).in_(PROJECT_HUB_TITLES),
         ).correlate(node_model).exists(),
         canonical_tag,
     ).exists()
@@ -436,7 +443,11 @@ def docs_readable_node_predicate(
     # Match the point-read cleanup shortcuts before ordinary project ACLs.
     # A malformed project-bound hub is owner-only; an unbound hub must have
     # the canonical navigation shape even for its owner.
-    cleanup_space = _project_space_predicate(node_model.project_id, user_id=actor)
+    cleanup_space = (
+        project_snapshot.permits_space(node_model.project_id)
+        if project_snapshot is not None
+        else _project_space_predicate(node_model.project_id, user_id=actor)
+    )
     owner_identity = and_(identity_prefix, library_owner, cleanup_space)
     hub_nodes = and_(
         system_key == "project_information_root",
@@ -447,7 +458,7 @@ def docs_readable_node_predicate(
                 personal_library,
                 node_model.parent_id.is_(None),
                 or_(node_model.root_page_id.is_(None), node_model.root_page_id == node_model.id),
-                _sql_stripped(node_model.title) == "案件情報",
+                _sql_stripped(node_model.title).in_(PROJECT_HUB_TITLES),
                 or_(
                     library_owner,
                     and_(literal(required == "read"), or_(hub_visible, shared_visible)),
@@ -1174,7 +1185,7 @@ async def can_read_node(
             or getattr(hub, "parent_id", None) is not None
             or getattr(hub, "root_page_id", None) not in (None, hub.id)
             or getattr(hub, "archived_at", None) is not None
-            or str(getattr(hub, "title", "") or "").strip() != "案件情報"
+            or str(getattr(hub, "title", "") or "").strip() not in PROJECT_HUB_TITLES
         ):
             return False
         try:
@@ -1226,7 +1237,7 @@ async def can_read_node(
             getattr(library, "library_type", None) != "personal"
             or getattr(row, "parent_id", None) is not None
             or getattr(row, "root_page_id", None) not in (None, row.id)
-            or str(getattr(row, "title", "") or "").strip() != "案件情報"
+            or str(getattr(row, "title", "") or "").strip() not in PROJECT_HUB_TITLES
         ):
             return False
         if required_permission == "write":
@@ -1439,7 +1450,7 @@ async def accessible_node_ids(
                         identity_hub.root_page_id.is_(None),
                         identity_hub.root_page_id == identity_hub.id,
                     ),
-                    identity_hub.title == "案件情報",
+                    identity_hub.title.in_(PROJECT_HUB_TITLES),
                     identity_hub.archived_at.is_(None),
                     KnowledgeSupertag.docs_library_id == docs_library_id,
                     KnowledgeSupertag.system_key == "project_info",
@@ -1478,7 +1489,7 @@ async def accessible_node_ids(
                 getattr(row, "project_id", None) is None
                 and getattr(row, "parent_id", None) is None
                 and getattr(row, "root_page_id", None) in (None, row.id)
-                and str(getattr(row, "title", "") or "").strip() == "案件情報"
+                and str(getattr(row, "title", "") or "").strip() in PROJECT_HUB_TITLES
                 and any(
                     child.parent_id == row.id
                     and child.project_id is not None

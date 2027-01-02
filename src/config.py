@@ -10,7 +10,12 @@ from urllib.parse import urlsplit
 import yaml
 from dotenv import load_dotenv
 import logging
+from src.runtime_paths import HOME_ROOT, SOURCE_ROOT
 from .config_validator import ConfigValidator
+from .llm.provider_extensions import (
+    CONFIG_KEY_PREFIXES as _EXTENSION_KEY_PREFIXES,
+    ENV_MAPPINGS as _EXTENSION_ENV_MAPPINGS,
+)
 from .config_defaults import load_default_config
 from .features import Features
 from .app_config_store import (
@@ -21,7 +26,12 @@ from .app_config_store import (
 )
 from .security.field_crypto import redact_secret_value
 from .security.secret_env import load_secret_environment
+# edition:personal begin voice
 from .tts.irodori_config import normalize_irodori_settings
+# edition:personal end voice
+# edition:personal begin voice
+from .tts.drama3_config import normalize_drama3_settings
+# edition:personal end voice
 from .config_errors import (
     CharacterLookupError,
     CharacterNotFoundError,
@@ -135,6 +145,7 @@ DEFAULT_MOBILE_UI_CONFIG: Dict[str, Any] = {
             'accent': 'violet',
             'category': 'メモ'
         },
+        # edition:personal begin character
         {
             'id': 'character_suggest',
             'label': 'キャラ提案',
@@ -145,6 +156,7 @@ DEFAULT_MOBILE_UI_CONFIG: Dict[str, Any] = {
             'accent': 'cyan',
             'category': 'キャラクター'
         },
+        # edition:personal end character
         {
             'id': 'clear_chat',
             'label': '履歴クリア',
@@ -160,11 +172,23 @@ DEFAULT_MOBILE_UI_CONFIG: Dict[str, Any] = {
 }
 
 
+def _is_private_key(key: str) -> bool:
+    """Keys whose values and save errors must never reach the log as they are."""
+    # edition:personal begin personal-ai
+    if key == "remote_targets.muse" or key.startswith("remote_targets.muse."):
+        return True
+    # edition:personal end personal-ai
+    return False
+
+
 class Config:
     """Configuration manager for the Voice Assistant"""
     
     # 環境変数マッピング
     ENV_MAPPINGS = {
+        # edition:personal begin personal-ai
+        'gpt_dots_slack_user_token': 'GPT_DOTS_SLACK_USER_TOKEN',
+        # edition:personal end personal-ai
         'openai_api_key': 'OPENAI_API_KEY',
         'openrouter_api_key': 'OPENROUTER_API_KEY',
         'openrouter_base_url': 'OPENROUTER_BASE_URL',
@@ -175,8 +199,19 @@ class Config:
         'deepseek_api_key': 'DEEPSEEK_API_KEY',
         'deepseek_base_url': 'DEEPSEEK_BASE_URL',
         'deepinfra_api_key': 'DEEPINFRA_TOKEN',
+        # edition:personal begin free-team
+        'hiapi_api_key': 'HIAPI_API_KEY',
+        # edition:personal end free-team
+        'opencode_go_api_key': 'OPENCODE_API_KEY',
+        'mistral_api_key': 'MISTRAL_API_KEY',
+        # edition:personal begin free-team
+        **_EXTENSION_ENV_MAPPINGS,
+        'hiapi_base_url': 'HIAPI_BASE_URL',
+        # edition:personal end free-team
         'deepinfra_base_url': 'DEEPINFRA_BASE_URL',
+        # edition:personal begin voice
         'discord_bot_token': 'DISCORD_BOT_TOKEN',
+        # edition:personal end voice
         'gemini_api_key': 'GEMINI_API_KEY',
         'ollama_api_key': 'OLLAMA_API_KEY',
         'ollama_base_url': 'OLLAMA_BASE_URL',
@@ -184,18 +219,36 @@ class Config:
         'openai_compatible_local_api_key': 'OPENAI_COMPATIBLE_LOCAL_API_KEY',
         'openai_compatible_local_base_url': 'OPENAI_COMPATIBLE_LOCAL_BASE_URL',
         'openai_compatible_local_model': 'OPENAI_COMPATIBLE_LOCAL_MODEL',
+        # edition:personal begin voice
         'nijivoice_api_key': 'NIJIVOICE_API_KEY',
+        # edition:personal end voice
         'openweather_api_key': 'OPENWEATHER_API_KEY',
+        # edition:personal begin voice
         'voicevox_engine_path': 'VOICEVOX_ENGINE_PATH',
         'voiceroid_engine_path': 'VOICEROID_ENGINE_PATH',
+        # edition:personal end voice
         'coeiroink_engine_path': 'COEIROINK_ENGINE_PATH',
+        # edition:personal begin voice
         'aivoice_engine_path': 'AIVOICE_ENGINE_PATH',
         'cevio_engine_path': 'CEVIO_ENGINE_PATH',
         'aivisspeech_engine_path': 'AIVISSPEECH_ENGINE_PATH',
+        # edition:personal end voice
     }
     
     # TTSエンジン設定
-    TTS_ENGINES = ['voicevox', 'voiceroid', 'cevio', 'aivoice', 'aivisspeech', 'irodori_tts', 'miotts', 'gemini_tts']
+    TTS_ENGINES = [
+        # edition:personal begin voice
+        'voicevox',
+        'voiceroid',
+        'cevio',
+        'aivoice',
+        'aivisspeech',
+        'irodori_tts',
+        'miotts',
+        # edition:personal end voice
+        'gemini_tts',
+        'drama3_tts',
+    ]
     
     # グローバル必須環境変数は持たない。
     # LLM APIキーは llm_provider ごとに validate_config() で確認する。
@@ -207,21 +260,7 @@ class Config:
         Args:
             config_path: Path to config.yaml file. If None, uses default location.
         """
-        source_root = Path(__file__).parent.parent
-        from src.runtime_release_contract import is_runtime_release_active
-
-        runtime_config_root = (
-            os.getenv("AOITALK_RUNTIME_CONFIG_ROOT", "").strip()
-            if is_runtime_release_active(source_root)
-            else ""
-        )
-        self.root_dir = Path(runtime_config_root).expanduser() if runtime_config_root else source_root
-        if runtime_config_root and not self.root_dir.is_absolute():
-            raise ValueError("AOITALK_RUNTIME_CONFIG_ROOT must be absolute")
-        if runtime_config_root:
-            self.root_dir = self.root_dir.resolve(strict=True)
-            if not self.root_dir.is_dir():
-                raise NotADirectoryError("AOITALK_RUNTIME_CONFIG_ROOT is not a directory")
+        self.root_dir = HOME_ROOT
         if config_path:
             self.config_path = Path(config_path)
         else:
@@ -251,15 +290,9 @@ class Config:
         preexisting_profile = str(os.getenv("AOITALK_PROFILE") or "").strip().lower()
         preexisting_environment = str(os.getenv("AIVTUBER_ENV") or "").strip().lower()
         launch_enterprise = "enterprise" in {preexisting_profile, preexisting_environment}
-        protected_release_environment = {}
-        if is_runtime_release_active(source_root):
+        launch_paths = {}
+        if SOURCE_ROOT != HOME_ROOT:
             protected_names = (
-                "AOITALK_RUNTIME_RELEASE_ACTIVE",
-                "AOITALK_RUNTIME_RELEASE_ROOT",
-                "AOITALK_RUNTIME_CONFIG_ROOT",
-                "AOITALK_RUNTIME_CACHE_ROOT",
-                "AOITALK_RUNTIME_TRANSFER_LOCK_ROOT",
-                "AOITALK_RUNTIME_LOG_ROOT",
                 "GATEWAY_ROOT",
                 "GATEWAY_AOITALK_ROOT",
                 "GATEWAY_AOITALK_WORKING_DIRECTORY",
@@ -269,19 +302,21 @@ class Config:
                 "AOITALK_GENERATED_MEDIA_DIR",
                 "AOITALK_OPERATIONS_ARTIFACT_ROOT",
                 "AOITALK_PROJECT_ROOT",
+                # edition:personal begin voice
                 "AOITALK_MIOTTS_REFS_DIR",
                 "AOITALK_MIOTTS_PRESETS_DIR",
                 "AOITALK_IRODORI_REFS_DIR",
+                # edition:personal end voice
                 "AOITALK_GPU_TRIAL_STATE_PATH",
                 "AOITALK_PET_DATA_DIR",
                 "AOITALK_LOCAL_LLM_RUNTIME_ROOT",
                 "LLAMA_CPP_MODEL_ROOT",
             )
-            protected_release_environment = {
+            launch_paths = {
                 name: os.environ[name] for name in protected_names if name in os.environ
             }
         load_dotenv(self.root_dir / ".env", override=True)
-        os.environ.update(protected_release_environment)
+        os.environ.update(launch_paths)
         for key, value in preexisting_hf_cache_env.items():
             os.environ[key] = value
         # dotenv must not override a deployment secret file.  Re-read after
@@ -370,11 +405,18 @@ class Config:
         # 環境変数をマージ
         self._merge_env_variables(config)
         
+        # Apply an explicit local Go setup only after the application DB is ready.
+        if os.getenv('OPENCODE_GO_AUTO_SETUP', '').lower() in {'1', 'true', 'yes'}:
+            from .llm.opencode_go import apply_pending_setup
+            config = apply_pending_setup(config)
+
+        # edition:personal begin voice
         # TTS設定を初期化
         self._initialize_tts_settings(config)
         
         # 特殊な環境変数設定
         self._set_special_env_settings(config)
+        # edition:personal end voice
 
         # モバイルUI設定を読み込み
         self._load_mobile_ui_settings(config)
@@ -424,12 +466,24 @@ class Config:
         for config_key, env_var in self.ENV_MAPPINGS.items():
             value = os.getenv(env_var, '')
             # Web設定へ保存した接続情報は、空の.env項目で消さない。
-            if config_key.startswith(('kimi_', 'deepseek_', 'deepinfra_')) and not value:
+            if config_key.startswith((
+                'kimi_',
+                'deepseek_',
+                'deepinfra_',
+                # edition:personal begin free-team
+                'hiapi_',
+                # edition:personal end free-team
+                'opencode_go_',
+                # edition:personal begin free-team
+                *_EXTENSION_KEY_PREFIXES,
+                # edition:personal end free-team
+            )) and not value:
                 continue
             if value and config_key.endswith('_path'):
                 value = self._expand_path_vars(value)
             config[config_key] = value
     
+    # edition:personal begin voice
     def _initialize_tts_settings(self, config: Dict[str, Any]) -> None:
         """TTS設定を初期化"""
         if 'tts_settings' not in config:
@@ -444,6 +498,7 @@ class Config:
             self._set_fallback_paths(config, engine)
 
         normalize_irodori_settings(config['tts_settings']['irodori_tts'])
+        normalize_drama3_settings(config['tts_settings']['drama3_tts'])
     
     def _set_fallback_paths(self, config: Dict[str, Any], engine: str) -> None:
         """TTSエンジンのフォールバックパスを設定"""
@@ -513,6 +568,7 @@ class Config:
                 config['tts_settings']['azure'] = {}
             config['tts_settings']['azure']['region'] = azure_region
 
+    # edition:personal end voice
     def _load_mobile_ui_settings(self, config: Dict[str, Any]) -> None:
         """モバイルUI設定を読み込む"""
         mobile_config = copy.deepcopy(DEFAULT_MOBILE_UI_CONFIG)
@@ -559,8 +615,7 @@ class Config:
         if not self.get('llm_model'):
             issues['errors'].append('llm_modelが設定されていません')
             
-        if not self.get('default_character'):
-            issues['errors'].append('default_characterが設定されていません')
+        # default_character は省略可能（担当を選ばないエージェントモードが既定）。
             
         # API キーの確認
         provider = str(self.config.get('llm_provider', '')).lower()
@@ -634,20 +689,7 @@ class Config:
                 return False
             # DBが正本なので、永続化に成功してからメモリ上の値を更新する。
             # 先にsetするとDB障害時だけプロセス内と次回起動の値が乖離する。
-            if key == "agent_team" or key.startswith("agent_team."):
-                # Agent Team schema-v3 is a single canonical envelope.  A
-                # dotted legacy write (for example ``agent_team.members``)
-                # is accepted only as migration input by the store; copying
-                # that value back into the live Config would reintroduce v2
-                # keys after a successful save.  Read the persisted envelope
-                # and replace only this managed branch in memory.
-                persisted = load_app_config_sync()
-                self.config["agent_team"] = copy.deepcopy(
-                    persisted.get("agent_team", {})
-                    if isinstance(persisted, dict)
-                    else {}
-                )
-            elif key == "memory" or (
+            if key == "memory" or (
                 len(key.split(".")) > 1
                 and key.split(".")[0] == "memory"
                 and key.split(".")[1] in OBSOLETE_MEMORY_CONFIG_KEYS
@@ -665,14 +707,13 @@ class Config:
                 self.set(key, value)
             log_value = (
                 "[REDACTED]"
-                if key == "remote_targets.muse"
-                or key.startswith("remote_targets.muse.")
+                if _is_private_key(key)
                 else redact_secret_value(key, value)
             )
             logger.info("Config saved: %s = %s", key, log_value)
             return True
         except Exception as e:
-            if key == "remote_targets.muse" or key.startswith("remote_targets.muse."):
+            if _is_private_key(key):
                 logger.error(
                     "Failed to save config: key=%s exception_type=%s",
                     key,
@@ -718,41 +759,24 @@ class Config:
         request_id: object | None = None,
         trace_id: object | None = None,
     ) -> Optional[Dict[str, Any]]:
-        """DBからキャラクターを取得し、YAML互換形式に変換する。
+        """会話の担当の記録を取得し、YAML互換形式に変換する。
 
-        ``None`` は有効なキャラクター行が存在しない場合だけ返す。
+        ``None`` は有効な記録が存在しない場合だけ返す。
         PostgreSQL/SQLAlchemy/asyncpg の障害を ``None`` へ変換すると、
         呼び出し元が「設定なし」と誤認してしまうため、秘密値を含まない
         ``CharacterLookupError`` として分類・再送出する。
         """
-        # Keep the service's domain exception identity when available.  The
-        # sentinel avoids an unbound-local failure if importing the service
-        # itself fails during database bootstrap.
-        service_not_found_error_type = None
         try:
-            from .services.character_service import (
-                CharacterNotFoundError as _service_not_found_error_type,
-                _run_sync,
-                get_character_for_prompt,
-            )
+            from .persona_slot import current as current_persona
 
-            service_not_found_error_type = _service_not_found_error_type
-
-            char = _run_sync(get_character_for_prompt(character_name))
+            char = current_persona().fetch_record(character_name)
             if char is None:
                 return None
             return self._db_char_to_yaml_format(char)
         except Exception as exc:
-            # ``get_character_for_prompt`` currently returns None for a miss,
-            # but retain compatibility with older service implementations that
-            # raised their domain 404 exception instead.
-            if (
-                isinstance(exc, CharacterNotFoundError)
-                or (
-                    service_not_found_error_type is not None
-                    and isinstance(exc, service_not_found_error_type)
-                )
-            ):
+            # The lookup returns None for a miss, but retain compatibility with
+            # implementations that raise a domain 404 exception instead.
+            if isinstance(exc, CharacterNotFoundError):
                 return None
             # Some older character-service releases exposed a generic domain
             # exception with a 404 status.  Restrict this compatibility path
@@ -812,16 +836,23 @@ class Config:
     def get_available_character_options(self) -> list[dict[str, str]]:
         """Get stable character identities and display names from DB."""
         try:
-            from .services.character_service import list_characters, _run_sync
-            db_chars = _run_sync(list_characters(enabled_only=True))
+            from .persona_slot import current as current_persona
+
+            db_chars = current_persona().list_records()
             # An initialized database with no enabled rows is a legitimate
             # empty-catalog state.  Keep the legacy default-character fallback
             # only for that explicit result; connection/auth/schema failures
             # are handled below and must not become a plausible default list.
             if not db_chars:
                 return self._default_character_options()
+            # character_type lets chat clients separate assistant (agent) choices
+            # from the others; a missing type is the column default.
             options = [
-                {"slug": str(c["slug"]), "name": str(c["name"])}
+                {
+                    "slug": str(c["slug"]),
+                    "name": str(c["name"]),
+                    "character_type": str(c.get("character_type") or "assistant"),
+                }
                 for c in db_chars
                 if c.get("slug") and c.get("name")
             ]
@@ -881,11 +912,8 @@ class Config:
         
     @property
     def default_character(self) -> str:
-        """Get default character name"""
-        character = self.get('default_character')
-        if character is None:
-            raise ValueError("default_character must be specified in app configuration")
-        return character
+        """Get default character name (empty string when character-free agent mode is default)."""
+        return str(self.get('default_character') or '').strip()
         
     @property
     def device_index(self) -> int:
@@ -895,6 +923,7 @@ class Config:
             raise ValueError("device_index must be specified in app configuration")
         return device
         
+    # edition:personal begin voice
     @property
     def voicevox_path(self) -> str:
         """Get VOICEVOX engine path with proper fallback logic"""
@@ -931,6 +960,7 @@ class Config:
             default_path = "$HOME/voicevox_core/linux-nvidia/run"
             
         return self._expand_path_vars(default_path)
+    # edition:personal end voice
         
     def get_tts_settings(self) -> dict:
         """Get TTS settings"""

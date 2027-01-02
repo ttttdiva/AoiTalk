@@ -165,6 +165,94 @@ function NotificationEvidenceDetails({
   );
 }
 
+function NotificationRow({
+  notification: n,
+  typeLabel,
+  titleText,
+  disabled,
+  onOpen,
+}: {
+  notification: InAppNotification;
+  typeLabel: string;
+  titleText: string;
+  disabled: boolean;
+  onOpen: () => void;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const [overflowing, setOverflowing] = useState(false);
+  const messageRef = useRef<HTMLParagraphElement>(null);
+  const message = n.message ?? "";
+
+  // The body shows a few lines; the full text is offered only when those lines
+  // cut it off.  While expanded nothing is clamped, so there is nothing to
+  // measure and the toggle stays for collapsing again.
+  useEffect(() => {
+    const element = messageRef.current;
+    if (!element || expanded || typeof ResizeObserver === "undefined") return;
+    const measure = () =>
+      setOverflowing(element.scrollHeight - element.clientHeight > 1);
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [expanded, message]);
+
+  return (
+    <div
+      className={`border-b border-border/50 transition-colors hover:bg-accent/50 ${
+        n.is_read ? "opacity-60" : ""
+      }`}
+    >
+      <button
+        type="button"
+        onClick={onOpen}
+        disabled={disabled}
+        className="w-full px-3 py-2 text-left"
+      >
+        <div className="flex items-start gap-2">
+          {!n.is_read && (
+            <span className="mt-1.5 inline-block size-2 shrink-0 rounded-full bg-blue-500" />
+          )}
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-1.5">
+              <span className="text-[10px] font-medium text-muted-foreground">
+                {typeLabel}
+              </span>
+            </div>
+            <p className="truncate text-sm font-medium">{titleText}</p>
+            {message && (
+              <p
+                ref={messageRef}
+                data-testid="notification-message"
+                className={`whitespace-pre-line break-words text-xs text-muted-foreground ${
+                  expanded ? "" : "line-clamp-3"
+                }`}
+              >
+                {message}
+              </p>
+            )}
+            <span className="text-[10px] text-muted-foreground">
+              {formatRelativeTime(n.created_at)}
+            </span>
+          </div>
+        </div>
+      </button>
+      {message && (overflowing || expanded) && (
+        <div className="-mt-1 px-3 pb-1.5 text-right">
+          <button
+            type="button"
+            aria-expanded={expanded}
+            onClick={() => setExpanded((value) => !value)}
+            className="rounded px-1 text-[10px] text-primary hover:underline"
+          >
+            {expanded ? "折りたたむ" : "全文を表示"}
+          </button>
+        </div>
+      )}
+      <NotificationEvidenceDetails notification={n} />
+    </div>
+  );
+}
+
 async function getNotificationServiceWorkerRegistration() {
   if (typeof navigator === "undefined" || !("serviceWorker" in navigator)) {
     return null;
@@ -194,7 +282,7 @@ type NotificationPanelProps = {
   presentation?: "sidebar" | "popover";
   /** Optional trigger styling for hosts outside the Global Rail. */
   triggerClassName?: string;
-  /** Close the workspace navigation before displaying the popover. */
+  /** Notified when the panel opens or closes. Opening the panel must not change the workspace navigation / sidebar open state. */
   onOpenChange?: (open: boolean) => void;
 };
 
@@ -424,8 +512,14 @@ export function NotificationPanel({
         return "ナレッジ確認";
       case "knowledge_capture_draft":
         return "ナレッジ候補";
+      case "system_alert":
+        return "システム異常";
+      case "conversation_message":
+        return "会話";
+      case "docs_mention":
+        return "Docsメンション";
       default:
-        return type;
+        return "通知";
     }
   }, []);
 
@@ -917,9 +1011,19 @@ export function NotificationPanel({
       return;
     }
 
+    // The worker only displays notifications and receives Web Push, both of
+    // which require a granted permission.  Registering it unconditionally made
+    // every page load fetch the script and log a browser console error
+    // ("An unknown error occurred when fetching the script") whenever that
+    // fetch failed, for users who never enabled notifications.  Registration
+    // after the permission prompt is done by requestOsNotificationPermission().
+    if (window.Notification.permission !== "granted") {
+      return;
+    }
+
     void (async () => {
       const registration = await getNotificationServiceWorkerRegistration();
-      if (registration && window.Notification.permission === "granted") {
+      if (registration) {
         await ensureWebPushSubscription(registration);
       }
     })();
@@ -1031,47 +1135,19 @@ export function NotificationPanel({
       )}
       <div className="max-h-[min(24rem,60vh)] overflow-y-auto">
         {notifications.map((n) => (
-          <div
+          <NotificationRow
             key={n.id}
-            className={`border-b border-border/50 transition-colors hover:bg-accent/50 ${
-              n.is_read ? "opacity-60" : ""
-            }`}
-          >
-            <button
-              type="button"
-              onClick={() => void handleNotificationClick(n)}
-              disabled={
-                knowledgeCaptureLoadingId !== null &&
-                isKnowledgeCaptureNotificationType(n)
-              }
-              className="w-full px-3 py-2 text-left"
-            >
-              <div className="flex items-start gap-2">
-                {!n.is_read && (
-                  <span className="mt-1.5 inline-block size-2 shrink-0 rounded-full bg-blue-500" />
-                )}
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-1.5">
-                    <span className="text-[10px] font-medium text-muted-foreground uppercase">
-                      {notificationTypeLabel(n.type || n.notification_type || "notification")}
-                    </span>
-                  </div>
-                  <p className="truncate text-sm font-medium">
-                    {knowledgeCaptureLoadingId === n.id ? "読み込み中…" : n.title}
-                  </p>
-                  {n.message && (
-                    <p className="truncate text-xs text-muted-foreground">
-                      {n.message}
-                    </p>
-                  )}
-                  <span className="text-[10px] text-muted-foreground">
-                    {formatRelativeTime(n.created_at)}
-                  </span>
-                </div>
-              </div>
-            </button>
-            <NotificationEvidenceDetails notification={n} />
-          </div>
+            notification={n}
+            typeLabel={notificationTypeLabel(
+              n.type || n.notification_type || "notification",
+            )}
+            titleText={knowledgeCaptureLoadingId === n.id ? "読み込み中…" : n.title}
+            disabled={
+              knowledgeCaptureLoadingId !== null &&
+              isKnowledgeCaptureNotificationType(n)
+            }
+            onOpen={() => void handleNotificationClick(n)}
+          />
         ))}
       </div>
     </>

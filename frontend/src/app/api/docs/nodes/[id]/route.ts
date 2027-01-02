@@ -208,7 +208,7 @@ export async function PATCH(
   const systemKey = String(access.node.systemKey ?? "").trim();
   if (systemKey === "project_information_root") {
     return NextResponse.json(
-      { detail: "案件情報hubは通常のDocs PATCHでは変更できません" },
+      { detail: "プロジェクトルートは通常のDocs PATCHでは変更できません" },
       { status: 409 },
     );
   }
@@ -416,7 +416,7 @@ export async function PATCH(
   if ("parent_id" in body) {
     if (String(access.node.systemKey ?? "").trim() === "project_information_root") {
       return NextResponse.json(
-        { detail: "案件情報hubは通常のDocs PATCHでは移動できません" },
+        { detail: "プロジェクトルートは通常のDocs PATCHでは移動できません" },
         { status: 409 },
       );
     }
@@ -475,7 +475,7 @@ export async function PATCH(
         return NextResponse.json({ detail: "アーカイブ済みnodeの下には移動できません" }, { status: 409 });
       }
       if (String(parent.systemKey ?? "").trim() === "project_information_root") {
-        return NextResponse.json({ detail: "案件情報hub直下への通常のDocs PATCH移動はできません" }, { status: 409 });
+        return NextResponse.json({ detail: "プロジェクトルート直下への通常のDocs PATCH移動はできません" }, { status: 409 });
       }
       // Shared write access is subtree-scoped. Moving a node under an
       // unrelated parent must not become a cross-subtree privilege escalation.
@@ -930,7 +930,7 @@ export async function PATCH(
             "完了/削除済みProjectのcanonical情報rootは通常のDocs PATCHで変更できません",
           );
         }
-        if (lockedPointer) updates.title = lockedPointer.name.trim() || "案件情報";
+        if (lockedPointer) updates.title = lockedPointer.name.trim() || "プロジェクト";
       }
       if ("parent_id" in body && typeof tx.select === "function") {
         // Recompute the structural closure inside the transaction instead of
@@ -1002,7 +1002,7 @@ export async function PATCH(
             throw new DocsNodeInvariantError("アーカイブ済みnodeの下には移動できません");
           }
           if (String(lockedParent.systemKey ?? "").trim() === "project_information_root") {
-            throw new DocsNodeInvariantError("案件情報hub直下への通常のDocs PATCH移動はできません");
+            throw new DocsNodeInvariantError("プロジェクトルート直下への通常のDocs PATCH移動はできません");
           }
           if (lockedParent.projectId !== access.node.projectId) {
             throw new DocsNodeInvariantError("親nodeと異なるProjectには移動できません");
@@ -1040,7 +1040,7 @@ export async function PATCH(
           if (!lockedProject || lockedProject.deletedAt || lockedProject.isCompleted) {
             throw new DocsNodeInvariantError("Project canonical identityが変更されたためDocs更新を中止しました");
           }
-          updates.title = lockedProject.name.trim() || "案件情報";
+          updates.title = lockedProject.name.trim() || "プロジェクト";
         }
       }
       // A pure restore is lifecycle metadata, not a content edit.  Route it

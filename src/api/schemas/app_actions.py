@@ -228,7 +228,7 @@ class AppRunLogsResponse(_WireModel):
         next_cursor: int = Field(default=0, ge=0)
         latest_cursor: int = Field(default=0, ge=0)
         eof: bool | None = None
-        entries: list[LogEntry] = Field(default_factory=list)
+        entries: list[LogEntry] = Field(default_factory=list)  # noqa: F821 - resolved by pydantic from the enclosing class namespace
         # ``data`` is retained for the local server supervisor, which reads
         # byte-offset logs; entries remain the canonical typed projection.
         data: str | None = None

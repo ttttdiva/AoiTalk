@@ -1,5 +1,5 @@
 import type { components } from "./api-types.gen";
-import { employeeRequest } from "./agent-employees-api";
+import { agentRequest } from "./agents-api";
 import type { PlatformAccount } from "./media-operations-setup-api";
 
 type S = components["schemas"];
@@ -76,7 +76,7 @@ export const bridgeConnectionApi = {
       || account.owner_user_id !== input.owner_user_id || account.project_id !== input.project_id || account.persona_id !== input.persona_id
       || account.current_revision.id !== input.expected_account_revision_id || account.current_revision.content_hash !== input.expected_account_revision_hash
       || !hash(input.expected_account_revision_hash) || !bridgeConnectionLabelsValid(account.platform, input.browser_context_label, input.google_account_label)) throw new Error("本人の人格・既存枠・接続先・PC・タブとprofileの識別ラベルを明示選択してください。");
-    const value = await employeeRequest<BridgeConnectionPreview>(`${base}/${encodeURIComponent(account.id)}/bridge-connection/preview`, "POST", { ...input, account_ref: canonicalRef(account.platform, input.account_ref), browser_context_label: input.browser_context_label.trim(), google_account_label: typeof input.google_account_label === "string" ? input.google_account_label.trim() : null });
+    const value = await agentRequest<BridgeConnectionPreview>(`${base}/${encodeURIComponent(account.id)}/bridge-connection/preview`, "POST", { ...input, account_ref: canonicalRef(account.platform, input.account_ref), browser_context_label: input.browser_context_label.trim(), google_account_label: typeof input.google_account_label === "string" ? input.google_account_label.trim() : null });
     if (!bridgeConnectionPreviewMatches(value, account, input)) throw new Error("接続previewの人格・既存枠・接続先・PC・タブ・版を照合できません。入力を確認して再照合してください。");
     return value;
   },
@@ -86,7 +86,7 @@ export const bridgeConnectionApi = {
       account_ref: preview.account_ref, device_id: preview.device_id, tab_id: preview.tab_id, browser_context_label: preview.browser_context_label, google_account_label: preview.google_account_label };
     if (!bridgeConnectionPreviewMatches(preview, account, input) || !idempotencyKey) throw new Error("接続previewが失効または変更されています。現在の接続先を確認してください。");
     const body: S["MediaBridgeConnectionSaveRequest"] = { preview_token: preview.preview_token, confirmed: true, idempotency_key: idempotencyKey };
-    const value = await employeeRequest<BridgeConnectionSave>(`${base}/${encodeURIComponent(account.id)}/bridge-connection`, "POST", body);
+    const value = await agentRequest<BridgeConnectionSave>(`${base}/${encodeURIComponent(account.id)}/bridge-connection`, "POST", body);
     if (!bridgeConnectionSaveMatches(value, account, preview)) throw new Error("接続の保存結果を照合できません。workspaceを更新して現在の接続先を確認してください。");
     return value;
   },

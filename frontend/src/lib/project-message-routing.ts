@@ -50,11 +50,19 @@ function containsExplicitName(content: string, name: string): boolean {
   ).test(content);
 }
 
+function stripLocalPaths(content: string): string {
+  return content
+    .replace(/(?:[a-z]:[\\/]|\\\\)[^\s、。，．]*/gi, " ")
+    .replace(/(^|[\s"'`「『(（])\/[^\s、。，．]+/g, "$1 ");
+}
+
 export function resolveProjectIdFromMessage(
   content: string,
   projects: MessageRoutableProject[],
 ): string | null {
-  const normalizedContent = normalize(content);
+  const normalizedContent = stripLocalPaths(normalize(content))
+    .replace(/\s+/g, " ")
+    .trim();
   if (!normalizedContent) return null;
 
   const matches = projects.filter((project) => {

@@ -11,21 +11,16 @@ from uuid import UUID
 
 import yaml
 
-from src.runtime_release_contract import config_path as runtime_config_path
+from src.runtime_paths import HOME_ROOT
 
 from .models import SkillDefinition, SkillTriggerMode
 from .registry import get_skill_registry, register_skill
 from ..services.project_workspace_cleanup import get_project_workspace_path
-from ..services.skill_target_io import (
-    SkillTargetTransitionPending,
-    delete_skill_text,
-    publish_skill_text,
-    read_stable_skill_text,
-)
+from ..services.skill_target_io import delete_skill_text, publish_skill_text, read_target_text
 
 logger = logging.getLogger(__name__)
 
-SKILLS_DIR = runtime_config_path("config/skills", Path(__file__).resolve().parents[2])
+SKILLS_DIR = HOME_ROOT / "config/skills"
 
 # Keep the process-local global registry in sync when a canonical YAML is
 # deleted at runtime.  Without this ledger, a previously loaded
@@ -37,7 +32,7 @@ def parse_skill_yaml_text(
     text: str,
     path: Path,
 ) -> Optional[SkillDefinition]:
-    """Parse one already-stabilized YAML Skill without rereading the target."""
+    """Parse one YAML Skill from text that was already read."""
     try:
         data = yaml.safe_load(text) or {}
 
@@ -67,9 +62,7 @@ def parse_skill_yaml_text(
 def load_skill_from_yaml(path: Path) -> Optional[SkillDefinition]:
     """YAMLファイルからスキルを1つ読み込む"""
     try:
-        text = read_stable_skill_text(path)
-    except SkillTargetTransitionPending:
-        raise
+        text = read_target_text(path)
     except Exception as exc:
         logger.error("[SkillLoader] %s の読み込みに失敗: %s", path, exc)
         return None
@@ -111,19 +104,7 @@ def load_all_skills(skills_dir: Optional[Path] = None) -> List[SkillDefinition]:
     except (OSError, RuntimeError):
         logger.debug("Skill registry stale-source cleanup skipped", exc_info=True)
     for yaml_file in yaml_files:
-        try:
-            skill = load_skill_from_yaml(yaml_file)
-        except SkillTargetTransitionPending:
-            logger.warning(
-                "[SkillLoader] 未完了 transition 中の Skill を fail-closed で除外: %s",
-                yaml_file,
-            )
-            # A previous successful load may still be live in the global
-            # registry.  Pending/invalid journal state must revoke that stale
-            # executable entry as well as skipping the current file.
-            registry.unregister(yaml_file.stem)
-            _LOADED_GLOBAL_SKILL_NAMES.discard(yaml_file.stem)
-            continue
+        skill = load_skill_from_yaml(yaml_file)
         if skill:
             register_skill(skill)
             _LOADED_GLOBAL_SKILL_NAMES.add(skill.name)
@@ -141,9 +122,7 @@ def load_all_skills(skills_dir: Optional[Path] = None) -> List[SkillDefinition]:
 def load_skill_from_markdown(path: Path) -> Optional[SkillDefinition]:
     """Load a workspace ``SKILL.md`` with YAML frontmatter."""
     try:
-        content = read_stable_skill_text(path)
-    except SkillTargetTransitionPending:
-        raise
+        content = read_target_text(path)
     except Exception as exc:
         logger.warning(
             "[SkillLoader] 壊れた SKILL.md をスキップ: %s: %s",
@@ -188,6 +167,14 @@ def load_skill_from_markdown(path: Path) -> Optional[SkillDefinition]:
         return None
 
 
+def reload_skill(skill: SkillDefinition) -> Optional[SkillDefinition]:
+    """使う直前にファイルから読み直す。読めなければ None（登録済みの古い内容は使わない）。"""
+    if not skill.source_path:
+        return None
+    path = Path(skill.source_path)
+    return load_skill_from_markdown(path) if path.name == "SKILL.md" else load_skill_from_yaml(path)
+
+
 def load_project_skills(project_id: str, *, workspace_root: str | Path | None = None) -> List[SkillDefinition]:
     workspace = get_project_workspace_path(UUID(str(project_id)), workspace_root=workspace_root)
     skills_root = workspace / ".agents" / "skills"
@@ -198,18 +185,33 @@ def load_project_skills(project_id: str, *, workspace_root: str | Path | None = 
         except ValueError:
             logger.warning("workspace 外を指す SKILL.md を拒否: %s", path)
             continue
-        try:
-            skill = load_skill_from_markdown(path)
-        except SkillTargetTransitionPending:
-            logger.warning(
-                "[SkillLoader] 未完了 transition 中の Project Skill を "
-                "fail-closed で除外: %s",
-                path,
-            )
-            continue
+        skill = load_skill_from_markdown(path)
         if skill:
             skills.append(skill)
     get_skill_registry().replace_project_skills(str(project_id), skills)
+    return skills
+
+
+def load_user_skills(user_id: str, *, workspaces_root: str | Path | None = None) -> List[SkillDefinition]:
+    """利用者本人の個人スキル（YAML）を読み込み、レジストリの本人の区画を置き換える。"""
+    from ..services.user_skill_scope import skill_owner_key, user_skill_root
+
+    owner = skill_owner_key(user_id)
+    if owner is None:
+        return []
+    root = user_skill_root(owner, workspaces_root=workspaces_root)
+    skills: List[SkillDefinition] = []
+    for path in sorted(root.glob("*.yaml")):
+        try:
+            path.resolve().relative_to(root)
+        except ValueError:
+            logger.warning("[SkillLoader] 個人スキルの置き場所を外れる定義を拒否しました")
+            continue
+        skill = load_skill_from_yaml(path)
+        # ファイル名と name が食い違う定義は、別のスキルを装えるので使わない。
+        if skill and skill.name == path.stem:
+            skills.append(skill)
+    get_skill_registry().replace_user_skills(owner, skills)
     return skills
 
 
@@ -241,6 +243,7 @@ def save_skill_to_yaml(skill: SkillDefinition, skills_dir: Optional[Path] = None
 
     try:
         publish_skill_text(path, serialize_skill_to_yaml(skill))
+        skill.source_path = str(path)
         logger.info(f"[SkillLoader] 保存: {skill.name} -> {path}")
         return True
     except Exception as e:

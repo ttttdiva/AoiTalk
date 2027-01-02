@@ -53,6 +53,10 @@ export interface RunClipIngestOptions {
   targetNodeId?: string | null;
   skipImageRecognition?: boolean;
   enableExternalResearch?: boolean;
+  detailLevel?: ClipIngestJobRequest["detail_level"];
+  quality?: ClipIngestJobRequest["quality"];
+  uploadIds?: string[];
+  uploadScope?: { authScope: string; serverFingerprint: string };
   sessionId?: string | null;
   projectId?: string | null;
 }
@@ -161,6 +165,10 @@ async function runLocalDurableOperation(
   online: boolean,
   authScope: string,
 ): Promise<ClipIngestOutcome> {
+  const request = JSON.parse(operation.requestJson || "{}") as ClipIngestJobRequest;
+  if (request.upload_ids?.length) {
+    return queuedOutcome(operation, false);
+  }
   const localOperation =
     operation.delivery === "local"
       ? operation
@@ -169,6 +177,9 @@ async function runLocalDurableOperation(
     const result = await runLocalClipIngest(localOperation.source, {
       allowUnfetchedUrls: !online,
       allowWithoutLlm: !online,
+      detailLevel: request.detail_level,
+      quality: request.quality,
+      targetNodeId: request.target_node_id,
       operation: {
         id: localOperation.id,
         operationKey: requireOperationKey(localOperation),
@@ -242,11 +253,20 @@ export async function runClipIngest(
       return runLegacyClipIngest(source);
     }
     const authScope = tokenAuthScope(token);
+    if (options.uploadScope && (
+      !token || options.uploadScope.authScope !== authScope ||
+      options.uploadScope.serverFingerprint !== await currentServerFingerprint()
+    )) {
+      throw new Error("画像アップロード後にアカウントまたは接続先が変わりました。画像を再選択してください。");
+    }
     const request: ClipIngestJobRequest = {
       source,
       target_node_id: options.targetNodeId ?? null,
       skip_image_recognition: options.skipImageRecognition ?? false,
-      enable_external_research: options.enableExternalResearch ?? true,
+      enable_external_research: options.enableExternalResearch ?? false,
+      detail_level: options.detailLevel ?? "brief",
+      quality: options.quality ?? "auto",
+      upload_ids: options.uploadIds ?? [],
     };
     const context: ClipIngestRequestContext = {
       session_id: options.sessionId ?? null,

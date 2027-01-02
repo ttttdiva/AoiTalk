@@ -25,15 +25,27 @@ class DocsKeyboardModule : Module() {
 
   override fun definition() = ModuleDefinition {
     Name("DocsKeyboard")
-    Constants("supportsOutlineInput" to true)
+    Constants("supportsOutlineInput" to true, "supportsImeInsetsObserver" to true)
+
+    View(ImeInsetsObserverView::class) {
+      Name("ImeInsetsObserver")
+      Events("onImeVisibilityChange")
+    }
 
     View(DocsOutlineInputView::class) {
       Name("OutlineInput")
-      Events("onChange", "onSubmit", "onFocus", "onContentSizeChange")
+      Events("onChange", "onSubmit", "onFocus", "onContentSizeChange", "onDoubleTap", "onSelectionSeed", "onSelectionEnd")
       Prop("value") { view: DocsOutlineInputView, value: Map<String, Any?> ->
         view.setControlledValue(value)
       }
+      Prop("selectionOnly") { view: DocsOutlineInputView, value: Boolean -> view.setSelectionOnly(value) }
+      Prop("selectionIntent") { view: DocsOutlineInputView, value: Long -> view.setSelectionIntent(value) }
+      Prop("selectionEnabled") { view: DocsOutlineInputView, value: Boolean -> view.setSelectionEnabled(value) }
+      Prop("selectionRequest") { view: DocsOutlineInputView, value: Map<String, Any?>? ->
+        view.setSelectionRequest(value)
+      }
       Prop("active") { view: DocsOutlineInputView, active: Boolean -> view.setActive(active) }
+      Prop("tapSeed") { view: DocsOutlineInputView, seed: Map<String, Any?>? -> view.setTapSeed(seed) }
       Prop("diagnostics") { view: DocsOutlineInputView, diagnostics: Boolean ->
         view.diagnostics = diagnostics
       }
@@ -45,6 +57,7 @@ class DocsKeyboardModule : Module() {
         view.cancelFocus(expectedEpoch)
       }
       AsyncFunction("blur") { view: DocsOutlineInputView -> view.blurInput() }
+      AsyncFunction("endSelection") { view: DocsOutlineInputView -> view.endCopySelection() }
     }
 
     // Synchronous registration returns the token before JS can cancel it. Only

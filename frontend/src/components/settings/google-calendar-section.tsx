@@ -2,9 +2,11 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import useSWR from "swr";
-import { Calendar, ChevronDown, ChevronUp, Loader2, Link2, Unplug } from "lucide-react";
+import { Calendar, Loader2, Link2, Unplug } from "lucide-react";
 import { toast } from "sonner";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Badge } from "@/components/ui/badge";
+import { SettingsInlineNotice, describeSettingsSaveError } from "@/components/settings/settings-connection";
+import { SettingsDisclosure } from "@/components/settings/settings-disclosure";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import {
@@ -29,13 +31,17 @@ export function GoogleCalendarSection() {
   // 呼び出し側（トグル/接続コールバック）で駆動するため自動 revalidation は無効化する。
   // 取得失敗時は従来同様に直前値を保持する。
   const settingsRef = useRef<GoogleCalendarSettings | null>(null);
+  const [loadFailed, setLoadFailed] = useState(false);
   const { data: settings = null, mutate: mutateGcal } = useSWR<GoogleCalendarSettings | null>(
     "settings/google-calendar",
     async () => {
       try {
-        return await getGoogleCalendarSettings();
+        const loaded = await getGoogleCalendarSettings();
+        setLoadFailed(false);
+        return loaded;
       } catch (error) {
-        toast.error(error instanceof Error ? error.message : "Failed to load");
+        setLoadFailed(true);
+        toast.error(describeSettingsSaveError(error, "Google Calendar の設定を取得できませんでした。"));
         return settingsRef.current;
       }
     },
@@ -81,10 +87,10 @@ export function GoogleCalendarSection() {
       if (data?.source !== "aoitalk-google-calendar") return;
       setConnecting(false);
       if (data.success) {
-        toast.success("Google Calendar connected");
+        toast.success("Google Calendar に接続しました");
         void loadSettings();
       } else {
-        toast.error(data.error || "Google Calendar connection failed");
+        toast.error(describeSettingsSaveError(data.error ? new Error(data.error) : null, "Google Calendar に接続できませんでした。"));
       }
     };
     window.addEventListener("message", handler);
@@ -106,7 +112,7 @@ export function GoogleCalendarSection() {
       }
     } catch (error) {
       setConnecting(false);
-      toast.error(error instanceof Error ? error.message : "Connect failed");
+      toast.error(describeSettingsSaveError(error, "Google Calendar に接続できませんでした。"));
     }
   }, []);
 
@@ -114,9 +120,9 @@ export function GoogleCalendarSection() {
     setDisconnecting(true);
     try {
       await mutateGcal(await disconnectGoogleCalendar(), { revalidate: false });
-      toast.success("Google Calendar disconnected");
+      toast.success("Google Calendar の接続を解除しました");
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "Disconnect failed");
+      toast.error(describeSettingsSaveError(error, "接続を解除できませんでした。"));
     } finally {
       setDisconnecting(false);
     }
@@ -131,9 +137,9 @@ export function GoogleCalendarSection() {
           await updateGoogleCalendarSettings({ default_action: value }),
           { revalidate: false },
         );
-        toast.success("Google Calendar settings saved");
+        toast.success("Google Calendar の設定を保存しました");
       } catch (error) {
-        toast.error(error instanceof Error ? error.message : "Save failed");
+        toast.error(describeSettingsSaveError(error, "設定を保存できませんでした。"));
       } finally {
         setSaving(false);
       }
@@ -152,53 +158,32 @@ export function GoogleCalendarSection() {
         }),
         { revalidate: false },
       );
-      toast.success("Google Calendar settings saved");
+      toast.success("Google Calendar の設定を保存しました");
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "Save failed");
+      toast.error(describeSettingsSaveError(error, "設定を保存できませんでした。"));
     } finally {
       setSaving(false);
     }
   }, [reminderMinutes, mutateGcal]);
 
   return (
-    <Card size="sm" className="rounded-md border-border dark:border-[#333335] bg-card dark:bg-[#1a1a1b] py-0" data-settings-surface="google-calendar">
-      <CardHeader
-        className="cursor-pointer select-none border-b border-border dark:border-[#333335] px-3 py-3 transition-colors hover:bg-muted dark:bg-[#242426]"
-        role="button"
-        tabIndex={0}
-        aria-expanded={expanded}
-        data-settings-target-activation="google-calendar"
-        onClick={() => setExpanded((v) => !v)}
-        onKeyDown={(event) => {
-          if (event.key === "Enter" || event.key === " ") {
-            event.preventDefault();
-            setExpanded((v) => !v);
-          }
-        }}
-      >
-        <CardTitle className="flex items-center justify-between text-sm">
-          <span className="flex items-center gap-2">
-            <Calendar className="size-4" />
-            Google Calendar
-            {settings ? (
-              <span className="text-xs font-normal text-muted-foreground">
-                {settings.connected ? "接続済み" : "未接続"}
-              </span>
-            ) : null}
-          </span>
-          {expanded ? (
-            <ChevronUp className="size-4" />
-          ) : (
-            <ChevronDown className="size-4" />
-          )}
-        </CardTitle>
-      </CardHeader>
-      {expanded && (
-      <CardContent className="space-y-3 px-3 py-3">
+    <SettingsDisclosure
+      id="google-calendar"
+      targetId="google-calendar"
+      title="Google Calendar"
+      icon={<Calendar className="size-4" />}
+      summary={
+        settings ? (
+          <Badge variant="secondary">{settings.connected ? "接続済み" : "未接続"}</Badge>
+        ) : null
+      }
+      open={expanded}
+      onOpenChange={setExpanded}
+    >
         {loading ? (
           <div className="flex items-center gap-2 text-sm text-muted-foreground">
             <Loader2 className="size-3 animate-spin" />
-            Loading...
+            読み込み中...
           </div>
         ) : settings ? (
           <>
@@ -212,15 +197,15 @@ export function GoogleCalendarSection() {
               {settings.email ? <p>アカウント: {settings.email}</p> : null}
               {!settings.configured ? (
                 <p className="text-xs text-muted-foreground">
-                  Server is missing Google Calendar OAuth environment variables.
+                  サーバーに Google Calendar の OAuth 設定がありません。
                 </p>
               ) : null}
             </div>
 
             <div className="space-y-2">
               <div className="inline-flex items-center gap-1">
-                <Label className="text-xs">Default Google Calendar action</Label>
-                <HelpPopover label="Default Google Calendar action">Direct create also auto-syncs tasks with a timed Start Date.</HelpPopover>
+                <Label className="text-xs">Google Calendar への既定の動作</Label>
+                <HelpPopover label="Google Calendar への既定の動作">「直接作成して自動同期」では、開始日時のあるタスクも自動で Google Calendar に同期されます。</HelpPopover>
               </div>
               <Select
                 value={settings.default_action}
@@ -229,16 +214,16 @@ export function GoogleCalendarSection() {
                 <SelectTrigger className="w-full">
                   <span>
                     {settings.default_action === "create_event"
-                      ? "Direct create + auto-sync"
-                      : "Open Google create form"}
+                      ? "直接作成して自動同期"
+                      : "Google の作成画面を開く"}
                   </span>
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value="open_template">
-                    Open Google create form
+                    Google の作成画面を開く
                   </SelectItem>
                   <SelectItem value="create_event">
-                    Direct create + auto-sync
+                    直接作成して自動同期
                   </SelectItem>
                 </SelectContent>
               </Select>
@@ -250,9 +235,9 @@ export function GoogleCalendarSection() {
                   htmlFor="google-calendar-reminder-minutes"
                   className="text-xs"
                 >
-                  Google event reminder minutes before
+                  Google の予定の通知（何分前）
                 </Label>
-                <HelpPopover label="Google event reminder minutes before">Used for events created directly in Google Calendar. Per-task AoiTalk notifications stay controlled on each task.</HelpPopover>
+                <HelpPopover label="Google の予定の通知（何分前）">Google Calendar に直接作成した予定の通知に使います。AoiTalk のタスクごとの通知は、各タスクで設定します。</HelpPopover>
               </div>
               <div className="flex items-center gap-2">
                 <Input
@@ -274,7 +259,7 @@ export function GoogleCalendarSection() {
                     Number(reminderMinutes) < 0
                   }
                 >
-                  Save
+                  保存
                 </Button>
               </div>
             </div>
@@ -291,7 +276,7 @@ export function GoogleCalendarSection() {
                 ) : (
                   <Link2 className="mr-1 size-3" />
                 )}
-                {settings.connected ? "Reconnect" : "Connect Google"}
+                {settings.connected ? "再接続" : "Google に接続"}
               </Button>
               <Button
                 type="button"
@@ -304,20 +289,21 @@ export function GoogleCalendarSection() {
                 ) : (
                   <Unplug className="mr-1 size-3" />
                 )}
-                Disconnect
+                接続解除
               </Button>
             </div>
             {saving ? (
-              <p className="text-xs text-muted-foreground">Saving...</p>
+              <p className="text-xs text-muted-foreground">保存中...</p>
             ) : null}
           </>
-        ) : (
-          <p className="text-sm text-muted-foreground">
-            Failed to load Google Calendar settings.
-          </p>
-        )}
-      </CardContent>
-      )}
-    </Card>
+        ) : loadFailed ? (
+          <SettingsInlineNotice
+            tone="error"
+            action={{ label: "再読み込み", onClick: () => void loadSettings() }}
+          >
+            Google Calendar の設定を取得できませんでした。
+          </SettingsInlineNotice>
+        ) : null}
+    </SettingsDisclosure>
   );
 }

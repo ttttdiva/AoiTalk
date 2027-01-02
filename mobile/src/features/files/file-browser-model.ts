@@ -126,6 +126,49 @@ export function isFilesPathWithinRoot(path: string, root: string): boolean {
     (normalized === prefix || normalized.startsWith(`${prefix}/`));
 }
 
+function isCanonicalServerFolderPath(path: string): boolean {
+  return /^_(projects|users)([\\/]|$)|^__drives__$|^[A-Za-z]:[\\/]|^[\\/]/.test(path);
+}
+
+export function copyableFilesFolderPath(
+  source: FilesSource,
+  path: string,
+  serverRoot: string,
+  isAdmin: boolean,
+): string {
+  if (!path) return source === "server" ? "." : "/";
+  if (source === "server" && isAdmin && serverRoot && !isCanonicalServerFolderPath(path)) {
+    return `./${path}`;
+  }
+  return path;
+}
+
+export function resolveServerFilesFolderPath(
+  input: string,
+  root: string,
+  isAdmin: boolean,
+): string {
+  if (isAdmin) {
+    // Keep the explorer namespace root distinct from a physical '/'.
+    if (input === ".") return "";
+    if (input.startsWith("./")) return input.slice(2);
+    if (!root || isCanonicalServerFolderPath(input)) return input;
+  }
+  if (!root) throw new Error("現在のサーバー領域を開けません。");
+  const path = input.replace(/\\/g, "/").replace(/\/+$/, "");
+  if (!path || path === ".") return root;
+  const relative = path.replace(/^\/+/, "");
+  const namespaced = /^_(projects|users)(\/|$)/.test(relative);
+  const target = namespaced ? relative : `${root}/${relative}`;
+  if (
+    /^[A-Za-z]:|^[a-z][a-z\d+.-]*:\/\/|^\/\//i.test(input) ||
+    !isFilesPathWithinRoot(target, root)
+  ) {
+    throw new Error("現在の領域内のフォルダーパスを指定してください。");
+  }
+  return target;
+}
+
 /**
  * Keep member server requests inside the active Project/User root while
  * allowing administrators to follow the server's namespace parents. The

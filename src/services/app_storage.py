@@ -232,13 +232,66 @@ def _reject_symlink_components(root: Path, relative: str) -> None:
             raise AppStorageError("シンボリックリンク経由のstorageアクセスは許可されません")
 
 
+APP_STORAGE_NAMESPACES = {
+    "_app_instances": "instances",
+    "_app_artifacts": "artifacts",
+    "_app_action_files": "action_files",
+    "_app_action_runs": "action_runs",
+}
+
+
+def app_namespace_root(root: Path, namespace: str) -> Path:
+    """Choose one whole tree, including on installations awaiting offline migration."""
+    legacy = root / namespace
+    _reject_symlink_components(root, namespace)
+    name = APP_STORAGE_NAMESPACES.get(namespace)
+    if name is None:
+        return legacy
+    nested = Path(".aoitalk", "apps", name)
+    _reject_symlink_components(root, str(nested))
+    canonical = root / nested
+    for path in (legacy, canonical):
+        if path.exists() and not path.is_dir():
+            raise AppStorageError(f"storage namespace is not a directory: {path}")
+    if legacy.exists():
+        if canonical.exists():
+            raise AppStorageError(f"duplicate App storage namespaces: {legacy} and {canonical}")
+        return legacy
+    return canonical
+
+
+def logical_app_storage_path(parts: tuple[str, ...]) -> tuple[str, ...]:
+    """Convert a physical path below the workspace into its stable public key."""
+    if len(parts) >= 3 and parts[:2] == (".aoitalk", "apps"):
+        for namespace, name in APP_STORAGE_NAMESPACES.items():
+            if parts[2] == name:
+                return (namespace, *parts[3:])
+    return parts
+
+
 def _namespace_path(root: Path, namespace: str, relative: str) -> Path:
     """Resolve a storage namespace without allowing namespace aliases."""
-    namespace_root = root / namespace
-    if _is_storage_link_or_reparse(namespace_root):
-        raise AppStorageError("storage namespace のシンボリックリンクは許可されません")
+    namespace_root = app_namespace_root(root, namespace)
     _reject_symlink_components(namespace_root, relative)
     return _under(namespace_root, namespace_root / Path(relative))
+
+
+def resolve_recorded_app_path(
+    value: str | os.PathLike[str], *, workspace_root: str | os.PathLike[str] | None = None,
+) -> Path:
+    """Resolve a saved workspace path while preserving the caller's App/Project scope checks."""
+    root = get_workspaces_root(workspace_root)
+    path = Path(value)
+    if path.is_absolute():
+        try:
+            relative = path.relative_to(root)
+        except ValueError:
+            return path.resolve()
+    else:
+        relative = path
+    if relative.parts and relative.parts[0] in APP_STORAGE_NAMESPACES:
+        return _namespace_path(root, relative.parts[0], str(Path(*relative.parts[1:])))
+    return path.resolve()
 
 
 def get_app_workspace_path(
@@ -291,7 +344,13 @@ def ensure_app_workspace(
     workspace_root: str | os.PathLike[str] | None = None,
 ) -> Path:
     workspace = get_app_workspace_path(app_id, workspace_root=workspace_root)
-    workspace.mkdir(parents=True, exist_ok=True)
+    workspace.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        workspace.mkdir()
+    except FileExistsError:
+        if not workspace.is_dir():
+            raise
+        return workspace
     for directory in ("src", "tests", "docs", "schemas", "targets", ".agents"):
         (workspace / directory).mkdir(parents=True, exist_ok=True)
     index = resolve_workspace_file(workspace, "src/index.html")
@@ -582,22 +641,27 @@ def list_app_files(
     app_id: str | UUID,
     *,
     workspace_root: str | os.PathLike[str] | None = None,
+    digests: bool = True,
 ) -> list[dict[str, object]]:
+    """The files of an App's workspace. ``digests`` reads every one of them, which takes long for a big App."""
     workspace = get_app_workspace_path(app_id, workspace_root=workspace_root)
     if not workspace.exists():
         return []
+    root = workspace.resolve()
     result: list[dict[str, object]] = []
-    for path in sorted(workspace.rglob("*")):
+    paths: list[Path] = []
+    for folder, folders, names in os.walk(workspace):
+        # Installed packages and Git's own files are not even looked at.
+        folders[:] = [name for name in folders if name.lower() != ".git" and name.lower() not in APP_IGNORED_PATHS]
+        paths += [Path(folder, name) for name in names if name.lower() != ".git" and name.lower() not in APP_IGNORED_PATHS]
+    for path in sorted(paths):
         relative_path = path.relative_to(workspace)
-        lower_parts = {part.lower() for part in relative_path.parts}
-        if ".git" in lower_parts or lower_parts.intersection(APP_IGNORED_PATHS):
-            continue
         if _is_storage_link_or_reparse(path):
             continue
         if not path.is_file():
             continue
         try:
-            path.resolve(strict=True).relative_to(workspace.resolve())
+            path.resolve(strict=True).relative_to(root)
         except (OSError, ValueError):
             continue
         relative = relative_path.as_posix()
@@ -605,7 +669,7 @@ def list_app_files(
             continue
         try:
             stat_result = path.stat()
-            digest = sha256_file(path)
+            digest = {"sha256": sha256_file(path)} if digests else {}
         except OSError as exc:
             # A live editor/Office lock (or another transient filesystem
             # failure) must not make the whole file-list request fail.  The
@@ -619,7 +683,7 @@ def list_app_files(
                 "path": relative,
                 "filename": path.name,
                 "size_bytes": stat_result.st_size,
-                "sha256": digest,
+                **digest,
             }
         )
     return result
@@ -878,8 +942,8 @@ def remove_app_instance(
     """
     project_uuid = _parse_id(project_id, "project_id")
     root = get_workspaces_root(workspace_root)
-    project_root = root / "_app_instances" / f"project_{project_uuid}"
-    namespace_root = root / "_app_instances"
+    namespace_root = app_namespace_root(root, "_app_instances")
+    project_root = namespace_root / f"project_{project_uuid}"
     if namespace_root.is_symlink() or project_root.is_symlink():
         raise AppStorageError("storage namespace のシンボリックリンクは許可されません")
     if app_id is None:
@@ -920,7 +984,7 @@ def remove_app_source_and_artifacts(
     import shutil
 
     for namespace in ("_apps", "_app_artifacts"):
-        namespace_root = root / namespace
+        namespace_root = app_namespace_root(root, namespace)
         if namespace_root.is_symlink():
             raise AppStorageError("storage namespace のシンボリックリンクは許可されません")
         target = namespace_root / f"app_{app_uuid}"

@@ -11,6 +11,7 @@ depends_on = None
 def upgrade():
     op.add_column("external_action_attempts", sa.Column("provider_state_ciphertext", sa.Text(), nullable=True))
     op.add_column("external_action_attempts", sa.Column("provider_lease_expires_at", sa.DateTime(), nullable=True))
+    # edition:personal begin sns
     op.create_table("media_platform_oauth_requests",
         sa.Column("id", sa.UUID(), primary_key=True),
         sa.Column("owner_user_id", sa.UUID(), sa.ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
@@ -29,9 +30,12 @@ def upgrade():
         sa.CheckConstraint("status IN ('pending','exchanging','completed','failed')", name="ck_media_oauth_status"),
         sa.CheckConstraint("credential_revision >= 0", name="ck_media_oauth_credential_revision"),
     )
+    # edition:personal end sns
 
 
 def downgrade():
+    # edition:personal begin sns
     op.drop_table("media_platform_oauth_requests")
+    # edition:personal end sns
     op.drop_column("external_action_attempts", "provider_lease_expires_at")
     op.drop_column("external_action_attempts", "provider_state_ciphertext")

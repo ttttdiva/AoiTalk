@@ -15,9 +15,10 @@ import { useChatWaveTouchGuard } from "./chat-wave-touch-context";
 import { chatScreenStyles as styles } from "./chat-screen.styles";
 import { sanitizeChatAttachmentMetadata } from "../../../lib/chat-api";
 import {
-  workReferenceForConversationMessage,
-  type OperationsWorkReference,
-} from "../../../lib/operations-api";
+  isJobQuestionReplyMessage,
+  jobQuestionOf,
+  type JobQuestionReplyTarget,
+} from "../job-question-reply";
 
 export type ChatMessageRowProps = {
   message: ConversationMessage;
@@ -47,9 +48,12 @@ export type ChatMessageRowProps = {
   onSwitchBranch: (message: ConversationMessage, nextIndex: number) => void;
   onRetryAgentRun: (runId: string) => void;
   /** Open the authoritative Operations Work detail for this completed reply. */
-  onOpenWork?: (reference: OperationsWorkReference) => void;
   /** Handle canonical internal App links; return false when consumed. */
   onOpenAppLink?: (href: string) => boolean;
+  /** 「この質問に回答」: composer を Job の質問への返信モードにする。 */
+  onReplyToJobQuestion?: (target: JobQuestionReplyTarget) => void;
+  /** この質問メッセージが返信モード中か（ボタンを選択中表示にする）。 */
+  jobQuestionReplyActive?: boolean;
   onRender?: (messageId: string) => void;
 };
 
@@ -89,8 +93,9 @@ export function chatMessageRowPropsEqual(
       previous.onInlineEditFocus === next.onInlineEditFocus) &&
     previous.onSwitchBranch === next.onSwitchBranch &&
     previous.onRetryAgentRun === next.onRetryAgentRun &&
-    previous.onOpenWork === next.onOpenWork &&
     previous.onOpenAppLink === next.onOpenAppLink &&
+    previous.onReplyToJobQuestion === next.onReplyToJobQuestion &&
+    previous.jobQuestionReplyActive === next.jobQuestionReplyActive &&
     previous.onRender === next.onRender
   );
 }
@@ -122,8 +127,9 @@ export const ChatMessageRow = React.memo(function ChatMessageRow({
   onInlineEditFocus,
   onSwitchBranch,
   onRetryAgentRun,
-  onOpenWork,
   onOpenAppLink,
+  onReplyToJobQuestion,
+  jobQuestionReplyActive = false,
   onRender,
 }: ChatMessageRowProps) {
   conversationPerformanceDiagnostics.recordRender("ChatMessageRow", message.id);
@@ -139,7 +145,6 @@ export const ChatMessageRow = React.memo(function ChatMessageRow({
     message.role === "assistant" &&
     message.metadata?.generation_status === "cancelled";
   const agentRunId = String(message.metadata?.agent_run_id ?? "").trim();
-  const workReference = workReferenceForConversationMessage(message, agentRun);
   const agentRunItems =
     agentRun?.timeline?.filter(isPublicAgentRunTimelineItem) ?? [];
   const persistedToolResults = Array.isArray(message.metadata?.tool_results)
@@ -149,6 +154,8 @@ export const ChatMessageRow = React.memo(function ChatMessageRow({
   const agentSender = message.sender_type === "agent";
   const humanSender = message.sender_type === "user" || message.sender_type === "human" || (message.role === "user" && !message.sender_type);
   const hasBranch = branchIndex >= 0 && branchCount > 1;
+  const jobQuestion = onReplyToJobQuestion ? jobQuestionOf(message) : null;
+  const answeredJobQuestion = isJobQuestionReplyMessage(message);
   const rerunLabel =
     message.role === "assistant" ? "回答を再生成" : "メッセージを再送信";
 
@@ -277,6 +284,26 @@ export const ChatMessageRow = React.memo(function ChatMessageRow({
           </Surface>
         </Pressable>
       )}
+
+      {answeredJobQuestion && !editing ? (
+        <Text style={styles.jobQuestionReplyLabel} testID="job-question-reply-label">
+          質問への回答
+        </Text>
+      ) : null}
+      {jobQuestion && onReplyToJobQuestion && !editing ? (
+        <View onTouchStart={markWaveTouchIgnored} style={styles.jobQuestionReplyRow}>
+          <Button
+            compact
+            mode={jobQuestionReplyActive ? "contained-tonal" : "outlined"}
+            testID="job-question-reply"
+            accessibilityLabel="この質問に回答"
+            accessibilityState={{ selected: jobQuestionReplyActive }}
+            onPress={() => onReplyToJobQuestion(jobQuestion)}
+          >
+            この質問に回答
+          </Button>
+        </View>
+      ) : null}
 
       {actionsVisible && !editing ? (
         <Surface
@@ -411,22 +438,6 @@ export const ChatMessageRow = React.memo(function ChatMessageRow({
               {typeof result === "string" ? result : JSON.stringify(result, null, 2)}
             </Text>
           ))}
-        </Surface>
-      ) : null}
-      {workReference && onOpenWork ? (
-        <Surface
-          onTouchStart={markWaveTouchIgnored}
-          style={styles.cancelledLogCard}
-          elevation={0}
-        >
-          <Button
-            accessibilityLabel="関連Workを開く"
-            compact
-            icon="briefcase-outline"
-            onPress={() => onOpenWork(workReference)}
-          >
-            関連Workを開く
-          </Button>
         </Surface>
       ) : null}
       {hasBranch && !editing ? (

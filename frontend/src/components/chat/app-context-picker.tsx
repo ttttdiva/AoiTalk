@@ -26,6 +26,12 @@ type AppContextPickerProps = {
   anchorRef?: RefObject<HTMLElement | null>;
 };
 
+type AppsResult = { key: string; apps: AppSummary[] };
+type TargetsResult = { key: string; targets: AppTarget[] };
+
+const NO_APPS: AppSummary[] = [];
+const NO_TARGETS: AppTarget[] = [];
+
 export function AppContextPicker({
   value,
   projectId,
@@ -34,54 +40,85 @@ export function AppContextPicker({
   onOpenChange,
   anchorRef,
 }: AppContextPickerProps) {
-  const [apps, setApps] = useState<AppSummary[]>([]);
-  const [targets, setTargets] = useState<AppTarget[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [targetsLoading, setTargetsLoading] = useState(false);
-
-  const loadApps = useCallback(async () => {
-    setLoading(true);
-    try {
-      const response = await appsApi.list(projectId || undefined);
-      setApps(response.apps || []);
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : "App一覧の取得に失敗しました");
-    } finally {
-      setLoading(false);
-    }
-  }, [projectId]);
+  const isOpen = Boolean(open);
+  // 開くたびにApp一覧を取り直す。close→openの遷移を render 中に検知して
+  // epoch を進め、request key へ含める（前回値との比較による state 調整）。
+  const [openEpoch, setOpenEpoch] = useState(0);
+  const [wasOpen, setWasOpen] = useState(isOpen);
+  if (isOpen !== wasOpen) {
+    setWasOpen(isOpen);
+    if (isOpen) setOpenEpoch((epoch) => epoch + 1);
+  }
+  const appsRequestKey = `${openEpoch}\u0000${projectId ?? ""}`;
+  const [appsResult, setAppsResult] = useState<AppsResult | null>(null);
+  const apps = appsResult?.apps ?? NO_APPS;
+  // 読み込み中かどうかは「現在のrequest keyの結果がまだ届いていない」ことから導出する。
+  const loading = isOpen && appsResult?.key !== appsRequestKey;
 
   useEffect(() => {
-    if (open) void loadApps();
-  }, [loadApps, open]);
+    if (!isOpen) return;
+    let cancelled = false;
+    void (async () => {
+      let nextApps: AppSummary[] | null = null;
+      try {
+        const response = await appsApi.list(projectId || undefined);
+        nextApps = response.apps || [];
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : "App一覧の取得に失敗しました");
+      }
+      if (cancelled) return;
+      // 失敗時は直前の一覧を残したまま「読み込み完了」にする。
+      setAppsResult((previous) => ({
+        key: appsRequestKey,
+        apps: nextApps ?? previous?.apps ?? NO_APPS,
+      }));
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [appsRequestKey, isOpen, projectId]);
 
-  const loadTargets = useCallback(async (appId: string) => {
-    setTargetsLoading(true);
+  const fetchTargets = useCallback(async (appId: string): Promise<AppTarget[]> => {
     try {
       const response = await appsApi.getTargets(appId, projectId || undefined);
-      setTargets(response.targets || []);
       return response.targets || [];
     } catch (error) {
-      setTargets([]);
       toast.error(error instanceof Error ? error.message : "Target一覧の取得に失敗しました");
       return [];
-    } finally {
-      setTargetsLoading(false);
     }
   }, [projectId]);
 
+  const targetsAppId = value?.appId ?? "";
+  const targetsRequestKey = `${targetsAppId}\u0000${projectId ?? ""}`;
+  const [targetsResult, setTargetsResult] = useState<TargetsResult | null>(null);
+  // App選択ハンドラ内でTargetを先読みしている間だけ立てるフラグ。
+  const [selectingApp, setSelectingApp] = useState(false);
+  const targets = targetsResult?.targets ?? NO_TARGETS;
+  const targetsLoading =
+    selectingApp || (Boolean(targetsAppId) && targetsResult?.key !== targetsRequestKey);
+
   useEffect(() => {
-    if (value?.appId) void loadTargets(value.appId);
-  }, [loadTargets, value?.appId]);
+    if (!targetsAppId) return;
+    let cancelled = false;
+    void fetchTargets(targetsAppId).then((nextTargets) => {
+      if (cancelled) return;
+      setTargetsResult({ key: targetsRequestKey, targets: nextTargets });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [fetchTargets, targetsAppId, targetsRequestKey]);
 
   const handleAppChange = async (appId: string) => {
     if (!appId) {
-      setTargets([]);
+      setTargetsResult(null);
       onChange(null);
       return;
     }
     const app = apps.find((item) => item.id === appId);
-    const nextTargets = await loadTargets(appId);
+    setSelectingApp(true);
+    const nextTargets = await fetchTargets(appId);
+    setSelectingApp(false);
     const selected = nextTargets.find((target) => target.target_key === app?.default_target_key) || nextTargets[0];
     if (!app || !selected) {
       onChange(null);
@@ -108,13 +145,8 @@ export function AppContextPicker({
     });
   };
 
-  const handleOpenChange = (nextOpen: boolean) => {
-    onOpenChange?.(nextOpen);
-    if (nextOpen && apps.length === 0) void loadApps();
-  };
-
   return (
-    <Popover open={open} onOpenChange={handleOpenChange}>
+    <Popover open={open} onOpenChange={onOpenChange}>
       <PopoverContent
         side="top"
         align="start"

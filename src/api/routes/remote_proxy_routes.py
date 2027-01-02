@@ -15,8 +15,10 @@ from urllib.parse import parse_qs
 from typing import TYPE_CHECKING, Any, Dict, Optional
 from uuid import UUID
 
-from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from src.api.operations import Depends, Application
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from ..router_helpers import cookie_auth_dependency
@@ -63,7 +65,7 @@ class RemoteCommentPayload(BaseModel):
     content: str = Field(..., min_length=1, max_length=10000)
 
 
-def register_remote_proxy_routes(app: FastAPI, server: "WebChatServer") -> None:
+def register_remote_proxy_routes(app: Application, server: "WebChatServer") -> None:
     """リモートのタスク/カレンダー中継ルートを登録する。"""
     require_auth = cookie_auth_dependency(server._enforce_cookie_auth)
 

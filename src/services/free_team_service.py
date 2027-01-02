@@ -1,4 +1,4 @@
-"""無料Teamの設定、候補選択、原子的クォータ予約を管理する。"""
+"""Free Teamの設定、候補選択、原子的クォータ予約を管理する。"""
 
 from __future__ import annotations
 
@@ -17,29 +17,50 @@ from dataclasses import dataclass, field
 from calendar import monthrange
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
-from typing import Any, Awaitable, Callable, Iterable, Mapping
+from functools import lru_cache
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterable, Mapping
 
 from sqlalchemy import String, and_, cast, func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from ..llm.gemini_model_contract import (
+    GEMINI_NEON_CANDIDATE_ID,
+    GEMINI_NEON_HIGH_EFFORT,
+    GEMINI_SYNCHRONOUS_OUTPUT_LIMITS,
+    GEMINI_NEON_MODEL,
+    GEMINI_NEON_PRICING_SOURCE,
+)
+from ..llm.openai_admission import client_identity
+from ..llm.request_estimate import UnboundedMediaError, UnboundedRequestError, estimate_request_budget, without_images
+from ..llm.token_estimation import model_token_count, portable_token_estimate
 from ..memory.database import get_db_session
+from ..utils.db_deadlock import retry_on_deadlock
 from ..memory.models.free_team import (
     FreeTeamCandidateModel,
     FreeTeamCredentialProfile,
+    FreeTeamGeminiCreditEvidence,
     FreeTeamQuotaPool,
     FreeTeamReservation,
     OPENAI_DAILY_QUOTA_GROUPS,
-    OPENAI_SAFETY_TOKENS,
 )
 from .runtime_policy_utils import config_get
 from .free_team_defaults import (
-    OPENROUTER_DEFAULT_FREE_DAILY_TIER,
-    OPENROUTER_FREE_DAILY_TIERS,
+    OPENROUTER_FREE_DAILY_LIMIT,
     OPENROUTER_SAFETY_MARGIN_REQUESTS,
-    free_team_profile_template,
+    free_team_profile,
 )
 from .decision_receipt_service import DecisionReceipt, finalize_decision_receipt
+from .gemini_credit_fx import BankQuote, POLICY as MUFG_FX_POLICY, apply_quote
+from .gemini_credit_evidence import (
+    evaluate_credit_evidence,
+    evaluate_free_evidence,
+    reconcile_browser_credit,
+)
+
+if TYPE_CHECKING:
+    from .gemini_credit_browser import GeminiCreditObservation
+from .openai_usage_observer import OpenAIUsageSnapshot
 from .pricing.providers import canonical_provider
 from .openai_provider_circuit import (
     OPENAI_QUOTA_429_CODES,
@@ -54,6 +75,11 @@ from .openai_provider_circuit import (
 
 logger = logging.getLogger(__name__)
 OPENAI_USAGE_STALE_AFTER_SECONDS = 15 * 60
+# The shared organization key can be used outside this application. A
+# recently reported balance is not an atomic provider-side spending cap.
+OPENAI_SHARED_ADMISSION_MAX_AGE_SECONDS = 180
+OPENAI_USAGE_MINUTE_SETTLE_SECONDS = 120
+OPENAI_SOL_QUOTA_ID = "openai-sol-daily"
 _OPENAI_USAGE_REFRESH_LOCKS: weakref.WeakKeyDictionary[Any, asyncio.Lock] = weakref.WeakKeyDictionary()
 _OPENAI_USAGE_REFRESH_LOCKS_GUARD = threading.Lock()
 _OPENAI_USAGE_HEALTH_LOCK = threading.Lock()
@@ -63,27 +89,59 @@ _OPENAI_USAGE_HEALTH_CACHE: dict[str, Any] | None = None
 ROUTING_PROFILE_PROVIDER = "routing-profile"
 FREE_TEAM_PROFILE_ID = "free-team"
 FREE_TEAM_MODEL_ID = "free-team"
-OPENROUTER_CREDENTIAL_SOURCES = frozenset({"dedicated", "existing_openrouter"})
+HIAPI_LEDGER_ID = "hiapi-campaign-ledger"
+HIAPI_LEDGER_PROVIDER = "hiapi-ledger"
+#: Request-scoped choice of a pool on the configuration copy of one call; never saved.
+FREE_TEAM_POOL_KEY = "free_team.pool_id"
+DEFAULT_FREE_TEAM_POOL = "coordinator"
 ALLOWED_BILLING_MODES = {
     "complimentary",
     "free_tier",
     "promo_credit",
     "subscription_cli",
+    "subscription_api",
 }
 OPENAI_BILLING_MODES = {"paid", "complimentary"}
 RETRYABLE_ERROR_CLASSES = {"429", "402", "5xx", "timeout", "connection"}
-CLI_PROVIDERS = {"codex-cli", "antigravity-cli", "grok-cli", "claude-cli"}
+CLI_PROVIDERS = {"codex-cli", "antigravity-cli", "grok-cli", "claude-cli", "mistral-vibe-cli"}
 # Windowed quotas use bounded holds and grace, except Gemini promo USD holds.
 # Exact supported TokenUsage evidence is reconciled before a hold is capped or expired.
 UNCERTAIN_HOLD_PER_RESERVATION_RATIO = Decimal("0.05")
 UNCERTAIN_HOLD_POOL_RATIO = Decimal("0.20")
 UNCERTAIN_WINDOW_GRACE_MINIMUM = timedelta(seconds=60)
-OPENAI_INPUT_TOKEN_SAFETY_FACTOR = Decimal("1.5")
-OPENAI_INPUT_TOKEN_BYTES_FLOOR_DIVISOR = Decimal("3")
 
 
 class FreeTeamUnavailableError(RuntimeError):
     """安全に予約できる無料候補がない。"""
+
+
+class RequestBudgetInsufficient(FreeTeamUnavailableError):
+    """One request could not be reserved; the model itself may still be usable."""
+
+    def __init__(self, *, available: Decimal, estimates: Mapping[str, Any], cap: Decimal):
+        super().__init__("request_budget_insufficient")
+        self.admission_evidence = {
+            "available_tokens": int(available),
+            "estimated_total_tokens": int(estimates["total_tokens"]),
+            "effective_cap_tokens": int(cap),
+        }
+
+
+def openai_permission_blocked(exc: BaseException, config: Any) -> bool:
+    from ..llm.route_billing import provider_paid_permitted
+
+    if provider_paid_permitted(config, "openai"):
+        return False
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        if isinstance(exc, FreeTeamUnavailableError) and str(exc) in {
+            "complimentary_model_unverified", "complimentary_billable_tool",
+            "complimentary_payload_unsupported",
+        }:
+            return True
+        exc = exc.__cause__ or exc.__context__
+    return False
 
 
 class ComplimentaryMediaUnboundedError(FreeTeamUnavailableError):
@@ -156,6 +214,14 @@ class FreeTeamQuotaExhausted(FreeTeamUnavailableError):
         self.reset_kind = reset_kind
         self.quota_ids = tuple(sorted({str(value) for value in quota_ids}))
         super().__init__("free_team_quota_exhausted")
+
+
+class FreeTeamCreditAdmissionWait(FreeTeamUnavailableError):
+    """No candidate admitted the request; an authenticated wallet can be observed again."""
+    def __init__(self, profile_id: str, minimum_usd: Decimal) -> None:
+        self.profile_id = profile_id
+        self.minimum_usd = minimum_usd
+        super().__init__("free_team_credit_admission_exhausted")
 
 
 class FreeTeamCooldownWait(FreeTeamUnavailableError):
@@ -236,9 +302,6 @@ class RouteIntent:
     runner: str = ""
     routing_profile_id: str = ""
     pool_id: str = ""
-    team_id: str = ""
-    subagent_id: str = ""
-    llm_profile_id: str = ""
     effort_policy: str = ""
     tool_mode: str = ""
     candidate_ids: tuple[str, ...] = ()
@@ -291,20 +354,22 @@ class RouteLease:
     cli_auth_reference: str = field(default="", repr=False)
     provider_options: dict[str, Any] = field(default_factory=dict, repr=False)
     fallback_count: int = 0
-    team_id: str = ""
-    subagent_id: str = ""
-    llm_profile_id: str = ""
     decision_receipt: DecisionReceipt | None = field(default=None, repr=False)
     billing_scope_id: str = ""
     billing_mode: str = "paid"
+    gemini_observation_id: str = field(default="", repr=False)
+    gemini_dedicated_free_key: bool = False
+    gemini_limited_models: frozenset[str] = frozenset()
+    gemini_retry_after: int = 0
+    gemini_input_token_limit: int = 0
+    gemini_request_limit: int = 0
+    gemini_valid_until: datetime | None = field(default=None, repr=False)
+    provider_default_output: bool = False
 
     def safe_metadata(self) -> dict[str, Any]:
         return {
             "routing_profile": self.routing_profile_id,
             "pool": self.pool_id,
-            "team_id": self.team_id or None,
-            "subagent_id": self.subagent_id or None,
-            "llm_profile_id": self.llm_profile_id or None,
             "credential_profile": (
                 "openai_api_key"
                 if self.provider == "openai"
@@ -323,13 +388,12 @@ class RouteLease:
 
 
 def free_team_selected(config: Any) -> bool:
-    selected = (
+    return (
         str(config_get(config, "llm_provider", "") or "").strip().lower()
         == ROUTING_PROFILE_PROVIDER
         and str(config_get(config, "llm_model", "") or "").strip().lower()
         == FREE_TEAM_MODEL_ID
     )
-    return selected and bool(free_team_profile(config).get("enabled", True))
 
 
 def openai_billing_mode(config: Any, model: str | None = None) -> str:
@@ -348,6 +412,24 @@ def openai_billing_mode(config: Any, model: str | None = None) -> str:
     complimentary-vs-paid intent when no billing-mode override is supplied.
     """
 
+    from ..llm.route_billing import paid_send_permitted, provider_paid_permitted, requires_openai_usage_observation
+    if requires_openai_usage_observation(config, model):
+        return "complimentary"
+    # 無料枠プール（Free Team）を選んでいる config は、有料の印が付いていても常に無料枠で送る。
+    if free_team_selected(config):
+        return "complimentary"
+    from ..llm.route_billing import route_funding
+    if model and route_funding(config, "openai", model) == "granted_credit":
+        # Daily quota preflights must not exclude an independent monthly route.
+        # The send still requires a committed credit reservation.
+        return "paid"
+    if paid_send_permitted(config, "openai", model):
+        return "paid"
+    sentinel = object()
+    if (config_get(config, "route_billing.paid_route", sentinel) is not sentinel
+            and config_get(config, "openai.billing_mode", None) == "paid"):
+        return "complimentary"
+
     raw = config_get(config, "openai.billing_mode", None)
     if raw is None:
         if free_team_selected(config) or config_get(
@@ -360,44 +442,32 @@ def openai_billing_mode(config: Any, model: str | None = None) -> str:
                 ("gpt-5.6", "gpt-6")
             ):
                 return "complimentary"
-        return "paid"
+        # 経路から作っていない config（裏方の送信）でも、提供元の従量課金の許可が
+        # 無ければ有料では送らない（無料枠の資格確認へ回し、通らなければ失敗させる）。
+        return "paid" if provider_paid_permitted(config, "openai") else "complimentary"
 
     mode = str(raw).strip().lower()
     if mode not in OPENAI_BILLING_MODES:
         raise FreeTeamUnavailableError("openai_billing_mode_unsupported")
     # ``free-team`` uses the same OpenAI key, but its eligibility and quota
     # guards remain mandatory even when the global billing mode says paid.
-    if mode == "paid" and free_team_selected(config):
+    if mode == "paid" and (free_team_selected(config) or not provider_paid_permitted(config, "openai")):
         return "complimentary"
     return mode
 
 
-def free_team_profile(config: Any) -> dict[str, Any]:
-    raw = config_get(config, f"routing_profiles.{FREE_TEAM_PROFILE_ID}", {}) or {}
-    if not isinstance(raw, dict):
-        raw = {}
-    profile = free_team_profile_template()
-    profile.setdefault("openrouter_credential_source", "dedicated")
-    for key, value in raw.items():
-        if key == "pools" and isinstance(value, dict):
-            merged_pools = dict(profile["pools"])
-            for pool_id, stored_pool in value.items():
-                if isinstance(stored_pool, dict):
-                    merged_pools[str(pool_id)] = {
-                        **dict(merged_pools.get(str(pool_id)) or {}),
-                        **stored_pool,
-                    }
-            profile["pools"] = merged_pools
-        elif key in profile:
-            profile[key] = value
-    return profile
-
-
 def main_route_intent(config: Any) -> RouteIntent:
     if free_team_selected(config):
-        profile = free_team_profile(config)
-        pool_id = str(profile.get("main_pool_id") or "coordinator")
-        pool = (profile.get("pools") or {}).get(pool_id, {}) or {}
+        pool_id = str(config_get(config, FREE_TEAM_POOL_KEY, None) or DEFAULT_FREE_TEAM_POOL)
+        from ..llm.gemini_free_models import BY_POOL, LEGACY_POOLS
+        if pool_id in LEGACY_POOLS:
+            return RouteIntent(kind="pool", routing_profile_id=FREE_TEAM_PROFILE_ID,
+                pool_id=pool_id, tool_mode="auto", candidate_ids=("retired-gemini-free-route",))
+        if pool_id in BY_POOL:
+            candidate_id = BY_POOL[pool_id].candidate_id
+            return RouteIntent(kind="pool", routing_profile_id=FREE_TEAM_PROFILE_ID,
+                pool_id=pool_id, tool_mode="auto", candidate_ids=(candidate_id,))
+        pool = free_team_profile()["pools"].get(pool_id, {})
         return RouteIntent(
             kind="pool",
             routing_profile_id=FREE_TEAM_PROFILE_ID,
@@ -415,43 +485,9 @@ def main_route_intent(config: Any) -> RouteIntent:
 def pool_route_intent(
     config: Any,
     *,
-    subagent_id: str = "",
-    llm_profile_id: str = "",
     profile: Mapping[str, Any] | None = None,
-    team_id: str = "",
-    # These aliases are accepted only while callers migrate to the v3
-    # subagent/profile vocabulary; they are never returned or persisted.
-    member_key: str = "",
-    group_id: str = "",
-    group: Mapping[str, Any] | None = None,
 ) -> RouteIntent | None:
-    selected_profile = profile
-    if selected_profile is None and llm_profile_id:
-        # P5 accepts a pool id directly or resolves a role's first pool route
-        # from model_roles.  The retired routing_profiles.free-team.llm_profiles
-        # map is never consulted.
-        pool_id = str(llm_profile_id).strip()
-        pools = free_team_profile(config).get("pools") or {}
-        if pool_id in pools:
-            selected_profile = {"kind": "pool", "pool_id": pool_id}
-        else:
-            roles = config_get(config, "model_roles.roles", {}) or {}
-            role = roles.get(pool_id) if isinstance(roles, Mapping) else None
-            routes = role.get("routes") if isinstance(role, Mapping) else None
-            if isinstance(routes, list):
-                selected_profile = next(
-                    (
-                        route
-                        for route in routes
-                        if isinstance(route, Mapping)
-                        and str(route.get("kind") or "").strip().lower() == "pool"
-                    ),
-                    None,
-                )
-    # Legacy callers may still pass a group mapping at the migration boundary.
-    if selected_profile is None and isinstance(group, Mapping):
-        selected_profile = group
-    selected_profile = selected_profile if isinstance(selected_profile, Mapping) else {}
+    selected_profile = profile if isinstance(profile, Mapping) else {}
     route_kind = str(selected_profile.get("kind") or "").strip().lower()
     target_type = str(selected_profile.get("target_type") or "").strip().lower()
     if route_kind != "pool" and target_type != "pool":
@@ -459,24 +495,16 @@ def pool_route_intent(
     pool_id = str(selected_profile.get("pool_id") or "").strip()
     if not pool_id:
         return None
-    profile = free_team_profile(config)
-    pool = (profile.get("pools") or {}).get(pool_id, {}) or {}
-    resolved_subagent_id = str(subagent_id or member_key or "").strip()
-    resolved_profile_id = str(
-        llm_profile_id
-        or selected_profile.get("profile_id")
-        or group_id
-        or ""
-    ).strip()
+    from ..llm.gemini_free_models import BY_POOL, LEGACY_POOLS
+    pool = free_team_profile()["pools"].get(pool_id, {})
+    if pool_id in BY_POOL:
+        pool = {"tool_mode": "auto", "candidate_ids": [BY_POOL[pool_id].candidate_id]}
+    elif pool_id in LEGACY_POOLS:
+        pool = {"candidate_ids": ["retired-gemini-free-route"]}
     return RouteIntent(
         kind="pool",
-        routing_profile_id=str(
-            selected_profile.get("routing_profile_id") or FREE_TEAM_PROFILE_ID
-        ),
+        routing_profile_id=str(selected_profile.get("routing_profile_id") or FREE_TEAM_PROFILE_ID),
         pool_id=pool_id,
-        team_id=str(team_id or "").strip(),
-        subagent_id=resolved_subagent_id,
-        llm_profile_id=resolved_profile_id,
         effort_policy=str(selected_profile.get("effort_policy") or ""),
         effort=str(selected_profile.get("effort") or ""),
         tool_mode=str(pool.get("tool_mode") or "auto"),
@@ -496,33 +524,21 @@ def _credential_env_name(profile_id: str) -> str | None:
     return {
         "gemini-free": "GEMINI_FREE_API_KEY",
         "gemini-promo": "GEMINI_PROMO_API_KEY",
-        "openrouter-free": "OPENROUTER_FREE_API_KEY",
+        "mistral-pro-api": "MISTRAL_FREE_API_KEY",
     }.get(profile_id)
 
 
-def openrouter_credential_source(config: Any) -> str:
-    """Return the selected OpenRouter Free key source, or an invalid marker.
-
-    Stored values are validated by the settings API.  A malformed value from
-    another configuration path must still fail closed instead of silently
-    selecting either credential.
-    """
-
-    source = free_team_profile(config).get("openrouter_credential_source")
-    if not isinstance(source, str):
-        return ""
-    return source if source in OPENROUTER_CREDENTIAL_SOURCES else ""
-
-
 def _dedicated_credential_api_key(profile: FreeTeamCredentialProfile) -> str:
-    value = str(profile.api_key or "").strip()
+    value = str(getattr(profile, "api_key", "") or "").strip()
     if value:
         return value
     env_name = _credential_env_name(profile.id)
+    if profile.id == "mistral-pro-api":
+        return str(os.getenv(env_name, "") or os.getenv("MISTRAL_API_KEY", "")).strip()
     return str(os.getenv(env_name, "") if env_name else "").strip()
 
 
-def _openrouter_existing_source_allowed(profile: FreeTeamCredentialProfile) -> bool:
+def _openrouter_credential_allowed(profile: FreeTeamCredentialProfile) -> bool:
     from . import free_team_provider_observer as observer
 
     return bool(
@@ -545,12 +561,13 @@ def _credential_api_key(
             config_get(config, "openai_api_key", "")
             or os.getenv("OPENAI_API_KEY", "")
         ).strip()
-    if profile.id != "openrouter-free" or config is None:
+    if profile.id == "mistral-pro-api":
+        from ..llm.mistral_subscription import configured_key
+        return str(profile.api_key or "").strip() or configured_key(config)
+    if profile.id != "openrouter-free":
         return _dedicated_credential_api_key(profile)
-    source = openrouter_credential_source(config)
-    if source == "dedicated":
-        return _dedicated_credential_api_key(profile)
-    if source != "existing_openrouter" or not _openrouter_existing_source_allowed(profile):
+    # The free route uses the normal OpenRouter key, so there is one key to keep.
+    if not _openrouter_credential_allowed(profile):
         return ""
     return str(
         config_get(config, "openrouter_api_key", "")
@@ -563,6 +580,9 @@ def _credential_configured(
     config: Any = None,
 ) -> bool:
     if profile.authentication_type == "cli":
+        if profile.provider == "mistral-vibe-cli":
+            from ..llm.cli_backends.mistral_vibe import available
+            return available(config)
         return bool(profile.cli_auth_reference) or profile.provider in {
             "codex-cli",
             "antigravity-cli",
@@ -710,6 +730,36 @@ def openrouter_free_catalog_evidence(item: Mapping[str, Any]) -> dict[str, Any] 
     }
 
 
+def _uses_default_candidate_output(candidate: FreeTeamCandidateModel) -> bool:
+    default = free_team_profile().get("candidates", {}).get(candidate.id)
+    if not default or default.get("provider") != candidate.provider:
+        return False
+    if default.get("max_output_tokens") == candidate.max_output_tokens:
+        return True
+    # Existing DB rows were seeded with these obsolete app defaults. Apply
+    # the provider's real limit to those rows too; preserve other custom caps.
+    return (candidate.provider == "gemini" and candidate.model == default.get("model")
+            and candidate.max_output_tokens == (16_384 if candidate.model == GEMINI_NEON_MODEL else 4096))
+
+
+def _provider_default_output(candidate: FreeTeamCandidateModel, quotas: Mapping[str, Any],
+                             *, meter_per_request: bool) -> bool:
+    if not _uses_default_candidate_output(candidate):
+        return False
+    if candidate.provider == "openai":
+        from ..llm.openai_model_context_registry import openai_model_context_spec
+        spec = openai_model_context_spec(candidate.model)
+        return bool(meter_per_request and spec and spec.max_output_tokens)
+    # Gemini's credit/TPM lease is enforced on every SDK call. Do not remove
+    # its proven wire bound without also replacing the cost/token reservation.
+    if candidate.provider == "gemini":
+        return False
+    return bool(candidate.quota_pool_ids and all(
+        quota_id in quotas and quotas[quota_id].metric_type in {"rpm", "rpd", "requests", "concurrency"}
+        for quota_id in candidate.quota_pool_ids
+    ))
+
+
 def _candidate_output_token_limit(
     candidate: FreeTeamCandidateModel,
     config: Any,
@@ -724,9 +774,13 @@ def _candidate_output_token_limit(
     """
 
     candidate_limit = candidate.max_output_tokens or 1
+    if candidate.provider == "gemini":
+        native = GEMINI_SYNCHRONOUS_OUTPUT_LIMITS.get(candidate.model)
+        if native:
+            candidate_limit = native if _uses_default_candidate_output(candidate) else min(candidate_limit, native)
     if type(candidate_limit) is not int or candidate_limit < 1:
         return None
-    if not strict_complimentary_only:
+    if not strict_complimentary_only and candidate.provider != "gemini":
         return candidate_limit
     request_limit = config_get(config, "runtime.target_max_output_tokens", None)
     if request_limit is None:
@@ -815,7 +869,6 @@ def _openrouter_quota_observation_is_current(
             _credential_api_key(credential, config),
             credential.base_url,
             str(credential.updated_at or ""),
-            openrouter_credential_source(config),
         )
     except Exception:
         return False
@@ -832,20 +885,87 @@ def _candidate_matches(
     quotas: Mapping[str, FreeTeamQuotaPool] | None = None,
     config: Any = None,
     strict_complimentary_only: bool = False,
+    allow_gemini_promo: bool = False,
     ignore_cooldown: bool = False,
 ) -> bool:
+    # A literal pool or an explicit pattern cannot select unrelated candidates.
+    # Reject those before invoking provider-specific readiness/credential checks.
+    if not _candidate_in_pool(candidate.id, candidate_patterns):
+        return False
     from ..llm.deployment_resolver import is_retired_model
+    from ..jobs.executors.registry import executor_id_for_provider
+    from ..jobs.model_ledger import route_enabled
+    from ..llm.gemini_free_models import MODELS as free_specs
+    pinned = next((spec for spec in free_specs if spec.candidate_id == candidate.id), None)
+    if pinned is not None:
+        if candidate.provider != "gemini" or candidate.model != pinned.id or credential.id != "gemini-free":
+            return False
+    if candidate.provider == "mistral" or credential.id == "mistral-pro-api":
+        from ..llm.mistral_subscription import available, MODEL_IDS, BASE_URL
+        if (candidate.provider != "mistral" or credential.id != "mistral-pro-api"
+                or credential.billing_mode != "subscription_api"
+                or credential.base_url != BASE_URL or candidate.model not in MODEL_IDS
+                or set(candidate.quota_pool_ids or ()) != {"mistral-api-local"}
+                or not available(config)):
+            return False
+    if candidate.provider == "gemini" and candidate.model in {"gemini-2.5-flash", "gemini-2.5-flash-lite"}:
+        return False
+    provider = "routing-profile" if pinned is not None else candidate.provider
+    if not route_enabled(config, executor_id_for_provider(provider), provider, candidate.model):
+        return False
     if is_retired_model(candidate.model):
         return False
+    if str(candidate.provider or "").casefold() == "codex-cli":
+        from .llm_model_catalog import codex_cli_account_model_ids
+
+        account_model_ids = codex_cli_account_model_ids()
+        if account_model_ids is not None and candidate.model not in account_model_ids:
+            return False
     shared_openai_key = _uses_shared_openai_key(candidate, credential)
     billing_mode = _effective_candidate_billing_mode(candidate, credential)
+    if candidate.id == GEMINI_NEON_CANDIDATE_ID or (
+        candidate.provider == "gemini" and candidate.model == GEMINI_NEON_MODEL
+    ):
+        if (
+            not allow_gemini_promo
+            or candidate.provider != "gemini"
+            or candidate.model != GEMINI_NEON_MODEL
+            or candidate.effort != GEMINI_NEON_HIGH_EFFORT
+            or credential.id != "gemini-promo"
+            or billing_mode != "promo_credit"
+        ):
+            return False
+    if canonical_provider(candidate.provider) == "gemini" or credential.id in GEMINI_EVIDENCE_PROFILES:
+        quota_ids = set(candidate.quota_pool_ids or ())
+        if (
+            candidate.provider != "gemini"
+            or not _gemini_profile_compatible(credential)
+            or ("vision" in required_capabilities and credential.id != "gemini-free")
+        ):
+            return False
+        if credential.id == "gemini-free":
+            from ..llm.gemini_free_models import BY_MODEL
+            spec = BY_MODEL.get(candidate.model)
+            if (spec is None or candidate.id != spec.candidate_id
+                    or quota_ids != set(spec.quota_ids) or billing_mode != "free_tier"):
+                return False
+        elif (
+            candidate.model not in _GEMINI_PROMO_TEXT_MODELS
+            or quota_ids != {GEMINI_PROMO_MONTHLY_QUOTA_ID}
+            or ("tools" in required_capabilities and not (
+                candidate.id == GEMINI_NEON_CANDIDATE_ID and candidate.model == GEMINI_NEON_MODEL))
+        ):
+            return False
     if not candidate.enabled or (not shared_openai_key and not credential.enabled):
         return False
     if not shared_openai_key and credential.status not in {"ready", "active"}:
         return False
     if billing_mode not in ALLOWED_BILLING_MODES:
         return False
-    if strict_complimentary_only and billing_mode not in {
+    promo_permitted = (
+        allow_gemini_promo and credential.id == "gemini-promo" and billing_mode == "promo_credit"
+    )
+    if strict_complimentary_only and not promo_permitted and billing_mode not in {
         "complimentary",
         "free_tier",
     }:
@@ -866,14 +986,14 @@ def _candidate_matches(
         # request/token limits.
         if str(candidate.provider or "").strip().lower() == "deepseek":
             return False
-        if any(
+        if not promo_permitted and any(
             (quota := (quotas or {}).get(str(quota_id))) is not None
             and str(quota.metric_type or "").strip().lower() == "usd"
             for quota_id in (candidate.quota_pool_ids or [])
         ):
             return False
     if not shared_openai_key and credential.allow_paid_overage:
-        # 無料Teamでは有料超過を許可した認証も自動選択しない。
+        # Free Teamでは有料超過を許可した認証も自動選択しない。
         return False
     if billing_mode == "complimentary" and not candidate.quota_pool_ids:
         return False
@@ -895,9 +1015,16 @@ def _candidate_matches(
         and candidate.cooldown_until > now
     ):
         return False
-    if not _candidate_in_pool(candidate.id, candidate_patterns):
-        return False
     capabilities = {str(value) for value in (candidate.capabilities or [])}
+    if (candidate.id == GEMINI_NEON_CANDIDATE_ID and candidate.provider == "gemini"
+            and candidate.model == GEMINI_NEON_MODEL and credential.id == "gemini-promo"
+            and billing_mode == "promo_credit"
+            and capabilities == {"text", "structured_output", "coding", "long_context"}):
+        # Compatibility with the previously seeded default. Explicitly
+        # restricted candidate capabilities or tool_call_policy stay intact.
+        capabilities.add("tools")
+    if credential.id == "gemini-free":
+        capabilities.add("vision")  # Every model of the free Gemini API takes images.
     if not required_capabilities.issubset(capabilities):
         return False
     if "tools" in required_capabilities:
@@ -1006,18 +1133,28 @@ def _candidate_score(
     candidate: FreeTeamCandidateModel,
     now: datetime,
     quotas: Mapping[str, FreeTeamQuotaPool] | None = None,
+    *,
+    promo_available: Decimal | None = None,
 ) -> tuple[Any, ...]:
     billing_rank = {
         "complimentary": 0,
         "free_tier": 1,
         "promo_credit": 2,
         "subscription_cli": 3,
+        "subscription_api": 3,
     }.get(
         _effective_candidate_billing_mode(
             candidate, candidate.credential_profile
         ),
         9,
     )
+    if billing_rank == 3 and candidate.provider in CLI_PROVIDERS:
+        from src.jobs import quota_status
+        from src.jobs.team_composition import route_id
+        ident = route_id("api_llm", candidate.provider)
+        observation = quota_status.for_model(quota_status.cached(), ident, candidate.model)
+        if quota_status.expires_with_surplus(observation, now):
+            billing_rank = -1
     success_count = int(candidate.success_count or 0)
     failure_count = int(candidate.failure_count or 0)
     success_total = success_count + failure_count
@@ -1058,32 +1195,20 @@ def _candidate_score(
         if quota_pace_deltas
         else 0.0
     )
+    promo_pressure = 0.0
+    if billing_rank == 2 and promo_available is not None and promo_available > 0:
+        budget = _gemini_lease_budget(candidate, now, _candidate_output_token_limit(candidate, None, strict_complimentary_only=False) or 1, {"text"})
+        if budget is not None:
+            promo_pressure = 10.0 * float(min(Decimal("1"), budget[1]["usd"] / promo_available))
     # 同順位ではselection_countを使い、DB共有の公平なローテーションにする。
     return (
         billing_rank,
-        float(candidate.priority or 100) + quota_pressure * 100.0,
+        float(candidate.priority or 100) + quota_pressure * 100.0 + promo_pressure,
         failure_rate,
         int(candidate.selection_count or 0) / max(1, int(candidate.weight or 1)),
         float(candidate.average_latency_ms or 0),
         candidate.id,
     )
-
-
-def _bounded_routing_enabled(config: Any) -> bool:
-    if config is None:
-        return False
-    value = config_get(
-        config,
-        "decision_layer.jev_free_team_routing_enabled",
-        None,
-    )
-    if value is None:
-        return True
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, int) and value in {0, 1}:
-        return bool(value)
-    return str(value).strip().casefold() not in {"", "0", "false", "off", "no"}
 
 
 async def _semantic_candidate_order(
@@ -1095,6 +1220,7 @@ async def _semantic_candidate_order(
     config: Any,
     now: datetime,
     quotas: Mapping[str, FreeTeamQuotaPool],
+    promo_available: Decimal | None = None,
     receipt_sink: list[DecisionReceipt] | None = None,
 ) -> list[FreeTeamCandidateModel]:
     """Reorder only a near-tied, already-safe cohort; never widen eligibility.
@@ -1105,8 +1231,9 @@ async def _semantic_candidate_order(
     """
     if (
         len(candidates) < 2
+        or all(item.credential_profile_id == "gemini-free" for item in candidates)
         or not str(prompt or "").strip()
-        or not _bounded_routing_enabled(config)
+        or config is None
     ):
         return candidates
 
@@ -1123,20 +1250,20 @@ async def _semantic_candidate_order(
             CandidateDecisionError,
             CandidateDecisionRouter,
         )
+        from .decision_provider import selected_decision_service
         from .jev_decision_service import JevDecisionService
         from .outbound_privacy_service import (
             ExternalProviderBlocked,
             OutboundPrivacyGateway,
             PrivacyError,
-            current_effective_privacy_mode,
         )
     except Exception:
         return candidates
 
-    if current_effective_privacy_mode(config) == "local_only":
-        return candidates
-
-    scored = [(item, _candidate_score(item, now, quotas)) for item in candidates]
+    scored = [
+        (item, _candidate_score(item, now, quotas, promo_available=promo_available))
+        for item in candidates
+    ]
     best = scored[0][1]
     cohort: list[FreeTeamCandidateModel] = []
     for item, score in scored:
@@ -1167,8 +1294,10 @@ async def _semantic_candidate_order(
     }
     router = CandidateDecisionRouter(
         llm_choose=_never_llm,
-        jev=JevDecisionService(
+        jev=selected_decision_service(
+            config,
             OutboundPrivacyGateway(config),
+            jev_factory=JevDecisionService,
             timeout_seconds=5,
             max_retries=0,
             purpose="routing",
@@ -1189,7 +1318,11 @@ async def _semantic_candidate_order(
             },
             (
                 "Choose the best suited model candidate for the task intent from "
-                "this Host-approved near-tied cohort. Do not optimize around "
+                "this Host-approved near-tied cohort. Compare the declared capabilities, "
+                "quality class and input/output capacity with the actual task; prefer the "
+                "candidate that covers the necessary modality and complexity, using latency "
+                "only to distinguish otherwise suitable candidates. Do not invent model "
+                "capabilities or choose by model-name familiarity. Do not optimize around "
                 "billing, quota, credentials, or permissions; the Host owns them."
             ),
             bounded_candidates,
@@ -1202,22 +1335,17 @@ async def _semantic_candidate_order(
         return candidates
 
     selected = next((item for item in cohort if item.id == choice.choice), None)
-    shadow = str(config_get(config, "decision_layer.jev_free_team_shadow_mode", False)).strip().casefold() in {"true", "1", "on", "yes"}
     receipt = finalize_decision_receipt(
         getattr(choice, "receipt", None),
         baseline_candidate=candidates[0].id,
-        shadow_candidate=selected.id if shadow and selected is not None else "",
         agreement=(candidates[0].id == selected.id) if selected is not None else None,
-        shadow_mode=shadow,
-        host_action="preserve_order" if shadow or selected is None else "reorder",
-        outcome="ordering_preserved" if shadow or selected is None else "reordered",
+        host_action="preserve_order" if selected is None else "reorder",
+        outcome="ordering_preserved" if selected is None else "reordered",
         validation_result="host_candidate_valid" if selected is not None else "abstained",
     )
     if receipt is not None and receipt_sink is not None:
         receipt_sink.append(receipt)
     if selected is None:
-        return candidates
-    if shadow:
         return candidates
 
     # Host-side identity revalidation before the later locked hard-constraint
@@ -1226,6 +1354,8 @@ async def _semantic_candidate_order(
 
 
 def _lease_effort(intent: RouteIntent, candidate: FreeTeamCandidateModel) -> str:
+    if candidate.provider == "gemini" and candidate.model == GEMINI_NEON_MODEL:
+        return GEMINI_NEON_HIGH_EFFORT
     if intent.effort:
         return intent.effort
     candidate_effort = str(candidate.effort or "")
@@ -1285,6 +1415,323 @@ GEMINI_FREE_QUOTA_IDS = frozenset(
     {"gemini-free-rpm", "gemini-free-tpm", "gemini-free-rpd"}
 )
 _GEMINI_FREE_CREDENTIAL_PROFILE_ID = "gemini-free"
+GEMINI_EVIDENCE_PROFILES = frozenset({"gemini-free", "gemini-promo"})
+from ..llm.gemini_free_models import BY_MODEL as _GEMINI_FREE_MODELS
+_GEMINI_PROMO_TEXT_MODELS = frozenset(
+    {
+        "gemini-2.5-flash", "gemini-3-flash-preview", "gemini-3.1-flash-lite",
+        "gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-4-argon", GEMINI_NEON_MODEL,
+    }
+)
+# A published calendar date without a time zone can start up to 14 hours
+# before its UTC midnight, so a lease must cover that overlap.
+_GEMINI_BILLING_DATE_LOOKAHEAD = timedelta(hours=14)
+_GEMINI_FLASH_REDIRECT_DATE = datetime(2026, 12, 1)
+_MIN_GEMINI_CREDIT_MARGIN = Decimal("0.01")
+
+
+def _gemini_free_model_supported(model: str, valid_until: datetime) -> bool:
+    return model in _GEMINI_FREE_MODELS
+
+
+def gemini_promo_mode(quota: FreeTeamQuotaPool) -> str:
+    return (quota.reset_policy or {}).get("promo_mode", "monthly_cap")
+
+
+def _gemini_key_binding(profile: FreeTeamCredentialProfile, api_key: str) -> str:
+    identity = [profile.id, str(profile.updated_at or ""), api_key]
+    return hashlib.sha256(json.dumps(identity).encode("utf-8")).hexdigest()
+
+
+async def _latest_gemini_evidence(
+    session: AsyncSession, profile_id: str
+) -> FreeTeamGeminiCreditEvidence | None:
+    return await session.scalar(
+        select(FreeTeamGeminiCreditEvidence)
+        .where(FreeTeamGeminiCreditEvidence.credential_profile_id == profile_id)
+        .order_by(FreeTeamGeminiCreditEvidence.observed_at.desc())
+        .limit(1)
+    )
+
+
+def _gemini_profile_compatible(profile: FreeTeamCredentialProfile) -> bool:
+    return (
+        profile.id in GEMINI_EVIDENCE_PROFILES
+        and profile.provider == "gemini"
+        and profile.authentication_type == "api_key"
+        and str(profile.base_url or "").strip().rstrip("/") in {"", "https://generativelanguage.googleapis.com"}
+        and not profile.allow_paid_overage
+        and profile.billing_mode == (
+            "free_tier" if profile.id == "gemini-free" else "promo_credit"
+        )
+    )
+
+
+def _gemini_browser_binding(
+    record: FreeTeamGeminiCreditEvidence | None, fingerprint: str, *, allow_owner_enrolment: bool = False,
+) -> bool:
+    return bool(
+        record and record.credential_fingerprint == fingerprint
+        and record.payload.get("source") in {"google_console_manual", "google_ai_studio_browser"}
+        and all(record.payload.get(field) is True for field in ("verified", "complete", "account_project_key_verified"))
+        and (record.payload.get("google_account_fingerprint")
+             or allow_owner_enrolment and record.payload.get("source") == "google_console_manual")
+        and record.payload.get("billing_account_id") and record.payload.get("project_id")
+    )
+
+
+async def gemini_browser_sync_scope(
+    session: AsyncSession, *, config: Any = None, allow_owner_enrolment: bool = False,
+) -> tuple[str, str, str, str]:
+    profile = await session.get(FreeTeamCredentialProfile, "gemini-promo")
+    api_key = _credential_api_key(profile, config) if profile and _gemini_profile_compatible(profile) else ""
+    previous = await _latest_gemini_evidence(session, "gemini-promo") if api_key else None
+    if not previous or not _gemini_browser_binding(previous, _gemini_key_binding(profile, api_key),
+                                                  allow_owner_enrolment=allow_owner_enrolment):
+        raise FreeTeamUnavailableError("credit_admin_confirmation_required")
+    return (str(previous.id), previous.payload["billing_account_id"], previous.payload["project_id"],
+            previous.payload.get("google_account_fingerprint") or "")
+
+
+def _gemini_ordinary_keys(config: Any) -> tuple[Any, ...]:
+    """Ordinary Gemini keys that count as billed.
+
+    When ``.env`` deliberately points ``GEMINI_API_KEY`` at the free key
+    (``GEMINI_API_KEY=${GEMINI_FREE_API_KEY}`` together with
+    ``AOITALK_GEMINI_API_KEY_FROM_FREE=1``), that copy is the free key itself,
+    not a billed key, so it is left out. ``GOOGLE_API_KEY`` always counts.
+    """
+    ordinary = (config_get(config, "gemini_api_key", ""), os.getenv("GEMINI_API_KEY"))
+    free_key = str(os.getenv("GEMINI_FREE_API_KEY") or "").strip()
+    if os.getenv("AOITALK_GEMINI_API_KEY_FROM_FREE") == "1" and free_key:
+        ordinary = tuple(key for key in ordinary if str(key or "").strip() != free_key)
+    return ordinary
+
+
+def _gemini_paid_keys(promo_profile: FreeTeamCredentialProfile | None, config: Any) -> tuple[str, ...]:
+    paid_keys = (
+        *_gemini_ordinary_keys(config),
+        os.getenv("GOOGLE_API_KEY"),
+        os.getenv("GEMINI_PROMO_API_KEY"),
+        # Billed keys kept for reference only. No route reads this name, and
+        # the free route refuses any key listed here.
+        os.getenv("GEMINI_PAID_API_KEY"),
+        _credential_api_key(promo_profile, config) if promo_profile else "",
+    )
+    return tuple(sorted({str(key).strip() for key in paid_keys if key and str(key).strip()}))
+
+
+def _gemini_free_key_conflicts(api_key: str, promo_profile: FreeTeamCredentialProfile | None, config: Any) -> bool:
+    return api_key in _gemini_paid_keys(promo_profile, config)
+
+
+async def record_gemini_observation(
+    session: AsyncSession, profile_id: str, payload: dict[str, Any], actor: str,
+    *, config: Any = None, now: datetime | None = None,
+    browser_observation: GeminiCreditObservation | None = None, expected_evidence_id: str | None = None,
+    bank_quote: BankQuote | None = None, refresh_owner: str | None = None, identified_account: str | None = None,
+) -> None:
+    now = _utc_naive(now or _utcnow())
+    # Serialize evidence and credential changes, including cross-profile project checks.
+    profiles = (await session.scalars(
+        select(FreeTeamCredentialProfile)
+        .where(FreeTeamCredentialProfile.id.in_(GEMINI_EVIDENCE_PROFILES))
+        .order_by(FreeTeamCredentialProfile.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )).all()
+    profile = next(item for item in profiles if item.id == profile_id)
+    api_key = _credential_api_key(profile, config)
+    if not _gemini_profile_compatible(profile) or not api_key:
+        raise FreeTeamUnavailableError("gemini_credential_unverified")
+    binding = _gemini_key_binding(profile, api_key)
+    checked_at = now.replace(tzinfo=timezone.utc)
+    previous = await _latest_gemini_evidence(session, profile_id)
+    if browser_observation is not None:
+        enrol_identity = bool(identified_account and refresh_owner == actor and bank_quote is not None)
+        if profile_id != "gemini-promo" or not previous or not _gemini_browser_binding(
+            previous, binding, allow_owner_enrolment=enrol_identity
+        ):
+            raise FreeTeamUnavailableError("credit_admin_confirmation_required")
+        if str(previous.id) != expected_evidence_id:
+            raise FreeTeamUnavailableError("gemini_observation_changed")
+        try:
+            payload = reconcile_browser_credit(previous.payload, browser_observation)
+        except ValueError as exc:
+            code = str(exc)
+            if code not in {"billing_scope_mismatch", "credit_admin_confirmation_required"}:
+                code = "invalid_evidence"
+            raise FreeTeamUnavailableError(code) from None
+        except (KeyError, TypeError, ArithmeticError, AttributeError):
+            raise FreeTeamUnavailableError("invalid_evidence") from None
+        if identified_account is not None:
+            if (not enrol_identity or previous.payload.get("google_account_fingerprint")
+                    or not re.fullmatch(r"[a-f0-9]{64}", identified_account)):
+                raise FreeTeamUnavailableError("google_account_unverified")
+            payload["google_account_fingerprint"] = identified_account
+        if bank_quote is not None and refresh_owner:
+            try:
+                payload = apply_quote(payload, bank_quote, checked_at)
+            except ValueError as exc:
+                raise FreeTeamUnavailableError(str(exc)) from None
+            payload["automatic_refresh"] = {"policy": MUFG_FX_POLICY, "owner": refresh_owner}
+        payload["manual_binding_observation_id"] = previous.payload.get(
+            "manual_binding_observation_id", str(previous.id)
+        )
+    if profile_id == "gemini-promo":
+        result = evaluate_credit_evidence(
+            {**payload, "credential_fingerprint": binding},
+            credential_fingerprint=binding, now=checked_at,
+        )
+    else:
+        result = evaluate_free_evidence(payload, now=checked_at)
+        other = await _latest_gemini_evidence(session, "gemini-promo")
+        promo_profile = next(item for item in profiles if item.id == "gemini-promo")
+        if (
+            _gemini_free_key_conflicts(api_key, promo_profile, config)
+            or (other and other.payload.get("project_id") == payload.get("project_id"))
+        ):
+            raise FreeTeamUnavailableError("gemini_free_project_has_billing")
+    if not result["eligible"]:
+        raise FreeTeamUnavailableError(result["reason"])
+    observed_at = datetime.fromisoformat(payload["observed_at"])
+    if previous:
+        if _utc_naive(observed_at) <= _utc_naive(previous.observed_at):
+            raise FreeTeamUnavailableError("gemini_observation_out_of_order")
+        if previous.credential_fingerprint == binding and any(
+            previous.payload.get(key) != payload.get(key)
+            for key in ("project_id", "billing_account_id")
+        ):
+            raise FreeTeamUnavailableError("gemini_observation_scope_mismatch")
+        if (
+            profile_id == "gemini-promo" and previous.credential_fingerprint == binding
+            and "google_account_fingerprint" not in payload
+            and previous.payload.get("google_account_fingerprint")
+        ):
+            payload = {**payload, "google_account_fingerprint": previous.payload["google_account_fingerprint"]}
+    session.add(FreeTeamGeminiCreditEvidence(
+        credential_profile_id=profile_id, credential_fingerprint=binding,
+        observed_at=observed_at, actor=actor, payload=payload,
+        created_at=checked_at,
+    ))
+
+
+async def _gemini_evidence_status(
+    session: AsyncSession,
+    profile: FreeTeamCredentialProfile,
+    api_key: str,
+    now: datetime,
+    *, config: Any = None, model: str = "",
+) -> tuple[FreeTeamGeminiCreditEvidence | None, dict[str, Any]]:
+    if not _gemini_profile_compatible(profile) or not api_key:
+        return None, {"eligible": False, "reason": "gemini_credential_unverified"}
+    if profile.id == "gemini-free":
+        # Only the configured dedicated credential can authorize this route.
+        # Do not load observations, infer billing from quota or contact Google.
+        if api_key != _credential_api_key(profile, config):
+            return None, {"eligible": False, "reason": "gemini_credential_binding_mismatch"}
+        promo = await session.get(FreeTeamCredentialProfile, "gemini-promo")
+        if _gemini_free_key_conflicts(api_key, promo, config):
+            return None, {"eligible": False, "reason": "gemini_free_project_has_billing"}
+        return None, {"eligible": True, "reason": "gemini_dedicated_free_key"}
+    record = await _latest_gemini_evidence(session, profile.id)
+    if record is None:
+        return None, {"eligible": False, "reason": "gemini_observation_missing"}
+    binding = _gemini_key_binding(profile, api_key)
+    if binding != record.credential_fingerprint:
+        return record, {"eligible": False, "reason": "gemini_credential_binding_mismatch"}
+    payload = record.payload
+    return record, evaluate_credit_evidence(
+        {**payload, "credential_fingerprint": record.credential_fingerprint},
+        credential_fingerprint=binding,
+        now=now.replace(tzinfo=timezone.utc),
+    )
+
+
+@lru_cache(maxsize=1)
+def _gemini_credit_price_catalog():
+    from .pricing.engine import PricingEngine
+
+    return PricingEngine.from_catalog_file()
+
+
+def _gemini_promo_price(
+    model: str, now: datetime, valid_until: datetime
+) -> tuple[Decimal, Decimal] | None:
+    if model not in _GEMINI_PROMO_TEXT_MODELS:
+        return None
+    catalog = _gemini_credit_price_catalog()
+    supported_models = {model}
+    if model == "gemini-2.5-flash":
+        supported_models.add("gemini-3.5-flash-lite")
+    source = GEMINI_NEON_PRICING_SOURCE if model == GEMINI_NEON_MODEL else "https://ai.google.dev/gemini-api/docs/pricing"
+    quoted_rates: list[tuple[Decimal, Decimal]] = []
+    for moment in (_utc_naive(now), _utc_naive(valid_until) + _GEMINI_BILLING_DATE_LOOKAHEAD):
+        rule = catalog.resolve("gemini", model, at=moment)
+        if (
+            rule is None
+            or rule.canonical_model not in supported_models
+            or rule.source != source
+            or rule.pricing_kind != "flat_token"
+            or rule.long_context is not None
+            or rule.tool_rates
+            or rule.rates.keys() != {"input", "output", "cached_input"}
+            or any(not amount.is_finite() or amount <= 0 for amount in rule.rates.values())
+            or rule.rates["cached_input"] > rule.rates["input"]
+        ):
+            return None
+        quoted_rates.append((rule.rates["input"], rule.rates["output"]))
+    # Reserve the higher applicable rates during transitions. Cache reads
+    # are booked as full-price input, and thinking is booked as output.
+    current, later = quoted_rates
+    return max(current[0], later[0]), max(current[1], later[1])
+
+
+def _gemini_lease_budget(
+    candidate: FreeTeamCandidateModel, now: datetime, output_limit: int,
+    capabilities: set[str],
+) -> tuple[dict[str, Any], dict[str, Decimal]] | None:
+    options = dict(candidate.provider_options or {})
+    request_count = max(8, int(options.get("max_requests_per_turn") or 8)) if "tools" in capabilities else 1
+    input_limit = int(candidate.max_input_tokens or 1)
+    neon = candidate.model == GEMINI_NEON_MODEL
+    max_output = GEMINI_SYNCHRONOUS_OUTPUT_LIMITS.get(candidate.model, 0)
+    if (candidate.credential_profile_id != "gemini-promo" or not 1 <= input_limit <= 100_000
+            or not 1 <= output_limit <= max_output or int(candidate.timeout_seconds or 120) > 840):
+        return None
+    valid_until = now + timedelta(seconds=int(candidate.timeout_seconds or 120) + 30)
+    rates = _gemini_promo_price(candidate.model, now, valid_until)
+    if rates is None:
+        return None
+    options.update(input_usd_per_million=rates[0], output_usd_per_million=rates[1])
+    input_tokens = Decimal(input_limit * request_count)
+    output_tokens = Decimal(output_limit * request_count)
+    # Neon applies maxOutputTokens to thinking and visible output together.
+    billed_output = output_tokens if neon else 2 * output_tokens
+    usd = (input_tokens * rates[0] + billed_output * rates[1]) / Decimal("1000000")
+    usd = usd.quantize(Decimal("0.000001"), rounding=ROUND_CEILING)
+    return options, {
+        "input_tokens": input_tokens, "output_tokens": output_tokens,
+        "reasoning_tokens": output_tokens, "total_tokens": input_tokens + billed_output,
+        "requests": Decimal(request_count), "usd": usd,
+    }
+
+
+def _fit_gemini_credit_budget(candidate, now, output_limit, capabilities, available):
+    """Largest output supported by the SDK and remaining credit, incl. thinking."""
+    low, high = 1, output_limit
+    best = None
+    while low <= high:
+        middle = (low + high) // 2
+        budget = _gemini_lease_budget(candidate, now, middle, capabilities)
+        if budget is None:
+            return None
+        if budget[1]["usd"] <= available:
+            best = (middle, *budget)
+            low = middle + 1
+        else:
+            high = middle - 1
+    return best
 
 
 def _is_gemini_promo_usd_quota(quota: FreeTeamQuotaPool) -> bool:
@@ -1297,10 +1744,7 @@ def _is_gemini_promo_usd_quota(quota: FreeTeamQuotaPool) -> bool:
 def _matches_selected_free_credential_snapshot(
     reservation: FreeTeamReservation,
 ) -> bool:
-    """Match the selected credential snapshot, not actual Google billing.
-
-    Legacy, incomplete, and malformed snapshots remain unverified.
-    """
+    """Exclude only admitted dedicated free-key or historical verified free requests."""
     usage = reservation.estimated_usage
     if not isinstance(usage, Mapping):
         return False
@@ -1311,6 +1755,7 @@ def _matches_selected_free_credential_snapshot(
     if (
         profile_id.strip() != _GEMINI_FREE_CREDENTIAL_PROFILE_ID
         or billing_mode.strip().casefold() != "free_tier"
+        or not (usage.get("gemini_observation_id") or usage.get("gemini_dedicated_free_key") is True)
     ):
         return False
     raw_pool_ids = reservation.quota_pool_ids
@@ -1319,11 +1764,17 @@ def _matches_selected_free_credential_snapshot(
     if not all(isinstance(item, str) for item in raw_pool_ids):
         return False
     pool_ids = set(raw_pool_ids)
-    return bool(pool_ids) and pool_ids.issubset(GEMINI_FREE_QUOTA_IDS)
+    from ..llm.gemini_free_models import BY_MODEL
+    spec = BY_MODEL.get(usage.get("model"))
+    exact_model = spec is not None and reservation.candidate_id == spec.candidate_id and pool_ids == set(spec.quota_ids)
+    if usage.get("gemini_dedicated_free_key") is True:
+        return exact_model
+    return bool(pool_ids) and (pool_ids.issubset(GEMINI_FREE_QUOTA_IDS) or exact_model)
 
 
 async def _gemini_promo_cross_route_usage(
-    session: AsyncSession, billing_scope_id: str, now: datetime
+    session: AsyncSession, billing_scope_id: str, now: datetime,
+    *, credit_history: bool = False, since: datetime | None = None,
 ) -> dict[str, Any]:
     """Count potentially billable Gemini requests in the UTC month.
 
@@ -1341,6 +1792,8 @@ async def _gemini_promo_cross_route_usage(
         or _gemini_promo_scope(quota) != scope
         or policy.get("kind") != "monthly"
         or str(policy.get("timezone", "UTC")).upper() != "UTC"
+        or policy.get("day", 1) != 1
+        or policy.get("hour", 0) != 0
     ):
         raise FreeTeamUnavailableError("gemini_promo_scope_unverified")
 
@@ -1350,6 +1803,9 @@ async def _gemini_promo_cross_route_usage(
         end = start.replace(year=start.year + 1, month=1)
     else:
         end = start.replace(month=start.month + 1)
+    if credit_history:
+        start = _utc_naive(since) if since is not None else datetime.min
+        end = current
 
     # A historical scope does not prove which credential was used. Count all
     # independent Gemini rows conservatively, including other explicit scopes.
@@ -1425,16 +1881,32 @@ async def _gemini_promo_cross_route_usage(
             if (
                 not isinstance(pool_ids, (list, tuple, set, frozenset))
                 or not all(isinstance(item, str) for item in pool_ids)
-                or GEMINI_PROMO_MONTHLY_QUOTA_ID not in pool_ids
-                or (
-                    reservation.estimated_usage.get("credential_profile_id")
-                    == _GEMINI_FREE_CREDENTIAL_PROFILE_ID
-                    and reservation.estimated_usage.get("billing_mode") == "free_tier"
-                )
-                or reservation.status not in {"reserved", "uncertain", "committed"}
             ):
                 raise FreeTeamUnavailableError("gemini_promo_reservation_unverified")
-            continue
+            # Legacy free-key requests could have reached a paid project even
+            # when the local quota lease was released. A persisted usage row
+            # with the exact legacy identity must be charged as cross-route
+            # usage, never excluded as free. Released promo or malformed
+            # reservations remain unverified; price validation below is mandatory.
+            legacy_released_free = (
+                reservation.status == "released"
+                and reserved_scope is None
+                and row_scope.casefold() in {"", "default"}
+                and set(pool_ids) == GEMINI_FREE_QUOTA_IDS
+                and reservation.estimated_usage.get("credential_profile_id") == "gemini-free"
+                and reservation.estimated_usage.get("billing_mode") == "free_tier"
+                and not reservation.estimated_usage.get("gemini_observation_id")
+                and (reservation.candidate_id, row["model"]) in {
+                    ("gemini-free-flash", "gemini-2.5-flash"),
+                    ("gemini-free-lite", "gemini-2.5-flash-lite"),
+                }
+            )
+            if reservation.status not in {"reserved", "uncertain", "committed"} and not legacy_released_free:
+                raise FreeTeamUnavailableError("gemini_promo_reservation_unverified")
+            if GEMINI_PROMO_MONTHLY_QUOTA_ID in pool_ids:
+                if reserved_scope != scope:
+                    raise FreeTeamUnavailableError("gemini_promo_scope_mismatch")
+                continue
 
         state = str(row["pricing_status"] or "").lower()
         if state not in {"priced", "provider_reported", "estimated"}:
@@ -1442,18 +1914,18 @@ async def _gemini_promo_cross_route_usage(
         actual = row["provider_reported_cost"]
         if state == "provider_reported" and actual is None:
             raise FreeTeamUnavailableError("gemini_promo_usage_price_unknown")
-        source_value = (
-            actual if actual is not None else row["list_total_cost"]
-        )
         try:
-            amount = Decimal(str(source_value))
+            list_price = Decimal(str(row["list_total_cost"])) if row["list_total_cost"] is not None else None
+            reported_price = Decimal(str(actual)) if actual is not None else None
+            amounts = [value for value in (list_price, reported_price) if value is not None]
+            if not amounts or any(not amount.is_finite() or amount < 0 for amount in amounts):
+                raise ValueError
+            amount = max(amounts)
         except (TypeError, ValueError, ArithmeticError):
             raise FreeTeamUnavailableError(
                 "gemini_promo_usage_price_unknown"
             ) from None
-        if not amount.is_finite() or amount < 0:
-            raise FreeTeamUnavailableError("gemini_promo_usage_price_unknown")
-        if actual is None and amount == 0:
+        if amount == 0:
             # Missing/unpriced usage must not be treated as free just because
             # a locally calculated list-cost field rounded to zero.
             raise FreeTeamUnavailableError("gemini_promo_usage_price_unknown")
@@ -1474,20 +1946,27 @@ async def _gemini_promo_cross_route_usage(
 
 
 async def _gemini_promo_uncertain_hold_total(
-    session: AsyncSession,
+    session: AsyncSession, *, observed_through: datetime | None = None,
 ) -> Decimal:
-    """Validate and total full booked holds for unresolved promo USD requests."""
+    """Total unknown holds, optionally only those covered by a newer credit observation."""
     rows = (
         await session.execute(
             select(
                 FreeTeamReservation.quota_pool_ids,
                 FreeTeamReservation.estimated_usage,
                 FreeTeamReservation.actual_usage,
+                FreeTeamReservation.finalized_at,
+                FreeTeamReservation.expires_at,
             ).where(FreeTeamReservation.status == "uncertain")
         )
     ).all()
     total = Decimal("0")
-    for raw_pool_ids, raw_estimate, raw_actual in rows:
+    for raw_pool_ids, raw_estimate, raw_actual, finalized, expires in rows:
+        terminal = finalized or expires
+        if observed_through is not None and (
+            terminal is None or _utc_naive(terminal) > _utc_naive(observed_through)
+        ):
+            continue
         estimate = raw_estimate if isinstance(raw_estimate, Mapping) else {}
         original_holds = estimate.get("quota_reservations")
         if not isinstance(original_holds, Mapping):
@@ -1541,36 +2020,158 @@ async def _gemini_promo_uncertain_hold_total(
     return total
 
 
+async def _gemini_promo_settled_since(
+    session: AsyncSession, since: datetime | None
+) -> Decimal:
+    statement = (
+        select(FreeTeamReservation)
+        .join(FreeTeamCandidateModel, FreeTeamCandidateModel.id == FreeTeamReservation.candidate_id)
+        .where(
+            FreeTeamCandidateModel.provider == "gemini",
+            FreeTeamReservation.status.in_(("committed", "uncertain")),
+        )
+        .limit(_GEMINI_PROMO_MAX_USAGE_ROWS + 1)
+    )
+    if since is not None:
+        statement = statement.where(or_(
+            FreeTeamReservation.finalized_at >= _utc_naive(since),
+            FreeTeamReservation.finalized_at.is_(None),
+        ))
+    rows = (await session.scalars(statement)).all()
+    if len(rows) > _GEMINI_PROMO_MAX_USAGE_ROWS:
+        raise FreeTeamUnavailableError("gemini_promo_usage_incomplete")
+    total = Decimal("0")
+    for reservation in rows:
+        if GEMINI_PROMO_MONTHLY_QUOTA_ID not in (reservation.quota_pool_ids or ()):
+            continue
+        actual = reservation.actual_usage or {}
+        value = (actual.get("quota_actual") or {}).get(GEMINI_PROMO_MONTHLY_QUOTA_ID)
+        if value is None and reservation.status == "uncertain":
+            continue  # The unresolved amount remains in reserved.
+        try:
+            amount = Decimal(str(value))
+        except (TypeError, ValueError, ArithmeticError):
+            raise FreeTeamUnavailableError("gemini_promo_usage_incomplete") from None
+        if not amount.is_finite() or amount <= 0:
+            raise FreeTeamUnavailableError("gemini_promo_usage_incomplete")
+        total += amount
+    return total
+
+
 async def _gemini_promo_quota_snapshot(
-    session: AsyncSession, quota: FreeTeamQuotaPool, now: datetime
+    session: AsyncSession, quota: FreeTeamQuotaPool, now: datetime, config: Any = None,
+    *,
+    evidence: tuple[FreeTeamGeminiCreditEvidence | None, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Fail-closed promo balance, shared by admission and status projection."""
     if (
-        quota.id != GEMINI_PROMO_MONTHLY_QUOTA_ID
-        or str(quota.metric_type).lower() != "usd"
+        not _is_gemini_promo_usd_quota(quota)
+        or quota.credential_profile_id != "gemini-promo"
     ):
         raise FreeTeamUnavailableError("gemini_promo_quota_invalid")
+    mode = gemini_promo_mode(quota)
+    if mode not in {"monthly_cap", "credit_balance"}:
+        raise FreeTeamUnavailableError("gemini_promo_quota_invalid")
+    if evidence is None:
+        profile = await session.get(FreeTeamCredentialProfile, "gemini-promo")
+        if profile is None or not profile.enabled or profile.status not in {"active", "ready"}:
+            raise FreeTeamUnavailableError("gemini_credential_unverified")
+        api_key = _credential_api_key(profile, config)
+        if not api_key:
+            raise FreeTeamUnavailableError("gemini_credential_unverified")
+        evidence = await _gemini_evidence_status(session, profile, api_key, now, config=config)
+    record, observed = evidence
+    if record is None or not observed["eligible"]:
+        raise FreeTeamUnavailableError(observed["reason"])
     scope = _gemini_promo_scope(quota)
-    external = await _gemini_promo_cross_route_usage(session, scope, now)
     expired = bool(quota.window_end and _utc_naive(quota.window_end) <= _utc_naive(now))
     consumed = Decimal("0") if expired else _decimal(quota.consumed)
     reserved = _decimal(quota.reserved)
     provider_delta = Decimal("0") if expired else quota.provider_sync_delta
     limit = min(Decimal("10"), _decimal(quota.limit_value))
-    safety = quota.safety_margin
-    amounts = (consumed, reserved, provider_delta, limit, safety)
+    margin_units = _decimal(quota.safety_margin_units)
+    margin_ratio = max(_MIN_GEMINI_CREDIT_MARGIN, _decimal(quota.safety_margin_ratio))
+    balance = observed["available_usd"]
+    amounts = (consumed, reserved, provider_delta, limit, margin_units, margin_ratio, balance)
     if any(not amount.is_finite() or amount < 0 for amount in amounts):
         raise FreeTeamUnavailableError("gemini_promo_quota_invalid")
     uncertain_holds = await _gemini_promo_uncertain_hold_total(session)
     if reserved < uncertain_holds:
         raise FreeTeamUnavailableError("gemini_promo_hold_unverified")
+    # A fresh dashboard can still lag. Never release an uncertain hold on age alone.
+    observed_at = _reservation_timestamp(record.payload.get("observed_at"))
+    if observed_at is None:
+        raise FreeTeamUnavailableError("gemini_observation_missing")
+    since = _utc_naive(observed_at) - timedelta(minutes=2)
+    live_reserved = reserved
+    external = await _gemini_promo_cross_route_usage(session, scope, now, credit_history=True, since=since)
+    settled = await _gemini_promo_settled_since(session, since)
+    available = balance - max(margin_units, balance * margin_ratio) - settled - live_reserved - external["amount"]
+    monthly_external = await _gemini_promo_cross_route_usage(session, scope, now)
+    monthly = limit - max(margin_units, limit * margin_ratio) - consumed - reserved - provider_delta - monthly_external["amount"]
+    available = min(available, monthly)
     if quota.status not in {"active", "exhausted"}:
-        return {"available": Decimal("0"), "cross_route": external}
-    available = max(
-        Decimal("0"),
-        limit - safety - consumed - reserved - provider_delta - external["amount"],
+        available = Decimal("0")
+    return {
+        "available": max(Decimal("0"), available), "cross_route": external,
+        "settled": settled, "reserved": live_reserved, "observation_available_usd": balance,
+    }
+
+
+async def gemini_observation_state(
+    session: AsyncSession, profile_id: str, *, config: Any = None
+) -> dict[str, Any]:
+    now = _utcnow()
+    profile = await session.get(FreeTeamCredentialProfile, profile_id)
+    record, result = await _gemini_evidence_status(
+        session, profile, _credential_api_key(profile, config), now, config=config
     )
-    return {"available": available, "cross_route": external}
+    if profile_id == "gemini-free":
+        # An optional historical observation remains visible in the settings API.
+        record = await _latest_gemini_evidence(session, profile_id)
+    state = {
+        "profile_id": profile_id, "sync_status": "not_required" if profile_id == "gemini-free" else "manual_required",
+        "next_credit_expiry": result["next_expiry"].isoformat() if result.get("next_expiry") else None,
+        "evidence_valid_until": result["valid_until"].isoformat() if result.get("valid_until") else None,
+        "reason": result["reason"],
+        "status": "observed" if result["eligible"] else "blocked",
+        "observation": {
+            **record.payload, "id": str(record.id),
+            "automatic_refresh_policy": (record.payload.get("automatic_refresh") or {}).get("policy"),
+            "recorded_at": _utc_naive(record.created_at).replace(tzinfo=timezone.utc).isoformat(),
+        } if record else None,
+    }
+    if profile_id == "gemini-promo" and _gemini_browser_binding(
+        record, _gemini_key_binding(profile, _credential_api_key(profile, config)),
+    ):
+        state["sync_status"] = "browser_available"
+    if not profile.enabled:
+        state.update(status="blocked", reason="gemini_credential_disabled")
+    elif profile.status not in {"active", "ready"}:
+        state.update(status="blocked", reason="gemini_credential_unverified")
+    if profile_id == "gemini-promo":
+        quota = await session.get(FreeTeamQuotaPool, GEMINI_PROMO_MONTHLY_QUOTA_ID)
+        mode = gemini_promo_mode(quota)
+        state.update(
+            promo_mode=mode if mode in {"monthly_cap", "credit_balance"} else None,
+            available_usd=0.0,
+            local_used_usd=float(quota.consumed), local_reserved_usd=float(quota.reserved),
+        )
+        if state["status"] == "observed":
+            try:
+                snapshot = await _gemini_promo_quota_snapshot(session, quota, now, config, evidence=(record, result))
+            except FreeTeamUnavailableError as exc:
+                state.update(status="blocked", reason=str(exc))
+            else:
+                state.update(
+                    available_usd=float(snapshot["available"]),
+                    local_used_usd=float(snapshot["settled"]),
+                    local_reserved_usd=float(snapshot["reserved"]),
+                    local_cross_route_usd=float(snapshot["cross_route"]["amount"]),
+                )
+                if snapshot["available"] <= 0:
+                    state.update(status="blocked", reason="budget_exhausted")
+    return state
 
 
 def _read_only_quota_available(
@@ -1632,16 +2233,7 @@ def _read_only_quota_available(
             provider_state=provider_state,
         )["available"]
     elif quota.id == "openrouter-free-rpd":
-        openrouter_tier = free_team_profile(config).get("openrouter_free_tier")
-        if (
-            isinstance(openrouter_tier, bool)
-            or openrouter_tier not in OPENROUTER_FREE_DAILY_TIERS
-        ):
-            openrouter_tier = OPENROUTER_DEFAULT_FREE_DAILY_TIER
-        try:
-            openrouter_provider_limit = Decimal(str(openrouter_tier))
-        except (ArithmeticError, TypeError, ValueError):
-            return None
+        openrouter_provider_limit = Decimal(OPENROUTER_FREE_DAILY_LIMIT)
         if provider_state.get("source") == "openrouter_key_api":
             try:
                 provider_limit = Decimal(str(provider_state.get("provider_limit")))
@@ -1691,11 +2283,6 @@ def _read_only_quota_available(
 def _locked_quota_available(quota: FreeTeamQuotaPool, config: Any) -> Decimal:
     """Return the effective balance after the caller locks and resets a pool."""
 
-    if quota.id == "openrouter-free-rpd":
-        openrouter_tier = free_team_profile(config).get(
-            "openrouter_free_tier", OPENROUTER_DEFAULT_FREE_DAILY_TIER
-        )
-        return quota.available_for_tier(openrouter_free_tier=openrouter_tier)
     if quota.id in OPENAI_DAILY_QUOTA_GROUPS:
         return quota.available_for_tier(
             config_get(config, "openai.usage_tier", None)
@@ -1703,11 +2290,33 @@ def _locked_quota_available(quota: FreeTeamQuotaPool, config: Any) -> Decimal:
     return quota.available
 
 
+def _openai_quota_scope_error(
+    quota: FreeTeamQuotaPool, scope: str, *, allow_observed_scope: bool = True,
+) -> str | None:
+    policy_scope = (quota.reset_policy or {}).get("billing_scope_id")
+    if policy_scope not in {None, scope}:
+        return "billing_scope_mismatch"
+    observation_bound = allow_observed_scope and (quota.provider_sync_state or {}).get("billing_scope_id") == scope
+    if policy_scope is None and (
+        quota.consumed or quota.reserved or (quota.provider_observed_usage and not observation_bound)
+    ):
+        return "billing_scope_unbound_usage"
+    return None
+
+
+def _managed_shared_openai_admission(config: Any) -> bool:
+    """The current, administratively confirmed shared-key setup is fail-closed."""
+    from . import openai_confirmation_service as confirmation
+    return confirmation.managed(config)
+
+
 async def _read_only_openai_quota_available(
     session: AsyncSession,
     quota: FreeTeamQuotaPool,
     config: Any,
     now: datetime,
+    *,
+    require_observation: bool | None = None,
 ) -> Decimal | None:
     """Read the exact OpenAI complimentary cap without reserving it.
 
@@ -1720,20 +2329,19 @@ async def _read_only_openai_quota_available(
 
     if quota.id not in OPENAI_DAILY_QUOTA_GROUPS:
         return None
+    if require_observation is None:
+        require_observation = (quota.id == OPENAI_SOL_QUOTA_ID
+                               and config_get(config, "route_billing.require_openai_observation", False) is True)
+    # No route-local billing marker can opt the real shared key out of
+    # organization-wide accounting.
+    require_observation = require_observation or _managed_shared_openai_admission(config)
     current = _utc_naive(now)
     if quota.window_end is not None and _utc_naive(quota.window_end) <= current:
         return None
     scope = str(config_get(config, "openai.billing_scope_id", "") or "")
-    if not scope:
+    if not scope or _openai_quota_scope_error(quota, scope, allow_observed_scope=require_observation):
         return None
-    policy = dict(quota.reset_policy or {})
-    policy_scope = policy.get("billing_scope_id")
-    if policy_scope not in {None, scope}:
-        return None
-    if policy_scope is None and any(
-        _decimal(getattr(quota, field_name, 0)) > 0
-        for field_name in ("consumed", "reserved", "provider_observed_usage")
-    ):
+    if require_observation and quota.metric_type != "total_tokens":
         return None
     group = OPENAI_DAILY_QUOTA_GROUPS[quota.id]
     try:
@@ -1741,11 +2349,107 @@ async def _read_only_openai_quota_available(
             return None
         central = await _central_unmetered_usage(session, scope, group, current)
         snapshot = _openai_quota_snapshot(
-            quota, config, central_usage=central
+            quota, config, central_usage=central, now=current, require_observation=require_observation,
         )
+        if require_observation:
+            return await _observed_openai_quota_available(session, quota, config, snapshot, now=current)
+        return await _openai_available_after_uncertainty(session, quota, snapshot["available"], now=current)
     except Exception:
         return None
-    return snapshot["available"]
+
+
+async def complimentary_openai_exhausted_until(
+    config: Any,
+    model: str,
+    *,
+    session: AsyncSession | None = None,
+    now: datetime | None = None,
+    request_payload: Mapping[str, Any] | None = None,
+) -> datetime | None:
+    """Return the reset only when the shared daily quota has no available balance.
+
+    Request-specific sizing belongs to the send itself, not a day-long route
+    exclusion. A smaller subsequent request may still use the same model.
+    Unknown or unreadable balance returns None; admission checks it at send time.
+    """
+
+    from ..llm.route_billing import requires_openai_usage_observation
+
+    if openai_billing_mode(config, model) != "complimentary":
+        return None
+    group = complimentary_model_group(str(model or ""))
+    quota_id = next((key for key, value in OPENAI_DAILY_QUOTA_GROUPS.items() if value == group), None)
+    if group is None or quota_id is None:
+        return None
+    own_session = session is None
+    try:
+        if session is None:
+            session = await get_db_session()
+        quota = await session.get(FreeTeamQuotaPool, quota_id)
+        current = _utc_naive(now or _utcnow())
+        if quota is None or quota.window_end is None or _utc_naive(quota.window_end) <= current:
+            return None
+        available = await _read_only_openai_quota_available(
+            session, quota, config, current,
+            require_observation=requires_openai_usage_observation(config, model),
+        )
+        if available is None:
+            return None
+        if available > 0:
+            # Sizing is a per-send concern. Keep this model eligible for later,
+            # smaller turns instead of persisting a day-long quota receipt.
+            return None
+        return _utc_naive(quota.window_end).replace(tzinfo=timezone.utc)
+    except Exception:  # noqa: BLE001 - a preflight never blocks the request it precedes
+        return None
+    finally:
+        if own_session and session is not None:
+            await session.close()
+
+
+async def complimentary_openai_request_too_large(
+    config: Any,
+    model: str,
+    *,
+    max_output_tokens: int | None,
+    session: AsyncSession | None = None,
+    now: datetime | None = None,
+) -> dict[str, int] | None:
+    """Prove a request cannot fit without assuming an approximate input count.
+
+    A missing explicit limit can be fitted by the actual reservation path.
+    Never turn request-specific rejection into a daily exhaustion receipt.
+    """
+    from ..llm.route_billing import requires_openai_usage_observation
+
+    if type(max_output_tokens) is not int or max_output_tokens <= 0:
+        return None
+    if openai_billing_mode(config, model) != "complimentary":
+        return None
+    group = complimentary_model_group(str(model or ""))
+    quota_id = next((key for key, value in OPENAI_DAILY_QUOTA_GROUPS.items() if value == group), None)
+    if quota_id is None:
+        return None
+    own_session = session is None
+    try:
+        if session is None:
+            session = await get_db_session()
+        quota = await session.get(FreeTeamQuotaPool, quota_id)
+        current = _utc_naive(now or _utcnow())
+        if quota is None or quota.window_end is None or _utc_naive(quota.window_end) <= current:
+            return None
+        available = await _read_only_openai_quota_available(
+            session, quota, config, current,
+            require_observation=requires_openai_usage_observation(config, model),
+        )
+        if available is not None and 0 < available < max_output_tokens:
+            return {"available_tokens": int(available), "explicit_output_tokens": max_output_tokens}
+        return None
+    except Exception:  # unknown balance is not proof of a rejected request
+        return None
+    finally:
+        if own_session and session is not None:
+            await session.close()
 
 
 def _strict_openrouter_intent(intent: RouteIntent) -> bool:
@@ -1754,6 +2458,19 @@ def _strict_openrouter_intent(intent: RouteIntent) -> bool:
         or str(pattern).startswith("openrouter-dynamic-")
         for pattern in intent.candidate_ids
     )
+
+
+async def _selection_quotas(session, candidates, intent):
+    """Read only the pools used by metered or reservation-backed candidates."""
+    quota_ids = {
+        qid for item in candidates
+        if item.credential_profile_id != "gemini-free" and _candidate_in_pool(item.id, intent.candidate_ids)
+        for qid in (item.quota_pool_ids or ())
+    }
+    if not quota_ids:
+        return {}
+    result = await session.execute(select(FreeTeamQuotaPool).where(FreeTeamQuotaPool.id.in_(quota_ids)))
+    return {item.id: item for item in result.scalars()}
 
 
 async def preflight_free_team_api_task(
@@ -1769,13 +2486,12 @@ async def preflight_free_team_api_task(
     | None = None,
     now: datetime | None = None,
 ) -> FreeTeamApiTaskPreflight:
-    """Prove a strict complimentary/free-tier candidate before task creation.
+    """Check strict complimentary/free-tier routing before task creation.
 
     This gate is deliberately separate from ``acquire_route_lease``: it never
     calls the provider, reserves quota, creates a reservation, or debits a
-    ledger.  It uses the same strict candidate predicate and request estimate
-    as the normal Free Team route, and returns ``eligible=True`` only when one
-    candidate's complete quota set can cover this request now.
+    ledger. Dedicated Gemini follows local settings and actual cooldowns.
+    Other candidates retain their existing quota checks.
     """
 
     if intent.kind != "pool":
@@ -1815,17 +2531,11 @@ async def preflight_free_team_api_task(
             .scalars()
             .all()
         )
-        quotas = {
-            item.id: item
-            for item in (
-                await session.execute(select(FreeTeamQuotaPool))
-            )
-            .scalars()
-            .all()
-        }
+        quotas = await _selection_quotas(session, candidates, intent)
         openai_verified = False
         if any(
-            item.credential_profile is not None
+            _candidate_in_pool(item.id, intent.candidate_ids)
+            and item.credential_profile is not None
             and _uses_shared_openai_key(item, item.credential_profile)
             for item in candidates
         ):
@@ -1853,6 +2563,12 @@ async def preflight_free_team_api_task(
                 continue
             if not _cli_quota_contract_safe(candidate, quotas):
                 continue
+            if candidate.provider == "gemini":
+                _, evidence = await _gemini_evidence_status(
+                    session, credential, _credential_api_key(credential, config), now_value, config=config, model=candidate.model
+                )
+                if not evidence["eligible"]:
+                    continue
             strict_candidates.append(candidate)
 
         if not strict_candidates:
@@ -1876,6 +2592,8 @@ async def preflight_free_team_api_task(
             if candidate.cooldown_until is not None and candidate.cooldown_until > now_value:
                 saw_cooldown = True
                 continue
+            if candidate.credential_profile_id == "gemini-free":
+                return FreeTeamApiTaskPreflight(True, "eligible", candidate.id, candidate.provider, candidate.model)
             options = dict(candidate.provider_options or {})
             concurrency_limit = max(1, int(options.get("concurrency_limit") or 64))
             if await _active_candidate_reservations(session, candidate.id, now_value) >= concurrency_limit:
@@ -1895,7 +2613,7 @@ async def preflight_free_team_api_task(
                     "_max_requests_per_turn": max_requests,
                 },
             )
-            if max(1, len((prompt or "").encode("utf-8"))) > int(candidate.max_input_tokens or 1):
+            if portable_token_estimate(prompt or "", model=candidate.model) > int(candidate.max_input_tokens or 1):
                 saw_prompt_limit = True
                 continue
             quota_ids = sorted({str(value) for value in (candidate.quota_pool_ids or [])})
@@ -1919,7 +2637,7 @@ async def preflight_free_team_api_task(
                     try:
                         quota_available = (
                             await _gemini_promo_quota_snapshot(
-                                session, quota, now_value
+                                session, quota, now_value, config
                             )
                         )["available"]
                     except FreeTeamUnavailableError:
@@ -2010,7 +2728,9 @@ def _quota_reset_wait(
     if (
         metric not in {"requests", "rpm", "rpd", "tpm", "total_tokens"}
         or kind not in {"minute", "daily"}
-        or str(policy.get("timezone") or "UTC").upper() != "UTC"
+        or (str(policy.get("timezone") or "UTC").upper() != "UTC"
+            and not (quota.credential_profile_id == "gemini-free" and kind == "daily"
+                     and policy.get("timezone") == "America/Los_Angeles"))
         or quota.status not in {"active", "exhausted"}
         or not isinstance(reset_at, datetime)
     ):
@@ -2031,7 +2751,14 @@ def _next_window_end(
 ) -> datetime | None:
     now = _utc_naive(now)
     kind = str(reset_policy.get("kind") or "none")
-    if str(reset_policy.get("timezone") or "UTC").upper() != "UTC":
+    zone = str(reset_policy.get("timezone") or "UTC")
+    if zone == "America/Los_Angeles" and kind == "daily":
+        from zoneinfo import ZoneInfo
+        pacific = ZoneInfo(zone)
+        local = now.replace(tzinfo=timezone.utc).astimezone(pacific)
+        boundary = local.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
+        return boundary.astimezone(timezone.utc).replace(tzinfo=None)
+    if zone.upper() != "UTC":
         raise FreeTeamUnavailableError("quota_reset_timezone_unsupported")
     if kind == "minute":
         return now.replace(second=0, microsecond=0) + timedelta(minutes=1)
@@ -2063,14 +2790,45 @@ def _initial_window(
     return None, None
 
 
-async def seed_free_team_defaults(session: AsyncSession) -> None:
-    """不足している初期レコードだけを追加し、ユーザー設定は上書きしない。"""
+async def _free_team_seed_complete(
+    session: AsyncSession, template: Mapping[str, Any]
+) -> bool:
+    """テンプレートの全レコードが既にあるか。ロックも書き込みもせず読むだけ。"""
 
-    template = free_team_profile_template()
+    for table_id, section in (
+        (FreeTeamCredentialProfile.id, "credential_profiles"),
+        (FreeTeamQuotaPool.id, "quota_pools"),
+        (FreeTeamCandidateModel.id, "candidates"),
+    ):
+        wanted = set((template.get(section) or {}).keys())
+        if not wanted:
+            continue
+        existing = set((await session.execute(select(table_id))).scalars().all())
+        if not wanted <= existing:
+            return False
+    return True
+
+
+async def seed_free_team_defaults(session: AsyncSession) -> None:
+    """不足している初期レコードだけを追加し、ユーザー設定は上書きしない。
+
+    取引を開いた状態で呼ぶ。初期レコードが揃っていれば読むだけで戻り、
+    advisory lock を取らない。lock は不足を埋めるときだけ取り、取引の終わりまで
+    保持される。そのため lock を取る呼び出しの前に、別の行 lock
+    （app_config_settings の全体設定行・候補・クォータ）を取ってはならない。
+    順序は advisory lock → 全体設定行 → 候補 → クォータ に統一する。
+    逆順の取引が並ぶと PostgreSQL がデッドロックを検出して片方を中断する。
+    """
+
+    template = free_team_profile()
+    if await _free_team_seed_complete(session, template):
+        return
     now = _utcnow()
     bind = session.get_bind()
     if bind is not None and bind.dialect.name == "postgresql":
         # 初回のAPI表示とルーティング開始が競合してもPK重複にしない。
+        # lock を待つ間に相手が追加し終えることがあるので、以降の存在確認は
+        # lock を取った後にやり直す。
         await session.execute(
             text("SELECT pg_advisory_xact_lock(hashtext('aoitalk-free-team-seed'))")
         )
@@ -2132,6 +2890,11 @@ async def seed_free_team_defaults(session: AsyncSession) -> None:
             await session.execute(select(FreeTeamCandidateModel.id))
         ).scalars().all()
     )
+    from ..llm.gemini_free_models import LEGACY_CANDIDATES
+    for old in (await session.execute(select(FreeTeamCandidateModel).where(
+        FreeTeamCandidateModel.id.in_(LEGACY_CANDIDATES), FreeTeamCandidateModel.enabled.is_(True)
+    ))).scalars():
+        old.enabled = False
     for candidate_id, raw in (template.get("candidates") or {}).items():
         if candidate_id in existing_candidates:
             continue
@@ -2180,7 +2943,8 @@ async def recover_credential_after_auth_update(
     )
     for candidate in result.scalars().all():
         candidate.status = "ready"
-        candidate.cooldown_until = None
+        if credential.id != "gemini-free":
+            candidate.cooldown_until = None
         candidate.consecutive_failures = 0
 
 
@@ -2192,6 +2956,16 @@ def complimentary_model_group(model: str) -> str | None:
         if model in models:
             return group
     return None
+
+
+def complimentary_candidate_matches_model(
+    candidate_id: str, configured_model: str | None, model: str | None,
+) -> bool:
+    """Allow an explicit legacy Sol route to use the upgraded candidate's limits."""
+    return model is not None and (
+        configured_model == model
+        or (candidate_id == "openai-sol" and configured_model == "gpt-6.1-sol" and model == "gpt-5.6-sol")
+    )
 
 
 def _utc_naive(value: datetime) -> datetime:
@@ -2524,6 +3298,7 @@ def _safe_openai_usage_error(value: Any) -> str:
     if text in {
         "not_configured",
         "unauthorized",
+        "organization_unverified",
         "timeout",
         "http_5xx",
         "parse_error",
@@ -2550,14 +3325,14 @@ def _safe_openai_unknown_models(value: Any) -> list[dict[str, Any]]:
             continue
         counts: dict[str, int] = {}
         valid = True
-        for field in (
+        for metric in (
             "input_tokens",
             "output_tokens",
             "input_cached_tokens",
             "total_tokens",
             "requests",
         ):
-            count = item.get(field)
+            count = item.get(metric)
             if (
                 isinstance(count, bool)
                 or not isinstance(count, int)
@@ -2566,7 +3341,7 @@ def _safe_openai_unknown_models(value: Any) -> list[dict[str, Any]]:
             ):
                 valid = False
                 break
-            counts[field] = count
+            counts[metric] = count
         if (
             valid
             and counts["total_tokens"] == counts["input_tokens"] + counts["output_tokens"]
@@ -2634,8 +3409,8 @@ def _openai_quota_balance(
             actual_total = None
 
     if actual_info.get("fresh") and actual_total is not None:
-        used_with_holds = max(actual_total, ledger_with_holds)
         consumed = max(actual_total, ledger_base)
+        used_with_holds = consumed + held
         external_estimate = max(Decimal(0), actual_total - local - central)
         external_delta = max(Decimal(0), consumed - local - central)
         unavailable_margin = Decimal(0)
@@ -2681,14 +3456,161 @@ def _openai_quota_snapshot(
     config: Any,
     *,
     central_usage: Decimal = Decimal("0"),
+    require_observation: bool = False,
+    project_observation: bool = False,
+    now: datetime | None = None,
 ) -> dict[str, Any]:
     """Share one balance definition between status, preflight and admission."""
 
-    return _openai_quota_balance(
+    current = _utc_naive(now or _utcnow())
+    balance = _openai_quota_balance(
         quota,
         config,
         central_usage=central_usage,
+        now=current,
     )
+    if require_observation or project_observation:
+        scope = config_get(config, "openai.billing_scope_id", "")
+        state = quota.provider_sync_state or {}
+        if (
+            not scope or state.get("billing_scope_id") != scope
+            or balance["actual_usage"] is None
+        ):
+            if require_observation:
+                raise FreeTeamUnavailableError("complimentary_usage_observation_unavailable")
+            if scope:
+                balance["available"] = Decimal(0)
+            return balance
+        observed = balance["actual_usage"]
+        local = balance["local_consumed"]
+        # Usage API is the organization-wide total, including this ledger.
+        # Use the provider's observation as the baseline, then count only local
+        # usage newer than that observation. Never add the same historical
+        # usage just because a minute-bucket attribution could not be proven.
+        baseline = state.get("local_consumed_at_sync")
+        if baseline is None:
+            proof = state.get("local_overlap")
+            if isinstance(proof, Mapping) and proof.get("snapshot_at") == state.get("last_success_at"):
+                baseline = proof.get("local_at_sync")
+        local_total = local + central_usage
+        newer = Decimal(0)
+        if type(baseline) is int and 0 <= baseline <= local:
+            newer += local - Decimal(baseline)
+        central_baseline = state.get("central_consumed_at_sync")
+        if type(central_baseline) is int and 0 <= central_baseline <= central_usage:
+            newer += central_usage - Decimal(central_baseline)
+        pending = state.get("local_pending_at_sync", 0)
+        if type(pending) is int and 0 <= pending <= local:
+            newer += Decimal(pending)
+        consumed = max(local_total, observed + newer)
+        counted_org = max(Decimal(0), consumed - local_total)
+        used = consumed + balance["reserved"]
+        balance.update(
+            consumed=consumed, used_for_admission=used,
+            provider_sync_delta=counted_org,
+            available=max(Decimal(0), balance["cap"] - used),
+        )
+    return balance
+
+
+async def _observed_openai_quota_available(
+    session: AsyncSession, quota: FreeTeamQuotaPool, config: Any, balance: Mapping[str, Any],
+    *, now: datetime,
+) -> Decimal:
+    scope = config_get(config, "openai.billing_scope_id", "")
+    observed_scope = (quota.provider_sync_state or {}).get("billing_scope_id")
+    if not scope or observed_scope != scope or balance["actual_usage"] is None:
+        raise FreeTeamUnavailableError("complimentary_usage_observation_unavailable")
+
+    # The strict balance already includes settled usage, verified overlap and retained holds.
+    used = balance["used_for_admission"]
+    observation = quota.provider_sync_state or {}
+    if _managed_shared_openai_admission(config):
+        stamp = _reservation_timestamp(observation.get("last_success_at"))
+        if stamp is None or not 0 <= (_utc_naive(now) - _utc_naive(stamp)).total_seconds() < OPENAI_SHARED_ADMISSION_MAX_AGE_SECONDS:
+            raise FreeTeamUnavailableError("complimentary_usage_observation_unavailable")
+    # The catalog cannot prove which group unknown model usage belongs to.
+    for item in observation.get("unknown_models", []):
+        count = item.get("total_tokens") if isinstance(item, Mapping) else None
+        if type(count) is not int or count < 0:
+            raise FreeTeamUnavailableError("complimentary_usage_observation_unavailable")
+        used += count
+    available = await _openai_available_after_uncertainty(
+        session, quota, balance["cap"] - used, now=now,
+        observed_at=_reservation_timestamp(observation.get("last_success_at")),
+    )
+    return min(balance["cap"], available)
+
+
+async def _openai_available_after_uncertainty(
+    session: AsyncSession, quota: FreeTeamQuotaPool, available: Decimal, *,
+    now: datetime, observed_at: datetime | None = None,
+) -> Decimal:
+    """A smaller accounting hold is not evidence of lower provider usage."""
+    unresolved = (await session.execute(select(FreeTeamReservation).where(
+        FreeTeamReservation.candidate_id == quota.id.removesuffix("-daily"),
+        FreeTeamReservation.status == "uncertain",
+    ))).scalars().all()
+    for reservation in unresolved:
+        window = _reservation_window_bounds(reservation, quota, quota.id)
+        if window is not None:
+            start, end, _ = window
+            grace = _uncertain_window_grace(start, end)
+            if grace is not None and end + grace <= _utc_naive(now):
+                continue
+        estimate = reservation.estimated_usage
+        try:
+            original = _decimal(estimate["quota_reservations"][quota.id])
+            remaining = _decimal(estimate.get("remaining_quota_reservations", estimate["quota_reservations"]).get(quota.id, 0))
+            if not original.is_finite() or not remaining.is_finite() or not 0 <= remaining <= original:
+                raise ValueError("invalid hold")
+        except (KeyError, AttributeError, ArithmeticError, TypeError, ValueError) as exc:
+            raise FreeTeamUnavailableError("complimentary_usage_reservation_unknown") from exc
+        terminal = reservation.finalized_at or reservation.expires_at
+        if (observed_at is not None and terminal is not None
+                and observed_at >= _utc_naive(terminal) + timedelta(seconds=OPENAI_USAGE_MINUTE_SETTLE_SECONDS)):
+            # The fresh organization total already covers this attempt.
+            available += remaining
+        elif window is None or _utc_naive(now) < end:
+            # Until then, protect the full worst case in the original daily window.
+            # The balance already includes the retained part of the reservation.
+            available -= original - remaining
+    return max(Decimal(0), available)
+
+
+def _confirmed_openai_overlap(
+    quota: FreeTeamQuotaPool,
+    state: Mapping[str, Any],
+    scope: str,
+    now: datetime,
+    observed: Decimal,
+    local: Decimal,
+) -> Decimal:
+    proof = state.get("local_overlap")
+    if not isinstance(proof, Mapping):
+        return Decimal(0)
+    day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    window_end = day_start + timedelta(days=1)
+    if (
+        quota.id != OPENAI_SOL_QUOTA_ID
+        or quota.metric_type != "total_tokens"
+        or (quota.reset_policy or {}).get("billing_scope_id") != scope
+        or quota.window_start is None
+        or proof.get("counter_start") != _utc_naive(quota.window_start).isoformat()
+        or _quota_period_window(quota) != {
+            "window_start": day_start.isoformat(), "window_end": window_end.isoformat(),
+        }
+        or quota.last_provider_sync_at is None
+        or _reservation_timestamp(state.get("last_success_at")) != _utc_naive(quota.last_provider_sync_at)
+        or proof.get("snapshot_at") != state.get("last_success_at")
+        or observed != _decimal(quota.provider_observed_usage)
+    ):
+        return Decimal(0)
+    tokens = proof.get("tokens")
+    local_at_sync = proof.get("local_at_sync")
+    if type(tokens) is int and type(local_at_sync) is int and 0 <= tokens <= min(observed, local_at_sync) and local_at_sync <= local:
+        return Decimal(tokens)
+    return Decimal(0)
 
 
 def openai_usage_actual_health_status() -> dict[str, Any]:
@@ -2722,6 +3644,7 @@ def _set_openai_usage_health(status: str, synced_at: str | None = None) -> None:
         "stale",
         "error:not_configured",
         "error:unauthorized",
+        "error:organization_unverified",
         "error:timeout",
         "error:http_5xx",
         "error:parse_error",
@@ -2737,9 +3660,11 @@ def _set_openai_usage_health(status: str, synced_at: str | None = None) -> None:
         }
 
 
-def _openai_usage_timestamp(state: Mapping[str, Any]) -> datetime | None:
+def _openai_usage_timestamp(state: Mapping[str, Any], *, billing_scope_id: str = "") -> datetime | None:
     attempt = state.get("usage_api_attempt")
     attempt = attempt if isinstance(attempt, Mapping) else {}
+    if attempt.get("billing_scope_id", "") != billing_scope_id:
+        return None
     value = attempt.get("last_attempt_at") or state.get("last_success_at")
     if not isinstance(value, str) or len(value) > 64:
         return None
@@ -2765,17 +3690,17 @@ def _normalize_openai_usage_snapshot(value: Any, *, utc_day: str) -> dict[str, A
         if not isinstance(raw, Mapping):
             raise OpenAIUsageObservationError("parse_error")
         normalized = {}
-        for field in (
+        for metric in (
             "input_tokens",
             "output_tokens",
             "input_cached_tokens",
             "total_tokens",
             "requests",
         ):
-            item = raw.get(field)
+            item = raw.get(metric)
             if isinstance(item, bool) or not isinstance(item, int) or item < 0 or item > 2**53 - 1:
                 raise OpenAIUsageObservationError("parse_error")
-            normalized[field] = item
+            normalized[metric] = item
         if (
             normalized["total_tokens"]
             != normalized["input_tokens"] + normalized["output_tokens"]
@@ -2795,11 +3720,11 @@ def _normalize_openai_usage_snapshot(value: Any, *, utc_day: str) -> dict[str, A
         if not isinstance(model, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,159}", model):
             raise OpenAIUsageObservationError("parse_error")
         safe_counts = {}
-        for field in ("input_tokens", "output_tokens", "input_cached_tokens", "total_tokens", "requests"):
-            count = item.get(field)
+        for metric in ("input_tokens", "output_tokens", "input_cached_tokens", "total_tokens", "requests"):
+            count = item.get(metric)
             if isinstance(count, bool) or not isinstance(count, int) or count < 0 or count > 2**53 - 1:
                 raise OpenAIUsageObservationError("parse_error")
-            safe_counts[field] = count
+            safe_counts[metric] = count
         if safe_counts["total_tokens"] != safe_counts["input_tokens"] + safe_counts["output_tokens"]:
             raise OpenAIUsageObservationError("parse_error")
         safe_unknown.append({"model": model, **safe_counts})
@@ -2809,13 +3734,270 @@ def _normalize_openai_usage_snapshot(value: Any, *, utc_day: str) -> dict[str, A
     return {"utc_day": utc_day, "groups": groups, "unknown_models": safe_unknown, "pages": pages}
 
 
+def _usage_token_count(value: Any) -> int | None:
+    if type(value) in {int, float} and 0 <= value <= 2**53 - 1 and int(value) == value:
+        return int(value)
+    return None
+
+
+def _openai_request_acquired_at(estimate: Mapping[str, Any]) -> datetime | None:
+    stamp = estimate.get("window_start")
+    if not isinstance(stamp, str) or len(stamp) < 19 or stamp[10] != "T" or stamp[16] != ":":
+        return None
+    return _reservation_timestamp(stamp)
+
+
+def _openai_reservation_usage(
+    reservation: FreeTeamReservation,
+    quota: FreeTeamQuotaPool,
+    scope: str,
+    day_start: datetime,
+    acquired: datetime,
+) -> tuple[int, int, int | None] | None:
+    estimate = reservation.estimated_usage
+    actual = reservation.actual_usage
+    if not isinstance(estimate, Mapping) or not isinstance(actual, Mapping):
+        return None
+    holds = estimate.get("quota_reservations")
+    quota_actual = actual.get("quota_actual")
+    window = _reservation_window_bounds(reservation, quota, quota.id)
+    if (
+        estimate.get("billing_scope_id") != scope
+        or reservation.quota_pool_ids != [quota.id]
+        or reservation.error_class
+        or not isinstance(holds, Mapping)
+        or not _usage_token_count(holds.get(quota.id))
+        or estimate.get("remaining_quota_reservations", {}) != {}
+        or not isinstance(quota_actual, Mapping)
+        or window is None or window[:2] != (day_start, day_start + timedelta(days=1))
+        or (quota.window_start is not None and acquired < _utc_naive(quota.window_start))
+    ):
+        return None
+    input_tokens = _usage_token_count(actual.get("input_tokens"))
+    output_tokens = _usage_token_count(actual.get("output_tokens"))
+    cached_tokens = _usage_token_count(actual.get("input_cached_tokens"))
+    if input_tokens is None or output_tokens is None:
+        return None
+    total = input_tokens + output_tokens
+    if (
+        _usage_token_count(actual.get("requests")) != 1
+        or _usage_token_count(actual.get("total_tokens")) != total
+        or _usage_token_count(quota_actual.get(quota.id)) != total
+        or ("input_cached_tokens" in actual and (cached_tokens is None or cached_tokens > input_tokens))
+    ):
+        return None
+    return input_tokens, output_tokens, cached_tokens
+
+
+def _openai_usage_minute_matches(minute, entries) -> bool:
+    if (
+        len(entries) != minute.requests
+        or sum(entry[0] for entry in entries) != minute.input_tokens
+        or sum(entry[1] for entry in entries) != minute.output_tokens
+    ):
+        return False
+    known_cached = [entry[2] for entry in entries if entry[2] is not None]
+    return minute.cached_tokens is None or not known_cached or (
+        len(known_cached) == len(entries) and sum(known_cached) == minute.cached_tokens
+    )
+
+
+async def _observe_openai_local_overlap(
+    session: AsyncSession,
+    quota: FreeTeamQuotaPool,
+    observation: OpenAIUsageSnapshot | None,
+    state: Mapping[str, Any],
+    scope: str,
+    now: datetime,
+    stamp: str,
+) -> dict[str, Any] | None:
+    if (
+        quota.id != OPENAI_SOL_QUOTA_ID
+        or quota.metric_type != "total_tokens"
+        or not scope or observation is None
+        or observation.organization_id != scope
+        or type(observation.end_time) is not int
+    ):
+        return None
+    now = _utc_naive(now)
+    day_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    day_epoch = int(day_start.replace(tzinfo=timezone.utc).timestamp())
+    now_epoch = int(now.replace(tzinfo=timezone.utc).timestamp())
+    window_end = day_start + timedelta(days=1)
+    if (
+        observation.utc_day != day_start.date().isoformat()
+        or not day_epoch < observation.end_time <= day_epoch + 86400
+        or observation.end_time > now_epoch + 1
+        or (quota.reset_policy or {}).get("billing_scope_id") != scope
+        or quota.window_start is None
+        or _quota_period_window(quota) != {
+            "window_start": day_start.isoformat(), "window_end": window_end.isoformat(),
+        }
+    ):
+        return None
+    settled = min(observation.end_time, now_epoch) - OPENAI_USAGE_MINUTE_SETTLE_SECONDS
+    cutoff = max(day_epoch, settled // 60 * 60)
+    group = OPENAI_DAILY_QUOTA_GROUPS[quota.id]
+    matches = {
+        (minute.start, minute.model): minute
+        for minute in observation.minutes
+        if minute.group == group and (minute.requests or minute.input_tokens or minute.output_tokens)
+        and day_epoch <= minute.start and minute.end == minute.start + 60 and minute.end <= cutoff
+    }
+    local = _decimal(quota.consumed)
+    proof = {
+        "snapshot_at": stamp, "through": cutoff, "tokens": 0,
+        "local_at_sync": int(local), "counter_start": _utc_naive(quota.window_start).isoformat(),
+        "observed_end": observation.end_time,
+        "observed_digest": observation.minute_digest(group, observation.end_time),
+        "by_hour_model": {},
+    }
+    if not matches or local <= 0:
+        return proof
+    # Read after locking quota rows. Settlement and reversal also lock the
+    # affected quota before changing its counter. No reservation row locks here.
+    candidate_id = quota.id.removesuffix("-daily")
+    rows = (await session.execute(
+        select(FreeTeamReservation, FreeTeamCandidateModel.model)
+        .join(FreeTeamCandidateModel, FreeTeamCandidateModel.id == FreeTeamReservation.candidate_id)
+        .where(
+            FreeTeamReservation.candidate_id == candidate_id,
+            FreeTeamCandidateModel.provider == "openai",
+            FreeTeamReservation.pool_id == "api-request",
+            FreeTeamReservation.status == "committed",
+            or_(FreeTeamReservation.finalized_at >= day_start, FreeTeamReservation.created_at >= day_start),
+        )
+    )).all()
+    local_minutes: dict[tuple[int, str], list[tuple[int, int, int | None]]] = {}
+    ambiguous_minutes: set[tuple[int, str | None]] = set()
+    ambiguous_hours: set[tuple[int, str | None]] = set()
+    for reservation, configured_model in rows:
+        estimated = reservation.estimated_usage
+        model = estimated.get("model") if isinstance(estimated, Mapping) else None
+        if not isinstance(model, str) or not complimentary_candidate_matches_model(
+            candidate_id, configured_model, model,
+        ):
+            model = None
+        acquired = _openai_request_acquired_at(estimated) if isinstance(estimated, Mapping) else None
+        created = _reservation_timestamp(reservation.created_at)
+        completed = _reservation_timestamp(reservation.finalized_at)
+        timestamps = [value for value in (acquired, created, completed or now) if value is not None]
+        first, last = (
+            int(value.replace(second=0, microsecond=0, tzinfo=timezone.utc).timestamp())
+            for value in (min(timestamps), max(timestamps))
+        )
+        usage = None
+        if model is not None and acquired is not None and created is not None and completed is not None:
+            if day_start <= acquired <= created <= completed <= now:
+                usage = _openai_reservation_usage(reservation, quota, scope, day_start, acquired)
+                if usage is not None and last < cutoff:
+                    local_minutes.setdefault((last, model), []).append(usage)
+
+        # A provider request can land anywhere between acquisition and completion.
+        for width, ambiguous in ((60, ambiguous_minutes), (3600, ambiguous_hours)):
+            start, end = first // width * width, last // width * width
+            if usage is None or start != end:
+                buckets = range(max(day_epoch, start), min(cutoff, end + width), width)
+                ambiguous.update((bucket, model) for bucket in buckets)
+
+    prior = state.get("local_overlap") if (
+        state.get("source") == "openai_usage_api"
+        and state.get("utc_day") == observation.utc_day
+        and state.get("billing_scope_id") == scope
+    ) else None
+    prior = prior if isinstance(prior, Mapping) else {}
+    prior_through = prior.get("through")
+    if type(prior_through) is not int or not day_epoch <= prior_through <= cutoff or prior_through % 60:
+        prior_through = day_epoch
+        prior = {}
+    prior_valid = (
+        prior.get("snapshot_at") == state.get("last_success_at")
+        and prior.get("counter_start") == proof["counter_start"]
+        and type(prior.get("local_at_sync")) is int
+        and type(prior.get("tokens")) is int
+        and 0 <= prior["tokens"] <= prior["local_at_sync"] <= local
+    )
+    prior_tokens = prior["tokens"] if prior_valid else 0
+    prior_by_hour = prior.get("by_hour_model", {}) if prior_valid else {}
+    if not isinstance(prior_by_hour, Mapping) or any(
+        type(value) is not int or value < 0 for value in prior_by_hour.values()
+    ) or sum(prior_by_hour.values()) != prior_tokens:
+        prior_by_hour = {}
+    legacy_proof = prior_valid and "by_hour_model" not in prior
+
+    hour_tokens: dict[tuple[int, str], int] = {}
+    old_minutes: dict[tuple[int, str], int] = {}
+    new_minutes: dict[tuple[int, str], int] = {}
+    for key in matches.keys() | local_minutes.keys():
+        start, model = key
+        hour_key = (start // 3600 * 3600, model)
+        minute = matches.get(key)
+        entries = local_minutes.get(key, ())
+        if minute is None or not _openai_usage_minute_matches(minute, entries):
+            ambiguous_hours.add(hour_key)
+            continue
+        tokens = minute.input_tokens + minute.output_tokens
+        hour_tokens[hour_key] = hour_tokens.get(hour_key, 0) + tokens
+        if key not in ambiguous_minutes and (start, None) not in ambiguous_minutes:
+            minute_totals = old_minutes if start < prior_through else new_minutes
+            minute_totals[hour_key] = minute_totals.get(hour_key, 0) + tokens
+
+    closed_hours = {
+        (hour, model) for hour, model in hour_tokens
+        if hour + 3600 <= cutoff
+        and (hour, model) not in ambiguous_hours
+        and (hour, None) not in ambiguous_hours
+    }
+    # The legacy proof had a single minute budget. Its minutes that are now
+    # covered by hourly credit cannot also fund the fallback in other hours.
+    legacy_tokens = 0
+    if legacy_proof:
+        legacy_tokens = max(0, prior_tokens - sum(old_minutes.get(key, 0) for key in closed_hours))
+    by_hour_model = {}
+    for hour_key, tokens in sorted(hour_tokens.items()):
+        hour, model = hour_key
+        key = f"{hour}:{model}"
+        prior_limit = prior_by_hour.get(key, 0)
+        if hour_key in closed_hours:
+            # Closing an hour may replace an earlier minute-only proof, even one worth zero.
+            # Once closed, replaying it cannot increase its credit.
+            credit = min(prior_limit, tokens) if hour + 3600 <= prior_through and not legacy_proof else tokens
+        else:
+            old = old_minutes.get(hour_key, 0)
+            if legacy_proof:
+                prior_limit = min(legacy_tokens, old)
+                legacy_tokens -= prior_limit
+            credit = min(prior_limit, old) + new_minutes.get(hour_key, 0)
+        if credit:
+            by_hour_model[key] = credit
+
+    previous_end = prior.get("observed_end")
+    observed = observation.groups[group]["total_tokens"]
+    if (prior_valid and type(previous_end) is int and day_epoch < previous_end <= observation.end_time
+            and observation.minute_digest(group, previous_end) != prior.get("observed_digest")):
+        # A revision of an earlier bucket cannot create fresh credit by moving past usage.
+        growth = max(0, observed - state["actual_usage"]["total_tokens"])
+        for key, credit in list(by_hour_model.items()):
+            kept = min(credit, prior_by_hour.get(key, 0))
+            extra = min(credit - kept, growth)
+            by_hour_model[key] = kept + extra
+            growth -= extra
+    overlap = sum(by_hour_model.values())
+    if overlap <= min(local, observation.groups[OPENAI_DAILY_QUOTA_GROUPS[quota.id]]["total_tokens"]):
+        proof["tokens"] = overlap
+        proof["by_hour_model"] = by_hour_model
+    return proof
+
+
 async def _persist_openai_usage_attempt(
     *,
     now: datetime,
     snapshot: Mapping[str, Any] | None = None,
+    observation: OpenAIUsageSnapshot | None = None,
     error_code: str | None = None,
+    billing_scope_id: str = "",
 ) -> None:
-    """Persist two existing quota rows with optimistic version checks only."""
+    """Publish organization totals and overlap atomically on the quota rows."""
     if (snapshot is None) == (error_code is None):
         raise ValueError("openai_usage_persistence_input_invalid")
     session = await get_db_session()
@@ -2837,6 +4019,11 @@ async def _persist_openai_usage_attempt(
             stamp = now.replace(tzinfo=timezone.utc).isoformat().replace("+00:00", "Z")
             for group, quota in by_group.items():
                 state = dict(quota.provider_sync_state or {})
+                attempt = state.get("usage_api_attempt")
+                last_attempt = _reservation_timestamp(attempt.get("last_attempt_at")) if isinstance(attempt, Mapping) else None
+                last_success = _reservation_timestamp(state.get("last_success_at"))
+                if any(value is not None and value >= now for value in (last_attempt, last_success)):
+                    raise FreeTeamUnavailableError("openai_usage_reservation_conflict")
                 version = int(quota.provider_sync_version or 0)
                 update_values: dict[str, Any] = {
                     "provider_sync_version": FreeTeamQuotaPool.provider_sync_version + 1,
@@ -2844,19 +4031,45 @@ async def _persist_openai_usage_attempt(
                 if snapshot is not None:
                     group_data = dict(snapshot["groups"][group])
                     previous_actual = state.get("actual_usage")
-                    if state.get("source") == "openai_usage_api" and state.get("utc_day") == snapshot["utc_day"]:
-                        if isinstance(previous_actual, Mapping) and int(previous_actual.get("total_tokens", 0)) > group_data["total_tokens"]:
+                    if (state.get("source") == "openai_usage_api" and state.get("utc_day") == snapshot["utc_day"]
+                            and state.get("billing_scope_id", "") == billing_scope_id):
+                        if isinstance(previous_actual, Mapping) and any(
+                            int(previous_actual.get(field, 0)) > group_data[field]
+                            for field in ("input_tokens", "output_tokens", "total_tokens", "requests")
+                        ):
                             raise FreeTeamUnavailableError("openai_usage_observation_rewound")
+                    overlap = await _observe_openai_local_overlap(
+                        session, quota, observation, state, billing_scope_id, now, stamp,
+                    )
                     next_state = {
                         "schema_version": 2,
                         "source": "openai_usage_api",
                         "utc_day": snapshot["utc_day"],
+                        "billing_scope_id": billing_scope_id,
                         "last_success_at": stamp,
                         "actual_usage": group_data,
+                        "local_consumed_at_sync": int(_decimal(quota.consumed)),
+                        "central_consumed_at_sync": int(await _central_unmetered_usage(
+                            session, billing_scope_id, group, now)),
                         "unknown_models": list(snapshot.get("unknown_models") or []),
                         "pages": int(snapshot.get("pages", 1)),
-                        "usage_api_attempt": {"last_attempt_at": stamp, "error_code": None},
+                        "usage_api_attempt": {"last_attempt_at": stamp, "error_code": None, "billing_scope_id": billing_scope_id},
                     }
+                    if overlap is not None:
+                        next_state["local_overlap"] = overlap
+                    # A provider bucket can lag recent local settlements.
+                    # Account for those only across the short observation gap.
+                    cutoff = now - timedelta(seconds=OPENAI_USAGE_MINUTE_SETTLE_SECONDS)
+                    recent = (await session.scalars(select(FreeTeamReservation).where(
+                        FreeTeamReservation.candidate_id == quota.id.removesuffix("-daily"),
+                        FreeTeamReservation.status == "committed",
+                        FreeTeamReservation.finalized_at >= cutoff,
+                    ))).all()
+                    next_state["local_pending_at_sync"] = min(int(_decimal(quota.consumed)), sum(
+                        int(_decimal((r.actual_usage or {}).get("quota_actual", {}).get(quota.id, 0)))
+                        for r in recent
+                        if (r.estimated_usage or {}).get("billing_scope_id") == billing_scope_id
+                    ))
                     update_values.update(
                         provider_observed_usage=Decimal(group_data["total_tokens"]),
                         provider_sync_state=next_state,
@@ -2866,6 +4079,7 @@ async def _persist_openai_usage_attempt(
                     attempt = {
                         "last_attempt_at": stamp,
                         "error_code": _safe_openai_usage_error(error_code),
+                        "billing_scope_id": billing_scope_id,
                     }
                     next_state = {**state, "usage_api_attempt": attempt}
                     update_values["provider_sync_state"] = next_state
@@ -2909,6 +4123,7 @@ async def refresh_openai_usage_actual_if_due(
     )
 
     current = _utc_naive(now or _utcnow())
+    scope = str(config_get(config, "openai.billing_scope_id", "") or "")
     key = _openai_admin_key_for_usage_api()
     if not str(key or "").strip():
         _set_openai_usage_health("not_configured")
@@ -2932,13 +4147,10 @@ async def refresh_openai_usage_actual_if_due(
                 await session.rollback()
                 _set_openai_usage_health("stale")
                 return {"status": "failed", "failure": "pool_unavailable"}
-            previous_states = {
-                row.id: dict(row.provider_sync_state or {}) for row in rows
-            }
             attempt_times = [
                 stamp
-                for state in previous_states.values()
-                if (stamp := _openai_usage_timestamp(state)) is not None
+                for row in rows
+                if (stamp := _openai_usage_timestamp(row.provider_sync_state or {}, billing_scope_id=scope)) is not None
             ]
             last_attempt = max(attempt_times) if attempt_times else None
             refresh_raw = config_get(config, "openai.usage_api.refresh_seconds", 180)
@@ -2950,30 +4162,26 @@ async def refresh_openai_usage_actual_if_due(
             except (TypeError, ValueError, OverflowError):
                 refresh_seconds = 180
             minimum_age = 60 if trigger in {"reservation", "preflight"} else refresh_seconds
-            if last_attempt is not None and 0 <= (current - last_attempt).total_seconds() < minimum_age:
+            if (
+                last_attempt is not None and last_attempt.date() == current.date()
+                and 0 <= (current - last_attempt).total_seconds() < minimum_age
+            ):
                 await session.rollback()
                 return {"status": "not_due", "failure": ""}
             await session.rollback()
 
             try:
-                value = fetch_openai_usage(str(key), now=current)
+                value = fetch_openai_usage(str(key), now=current, organization_id=scope or None)
                 snapshot_value = await value if inspect.isawaitable(value) else value
                 snapshot = _normalize_openai_usage_snapshot(
                     snapshot_value,
                     utc_day=utc_day_start(current)[0],
                 )
-                # Last success wins for each UTC window; an older cached total
-                # is never allowed to reduce a same-day observation.
-                for quota_id, state in previous_states.items():
-                    if state.get("source") != "openai_usage_api" or state.get("utc_day") != snapshot["utc_day"]:
-                        continue
-                    prior = state.get("actual_usage")
-                    group = OPENAI_DAILY_QUOTA_GROUPS[quota_id]
-                    if isinstance(prior, Mapping) and int(prior.get("total_tokens", 0)) > snapshot["groups"][group]["total_tokens"]:
-                        raise OpenAIUsageObservationError("parse_error")
                 await _persist_openai_usage_attempt(
                     now=current,
                     snapshot=snapshot,
+                    observation=snapshot_value if isinstance(snapshot_value, OpenAIUsageSnapshot) else None,
+                    billing_scope_id=scope,
                 )
                 stamp = current.replace(tzinfo=timezone.utc).isoformat().replace("+00:00", "Z")
                 _set_openai_usage_health("ok", stamp)
@@ -2981,7 +4189,11 @@ async def refresh_openai_usage_actual_if_due(
             except OpenAIUsageObservationError as exc:
                 code = _safe_openai_usage_error(exc)
             except FreeTeamUnavailableError as exc:
-                code = _safe_openai_usage_error(exc.code)
+                code = {
+                    "openai_usage_observation_rewound": "parse_error",
+                    "openai_usage_reservation_conflict": "reservation_conflict",
+                    "openai_usage_pool_unavailable": "pool_unavailable",
+                }.get(exc.code, "network_error")
             except Exception:
                 code = "network_error"
 
@@ -2989,6 +4201,7 @@ async def refresh_openai_usage_actual_if_due(
                 await _persist_openai_usage_attempt(
                     now=current,
                     error_code=code,
+                    billing_scope_id=scope,
                 )
             except Exception:
                 code = "reservation_conflict"
@@ -3001,13 +4214,7 @@ async def refresh_openai_usage_actual_if_due(
 
 def openai_credential_identity(client: Any, config: Any = None) -> dict[str, str]:
     """Bind evidence to the actual SDK credential without exposing it."""
-    key = getattr(client, "api_key", None)
-    return {
-        "api_key_sha256": hashlib.sha256(key.encode()).hexdigest() if isinstance(key, str) and key else "",
-        "organization_id": str(getattr(client, "organization", "") or ""),
-        "project_id": str(getattr(client, "project", "") or ""),
-        "base_url": str(getattr(client, "base_url", "https://api.openai.com/v1/") or ""),
-    }
+    return client_identity(client)
 
 
 async def require_cli_provider_enabled(provider: str, *, session: AsyncSession | None = None) -> None:
@@ -3038,7 +4245,7 @@ def complimentary_stop_reason(config: Any, identity: Mapping[str, str] | None = 
     evidence = config_get(config, "openai.complimentary_verification", {})
     if not isinstance(evidence, dict) or evidence.get("eligible") is not True or evidence.get("enrolled") is not True:
         return "complimentary_unverified"
-    if not config_get(config, "openai.data_sharing_incentive_enabled", False):
+    if config_get(config, "openai.data_sharing_incentive_enabled", False) is not True:
         return "complimentary_not_enabled"
     scope = str(config_get(config, "openai.billing_scope_id", "") or "")
     if not scope or evidence.get("organization_id") != scope:
@@ -3078,13 +4285,39 @@ def complimentary_stop_reason(config: Any, identity: Mapping[str, str] | None = 
 def _openai_token_count(serialized_payload: str, model: Any) -> int | None:
     """Return the known model tokenizer count, or ``None`` for a safe fallback."""
 
-    try:
-        import tiktoken
+    return model_token_count(serialized_payload, str(model or ""))
 
-        encoding = tiktoken.encoding_for_model(str(model or ""))
-        return len(encoding.encode(serialized_payload, disallowed_special=()))
-    except Exception:
+
+def _openai_parameter_rejection(
+    error: BaseException, *, sdk_max_retries: int | None,
+    httpx_transport_retries: int | None, payload: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    """Only a direct, single-attempt parameter rejection proves zero inference."""
+    from openai import BadRequestError
+
+    if (not isinstance(error, BadRequestError) or error.response.status_code != 400
+            or error.response.history or "max_retries" in payload
+            or any(type(v) is not int or v != 0 for v in (sdk_max_retries, httpx_transport_retries))):
         return None
+    # The SDK unwraps "error", so inspect the envelope too. Never persist provider text.
+    try:
+        envelope = error.response.json()
+    except (ValueError, RuntimeError):
+        return None
+    if not isinstance(envelope, Mapping) or set(envelope) != {"error"}:
+        return None
+    detail = envelope["error"]
+    if (not isinstance(detail, Mapping) or detail.get("type") != "invalid_request_error"
+            or "usage" in detail or "output" in detail):
+        return None
+    code = detail.get("code")
+    if code not in ("unsupported_parameter", "unsupported_value", "unknown_parameter",
+                    "invalid_parameter", "missing_required_parameter", "invalid_function_parameters"):
+        if code is not None or detail.get("param") not in ("tools", "reasoning", "reasoning_effort", "reasoning.effort"):
+            return None
+    return {"http_status": 400, "type": "invalid_request_error", "code": code or "",
+            "sdk_max_retries": 0, "httpx_transport_retries": 0, "physical_attempts": 1,
+            "request_sent": True, "provider_rejected_before_processing": True}
 
 
 def _proven_openai_connect_failure(
@@ -3127,121 +4360,59 @@ def _proven_openai_connect_failure(
     }
 
 
-def _openai_input_token_bound(
-    serialized_payload: str,
-    *,
-    model: Any,
-    framing_item_count: int,
-) -> int:
-    """Bound one serialized request with the model tokenizer plus slack.
-
-    ``tiktoken`` is already a project dependency. The per-model encoding is
-    used when available; the 1.5 multiplier and 64-token framing allowance are
-    deliberate safety margins. The UTF-8/3 floor is an additional
-    language-neutral lower bound on the estimate. If the model has no known
-    encoding, the old one-token-per-byte bound remains the fail-safe fallback.
-    """
-
-    wire_bytes = len(serialized_payload.encode("utf-8"))
-    framing_tokens = 64 * (1 + max(0, int(framing_item_count)))
-    token_count = _openai_token_count(serialized_payload, model)
-    if token_count is None:
-        return wire_bytes + framing_tokens
-
-    tokenizer_bound = int(
-        (Decimal(token_count) * OPENAI_INPUT_TOKEN_SAFETY_FACTOR).to_integral_value(
-            rounding=ROUND_CEILING
-        )
-    )
-    byte_floor = int(
-        (Decimal(wire_bytes) / OPENAI_INPUT_TOKEN_BYTES_FLOOR_DIVISOR).to_integral_value(
-            rounding=ROUND_CEILING
-        )
-    )
-    return max(tokenizer_bound, byte_floor) + framing_tokens
-
-
-def request_budget_estimate(payload: Mapping[str, Any]) -> dict[str, Decimal]:
+def request_budget_estimate(payload: Mapping[str, Any], *, provider_input_count: int | None = None) -> dict[str, Decimal]:
     """Bound every wire field, including instructions/history/tool schemas."""
-    if payload.get("previous_response_id") or payload.get("conversation") or payload.get("stream"):
-        raise FreeTeamUnavailableError("complimentary_unbounded_request")
-    output_keys = [key for key in ("max_output_tokens", "max_completion_tokens", "max_tokens") if key in payload]
-    if output_keys:
-        # An explicit wire limit (caller/target setting) is the hard bound.
-        output = payload[output_keys[0]]
-    else:
-        # No limit is injected on the wire.  Reserve the documented model
-        # maximum instead, which already includes reasoning tokens.
-        from ..llm.openai_model_context_registry import openai_model_context_spec
-        spec = openai_model_context_spec(payload.get("model"))
-        output = spec.max_output_tokens if spec is not None else None
-    if type(output) is not int or output <= 0:
-        raise FreeTeamUnavailableError("complimentary_output_limit_required")
-    if payload.get("n", 1) != 1:
-        raise FreeTeamUnavailableError("complimentary_unbounded_request")
-    from ..llm.image_budget import bounded_image_text_tokens, sanitize_image_payload
     try:
-        bounded_payload, image_tokens = sanitize_image_payload(payload, payload.get("model"))
-    except ValueError as exc:
-        raise ComplimentaryMediaUnboundedError() from exc
-    # Media URLs/file IDs have remote token cost not bounded by their string
-    # length. Only textual payloads and local function schemas are supported.
-    def check(value: Any) -> None:
-        if isinstance(value, Mapping):
-            if value.get("type") in {"image_url", "input_image", "input_audio", "input_file", "file", "audio", "video", "item_reference"}:
-                raise ComplimentaryMediaUnboundedError()
-            for item in value.values():
-                check(item)
-        elif isinstance(value, (list, tuple)):
-            for item in value:
-                check(item)
-        elif value is not None and type(value) not in {str, int, float, bool}:
-            raise FreeTeamUnavailableError("complimentary_payload_unsupported")
-    check(bounded_payload)
-    if payload.get("extra_headers") or payload.get("extra_query"):
-        raise FreeTeamUnavailableError("complimentary_credential_override")
-    extra_body = payload.get("extra_body") or {}
-    if not isinstance(extra_body, dict) or set(extra_body) - {"prompt_cache_key", "prompt_cache_retention"}:
-        raise FreeTeamUnavailableError("complimentary_wire_override")
-    tools = payload.get("tools") or []
-    if any(not isinstance(tool, dict) or tool.get("type") != "function" for tool in tools):
-        raise FreeTeamUnavailableError("complimentary_billable_tool")
-    serialized_payload = json.dumps(bounded_payload, ensure_ascii=False, separators=(",", ":"))
-    # Preserve the existing protocol-framing allowance. The output hard limit
-    # already includes reasoning; cached inputs and reasoning are not added twice.
-    framing_items = payload.get("messages") or payload.get("input")
-    framing_item_count = (
-        len(framing_items)
-        if isinstance(framing_items, (list, tuple))
-        else 1 if framing_items is not None else 0
-    )
-    # Responses API accepts ``input`` as one string as well as an item list.
-    # A string is one framed input item; its character count is already part
-    # of the tokenizer and UTF-8 byte estimate above.
-    input_bound = image_tokens + (
-        bounded_image_text_tokens(bounded_payload) if image_tokens else
-        _openai_input_token_bound(
-            serialized_payload,
-            model=payload.get("model"),
-            framing_item_count=framing_item_count,
+        return estimate_request_budget(
+            payload, provider_input_count=provider_input_count, count_tokens=_openai_token_count,
         )
-    )
-    return {"input_tokens": Decimal(input_bound), "output_tokens": Decimal(output),
-            "total_tokens": Decimal(input_bound + output), "requests": Decimal(1)}
+    except UnboundedMediaError as exc:
+        raise ComplimentaryMediaUnboundedError() from exc
+    except UnboundedRequestError as exc:
+        raise FreeTeamUnavailableError(f"complimentary_{exc.code}") from exc
+
+
+_OUTPUT_LIMIT_FIELDS = ("max_output_tokens", "max_completion_tokens", "max_tokens")
+
+
+def _fit_openai_output_to_available(
+    payload: Mapping[str, Any], estimates: Mapping[str, Decimal], available: Decimal,
+    *, provider_input_count: int | None = None,
+) -> Mapping[str, Decimal] | None:
+    """Fit an unspecified output allowance to the locked shared daily balance.
+
+    Explicit caller limits are never silently rewritten. Re-estimate the exact
+    wire payload when adding a limit, because even its JSON key consumes input.
+    """
+    if estimates["total_tokens"] <= available:
+        return estimates
+    if any(key in payload for key in _OUTPUT_LIMIT_FIELDS):
+        return None
+    if ("input" in payload) == ("messages" in payload):
+        return None
+    key = "max_output_tokens" if "input" in payload else "max_completion_tokens"
+    output = min(int(estimates["output_tokens"]), int(available - estimates["input_tokens"]))
+    while output > 0:
+        bounded = request_budget_estimate({**payload, key: output}, provider_input_count=provider_input_count)
+        excess = bounded["total_tokens"] - available
+        if excess <= 0:
+            return bounded
+        output -= max(1, int(excess.to_integral_value(rounding=ROUND_CEILING)))
+    return None
 
 
 async def acquire_openai_request_lease(
     payload: Mapping[str, Any], *, config: Any, model: str,
     identity: Mapping[str, str] | None, session: AsyncSession | None = None,
+    provider_input_count: int | None = None,
 ) -> RouteLease:
     """Reserve the existing org-wide pool immediately before one send."""
-    from . import openai_confirmation_service as confirmation
     if payload.get("model") != model:
         raise FreeTeamUnavailableError("complimentary_model_mismatch")
     group = complimentary_model_group(model)
     if group is None:
         raise FreeTeamUnavailableError("complimentary_model_unverified")
-    estimates = request_budget_estimate(payload)
+    estimates = request_budget_estimate(payload, provider_input_count=provider_input_count)
     from ..llm.image_budget import (
         current_image_cost_limit, current_image_price, initial_image_tokens,
         quote_image_cost_micros, serialize_image_price_rule,
@@ -3260,7 +4431,6 @@ async def acquire_openai_request_lease(
                 int(estimates["input_tokens"]), int(estimates["output_tokens"])) > cost_limit):
             raise ComplimentaryImageCostExceeded()
     quota_id = next(key for key, value in OPENAI_DAILY_QUOTA_GROUPS.items() if value == group)
-    scope = str(config_get(config, "openai.billing_scope_id"))
     own_session = session is None
     if own_session:
         from .token_tracking_service import _database_ready_for_usage
@@ -3273,100 +4443,392 @@ async def acquire_openai_request_lease(
         )
     session = session or await get_db_session()
     try:
-        async with session.begin():
-            try:
-                current_config = await confirmation.authoritative_config(
-                    session, actual_identity=dict(identity or {})
-                )
-            except confirmation.ConfirmationError as exc:
-                raise FreeTeamUnavailableError(exc.code) from exc
-            if confirmation.managed(current_config):
-                config = current_config
-            reason = complimentary_stop_reason(config, identity or {})
-            if reason:
-                raise FreeTeamUnavailableError(reason)
-            scope = str(config_get(config, "openai.billing_scope_id"))
-            await seed_free_team_defaults(session)
-            # Same lock ordering as route selection: candidate -> quota.
-            candidate = (await session.execute(select(FreeTeamCandidateModel).where(
-                FreeTeamCandidateModel.id == quota_id.removesuffix("-daily")
-            ).with_for_update())).scalar_one()
-            if (
-                not candidate.enabled
-                or candidate.status not in {"ready", "active"}
-                or candidate.provider != "openai"
-                or candidate.model != model
-            ):
-                raise FreeTeamUnavailableError("provider_disabled")
-            quota = (await session.execute(select(FreeTeamQuotaPool).where(
-                FreeTeamQuotaPool.id == quota_id
-            ).with_for_update())).scalar_one()
-            if initial_image_tokens() is not None and str(quota.metric_type or "").casefold() != "total_tokens":
-                raise ComplimentaryMediaUnboundedError()
-            now = _utcnow()
-            _reset_quota_if_needed(quota, now)
-            policy = dict(quota.reset_policy or {})
-            if policy.get("billing_scope_id") not in {None, scope}:
-                raise FreeTeamUnavailableError("billing_scope_mismatch")
-            if policy.get("billing_scope_id") is None and (quota.consumed or quota.reserved or quota.provider_observed_usage):
-                raise FreeTeamUnavailableError("billing_scope_unbound_usage")
-            if policy.get("kind") != "daily" or str(policy.get("timezone", "UTC")).upper() != "UTC" or policy.get("hour", 0) != 0:
-                raise FreeTeamUnavailableError("complimentary_reset_policy_invalid")
-            credential = await session.get(FreeTeamCredentialProfile, quota.credential_profile_id)
-            if credential is None or not _uses_shared_openai_key(candidate, credential):
-                raise FreeTeamUnavailableError("provider_disabled")
-            # Import only here so ordinary routing fixtures need no usage DB.
-            if await _unmapped_central_usage(session, group, now):
-                raise FreeTeamUnavailableError("billing_scope_unmapped_usage")
-            central = await _central_unmetered_usage(session, scope, group, now)
-            # Local guard consumption and pre-existing/unmetered central usage
-            # are disjoint. Observation's fixed external adjustment cannot
-            # shrink as new local requests settle.
-            balance = _openai_quota_snapshot(
-                quota, config, central_usage=central
-            )
-            amount = estimates["total_tokens"]
-            if quota.status != "active" or amount > balance["available"]:
-                if initial_image_tokens() is not None:
-                    raise ComplimentaryImageBudgetInsufficient()
-                raise FreeTeamUnavailableError("budget_insufficient")
-            quota.reset_policy = {**policy, "billing_scope_id": scope}
-            previous_reserved = balance["reserved"]
-            await session.flush()
-            result = await session.execute(update(FreeTeamQuotaPool).where(
-                FreeTeamQuotaPool.id == quota_id,
-                FreeTeamQuotaPool.reserved == previous_reserved,
-                FreeTeamQuotaPool.consumed == _decimal(quota.consumed),
-                FreeTeamQuotaPool.provider_sync_version == int(quota.provider_sync_version or 0),
-                FreeTeamQuotaPool.status == "active",
-            ).values(reserved=FreeTeamQuotaPool.reserved + amount).execution_options(synchronize_session=False))
-            if result.rowcount != 1:
-                raise FreeTeamUnavailableError("budget_reservation_conflict")
-            # Flush reset/scope changes without writing the stale reserved
-            # value over the atomic SQL increment.
-            from sqlalchemy.orm.attributes import set_committed_value
-            set_committed_value(quota, "reserved", previous_reserved + amount)
-            reservation = FreeTeamReservation(candidate_id=candidate.id,
-                routing_profile_id=FREE_TEAM_PROFILE_ID, pool_id="api-request", status="reserved",
-                estimated_usage={"metrics": {key: float(value) for key, value in estimates.items()},
-                    "quota_reservations": {quota_id: float(amount)}, "billing_scope_id": scope,
-                    "model": model, "window_start": now.isoformat(),
-                    "quota_windows": (
-                        {quota_id: period_window}
-                        if (period_window := _quota_period_window(quota)) is not None
-                        else {}
-                    )},
-                quota_pool_ids=[quota_id], expires_at=now + timedelta(seconds=180))
-            session.add(reservation)
-            await session.flush()
-            return RouteLease(reservation_id=reservation.id, provider="openai", model=model,
-                credential_profile_id=quota.credential_profile_id, candidate_id=candidate.id,
-                quota_pool_ids=(quota_id,), effort="", routing_profile_id=FREE_TEAM_PROFILE_ID,
-                pool_id="api-request", max_output_tokens=int(estimates["output_tokens"]), timeout_seconds=120,
-                billing_scope_id=scope, billing_mode="complimentary")
+        return await retry_on_deadlock(
+            lambda: _reserve_openai_request(
+                session, config=config, identity=identity, model=model,
+                group=group, quota_id=quota_id, estimates=estimates, payload=payload,
+                provider_input_count=provider_input_count,
+            ),
+            label="acquire_openai_request_lease",
+        )
     finally:
         if own_session:
             await session.close()
+
+
+async def _reserve_openai_request(
+    session: AsyncSession,
+    *,
+    config: Any,
+    identity: Mapping[str, str] | None,
+    model: str,
+    group: str,
+    quota_id: str,
+    estimates: Mapping[str, Decimal],
+    payload: Mapping[str, Any],
+    provider_input_count: int | None = None,
+) -> RouteLease:
+    """共有OpenAI枠から1回の送信分を、1つの取引で予約する。
+
+    取引を自分で開いて閉じる。デッドロックで中断されたときは、呼び出し側が
+    この関数ごと再実行する。ロック順は advisory lock（seed） → 全体設定行 →
+    候補 → クォータで、経路選択の取引と同じにする。
+    """
+
+    from . import openai_confirmation_service as confirmation
+    from ..llm.image_budget import initial_image_tokens
+    from ..llm.route_billing import requires_openai_usage_observation
+
+    require_observation = requires_openai_usage_observation(config, model)
+    identity = identity or {}
+
+    async with session.begin():
+        # 経路選択（acquire_route_lease）と同じ順序で、seed の advisory lock を
+        # 全体設定行の lock より先に取る。逆順だと、seed を要する経路選択の取引と
+        # 互いに相手の lock を待ってデッドロックになる（2026-11-14 本番で発生）。
+        await seed_free_team_defaults(session)
+        try:
+            current_config = await confirmation.authoritative_config(
+                session, actual_identity=dict(identity)
+            )
+        except confirmation.ConfirmationError as exc:
+            raise FreeTeamUnavailableError(exc.code) from exc
+        if confirmation.managed(current_config):
+            config = current_config
+        require_observation = require_observation or _managed_shared_openai_admission(config)
+        reason = complimentary_stop_reason(config, identity)
+        if reason:
+            raise FreeTeamUnavailableError(reason)
+        scope = str(config_get(config, "openai.billing_scope_id"))
+        # Same lock ordering as route selection: candidate -> quota.
+        candidate = (await session.execute(select(FreeTeamCandidateModel).where(
+            FreeTeamCandidateModel.id == quota_id.removesuffix("-daily")
+        ).with_for_update())).scalar_one()
+        if (
+            not candidate.enabled
+            or candidate.status not in {"ready", "active"}
+            or candidate.provider != "openai"
+            or not complimentary_candidate_matches_model(candidate.id, candidate.model, model)
+        ):
+            raise FreeTeamUnavailableError("provider_disabled")
+        quota = (await session.execute(select(FreeTeamQuotaPool).where(
+            FreeTeamQuotaPool.id == quota_id
+        ).with_for_update())).scalar_one()
+        if initial_image_tokens() is not None and str(quota.metric_type or "").casefold() != "total_tokens":
+            raise ComplimentaryMediaUnboundedError()
+        now = _utcnow()
+        _reset_quota_if_needed(quota, now)
+        policy = dict(quota.reset_policy or {})
+        if scope_error := _openai_quota_scope_error(quota, scope):
+            raise FreeTeamUnavailableError(scope_error)
+        if policy.get("kind") != "daily" or str(policy.get("timezone", "UTC")).upper() != "UTC" or policy.get("hour", 0) != 0:
+            raise FreeTeamUnavailableError("complimentary_reset_policy_invalid")
+        credential = await session.get(FreeTeamCredentialProfile, quota.credential_profile_id)
+        if credential is None or not _uses_shared_openai_key(candidate, credential):
+            raise FreeTeamUnavailableError("provider_disabled")
+        if require_observation and quota.metric_type != "total_tokens":
+            raise FreeTeamUnavailableError("complimentary_quota_metric_invalid")
+        # Import only here so ordinary routing fixtures need no usage DB.
+        if await _unmapped_central_usage(session, group, now):
+            raise FreeTeamUnavailableError("billing_scope_unmapped_usage")
+        central = await _central_unmetered_usage(session, scope, group, now)
+        # Local guard consumption and pre-existing/unmetered central usage
+        # are disjoint. Observation's fixed external adjustment cannot
+        # shrink as new local requests settle.
+        balance = _openai_quota_snapshot(
+            quota, config, central_usage=central, now=now, require_observation=require_observation,
+        )
+        available = balance["available"]
+        if require_observation:
+            available = await _observed_openai_quota_available(session, quota, config, balance, now=now)
+        else:
+            available = await _openai_available_after_uncertainty(session, quota, available, now=now)
+        if quota.status == "exhausted" and available > 0 and require_observation:
+            quota.status = "active"
+        if quota.status == "active" and initial_image_tokens() is None:
+            fitted = _fit_openai_output_to_available(payload, estimates, available,
+                                                     provider_input_count=provider_input_count)
+            if fitted is not None:
+                estimates = fitted
+        amount = estimates["total_tokens"]
+        if quota.status != "active" or amount > available:
+            if initial_image_tokens() is not None:
+                raise ComplimentaryImageBudgetInsufficient()
+            # A large request (or another in-flight request) is not evidence
+            # that the whole model's daily allowance is exhausted.
+            if available <= 0 and balance["consumed"] >= balance["cap"]:
+                raise FreeTeamUnavailableError("budget_insufficient")
+            raise RequestBudgetInsufficient(available=available, estimates=estimates, cap=balance["cap"])
+        quota.reset_policy = {**policy, "billing_scope_id": scope}
+        previous_reserved = balance["reserved"]
+        await session.flush()
+        result = await session.execute(update(FreeTeamQuotaPool).where(
+            FreeTeamQuotaPool.id == quota_id,
+            FreeTeamQuotaPool.reserved == previous_reserved,
+            FreeTeamQuotaPool.consumed == _decimal(quota.consumed),
+            FreeTeamQuotaPool.provider_sync_version == int(quota.provider_sync_version or 0),
+            FreeTeamQuotaPool.status == "active",
+        ).values(reserved=FreeTeamQuotaPool.reserved + amount).execution_options(synchronize_session=False))
+        if result.rowcount != 1:
+            raise FreeTeamUnavailableError("budget_reservation_conflict")
+        # Flush reset/scope changes without writing the stale reserved
+        # value over the atomic SQL increment.
+        from sqlalchemy.orm.attributes import set_committed_value
+        set_committed_value(quota, "reserved", previous_reserved + amount)
+        reservation = FreeTeamReservation(candidate_id=candidate.id,
+            routing_profile_id=FREE_TEAM_PROFILE_ID, pool_id="api-request", status="reserved",
+            created_at=now,
+            estimated_usage={"metrics": {key: float(value) for key, value in estimates.items()},
+                "quota_reservations": {quota_id: float(amount)}, "billing_scope_id": scope,
+                "model": model, "window_start": now.isoformat(),
+                "quota_windows": (
+                    {quota_id: period_window}
+                    if (period_window := _quota_period_window(quota)) is not None
+                    else {}
+                )},
+            quota_pool_ids=[quota_id], expires_at=now + timedelta(seconds=180))
+        session.add(reservation)
+        await session.flush()
+        return RouteLease(reservation_id=reservation.id, provider="openai", model=model,
+            credential_profile_id=quota.credential_profile_id, candidate_id=candidate.id,
+            quota_pool_ids=(quota_id,), effort="", routing_profile_id=FREE_TEAM_PROFILE_ID,
+            pool_id="api-request", max_output_tokens=int(estimates["output_tokens"]), timeout_seconds=120,
+            billing_scope_id=scope, billing_mode="complimentary")
+
+
+_OPENAI_COUNT_FIELDS = frozenset({"model", "input", "instructions", "reasoning", "text",
+    "tools", "tool_choice", "parallel_tool_calls", "truncation", "personality"})
+_OPENAI_COUNT_NON_INPUT_FIELDS = frozenset({"max_output_tokens", "store", "temperature", "top_p",
+    "metadata", "service_tier", "include", "stream", "prompt_cache_key", "prompt_cache_retention",
+    "safety_identifier", "user"})
+
+
+async def _provider_count_openai_text(payload, counter, config, identity) -> int | None:
+    """Count only the exact reviewed text Responses input on the same verified endpoint."""
+    from ..llm.image_budget import initial_image_tokens
+    if (not callable(counter) or not isinstance(payload, Mapping) or "input" not in payload
+            or not identity or complimentary_stop_reason(config, identity)
+            or initial_image_tokens() is not None
+            or set(payload) - _OPENAI_COUNT_FIELDS - _OPENAI_COUNT_NON_INPUT_FIELDS):
+        return None
+    try:
+        # Keep existing hosted-tool, continuation and output-limit checks.
+        request_budget_estimate(without_images(payload))
+        arguments = {key: value for key, value in payload.items() if key in _OPENAI_COUNT_FIELDS}
+        before = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+        result = counter(**arguments)
+        if inspect.isawaitable(result):
+            result = await asyncio.wait_for(result, timeout=15)
+        count = result.get("input_tokens") if isinstance(result, Mapping) else getattr(result, "input_tokens", None)
+        if (type(count) is int and 0 < count <= 1_050_000
+                and before == json.dumps(payload, ensure_ascii=False, sort_keys=True)):
+            return count
+    except Exception:
+        # Counting is optional; on failure, retain the conservative original bound.
+        return None
+    return None
+
+
+_CREDIT_PRE_EXEC_4XX_STATUSES = frozenset({400, 401, 403, 404, 409, 422})
+
+
+def _credit_failure_outcome(
+    error: BaseException,
+    *,
+    sdk_max_retries: int | None,
+    httpx_transport_retries: int | None,
+    payload: Mapping[str, Any],
+    quota_rejection: Mapping[str, Any] | None,
+) -> tuple[str, dict[str, Any]]:
+    """配布クレジット送信の失敗時に、未送信が証明できた場合だけ ``released`` を返す。
+
+    HTTP ステータスだけによる一律解放は行わない。単一試行（リトライなし）が証明され、
+    かつ接続前失敗・429 クォータ拒否・または SDK の APIStatusError（4xx・使用量なし）
+    である場合のみ解放し、それ以外（中断・タイムアウト・5xx・ストリーム途中失敗・
+    リトライ有無不明）はすべて ``uncertain`` として見積額を保留する。
+    """
+    pre_send_proof = _proven_openai_connect_failure(
+        error,
+        sdk_max_retries=sdk_max_retries,
+        httpx_transport_retries=httpx_transport_retries,
+        payload=payload,
+    )
+    if pre_send_proof is not None:
+        return "released", {"pre_send_connect_failure": pre_send_proof}
+
+    single_attempt_proven = (
+        type(sdk_max_retries) is int
+        and sdk_max_retries == 0
+        and type(httpx_transport_retries) is int
+        and httpx_transport_retries == 0
+        and "max_retries" not in payload
+    )
+
+    body = getattr(error, "body", None)
+    if isinstance(body, Mapping) and "usage" in body:
+        return "uncertain", {"usage_on_error": True}
+    if quota_rejection is not None:
+        if single_attempt_proven:
+            return "released", {"quota_rejection": dict(quota_rejection), "single_attempt_proven": True}
+        return "uncertain", {"quota_rejection": dict(quota_rejection), "single_attempt_proven": False}
+
+    try:
+        from openai import APIStatusError
+    except Exception:
+        APIStatusError = None  # type: ignore[assignment]
+
+    if (
+        single_attempt_proven
+        and APIStatusError is not None
+        and isinstance(error, APIStatusError)
+    ):
+        status = getattr(error, "status_code", None)
+        if type(status) is int and status in _CREDIT_PRE_EXEC_4XX_STATUSES:
+            return "released", {"http_status": status, "single_attempt_proven": True}
+
+    status = getattr(getattr(error, "response", None), "status_code", None) or getattr(error, "status_code", None)
+    return "uncertain", {
+        "error_type": type(error).__name__,
+        "http_status": status if type(status) is int else None,
+        "single_attempt_proven": single_attempt_proven,
+    }
+
+
+def _credit_usage_cost(result: Any, rule: Any, model: str) -> tuple[Decimal | None, dict[str, Any]]:
+    from . import credit_allowance as ca
+
+    returned_model = result.get("model") if isinstance(result, Mapping) else getattr(result, "model", None)
+    if returned_model != model:
+        return None, {"response_model_unconfirmed": True}
+    raw = result.get("usage") if isinstance(result, dict) else getattr(result, "usage", None)
+    if raw is None:
+        return None, {"usage_missing": True}
+
+    def _field(key: str) -> Any:
+        return raw.get(key) if isinstance(raw, Mapping) else getattr(raw, key, None)
+
+    in_tok = _field("input_tokens") if _field("input_tokens") is not None else _field("prompt_tokens")
+    out_tok = _field("output_tokens") if _field("output_tokens") is not None else _field("completion_tokens")
+    if type(in_tok) is not int or type(out_tok) is not int or in_tok < 0 or out_tok < 0:
+        return None, {"usage_incomplete": True}
+    if any(_field(name) not in (None, 0) for name in ("cache_creation_input_tokens", "cache_read_input_tokens")):
+        # Anthropic reports these outside input_tokens. Keep the hold unless
+        # all billed token classes can be attributed without overlap.
+        return None, {"usage_separate_cache": True}
+    reported_total = _field("total_tokens")
+    if reported_total is not None and (type(reported_total) is not int or reported_total != in_tok + out_tok):
+        return None, {"usage_total_mismatch": True}
+
+    details = _field("input_tokens_details") or _field("prompt_tokens_details")
+    cached = (
+        details.get("cached_tokens")
+        if isinstance(details, Mapping)
+        else getattr(details, "cached_tokens", None)
+    )
+    if cached is not None and (type(cached) is not int or not 0 <= cached <= in_tok):
+        return None, {"invalid_cache": True}
+    cached_tok = cached or 0
+    cache_write = (
+        details.get("cache_write_tokens")
+        if isinstance(details, Mapping)
+        else getattr(details, "cache_write_tokens", None)
+    )
+    if cache_write is not None and (type(cache_write) is not int or not 0 <= cache_write <= in_tok - cached_tok):
+        return None, {"invalid_cache": True}
+    cache_write_tok = cache_write or 0
+
+    cost = ca.actual_cost(
+        rule,
+        input_tokens=in_tok,
+        output_tokens=out_tok,
+        cached_tokens=cached_tok,
+        cache_write_tokens=cache_write_tok,
+    )
+    if cost is None:
+        return None, {"usage_pricing_failed": True}
+    return cost, {
+        "input_tokens": in_tok,
+        "output_tokens": out_tok,
+        "cached_tokens": cached_tok,
+        "cache_write_tokens": cache_write_tok,
+        "priced_usage_usd": format(cost, "f"),
+        "source": "provider_usage_rate_card",
+    }
+
+
+async def _reserve_credit_funded(
+    *,
+    provider: str,
+    model: str,
+    estimate_usd: Decimal,
+    rule: Any,
+    caller: str,
+    credential: Mapping[str, str],
+    detail: Mapping[str, Any],
+) -> Any:
+    from . import credit_allowance_service as ca_service
+
+    from .token_tracking_service import _database_ready_for_usage
+    if not _database_ready_for_usage():
+        raise ca_service.CreditAllowanceUnavailable("ledger_unavailable", pre_send=True)
+
+    async def _run() -> Any:
+        db_session = await get_db_session()
+        try:
+            async with db_session.begin():
+                return await ca_service.reserve(
+                    db_session,
+                    provider=provider,
+                    model=model,
+                    estimate_usd=estimate_usd,
+                    rule=rule,
+                    caller=caller,
+                    **credential,
+                    detail=detail,
+                )
+        finally:
+            await db_session.close()
+
+    try:
+        return await retry_on_deadlock(_run, label="credit_allowance_reserve")
+    except ca_service.CreditAllowanceUnavailable:
+        raise
+    except Exception as exc:
+        raise ca_service.CreditAllowanceUnavailable(
+            "ledger_unavailable",
+            pre_send=True,
+            detail={"error_type": type(exc).__name__},
+        ) from exc
+
+
+async def _settle_credit_funded(
+    lease: Any,
+    *,
+    outcome: str,
+    actual_usd: Decimal | None,
+    detail: Mapping[str, Any] | None,
+) -> None:
+    from . import credit_allowance_service as ca_service
+
+    async def _run() -> None:
+        db_session = await get_db_session()
+        try:
+            async with db_session.begin():
+                await ca_service.settle(
+                    db_session,
+                    lease,
+                    outcome=outcome,
+                    actual_usd=actual_usd,
+                    detail=detail,
+                )
+        finally:
+            await db_session.close()
+
+    try:
+        await retry_on_deadlock(_run, label="credit_allowance_settle")
+    except Exception:
+        # 精算失敗時も予約行は DB に残り、期限超過で uncertain 保留となるため安全側に倒れる。
+        logger.warning("credit_allowance settle failed for reservation %s", getattr(lease, "reservation_id", ""), exc_info=True)
 
 
 async def execute_budgeted_openai_request(
@@ -3374,215 +4836,384 @@ async def execute_budgeted_openai_request(
     identity: Mapping[str, str] | None, sender: Any, session: AsyncSession | None = None,
     sdk_max_retries: int | None = None,
     httpx_transport_retries: int | None = None,
+    input_counter: Any = None,
 ) -> Any:
     """Quota ownership only; canonical usage persistence stays with callers."""
-    model = str(model or "")
-    is_openai = provider.strip().lower() == "openai"
-    billing_mode = openai_billing_mode(config, model) if is_openai else "paid"
-    admission = (
-        admit_openai_provider_call(
-            config,
-            allow_probe=is_openai and billing_mode == "complimentary",
-        )
-        if is_openai
-        else {"blocked": False, "probe": False, "state": None}
-    )
-    if admission["blocked"]:
-        state = admission.get("state") or {}
-        circuit_status = provider_circuit_status(config)
-        reason = (
-            "openai_provider_half_open_probe_in_progress"
-            if circuit_status.get("provider_half_open")
-            and circuit_status.get("provider_blocked")
-            and state.get("probe_started_at")
-            else "openai_provider_blocked:"
-            f"{state.get('reason_code') or circuit_status.get('provider_block_reason_code') or 'quota_rejected'}:"
-            f"{state.get('next_probe_at') or state.get('blocked_until') or circuit_status.get('next_probe_at') or circuit_status.get('provider_blocked_until') or 'unknown'}"
-        )
-        raise FreeTeamUnavailableError(reason)
-    half_open_probe = bool(admission.get("probe"))
-    half_open_probe_id = admission.get("probe_id")
-    probe_finished = False
+    from ..llm.route_billing import requires_openai_usage_observation, route_funding
 
-    def finish_probe(*, clear: bool, result: str | None = None) -> None:
-        nonlocal probe_finished
-        if half_open_probe and not probe_finished:
-            from .openai_provider_circuit import finish_openai_provider_probe
-
-            finish_openai_provider_probe(
-                config,
-                clear=clear,
-                result=result,
-                probe_id=half_open_probe_id,
-            )
-            probe_finished = True
-
-    async def invoke_sender() -> Any:
-        value = sender(payload)
-        return await value if inspect.isawaitable(value) else value
-
-    # Paid OpenAI calls stay inside the already-approved privacy transaction and
-    # return to the ordinary sender.  Token/rate-card attribution is performed
-    # by the existing caller after the provider response; this helper owns only
-    # the complimentary shared quota when that mode is selected.
+    sent = False
     try:
-        guarded = is_openai and billing_mode == "complimentary"
-        from ..llm.image_budget import initial_image_tokens
-        if initial_image_tokens() is not None and not guarded:
-            raise ComplimentaryMediaUnboundedError()
-        if not guarded:
+        model = str(model or "")
+        clean_provider = provider.strip().lower()
+        is_openai = clean_provider == "openai"
+        funding = route_funding(config, clean_provider, model)
+        if is_openai and funding and (free_team_selected(config) or requires_openai_usage_observation(config, model)):
+            raise FreeTeamUnavailableError("free_only_route")
+        billing_mode = (
+            "paid"
+            if (is_openai and funding == "granted_credit")
+            else (openai_billing_mode(config, model) if is_openai else "paid")
+        )
+        admission = (
+            admit_openai_provider_call(
+                config,
+                allow_probe=is_openai and billing_mode == "complimentary",
+            )
+            if is_openai
+            else {"blocked": False, "probe": False, "state": None}
+        )
+        if admission["blocked"]:
+            state = admission.get("state") or {}
+            circuit_status = provider_circuit_status(config)
+            reason = (
+                "openai_provider_half_open_probe_in_progress"
+                if circuit_status.get("provider_half_open")
+                and circuit_status.get("provider_blocked")
+                and state.get("probe_started_at")
+                else "openai_provider_blocked:"
+                f"{state.get('reason_code') or circuit_status.get('provider_block_reason_code') or 'quota_rejected'}:"
+                f"{state.get('next_probe_at') or state.get('blocked_until') or circuit_status.get('next_probe_at') or circuit_status.get('provider_blocked_until') or 'unknown'}"
+            )
+            raise FreeTeamUnavailableError(reason)
+        half_open_probe = bool(admission.get("probe"))
+        half_open_probe_id = admission.get("probe_id")
+        probe_finished = False
+
+        def finish_probe(*, clear: bool, result: str | None = None) -> None:
+            nonlocal probe_finished
+            if half_open_probe and not probe_finished:
+                from .openai_provider_circuit import finish_openai_provider_probe
+
+                finish_openai_provider_probe(
+                    config,
+                    clear=clear,
+                    result=result,
+                    probe_id=half_open_probe_id,
+                )
+                probe_finished = True
+
+        async def invoke_sender() -> Any:
+            nonlocal sent
+            sent = True
+            value = sender(payload)
+            return await value if inspect.isawaitable(value) else value
+
+        try:
+            guarded = is_openai and billing_mode == "complimentary"
+            from ..llm.image_budget import initial_image_tokens
+            if initial_image_tokens() is not None and not guarded:
+                raise ComplimentaryMediaUnboundedError()
+            if not guarded:
+                from . import credit_allowance as ca
+                from . import credit_allowance_service as ca_service
+                from ..llm.openai_model_context_registry import openai_model_context_spec
+                if (type(sdk_max_retries) is not int or sdk_max_retries != 0
+                        or type(httpx_transport_retries) is not int or httpx_transport_retries != 0):
+                    raise ca_service.CreditAllowanceUnavailable("unbounded_retries", pre_send=True)
+                if funding != "granted_credit":
+                    raise ca_service.CreditAllowanceUnavailable("allowance_disabled", pre_send=True)
+                if not isinstance(payload, Mapping):
+                    raise ca_service.CreditAllowanceUnavailable("price_unknown", pre_send=True)
+                if payload.get("model") != model:
+                    raise ca_service.CreditAllowanceUnavailable("model_not_eligible", pre_send=True)
+                if sum(k in payload for k in _OUTPUT_LIMIT_FIELDS) > 1:
+                    raise ca_service.CreditAllowanceUnavailable("ambiguous_output_limit", pre_send=True)
+                if not any(key in payload for key in _OUTPUT_LIMIT_FIELDS):
+                    spec = openai_model_context_spec(payload.get("model") or model)
+                    if spec is None or spec.max_output_tokens is None:
+                        if ("input" in payload) == ("messages" in payload):
+                            raise ca_service.CreditAllowanceUnavailable("price_unknown", pre_send=True)
+                        configured = config_get(config, "runtime.target_max_output_tokens", None)
+                        try:
+                            cap_tokens = max(1, int(configured)) if configured else 4096
+                        except (TypeError, ValueError, OverflowError):
+                            cap_tokens = 4096
+                        payload = dict(payload)
+                        payload["max_output_tokens" if "input" in payload else "max_completion_tokens"] = cap_tokens
+                extra = payload.get("extra_body") or {}
+                if (not isinstance(extra, Mapping) or any(
+                    obj.get("prompt_cache_retention") not in (None, "in_memory", "30m")
+                    for obj in (payload, extra)
+                )):
+                    raise ca_service.CreditAllowanceUnavailable("price_unknown", pre_send=True)
+                est_payload = {k: v for k, v in payload.items() if k != "stream"} if payload.get("stream") else payload
+                estimates = request_budget_estimate(est_payload)
+                in_est = int(estimates["input_tokens"])
+                out_est = int(estimates["output_tokens"])
+                from .pricing import get_pricing_engine
+                pricing = get_pricing_engine()
+                await pricing.ensure_loaded()
+                rule = pricing.resolve(clean_provider, model)
+                est_usd = ca.worst_case_cost(rule, in_est, out_est)
+                if est_usd is None:
+                    raise ca_service.CreditAllowanceUnavailable(
+                        "price_unknown",
+                        pre_send=True,
+                        detail={"provider": clean_provider, "model": model},
+                    )
+                # Only trust the actual SDK client. Never fill an unknown
+                # identity from defaults or another provider's organization.
+                identity = identity or {}
+                origin = {"openai": "https://api.openai.com", "anthropic": "https://api.anthropic.com"}[clean_provider]
+                if identity.get("base_url") not in {origin + "/v1", origin + "/v1/"}:
+                    raise ca_service.CreditAllowanceUnavailable("credential_mismatch", pre_send=True)
+                credential = {k: identity.get(k) or "" for k in ("organization_id", "project_id", "api_key_sha256")}
+                credential["origin"] = origin
+                lease = await _reserve_credit_funded(
+                    provider=clean_provider,
+                    model=model,
+                    estimate_usd=est_usd,
+                    rule=rule,
+                    caller=str((identity or {}).get("caller") or (identity or {}).get("source_kind") or "outbound"),
+                    credential=credential,
+                    detail={"input_tokens_est": in_est, "output_tokens_est": out_est},
+                )
+                try:
+                    result = await invoke_sender()
+                except BaseException as error:
+                    quota_rejection = classify_openai_quota_429(error) if is_openai else None
+                    outcome, fail_detail = _credit_failure_outcome(
+                        error,
+                        sdk_max_retries=sdk_max_retries,
+                        httpx_transport_retries=httpx_transport_retries,
+                        payload=payload,
+                        quota_rejection=quota_rejection,
+                    )
+                    await asyncio.shield(
+                        _settle_credit_funded(
+                            lease,
+                            outcome=outcome,
+                            actual_usd=None,
+                            detail=fail_detail,
+                        )
+                    )
+                    if quota_rejection is not None:
+                        circuit_state = trip_openai_provider_circuit(config, quota_rejection)
+                        finish_probe(clear=False)
+                        raise ca_service.CreditAllowanceUnavailable(
+                            "openai_provider_blocked:"
+                            f"{circuit_state.get('reason_code')}:{circuit_state.get('blocked_until')}",
+                            pre_send=False,
+                        ) from error
+                    finish_probe(clear=False, result="error")
+                    raise
+                actual_usd, usage_detail = _credit_usage_cost(result, rule, model)
+                await asyncio.shield(
+                    _settle_credit_funded(
+                        lease,
+                        outcome="settled" if actual_usd is not None else "uncertain",
+                        actual_usd=actual_usd,
+                        detail=usage_detail,
+                    )
+                )
+                raw_usage = result.get("usage") if isinstance(result, dict) else getattr(result, "usage", None)
+                if isinstance(raw_usage, dict):
+                    raw_usage["quota_reservation_id"] = str(lease.reservation_id)
+                elif raw_usage is not None:
+                    try:
+                        setattr(raw_usage, "quota_reservation_id", str(lease.reservation_id))
+                    except Exception:
+                        pass
+                finish_probe(clear=True)
+                return result
+            if not isinstance(payload, Mapping):
+                raise FreeTeamUnavailableError("complimentary_payload_unsupported")
+            # Unknown models have no documented maximum for a safe reservation.
+            # Bound the actual wire request (not just its estimate), while leaving
+            # explicit caller limits and documented models unchanged.
+            from ..llm.openai_model_context_registry import openai_model_context_spec
+            if (
+                not any(key in payload for key in ("max_output_tokens", "max_completion_tokens", "max_tokens"))
+                and openai_model_context_spec(payload.get("model")) is None
+            ):
+                if ("input" in payload) == ("messages" in payload):
+                    raise FreeTeamUnavailableError("complimentary_payload_unsupported")
+                configured = config_get(config, "runtime.target_max_output_tokens", None)
+                try:
+                    limit = max(1, int(configured)) if configured else 4096
+                except (TypeError, ValueError, OverflowError):
+                    limit = 4096
+                payload = dict(payload)
+                payload["max_output_tokens" if "input" in payload else "max_completion_tokens"] = limit
+            # A new model may not have a local tokenizer yet. Use the provider's
+            # count rather than treating every UTF-8 byte as a token, when possible.
+            provider_count = None
+            count_attempted = input_counter is not None and "input" in payload and (
+                _openai_token_count("test", model) is None or without_images(payload) != payload)
+            if count_attempted:
+                provider_count = await _provider_count_openai_text(payload, input_counter, config, identity)
+            try:
+                try:
+                    lease = await acquire_openai_request_lease(
+                        payload, config=config, model=model, identity=identity, session=session,
+                        provider_input_count=provider_count,
+                    )
+                except FreeTeamUnavailableError as error:
+                    if str(error) != "request_budget_insufficient" or count_attempted:
+                        raise
+                    provider_count = await _provider_count_openai_text(payload, input_counter, config, identity)
+                    if provider_count is None:
+                        raise
+                    lease = await acquire_openai_request_lease(
+                        payload, config=config, model=model, identity=identity, session=session,
+                        provider_input_count=provider_count,
+                    )
+            except FreeTeamUnavailableError:
+                raise
+            except Exception:
+                if not requires_openai_usage_observation(config, model):
+                    raise
+                raise FreeTeamUnavailableError("complimentary_usage_ledger_unavailable") from None
+            if not any(key in payload for key in _OUTPUT_LIMIT_FIELDS):
+                spec = openai_model_context_spec(payload.get("model"))
+                if spec is not None and spec.max_output_tokens is not None and lease.max_output_tokens < spec.max_output_tokens:
+                    key = "max_output_tokens" if "input" in payload else "max_completion_tokens"
+                    payload = {**payload, key: lease.max_output_tokens}
             try:
                 result = await invoke_sender()
             except BaseException as error:
-                quota_rejection = (
-                    classify_openai_quota_429(error) if is_openai else None
-                )
+                quota_rejection = classify_openai_quota_429(error)
                 if quota_rejection is not None:
                     circuit_state = trip_openai_provider_circuit(config, quota_rejection)
+                    await asyncio.shield(
+                        finalize_route_lease(
+                            lease,
+                            actual_usage={
+                                "input_tokens": 0,
+                                "output_tokens": 0,
+                                "reasoning_tokens": 0,
+                                "total_tokens": 0,
+                                "requests": 0,
+                            },
+                            success=False,
+                            consume_reserved_on_failure=False,
+                            error_class="429",
+                            quota_rejection_evidence=quota_rejection,
+                            config=config,
+                            session=session,
+                        )
+                    )
                     finish_probe(clear=False)
-                    raise FreeTeamUnavailableError(
+                    refusal = FreeTeamUnavailableError(
                         "openai_provider_blocked:"
                         f"{circuit_state.get('reason_code')}:{circuit_state.get('blocked_until')}"
-                    ) from error
-                finish_probe(
-                    clear=False,
-                    result="error",
+                    )
+                    refusal.complimentary_rejection = "quota_exhausted"
+                    raise refusal from error
+
+                pre_send_proof = _proven_openai_connect_failure(
+                    error,
+                    sdk_max_retries=sdk_max_retries,
+                    httpx_transport_retries=httpx_transport_retries,
+                    payload=payload,
                 )
+                parameter_proof = _openai_parameter_rejection(
+                    error, sdk_max_retries=sdk_max_retries,
+                    httpx_transport_retries=httpx_transport_retries, payload=payload,
+                )
+                if pre_send_proof is not None or parameter_proof is not None:
+                    await asyncio.shield(
+                        finalize_route_lease(
+                            lease,
+                            actual_usage={
+                                "input_tokens": 0,
+                                "output_tokens": 0,
+                                "reasoning_tokens": 0,
+                                "total_tokens": 0,
+                                "requests": 0,
+                            },
+                            success=False,
+                            consume_reserved_on_failure=False,
+                            error_class="invalid_request_error" if parameter_proof else "pre_send_connect_failure",
+                            parameter_rejection_evidence=parameter_proof,
+                            pre_send_evidence=pre_send_proof,
+                            config=config,
+                            session=session,
+                        )
+                    )
+                else:
+                    response_status = getattr(
+                        getattr(error, "response", None), "status_code", None
+                    )
+                    await asyncio.shield(
+                        finalize_route_lease(
+                            lease,
+                            success=False,
+                            consume_reserved_on_failure=True,
+                            error_class=(
+                                "429" if response_status == 429 else "usage_unknown"
+                            ),
+                            config=config,
+                            session=session,
+                        )
+                    )
+                if requires_openai_usage_observation(config, model):
+                    from openai import AuthenticationError
+
+                    if pre_send_proof is not None:
+                        error.complimentary_rejection = "connect_timeout"
+                    elif isinstance(error, AuthenticationError):
+                        error.complimentary_rejection = "provider_unavailable"
+                finish_probe(clear=False, result="error")
                 raise
+
+            # A provider response proves the route recovered even if local usage
+            # settlement later has a database problem.
             finish_probe(clear=True)
-            return result
+            raw = result.get("usage") if isinstance(result, dict) else getattr(result, "usage", None)
 
-        if not isinstance(payload, Mapping):
-            raise FreeTeamUnavailableError("complimentary_payload_unsupported")
-        lease = await acquire_openai_request_lease(
-            payload,
-            config=config,
-            model=model,
-            identity=identity,
-            session=session,
-        )
-        try:
-            result = await invoke_sender()
-        except BaseException as error:
-            quota_rejection = classify_openai_quota_429(error)
-            if quota_rejection is not None:
-                circuit_state = trip_openai_provider_circuit(config, quota_rejection)
-                await asyncio.shield(
-                    finalize_route_lease(
-                        lease,
-                        actual_usage={
-                            "input_tokens": 0,
-                            "output_tokens": 0,
-                            "reasoning_tokens": 0,
-                            "total_tokens": 0,
-                            "requests": 0,
-                        },
-                        success=False,
-                        consume_reserved_on_failure=False,
-                        error_class="429",
-                        quota_rejection_evidence=quota_rejection,
-                        config=config,
-                        session=session,
-                    )
-                )
-                finish_probe(clear=False)
-                raise FreeTeamUnavailableError(
-                    "openai_provider_blocked:"
-                    f"{circuit_state.get('reason_code')}:{circuit_state.get('blocked_until')}"
-                ) from error
+            def field(key: str) -> Any:
+                return raw.get(key) if isinstance(raw, dict) else getattr(raw, key, None)
 
-            pre_send_proof = _proven_openai_connect_failure(
-                error,
-                sdk_max_retries=sdk_max_retries,
-                httpx_transport_retries=httpx_transport_retries,
-                payload=payload,
-            )
-            if pre_send_proof is not None:
-                await asyncio.shield(
-                    finalize_route_lease(
-                        lease,
-                        actual_usage={
-                            "input_tokens": 0,
-                            "output_tokens": 0,
-                            "reasoning_tokens": 0,
-                            "total_tokens": 0,
-                            "requests": 0,
-                        },
-                        success=False,
-                        consume_reserved_on_failure=False,
-                        error_class="pre_send_connect_failure",
-                        pre_send_evidence=pre_send_proof,
-                        config=config,
-                        session=session,
-                    )
-                )
-            else:
-                response_status = getattr(
-                    getattr(error, "response", None), "status_code", None
-                )
-                await asyncio.shield(
-                    finalize_route_lease(
-                        lease,
-                        success=False,
-                        consume_reserved_on_failure=True,
-                        error_class=(
-                            "429" if response_status == 429 else "usage_unknown"
-                        ),
-                        config=config,
-                        session=session,
-                    )
-                )
-            finish_probe(clear=False, result="error")
-            raise
-
-        # A provider response proves the route recovered even if local usage
-        # settlement later has a database problem.
-        finish_probe(clear=True)
-        raw = result.get("usage") if isinstance(result, dict) else getattr(result, "usage", None)
-
-        def field(key: str) -> Any:
-            return raw.get(key) if isinstance(raw, dict) else getattr(raw, key, None)
-
-        input_tokens = field("input_tokens") if field("input_tokens") is not None else field("prompt_tokens")
-        output_tokens = field("output_tokens") if field("output_tokens") is not None else field("completion_tokens")
-        complete = all(type(value) is int and value >= 0 for value in (input_tokens, output_tokens))
-        usage = {}
-        if complete:
-            total = input_tokens + output_tokens
-            reported_total = field("total_tokens")
-            if reported_total is not None and (type(reported_total) is not int or reported_total != total):
-                complete = False
-            usage = {"input_tokens": input_tokens, "output_tokens": output_tokens,
-                     "total_tokens": total, "requests": 1}
-        if initial_image_tokens() is not None:
-            from ..llm.image_budget import current_image_price, normalize_openai_image_response
-
-            image_usage = normalize_openai_image_response(result, current_image_price())
-            complete = image_usage is not None
+            input_tokens = field("input_tokens") if field("input_tokens") is not None else field("prompt_tokens")
+            output_tokens = field("output_tokens") if field("output_tokens") is not None else field("completion_tokens")
+            complete = all(type(value) is int and value >= 0 for value in (input_tokens, output_tokens))
+            usage = {}
             if complete:
-                usage = {key: image_usage[key] for key in ("input_tokens", "output_tokens", "total_tokens")}
-                usage["requests"] = 1
-                # These are actual receipt counts (including only documented
-                # defaults), never the reservation estimate.
-                for key in ("cached_tokens", "cache_write_tokens", "cost_micros", "resolved_model"):
-                    if isinstance(raw, dict):
-                        raw[key] = image_usage[key]
-                    elif raw is not None:
-                        setattr(raw, key, image_usage[key])
-        await asyncio.shield(finalize_route_lease(lease, actual_usage=usage if complete else None,
-            success=True, config=config, session=session))
-        if initial_image_tokens() is not None and not complete:
-            raise ComplimentaryImageUsageUnknown()
-        marker = {"quota_reservation_id": str(lease.reservation_id),
-                  "billing_scope_id": lease.billing_scope_id}
-        if isinstance(raw, dict):
-            raw.update(marker)
-        elif raw is not None:
-            for key, value in marker.items():
-                setattr(raw, key, value)
-        return result
-    finally:
-        finish_probe(clear=False, result="not_sent")
+                total = input_tokens + output_tokens
+                reported_total = field("total_tokens")
+                if reported_total is not None and (type(reported_total) is not int or reported_total != total):
+                    complete = False
+                usage = {"input_tokens": input_tokens, "output_tokens": output_tokens,
+                         "total_tokens": total, "requests": 1}
+                details = field("input_tokens_details") or field("prompt_tokens_details")
+                cached = details.get("cached_tokens") if isinstance(details, Mapping) else getattr(details, "cached_tokens", None)
+                if type(cached) is int and 0 <= cached <= input_tokens:
+                    usage["input_cached_tokens"] = cached
+            if initial_image_tokens() is not None:
+                from ..llm.image_budget import current_image_price, normalize_openai_image_response
+
+                image_usage = normalize_openai_image_response(result, current_image_price())
+                complete = image_usage is not None
+                if complete:
+                    usage = {key: image_usage[key] for key in ("input_tokens", "output_tokens", "total_tokens")}
+                    usage["requests"] = 1
+                    # These are actual receipt counts (including only documented
+                    # defaults), never the reservation estimate.
+                    for key in ("cached_tokens", "cache_write_tokens", "cost_micros", "resolved_model"):
+                        if isinstance(raw, dict):
+                            raw[key] = image_usage[key]
+                        elif raw is not None:
+                            setattr(raw, key, image_usage[key])
+            await asyncio.shield(finalize_route_lease(lease, actual_usage=usage if complete else None,
+                success=True, config=config, session=session))
+            if initial_image_tokens() is not None and not complete:
+                raise ComplimentaryImageUsageUnknown()
+            marker = {"quota_reservation_id": str(lease.reservation_id),
+                      "billing_scope_id": lease.billing_scope_id}
+            if isinstance(raw, dict):
+                raw.update(marker)
+            elif raw is not None:
+                for key, value in marker.items():
+                    setattr(raw, key, value)
+            return result
+        finally:
+            finish_probe(clear=False, result="not_sent")
+
+    except FreeTeamUnavailableError as exc:
+        if not sent:
+            exc.pre_send = True
+        raise
 
 
 async def acquire_route_lease(
@@ -3590,19 +5221,15 @@ async def acquire_route_lease(
     *,
     prompt: str,
     required_capabilities: Iterable[str] = ("text",),
-    subagent_id: str = "",
-    team_id: str = "",
-    # ``member_key`` is retained only as an input compatibility alias for
-    # callers that have not yet moved their lease call to v3 metadata.
-    member_key: str = "",
     excluded_candidate_ids: Iterable[str] = (),
     fallback_count: int = 0,
     config: Any = None,
     session: AsyncSession | None = None,
     meter_per_request: bool = False,
     strict_complimentary_only: bool = False,
+    allow_gemini_promo: bool = False,
 ) -> RouteLease:
-    """候補と全共有クォータを1トランザクションで予約する。"""
+    """無料専用Geminiは送信先だけを確定し、他の経路は共有枠を予約する。"""
 
     if intent.kind != "pool":
         raise ValueError("RouteLeaseはpool intentにのみ必要です")
@@ -3620,24 +5247,35 @@ async def acquire_route_lease(
         # 1本目が全候補を保持している間に2本目が候補0件になってしまう。候補を
         # 優先順に並べた後、各候補を1行ずつ短いtransactionで予約する。
         async with session.begin():
-            await seed_free_team_defaults(session)
-            result = await session.execute(
-                select(FreeTeamCandidateModel)
-                .where(FreeTeamCandidateModel.enabled.is_(True))
-                .options(
-                    selectinload(FreeTeamCandidateModel.credential_profile)
-                )
+            # A dedicated pool only needs its configured model and credential
+            # rows. Preserve first-run and model-catalog upgrades without
+            # consulting the quota or reservation tables on ordinary sends.
+            direct = bool(intent.candidate_ids) and all(
+                pattern.startswith("gemini-free-model:") for pattern in intent.candidate_ids
             )
+            statement = select(FreeTeamCandidateModel).options(
+                selectinload(FreeTeamCandidateModel.credential_profile)
+            )
+            if direct:
+                direct_ids = {
+                    spec.candidate_id for spec in _GEMINI_FREE_MODELS.values()
+                    if _candidate_in_pool(spec.candidate_id, intent.candidate_ids)
+                }
+                statement = statement.where(FreeTeamCandidateModel.id.in_(direct_ids))
+                existing = await session.scalars(select(FreeTeamCandidateModel.id).where(
+                    FreeTeamCandidateModel.id.in_(direct_ids)
+                ))
+                if direct_ids != set(existing):
+                    await seed_free_team_defaults(session)
+            else:
+                await seed_free_team_defaults(session)
+            result = await session.execute(statement.where(FreeTeamCandidateModel.enabled.is_(True)))
             candidates = list(result.scalars().all())
-            quota_snapshot = {
-                item.id: item
-                for item in (
-                    await session.execute(select(FreeTeamQuotaPool))
-                ).scalars().all()
-            }
+            quota_snapshot = await _selection_quotas(session, candidates, intent)
             openai_complimentary_verified = False
             if any(
-                item.credential_profile is not None
+                _candidate_in_pool(item.id, intent.candidate_ids)
+                and item.credential_profile is not None
                 and _uses_shared_openai_key(item, item.credential_profile)
                 for item in candidates
             ):
@@ -3658,6 +5296,7 @@ async def acquire_route_lease(
                     quotas=quota_snapshot,
                     config=config,
                     strict_complimentary_only=strict_complimentary_only,
+                    allow_gemini_promo=allow_gemini_promo,
                     ignore_cooldown=True,
                 )
                 and not (
@@ -3676,8 +5315,18 @@ async def acquire_route_lease(
                 for item in otherwise_eligible
                 if item.cooldown_until is None or item.cooldown_until <= now
             ]
+            promo_available = None
+            if sum(item.credential_profile_id == "gemini-promo" for item in candidates) > 1:
+                promo_quota = quota_snapshot.get(GEMINI_PROMO_MONTHLY_QUOTA_ID)
+                if promo_quota is not None:
+                    try:
+                        projection = await _gemini_promo_quota_snapshot(session, promo_quota, now, config)
+                    except FreeTeamUnavailableError:
+                        pass  # The locked admission check supplies the final decision.
+                    else:
+                        promo_available = projection["available"]
             candidates.sort(
-                key=lambda item: _candidate_score(item, now, quota_snapshot)
+                key=lambda item: _candidate_score(item, now, quota_snapshot, promo_available=promo_available)
             )
 
         if not candidates and cooldown_candidates:
@@ -3701,12 +5350,17 @@ async def acquire_route_lease(
             config=config,
             now=now,
             quotas=quota_snapshot,
+            promo_available=promo_available,
             receipt_sink=decision_receipts,
         )
         ordered_candidate_ids = [item.id for item in candidates]
         candidate_hints = {item.id: item for item in candidates}
         quota_blocked_candidates: dict[str, tuple[datetime, str, tuple[str, ...]]] = {}
+        # Evidence collected only after revalidating the candidate, credential, external
+        # observation, spend ceiling and live balance inside the admission transaction.
+        credit_floors: dict[str, Decimal] = {}
         non_quota_blocker = False
+        blocked_reasons: set[str] = set()
 
         for candidate_id in ordered_candidate_ids:
             lease: RouteLease | None = None
@@ -3720,7 +5374,7 @@ async def acquire_route_lease(
                     non_quota_blocker = True
                     continue
                 locked_credential = None
-                if hint.provider == "openrouter":
+                if hint.provider in {"openrouter", "gemini"}:
                     credential_result = await session.execute(
                         select(FreeTeamCredentialProfile)
                         .where(
@@ -3728,6 +5382,7 @@ async def acquire_route_lease(
                             == hint.credential_profile_id
                         )
                         .with_for_update()
+                        .execution_options(populate_existing=True)
                     )
                     locked_credential = credential_result.scalar_one_or_none()
                     if locked_credential is None:
@@ -3764,6 +5419,7 @@ async def acquire_route_lease(
                         quotas=quota_snapshot,
                         config=config,
                         strict_complimentary_only=strict_complimentary_only,
+                        allow_gemini_promo=allow_gemini_promo,
                     )
                 ):
                     non_quota_blocker = True
@@ -3777,6 +5433,56 @@ async def acquire_route_lease(
                     non_quota_blocker = True
                     continue
                 options = dict(candidate.provider_options or {})
+                gemini_record = None
+                gemini_evidence = None
+                gemini_key = ""
+                gemini_deadline = None
+                if candidate.provider == "gemini":
+                    gemini_now = _utcnow()
+                    gemini_key = _credential_api_key(candidate.credential_profile, config)
+                    gemini_evidence = await _gemini_evidence_status(
+                        session, candidate.credential_profile, gemini_key, gemini_now, config=config, model=candidate.model
+                    )
+                    gemini_record, evidence_status = gemini_evidence
+                    if candidate.credential_profile_id == "gemini-free":
+                        if not evidence_status["eligible"]:
+                            non_quota_blocker = True
+                            blocked_reasons.add(str(evidence_status.get("reason") or ""))
+                            continue
+                        # This UUID correlates usage events only. No hold, concurrency
+                        # check, token estimate, quota lookup or reservation is made.
+                        timeout = int(candidate.timeout_seconds or 120)
+                        lease = RouteLease(
+                            reservation_id=uuid.uuid4(), provider="gemini", model=candidate.model,
+                            credential_profile_id="gemini-free", candidate_id=candidate.id,
+                            quota_pool_ids=tuple(candidate.quota_pool_ids or ()),
+                            effort=_lease_effort(intent, candidate),
+                            routing_profile_id=intent.routing_profile_id or FREE_TEAM_PROFILE_ID,
+                            pool_id=intent.pool_id, max_output_tokens=output_token_limit,
+                            timeout_seconds=timeout, api_key=gemini_key, provider_options=options,
+                            base_url=str(candidate.credential_profile.base_url or ""),
+                            fallback_count=max(0, int(fallback_count)), billing_mode="free_tier",
+                            gemini_dedicated_free_key=True,
+                            gemini_request_limit=(max(8, int(options.get("max_requests_per_turn") or 8))
+                                                  if "tools" in capabilities else 1),
+                            gemini_valid_until=gemini_now + timedelta(seconds=timeout + 30),
+                        )
+                        leased = True
+                        for receipt in decision_receipts:
+                            lease.decision_receipt = finalize_decision_receipt(
+                                receipt, host_action="lease", host_candidate=lease.candidate_id,
+                                outcome="leased", validation_result="host_locked_revalidated",
+                            )
+                        return lease
+                    budget = _gemini_lease_budget(candidate, gemini_now, output_token_limit, capabilities)
+                    if not evidence_status["eligible"] or budget is None:
+                        non_quota_blocker = True
+                        continue
+                    gemini_deadline = _utc_naive(evidence_status["valid_until"])
+                    if gemini_deadline <= gemini_now + timedelta(seconds=int(candidate.timeout_seconds or 120) + 30):
+                        non_quota_blocker = True
+                        continue
+                    options, gemini_estimates = budget
                 concurrency_limit = max(1, int(options.get("concurrency_limit") or 64))
                 if await _active_candidate_reservations(session, candidate.id, now) >= concurrency_limit:
                     non_quota_blocker = True
@@ -3798,10 +5504,9 @@ async def acquire_route_lease(
                         "_max_requests_per_turn": max_requests,
                     },
                 )
-                initial_input_estimate = max(
-                    1, len((prompt or "").encode("utf-8"))
-                )
-                if initial_input_estimate > int(candidate.max_input_tokens or 1):
+                if candidate.provider == "gemini":
+                    estimates = gemini_estimates
+                if portable_token_estimate(prompt or "", model=candidate.model) > int(candidate.max_input_tokens or 1):
                     non_quota_blocker = True
                     continue
                 quota_ids = sorted({str(value) for value in (candidate.quota_pool_ids or [])})
@@ -3826,9 +5531,13 @@ async def acquire_route_lease(
                     quotas=locked_quota_snapshot,
                     config=config,
                     strict_complimentary_only=strict_complimentary_only,
+                    allow_gemini_promo=allow_gemini_promo,
                 ):
                     non_quota_blocker = True
                     continue
+                provider_default_output = _provider_default_output(
+                    candidate, quota_by_id, meter_per_request=meter_per_request,
+                )
                 reservations: dict[str, Decimal] = {}
                 can_reserve = True
                 quota_waits: list[tuple[datetime, str, str]] = []
@@ -3847,6 +5556,12 @@ async def acquire_route_lease(
                             non_quota_blocker = True
                         continue
                     amount = _amount_for_metric(quota.metric_type, estimates)
+                    if (meter_per_request and candidate.provider == "openai"
+                            and _uses_shared_openai_key(candidate, candidate.credential_profile)
+                            and quota.metric_type == "total_tokens"):
+                        # This lease selects the candidate; the exact wire
+                        # reservation fits the actual prompt to the daily quota.
+                        amount = Decimal(1)
                     if _is_gemini_promo_usd_quota(quota) and amount <= 0:
                         # A zero estimate cannot conservatively book a paid
                         # Gemini request, so do not admit it as free.
@@ -3866,7 +5581,7 @@ async def acquire_route_lease(
                         try:
                             quota_available = (
                                 await _gemini_promo_quota_snapshot(
-                                    session, quota, now
+                                    session, quota, _utcnow(), config, evidence=gemini_evidence
                                 )
                             )["available"]
                         except FreeTeamUnavailableError:
@@ -3876,9 +5591,31 @@ async def acquire_route_lease(
                     if (
                         quota.status == "exhausted"
                         and quota.id in OPENAI_DAILY_QUOTA_GROUPS
+                        and quota_available is not None
                         and quota_available > 0
                     ):
                         quota.status = "active"
+                    if (_is_gemini_promo_usd_quota(quota) and quota_available is not None
+                            and amount > quota_available
+                            and _uses_default_candidate_output(candidate)
+                            and config_get(config, "runtime.target_max_output_tokens", None) is None):
+                        fitted = _fit_gemini_credit_budget(
+                            candidate, gemini_now, output_token_limit, capabilities, quota_available,
+                        )
+                        if fitted is not None:
+                            output_token_limit, options, estimates = fitted
+                            amount = _amount_for_metric(quota.metric_type, estimates)
+                    if (allow_gemini_promo and _is_gemini_promo_usd_quota(quota)
+                            and quota.status == "active" and quota_available is not None
+                            and not quota.provider_managed_cap and amount > quota_available):
+                        floor = amount
+                        if (_uses_default_candidate_output(candidate)
+                                and config_get(config, "runtime.target_max_output_tokens", None) is None):
+                            smallest = _gemini_lease_budget(candidate, gemini_now, 1, capabilities)
+                            if smallest:
+                                floor = _amount_for_metric(quota.metric_type, smallest[1])
+                        profile = candidate.credential_profile_id
+                        credit_floors[profile] = min(floor, credit_floors.get(profile, floor))
                     if quota_available is None or (not quota.provider_managed_cap and amount > quota_available):
                         can_reserve = False
                         wait = _quota_reset_wait(quota, now)
@@ -3954,12 +5691,6 @@ async def acquire_route_lease(
                     candidate_id=candidate.id,
                     routing_profile_id=intent.routing_profile_id or FREE_TEAM_PROFILE_ID,
                     pool_id=intent.pool_id,
-                    member_key=(
-                        subagent_id
-                        or member_key
-                        or intent.subagent_id
-                        or None
-                    ),
                     status="reserved",
                     estimated_usage={
                         "metrics": {key: float(value) for key, value in estimates.items()},
@@ -3969,6 +5700,8 @@ async def acquire_route_lease(
                         "window_start": now.isoformat(),
                         "credential_profile_id": selected_credential_profile_id,
                         "billing_mode": selected_billing_mode,
+                        "model": candidate.model,
+                        **({"gemini_observation_id": str(gemini_record.id)} if gemini_record else {}),
                         **(
                             {"billing_scope_id": promo_billing_scope_id}
                             if promo_billing_scope_id
@@ -4009,19 +5742,21 @@ async def acquire_route_lease(
                     routing_profile_id=reservation.routing_profile_id,
                     pool_id=reservation.pool_id,
                     max_output_tokens=output_token_limit,
+                    provider_default_output=provider_default_output,
                     timeout_seconds=int(candidate.timeout_seconds or 120),
                     base_url=credential_base_url,
-                    api_key=_credential_api_key(credential, config),
+                    api_key=gemini_key if gemini_deadline else _credential_api_key(credential, config),
                     cli_auth_reference=str(credential.cli_auth_reference or ""),
                     provider_options=options,
                     fallback_count=reservation.fallback_count,
-                    team_id=team_id or intent.team_id,
-                    subagent_id=subagent_id or intent.subagent_id,
-                    llm_profile_id=intent.llm_profile_id,
                     billing_scope_id=promo_billing_scope_id,
                     billing_mode=_effective_candidate_billing_mode(
                         candidate, credential
                     ) or "paid",
+                    gemini_observation_id=str(gemini_record.id) if gemini_record else "",
+                    gemini_input_token_limit=int(candidate.max_input_tokens or 1) if credential.id == "gemini-promo" else 0,
+                    gemini_request_limit=int(estimates["requests"]) if gemini_deadline else 0,
+                    gemini_valid_until=min(gemini_deadline, reservation.expires_at) if gemini_deadline else None,
                 )
             if lease is not None:
                 leased = True
@@ -4029,6 +5764,11 @@ async def acquire_route_lease(
                     lease.decision_receipt = finalize_decision_receipt(receipt, host_action="lease", host_candidate=lease.candidate_id,
                                                                       outcome="leased", validation_result="host_locked_revalidated")
                 return lease
+        if credit_floors:
+            # All eligible alternatives have now been tried. A disabled/unverified
+            # credential elsewhere in the pool cannot erase this measured wait.
+            profile, minimum = min(credit_floors.items(), key=lambda item: item[1])
+            raise FreeTeamCreditAdmissionWait(profile, minimum)
         if (
             ordered_candidate_ids
             and not non_quota_blocker
@@ -4072,7 +5812,8 @@ async def acquire_route_lease(
                 f"{circuit.get('next_probe_at') or circuit.get('provider_blocked_until') or 'unknown'}"
             )
         raise FreeTeamUnavailableError(
-            f"無料Teamのプール「{intent.pool_id}」で安全に利用できる候補がありません。"
+            f"Free Teamのプール「{intent.pool_id}」で安全に利用できる候補がありません。"
+            + (f"（{', '.join(sorted(filter(None, blocked_reasons)))}）" if any(blocked_reasons) else "")
         )
     finally:
         if not leased:
@@ -4174,13 +5915,11 @@ async def preflight_route_quota(
                 ).options(selectinload(FreeTeamCandidateModel.credential_profile))
             )
             rows = list(result.scalars().all())
-            quotas = {
-                item.id: item
-                for item in (await session.execute(select(FreeTeamQuotaPool))).scalars().all()
-            }
+            quotas = await _selection_quotas(session, rows, intent)
             openai_verified = False
             if any(
-                item.credential_profile is not None
+                _candidate_in_pool(item.id, intent.candidate_ids)
+                and item.credential_profile is not None
                 and _uses_shared_openai_key(item, item.credential_profile)
                 for item in rows
             ):
@@ -4240,6 +5979,16 @@ async def preflight_route_quota(
                     candidate_ids=(item.id for item in cooldown_candidates),
                 )
             for candidate in eligible:
+                if candidate.provider == "gemini":
+                    _, evidence_status = await _gemini_evidence_status(
+                        session, candidate.credential_profile,
+                        _credential_api_key(candidate.credential_profile, config), now, config=config, model=candidate.model,
+                    )
+                    if not evidence_status["eligible"]:
+                        has_non_quota_candidate = True
+                        continue
+                    if candidate.credential_profile_id == "gemini-free":
+                        return None
                 options = dict(candidate.provider_options or {})
                 concurrency_limit = max(1, int(options.get("concurrency_limit") or 64))
                 if await _active_candidate_reservations(session, candidate.id, now) >= concurrency_limit:
@@ -4259,7 +6008,13 @@ async def preflight_route_quota(
                         "_max_requests_per_turn": max_requests,
                     },
                 )
-                if max(1, len((prompt or "").encode("utf-8"))) > int(candidate.max_input_tokens or 1):
+                if candidate.provider == "gemini":
+                    gemini_budget = _gemini_lease_budget(candidate, now, _candidate_output_token_limit(candidate, config, strict_complimentary_only=False) or 1, capabilities)
+                    if gemini_budget is None:
+                        has_non_quota_candidate = True
+                        continue
+                    _, estimates = gemini_budget
+                if portable_token_estimate(prompt or "", model=candidate.model) > int(candidate.max_input_tokens or 1):
                     has_non_quota_candidate = True
                     continue
                 quota_ids = sorted({str(value) for value in (candidate.quota_pool_ids or [])})
@@ -4286,6 +6041,11 @@ async def preflight_route_quota(
                         quota_available = _read_only_quota_available(
                             quota, now, config=config
                         )
+                    elif quota.id == GEMINI_PROMO_MONTHLY_QUOTA_ID:
+                        try:
+                            quota_available = (await _gemini_promo_quota_snapshot(session, quota, now, config))["available"]
+                        except FreeTeamUnavailableError:
+                            quota_available = None
                     else:
                         quota_available = (
                             quota.available_for_tier(
@@ -4294,6 +6054,17 @@ async def preflight_route_quota(
                             if quota.id in OPENAI_DAILY_QUOTA_GROUPS
                             else quota.available
                         )
+                    if (_is_gemini_promo_usd_quota(quota) and quota_available is not None
+                            and amount > quota_available and _uses_default_candidate_output(candidate)
+                            and config_get(config, "runtime.target_max_output_tokens", None) is None):
+                        fitted = _fit_gemini_credit_budget(
+                            candidate, now,
+                            _candidate_output_token_limit(candidate, config, strict_complimentary_only=False) or 1,
+                            capabilities, quota_available,
+                        )
+                        if fitted is not None:
+                            _, _, estimates = fitted
+                            amount = _amount_for_metric(quota.metric_type, estimates)
                     if (
                         (
                             quota.status != "active"
@@ -4902,6 +6673,19 @@ async def _release_closed_window_uncertain_reservation(
         return bool(released_pools) or transitioned
 
 
+def _reservation_evidence_matches_model(
+    reservation: FreeTeamReservation, candidate: FreeTeamCandidateModel, evidence_models: set[str],
+) -> bool:
+    estimate = reservation.estimated_usage
+    stored_model = str(estimate.get("model") or "").strip().casefold() if isinstance(estimate, Mapping) else ""
+    if not stored_model:
+        # Pool leases created before Sol 6.1 was offered may lack a snapshot.
+        stored_model = str(candidate.model or "").strip().casefold()
+        if candidate.id == "openai-sol" and stored_model == "gpt-6.1-sol":
+            stored_model = "gpt-5.6-sol"
+    return bool(stored_model) and evidence_models == {stored_model}
+
+
 async def _auto_reconcile_uncertain_openai_reservation(
     reservation_id: Any,
     *,
@@ -4950,12 +6734,9 @@ async def _auto_reconcile_uncertain_openai_reservation(
             for key in ("model", "requested_model", "resolved_model")
             if evidence[key]
         }
-        candidate_model = str(candidate.model or "").strip().casefold()
         if (
             str(evidence["provider"] or "").casefold() != "openai"
-            or not candidate_model
-            or not model_values
-            or model_values != {candidate_model}
+            or not _reservation_evidence_matches_model(reservation, candidate, model_values)
             or evidence["created_at"] is None
             or reservation.created_at is None
             or _utc_naive(evidence["created_at"]) < _utc_naive(reservation.created_at)
@@ -5261,9 +7042,13 @@ async def _release_proven_quota_429_reservation(
             quota.reserved = _decimal(quota.reserved) - _decimal(
                 values["reserved_released"]
             )
-            quota.consumed = _decimal(quota.consumed) - _decimal(
-                values["consumed_reversed"]
-            )
+            reversed_usage = _decimal(values["consumed_reversed"])
+            quota.consumed = _decimal(quota.consumed) - reversed_usage
+            state = quota.provider_sync_state or {}
+            overlap_proof = state.get("local_overlap")
+            if reversed_usage > 0 and isinstance(overlap_proof, Mapping):
+                quota.provider_sync_state = {**state, "local_overlap": {**overlap_proof, "tokens": 0}}
+                quota.provider_sync_version = int(quota.provider_sync_version or 0) + 1
             values["reserved_after"] = str(quota.reserved)
             values["consumed_after"] = str(quota.consumed)
 
@@ -5520,6 +7305,93 @@ async def _auto_reconcile_uncertain_metered_reservation(
         return True
 
 
+async def _record_gemini_free_result(
+    session: AsyncSession, lease: RouteLease, now: datetime, config: Any, *, success: bool,
+    sent: bool, error_class: str, actual_usage: Mapping[str, Any] | None, latency_ms: float | None,
+) -> None:
+    """Record a direct request after execution, without ever creating a hold."""
+    from ..jobs import quota_status
+    from ..llm.gemini_free_models import BY_MODEL, quota_peers
+
+    spec = BY_MODEL.get(lease.model)
+    if (spec is None or spec.candidate_id != lease.candidate_id or lease.provider != "gemini"
+            or lease.credential_profile_id != "gemini-free" or lease.billing_mode != "free_tier"):
+        raise ValueError("invalid dedicated Gemini result")
+    limited = set()
+    denied = False
+    async with session.begin():
+        # Serialize settlements on the dedicated profile so overlapping limits
+        # cannot shorten another request's cooldown or account for a UUID twice.
+        credential = (await session.execute(
+            select(FreeTeamCredentialProfile).where(FreeTeamCredentialProfile.id == "gemini-free")
+            .with_for_update().execution_options(populate_existing=True)
+        )).scalar_one()
+        if await session.get(FreeTeamReservation, lease.reservation_id) is not None:
+            return
+        candidate = await session.get(FreeTeamCandidateModel, lease.candidate_id, populate_existing=True)
+        if candidate is None or candidate.credential_profile_id != credential.id or candidate.model != lease.model:
+            raise ValueError("dedicated Gemini candidate changed")
+        # Token usage may reference this ID. Preserve its free-key identity so
+        # the promo ledger never charges these requests to purchased credit.
+        session.add(FreeTeamReservation(
+            id=lease.reservation_id, candidate_id=lease.candidate_id, routing_profile_id=lease.routing_profile_id,
+            pool_id=lease.pool_id, status="committed" if success or sent else "released",
+            estimated_usage={"credential_profile_id": credential.id, "billing_mode": "free_tier",
+                             "model": lease.model, "gemini_dedicated_free_key": True},
+            actual_usage={k: float(v) for k, v in (actual_usage or {}).items()
+                          if type(v) in {int, float, Decimal} and _decimal(v).is_finite() and v >= 0},
+            quota_pool_ids=list(spec.quota_ids), fallback_count=lease.fallback_count,
+            error_class=error_class or None, created_at=now, finalized_at=now, expires_at=now,
+        ))
+        candidate.selection_count = int(candidate.selection_count or 0) + 1
+        candidate.last_selected_at = now
+        if actual_usage and (sent or success):
+            pools = await session.execute(select(FreeTeamQuotaPool).where(
+                FreeTeamQuotaPool.id.in_(spec.quota_ids),
+                FreeTeamQuotaPool.credential_profile_id == credential.id,
+            ).order_by(FreeTeamQuotaPool.id).with_for_update())
+            for pool in pools.scalars():
+                amount = actual_usage.get("total_tokens" if pool.metric_type == "tpm" else "requests")
+                if type(amount) is int and amount > 0:
+                    _reset_quota_if_needed(pool, now)
+                    pool.consumed = _decimal(pool.consumed) + amount
+        if success:
+            count = int(candidate.success_count or 0) + 1
+            candidate.success_count = count
+            candidate.consecutive_failures = 0
+            candidate.last_success_at = now
+            if latency_ms is not None:
+                candidate.average_latency_ms = (
+                    _decimal(candidate.average_latency_ms) * (count - 1) + _decimal(latency_ms)
+                ) / count
+        elif error_class not in {"cancelled", "expired"} and _credential_api_key(credential, config) == lease.api_key:
+            candidate.failure_count = int(candidate.failure_count or 0) + 1
+            candidate.consecutive_failures = int(candidate.consecutive_failures or 0) + 1
+            candidate.last_failure_at = now
+            if error_class in {"401", "403", "auth"}:
+                credential.status = candidate.status = "needs_attention"
+                denied = True
+            elif error_class in RETRYABLE_ERROR_CLASSES:
+                policy = candidate.cooldown_policy or {}
+                seconds = max(5, int(policy.get(error_class) or policy.get("default_seconds") or 60))
+                if error_class == "429":
+                    limited = set(lease.gemini_limited_models or quota_peers(lease.model)) & BY_MODEL.keys()
+                    limited.add(lease.model)
+                    if lease.gemini_retry_after > 0:
+                        seconds = lease.gemini_retry_after
+                until = now + timedelta(seconds=seconds)
+                ids = [BY_MODEL[model].candidate_id for model in limited or {lease.model}]
+                await session.execute(update(FreeTeamCandidateModel).where(
+                    FreeTeamCandidateModel.id.in_(ids),
+                    FreeTeamCandidateModel.credential_profile_id == credential.id,
+                    (FreeTeamCandidateModel.cooldown_until.is_(None)) | (FreeTeamCandidateModel.cooldown_until < until),
+                ).values(cooldown_until=until))
+    if denied:
+        quota_status.record_gemini_free_denial()
+    for model in limited:
+        quota_status.record_gemini_free_limit(model, until)
+
+
 async def finalize_route_lease(
     lease: RouteLease,
     *,
@@ -5530,6 +7402,7 @@ async def finalize_route_lease(
     latency_ms: float | None = None,
     session: AsyncSession | None = None,
     termination_receipt: Any = None,
+    parameter_rejection_evidence: Mapping[str, Any] | None = None,
     pre_send_evidence: Mapping[str, Any] | None = None,
     quota_rejection_evidence: Mapping[str, Any] | None = None,
     config: Any = None,
@@ -5541,9 +7414,19 @@ async def finalize_route_lease(
         session = await get_db_session()
     now = _utcnow()
     from ..llm.generation_cancellation import CLILeaseTerminationReceipt
+    dedicated_denial = False
     stopped_cli = (isinstance(termination_receipt, CLILeaseTerminationReceipt)
         and getattr(lease, "provider", None) in CLI_PROVIDERS and termination_receipt.authorizes(lease))
     try:
+        if getattr(lease, "gemini_dedicated_free_key", False):
+            await _record_gemini_free_result(
+                session, lease, now, config, success=success, sent=consume_reserved_on_failure,
+                error_class=error_class, actual_usage=actual_usage, latency_ms=latency_ms,
+            )
+            lease.decision_receipt = finalize_decision_receipt(
+                lease.decision_receipt, outcome="execution_succeeded" if success else "execution_failed",
+            )
+            return
         async with session.begin():
             reservation_result = await session.execute(
                 select(FreeTeamReservation)
@@ -5574,9 +7457,22 @@ async def finalize_route_lease(
             )
             candidate = candidate_result.scalar_one()
             stopped_cli = stopped_cli and candidate.provider == lease.provider and candidate.id == lease.candidate_id
-            if pre_send_evidence is not None and quota_rejection_evidence is not None:
+            if sum(item is not None for item in (
+                pre_send_evidence, quota_rejection_evidence, parameter_rejection_evidence
+            )) > 1:
                 raise ValueError("only_one_zero_usage_release_evidence_is_allowed")
-            release_evidence = pre_send_evidence or quota_rejection_evidence
+            release_evidence = pre_send_evidence or quota_rejection_evidence or parameter_rejection_evidence
+            if parameter_rejection_evidence is not None and (
+                candidate.provider != "openai" or lease.provider != "openai"
+                or retry_uncertain or success or consume_reserved_on_failure
+                or parameter_rejection_evidence.get("http_status") != 400
+                or parameter_rejection_evidence.get("type") != "invalid_request_error"
+                or parameter_rejection_evidence.get("provider_rejected_before_processing") is not True
+                or parameter_rejection_evidence.get("request_sent") is not True
+                or parameter_rejection_evidence.get("sdk_max_retries") != 0
+                or parameter_rejection_evidence.get("httpx_transport_retries") != 0
+            ):
+                raise ValueError("parameter_rejection_requires_openai_zero_release")
             normalized_quota_rejection = None
             if quota_rejection_evidence is not None:
                 normalized_quota_rejection = quota_429_evidence_from_fields(
@@ -5781,18 +7677,18 @@ async def finalize_route_lease(
                 is_quota_rejection = normalized_quota_rejection is not None
                 actual_usage_record[
                     "provider_rejection_release"
-                    if is_quota_rejection
+                    if is_quota_rejection or parameter_rejection_evidence is not None
                     else "pre_send_reconciliation"
                 ] = {
                     "event_id": str(uuid.uuid4()),
                     "event_type": (
-                        "free_team.reservation_released_quota_429"
-                        if is_quota_rejection
+                        "free_team.reservation_released_parameter_400" if parameter_rejection_evidence is not None
+                        else "free_team.reservation_released_quota_429" if is_quota_rejection
                         else "free_team.reservation_released_pre_send"
                     ),
                     "actor_user_id": (
-                        "system:openai-quota-rejection-classifier"
-                        if is_quota_rejection
+                        "system:openai-parameter-rejection-classifier" if parameter_rejection_evidence is not None
+                        else "system:openai-quota-rejection-classifier" if is_quota_rejection
                         else "system:openai-pre-send-classifier"
                     ),
                     "evidence_ref": str(reservation.id),
@@ -5823,16 +7719,24 @@ async def finalize_route_lease(
                 policy = dict(candidate.cooldown_policy or {})
                 if error_class == "402":
                     candidate.status = "unavailable"
+                elif error_class == "gemini_usage_exceeded_reservation":
+                    candidate.status = "needs_attention"
                 elif error_class in RETRYABLE_ERROR_CLASSES:
                     seconds = max(5, int(policy.get(error_class) or policy.get("default_seconds") or 60))
                     candidate.cooldown_until = now + timedelta(seconds=seconds)
                     candidate.status = "ready"
                 elif error_class in {"401", "403", "auth"}:
-                    candidate.status = "needs_attention"
-                    if credential is not None and candidate.provider != "openai":
-                        # The OpenAI profile row is a legacy FK pointer only;
-                        # authentication belongs to the shared normal client.
-                        credential.status = "needs_attention"
+                    dedicated = credential is not None and credential.id == "gemini-free"
+                    # A concurrently rotated key has not been rejected.
+                    if not dedicated or _credential_api_key(credential, config) == lease.api_key:
+                        candidate.status = "needs_attention"
+                        if credential is not None and candidate.provider != "openai":
+                            # The OpenAI profile row is a legacy FK pointer only.
+                            credential.status = "needs_attention"
+                            dedicated_denial = dedicated
+        if dedicated_denial:
+            from ..jobs.quota_status import record_gemini_free_denial
+            record_gemini_free_denial()
         lease.decision_receipt = finalize_decision_receipt(
             lease.decision_receipt, outcome="execution_succeeded" if success else "execution_failed",
         )
@@ -5909,7 +7813,6 @@ async def reconcile_uncertain_openai_reservation(
             candidate = candidate_result.scalar_one_or_none()
             if candidate is None or str(candidate.provider or "").casefold() != "openai":
                 raise FreeTeamReservationReconciliationError("openai_reservation_required", 409)
-            candidate_model = str(candidate.model or "").strip().casefold()
 
             evidence = (await session.execute(
                 select(
@@ -5938,7 +7841,7 @@ async def reconcile_uncertain_openai_reservation(
                 for key in ("model", "requested_model", "resolved_model")
                 if evidence[key]
             }
-            if not candidate_model or not evidence_models or evidence_models != {candidate_model}:
+            if not _reservation_evidence_matches_model(reservation, candidate, evidence_models):
                 raise FreeTeamReservationReconciliationError("usage_evidence_model_mismatch", 409)
             if (
                 evidence["created_at"] is None
@@ -6314,7 +8217,10 @@ async def get_free_team_state(
         credentials = list(
             (
                 await session.execute(
-                    select(FreeTeamCredentialProfile).order_by(
+                    select(FreeTeamCredentialProfile).where(
+                        FreeTeamCredentialProfile.id != HIAPI_LEDGER_ID,
+                        FreeTeamCredentialProfile.provider != HIAPI_LEDGER_PROVIDER,
+                    ).order_by(
                         FreeTeamCredentialProfile.id
                     )
                 )
@@ -6325,7 +8231,11 @@ async def get_free_team_state(
         candidates = list(
             (
                 await session.execute(
-                    select(FreeTeamCandidateModel).order_by(
+                    select(FreeTeamCandidateModel).where(
+                        FreeTeamCandidateModel.id != HIAPI_LEDGER_ID,
+                        FreeTeamCandidateModel.credential_profile_id != HIAPI_LEDGER_ID,
+                        FreeTeamCandidateModel.provider != HIAPI_LEDGER_PROVIDER,
+                    ).order_by(
                         FreeTeamCandidateModel.priority,
                         FreeTeamCandidateModel.id,
                     )
@@ -6370,8 +8280,6 @@ async def get_free_team_state(
                 continue
             data = item.to_safe_dict()
             data["configured"] = _credential_configured(item, config)
-            if item.id == "openrouter-free":
-                data["credential_source"] = openrouter_credential_source(config)
             safe_credentials.append(data)
         verification_reason = complimentary_stop_reason(config)
         if confirmation.managed(current_config):
@@ -6379,6 +8287,9 @@ async def get_free_team_state(
             verification_reason = await confirmation.binding_stop_reason(session, config) or complimentary_stop_reason(config)
         candidate_projection = []
         for item in candidates:
+            from ..llm.gemini_free_models import LEGACY_CANDIDATES
+            if item.id in LEGACY_CANDIDATES:
+                continue
             candidate_data = item.to_dict()
             if candidate_data.get("credential_profile_id") == "openai-complimentary":
                 candidate_data["credential_profile_id"] = "openai_api_key"
@@ -6393,16 +8304,10 @@ async def get_free_team_state(
         }
         if include_quotas:
             usage_tier = config_get(config, "openai.usage_tier", None)
-            openrouter_free_tier = free_team_profile(config).get(
-                "openrouter_free_tier", OPENROUTER_DEFAULT_FREE_DAILY_TIER
-            )
             usage_actual_groups: dict[str, dict[str, Any]] = {}
             unknown_usage_models: list[dict[str, Any]] = []
             quota_projection = [
-                item.to_dict(
-                    openai_usage_tier=usage_tier,
-                    openrouter_free_tier=openrouter_free_tier,
-                )
+                item.to_dict(openai_usage_tier=usage_tier)
                 for item in quotas
             ]
             for item in quota_projection:
@@ -6415,8 +8320,18 @@ async def get_free_team_state(
                     continue
                 central = await _central_unmetered_usage(session, scope, OPENAI_DAILY_QUOTA_GROUPS[model.id], _utcnow()) if scope else Decimal(0)
                 balance = _openai_quota_snapshot(
-                    model, config, central_usage=central
+                    model, config, central_usage=central,
+                    project_observation=(
+                        (model.provider_sync_state or {}).get("source") == "openai_usage_api"
+                        or config_get(config, "route_billing.require_openai_observation", False) is True
+                    ),
                 )
+                if balance.get("actual_usage") is not None and _managed_shared_openai_admission(config):
+                    try:
+                        balance["available"] = await _observed_openai_quota_available(
+                            session, model, config, balance, now=_utcnow())
+                    except FreeTeamUnavailableError:
+                        balance["available"] = Decimal(0)
                 group = OPENAI_DAILY_QUOTA_GROUPS[model.id]
                 display_group = "sol" if group == "1m" else "luna"
                 from .pricing.free_tier import free_tier_limit_for_group
@@ -6498,13 +8413,14 @@ async def get_free_team_state(
                     continue
                 try:
                     promo_balance = await _gemini_promo_quota_snapshot(
-                        session, model, _utcnow()
+                        session, model, _utcnow(), config
                     )
-                except FreeTeamUnavailableError:
+                except FreeTeamUnavailableError as exc:
                     projection["available"] = 0.0
-                    projection["stop_reason"] = "gemini_promo_ledger_unverified"
+                    projection["stop_reason"] = str(exc)
                 else:
                     projection["available"] = float(promo_balance["available"])
+                    projection["reserved"] = float(promo_balance["reserved"])
                     projection["external_usage_estimate"] = float(
                         promo_balance["cross_route"]["amount"]
                     )

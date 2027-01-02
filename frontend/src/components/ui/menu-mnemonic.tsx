@@ -4,6 +4,7 @@ import * as React from "react";
 
 import {
   handleMenuMnemonicKeyDown,
+  handleMenuNavigationKeyDown,
   MENU_MNEMONIC_SURFACE_ATTRIBUTE,
   normalizeMenuMnemonic,
 } from "@/lib/menu-mnemonics";
@@ -74,6 +75,7 @@ const MenuMnemonicSurface = React.forwardRef<
       onKeyDownCapture={(event) => {
         onKeyDownCapture?.(event);
         if (!event.defaultPrevented) {
+          handleMenuNavigationKeyDown(event, event.currentTarget);
           handleMenuMnemonicKeyDown(event, event.currentTarget);
         }
       }}

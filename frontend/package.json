@@ -15,7 +15,7 @@
     "test:e2e": "playwright test",
     "test:renderer": "playwright test -c playwright.renderer.config.ts",
     "test:e2e:live": "playwright test -c playwright.live.config.ts",
-    "typegen": "openapi-typescript openapi.json -o src/lib/api-types.gen.ts && node scripts/apply-typegen-header.mjs",
+    "typegen": "openapi-typescript openapi.json -o src/lib/api-types.gen.ts && openapi-typescript ../contracts/openapi/personal-features.json -o src/lib/api-types.personal.gen.ts && node scripts/apply-typegen-header.mjs",
     "docs:migrate-project-info-body": "tsx scripts/migrate-project-information-body-to-nodes.ts",
     "docs:verify-project-info-body": "tsx scripts/verify-project-information-body-to-nodes.ts",
     "docs:migrate-supertags": "node scripts/migrate-docs-supertags-out-of-body.mjs",
@@ -25,7 +25,8 @@
     "docs:verify-explicit-blanks": "tsx scripts/backfill-docs-explicit-blank.ts --verify",
     "docs:backfill-explicit-blank": "tsx scripts/backfill-docs-explicit-blank.ts --apply",
     "docs:verify-explicit-blank": "tsx scripts/backfill-docs-explicit-blank.ts --verify",
-    "docs:configure-table-collections": "tsx scripts/configure-docs-table-collections.ts"
+    "docs:configure-table-collections": "tsx scripts/configure-docs-table-collections.ts",
+    "db:verify-jit": "tsx scripts/verify-db-jit-off.ts"
   },
   "dependencies": {
     "@auth/core": "^0.41.0",
@@ -64,7 +65,7 @@
     "jose": "^6.2.2",
     "lucide-react": "^0.577.0",
     "motion": "^13.1.1",
-    "next": "16.4.1",
+    "next": "16.4.5",
     "next-auth": "^5.0.0-beta.30",
     "postgres": "^3.4.8",
     "react": "19.2.4",
@@ -84,7 +85,7 @@
     "@aoitalk/seethrough-rig-runtime": "file:../resources/seethrough-rig/runtime"
   },
   "devDependencies": {
-    "@next/env": "16.4.1",
+    "@next/env": "16.4.5",
     "@playwright/test": "^1.58.2",
     "@tailwindcss/postcss": "^4",
     "@testing-library/jest-dom": "^6.9.1",
@@ -97,7 +98,7 @@
     "@vitejs/plugin-react": "^4.7.0",
     "drizzle-kit": "^0.31.10",
     "eslint": "^9",
-    "eslint-config-next": "16.4.1",
+    "eslint-config-next": "16.4.5",
     "jsdom": "^25.0.1",
     "openapi-typescript": "^7.13.0",
     "prettier": "^3.8.1",

@@ -405,28 +405,6 @@ def _normalize_program_revision(
     return content
 
 
-def _normalize_finding_ids(values: Any) -> list[UUID]:
-    if isinstance(values, (str, bytes)) or not isinstance(values, Sequence):
-        raise MediaOperationsValidationError("finding_ids must be a list")
-    if len(values) < 1 or len(values) > 20:
-        raise MediaOperationsValidationError(
-            "finding_ids must contain between 1 and 20 items"
-        )
-
-    result: list[UUID] = []
-    for raw in values:
-        parsed = _as_uuid(raw, "finding_id")
-        assert parsed is not None
-        if parsed not in result:
-            result.append(parsed)
-
-    if not result:
-        raise MediaOperationsValidationError(
-            "finding_ids must contain at least one unique item"
-        )
-    return result
-
-
 def _normalize_optional_ids(values: Any, label: str, *, maximum: int = 20) -> list[UUID]:
     """Normalize bounded UUID references while allowing an empty collection."""
 
@@ -899,50 +877,6 @@ class MediaOperationsResearchService(MediaOperationsSetupService):
         summaries = await self._routine_summary_map(session, routines)
         return [summaries[routine.id] for routine in routines]
 
-    async def list_due_research_routines(
-        self,
-        session: Any | None = None,
-        actor: Any | None = None,
-        *,
-        project_id: UUID | str | None = None,
-        as_of: Any = None,
-        limit: int = 100,
-    ) -> list[dict[str, Any]]:
-        """Return enabled active routines whose durable due marker has elapsed.
-
-        This is an inspection/claim boundary only.  Starting a run still
-        requires an idempotency key derived by the scheduler from the routine
-        revision and due window, so a restart cannot duplicate a run.
-        """
-
-        session = self._resolve_session(session)
-        if actor is None:
-            raise MediaOperationsValidationError("actor is required")
-        project_uuid = _as_uuid(project_id, "project_id", required=False)
-        cutoff = _parse_datetime(as_of, "as_of") or datetime.utcnow()
-        page_limit, _ = _bounded_page(limit, 0)
-        condition = await self._scope_condition(
-            session,
-            actor,
-            ResearchRoutine,
-            project_id=project_uuid,
-        )
-        rows = await self._scalars(
-            session,
-            select(ResearchRoutine)
-            .where(
-                condition,
-                ResearchRoutine.enabled.is_(True),
-                ResearchRoutine.state == "active",
-                ResearchRoutine.next_due_at.is_not(None),
-                ResearchRoutine.next_due_at <= cutoff,
-            )
-            .order_by(ResearchRoutine.next_due_at.asc(), ResearchRoutine.id.asc())
-            .limit(page_limit),
-        )
-        summaries = await self._routine_summary_map(session, rows)
-        return [summaries[row.id] for row in rows]
-
     async def get_research_routine(
         self,
         session: Any | None = None,
@@ -1196,6 +1130,7 @@ class MediaOperationsResearchService(MediaOperationsSetupService):
         omissions: Any = None,
         status: Any = "recorded",
         idempotency_key: Any,
+        advance_due: bool = True,
     ) -> dict[str, Any]:
         session = self._resolve_session(session)
         if actor is None:
@@ -1277,9 +1212,10 @@ class MediaOperationsResearchService(MediaOperationsSetupService):
             idempotency_key=key,
             created_by=actor_id,
         )
-        routine.last_due_at = now
-        if bool(getattr(routine, "enabled", False)) and getattr(routine, "state", "draft") == "active":
-            routine.next_due_at = _next_due(getattr(revision, "cadence", "manual"), now=now)
+        if advance_due:
+            routine.last_due_at = now
+            if bool(getattr(routine, "enabled", False)) and getattr(routine, "state", "draft") == "active":
+                routine.next_due_at = _next_due(getattr(revision, "cadence", "manual"), now=now)
         session.add(run)
 
         try:
@@ -1361,32 +1297,6 @@ class MediaOperationsResearchService(MediaOperationsSetupService):
             .offset(page_offset),
         )
         return [row.to_safe_dict() for row in rows]
-
-    async def get_research_run(
-        self,
-        session: Any | None = None,
-        actor: Any | None = None,
-        run_id: UUID | str | None = None,
-    ) -> dict[str, Any]:
-        session = self._resolve_session(session)
-        if actor is None or run_id is None:
-            raise MediaOperationsValidationError(
-                "actor and research_run_id are required"
-            )
-
-        run = await self._get_row(
-            session,
-            ResearchRun,
-            run_id,
-            "research_run_id",
-        )
-        await self._assert_entity_access(
-            session,
-            actor,
-            run,
-            permission="read",
-        )
-        return await self._run_detail(session, actor, run)
 
     async def _finding_detail(
         self,
@@ -2476,6 +2386,7 @@ class MediaOperationsResearchService(MediaOperationsSetupService):
         project_id: UUID | str | None = None,
         research_run_id: UUID | str | None = None,
         research_routine_id: UUID | str | None = None,
+        persona_id: UUID | str | None = None,
         status: Any = None,
         limit: int = 100,
         offset: int = 0,
@@ -2501,6 +2412,14 @@ class MediaOperationsResearchService(MediaOperationsSetupService):
             routine = await self._get_row(session, ResearchRoutine, research_routine_id, "research_routine_id")
             await self._assert_entity_access(session, actor, routine, permission="read")
             conditions.append(ResearchCandidate.research_routine_id == routine.id)
+        if persona_id is not None:
+            conditions.append(
+                ResearchCandidate.research_routine_id.in_(
+                    select(ResearchRoutine.id).where(
+                        ResearchRoutine.persona_id == _as_uuid(persona_id, "persona_id")
+                    )
+                )
+            )
         if status not in (None, ""):
             rendered_status = str(getattr(status, "value", status)).strip().lower()
             if rendered_status == "pending":
@@ -2740,73 +2659,6 @@ class MediaOperationsResearchService(MediaOperationsSetupService):
                 "candidate decision conflicts with an existing record"
             ) from exc
         return await self._candidate_detail_with_decision(session, candidate, decision)
-
-    async def expire_research_candidates(
-        self,
-        session: Any | None = None,
-        actor: Any | None = None,
-        *,
-        project_id: UUID | str | None = None,
-        now: Any = None,
-        limit: int = 100,
-    ) -> dict[str, Any]:
-        session = self._resolve_session(session)
-        if actor is None:
-            raise MediaOperationsValidationError("actor is required")
-        project_uuid = _as_uuid(project_id, "project_id", required=False)
-        page_limit, _ = _bounded_page(limit, 0)
-        condition = await self._scope_condition(
-            session, actor, ResearchCandidate, project_id=project_uuid
-        )
-        cutoff = _parse_datetime(now, "now") or datetime.utcnow()
-        rows = await self._scalars(
-            session,
-            select(ResearchCandidate)
-            .where(
-                condition,
-                ResearchCandidate.expires_at.is_not(None),
-                ResearchCandidate.expires_at <= cutoff,
-                ResearchCandidate.status.in_(["discovered", "triaged"]),
-            )
-            .order_by(ResearchCandidate.expires_at.asc(), ResearchCandidate.id.asc())
-            .limit(page_limit)
-            .with_for_update(),
-        )
-        expired_candidates: list[ResearchCandidate] = []
-        for candidate in rows:
-            # Rows can change between the bounded discovery query and this
-            # loop.  Re-check status under the lock and append an audit event
-            # before mutating the projection.
-            if candidate.status not in {"discovered", "triaged"}:
-                continue
-            key = f"system-expire:{cutoff.isoformat()}"
-            request_hash = sha256_json(
-                {
-                    "candidate_id": str(candidate.id),
-                    "to_status": "expired",
-                    "as_of": cutoff.isoformat(),
-                }
-            )
-            await self._append_candidate_decision(
-                session,
-                candidate,
-                actor,
-                event_type="expire",
-                to_status="expired",
-                reason="candidate expired",
-                idempotency_key=key,
-                request_hash=request_hash,
-            )
-            candidate.status = "expired"
-            candidate.updated_at = cutoff
-            expired_candidates.append(candidate)
-        if expired_candidates:
-            await self._flush_commit(session)
-        return {
-            "expired_count": len(expired_candidates),
-            "candidate_ids": [str(candidate.id) for candidate in expired_candidates],
-            "as_of": cutoff.isoformat(),
-        }
 
     async def promote_research_candidate(
         self,
@@ -3378,45 +3230,6 @@ class MediaOperationsResearchService(MediaOperationsSetupService):
 
         summaries = await self._program_summary_map(session, programs)
         return [summaries[program.id] for program in programs]
-
-    async def list_due_editorial_programs(
-        self,
-        session: Any | None = None,
-        actor: Any | None = None,
-        *,
-        project_id: UUID | str | None = None,
-        as_of: Any = None,
-        limit: int = 100,
-    ) -> list[dict[str, Any]]:
-        """Inspect active editorial programs that are due for a draft."""
-
-        session = self._resolve_session(session)
-        if actor is None:
-            raise MediaOperationsValidationError("actor is required")
-        project_uuid = _as_uuid(project_id, "project_id", required=False)
-        cutoff = _parse_datetime(as_of, "as_of") or datetime.utcnow()
-        page_limit, _ = _bounded_page(limit, 0)
-        condition = await self._scope_condition(
-            session,
-            actor,
-            EditorialProgram,
-            project_id=project_uuid,
-        )
-        rows = await self._scalars(
-            session,
-            select(EditorialProgram)
-            .where(
-                condition,
-                EditorialProgram.enabled.is_(True),
-                EditorialProgram.state == "active",
-                EditorialProgram.next_due_at.is_not(None),
-                EditorialProgram.next_due_at <= cutoff,
-            )
-            .order_by(EditorialProgram.next_due_at.asc(), EditorialProgram.id.asc())
-            .limit(page_limit),
-        )
-        summaries = await self._program_summary_map(session, rows)
-        return [summaries[row.id] for row in rows]
 
     async def get_editorial_program(
         self,

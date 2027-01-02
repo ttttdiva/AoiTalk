@@ -10,8 +10,10 @@ from datetime import datetime, timezone
 from typing import Any, AsyncIterator
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import JSONResponse
+from src.api.operations import Operations, Depends, Query
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import JSONResponse
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -45,9 +47,9 @@ def create_sync_v3_router(
     get_db_manager,
     get_user_from_request,
     require_auth_dependency,
-) -> APIRouter:
+) -> Operations:
     """sync v3 router。認証は v2 ``create_sync_router`` と同じ依存を受け取る。"""
-    router = APIRouter(prefix="/api/sync/v3", tags=["sync-v3"])
+    router = Operations(prefix="/api/sync/v3", tags=["sync-v3"])
 
     async def _current_user(request: Request) -> UUID:
         user_info = await get_user_from_request(request)

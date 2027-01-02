@@ -13,12 +13,11 @@ import threading
 from dataclasses import dataclass
 from uuid import uuid4
 from pathlib import Path
-from .generated_media_storage import MediaRoot
-
-from .media_asset_service import _identity
-from .media_asset_storage import open_asset, pinned_parent, remove_asset
+from src.runtime_paths import HOME_ROOT
+from .pinned_storage import file_identity as _identity
+from .pinned_storage import open_asset, pinned_parent, remove_asset
 from .storage_io import StorageError, check_io_cancelled, storage_io
-from .storage_roots import StorageRoot, read_registry
+from .storage_roots import MediaRoot, StorageRoot, read_registry
 
 CHUNK_BYTES = 4 * 1024 * 1024
 MAX_SNAPSHOT_BYTES = 1024**3
@@ -48,7 +47,7 @@ def artifact_root():
     selected = (
         Path(configured).expanduser()
         if configured
-        else Path(__file__).resolve().parents[2] / "data" / "operations_artifacts"
+        else HOME_ROOT / "data" / "operations_artifacts"
     )
     mount = read_registry().containing(selected)
     if mount:

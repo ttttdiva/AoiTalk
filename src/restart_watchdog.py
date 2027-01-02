@@ -85,6 +85,9 @@ def launch_restart_watchdog(project_root: Path) -> bool:
     """Spawn a detached watchdog process.  Returns False if spawning fails."""
     if os.name != "nt":
         return False
+    if os.environ.get("AOITALK_UNIFIED_CONSOLE") == "1":
+        # The unified supervisor already owns backend exit code 42.
+        return True
 
     executable = Path(sys.executable)
     pythonw = executable.with_name("pythonw.exe")
@@ -102,8 +105,8 @@ def launch_restart_watchdog(project_root: Path) -> bool:
         subprocess.Popen(
             [
                 str(executable),
-                "-m",
-                "src.restart_watchdog",
+                "-I",
+                str(Path(__file__).resolve()),
                 "--project-root",
                 str(project_root),
                 "--previous-generation",

@@ -2,8 +2,12 @@
 from __future__ import annotations
 
 from typing import Any, Literal
-from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import Response, FileResponse
+from src.runtime_paths import HOME_ROOT
+from src.api.operations import Application
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.websockets import WebSocket, WebSocketDisconnect
+from starlette.responses import Response, FileResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from ...services.pc_bridge_service import get_pc_bridge_hub, decode_screenshot
@@ -37,7 +41,7 @@ class BridgeReply(BaseModel):
     result: dict[str, Any] = Field(default_factory=dict)
 
 
-def register_pc_bridge_routes(app: FastAPI, server) -> None:
+def register_pc_bridge_routes(app: Application, server) -> None:
     hub = get_pc_bridge_hub()
 
     def remote_enabled():
@@ -129,10 +133,9 @@ def register_pc_bridge_routes(app: FastAPI, server) -> None:
 
     @app.get('/api/pc-bridge/download', operation_id='pc_bridge_download')
     async def download(request: Request):
-        from pathlib import Path
         require_remote_enabled()
         await owner(request)
-        binary = Path(__file__).resolve().parents[3] / 'AoiTalk-PC-Bridge.exe'
+        binary = HOME_ROOT / 'AoiTalk-PC-Bridge.exe'
         if not binary.is_file():
             raise HTTPException(404, 'Build-PC-Bridge.batを実行してexeを作成してください')
         return FileResponse(binary, filename=binary.name, media_type='application/octet-stream')

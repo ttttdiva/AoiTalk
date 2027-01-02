@@ -345,6 +345,7 @@ export type DocsSupertag = {
   system_key: string | null;
   name: string;
   base_type: string;
+  definition_role?: "label" | "record_schema" | "app_record";
   description: string | null;
   color: string | null;
   icon: string | null;
@@ -404,6 +405,11 @@ export type DocsAttachment = {
   file_path: string;
   mime_type: string | null;
   size_bytes: number | null;
+  sort_order?: number | null;
+  media_kind?: string | null;
+  width?: number | null;
+  height?: number | null;
+  duration_ms?: number | null;
   metadata: Record<string, unknown>;
   created_by: string | null;
   created_at: string | null;

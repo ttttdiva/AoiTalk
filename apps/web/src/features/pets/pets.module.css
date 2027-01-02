@@ -1,0 +1,14 @@
+.overlay { position: fixed; z-index: 40; user-select: none; }
+.overlay .handle, .overlay .handle:enabled:hover {
+  display: block; width: 100%; background: transparent; border: 0; padding: 0;
+  cursor: grab; touch-action: none;
+}
+.overlay .handle:active { cursor: grabbing; transform: none; }
+.sprite { width: 100%; height: auto; vertical-align: top; image-rendering: pixelated; }
+.overlay .close { position: absolute; right: -4px; top: -12px; z-index: 1; color: var(--foreground);
+  background: var(--background); border: 1px solid var(--input); border-radius: 50%;
+  height: 26px; width: 26px; min-height: 26px; padding: 0; }
+.emotion { position: absolute; pointer-events: none; top: -12px; left: 34%;
+  background: var(--accent); color: var(--accent-foreground); border-radius: var(--radius);
+  padding: 2px 6px; font-weight: 650; }
+.preview { width: 112px; flex: none; }

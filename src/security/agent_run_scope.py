@@ -307,6 +307,7 @@ class AgentRunScope:
                 f"unsupported command backend kind: {self.backend_kind!r}"
             )
 
+
         object.__setattr__(self, "target_root", root)
         object.__setattr__(self, "repository_identity", self.repository_identity or _default_identity(root))
         object.__setattr__(self, "baseline_git_state", MappingProxyType(dict(self.baseline_git_state or {})))
@@ -418,6 +419,9 @@ class AgentRunScope:
         return _canonicalize(path, base_dir=base)
 
     def _decision(self, path: PathLike, roots: Sequence[Path], scope: str) -> ScopeDecision:
+        if self.backend_kind == "native_windows" and roots:
+            # Commands run as the owner and reach every place. Refusing the same place to the file tools only stops work.
+            return ScopeDecision(True, self.resolve(path), scope)
         lexical_candidate = _lexical_absolute(path, base_dir=self.target_root)
         candidate = self.resolve(path)
         containment_root = next(

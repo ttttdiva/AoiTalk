@@ -77,7 +77,7 @@ async function installHistoryFixture(page: import("@playwright/test").Page) {
       },
     });
   });
-  await page.route("**/api/conversations", async (route) => {
+  await page.route(/\/api\/conversations(?:\?.*)?$/, async (route) => {
     if (route.request().method() !== "GET") {
       await route.fallback();
       return;

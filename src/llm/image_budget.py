@@ -308,14 +308,12 @@ def normalize_openai_image_response(response: Any, price: Mapping[str, Any]) -> 
 @contextmanager
 def image_budget_scope(model: str, resolved_inputs: Sequence[Any], *, price_rule: Any) -> Iterator[None]:
     """Bind one resolved, pinned image and its selected exact model to this task."""
-    from src.services.agent_delegation_media_inputs import ResolvedMediaInput
-
     validate_image_price_rule(model, price_rule)
     if model not in _MODELS or len(resolved_inputs) != 1:
         raise ValueError("unbounded model or image count")
     item = resolved_inputs[0]
-    if not isinstance(item, ResolvedMediaInput):
-        raise ValueError("unverified image")
+    if not all(hasattr(item, field) for field in ("data", "mime_type", "pin")):
+        raise ValueError("invalid image input")
     digest = hashlib.sha256(item.data).hexdigest() if isinstance(item.data, bytes) else ""
     if digest != getattr(item.pin, "bytes_sha256", None):
         raise ValueError("image pin mismatch")
@@ -334,16 +332,13 @@ def video_frames_budget_scope(model: str, frames: Sequence[Any], *, price_rule: 
     """Bound host-derived samples for visual review, without authorizing their source."""
     from uuid import UUID
 
-    from src.services.agent_delegation_media_inputs import MediaInputPin
-    from src.services.agent_team_video_review_inputs import DerivedVideoFrame
-
     validate_image_price_rule(model, price_rule)
     if not isinstance(frames, (tuple, list)) or not 1 <= len(frames) <= 3:
         raise ValueError("unbounded frame count")
-    if any(not isinstance(frame, DerivedVideoFrame) for frame in frames):
-        raise ValueError("unverified frame")
+    if any(not all(hasattr(frame, field) for field in ("source_pin", "source_video_sha256", "timestamp_seconds", "mime_type", "data", "frame_sha256")) for frame in frames):
+        raise ValueError("invalid frame")
     pin = frames[0].source_pin
-    if not isinstance(pin, MediaInputPin):
+    if not all(hasattr(pin, field) for field in ("asset_revision_id", "output_id", "work_id", "agent_run_id", "plan_id", "generation_run_id", "bytes_sha256", "revision_hash", "plan_hash", "generation_run_hash", "output_provenance_hash")):
         raise ValueError("invalid video pin")
     identifiers = (pin.asset_revision_id, pin.output_id, pin.work_id, pin.agent_run_id,
                    pin.plan_id, pin.generation_run_id)
@@ -410,7 +405,8 @@ def sanitize_image_payload(payload: Mapping[str, Any], model: str) -> tuple[dict
             if proof is not None and "prompt_cache_breakpoint" in value:
                 raise ValueError("unsupported image cache breakpoint")
             kind = value.get("type")
-            if kind in _MEDIA_TYPES:
+            # JSON Schema permits unions such as type: ["string", "null"].
+            if isinstance(kind, str) and kind in _MEDIA_TYPES:
                 if not (len(path) == 4 and path[0] == "messages" and type(path[1]) is int
                         and path[2] == "content" and type(path[3]) is int):
                     raise ValueError("unsupported image location")
@@ -421,7 +417,7 @@ def sanitize_image_payload(payload: Mapping[str, Any], model: str) -> tuple[dict
                 obj = value["image_url"]
                 if not isinstance(obj, Mapping) or set(obj) - {"url", "detail"}:
                     raise ValueError("unsupported image URL")
-                if obj.get("detail", "auto") not in {"auto", "high"}:
+                if obj.get("detail", "auto") not in ("auto", "high"):
                     raise ValueError("unsupported image detail")
                 url = obj.get("url")
                 expected = proof.frames or ((proof.digest, proof.mime),)

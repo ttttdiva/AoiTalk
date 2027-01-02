@@ -6,13 +6,16 @@ import logging
 from typing import Annotated, Any, Optional
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from src.api.operations import Operations, Depends, Query
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
 
 from ..knowledge.service import KnowledgeSearchFilters, KnowledgeService
 from ..memory.models import KnowledgeAnnotation
+from ..services.supplemental_search_hook import related_records
 from .storage_errors import StorageErrorRoute
 
 logger = logging.getLogger(__name__)
@@ -94,8 +97,8 @@ def create_knowledge_router(
     get_db_manager,
     get_user_from_request,
     require_auth_dependency,
-) -> APIRouter:
-    router = APIRouter(prefix="/api/knowledge", tags=["knowledge"], route_class=StorageErrorRoute)
+) -> Operations:
+    router = Operations(prefix="/api/knowledge", tags=["knowledge"], route_class=StorageErrorRoute)
 
     async def _get_user_or_401(request: Request) -> dict[str, Any]:
         user_info = await get_user_from_request(request)
@@ -105,6 +108,18 @@ def create_knowledge_router(
 
     def _actor_id(user_info: dict[str, Any]) -> UUID:
         return UUID(str(user_info["id"]))
+
+    async def _with_related(
+        response: dict[str, Any], user_info: dict[str, Any], payload: Any, limit: int
+    ) -> dict[str, Any]:
+        """絞り込みのない本人の検索にだけ、追加の保存先の該当記録を添える。"""
+
+        if any((payload.source_id, payload.project_id, payload.tags, payload.extension, payload.path_prefix)):
+            return response
+        records = await related_records(_actor_id(user_info), payload.query, limit=max(1, min(limit, 20)))
+        if records:
+            response["related_records"] = records
+        return response
 
     def _is_admin(user_info: dict[str, Any]) -> bool:
         return user_info.get("role") == "admin"
@@ -150,7 +165,7 @@ def create_knowledge_router(
                 path_prefix=payload.path_prefix,
                 limit=payload.limit,
             )
-            return {"results": results}
+            return await _with_related({"results": results}, user_info, payload, payload.limit)
         finally:
             await session.close()
 
@@ -474,7 +489,7 @@ def create_knowledge_router(
                 filters=filters,
                 limit=max(1, min(payload.top_k, 50)),
             )
-            return {"results": results}
+            return await _with_related({"results": results}, user_info, payload, payload.top_k)
         finally:
             await session.close()
 

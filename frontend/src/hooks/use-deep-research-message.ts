@@ -7,6 +7,8 @@ import {
   type RefObject,
 } from "react";
 import type { useRouter } from "next/navigation";
+import { toast } from "sonner";
+import { retryDispatch } from "@/lib/chat-send-retry";
 import { chatApi, createStableClientSessionId } from "@/lib/chat-api";
 import type {
   ConversationMessage,
@@ -18,18 +20,14 @@ import {
 } from "@/lib/chat-local-messages";
 import { deepResearchApi, type DeepResearchJob } from "@/lib/deep-research-api";
 import { navigateChatSessionInPlace } from "@/lib/chat-navigation";
-import type { chatTimelineReducer } from "@/lib/chat-state";
+import { clientMessageId as getClientMessageId, type createTimelineStore } from "@/lib/chat-timeline";
 import type { ChatGenerationEvent } from "@/lib/chat-generation-state";
 import { getGenerationReadyNewChatMainRoute } from "@/hooks/use-chat-session-route";
 import { hasExplicitSessionRoute } from "@/lib/chat-session-route";
+import { sessionSettingsRejectionMessage } from "@/lib/chat-llm-settings";
 import { applyPendingNewChatLlmSettingsToSession } from "@/lib/new-chat-llm-settings-store";
 import { PendingLlmHandoffError } from "@/lib/chat-session-route-handoff";
 import { useCurrentUserId } from "@/components/providers/swr-global-provider";
-
-type ChatTimelineAction = Parameters<typeof chatTimelineReducer>[1];
-
-/** Shared provisional identity for a user turn sent from the new-chat view. */
-export const OPTIMISTIC_NEW_CHAT_SESSION_PREFIX = "__new_chat_optimistic__:";
 
 function formatDeepResearchProgress(job: DeepResearchJob): string {
   const latestEvent = job.events.at(-1);
@@ -191,11 +189,13 @@ type UseDeepResearchMessageArgs = {
   addSession: (session: ConversationSession) => void;
   bumpSession: (sessionId: string) => void;
   updateSidebarTitle: (sessionId: string, title: string) => void;
-  dispatchChatTimeline: Dispatch<ChatTimelineAction>;
+  timelineStore: ReturnType<typeof createTimelineStore>;
   dispatchGeneration: Dispatch<ChatGenerationEvent>;
   upsertSession: (session: ConversationSession) => void;
   newSessionAgentId?: string | null;
   onSessionAgentConsumed?: () => void;
+  onPendingSessionId?: (sessionId: string, options?: { connect?: boolean }) => void;
+  onPendingSessionDisconnected?: () => void;
 };
 
 /**
@@ -212,13 +212,25 @@ export function useDeepResearchMessage({
   addSession,
   bumpSession,
   updateSidebarTitle,
-  dispatchChatTimeline,
+  timelineStore,
   dispatchGeneration,
   upsertSession,
   newSessionAgentId = null,
   onSessionAgentConsumed,
+  onPendingSessionId,
+  onPendingSessionDisconnected,
 }: UseDeepResearchMessageArgs) {
   const draftUserId = useCurrentUserId();
+  const saveResearchRow = useCallback((id: string, message: ConversationMessage, confirmed: boolean) => {
+    const row = timelineStore.getState().rows.find((item) => item.message.id === id);
+    if (row) timelineStore.dispatch({ type: "edit", key: row.key, message });
+    if (confirmed) timelineStore.dispatch({ type: "applyEvent", message });
+    else if (!row) timelineStore.dispatch({ type: "localMessage", message });
+  }, [timelineStore]);
+  const deleteClientRow = useCallback((sessionId: string, id: string) => {
+    const keys = timelineStore.getState().rows.filter((row) => row.message.session_id === sessionId && getClientMessageId(row.message) === id).map((row) => row.key);
+    timelineStore.dispatch({ type: "delete", keys });
+  }, [timelineStore]);
   // A completed report must remain retryable when only its assistant-message
   // persistence fails. Keep the bounded in-memory payload keyed by the same
   // client id sent to the idempotent message endpoint; a retry therefore
@@ -246,10 +258,7 @@ export function useDeepResearchMessage({
         pendingAssistantPersistenceRef.current.delete(
           assistantClientMessageId,
         );
-        dispatchChatTimeline({
-          type: "replace_by_id",
-          messageId: pending.assistantTempMessageId,
-          message: {
+        saveResearchRow(pending.assistantTempMessageId, {
             ...savedAssistant.message,
             metadata: {
               ...savedAssistant.message.metadata,
@@ -258,9 +267,7 @@ export function useDeepResearchMessage({
               persistence_retryable: false,
               client_message_id: pending.assistantClientMessageId,
             },
-          },
-          appendIfMissing: true,
-        });
+          }, true);
         dispatchGeneration({
           type:
             pending.researchStatus === "cancelled"
@@ -288,15 +295,12 @@ export function useDeepResearchMessage({
           persistence_request_id: failure.requestId,
         };
         pending.metadata = metadata;
-        dispatchChatTimeline({
-          type: "update_by_id",
-          messageId: pending.assistantTempMessageId,
-          update: (message) => ({ ...message, metadata }),
-        });
+        const row = timelineStore.getState().rows.find((item) => item.message.id === pending.assistantTempMessageId);
+        if (row) timelineStore.dispatch({ type: "edit", key: row.key, message: { ...row.message, metadata } });
         return false;
       }
     },
-    [bumpSession, dispatchChatTimeline, dispatchGeneration],
+    [bumpSession, timelineStore, saveResearchRow, dispatchGeneration],
   );
 
   const handleDeepResearchMessage = useCallback(
@@ -310,8 +314,10 @@ export function useDeepResearchMessage({
         clientMessageId ?? createDeepResearchClientMessageId();
       const isNewSession = !sessionId;
       const provisionalSessionId = isNewSession
-        ? `${OPTIMISTIC_NEW_CHAT_SESSION_PREFIX}${generationClientMessageId}`
+        ? resolveClientSessionId(generationClientMessageId, clientSessionIdsByMessageIdRef.current)
         : null;
+      // Rows only: the session does not exist yet, so no WebSocket (403).
+      if (provisionalSessionId) onPendingSessionId?.(provisionalSessionId, { connect: false });
       const assistantClientMessageId = `${generationClientMessageId}:assistant`;
       let optimisticMessageSessionId = sessionId ?? provisionalSessionId;
       let optimisticMessageAdded = false;
@@ -329,55 +335,35 @@ export function useDeepResearchMessage({
         ? getGenerationReadyNewChatMainRoute()
         : null;
 
+      if (optimisticMessageSessionId) {
+        timelineStore.dispatch({
+          type: "localSend",
+          message: createLocalUserMessage(optimisticMessageSessionId, content, generationClientMessageId, undefined, undefined, { deep_research: true, ...(projectId ? { project_id: projectId } : {}) }),
+        });
+        optimisticMessageAdded = true;
+      }
       try {
-        // Match regular chat: fail closed before showing a bubble when the
-        // new-chat provider/model authority has not been resolved yet.
-        if (isNewSession && !hasExplicitSessionRoute(generationReadyMain)) {
-          throw new PendingLlmHandoffError(
-            "Provider / Model の authoritative route を確定できないため、応答生成を開始しませんでした。",
-          );
-        }
-
-        // Render the user turn before any network request. New-chat messages
-        // use the same provisional identity as regular chat and are rebound
-        // once createSession returns the authoritative session id.
-        if (optimisticMessageSessionId) {
-          dispatchChatTimeline({
-            type: "append",
-            message: createLocalUserMessage(
-              optimisticMessageSessionId,
-              content,
-              generationClientMessageId,
-            ),
-          });
-          optimisticMessageAdded = true;
-        }
-
         if (!sessionId) {
           const researchCharacterName = await chatApi.getCurrentCharacterName();
           const clientSessionId = resolveClientSessionId(
             generationClientMessageId,
             clientSessionIdsByMessageIdRef.current,
           );
-          const data = newSessionAgentId
-            ? await chatApi.createSession(
+          const data = await retryDispatch(
+            () => chatApi.createSession(
                 researchCharacterName,
                 projectId,
                 undefined,
                 null,
                 generationReadyMain,
-                newSessionAgentId,
+                newSessionAgentId ?? undefined,
                 clientSessionId,
-              )
-            : await chatApi.createSession(
-                researchCharacterName,
-                projectId,
-                undefined,
-                null,
-                generationReadyMain,
-                undefined,
-                clientSessionId,
-              );
+              ),
+            () => false,
+            () => timelineStore.dispatch({ type: "sendUncertain", sessionId: clientSessionId, clientMessageId: generationClientMessageId }),
+            true,
+          );
+          if (!data) throw new Error("会話の作成結果を確認できませんでした。");
           if (
             newSessionAgentId &&
             data.session.agent_id !== newSessionAgentId
@@ -391,24 +377,21 @@ export function useDeepResearchMessage({
             generationClientMessageId,
           );
           try {
-            const applied = await applyPendingNewChatLlmSettingsToSession(
-              sessionId,
-              draftUserId,
-              generationReadyMain,
-            );
+            // おまかせ (no model picked for the new chat): nothing to hand over.
+            const applied = hasExplicitSessionRoute(generationReadyMain)
+              ? await applyPendingNewChatLlmSettingsToSession(
+                  sessionId,
+                  draftUserId,
+                  generationReadyMain,
+                )
+              : true;
             if (!applied) {
               throw new PendingLlmHandoffError(
                 "表示中の Provider / Model をセッションへ確定できませんでした。",
               );
             }
           } catch (error) {
-            if (optimisticMessageAdded && provisionalSessionId) {
-              dispatchChatTimeline({
-                type: "remove_client_message",
-                sessionId: provisionalSessionId,
-                clientMessageId: generationClientMessageId,
-              });
-            }
+            if (optimisticMessageAdded && provisionalSessionId) timelineStore.dispatch({ type: "sendRejected", sessionId: provisionalSessionId, clientMessageId: generationClientMessageId });
             addSession(data.session);
             upsertSession(data.session);
             activateSession(sessionId);
@@ -416,25 +399,14 @@ export function useDeepResearchMessage({
             if (!navigateChatSessionInPlace(href)) {
               router.push(href);
             }
-            dispatchChatTimeline({
-              type: "append",
-              message: createLocalMessage(
-                sessionId,
-                "assistant",
-                error instanceof PendingLlmHandoffError
-                  ? error.message
-                  : "選択した Provider / Model 設定を会話へ適用できなかったため、応答生成を開始しませんでした。",
-              ),
-            });
+            toast.error(
+              sessionSettingsRejectionMessage(error) ??
+                (error instanceof PendingLlmHandoffError ? error.message : "選択した Provider / Model 設定を会話へ適用できませんでした。"),
+            );
             return false;
           }
           if (provisionalSessionId) {
-            dispatchChatTimeline({
-              type: "rebind_client_message_session",
-              fromSessionId: provisionalSessionId,
-              toSessionId: sessionId,
-              clientMessageId: generationClientMessageId,
-            });
+            timelineStore.dispatch({ type: "rebindSession", fromSessionId: provisionalSessionId, toSessionId: sessionId });
             optimisticMessageSessionId = sessionId;
           }
           addSession(data.session);
@@ -450,13 +422,6 @@ export function useDeepResearchMessage({
         }
 
         if (!sessionId || activeSessionIdRef.current !== sessionId) {
-          if (optimisticMessageAdded && optimisticMessageSessionId) {
-            dispatchChatTimeline({
-              type: "remove_client_message",
-              sessionId: optimisticMessageSessionId,
-              clientMessageId: generationClientMessageId,
-            });
-          }
           return false;
         }
         const operationSessionId = sessionId;
@@ -469,20 +434,17 @@ export function useDeepResearchMessage({
         });
 
         failurePhase = "message-save";
-        const userMessage = await chatApi.addMessage(operationSessionId, {
-          role: "user",
-          content,
-          client_message_id: generationClientMessageId,
-        });
+        const userMessage = await retryDispatch(
+          () => chatApi.addMessage(operationSessionId, { role: "user", content, client_message_id: generationClientMessageId }),
+          () => timelineStore.getState().rows.some((row) => row.message.session_id === operationSessionId && getClientMessageId(row.message) === generationClientMessageId && row.confirmed),
+          () => timelineStore.dispatch({ type: "sendUncertain", sessionId: operationSessionId, clientMessageId: generationClientMessageId }),
+          true,
+        );
         // Keep the optimistic row as the canonical live row. The REST
         // response may not carry client_message_id, so appending it would
         // duplicate the user turn; promotion only replaces its id.
-        dispatchChatTimeline({
-          type: "promote_client_message",
-          sessionId: operationSessionId,
-          clientMessageId: generationClientMessageId,
-          serverMessageId: userMessage.message.id,
-        });
+        if (userMessage) timelineStore.dispatch({ type: "applyEvent", message: { ...userMessage.message, client_message_id: generationClientMessageId } });
+        timelineStore.dispatch({ type: "sendAccepted", sessionId: operationSessionId, clientMessageId: generationClientMessageId });
         optimisticMessagePromoted = true;
         if (!isCurrentOperation()) return false;
 
@@ -499,7 +461,7 @@ export function useDeepResearchMessage({
         assistantMessageAdded = true;
         assistantTempMessageId = assistantTemp.id;
         assistantTempMessage = assistantTemp;
-        dispatchChatTimeline({ type: "append", message: assistantTemp });
+        timelineStore.dispatch({ type: "localMessage", message: assistantTemp });
         dispatchGeneration({
           type: "dispatch_accepted",
           sessionId: operationSessionId,
@@ -551,12 +513,7 @@ export function useDeepResearchMessage({
               progress: job.progress,
             },
           };
-          dispatchChatTimeline({
-            type: "replace_by_id",
-            messageId: assistantTemp.id,
-            message: replacement,
-            appendIfMissing: true,
-          });
+          saveResearchRow(assistantTemp.id, replacement, false);
           return true;
         };
 
@@ -584,10 +541,7 @@ export function useDeepResearchMessage({
         assistantMessagePersisted = true;
         pendingAssistantPersistenceRef.current.delete(assistantClientMessageId);
         if (!isCurrentOperation()) return false;
-        dispatchChatTimeline({
-          type: "replace_by_id",
-          messageId: assistantTemp.id,
-          message: {
+        saveResearchRow(assistantTemp.id, {
             ...savedAssistant.message,
             metadata: {
               ...savedAssistant.message.metadata,
@@ -597,9 +551,7 @@ export function useDeepResearchMessage({
               progress: current.progress,
               client_message_id: assistantClientMessageId,
             },
-          },
-          appendIfMissing: true,
-        });
+          }, true);
         dispatchGeneration({
           type:
             current.status === "cancelled"
@@ -624,6 +576,9 @@ export function useDeepResearchMessage({
         if (isCurrentOperation()) bumpSession(operationSessionId);
         return true;
       } catch (err) {
+        if (isNewSession && !sessionId && activeSessionIdRef.current === null) {
+          onPendingSessionDisconnected?.();
+        }
         console.error("Deep Research送信失敗:", err);
         const failure = describeFailure(err);
         const failedOptimisticSessionId =
@@ -633,11 +588,7 @@ export function useDeepResearchMessage({
           !optimisticMessagePromoted &&
           failedOptimisticSessionId
         ) {
-          dispatchChatTimeline({
-            type: "remove_client_message",
-            sessionId: failedOptimisticSessionId,
-            clientMessageId: generationClientMessageId,
-          });
+          timelineStore.dispatch({ type: "sendRejected", sessionId: failedOptimisticSessionId, clientMessageId: generationClientMessageId });
         }
         const assistantPersistenceFailed =
           failurePhase === "assistant-save" &&
@@ -693,17 +644,12 @@ export function useDeepResearchMessage({
             if (typeof oldest !== "string") break;
             pendingAssistantPersistenceRef.current.delete(oldest);
           }
-          dispatchChatTimeline({
-            type: "replace_by_id",
-            messageId: retainedTempMessageId,
-            message: {
+          saveResearchRow(retainedTempMessageId, {
               ...retainedTempMessage,
               content:
                 finalAssistantContent ?? retainedTempMessage.content,
               metadata,
-            },
-            appendIfMissing: true,
-          });
+            }, false);
         }
         if (
           assistantMessageAdded &&
@@ -712,20 +658,18 @@ export function useDeepResearchMessage({
           assistantTempMessageId &&
           sessionId
         ) {
-          dispatchChatTimeline({
-            type: "remove_client_message",
-            sessionId,
-            clientMessageId: assistantClientMessageId,
-          });
+          deleteClientRow(sessionId, assistantClientMessageId);
         }
         if (
           sessionId &&
           activeSessionIdRef.current === sessionId &&
-          !assistantPersistenceFailed
+          !assistantPersistenceFailed &&
+          failurePhase !== "session-create" &&
+          failurePhase !== "message-save"
         ) {
           const failedSessionId = sessionId;
-          dispatchChatTimeline({
-            type: "append",
+          timelineStore.dispatch({
+            type: "localMessage",
             message: createLocalMessage(
               failedSessionId,
               "assistant",
@@ -760,7 +704,6 @@ export function useDeepResearchMessage({
         return false;
       }
     },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
     [
       activeSessionId,
       activeSessionIdRef,
@@ -775,6 +718,11 @@ export function useDeepResearchMessage({
       upsertSession,
       newSessionAgentId,
       onSessionAgentConsumed,
+      onPendingSessionId,
+      onPendingSessionDisconnected,
+      timelineStore,
+      saveResearchRow,
+      deleteClientRow,
     ],
   );
 

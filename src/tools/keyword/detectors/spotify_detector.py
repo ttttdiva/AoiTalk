@@ -2,8 +2,8 @@
 LLMベースSpotify自動キューキーワード検出器
 """
 
-import json
-from typing import Optional, Dict, Any
+from typing import Optional
+from ....llm.text_records import bounded_lines, log_dropped, read_records
 from ..base import LLMKeywordDetector, KeywordDetectionResult, KeywordAction
 
 
@@ -28,44 +28,11 @@ class SpotifyLLMKeywordDetector(LLMKeywordDetector):
             "自動でキュー", "自動でキューに", "オートキュー"
         ]
         
-        # LLM抽出用プロンプト
-        self.extraction_prompt = """
-以下のテキストからSpotify音楽検索に必要な情報を抽出してください。
+        self.extraction_prompt = """Spotify自動キューの依頼を読み、次の形で検索語を抜き出してください。
+アーティスト: 名前
+ジャンル: ジャンル名
+停止や対象外の場合は「操作: 停止」または「操作: 対象外」。"""
 
-タスク:
-1. 「自動キュー」「自動追加」などの自動再生機能に関する指示かどうかを判定
-2. 停止指示（「停止」「やめて」）かどうかを判定  
-3. アーティスト名、ジャンルなどの音楽検索クエリを抽出
-4. 検索タイプ（アーティスト、ジャンル）を判定
-
-出力形式（JSON）:
-{
-    "is_auto_queue": true/false,
-    "is_stop": true/false,
-    "search_query": "抽出された検索クエリ（アーティスト名、ジャンル名など）",
-    "search_type": "artist/genre",
-    "confidence": 0.0-1.0
-}
-
-ジャンル判定ルール:
-- "ジャズ"、"ロック"、"ポップ"、"クラシック"、"電子音楽"などの音楽ジャンル名
-- "〇〇系の音楽"、"〇〇な曲"のような表現
-- アーティスト名が特定されていない場合
-
-例:
-- 入力: "usedcvntって人の曲を自動キューで追加して"
-  出力: {"is_auto_queue": true, "is_stop": false, "search_query": "usedcvnt", "search_type": "artist", "confidence": 0.9}
-  
-- 入力: "ジャズを自動キューで追加して"
-  出力: {"is_auto_queue": true, "is_stop": false, "search_query": "ジャズ", "search_type": "genre", "confidence": 0.95}
-
-- 入力: "ロックな曲を自動で流して"
-  出力: {"is_auto_queue": true, "is_stop": false, "search_query": "ロック", "search_type": "genre", "confidence": 0.9}
-
-- 入力: "自動キューを停止して"
-  出力: {"is_auto_queue": true, "is_stop": true, "search_query": "", "search_type": "", "confidence": 1.0}
-"""
-    
     def detect(self, text: str) -> KeywordDetectionResult:
         """
         テキストからSpotify自動キューのキーワードを検出
@@ -88,33 +55,26 @@ class SpotifyLLMKeywordDetector(LLMKeywordDetector):
         if not has_auto_queue and not has_stop:
             return KeywordDetectionResult()
         
-        # LLMベース抽出を試行
-        extraction_result = self._extract_with_llm_json(text)
-        
-        if extraction_result:
-            # LLM抽出結果を使用
-            if extraction_result.get("is_stop", False):
+        source = bounded_lines(text.splitlines(), 4_000)
+        if source and self.llm_client:
+            reply = self._extract_with_llm(source, self.extraction_prompt)
+            fields = {"アーティスト": "artist", "ジャンル": "genre", "操作": "action"}
+            for kind, value in read_records(reply or "", fields, job="spotify_queue"):
+                if kind == "action":
+                    if value == "対象外":
+                        return KeywordDetectionResult()
+                    if value != "停止":
+                        log_dropped("spotify_queue", 1)
+                        continue
+                    return KeywordDetectionResult(
+                        detected=True, action=KeywordAction.STOP, tool_name=self.tool_name,
+                        parameters={"action": "stop"},
+                    )
                 return KeywordDetectionResult(
-                    detected=True,
-                    action=KeywordAction.STOP,
-                    tool_name=self.tool_name,
-                    parameters={"action": "stop"},
-                    bypass_llm=True
+                    detected=True, action=KeywordAction.PROCESS, tool_name=self.tool_name,
+                    parameters={"action": "start", "search_query": value, "search_type": kind, "confidence": 0.8},
                 )
-            elif extraction_result.get("is_auto_queue", False) and extraction_result.get("search_query"):
-                return KeywordDetectionResult(
-                    detected=True,
-                    action=KeywordAction.PROCESS,
-                    tool_name=self.tool_name,
-                    parameters={
-                        "action": "start",
-                        "search_query": extraction_result["search_query"],
-                        "search_type": extraction_result.get("search_type", "artist"),
-                        "confidence": extraction_result.get("confidence", 0.8)
-                    },
-                    bypass_llm=True
-                )
-        
+
         # LLM抽出が失敗した場合、従来の正規表現ベースにフォールバック
         fallback_result = self._fallback_extraction(text, text_lower)
         if fallback_result:
@@ -175,88 +135,6 @@ class SpotifyLLMKeywordDetector(LLMKeywordDetector):
         except Exception as e:
             print(f"[Spotify検出器] 処理エラー: {e}")
             return f"Spotify自動キューの処理中にエラーが発生しました: {e}"
-        
-        return None
-    
-    def _extract_with_llm_json(self, text: str) -> Optional[Dict[str, Any]]:
-        """
-        LLMを使ってJSON形式で情報を抽出
-        
-        Args:
-            text: 入力テキスト
-            
-        Returns:
-            抽出結果（辞書形式）
-        """
-        if not self.llm_client:
-            return None
-        
-        try:
-            # LLMに抽出を依頼
-            response = self._extract_with_llm(text, self.extraction_prompt)
-            if not response:
-                return None
-            
-            # JSON解析を試行
-            try:
-                # レスポンスからJSON部分を抽出
-                response = response.strip()
-                if response.startswith('```json'):
-                    response = response[7:]
-                if response.endswith('```'):
-                    response = response[:-3]
-                response = response.strip()
-                
-                result = json.loads(response)
-                
-                # 必要なフィールドの検証
-                if isinstance(result, dict) and "is_auto_queue" in result:
-                    return result
-                    
-            except json.JSONDecodeError as e:
-                print(f"[Spotify検出器] JSON解析エラー: {e}")
-                # JSONが無効な場合、テキスト解析にフォールバック
-                return self._parse_llm_text_response(response)
-        
-        except Exception as e:
-            print(f"[Spotify検出器] LLM抽出エラー: {e}")
-        
-        return None
-    
-    def _parse_llm_text_response(self, response: str) -> Optional[Dict[str, Any]]:
-        """
-        LLMのテキストレスポンスを解析
-        
-        Args:
-            response: LLMレスポンス
-            
-        Returns:
-            抽出結果
-        """
-        response_lower = response.lower()
-        
-        # 基本的なパターンマッチング
-        is_auto_queue = any(keyword in response_lower for keyword in ["自動キュー", "auto queue", "自動追加"])
-        is_stop = "停止" in response_lower or "stop" in response_lower
-        
-        # 検索クエリの抽出を試行
-        search_query = ""
-        lines = response.split('\n')
-        for line in lines:
-            if 'search_query' in line.lower() or '検索クエリ' in line:
-                # シンプルな抽出パターン
-                parts = line.split(':')
-                if len(parts) > 1:
-                    search_query = parts[1].strip().strip('"').strip("'")
-                    break
-        
-        if is_auto_queue or is_stop:
-            return {
-                "is_auto_queue": is_auto_queue,
-                "is_stop": is_stop,
-                "search_query": search_query,
-                "confidence": 0.7  # テキスト解析の場合は低めの信頼度
-            }
         
         return None
     

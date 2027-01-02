@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, NamedTuple
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
@@ -14,42 +14,179 @@ from ...task_time import DEFAULT_TASK_TIMEZONE
 
 logger = logging.getLogger(__name__)
 
-_CROWDWORKS_PRECONDITION_SKIP_CODES = frozenset({
-    "skipped_browser_unavailable",
-    "skipped_browser_login_required",
-})
-CROWDWORKS_SCAN_NOTIFICATION_REASON_CODES = _CROWDWORKS_PRECONDITION_SKIP_CODES | {
-    "crowdworks_unit_failure_limit_reached",
-    "crowdworks_agent_scan_failed",
+
+class ScanAlertGuidance(NamedTuple):
+    """利用者向けの説明: 何が起きたか、利用者が何をすればよいか。"""
+
+    cause: str
+    action: str
+
+
+# 巡回アラートの理由・詳細・対象の正本はこの対応表だけ。受け付けるコードの集合
+# （下の CROWDWORKS_*）は表のキーから作るので、コードを足せば説明も必ず要る。
+# 詳細コードは CrowdWorks ブラウザの解決結果（crowdworks_browser_provider の
+# reason_code）、対象は巡回の処理単位（unit_kind）。通知 payload の
+# reason_code / detail_code / unit_kind は機械可読のコードのまま保存する。
+_LOGIN_ACTION = (
+    "巡回用ブラウザ（サーバーPCの専用Edge。「他の PC の制御」を使っている場合は"
+    "選択したPCのEdge）でCrowdWorksにログインしてください"
+)
+_BROWSER_UNAVAILABLE_ACTION = (
+    "サーバーPCの専用ブラウザ（Edge）が起動しているか確認してください。"
+    "「他の PC の制御」を使っている場合は、選択したPCでポータブルBridgeと"
+    "Edgeが起動しているか確認してください"
+)
+_BROKER_COMMAND = "python -m src.services.local_browser.cdp_broker --serve"
+# 専用ブラウザの管理プロセスは AoiTalk から切り離されて動くため、AoiTalk を再起動
+# しても同じ管理プロセスに再接続するだけになる。詰まったときは管理プロセスを
+# 終了すれば、AoiTalk が起動し直す。
+_END_BROKER_ACTION = (
+    f"専用ブラウザの管理プロセス（{_BROKER_COMMAND}）を終了してください。"
+    "AoiTalkが起動し直します"
+)
+
+CROWDWORKS_SCAN_ALERT_REASON_GUIDANCE: dict[str, ScanAlertGuidance] = {
+    # ブラウザ解決の skip_code。詳細コードが無い、または未知のときに使う。
+    "skipped_browser_unavailable": ScanAlertGuidance(
+        "巡回用ブラウザを利用できない状態です", _BROWSER_UNAVAILABLE_ACTION
+    ),
+    "skipped_browser_login_required": ScanAlertGuidance(
+        "CrowdWorksにログインしていません", _LOGIN_ACTION
+    ),
 }
-# Retain historical reason codes for legacy ledger reconciliation, but never
-# reserve or deliver new user alerts for technical scan failures.
-_CROWDWORKS_TECHNICAL_FAILURE_CODES = frozenset({
+
+CROWDWORKS_SCAN_ALERT_DETAIL_GUIDANCE: dict[str, ScanAlertGuidance] = {
+    # --- サーバーPCの専用ブラウザ（src/services/local_browser） ---
+    "browser_backend_unavailable": ScanAlertGuidance(
+        "巡回用ブラウザの状態を確認できません",
+        "サーバーPCの専用ブラウザ（Edge）、または「他の PC の制御」で選択したPCの"
+        "Edgeが起動しているか確認してください。直らない場合はAoiTalkのログを確認してください",
+    ),
+    "browser_login_required": ScanAlertGuidance(
+        "CrowdWorksにログインしていません",
+        "サーバーPCの専用ブラウザ（Edge）のウィンドウでCrowdWorksにログインし直してください",
+    ),
+    "browser_owner_mismatch": ScanAlertGuidance(
+        "サーバーPCの専用ブラウザは、このアカウントとは別の利用者用に設定されています",
+        "専用ブラウザの利用者を指定する環境変数 AOITALK_LOCAL_BROWSER_OWNER_USER_ID を、"
+        "巡回するアカウントのIDに合わせてください",
+    ),
+    "browser_unavailable": ScanAlertGuidance(
+        "専用ブラウザに接続できません",
+        "自動で再接続を試みます。解消しない場合は" + _END_BROKER_ACTION,
+    ),
+    "broker_unavailable": ScanAlertGuidance(
+        "専用ブラウザの管理プロセス（ブローカー）と通信できないか、管理プロセスが専用ブラウザに"
+        "接続できません",
+        "自動で再起動と再接続を試みます。解消しない場合は" + _END_BROKER_ACTION,
+    ),
+    "cdp_disconnected": ScanAlertGuidance(
+        "専用ブラウザ（Edge）との接続が切れています",
+        "自動で再接続を試みます。解消しない場合は" + _END_BROKER_ACTION,
+    ),
+    "browser_restart_limit": ScanAlertGuidance(
+        "専用ブラウザの自動復旧が短時間に繰り返し失敗したため、いったん停止しています",
+        "しばらくすると自動で再試行します。続く場合は、「ローカルブラウザの異常」の通知に"
+        "出る直前の失敗の原因と対処に従ってください",
+    ),
+    "broker_mode_unknown": ScanAlertGuidance(
+        "動いている専用ブラウザの管理プロセスが専用モードではありません"
+        "（旧版などが残っている可能性があります）",
+        f"その管理プロセス（{_BROKER_COMMAND} など）を終了してください。"
+        "AoiTalkが専用モードの管理プロセスを起動し直します",
+    ),
+    "broker_start_timeout": ScanAlertGuidance(
+        "専用ブラウザの管理プロセスを起動しましたが、時間内に応答しませんでした",
+        "応答しない" + _END_BROKER_ACTION,
+    ),
+    "broker_start_failed": ScanAlertGuidance(
+        "専用ブラウザの管理プロセスを起動できませんでした",
+        "AoiTalkのログで「local browser」を含む直近の警告を確認し、原因を取り除いてから"
+        "AoiTalkを再起動してください",
+    ),
+    # --- 他のPC（ポータブルBridge。設定の「他の PC の制御」） ---
+    "bridge_select_a_pc_first": ScanAlertGuidance(
+        "操作するPCが選択されていません",
+        "設定の「他の PC の制御」で、操作するPCを選択してください",
+    ),
+    "bridge_device_not_found": ScanAlertGuidance(
+        "選択したPCの登録が見つかりません",
+        "設定の「他の PC の制御」でPCを登録し直し、選択してください",
+    ),
+    "bridge_device_offline": ScanAlertGuidance(
+        "選択したPCがAoiTalkに接続していません",
+        "そのPCでポータブルBridgeを起動してください",
+    ),
+    "bridge_disconnected": ScanAlertGuidance(
+        "選択したPCとの接続が切れているか、そのPCのEdgeが接続されていません",
+        "そのPCでポータブルBridgeとEdgeを起動し、設定の「他の PC の制御」で"
+        "「Edge接続済み」と表示されることを確認してください",
+    ),
+    "bridge_browser_command_unavailable": ScanAlertGuidance(
+        "選択したPCがブラウザ操作を受け付けられる状態ではありません",
+        "そのPCでポータブルBridgeとEdgeを起動し直してください",
+    ),
+    "bridge_jev_runtime_required": ScanAlertGuidance(
+        "選択したPC経由のブラウザ自動操作（Jev）に必要な実行環境がありません",
+        "そのPCのポータブルBridgeを起動し直してください。直らない場合は"
+        "「他の PC の制御」をオフにして、サーバーPCの専用ブラウザを使ってください",
+    ),
+    "crowdworks_browser_session_unavailable": ScanAlertGuidance(
+        "選択したPCのEdge拡張がまだ接続されていません",
+        "そのPCでEdgeを開き、拡張機能が有効になっているか確認してください",
+    ),
+}
+
+# 巡回の処理単位。値は「CrowdWorksの{語句}を見送りました」に入る名詞句。
+# "none" は特定の処理単位が無い（巡回全体）ことを表す。
+CROWDWORKS_SCAN_ALERT_UNIT_PHRASES: dict[str, str] = {
+    "none": "巡回",
+    "listing": "案件一覧の取得",
+    "detail": "案件詳細の取得",
+    "evaluation_select": "評価する案件の選定",
+    "evaluation": "案件の評価",
+    "draft": "応募文の下書き作成",
+    "contract_monitor": "契約状況の確認",
+    "tick": "定期巡回",
+}
+
+# 新しい利用者向けアラートを出す理由（ブラウザ前提の不足）。
+CROWDWORKS_PRECONDITION_SKIP_CODES = frozenset(CROWDWORKS_SCAN_ALERT_REASON_GUIDANCE)
+# 履歴の突き合わせ用に旧い理由コードは残すが、技術的な巡回失敗では新しい
+# 利用者向けアラートを予約も配信もしない。
+CROWDWORKS_TECHNICAL_FAILURE_CODES = frozenset({
     "crowdworks_unit_failure_limit_reached",
     "crowdworks_agent_scan_failed",
 })
-_CROWDWORKS_NOTIFICATION_DETAIL_CODES = frozenset({
-    "browser_backend_unavailable",
-    "browser_login_required",
-    "browser_owner_mismatch",
-    "browser_unavailable",
-    "broker_unavailable",
-    "cdp_disconnected",
-    "browser_restart_limit",
-    "gateway_root_missing",
-    "broker_mode_legacy",
-    "broker_mode_unknown",
-    "broker_start_timeout",
-    "broker_executable_missing",
-    "broker_start_failed",
-    "crowdworks_browser_session_unavailable",
-    "bridge_select_a_pc_first",
-    "bridge_device_not_found",
-    "bridge_device_offline",
-    "bridge_disconnected",
-    "bridge_browser_command_unavailable",
-    "bridge_jev_runtime_required",
-})
+CROWDWORKS_SCAN_NOTIFICATION_REASON_CODES = (
+    CROWDWORKS_PRECONDITION_SKIP_CODES | CROWDWORKS_TECHNICAL_FAILURE_CODES
+)
+CROWDWORKS_NOTIFICATION_DETAIL_CODES = frozenset(CROWDWORKS_SCAN_ALERT_DETAIL_GUIDANCE)
+CROWDWORKS_NOTIFICATION_UNIT_KINDS = frozenset(CROWDWORKS_SCAN_ALERT_UNIT_PHRASES)
+
+
+def build_crowdworks_scan_alert_message(
+    reason_code: str,
+    *,
+    count: int = 0,
+    unit_kind: str | None = None,
+    detail_code: str | None = None,
+) -> str:
+    """巡回アラートの本文を作る。内部コードは本文に出さない。
+
+    詳細コードがあれば、その原因と対応を優先する。無い（または表に無い）ときは
+    理由コードの説明に戻る。reason_code が表に無いときは KeyError。
+    """
+
+    reason = CROWDWORKS_SCAN_ALERT_REASON_GUIDANCE[reason_code]
+    guidance = CROWDWORKS_SCAN_ALERT_DETAIL_GUIDANCE.get(detail_code or "", reason)
+    unit = CROWDWORKS_SCAN_ALERT_UNIT_PHRASES.get(unit_kind or "none", "巡回")
+    occurrences = f"（{count}回発生）" if type(count) is int and count > 0 else ""
+    return (
+        f"CrowdWorksの{unit}を見送りました。"
+        f"{guidance.cause}{occurrences}。"
+        f"対応：{guidance.action}。"
+    )
 
 
 @dataclass
@@ -82,10 +219,10 @@ class CrowdWorksScanNotifications:
         now: datetime | None = None,
     ) -> bool:
         if (not isinstance(reason_code, str) or reason_code not in CROWDWORKS_SCAN_NOTIFICATION_REASON_CODES
-                or reason_code in _CROWDWORKS_TECHNICAL_FAILURE_CODES):
+                or reason_code in CROWDWORKS_TECHNICAL_FAILURE_CODES):
             return False
         try:
-            from ..task_management.notifications import persist_crowdworks_scan_notification
+            from ...feature_modules.crowdworks.notifications import persist_crowdworks_scan_notification
 
             now = now or datetime.now(timezone.utc)
             response = await persist_crowdworks_scan_notification(
@@ -104,15 +241,13 @@ class CrowdWorksScanNotifications:
                 unit_kind=(
                     unit_kind
                     if isinstance(unit_kind, str)
-                    and unit_kind in {
-                        "listing", "detail", "evaluation", "draft", "contract_monitor", "tick"
-                    }
+                    and unit_kind in CROWDWORKS_NOTIFICATION_UNIT_KINDS
                     else None
                 ),
                 scheduled_for=None,
                 detail_code=(
                     detail_code
-                    if detail_code in _CROWDWORKS_NOTIFICATION_DETAIL_CODES
+                    if detail_code in CROWDWORKS_NOTIFICATION_DETAIL_CODES
                     else None
                 ),
             )
@@ -205,7 +340,7 @@ class CrowdWorksScanNotifications:
             raw_record = raw_record if isinstance(raw_record, dict) else {}
             legacy_key = (
                 f"skip:{reason_code}"
-                if reason_code in _CROWDWORKS_PRECONDITION_SKIP_CODES
+                if reason_code in CROWDWORKS_PRECONDITION_SKIP_CODES
                 else f"unit_failure:{reason_code}"
             )
             attempted_at = raw_record.get("last_attempt_at")
@@ -306,7 +441,7 @@ class CrowdWorksScanNotifications:
                 continue
             legacy_key = (
                 f"skip:{current_reason}"
-                if current_reason in _CROWDWORKS_PRECONDITION_SKIP_CODES
+                if current_reason in CROWDWORKS_PRECONDITION_SKIP_CODES
                 else f"unit_failure:{current_reason}"
             )
             attempt_at = legacy_attempts.get(legacy_key)
@@ -379,7 +514,7 @@ class CrowdWorksScanNotifications:
         now: datetime | None = None,
     ) -> bool:
         if (reason_code not in CROWDWORKS_SCAN_NOTIFICATION_REASON_CODES
-                or reason_code in _CROWDWORKS_TECHNICAL_FAILURE_CODES):
+                or reason_code in CROWDWORKS_TECHNICAL_FAILURE_CODES):
             return False
         now = now or datetime.now(timezone.utc)
         if now.tzinfo is None:

@@ -36,6 +36,8 @@ MAX_STDIN_BYTES = 65536
 MAX_OUTPUT_BYTES = 16 * 1024 * 1024
 MAX_STDERR_DIAGNOSTIC_BYTES = 8192
 
+from .sites import READ_COMMAND_CAPABILITIES
+
 
 def safe_stderr_summary(raw: bytes) -> str:
     """Classify bounded helper stderr without retaining or returning its text."""
@@ -160,7 +162,7 @@ class OwnedHelperRuntime:
         self._environment = {
             key: value
             for key, value in inherited.items()
-            if key.upper() in {"SYSTEMROOT", "WINDIR"}
+            if key.upper() in {"SYSTEMROOT", "WINDIR", "PROGRAMDATA"}
         }
         self._environment.update(
             {
@@ -438,10 +440,11 @@ class OwnedHelperRuntime:
                 if "local-target-labels-v1" not in self.required_capabilities:
                     raise AgentBrowserRuntimeError("agent_browser_bridge_contract_mismatch")
                 discovery_bootstrap = self._discover_existing
-            if payload["argv"][0] == "crowdworks-inspect":
-                if "crowdworks-inspection-v1" not in self.required_capabilities:
+            site_capability = READ_COMMAND_CAPABILITIES.get(payload["argv"][0])
+            if site_capability is not None:
+                if site_capability not in self.required_capabilities:
                     raise AgentBrowserRuntimeError("agent_browser_bridge_contract_mismatch")
-                if payload["argv"] != ["crowdworks-inspect"]:
+                if payload["argv"] != [payload["argv"][0]]:
                     raise AgentBrowserRuntimeError("agent_browser_command_rejected")
         elif stdin_bytes is not None:
             raise AgentBrowserRuntimeError("agent_browser_stdin_invalid")

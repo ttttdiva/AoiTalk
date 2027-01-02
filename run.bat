@@ -3,17 +3,16 @@ chcp 65001 >nul
 setlocal
 title AoiTalk launcher (run.bat) - starting
 cd /d "%~dp0"
-if not defined AOITALK_PROFILE set "AOITALK_PROFILE=personal"
-if not defined AIVTUBER_ENV set "AIVTUBER_ENV=personal"
-if not defined AOITALK_WEB_PORT set "AOITALK_WEB_PORT=3000"
-if not defined AOITALK_NEXT_PORT set "AOITALK_NEXT_PORT=3002"
-if not defined AOITALK_CADDY_PORT set "AOITALK_CADDY_PORT=6002"
-if not defined AOITALK_CADDY_FASTAPI_PORT set "AOITALK_CADDY_FASTAPI_PORT=%AOITALK_WEB_PORT%"
-if not defined AOITALK_CADDY_NEXT_PORT set "AOITALK_CADDY_NEXT_PORT=%AOITALK_NEXT_PORT%"
+if exist "%LOCALAPPDATA%\AoiTalk\supervisor\settings.json" (
+    "%~dp0venv\Scripts\python.exe" "%~dp0scripts\windows_supervisor.py" --is-configured
+    if not errorlevel 1 (
+        "%~dp0venv\Scripts\python.exe" -u "%~dp0scripts\windows_supervisor.py" --request-backend
+        exit /b
+    )
+)
+rem Leave profile, branding and ports to the process environment and main.py.
 if not defined AOITALK_SKIP_CADDY set "AOITALK_SKIP_CADDY=true"
 set "AOITALK_HEADLESS=false"
-if not defined AOITALK_PUBLIC_BASE_PATH set "AOITALK_PUBLIC_BASE_PATH=/at"
-if not defined NEXT_PUBLIC_BASE_PATH set "NEXT_PUBLIC_BASE_PATH=%AOITALK_PUBLIC_BASE_PATH%"
 set "AOITALK_LAUNCH_SOURCE=run.bat"
 set "AOITALK_PYTHON=%~dp0venv\Scripts\python.exe"
 if not exist "%AOITALK_PYTHON%" (
@@ -45,10 +44,8 @@ if errorlevel 1 (
     pause
     exit /b 1
 )
-if exist ".env" (
-    copy /y .env frontend\.env >nul
-    if errorlevel 1 echo [警告] .envをfrontend\.envへコピーできませんでした。
-) else (
+rem The Gateway owns its handoff registry. Never overwrite it on launch or restart.
+if not exist ".env" (
     echo [警告] .envが見つかりません。必要な設定を確認してください。
 )
 set AOITALK_WEB_AUTO_OPEN=false
@@ -66,7 +63,6 @@ if "%AOITALK_EXIT_CODE%"=="42" (
     echo.
     echo === Restarting AoiTalk ===
     echo.
-    if exist ".env" copy /y .env frontend\.env >nul
     goto start
 )
 if not "%AOITALK_EXIT_CODE%"=="0" (

@@ -2,6 +2,7 @@ import * as FileSystem from "expo-file-system/legacy";
 import { File } from "expo-file-system";
 import { FILES_DOWNLOAD_IDLE_TIMEOUT_MS } from "../constants/config";
 import { protectedFetch } from "./protected-fetch";
+import { createManagedMediaAdmission, touchManagedMedia, withManagedMediaLock } from "./managed-media-cache";
 
 type Revision = string | number | null | undefined;
 type RevisionReader = () => Revision | Promise<Revision>;
@@ -21,7 +22,19 @@ export type MediaCacheProgress = {
 
 type MediaCacheProgressCallback = (progress: MediaCacheProgress) => void;
 
+export class ProtectedMediaHttpError extends Error {
+  constructor(readonly status: number) {
+    super(`保護されたメディア取得に失敗しました (HTTP ${status})`);
+    this.name = "ProtectedMediaHttpError";
+  }
+}
+
+export function isProtectedMediaDenied(error: unknown): boolean {
+  return error instanceof ProtectedMediaHttpError && [401, 403, 404].includes(error.status);
+}
+
 const PROGRESS_THROTTLE_MS = 100;
+const DISK_RECHECK_BYTES = 4 * 1024 ** 2;
 
 const inFlight = new Map<string, Promise<string>>();
 
@@ -61,6 +74,36 @@ async function removeQuietly(uri: string): Promise<void> {
     await FileSystem.deleteAsync(uri, { idempotent: true });
   } catch {
     // Cleanup is best effort and must not mask the transfer error.
+  }
+}
+
+async function revalidateCachedMedia(
+  url: string,
+  headers: Record<string, string>,
+  request: ProtectedMediaRequest | undefined,
+  signal: AbortSignal | undefined,
+  timeoutMs: number,
+): Promise<void> {
+  const controller = new AbortController();
+  let stopped = false;
+  const abort = () => controller.abort();
+  signal?.addEventListener("abort", abort, { once: true });
+  const timer = setTimeout(abort, Math.max(1, timeoutMs));
+  const send = (authHeaders: Record<string, string>, requestSignal?: AbortSignal) =>
+    protectedFetch(url, { method: "GET", headers: { ...authHeaders, Range: "bytes=0-0" }, signal: requestSignal ?? controller.signal, credentials: "omit", redirect: "manual" });
+  try {
+    assertNotAborted(signal);
+    const operation = request ? request(send, controller.signal) : send(headers, controller.signal);
+    void operation.then((response) => { if (stopped) cancelResponseBodyQuietly(response); }, () => undefined);
+    const response = await waitForAbortablePromise(operation, controller.signal);
+    cancelResponseBodyQuietly(response);
+    if (!response.ok) throw new ProtectedMediaHttpError(response.status);
+    assertNotAborted(signal);
+  } finally {
+    stopped = true;
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", abort);
+    controller.abort();
   }
 }
 
@@ -149,12 +192,20 @@ export async function cacheProtectedMediaResource(
     request?: ProtectedMediaRequest;
     onProgress?: MediaCacheProgressCallback;
     idleTimeoutMs?: number;
+    managed?: boolean;
+    /** Internal marker: the caller owns the managed cache lock. */
+    managedLocked?: boolean;
+    revalidate?: boolean;
   } = {},
 ): Promise<string> {
+  if (options.managed && !options.managedLocked) {
+    const queued = withManagedMediaLock(() => cacheProtectedMediaResource(url, targetUri, headers, signal, { ...options, managedLocked: true }));
+    return waitForAbortablePromise(queued, signal);
+  }
   assertNotAborted(signal);
-  const expectedRevision = options.revisionReader
-    ? await options.revisionReader()
-    : options.revision;
+  const expectedRevision = options.revision !== undefined
+    ? options.revision
+    : options.revisionReader ? await options.revisionReader() : undefined;
   assertNotAborted(signal);
   await assertRevision(options.revisionReader, expectedRevision);
 
@@ -163,6 +214,16 @@ export async function cacheProtectedMediaResource(
   if (existing.exists) {
     await assertRevision(options.revisionReader, expectedRevision);
     assertNotAborted(signal);
+    if (options.revalidate) {
+      try { await revalidateCachedMedia(url, headers, options.request, signal, options.idleTimeoutMs ?? FILES_DOWNLOAD_IDLE_TIMEOUT_MS); }
+      catch (error) {
+        if (isProtectedMediaDenied(error)) await removeQuietly(targetUri);
+        throw error;
+      }
+      await assertRevision(options.revisionReader, expectedRevision);
+      assertNotAborted(signal);
+    }
+    if (options.managedLocked) await touchManagedMedia(targetUri);
     return targetUri;
   }
 
@@ -174,6 +235,7 @@ export async function cacheProtectedMediaResource(
     const transferController = new AbortController();
     let handle: ReturnType<File["open"]> | null = null;
     let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+    let activeResponse: Response | null = null;
     let published = false;
     let cancelStarted = false;
     let idleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -258,15 +320,23 @@ export async function cacheProtectedMediaResource(
         requestResponse,
         cancelResponseBodyQuietly,
       );
+      activeResponse = response;
       if (interruptionError) throw interruptionError;
       if (!response.ok) {
-        throw new Error(`保護されたメディア取得に失敗しました (HTTP ${response.status})`);
+        throw new ProtectedMediaHttpError(response.status);
       }
       if (!response.body) {
         throw new Error("保護されたメディアのstream bodyを利用できません");
       }
-      const totalBytes = readContentLength(response);
+      const admit = options.managedLocked ? await createManagedMediaAdmission(targetUri) : null;
+      if (admit && response.status === 206) {
+        throw new Error("メディア全体ではなく一部が返されました");
+      }
+      const encoding = response.headers?.get?.("content-encoding");
+      const totalBytes = !encoding || encoding === "identity" ? readContentLength(response) : undefined;
+      if (admit && totalBytes !== undefined) await admit(totalBytes);
       let receivedBytes = 0;
+      let nextDiskCheck = DISK_RECHECK_BYTES;
       let lastReportedAt = Number.NEGATIVE_INFINITY;
       const reportReceivedBytes = (force = false) => {
         const now = Date.now();
@@ -286,10 +356,20 @@ export async function cacheProtectedMediaResource(
         const chunk = await awaitActivity(() => reader!.read());
         if (chunk.done) break;
         if (chunk.value?.length) {
+          const nextSize = receivedBytes + chunk.value.length;
+          if (admit && totalBytes !== undefined && nextSize > totalBytes) throw new Error("受信サイズが応答ヘッダーと一致しません");
+          if (admit && (totalBytes === undefined || nextSize >= nextDiskCheck)) {
+            await admit(totalBytes ?? nextSize, chunk.value.length);
+            nextDiskCheck = nextSize + DISK_RECHECK_BYTES;
+          }
+          assertNotAborted(signal);
           handle.writeBytes(chunk.value);
           receivedBytes += chunk.value.length;
           reportReceivedBytes();
         }
+      }
+      if (admit && (receivedBytes === 0 || (totalBytes !== undefined && totalBytes !== receivedBytes))) {
+        throw new Error("メディアの受信が完了していません");
       }
       if (idleTimer !== null) {
         clearTimeout(idleTimer);
@@ -312,9 +392,11 @@ export async function cacheProtectedMediaResource(
       await assertRevision(options.revisionReader, expectedRevision);
       if (interruptionError) throw interruptionError;
       assertNotAborted(signal);
+      if (options.managedLocked) await touchManagedMedia(targetUri);
       return targetUri;
     } catch (error) {
       cancelReaderQuietly();
+      if (!reader && activeResponse) cancelResponseBodyQuietly(activeResponse);
       if (published) await removeQuietly(targetUri);
       throw error;
     } finally {

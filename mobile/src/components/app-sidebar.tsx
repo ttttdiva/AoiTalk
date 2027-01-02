@@ -28,6 +28,7 @@ import { usePathname, useRouter } from "expo-router";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import {
   ActivityIndicator,
+  Button,
   Divider,
   Icon,
   IconButton,
@@ -56,6 +57,7 @@ import { filesApi, type FilesEntry, type FilesSource } from "../lib/files-api";
 import { COMPLETED_TASK_STATUSES, isFutureTask } from "../lib/task-visibility";
 import type { ConversationSession, Task } from "../types/api";
 import { AppSidebarContext } from "./app-sidebar-context";
+import { GlobalMemoPad } from "./global-memo-pad";
 import { SidebarSessionActions } from "./sidebar-session-actions";
 import { ConversationHistoryFilter } from "./conversation-history-filter";
 import { chatRepo } from "../repositories/chat";
@@ -827,7 +829,7 @@ function ConversationSearchSidebar({ close, header, replaceCurrentChat }: {
   />;
 }
 
-function AppSidebarContent({ close }: { close: () => void }) {
+function AppSidebarContent({ close, openMemo }: { close: () => void; openMemo?: () => void }) {
   const router = useRouter();
   const pathname = usePathname();
   const [tab, setTab] = useState<SidebarTab>("chat");
@@ -848,7 +850,10 @@ function AppSidebarContent({ close }: { close: () => void }) {
           <Text style={styles.appName}>AoiTalk</Text>
           <Text style={styles.appSubtext}>Workspace</Text>
         </View>
-        <IconButton icon="close" iconColor={TEXT} size={20} onPress={close} />
+        <View style={styles.headerActions}>
+          {openMemo ? <Button compact icon="note-text-outline" textColor={TEXT} onPress={openMemo}>一時メモ</Button> : null}
+          <IconButton icon="close" iconColor={TEXT} size={20} onPress={close} />
+        </View>
       </View>
 
       <ContextSwitcher />
@@ -867,6 +872,12 @@ function AppSidebarContent({ close }: { close: () => void }) {
           onPress={() => navigate("/operations")}
         />
         <NavigationShortcut
+          icon="calendar-clock"
+          label="オートメーション"
+          active={pathname.includes("/operations/automations")}
+          onPress={() => navigate("/operations/automations")}
+        />
+        <NavigationShortcut
           icon="chart-timeline-variant"
           label="レポート"
           active={pathname.includes("/reports") || pathname.includes("/report/")}
@@ -877,6 +888,12 @@ function AppSidebarContent({ close }: { close: () => void }) {
           label="Apps"
           active={pathname.includes("/apps")}
           onPress={() => navigate("/(tabs)/apps")}
+        />
+        <NavigationShortcut
+          icon="wallet-outline"
+          label="家計"
+          active={pathname.includes("/personal-finance")}
+          onPress={() => navigate("/personal-finance")}
         />
         <NavigationShortcut
           icon="magnify"
@@ -923,7 +940,8 @@ export function AppSidebar({
   children: React.ReactNode;
   initialOpen?: boolean;
 }) {
-  const { canUseApp } = useAuth();
+  const { canUseApp, isAuthenticated, user, authServerFingerprint } = useAuth();
+  const [memoOwner, setMemoOwner] = useState<{ userId: string; serverFingerprint?: string | null } | null>(null);
   const pathname = usePathname();
   const insets = useSafeAreaInsets();
   const { width } = useWindowDimensions();
@@ -949,6 +967,16 @@ export function AppSidebar({
 
   const close = useCallback(() => setOpen(false), []);
   const openSidebar = useCallback(() => setOpen(true), []);
+  const openMemo = () => {
+    if (!isAuthenticated || !user?.user_id) return;
+    close();
+    setMemoOwner({ userId: user.user_id, serverFingerprint: authServerFingerprint });
+  };
+  const memoVisible = Boolean(memoOwner && canUseApp &&
+    memoOwner.userId === user?.user_id && memoOwner.serverFingerprint === authServerFingerprint);
+  useEffect(() => {
+    if (!memoVisible) setMemoOwner(null);
+  }, [memoVisible]);
   useEffect(() => {
     if (Platform.OS !== "android" || !open || !canUseApp) return;
 
@@ -1056,9 +1084,16 @@ export function AppSidebar({
           {...drawerPanResponder.panHandlers}
         >
           <Surface style={styles.drawerSurface} elevation={4}>
-            {open ? <AppSidebarContent close={close} /> : null}
+            {open ? <AppSidebarContent close={close} openMemo={isAuthenticated && user?.user_id ? openMemo : undefined} /> : null}
           </Surface>
         </Animated.View>
+        {memoVisible && memoOwner ? (
+          <GlobalMemoPad
+            userId={memoOwner.userId}
+            serverFingerprint={memoOwner.serverFingerprint}
+            onClose={() => setMemoOwner(null)}
+          />
+        ) : null}
       </View>
     </AppSidebarContext.Provider>
   );
@@ -1106,6 +1141,7 @@ const styles = StyleSheet.create({
     justifyContent: "space-between",
     paddingLeft: 6,
   },
+  headerActions: { flexDirection: "row", alignItems: "center" },
   appName: {
     color: TEXT,
     fontSize: 20,

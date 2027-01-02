@@ -9,6 +9,7 @@ import {
 } from "@/lib/server/docs-task-binding";
 import {
   normalizeFieldValueInput,
+  ensureFieldOptionValues,
   requireDocsNode,
   serializeFieldValue,
 } from "@/lib/server/knowledge-docs-utils";
@@ -143,6 +144,14 @@ export async function PUT(
         requestedValues,
         transaction: tx,
       });
+      for (const item of requestedValues) {
+        if (!item || typeof item !== "object") continue;
+        const record = item as Record<string, unknown>;
+        const fieldId = typeof record.field_id === "string" ? record.field_id : "";
+        if (proxiedFieldIds.has(fieldId)) continue;
+        const field = fieldsById.get(fieldId);
+        if (field) await ensureFieldOptionValues(tx, field, record.value);
+      }
       const values = requestedValues.flatMap((item: unknown) => {
         if (!item || typeof item !== "object") return [];
         const record = item as Record<string, unknown>;

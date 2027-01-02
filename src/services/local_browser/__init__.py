@@ -3,11 +3,12 @@
 from .broker import (
     is_enabled,
     managed_browser_broker_status,
+    open_visible_browser,
     start_managed_browser_broker,
     stop_managed_browser_broker,
 )
 from .local_bridge import LocalBrowserBridge, bridge
-from .login import LocalBrowserLogin
+from .login import BrowserSearchInProgress, LocalBrowserLogin
 from .runtime import LocalBrowserRuntime, LocalBrowserUnavailable
 from .status import BrowserStatus, LocalBrowserState
 
@@ -31,6 +32,7 @@ def login_state(site_url: str) -> dict[str, bool | int | float | None]:
 
 
 __all__ = [
+    "BrowserSearchInProgress",
     "BrowserStatus",
     "LocalBrowserBridge",
     "LocalBrowserRuntime",
@@ -40,6 +42,7 @@ __all__ = [
     "bridge",
     "is_enabled",
     "login_state",
+    "open_visible_browser",
     "start",
     "status",
     "stop",

@@ -7,7 +7,6 @@ import {
   type RefObject,
   type SetStateAction,
 } from "react";
-import type { ChatToolResultMetadata } from "@/lib/chat-api";
 import type {
   ChatComposerSendResult,
   SubmittedSteeringInstruction,
@@ -25,14 +24,9 @@ type PendingSessionMessage = {
 type UseChatSessionTransientCleanupArgs = {
   activeSessionId: string | null;
   responsePollGenerationRef: RefObject<number>;
-  clearStreamingInterval: () => void;
-  streamBuffer: RefObject<string>;
-  liveToolResultsRef: RefObject<ChatToolResultMetadata[]>;
   processedEventIdsRef: RefObject<Set<string>>;
   processedLegacyMessageRef: RefObject<unknown>;
   pendingMessageRef: RefObject<PendingSessionMessage | null>;
-  setStreamingContent: Dispatch<SetStateAction<string>>;
-  setLiveToolResults: Dispatch<SetStateAction<ChatToolResultMetadata[]>>;
   setSteeringInstructions: Dispatch<
     SetStateAction<SubmittedSteeringInstruction[]>
   >;
@@ -49,14 +43,9 @@ type UseChatSessionTransientCleanupArgs = {
 export function useChatSessionTransientCleanup({
   activeSessionId,
   responsePollGenerationRef,
-  clearStreamingInterval,
-  streamBuffer: streamBufferRef,
-  liveToolResultsRef,
   processedEventIdsRef,
   processedLegacyMessageRef,
   pendingMessageRef,
-  setStreamingContent,
-  setLiveToolResults,
   setSteeringInstructions,
   setToolPermissionRequest,
   setExternalModelPromptRequest,
@@ -70,11 +59,6 @@ export function useChatSessionTransientCleanup({
     transientStateSessionRef.current = activeSessionId;
 
     responsePollGenerationRef.current += 1;
-    clearStreamingInterval();
-    streamBufferRef.current = "";
-    setStreamingContent("");
-    liveToolResultsRef.current = [];
-    setLiveToolResults([]);
     setSteeringInstructions([]);
     setToolPermissionRequest(null);
     setExternalModelPromptRequest(null);
@@ -88,18 +72,13 @@ export function useChatSessionTransientCleanup({
     }
   }, [
     activeSessionId,
-    clearStreamingInterval,
-    liveToolResultsRef,
     pendingMessageRef,
     processedEventIdsRef,
     processedLegacyMessageRef,
     responsePollGenerationRef,
     setExternalModelPromptDraft,
     setExternalModelPromptRequest,
-    setLiveToolResults,
     setSteeringInstructions,
-    setStreamingContent,
     setToolPermissionRequest,
-    streamBufferRef,
   ]);
 }

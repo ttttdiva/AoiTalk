@@ -26,41 +26,38 @@ QA_BUILD_SCHEMA = "aoitalk-mobile-qa-build/v1"
 HEX40 = re.compile(r"^[0-9a-f]{40}$")
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 PACKAGE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+$")
-SOURCE_INPUT_PATHS = (
+APPLICATION_ID = "com.aoitalk.mobile"
+RELEASE_INFO = "apps/mobile/release.json"
+# The only signer accepted for publication.
+CURRENT_SIGNER = "b14c3548d6da827fbb5e506ad25632f4d0933cae5ec0ad1080a8d195933ab135"
+MOBILE_HASH_INPUT_PATHS = (
+    "apps/mobile",
+    "crates/core",
+    "crates/android",
     "mobile",
     "shared",
     "resources/chat-background",
     "resources/seethrough-rig/runtime",
+    "resources/seethrough-rig/release.json",
+)
+COMPILED_INPUT_PATHS = (
+    *MOBILE_HASH_INPUT_PATHS,
     "scripts/build_apk.bat",
     "scripts/build_apk.sh",
     "scripts/build_mobile_apk.ps1",
+    "scripts/sign_mobile_apk.ps1",
+    "scripts/sign_mobile_apk.py",
+    "scripts/mobile_signing_identity.py",
+    "scripts/stage_mobile_runtime.py",
+)
+SOURCE_INPUT_PATHS = (
+    *COMPILED_INPUT_PATHS,
     "scripts/check_mobile_release_gate.ps1",
     "scripts/mobile_release_manifest.py",
     "scripts/publish_public.ps1",
     "scripts/publish_latest_json.ps1",
-    "scripts/stage_chat_background.py",
-    "scripts/stage_mobile_runtime.py",
-    "scripts/stage_mobile_shared.py",
     "scripts/verify_mobile_apk.ps1",
     "Publish.bat",
-)
-COMPILED_INPUT_PATHS = (
-    "mobile",
-    "shared",
-    "resources/chat-background",
-    "resources/seethrough-rig/runtime",
-    "scripts/build_apk.bat",
-    "scripts/build_apk.sh",
-    "scripts/build_mobile_apk.ps1",
-    "scripts/stage_chat_background.py",
-    "scripts/stage_mobile_runtime.py",
-    "scripts/stage_mobile_shared.py",
-)
-
-MOBILE_HASH_INPUT_PATHS = (
-    "mobile",
-    "shared",
-    "resources/chat-background",
 )
 
 
@@ -73,7 +70,10 @@ def fail(message: str) -> None:
 
 
 def run(command: list[str], *, cwd: Path | None = None) -> str:
-    completed = subprocess.run(command, cwd=cwd, capture_output=True, text=True)
+    completed = subprocess.run(
+        command, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
     if completed.returncode:
         detail = (completed.stdout + completed.stderr).strip()
         fail(f"command failed ({completed.returncode}): {' '.join(command)}\n{detail}")
@@ -201,7 +201,7 @@ def build_source_state(root: Path) -> tuple[str, str, str | None]:
     try:
         remote = subprocess.run(
             ["git", "-C", str(root), "ls-remote", "--exit-code", "--heads", "origin", ref],
-            capture_output=True, text=True, timeout=30,
+            capture_output=True, text=True, timeout=30, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except (OSError, subprocess.TimeoutExpired):
         fail("QA origin branch could not be verified within 30 seconds")
@@ -265,37 +265,54 @@ def assert_recorded_source_is_usable(root: Path, recorded_revision: str, current
         fail("compiled Mobile inputs changed after the recorded build source:\n" + "\n".join(changes))
 
 
+def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    value: dict[str, Any] = {}
+    for key, item in pairs:
+        if key in value:
+            fail(f"duplicate JSON key: {key}")
+        value[key] = item
+    return value
+
+
+def release_identity(root: Path) -> dict[str, Any]:
+    path = root / RELEASE_INFO
+    try:
+        config = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
+    except (OSError, ValueError) as exc:
+        fail(f"{RELEASE_INFO} is invalid: {exc}")
+    if not isinstance(config, dict) or config.get("applicationId") != APPLICATION_ID:
+        fail(f"{RELEASE_INFO} has an invalid applicationId")
+    version = strict_string(config.get("versionName"), "versionName")
+    code = strict_int(config.get("versionCode"), "versionCode")
+    if (
+        not re.fullmatch(r"(?:0|[1-9][0-9]{0,9})(?:\.(?:0|[1-9][0-9]{0,9})){2}", version)
+        or any(int(part) > 2_147_483_647 for part in version.split("."))
+        or not 1 <= code <= 2_100_000_000
+    ):
+        fail(f"{RELEASE_INFO} has an invalid versionName/versionCode")
+    current = strict_string(config.get("certificateSha256"), "certificateSha256", HEX64)
+    if current != CURRENT_SIGNER:
+        fail(f"{RELEASE_INFO} does not specify the approved signing certificate")
+    return config
+
+
 def read_app_config(root: Path) -> tuple[str, int, str]:
-    path = root / "mobile" / "app.json"
-    try:
-        config = json.loads(path.read_text(encoding="utf-8"))
-        expo = config["expo"]
-        version = strict_string(expo["version"], "mobile/app.json expo.version")
-        version_code = expo["android"]["versionCode"]
-        package = strict_string(expo["android"]["package"], "mobile/app.json android.package", PACKAGE_RE)
-    except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
-        fail(f"mobile/app.json is invalid: {exc}")
-    if not re.fullmatch(r"\d+\.\d+\.\d+", version):
-        fail("mobile/app.json has invalid version, versionCode, or package")
-    if type(version_code) is not int or isinstance(version_code, bool) or not (1 <= version_code <= 2_147_483_647):
-        fail("mobile/app.json has invalid version, versionCode, or package")
-    return version, version_code, package
-
-
-def app_at_revision(root: Path, revision: str) -> dict[str, Any]:
-    try:
-        raw = git(root, "show", f"{revision}:mobile/app.json")
-        return json.loads(raw)["expo"]
-    except (ManifestError, KeyError, TypeError, json.JSONDecodeError) as exc:
-        fail(f"mobile/app.json cannot be read at {revision}: {exc}")
-    raise AssertionError
+    config = release_identity(root)
+    return config["versionName"], config["versionCode"], config["applicationId"]
 
 
 def release_gate(root: Path, base: str | None, target: str) -> dict[str, Any]:
     if not base:
         fail("AOITALK_MOBILE_RELEASE_BASE is required to create a publishable artifact manifest")
-    base_revision = assert_hex(git(root, "rev-parse", base), HEX40, "release gate base")
-    files = [value for value in git(root, "diff", "--name-only", f"{base_revision}..{target}").splitlines() if value]
+    base_revision = assert_hex(
+        git(root, "rev-parse", "--verify", "--end-of-options", f"{base}^{{commit}}"), HEX40, "release gate base",
+    )
+    git(root, "merge-base", "--is-ancestor", base_revision, target)
+    files = [
+        value for value in git(
+            root, "-c", "core.quotepath=false", "diff", "--no-renames", "--name-only", f"{base_revision}..{target}", "--",
+        ).splitlines() if value
+    ]
     gate_script = root / "scripts" / "check_mobile_release_gate.ps1"
     gate_output = run(
         [
@@ -321,8 +338,8 @@ def release_gate(root: Path, base: str | None, target: str) -> dict[str, Any]:
         fail("canonical Mobile release gate returned a different base/target")
     mobile_changed = values.get("MOBILE_CHANGED") == "True"
     required = values.get("RELEASE_REQUIRED") == "True"
-    version_bump_valid = values.get("VERSION_BUMP_VALID", "True") == "True"
-    if required and not version_bump_valid:
+    version_bump_valid = values.get("VERSION_BUMP_VALID") == "True"
+    if required and (not mobile_changed or not version_bump_valid):
         fail(values.get("VERSION_BUMP_ERROR", "canonical Mobile release gate rejected the version bump"))
     return {
         "base": base_revision,
@@ -353,6 +370,8 @@ def verify_with_canonical_script(root: Path, apk: Path, version: str, version_co
             "Bypass",
             "-File",
             str(verifier),
+            "-VerificationPython",
+            sys.executable,
             "-ApkPath",
             str(apk),
             "-ExpectedVersion",
@@ -367,11 +386,28 @@ def verify_with_canonical_script(root: Path, apk: Path, version: str, version_co
         if "=" in line:
             key, value = line.split("=", 1)
             values[key.strip()] = value.strip()
+    if (
+        values.get("APK_PACKAGE") != APPLICATION_ID
+        or values.get("APK_VERSION") != version
+        or values.get("APK_VERSION_CODE") != str(version_code)
+        or values.get("APK_FILE_PROVIDER") != "True"
+        or values.get("APK_MIN_SDK") != "28"
+    ):
+        fail("canonical Android identity or update provider evidence differs from release.json")
+    if values.get("APK_PRIVATE_REMINDER_RECEIVER") != "True":
+        fail("Private reminder receiver was not verified")
+    if values.get("APK_PLAYBACK_ASSETS") != "True":
+        fail("APK playback engine or bundled content could not be verified")
     if values.get("APK_VERIFIED") != "True":
         fail("canonical verify_mobile_apk.ps1 did not report APK_VERIFIED=True")
     if values.get("APK_INSTALLER_MODULE") != "True" or values.get("REQUEST_INSTALL_PACKAGES") != "True":
         fail("canonical APK installer checks did not pass")
     return {
+        "package": APPLICATION_ID,
+        "file_provider": True,
+        "min_sdk": 28,
+        "private_reminder_receiver": True,
+        "playback_assets": True,
         "apk_installer_module": True,
         "request_install_packages": True,
         "version": values.get("APK_VERSION", ""),
@@ -410,25 +446,33 @@ def run_android_tool(tool: str, args: list[str]) -> str:
     return run(command)
 
 
-def signature_evidence(apk: Path) -> dict[str, Any]:
-    output = run_android_tool(android_tool("build-tools", "apksigner.bat"), ["verify", "--verbose", "--print-certs", str(apk)])
-    v2_match = re.search(
-        r"Verified using (?:v2 scheme \(APK Signature Scheme v2\)|APK Signature Scheme v2):\s*(true|false)",
-        output,
-        re.I,
+def verified_signer(output: str, scheme: str) -> str:
+    flags = re.findall(
+        rf"^Verified using {scheme} scheme \(APK Signature Scheme {scheme}\):\s*(true|false)\s*$",
+        output, re.MULTILINE,
     )
-    signer_match = re.search(r"Number of signers:\s*(\d+)", output, re.I)
-    cert_match = re.search(r"Signer #1 certificate SHA-256 digest:\s*([0-9a-f]{64})", output, re.I)
-    if not v2_match or v2_match.group(1).lower() != "true":
-        fail("APK v2 signature verification did not pass")
-    if not signer_match or signer_match.group(1) != "1":
+    if flags != ["true"]:
+        fail(f"APK {scheme} signature verification did not pass")
+    if re.findall(r"^Number of signers:\s*(\d+)\s*$", output, re.MULTILINE) != ["1"]:
         fail("APK must contain exactly one signer")
-    if not cert_match:
-        fail("APK signer certificate SHA-256 was not reported")
+    signers = re.findall(r"^Signer #(\d+) certificate SHA-256 digest:\s*([0-9a-fA-F]{64})\s*$", output, re.MULTILINE)
+    if len(signers) != 1 or signers[0][0] != "1":
+        fail("APK signer certificate SHA-256 is missing or ambiguous")
+    return signers[0][1].lower()
+
+
+def signature_evidence(root: Path, apk: Path) -> dict[str, Any]:
+    identity = release_identity(root)
+    tool = android_tool("build-tools", "apksigner.bat" if os.name == "nt" else "apksigner")
+    current = verified_signer(run_android_tool(
+        tool, ["verify", "--verbose", "--print-certs", str(apk)],
+    ), "v3")
+    if current != identity["certificateSha256"]:
+        fail("APK signer does not match the pinned certificate")
     return {
-        "scheme": "v2",
+        "scheme": "v3",
         "signer_count": 1,
-        "certificate_sha256": cert_match.group(1).lower(),
+        "certificate_sha256": current,
     }
 
 
@@ -485,11 +529,14 @@ def create_manifest(root: Path, apk: Path) -> dict[str, Any]:
     gate = release_gate(root, os.environ.get("AOITALK_MOBILE_RELEASE_BASE", "").strip(), source_revision)
     if not gate["release_required"] or not gate["version_bump_valid"]:
         fail("canonical Mobile release gate did not require and pass a release")
+    original_digest = sha256_file(apk)
     installer = verify_with_canonical_script(root, apk, version, version_code)
     if qa_branch is not None:
         installer["source_revision"] = source_revision
-    signature = signature_evidence(apk)
-    digest = sha256_file(apk)
+    signature = signature_evidence(root, apk)
+    if original_digest != sha256_file(apk):
+        fail("APK changed during installer or signature verification")
+    digest = original_digest
     payload = {
         "schema": QA_BUILD_SCHEMA if qa_branch is not None else SCHEMA,
         "created_at": datetime.now(timezone.utc).isoformat(),
@@ -509,6 +556,8 @@ def create_manifest(root: Path, apk: Path) -> dict[str, Any]:
         "release_gate": gate,
         "verification": {"installer": installer, "signature": signature},
     }
+    if qa_branch is None and source_state(root) != (source_revision, fixed_origin_revision):
+        fail("Release source changed during APK verification")
     if qa_branch is not None:
         payload["build_mode"] = "qa"
         payload["publishable"] = False
@@ -535,7 +584,7 @@ def validate_manifest(root: Path, apk: Path) -> dict[str, Any]:
     manifest_path = manifest_path_for(apk)
     assert_regular_sidecar(manifest_path)
     try:
-        payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+        payload = json.loads(manifest_path.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
     except (OSError, json.JSONDecodeError) as exc:
         fail(f"artifact manifest is missing or invalid: {manifest_path}: {exc}")
     if not isinstance(payload, dict):
@@ -555,11 +604,11 @@ def validate_manifest(root: Path, apk: Path) -> dict[str, Any]:
         fail(f"artifact path mismatch: {artifact.get('path')} != {expected_rel}")
     version, version_code, package = read_app_config(root)
     if strict_string(artifact.get("version"), "manifest artifact.version") != version:
-        fail("artifact manifest version/versionCode does not match mobile/app.json")
+        fail("artifact manifest version/versionCode does not match apps/mobile/release.json")
     if strict_int(artifact.get("version_code"), "manifest artifact.version_code") != version_code:
-        fail("artifact manifest version/versionCode does not match mobile/app.json")
+        fail("artifact manifest version/versionCode does not match apps/mobile/release.json")
     if strict_string(artifact.get("package"), "manifest artifact.package", PACKAGE_RE) != package:
-        fail("artifact manifest package does not match mobile/app.json")
+        fail("artifact manifest package does not match apps/mobile/release.json")
     if strict_int(artifact.get("bytes"), "manifest artifact.bytes") != apk.stat().st_size:
         fail("artifact byte count mismatch")
     if assert_hex(strict_string(artifact.get("sha256"), "manifest artifact.sha256"), HEX64, "artifact SHA-256") != sha256_file(apk):
@@ -598,19 +647,27 @@ def validate_manifest(root: Path, apk: Path) -> dict[str, Any]:
         fail("current Mobile release gate base differs from the recorded gate")
     current_version, current_version_code, _ = read_app_config(root)
     if current_version != version or current_version_code != version_code:
-        fail("current mobile/app.json version differs from the recorded APK")
+        fail("current apps/mobile/release.json version differs from the recorded APK")
+    original_digest = artifact["sha256"]
     installer = verify_with_canonical_script(root, apk, version, version_code)
-    signature = signature_evidence(apk)
+    signature = signature_evidence(root, apk)
+    if original_digest != sha256_file(apk):
+        fail("APK changed during installer or signature verification")
     manifest_installer = verification.get("installer")
     manifest_signature = verification.get("signature")
     if not isinstance(manifest_installer, dict) or not isinstance(manifest_signature, dict):
         fail("artifact manifest verification sections are invalid")
-    if strict_bool(manifest_installer.get("apk_installer_module"), "manifest installer module") is not True or \
+    if strict_string(manifest_installer.get("package"), "manifest installer package") != APPLICATION_ID or \
+        strict_int(manifest_installer.get("min_sdk"), "manifest installer min_sdk") != 28 or \
+        strict_bool(manifest_installer.get("file_provider"), "manifest update provider") is not True or \
+        strict_bool(manifest_installer.get("playback_assets"), "manifest playback assets") is not True or \
+        strict_bool(manifest_installer.get("private_reminder_receiver"), "manifest receiver scope") is not True or \
+        strict_bool(manifest_installer.get("apk_installer_module"), "manifest installer module") is not True or \
         strict_bool(manifest_installer.get("request_install_packages"), "manifest installer permission") is not True or \
         strict_string(manifest_installer.get("version"), "manifest installer version") != version or \
         strict_int(manifest_installer.get("version_code"), "manifest installer version_code") != version_code:
         fail("artifact manifest installer evidence is invalid")
-    if strict_string(manifest_signature.get("scheme"), "manifest signature scheme") != "v2" or \
+    if strict_string(manifest_signature.get("scheme"), "manifest signature scheme") != "v3" or \
         strict_int(manifest_signature.get("signer_count"), "manifest signer_count") != 1 or \
         assert_hex(strict_string(manifest_signature.get("certificate_sha256"), "manifest certificate_sha256"), HEX64, "manifest certificate_sha256") != signature["certificate_sha256"]:
         fail("artifact manifest signature evidence is invalid")
@@ -619,7 +676,7 @@ def validate_manifest(root: Path, apk: Path) -> dict[str, Any]:
     qa_path = qa_marker_path_for(apk)
     assert_regular_sidecar(qa_path)
     try:
-        qa = json.loads(qa_path.read_text(encoding="utf-8"))
+        qa = json.loads(qa_path.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
     except (OSError, json.JSONDecodeError) as exc:
         fail(f"separate QA approval marker is missing or invalid: {qa_path}: {exc}")
     if not isinstance(qa, dict):
@@ -660,7 +717,7 @@ def validate_manifest(root: Path, apk: Path) -> dict[str, Any]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("preflight", "write", "validate", "invalidate"))
+    parser.add_argument("mode", choices=("preflight", "write", "validate", "invalidate", "verify-apk"))
     parser.add_argument("--project-root", required=True)
     parser.add_argument("--apk-path", required=True)
     args = parser.parse_args()
@@ -672,6 +729,15 @@ def main() -> int:
         apk = project_path(root, args.apk_path, strict=args.mode not in ("invalidate", "preflight"))
         if args.mode not in ("invalidate", "preflight") and not apk.is_file():
             fail(f"APK is missing: {apk}")
+        if args.mode == "verify-apk":
+            version, version_code, _ = read_app_config(root)
+            before = sha256_file(apk)
+            verify_with_canonical_script(root, apk, version, version_code)
+            signature_evidence(root, apk)
+            if sha256_file(apk) != before:
+                fail("APK changed during inspection")
+            print("MOBILE_APK_VERIFIED=True")
+            return 0
         if args.mode == "invalidate":
             if qa_build:
                 reject_qa_release_marker(apk)

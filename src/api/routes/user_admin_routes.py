@@ -5,8 +5,11 @@ import logging
 import os
 from typing import TYPE_CHECKING
 
-from fastapi import Depends, FastAPI, File, HTTPException, Query, Request, UploadFile
-from fastapi.responses import JSONResponse
+from src.api.operations import Depends, Application, File, Query
+from starlette.datastructures import UploadFile
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import JSONResponse
 
 from .payloads import ChangePasswordPayload, CreateUserPayload, UpdateUserPayload
 
@@ -92,6 +95,14 @@ def _serialize_user(user: object) -> dict[str, object]:
     else:
         candidate = None
     data: dict[str, object] = dict(candidate) if isinstance(candidate, dict) else {}
+    if isinstance(data.get("settings"), dict):
+        private_settings = {
+            "companion_rooms",
+            # edition:personal begin crowdworks
+            "crowdworks_applicant_profile",
+            # edition:personal end crowdworks
+        }
+        data["settings"] = {k: v for k, v in data["settings"].items() if k not in private_settings}
     # Keep this boundary defensive even if a future serializer grows extra
     # fields.  Directory identifiers and credential material are never needed
     # by the admin UI and must not cross the API response boundary.
@@ -182,7 +193,7 @@ def _parse_csv_bool(value: object, *, default: bool | None = None) -> bool:
     raise ValueError("is_activeはtrue/falseで指定してください")
 
 
-def register_user_admin_routes(app: FastAPI, server: "WebChatServer") -> None:
+def register_user_admin_routes(app: Application, server: "WebChatServer") -> None:
     """管理者専用のユーザー管理ルートを登録する"""
 
     # ── User Management API Endpoints (Admin only) ────────────────────────
@@ -414,7 +425,7 @@ def register_user_admin_routes(app: FastAPI, server: "WebChatServer") -> None:
                 # Generate filename with date
                 filename = f"users_{dt.now().strftime('%Y%m%d')}.csv"
 
-                from fastapi.responses import Response
+                from starlette.responses import Response
 
                 return Response(
                     content=csv_content,
@@ -766,6 +777,17 @@ def register_user_admin_routes(app: FastAPI, server: "WebChatServer") -> None:
                 )
         if "user_settings" in update_data and update_data["user_settings"] is None:
             raise HTTPException(status_code=422, detail="user_settings must be an object")
+        if isinstance(update_data.get("user_settings"), dict):
+            from .conversation_people_routes import validate_appearance_patch
+            validate_appearance_patch(update_data["user_settings"])
+        # edition:personal begin crowdworks
+        if (isinstance(update_data.get("user_settings"), dict)
+                and "crowdworks_applicant_profile" in update_data["user_settings"]):
+            raise HTTPException(status_code=403, detail="Applicant profile is managed by its owner")
+        # edition:personal end crowdworks
+        if (isinstance(update_data.get("user_settings"), dict)
+                and "companion_rooms" in update_data["user_settings"]):
+            raise HTTPException(status_code=403, detail="Companion rooms are managed by their owner")
         if (
             isinstance(update_data.get("user_settings"), dict)
             and "account_lifecycle" in update_data["user_settings"]
@@ -835,6 +857,9 @@ def register_user_admin_routes(app: FastAPI, server: "WebChatServer") -> None:
                             "message": f"User '{user.username}' updated successfully",
                         }
                     )
+                if "display_name" in update_data or "username" in update_data or "user_settings" in update_data:
+                    from .conversation_people_routes import publish_person_change
+                    await publish_person_change(lambda: server._db_manager, getattr(getattr(server, 'manager', None), 'broadcast', None), uuid_obj)
                 return response
             finally:
                 await session.close()

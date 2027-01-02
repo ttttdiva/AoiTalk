@@ -12,13 +12,18 @@ import concurrent.futures
 import uuid
 import json
 import logging
+import time
 import io
+import math
 import mimetypes
 from collections.abc import Mapping, Sequence
-from typing import Optional, List, Dict, Any, Union, Generator
+from datetime import datetime, timezone
+from typing import Optional, List, Dict, Any, Union, Generator, NoReturn
 import google.generativeai as genai
 from google.generativeai import client as genai_client
 from google.generativeai.types import file_types
+from google.ai.generativelanguage import CountTokensRequest, FunctionCallingConfig, GenerateContentRequest
+from google.api_core.client_options import ClientOptions
 from google.api_core.exceptions import DeadlineExceeded
 from google.generativeai.types import (
     HarmCategory,
@@ -27,7 +32,16 @@ from google.generativeai.types import (
     Tool,
 )
 
+from .gemini_model_contract import (
+    GEMINI_4_TEXT_MODELS,
+    GEMINI_HELIUM_MODEL,
+    GEMINI_HYDROGEN_MODEL,
+    GEMINI_NEON_HIGH_EFFORT,
+    GEMINI_NEON_LEASE_OUTPUT_LIMIT,
+    GEMINI_NEON_MODEL,
+)
 from ..config import Config
+from ..persona_slot import current as persona
 from ..tools.registry import ToolRegistry, get_registry
 from ..tools.adapters import GeminiAdapter
 from ..memory.manager import ConversationMemoryManager
@@ -42,10 +56,12 @@ from ..services.project_context import (
     set_runtime_project_context,
 )
 from ..services.context_builder import ContextBuilder, ContextBundle
-from .manager_parts.context_building import strip_project_context_bundle
+from .manager_parts.context_building import current_datetime_context, strip_project_context_bundle
 from ..services.turn_context import (
     AOITALK_HELP_ISOLATED_SYSTEM_PROMPT,
+    plain_generation_requires_help_prompt,
     get_turn_context,
+    usage_ledger_suppressed,
 )
 from .prompts import build_unified_instructions
 from .runtime_tool_registry import (
@@ -73,8 +89,10 @@ from .agent_run_budget import (
     is_http_429_error,
 )
 from .agentic_completion import (
+    format_tool_execution_evidence,
     render_messages_for_review,
     run_agentic_completion_loop_sync,
+    tool_loop_completion_confirmed,
 )
 from .agent_runtime import (
     OpenAIToolCallRecord,
@@ -117,6 +135,397 @@ from ..utils.startup_console import safe_startup_reason
 
 
 logger = logging.getLogger(__name__)
+
+_GEMINI_THINKING_BUDGET = 2048
+_GEMINI_API_HOST = "generativelanguage.googleapis.com"
+# edition:personal begin free-team
+GEMINI_FREE_TEAM_WIRE_CONFIG = "runtime.gemini_free_team_wire"
+# edition:personal end free-team
+_GEMINI_SAMPLING_FIELDS = frozenset({"candidate_count", "temperature", "top_p", "top_k"})
+
+
+def _gemini_neon_high_level() -> int | None:
+    generation = GenerateContentRequest.pb().DESCRIPTOR.fields_by_name["generation_config"].message_type
+    thinking = generation.fields_by_name.get("thinking_config")
+    level = thinking.message_type.fields_by_name.get("thinking_level") if thinking else None
+    high = level.enum_type.values_by_name.get("HIGH") if level and level.enum_type else None
+    return high.number if high is not None else None
+
+
+def _gemini4_generation_kwargs(model: str, output_limit: int | None) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {"max_output_tokens": output_limit} if output_limit is not None else {}
+    if model in {GEMINI_NEON_MODEL, GEMINI_HYDROGEN_MODEL, GEMINI_HELIUM_MODEL}:
+        level = _gemini_neon_high_level()
+        if level is not None:
+            kwargs["thinking_config"] = {"thinking_level": level}
+        # The installed v1beta SDK cannot encode thinking_config. Neon
+        # selects its documented High level when that field is absent.
+    return kwargs
+
+
+# edition:personal begin free-team
+def _stop_free_team_gemini(reason: str) -> NoReturn:
+    from ..services.free_team_service import FreeTeamUnavailableError
+
+    raise FreeTeamUnavailableError(reason)
+# edition:personal end free-team
+
+
+# edition:personal begin free-team
+class GeminiFreeTeamWireGuard:
+    """Limit all SDK sends to the bytes, rounds and time booked by one lease."""
+
+    def __init__(self, lease: Any) -> None:
+        model = getattr(lease, "model", None)
+        proof = getattr(lease, "gemini_observation_id", None)
+        mode = getattr(lease, "billing_mode", None)
+        valid_until = getattr(lease, "gemini_valid_until", None)
+        self.input_limit = getattr(lease, "gemini_input_token_limit", None)
+        self.output_limit = getattr(lease, "max_output_tokens", None)
+        self.request_limit = getattr(lease, "gemini_request_limit", None)
+        from .gemini_free_models import BY_MODEL
+        self._dedicated_free = (
+            mode == "free_tier" and getattr(lease, "gemini_dedicated_free_key", False) is True
+            and getattr(lease, "credential_profile_id", None) == "gemini-free"
+            and isinstance(model, str) and model in BY_MODEL
+            and getattr(lease, "candidate_id", None) == BY_MODEL[model].candidate_id
+            and bool(getattr(lease, "api_key", None))
+        )
+        if (
+            not isinstance(model, str) or not (model.startswith("gemini-") or (mode == "free_tier" and model in BY_MODEL))
+            or (not self._dedicated_free and (not isinstance(proof, str) or not proof))
+            or mode not in {"free_tier", "promo_credit"}
+            or not isinstance(valid_until, datetime)
+            or any(type(limit) is not int or limit <= 0 for limit in (
+                1 if self._dedicated_free else self.input_limit, self.output_limit, self.request_limit
+            ))
+        ):
+            _stop_free_team_gemini("gemini_wire_lease_unverified")
+        if str(getattr(lease, "base_url", "") or "").rstrip("/") not in {
+            "", f"https://{_GEMINI_API_HOST}"
+        }:
+            _stop_free_team_gemini("gemini_wire_endpoint_unverified")
+        self._model = f"models/{model}"
+        self._gemini4 = model in GEMINI_4_TEXT_MODELS
+        self._neon = model == GEMINI_NEON_MODEL
+        if self._neon and (
+            mode != "promo_credit"
+            or getattr(lease, "effort", None) != GEMINI_NEON_HIGH_EFFORT
+            or self.output_limit > GEMINI_NEON_LEASE_OUTPUT_LIMIT
+        ):
+            _stop_free_team_gemini("gemini_wire_lease_unverified")
+        self.billed_output_limit = self.output_limit if self._neon else 2 * self.output_limit
+        # For Neon promo turns only, local function declarations may use
+        # the already-reserved multi-request envelope. A one-request lease
+        # remains text-only; every wire send is still checked and metered.
+        self.allow_functions = mode == "free_tier" or (self._neon and self.request_limit > 1)
+        self._valid_until = (
+            valid_until.replace(tzinfo=timezone.utc) if valid_until.tzinfo is None else valid_until
+        )
+        self._lock = threading.Lock()
+        self._closed = False
+        self._requests = 0
+
+    @property
+    def requests(self) -> int:
+        with self._lock:
+            return self._requests
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+
+    def _check_request(self, request: Any) -> tuple[int, int]:
+        if not isinstance(request, GenerateContentRequest):
+            _stop_free_team_gemini("gemini_wire_request_unverified")
+        wire = GenerateContentRequest.pb(request)
+        known = type(wire)()
+        known.CopyFrom(wire)
+        known.DiscardUnknownFields()
+        if known.ByteSize() != wire.ByteSize():
+            # Legacy SDKs preserve newer Part fields as opaque protobuf data.
+            # Accept only the documented thought flag and signature in model
+            # turns. Never permit unknown fields on tools or request config.
+            from google.protobuf.unknown_fields import UnknownFieldSet
+            checked = type(wire)()
+            checked.CopyFrom(wire)
+            if self.allow_functions:
+                for content in checked.contents:
+                    if content.role != "model":
+                        continue
+                    for part in content.parts:
+                        try:
+                            unknown = list(UnknownFieldSet(part))
+                        except (NotImplementedError, TypeError, ValueError):
+                            _stop_free_team_gemini("gemini_wire_request_unverified")
+                        if not unknown:
+                            continue
+                        if (len({f.field_number for f in unknown}) != len(unknown)
+                                or any(not (
+                                    (f.field_number == 11 and f.wire_type == 0 and f.data in (0, 1))
+                                    or (f.field_number == 13 and f.wire_type == 2 and isinstance(f.data, bytes))
+                                ) for f in unknown)):
+                            _stop_free_team_gemini("gemini_wire_request_unverified")
+                        # DiscardUnknownFields also recurses. Reject any unknown
+                        # nested function data before stripping the Part metadata.
+                        for field, value in part.ListFields():
+                            if field.message_type is not None:
+                                nested = type(value)()
+                                nested.CopyFrom(value)
+                                nested.DiscardUnknownFields()
+                                if nested.ByteSize() != value.ByteSize():
+                                    _stop_free_team_gemini("gemini_wire_request_unverified")
+                        part.DiscardUnknownFields()
+            if checked.SerializeToString(deterministic=True) != known.SerializeToString(deterministic=True):
+                _stop_free_team_gemini("gemini_wire_request_unverified")
+        if wire.model != self._model:
+            _stop_free_team_gemini("gemini_wire_model_mismatch")
+        if wire.cached_content:
+            _stop_free_team_gemini("gemini_wire_cache_unmetered")
+        if {field.name for field, _ in wire.ListFields()} - {
+            "model", "system_instruction", "contents", "tools", "tool_config",
+            "safety_settings", "generation_config",
+        }:
+            _stop_free_team_gemini("gemini_wire_request_unverified")
+        generation = wire.generation_config
+        if not 0 < generation.max_output_tokens <= self.output_limit:
+            _stop_free_team_gemini("gemini_wire_output_unbounded")
+        generation_fields = {field.name for field, _ in generation.ListFields()}
+        allowed_fields = {
+            "max_output_tokens",
+            "stop_sequences", "response_mime_type", "response_schema",
+        }
+        if not self._gemini4:
+            if generation.candidate_count != 1:
+                _stop_free_team_gemini("gemini_wire_output_unbounded")
+            allowed_fields.update(_GEMINI_SAMPLING_FIELDS)
+        elif self._neon:
+            level = _gemini_neon_high_level()
+            if level is not None:
+                allowed_fields.add("thinking_config")
+                if (
+                    not generation.HasField("thinking_config")
+                    or {field.name for field, _ in generation.thinking_config.ListFields()} != {"thinking_level"}
+                    or generation.thinking_config.thinking_level != level
+                ):
+                    _stop_free_team_gemini("gemini_wire_generation_unmetered")
+        if generation_fields - allowed_fields or generation.response_mime_type not in {"", "text/plain", "application/json"}:
+            _stop_free_team_gemini("gemini_wire_generation_unmetered")
+        disabled_tools = wire.tool_config.function_calling_config.mode == FunctionCallingConfig.Mode.NONE
+        if (
+            wire.tools or (wire.HasField("tool_config") and not disabled_tools)
+        ) and not self.allow_functions:
+            _stop_free_team_gemini("gemini_wire_billable_tool")
+        if any({field.name for field, _ in tool.ListFields()} != {"function_declarations"} for tool in wire.tools):
+            _stop_free_team_gemini("gemini_wire_billable_tool")
+        if wire.HasField("tool_config") and {field.name for field, _ in wire.tool_config.ListFields()} - {
+            "function_calling_config",
+        }:
+            _stop_free_team_gemini("gemini_wire_billable_tool")
+        # Protobuf includes all prompt text, system instruction and declarations.
+        # Count bytes plus framing for every message/part to bound text tokens.
+        part_fields = {"text", "function_call", "function_response"} if self.allow_functions else {"text"}
+        if self._dedicated_free:
+            part_fields |= {"inline_data"}  # This key bills nothing, so an image needs no token bound.
+        contents = [wire.system_instruction, *wire.contents]
+        for content in contents:
+            allowed_parts = part_fields | ({"thought", "thought_signature"}
+                                          if self.allow_functions and content.role == "model" else set())
+            if {field.name for field, _ in content.ListFields()} - {"role", "parts"}:
+                _stop_free_team_gemini("gemini_wire_media_unmetered")
+            if any({field.name for field, _ in part.ListFields()} - allowed_parts for part in content.parts):
+                _stop_free_team_gemini("gemini_wire_media_unmetered")
+        framing = 64 * (1 + len(contents) + sum(len(content.parts) for content in contents))
+        bound = wire.ByteSize() + framing
+        # countTokens covers contents/system instructions/local declarations,
+        # but response schemas and generation config may not be counted.
+        uncounted = framing + generation.ByteSize()
+        return bound, uncounted
+
+    def count_request(self, request: Any) -> Any | None:
+        if self._dedicated_free:
+            return None  # admit() validates the actual request once.
+        bound, _ = self._check_request(request)
+        if bound <= self.input_limit:
+            return None
+        with self._lock:
+            if self._closed or datetime.now(timezone.utc) >= self._valid_until:
+                _stop_free_team_gemini("gemini_wire_lease_expired")
+            if self._requests >= self.request_limit:
+                _stop_free_team_gemini("gemini_wire_request_limit")
+        # Count only prompt-bearing fields. Generation-only extensions (notably
+        # thinking settings) may be rejected by countTokens. Their full byte
+        # cost remains in the uncounted allowance checked by admit().
+        prompt = GenerateContentRequest(request)
+        GenerateContentRequest.pb(prompt).ClearField("generation_config")
+        return CountTokensRequest(model=self._model, generate_content_request=prompt)
+
+    def admit(self, request: Any, timeout: float | None, *, provider_count: int | None = None) -> float:
+        bound, uncounted = self._check_request(request)
+        if type(provider_count) is int and provider_count > 0:
+            bound = min(bound, provider_count + uncounted + max(256, (provider_count * 3 + 99) // 100))
+        if not self._dedicated_free and bound > self.input_limit:
+            _stop_free_team_gemini("gemini_wire_input_unbounded")
+        if timeout is not None and (
+            type(timeout) not in {float, int} or not math.isfinite(timeout) or timeout <= 0
+        ):
+            _stop_free_team_gemini("gemini_wire_timeout_invalid")
+        with self._lock:
+            remaining = (self._valid_until - datetime.now(timezone.utc)).total_seconds()
+            if self._closed or remaining <= 0:
+                _stop_free_team_gemini("gemini_wire_lease_expired")
+            if self._requests >= self.request_limit:
+                _stop_free_team_gemini("gemini_wire_request_limit")
+            self._requests += 1
+            return min(remaining, timeout) if timeout is not None else remaining
+# edition:personal end free-team
+
+
+# edition:personal begin free-team
+class _GeminiFreeTeamTransport:
+    """Pass only checked GenerateContent requests to Google's SDK transport."""
+
+    def __init__(self, client: Any, guard: GeminiFreeTeamWireGuard, *, async_transport: bool = False) -> None:
+        self._client = client
+        self._guard = guard
+        self._async_transport = async_transport
+
+    def _count(self, request: Any, timeout: float | None):
+        count_request = self._guard.count_request(request)
+        counter = getattr(self._client, "count_tokens", None)
+        if count_request is None or not callable(counter):
+            return None
+        return counter(count_request, timeout=min(timeout or 15, 15), retry=None)
+
+    def _send(self, method: str, request: Any, timeout: float | None):
+        if self._async_transport:
+            return self._send_async(method, request, timeout)
+        try:
+            counted = self._count(request, timeout)
+        except Exception:
+            counted = None
+        deadline = self._guard.admit(request, timeout, provider_count=getattr(counted, "total_tokens", None))
+        return getattr(self._client, method)(request, timeout=deadline, retry=None)
+
+    async def _send_async(self, method: str, request: Any, timeout: float | None):
+        try:
+            counted = self._count(request, timeout)
+            if inspect.isawaitable(counted):
+                counted = await asyncio.wait_for(counted, timeout=min(timeout or 15, 15))
+        except Exception:
+            counted = None
+        deadline = self._guard.admit(request, timeout, provider_count=getattr(counted, "total_tokens", None))
+        return await getattr(self._client, method)(request, timeout=deadline, retry=None)
+
+    def generate_content(self, request: Any, *, timeout: float | None = None, retry: Any = None):
+        return self._send("generate_content", request, timeout)
+
+    def stream_generate_content(self, request: Any, *, timeout: float | None = None, retry: Any = None):
+        return self._send("stream_generate_content", request, timeout)
+
+    def count_tokens(self, *args: Any, **kwargs: Any):
+        return self._client.count_tokens(*args, **kwargs)
+# edition:personal end free-team
+
+
+def _gemini_hit_output_limit(candidate: Any) -> bool:
+    """True when the provider stopped this candidate at ``max_output_tokens``."""
+    reason = getattr(candidate, "finish_reason", None)
+    name = getattr(reason, "name", None)
+    if isinstance(name, str):
+        return name == "MAX_TOKENS"
+    if isinstance(reason, str):
+        return reason.rsplit(".", 1)[-1] == "MAX_TOKENS"
+    # google.generativeai FinishReason.MAX_TOKENS == 2
+    return isinstance(reason, int) and not isinstance(reason, bool) and reason == 2
+
+
+def _require_complete_gemini_plain(response: Any, *, request_type: str) -> None:
+    """Do not promote an explicitly truncated Gemini answer to an artifact."""
+    candidates = getattr(response, "candidates", None) or []
+    if candidates and _gemini_hit_output_limit(candidates[0]):
+        raise _gemini_incomplete(response, request_type=request_type, reason="max_output_tokens")
+
+
+
+def _gemini_response_diagnostic(response: Any) -> dict[str, Any]:
+    """Only provider enums, part types and numeric usage; never prompt/response bodies."""
+    import re
+
+    def enum(value: Any) -> str | int | None:
+        name = getattr(value, "name", value)
+        if isinstance(name, str) and re.fullmatch(r"[A-Z][A-Z_0-9]{0,63}", name):
+            return name
+        return int(name) if isinstance(name, int) and not isinstance(name, bool) else None
+
+    candidates = getattr(response, "candidates", None) or []
+    candidate = candidates[0] if candidates else None
+    feedback = getattr(response, "prompt_feedback", None)
+    parts = getattr(getattr(candidate, "content", None), "parts", None) or []
+    names = []
+    for part in parts:
+        name = getattr(getattr(part, "function_call", None), "name", None)
+        if isinstance(name, str) and re.fullmatch(r"[A-Za-z_][A-Za-z_0-9.:-]{0,63}", name):
+            names.append(name)
+    usage = getattr(response, "usage_metadata", None)
+    return {
+        "candidate_count": len(candidates),
+        "finish_reason": enum(getattr(candidate, "finish_reason", None)),
+        "block_reason": enum(getattr(feedback, "block_reason", None)),
+        "part_count": len(parts),
+        "text_part_count": sum(bool(getattr(p, "text", "")) for p in parts),
+        "function_call_names": names[:32],
+        "usage": {key: value for key in (
+            "prompt_token_count", "candidates_token_count", "thoughts_token_count",
+            "cached_content_token_count", "total_token_count",
+        ) if type(value := getattr(usage, key, None)) is int and value >= 0},
+    }
+
+
+def _gemini_incomplete(response: Any, *, request_type: str, reason: str):
+    from .generation_error import ModelOutputIncompleteError
+
+    error = ModelOutputIncompleteError(
+        reason, transport="gemini.generate_content", request_type=request_type
+    )
+    error.gemini_diagnostic = _gemini_response_diagnostic(response)
+    return error
+
+
+def _gemini_plain_response_text(response: Any, *, request_type: str) -> str:
+    from .generation_error import ModelOutputIncompleteError, require_complete_model_output
+
+    try:
+        text = str(getattr(response, "text", "") or "")
+    except ValueError:
+        # A provider can return a function part even in a text-only request.
+        # Do not execute that unsolicited function, or treat it as a permanent
+        # application error. Preserve the diagnostic for route fallback.
+        candidates = getattr(response, "candidates", None) or []
+        content = getattr(candidates[0], "content", None) if candidates else None
+        parts = getattr(content, "parts", None) or []
+        if parts and not any(getattr(getattr(p, "function_call", None), "name", None) for p in parts):
+            raise
+        raise _gemini_incomplete(response, request_type=request_type, reason=(
+            "unexpected_tool_call" if parts else "empty_output"
+        )) from None
+    try:
+        return require_complete_model_output(
+            response, text, transport="gemini.generate_content", request_type=request_type
+        )
+    except ModelOutputIncompleteError as exc:
+        exc.gemini_diagnostic = _gemini_response_diagnostic(response)
+        raise
+
+
+def _gemini_plain_run_budget(client: Any):
+    """Job Attempts have their own budget and guarded provider reservations."""
+    from ..services.turn_context import get_turn_context
+
+    turn = get_turn_context()
+    if getattr(turn, "job_id", None) and getattr(turn, "attempt_id", None):
+        return None
+    return get_agent_run_budget(client, config=getattr(client, "config", None))
 
 
 def _gemini_part_is_thought(part: Any) -> bool:
@@ -376,6 +785,11 @@ class GeminiLLMClient:
         from ..memory.history import HistoryManager
 
         self.config = config
+        # edition:personal begin free-team
+        self._wire_guard = config.get(GEMINI_FREE_TEAM_WIRE_CONFIG) if config else None
+        if not isinstance(self._wire_guard, GeminiFreeTeamWireGuard):
+            _stop_free_team_gemini("gemini_wire_lease_unverified")
+        # edition:personal end free-team
         self._lightweight_ephemeral_client = bool(
             config
             and config.get(
@@ -464,8 +878,7 @@ class GeminiLLMClient:
 
 
         # SDK 0.8.x models otherwise lazily use a process-global client.
-        self._gemini_sdk_clients = genai_client._ClientManager()
-        self._gemini_sdk_clients.configure(api_key=api_key)
+        self._gemini_sdk_clients = self._new_gemini_client_manager(api_key)
         self._gemini_async_client = _GeminiAsyncClientByLoop(self._gemini_sdk_clients)
 
         # Initialize system prompt based on character
@@ -502,12 +915,19 @@ class GeminiLLMClient:
         )
 
         # Initialize model with safety settings and tools
-        self._safety_settings = {
-            HarmCategory.HARM_CATEGORY_HATE_SPEECH: HarmBlockThreshold.BLOCK_NONE,
-            HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT: HarmBlockThreshold.BLOCK_NONE,
-            HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT: HarmBlockThreshold.BLOCK_NONE,
-            HarmCategory.HARM_CATEGORY_HARASSMENT: HarmBlockThreshold.BLOCK_NONE,
-        }
+        # 会社版は安全設定を指定せず、提供元の既定に任せる。
+        self._safety_settings = {}
+        # edition:personal begin personal
+        from ..features import Features
+
+        if not Features.is_enterprise():
+            self._safety_settings = {
+                HarmCategory.HARM_CATEGORY_HATE_SPEECH: HarmBlockThreshold.BLOCK_NONE,
+                HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT: HarmBlockThreshold.BLOCK_NONE,
+                HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT: HarmBlockThreshold.BLOCK_NONE,
+                HarmCategory.HARM_CATEGORY_HARASSMENT: HarmBlockThreshold.BLOCK_NONE,
+            }
+        # edition:personal end personal
 
         self.model = self._new_gemini_model(
             model_name=model, safety_settings=self._safety_settings, tools=self.tools
@@ -518,6 +938,7 @@ class GeminiLLMClient:
             model,
         )
 
+        # edition:personal begin media
         # Initialize Spotify
         if self.config and not self._lightweight_ephemeral_client:
             from ..tools import init_spotify_manager
@@ -531,6 +952,7 @@ class GeminiLLMClient:
                 logger.info(
                     "Spotify integration skipped for Gemini (configuration incomplete)",
                 )
+        # edition:personal end media
 
         logger.info(
             "Gemini client initialized: character=%s model=%s tools=%s",
@@ -539,6 +961,14 @@ class GeminiLLMClient:
             len(self._tool_registry),
         )
 
+    def _new_gemini_client_manager(self, api_key: str):
+        clients = genai_client._ClientManager()
+        if getattr(self, "_wire_guard", None) is not None:
+            clients.configure(api_key=api_key, client_options=ClientOptions(api_endpoint=_GEMINI_API_HOST))
+        else:
+            clients.configure(api_key=api_key)
+        return clients
+
     def _gemini_clients(self):
         clients = getattr(self, "_gemini_sdk_clients", None)
         if clients is None:
@@ -546,8 +976,7 @@ class GeminiLLMClient:
             api_key = config.get("gemini_api_key") if config is not None else None
             if not api_key:
                 raise RuntimeError("Gemini client has no instance credential")
-            clients = genai_client._ClientManager()
-            clients.configure(api_key=api_key)
+            clients = self._new_gemini_client_manager(api_key)
             self._gemini_async_client = _GeminiAsyncClientByLoop(clients)
             self._gemini_sdk_clients = clients
         elif getattr(self, "_gemini_async_client", None) is None:
@@ -559,8 +988,16 @@ class GeminiLLMClient:
         model = genai.GenerativeModel(*args, **kwargs)
         # google-generativeai 0.8.6 has no public model client injection API.
         # Both hooks must be set before the SDK's lazy global lookup occurs.
-        model._client = clients.get_default_client("generative")
-        model._async_client = self._gemini_async_client
+        sync_client = clients.get_default_client("generative")
+        async_client = self._gemini_async_client
+        model._client = sync_client
+        model._async_client = async_client
+        # edition:personal begin free-team
+        guard = getattr(self, "_wire_guard", None)
+        if guard:
+            model._client = _GeminiFreeTeamTransport(sync_client, guard)
+            model._async_client = _GeminiFreeTeamTransport(async_client, guard, async_transport=True)
+        # edition:personal end free-team
         return model
 
     def _gemini_request_timeout_seconds(self) -> int:
@@ -693,6 +1130,14 @@ class GeminiLLMClient:
         except AgentRunBudgetStop:
             raise
         except Exception as error:
+            if request_started:
+                # Terminal records keep only the error class (e.g.
+                # InvalidArgument); the provider message naming the rejected
+                # field is otherwise lost. File log only, bounded.
+                logger.warning(
+                    "Gemini plain-text request failed model=%s error=%s",
+                    self.model_name, str(error)[:500], extra=FILE_ONLY_LOG_EXTRA,
+                )
             if request_started and run_budget is not None:
                 if is_http_429_error(error):
                     run_budget.record_provider_response({"total_tokens": 0})
@@ -742,6 +1187,19 @@ class GeminiLLMClient:
             )
             return []
 
+    def _get_current_scene_state(self) -> Optional[dict]:
+        """現在のセッションのシーン状態（衣装・状態タグ等）を取得する。"""
+        session_id = getattr(self, "current_session_id", None)
+        if not session_id:
+            return None
+        try:
+            safe_op = getattr(self, "_safe_memory_operation", None)
+            if callable(safe_op):
+                return safe_op(persona().load_scene_state, session_id, timeout=5)
+        except Exception as e:
+            logger.debug(f"シーン状態の取得をスキップ: {e}")
+        return None
+
     def _build_system_prompt(self) -> str:
         """Build system prompt based on character configuration"""
         suppress_automatic_context = bool(
@@ -752,6 +1210,7 @@ class GeminiLLMClient:
         return build_unified_instructions(
             character_name=self.character_name,
             config=self.config,
+            scene_state=self._get_current_scene_state(),
             custom_instructions=(
                 None
                 if suppress_automatic_context
@@ -1049,6 +1508,8 @@ class GeminiLLMClient:
             if isinstance(value, int) and not isinstance(value, bool):
                 metrics[key] = int(metrics.get(key, 0) or 0) + max(0, value)
         metrics["requests"] = int(metrics.get("requests", 0) or 0) + 1
+        # Gemini reports thoughts separately from candidate output tokens.
+        metrics["output_includes_reasoning"] = False
         for key in ("cache_provider", "metrics_source"):
             value = payload.get(key)
             if value is not None:
@@ -1062,6 +1523,7 @@ class GeminiLLMClient:
         model_name: Optional[str] = None,
         request_type: str = "chat",
         is_streaming: bool = False,
+        latency_ms: int = 0,
     ) -> None:
         """Gemini レスポンスの usage を永続化する（失敗しても本処理は落とさない）。"""
         try:
@@ -1070,10 +1532,27 @@ class GeminiLLMClient:
                 return
             if self._mark_usage_recorded(response):
                 return
+            from .call_observation import observe_terminal, response_model_sink
+
+            if response_model_sink.get() is not None:
+                raw_usage = response.get("usage_metadata") if isinstance(response, dict) else getattr(response, "usage_metadata", None)
+                if not isinstance(raw_usage, dict):
+                    proto = getattr(raw_usage, "_pb", None)
+                    raw_usage = {field.name: value for field, value in proto.ListFields()} if proto is not None else {}
+                metrics = {
+                    key: payload[key] for key, source in (
+                        ("input_tokens", "prompt_token_count"), ("output_tokens", "candidates_token_count"),
+                        ("total_tokens", "total_token_count"),
+                        ("reasoning_tokens", "thoughts_token_count"), ("cache_read_tokens", "cached_content_token_count"),
+                    ) if source in raw_usage and key in payload
+                }
+                metrics["output_includes_reasoning"] = False
+                observe_terminal(finish_reason=None, usage=metrics, model=payload.get("resolved_model"))
             self._accumulate_gemini_usage(payload)
-            if bool(getattr(get_turn_context(), "suppress_automatic_context", False)):
+            if usage_ledger_suppressed():
                 # Help must not create ordinary TokenUsage rows, but Free Team
                 # still needs measured provider usage to settle count meters.
+                # Job turns also suppress automatic context and are recorded.
                 return
             config = getattr(self, "config", None)
             scope = config.get("gemini.billing_scope_id") if config else None
@@ -1093,6 +1572,7 @@ class GeminiLLMClient:
                 model=str(model_name or self.model_name),
                 usage=payload,
                 request_type=request_type,
+                latency_ms=max(0, int(latency_ms or 0)),
                 is_streaming=bool(is_streaming),
             )
         except Exception as exc:  # noqa: BLE001
@@ -1248,6 +1728,10 @@ class GeminiLLMClient:
         Returns:
             Transcribed text or None on error
         """
+        # edition:personal begin free-team
+        if getattr(self, "_wire_guard", None) is not None:
+            _stop_free_team_gemini("gemini_wire_media_unmetered")
+        # edition:personal end free-team
         try:
             from pathlib import Path
             from ..services.turn_context import get_turn_context
@@ -1466,11 +1950,11 @@ class GeminiLLMClient:
                 self.clear_history()
                 self.system_prompt = self._build_system_prompt()
                 print(
-                    f"[GeminiLLMClient] キャラクター更新: {self.character_name} (会話履歴クリア済み)"
+                    f"[GeminiLLMClient] 担当の更新: {self.character_name} (会話履歴クリア済み)"
                 )
             else:
                 print(
-                    f"[GeminiLLMClient] キャラクター設定が見つかりません: {yaml_filename}"
+                    f"[GeminiLLMClient] 担当の設定が見つかりません: {yaml_filename}"
                 )
         else:
             print(f"[GeminiLLMClient] 設定オブジェクトがありません")
@@ -1769,7 +2253,7 @@ class GeminiLLMClient:
                 error="unknown tool",
             )
 
-        return RegistryToolRouter(
+        result = RegistryToolRouter(
             registry,
             log_prefix="GeminiLLMClient",
             config=self.config,
@@ -1782,6 +2266,133 @@ class GeminiLLMClient:
                 call_id=call_id,
             )
         )
+        if not is_review_generation(self):
+            if not hasattr(self, "_agentic_turn_tool_results"):
+                self._agentic_turn_tool_results = []
+            self._agentic_turn_tool_results.append(
+                OpenAIToolCallRecord(
+                    tool=result.call.tool,
+                    arguments=dict(result.call.arguments),
+                    result=str(result.model_output),
+                    success=result.success,
+                    executed=result.executed,
+                    synthetic=result.synthetic,
+                )
+            )
+        return result
+
+    _DUPLICATE_TOOL_CALL_NOTICE = (
+        "システム通知: このツールは既に実行済みで、結果は取得されています。"
+        "これ以上同じ検索を行わず、直前のステップで得られた検索結果「のみ」を使用して、"
+        "ユーザーの質問に回答してください。"
+    )
+    # A failed call may be retried once (a timeout can be transient); after
+    # that the model is told the truth instead of "already executed".
+    _FAILED_TOOL_CALL_RETRY_LIMIT = 2
+    _REPEATED_FAILURE_TOOL_CALL_NOTICE = (
+        "システム通知: このツール呼び出しは同じ引数で繰り返し失敗したため、実行しませんでした。"
+        "引数を変えるか別の手段を使い、できない場合は取得できなかったことをユーザーに伝えてください。"
+    )
+
+    def _execute_gemini_function_call(
+        self,
+        func_call: Any,
+        *,
+        event_emitter: Any,
+        run_budget: Any,
+    ) -> tuple[str, str, UnifiedToolResult | None]:
+        """Execute one ordinary Gemini function call for the work loop.
+
+        The initial tool loop and agentic continuations share this path so a
+        tool proposed in either place gets the same privacy restoration,
+        duplicate suppression, ``tool_start``/``tool_end`` events (which the
+        AgentRun recorder turns into run events and ``agent_run_tool_calls``)
+        and run-budget outcome.  Returns ``(name, model_output, result)``;
+        ``result`` is ``None`` when a duplicate call was not executed.
+        """
+
+        function_name = func_call.name
+        try:
+            arguments = _plain_json_object(getattr(func_call, "args", None) or {})
+        except (TypeError, ValueError) as exc:
+            # Ordinary Gemini calls cannot safely execute provider objects;
+            # fail this round without stringifying nested proto values.
+            raise ValueError(
+                f"invalid Gemini function arguments for {function_name}: {exc}"
+            ) from exc
+        arguments = self._privacy_gateway.restore_tool_arguments(
+            arguments,
+            tool_name=function_name,
+        )
+        call_signature = (
+            function_name,
+            json.dumps(
+                arguments,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            ),
+        )
+        if not hasattr(self, "_recent_tool_calls"):
+            self._recent_tool_calls = []
+        if call_signature in self._recent_tool_calls:
+            print(
+                f"[GeminiLLMClient] 重複ツール呼び出しを検出: {function_name} - スキップしてLLMに指示を送ります"
+            )
+            return function_name, self._DUPLICATE_TOOL_CALL_NOTICE, None
+        failed_calls = self.__dict__.setdefault("_failed_tool_calls", {})
+        if failed_calls.get(call_signature, 0) >= self._FAILED_TOOL_CALL_RETRY_LIMIT:
+            return function_name, self._REPEATED_FAILURE_TOOL_CALL_NOTICE, None
+
+        operation_id = str(uuid.uuid4())
+        emit_tool_start(
+            event_emitter,
+            tool=function_name,
+            arguments=arguments,
+            operation_id=operation_id,
+        )
+        try:
+            unified_result = self._execute_tool_result(
+                function_name,
+                arguments,
+                call_id=operation_id,
+            )
+            result = str(unified_result.model_output)
+        except Exception as tool_error:
+            failed_calls[call_signature] = failed_calls.get(call_signature, 0) + 1
+            emit_tool_end(
+                event_emitter,
+                tool=function_name,
+                arguments=arguments,
+                output="",
+                error=str(tool_error),
+                operation_id=operation_id,
+            )
+            raise
+        if unified_result.success:
+            self._recent_tool_calls.append(call_signature)
+        else:
+            failed_calls[call_signature] = failed_calls.get(call_signature, 0) + 1
+        if run_budget is not None:
+            run_budget.record_tool_outcome(
+                function_name,
+                bool(unified_result.success),
+                result=unified_result,
+            )
+        emit_tool_end(
+            event_emitter,
+            tool=function_name,
+            arguments=arguments,
+            output=result,
+            error=unified_result.error if not unified_result.success else "",
+            operation_id=operation_id,
+        )
+        protected_result = self._privacy_gateway.protect_sync(
+            result,
+            provider="gemini",
+            source_kind="tool_result",
+        )
+        return function_name, str(protected_result.payload), unified_result
 
     def _execute_tool(self, function_name: str, arguments: Dict[str, Any]) -> str:
         """Execute a tool function and return its result"""
@@ -1875,6 +2486,8 @@ class GeminiLLMClient:
 
         stable_context: list[tuple[str, str]] = []
         dynamic_context: list[tuple[str, str]] = []
+        if not suppress_automatic_context and not isolated_override:
+            dynamic_context.append(("Current date and time", current_datetime_context()))
         if stable_block:
             stable_context.append(("Stable Project Context", stable_block))
             enhanced_system_prompt = (
@@ -2034,39 +2647,141 @@ class GeminiLLMClient:
         user_input: str,
         is_streaming: bool = False,
     ) -> str:
+        """Run the completion verifier as one tool-free request.
+
+        The verifier only judges the latest answer from the prompt (which
+        carries the confirmed tool evidence).  Like the native runtime's
+        ``CompletionVerifier`` agent it gets no tool declarations: sending
+        the full work tool set made every review as large as a work request
+        and let the verifier run unrecorded tools.
+        """
+
         suppress_automatic_context = bool(
             getattr(get_turn_context(), "suppress_automatic_context", False)
         )
         if suppress_automatic_context:
             raise RuntimeError("Gemini review loop is disabled for isolated Help turns")
+        review_model = self._model_for_effective_tools([], force_isolated=True)
+        chat = review_model.start_chat(history=[])
+        self._capture_context_request(
+            history=[],
+            latest_message=prompt,
+            tools=[],
+            response_tokens=getattr(generation_config, "max_output_tokens", None),
+            request_kind="agentic_review",
+        )
+        response = self._send_message_with_deadline(
+            chat,
+            prompt,
+            generation_config=generation_config,
+        )
+        self._reconcile_context_usage(response)
+        self._record_gemini_usage(
+            response,
+            request_type="review",
+            is_streaming=bool(is_streaming),
+        )
+        run_budget = get_agent_run_budget(self, config=getattr(self, "config", None))
+        if run_budget is not None and run_budget.failure is not None:
+            failure = budget_failure_generation_failure(run_budget.failure)
+            self._last_generation_failure = failure
+            return failure.user_message if failure else ""
+        candidates = getattr(response, "candidates", []) or []
+        if not candidates:
+            return ""
+        content = getattr(candidates[0], "content", None)
+        parts = getattr(content, "parts", []) if content else []
+        return "".join(
+            part.text
+            for part in parts or []
+            if getattr(part, "text", None) and not _gemini_part_is_thought(part)
+        )
+
+    def _run_agentic_continuation_once(
+        self,
+        prompt: str,
+        *,
+        generation_config: Any,
+        user_input: str,
+        is_streaming: bool = False,
+        event_emitter: Any = None,
+        outcome: dict[str, Any] | None = None,
+    ) -> str:
+        """Run one continuation requested by the verifier.
+
+        Continuations are additional work, so their tool calls go through
+        ``_execute_gemini_function_call`` exactly like the initial tool loop:
+        the same events, AgentRun tool records, duplicate suppression and run
+        budget.  ``outcome['stopped_reason']`` is ``"final"`` only when the
+        model returned a normal final answer.
+        """
+
+        suppress_automatic_context = bool(
+            getattr(get_turn_context(), "suppress_automatic_context", False)
+        )
+        if suppress_automatic_context:
+            raise RuntimeError("Gemini review loop is disabled for isolated Help turns")
+        if outcome is not None:
+            outcome["stopped_reason"] = ""
         effective_tools = self._get_effective_gemini_tools()
-        review_model = self._model_for_effective_tools(
+        continuation_model = self._model_for_effective_tools(
             effective_tools,
             force_isolated=is_review_generation(self),
         )
-        chat = review_model.start_chat(history=[])
+        chat = continuation_model.start_chat(history=[])
         latest_message: Any = prompt
         tool_calls: list[OpenAIToolCallRecord] = []
+        tool_count = sum(
+            len(getattr(tool, "function_declarations", None) or [])
+            for tool in effective_tools
+        )
 
-        for _ in range(5):
+        for round_index in range(5):
             self._capture_context_request(
                 history=list(getattr(chat, "history", None) or []),
                 latest_message=latest_message,
                 tools=effective_tools,
                 response_tokens=getattr(generation_config, "max_output_tokens", None),
-                request_kind="agentic_review",
+                request_kind=(
+                    "agentic_continuation" if round_index == 0 else "tool_follow_up"
+                ),
             )
-            response = self._send_message_with_deadline(
-                chat,
-                latest_message,
-                generation_config=generation_config,
-            )
+            timing_started = time.monotonic()
+            timing_data = {
+                "stage": "generation",
+                "model": self.model_name,
+                "round": round_index,
+                "request_id": uuid.uuid4().hex,
+                "tool_count": tool_count,
+            }
+            if event_emitter is not None:
+                event_emitter("llm_timing", {**timing_data, "phase": "start"})
+            try:
+                response = self._send_message_with_deadline(
+                    chat,
+                    latest_message,
+                    generation_config=generation_config,
+                )
+            except GenerationInterrupted:
+                raise
+            except Exception as exc:
+                if event_emitter is not None:
+                    event_emitter("llm_timing", {
+                        **timing_data, "phase": "error", "error_code": type(exc).__name__,
+                        "elapsed_ms": max(0, round((time.monotonic() - timing_started) * 1000)),
+                    })
+                raise
             self._reconcile_context_usage(response)
             self._record_gemini_usage(
                 response,
-                request_type="review",
+                request_type="chat" if round_index == 0 else "tool",
                 is_streaming=bool(is_streaming),
             )
+            if event_emitter is not None:
+                event_emitter("llm_timing", {
+                    **timing_data, "phase": "end",
+                    "elapsed_ms": max(0, round((time.monotonic() - timing_started) * 1000)),
+                })
             candidates = getattr(response, "candidates", []) or []
             if not candidates:
                 return ""
@@ -2077,13 +2792,11 @@ class GeminiLLMClient:
             for part in parts:
                 if hasattr(part, "function_call") and part.function_call:
                     function_calls.append(part.function_call)
-                elif (
-                    hasattr(part, "text")
-                    and part.text
-                    and not _gemini_part_is_thought(part)
-                ):
-                    # thought part はレビュー本文へ混ぜない。
-                    text_parts.append(part.text)
+                elif getattr(part, "text", None):
+                    if _gemini_part_is_thought(part):
+                        emit_thinking(event_emitter, part.text, round_index=round_index)
+                    else:
+                        text_parts.append(part.text)
 
             run_budget = get_agent_run_budget(
                 self,
@@ -2096,12 +2809,18 @@ class GeminiLLMClient:
                 self._last_generation_failure = failure
                 return failure.user_message if failure else ""
 
-            if text_parts:
+            if not function_calls:
+                if not text_parts:
+                    return ""
+                if outcome is not None:
+                    outcome["stopped_reason"] = "final"
                 return guard_tool_execution_claims("".join(text_parts), tool_calls)
 
-            if not function_calls:
-                return ""
-
+            emit_assistant_text(
+                event_emitter,
+                "".join(text_parts),
+                round_index=round_index,
+            )
             function_response_parts = []
             for function_call_index, func_call in enumerate(function_calls):
                 budget_failure = self._record_gemini_tool_intake(
@@ -2111,28 +2830,20 @@ class GeminiLLMClient:
                 )
                 if budget_failure is not None:
                     return budget_failure.user_message
-                function_name = func_call.name
-                arguments = _plain_json_object(
-                    getattr(func_call, "args", None) or {},
-                    path=f"review.{function_name}",
+                function_name, result, executed = self._execute_gemini_function_call(
+                    func_call,
+                    event_emitter=event_emitter,
+                    run_budget=run_budget,
                 )
-                review_tool_result = self._execute_tool_result(
-                    function_name,
-                    arguments,
-                )
-                result = str(review_tool_result.model_output)
-                if run_budget is not None:
-                    run_budget.record_tool_outcome(
-                        function_name, bool(review_tool_result.success)
+                if executed is not None:
+                    tool_calls.append(
+                        OpenAIToolCallRecord(
+                            tool=function_name,
+                            arguments=dict(executed.call.arguments),
+                            result=result,
+                            success=bool(executed.success),
+                        )
                     )
-                tool_calls.append(
-                    OpenAIToolCallRecord(
-                        tool=function_name,
-                        arguments=arguments,
-                        result=result,
-                        success=bool(review_tool_result.success),
-                    )
-                )
                 function_response_parts.append(
                     self._function_response_part(function_name, result)
                 )
@@ -2148,6 +2859,8 @@ class GeminiLLMClient:
         initial_response: str,
         generation_config: Any,
         is_streaming: bool,
+        event_emitter: Any = None,
+        initial_stopped_reason: str = "",
     ) -> str:
         """Review a valid response without hiding continuation failures.
 
@@ -2155,19 +2868,48 @@ class GeminiLLMClient:
         retain the already-valid provider response. A requested continuation
         is additional production work and keeps the provider's existing error
         propagation/fallback contract.
+
+        The loop receives the same evidence as the native runtime: the
+        confirmed tool executions of the turn, and whether the latest attempt
+        reached a normal final answer after successful tools (which lets an
+        ordinary tool-backed answer skip the verifier request).
         """
 
+        if not hasattr(self, "_agentic_turn_tool_results"):
+            self._agentic_turn_tool_results = []
+        latest_attempt = {
+            "records": list(self._agentic_turn_tool_results),
+            "response": initial_response,
+            "stopped_reason": initial_stopped_reason,
+        }
+
         def run_continuation_once(prompt: str) -> str:
-            return self._run_agentic_review_once(
+            before = len(self._agentic_turn_tool_results)
+            outcome: dict[str, Any] = {}
+            latest_attempt.update(records=[], response="", stopped_reason="")
+            response = self._run_agentic_continuation_once(
                 prompt,
                 generation_config=generation_config,
                 user_input=user_input,
                 is_streaming=is_streaming,
+                event_emitter=event_emitter,
+                outcome=outcome,
             )
+            latest_attempt.update(
+                records=list(self._agentic_turn_tool_results[before:]),
+                response=response,
+                stopped_reason=str(outcome.get("stopped_reason") or ""),
+            )
+            return response
 
         def run_review_once(prompt: str) -> str:
             try:
-                return run_continuation_once(prompt)
+                return self._run_agentic_review_once(
+                    prompt,
+                    generation_config=generation_config,
+                    user_input=user_input,
+                    is_streaming=is_streaming,
+                )
             except DeadlineExceeded as exc:
                 raise _GeminiAgenticReviewDeadline from exc
 
@@ -2180,6 +2922,19 @@ class GeminiLLMClient:
                 context=context,
                 user_input=user_input,
                 initial_response=initial_response,
+                event_callback=event_emitter,
+                tools_available=bool(self._get_effective_gemini_tools()),
+                tool_evidence_provider=lambda: format_tool_execution_evidence(
+                    self._agentic_turn_tool_results
+                ),
+                completion_confirmed_provider=lambda: tool_loop_completion_confirmed(
+                    latest_attempt["records"],
+                    latest_attempt["response"],
+                    stopped_reason=latest_attempt["stopped_reason"],
+                ),
+                audit_tool_calls_provider=lambda: list(
+                    getattr(self, "_agentic_turn_tool_results", [])
+                ),
             )
         except _GeminiAgenticReviewDeadline as review_timeout:
             print(
@@ -2438,9 +3193,14 @@ class GeminiLLMClient:
 
             # Clear recent tool calls for new request
             self._recent_tool_calls = []
+            self._failed_tool_calls = {}
+            self._agentic_turn_tool_results = []
 
             # Apply mode-specific parameters
             thinking_mode = getattr(self, "_thinking_mode", False)
+            routed_model = self._get_routed_model(user_input)
+            effective_model_name = str(routed_model or self.model_name)
+            wire_model = effective_model_name.removeprefix("models/")
 
             # Adjust temperature based on mode
             if thinking_mode:
@@ -2453,15 +3213,20 @@ class GeminiLLMClient:
             # Generate configuration
             generation_config_kwargs = {
                 "temperature": effective_temperature,
-                "max_output_tokens": max_tokens or (2048 if thinking_mode else 1024),
                 "candidate_count": 1,
             }
+
+            output_limit = self._chat_max_output_tokens(
+                max_tokens, thinking_budget=_GEMINI_THINKING_BUDGET if thinking_mode else 0,
+            )
+            if output_limit is not None:
+                generation_config_kwargs["max_output_tokens"] = output_limit
 
             # Add thinking_config if in thinking mode (Gemini 2.5+ / 3.0+)
             # This will be tried first; if the model doesn't support it,
             # we'll catch the error and retry without thinking_config
             use_thinking_config = False
-            if thinking_mode:
+            if thinking_mode and wire_model not in GEMINI_4_TEXT_MODELS:
                 try:
                     # Check if GenerationConfig supports thinking_config
                     import inspect
@@ -2471,14 +3236,14 @@ class GeminiLLMClient:
                     ).parameters
                     if "thinking_config" in gen_config_params:
                         generation_config_kwargs["thinking_config"] = {
-                            "thinking_budget": 2048,  # Token budget for thinking
+                            "thinking_budget": _GEMINI_THINKING_BUDGET,
                             # thought part を受け取ってthinkingイベントとして配信する。
                             # 非対応SDK/サーバーでは後段で自動的に除外される。
                             "include_thoughts": True,
                         }
                         use_thinking_config = True
                         print(
-                            f"[GeminiLLMClient] Thinking mode enabled with budget: 2048 tokens"
+                            f"[GeminiLLMClient] Thinking mode enabled with budget: {_GEMINI_THINKING_BUDGET} tokens"
                         )
                     else:
                         print(
@@ -2489,14 +3254,16 @@ class GeminiLLMClient:
                         f"[GeminiLLMClient] thinking_config check failed, using standard mode: {e}"
                     )
 
-            generation_config, uses_thought_parts = _gemini_generation_config(
-                generation_config_kwargs
-            )
+            if wire_model in GEMINI_4_TEXT_MODELS:
+                generation_config_kwargs = _gemini4_generation_kwargs(
+                    wire_model, self._chat_max_output_tokens(max_tokens)
+                )
+                generation_config, uses_thought_parts = generation_config_kwargs, False
+            else:
+                generation_config, uses_thought_parts = _gemini_generation_config(generation_config_kwargs)
 
             # モデルルーティング: 有効なら動的モデル選択
             effective_tools = self._get_effective_gemini_tools()
-            routed_model = self._get_routed_model(user_input)
-            effective_model_name = str(routed_model or self.model_name)
             if suppress_automatic_context:
                 self._cache_key = None
             else:
@@ -2809,13 +3576,23 @@ class GeminiLLMClient:
                 else:
                     round_effective_tools = effective_tools
                     round_tool_config = None
+                # Match the shared timing event consumed by the run event recorder.
+                timing_started = time.monotonic()
+                timing_data = {
+                    "stage": "generation", "model": routed_model or self.model_name,
+                    "round": tool_call_count, "request_id": uuid.uuid4().hex,
+                    "tool_count": sum(len(getattr(tool, "function_declarations", None) or [])
+                                      for tool in round_effective_tools),
+                }
+                if turn_event_emitter is not None:
+                    turn_event_emitter("llm_timing", {**timing_data, "phase": "start"})
                 # Send the latest message
                 try:
                     self._capture_context_request(
                         history=list(getattr(chat, "history", None) or context[:-1]),
                         latest_message=latest_message,
                         tools=round_effective_tools,
-                        response_tokens=generation_config_kwargs["max_output_tokens"],
+                        response_tokens=generation_config_kwargs.get("max_output_tokens"),
                         request_kind=(
                             "initial_generation"
                             if tool_call_count == 0
@@ -2875,6 +3652,11 @@ class GeminiLLMClient:
                         ),
                         is_streaming=bool(stream),
                     )
+                    if turn_event_emitter is not None:
+                        turn_event_emitter("llm_timing", {
+                            **timing_data, "phase": "end",
+                            "elapsed_ms": max(0, round((time.monotonic() - timing_started) * 1000)),
+                        })
                 except GenerationInterrupted:
                     raise
                 except PlanningInteractionTerminated:
@@ -2883,6 +3665,11 @@ class GeminiLLMClient:
                     # so a pending action can never be reported as success.
                     raise
                 except Exception as e:
+                    if turn_event_emitter is not None:
+                        turn_event_emitter("llm_timing", {
+                            **timing_data, "phase": "error", "error_code": type(e).__name__,
+                            "elapsed_ms": max(0, round((time.monotonic() - timing_started) * 1000)),
+                        })
                     print(f"[GeminiLLMClient] Gemini API呼び出しエラー: {e}")
                     if approved_directive is not None:
                         self._fail_approved_action(
@@ -2896,12 +3683,14 @@ class GeminiLLMClient:
                         # the transport failure to the outer Help boundary so
                         # it can return the deterministic unavailable message.
                         raise
+                    # edition:personal begin free-team
                     if self.config.get("free_team.propagate_errors", False):
                         try:
                             e.free_team_side_effect_started = tool_call_count > 0
                         except Exception:
                             pass
                         raise
+                    # edition:personal end free-team
                     # フォールバック応答
                     fallback = self._get_fallback_response()
                     if not suppress_automatic_context:
@@ -2936,6 +3725,15 @@ class GeminiLLMClient:
                         break
 
                     candidate = candidates[0]
+                    if _gemini_hit_output_limit(candidate):
+                        # The answer was cut at the output cap.  Keep the
+                        # partial text, but never let it pass unnoticed.
+                        logger.warning(
+                            "Gemini response stopped at max_output_tokens=%s "
+                            "(model=%s); the answer is truncated",
+                            generation_config_kwargs.get("max_output_tokens"),
+                            effective_model_name,
+                        )
                     if not hasattr(candidate, "content") or not candidate.content:
                         print(f"[GeminiLLMClient] 警告: candidateにcontentがありません")
                         if approved_directive is not None:
@@ -3123,10 +3921,6 @@ class GeminiLLMClient:
                     # Initialize generated images list for this turn
                     generated_image_tags = []
 
-                    # Track tool calls to detect duplicates
-                    current_calls = []
-                    duplicate_detected = False
-
                     for function_call_index, func_call in enumerate(function_calls):
                         if not budget_calls_precounted:
                             budget_failure = self._record_gemini_tool_intake(
@@ -3199,6 +3993,7 @@ class GeminiLLMClient:
                                 run_budget.record_tool_outcome(
                                     function_name,
                                     bool(unified_result.success),
+                                    result=unified_result,
                                 )
                             try:
                                 protected_result = self._privacy_gateway.protect_sync(
@@ -3263,48 +4058,18 @@ class GeminiLLMClient:
                                 raise AssertionError("unreachable")
                             continue
 
-                        function_name = func_call.name
-                        try:
-                            arguments = _plain_json_object(
-                                getattr(func_call, "args", None) or {}
+                        function_name, result, executed = (
+                            self._execute_gemini_function_call(
+                                func_call,
+                                event_emitter=turn_event_emitter,
+                                run_budget=run_budget,
                             )
-                        except (TypeError, ValueError) as exc:
-                            # Ordinary Gemini calls cannot safely execute
-                            # provider objects either; fail this round without
-                            # stringifying nested proto values.
-                            raise ValueError(
-                                f"invalid Gemini function arguments for {function_name}: {exc}"
-                            ) from exc
-                        arguments = self._privacy_gateway.restore_tool_arguments(
-                            arguments,
-                            tool_name=function_name,
                         )
-
-                        # Create signature for duplicate detection
-                        call_signature = (
-                            function_name,
-                            json.dumps(
-                                arguments,
-                                ensure_ascii=False,
-                                sort_keys=True,
-                                separators=(",", ":"),
-                            ),
-                        )
-
-                        # Check for duplicate calls within this session
-                        if not hasattr(self, "_recent_tool_calls"):
-                            self._recent_tool_calls = []
-
-                        if call_signature in self._recent_tool_calls:
-                            print(
-                                f"[GeminiLLMClient] 重複ツール呼び出しを検出: {function_name} - スキップしてLLMに指示を送ります"
-                            )
-
-                            # Instead of breaking, send a system instruction back to the model
-                            # This forces the model to use the previous results
-                            result = "システム通知: このツールは既に実行済みで、結果は取得されています。これ以上同じ検索を行わず、直前のステップで得られた検索結果「のみ」を使用して、ユーザーの質問に回答してください。"
+                        if executed is None:
+                            # Duplicate call: send the notice back instead of
+                            # re-running the tool, so the model uses the
+                            # earlier result.
                             results_text.append(result)
-
                             function_results.append(
                                 {
                                     "function_response": {
@@ -3314,59 +4079,6 @@ class GeminiLLMClient:
                                 }
                             )
                             continue
-
-                        # Add to recent calls
-                        self._recent_tool_calls.append(call_signature)
-                        current_calls.append(call_signature)
-
-                        # Execute the tool
-                        operation_id = str(uuid.uuid4())
-                        emit_tool_start(
-                            turn_event_emitter,
-                            tool=function_name,
-                            arguments=arguments,
-                            operation_id=operation_id,
-                        )
-                        try:
-                            unified_result = self._execute_tool_result(
-                                function_name,
-                                arguments,
-                                call_id=operation_id,
-                            )
-                            result = str(unified_result.model_output)
-                        except Exception as tool_error:
-                            emit_tool_end(
-                                turn_event_emitter,
-                                tool=function_name,
-                                arguments=arguments,
-                                output="",
-                                error=str(tool_error),
-                                operation_id=operation_id,
-                            )
-                            raise
-                        if run_budget is not None:
-                            run_budget.record_tool_outcome(
-                                function_name,
-                                bool(unified_result.success),
-                            )
-                        emit_tool_end(
-                            turn_event_emitter,
-                            tool=function_name,
-                            arguments=arguments,
-                            output=str(result),
-                            error=(
-                                unified_result.error
-                                if not unified_result.success
-                                else ""
-                            ),
-                            operation_id=operation_id,
-                        )
-                        protected_result = self._privacy_gateway.protect_sync(
-                            result,
-                            provider="gemini",
-                            source_kind="tool_result",
-                        )
-                        result = str(protected_result.payload)
                         results_text.append(result)
                         all_tool_results.append(result)  # Accumulate across iterations
 
@@ -3518,12 +4230,15 @@ class GeminiLLMClient:
                             initial_response=response_text,
                             generation_config=generation_config,
                             is_streaming=bool(stream),
+                            event_emitter=turn_event_emitter,
+                            initial_stopped_reason="final",
                         )
                     response_text = str(
                         self._privacy_gateway.restore_aliases(response_text)
                     )
                     if not suppress_automatic_context:
-                        response_text = self._finalize_roleplay_response_sync(
+                        response_text = persona().schedule_response_media(
+                            self,
                             response_text,
                             stream_callback=stream_callback,
                         )
@@ -3596,7 +4311,7 @@ class GeminiLLMClient:
                         history=list(getattr(chat, "history", None) or context[:-1]),
                         latest_message=final_prompt,
                         tools=effective_tools,
-                        response_tokens=generation_config_kwargs["max_output_tokens"],
+                        response_tokens=generation_config_kwargs.get("max_output_tokens"),
                         request_kind="tool_limit_finalization",
                         model_name=routed_model or self.model_name,
                     )
@@ -3639,13 +4354,15 @@ class GeminiLLMClient:
                                             initial_response=response_text,
                                             generation_config=generation_config,
                                             is_streaming=bool(stream),
+                                            event_emitter=turn_event_emitter,
                                         )
                                     )
                                 response_text = str(
                                     self._privacy_gateway.restore_aliases(response_text)
                                 )
                                 if not suppress_automatic_context:
-                                    response_text = self._finalize_roleplay_response_sync(
+                                    response_text = persona().schedule_response_media(
+                                        self,
                                         response_text,
                                         stream_callback=stream_callback,
                                     )
@@ -3670,14 +4387,18 @@ class GeminiLLMClient:
                                 return response_text
                 except Exception as e:
                     print(f"[GeminiLLMClient] 最終応答生成エラー: {e}")
+                    # edition:personal begin free-team
                     if self.config.get("free_team.propagate_errors", False):
                         raise
+                    # edition:personal end free-team
 
             # Fallback if no valid response
             if suppress_automatic_context:
                 raise RuntimeError("Gemini returned no valid Help response")
+            # edition:personal begin free-team
             if self.config.get("free_team.propagate_errors", False):
                 raise RuntimeError("Gemini returned no valid response")
+            # edition:personal end free-team
             fallback = self._get_fallback_response()
             if not suppress_automatic_context:
                 with self._history_lock:
@@ -3721,8 +4442,10 @@ class GeminiLLMClient:
             if suppress_automatic_context:
                 # Do not fabricate a character fallback for a Guide-only turn.
                 raise
+            # edition:personal begin free-team
             if self.config.get("free_team.propagate_errors", False):
                 raise
+            # edition:personal end free-team
 
             fallback = self._get_fallback_response()
 
@@ -3768,46 +4491,17 @@ class GeminiLLMClient:
 
     def _get_fallback_response(self) -> str:
         """Get fallback response for errors"""
-        if self.config:
-            character_config = self.config.get_character_config(self.character_name)
-            personality = character_config.get("personality", {})
-            return personality.get(
-                "fallbackReply",
-                "すみません、うまく聞き取れませんでした。もう一度お話しください。",
-            )
+        if self.config and str(self.character_name or "").strip():
+            try:
+                character_config = self.config.get_character_config(self.character_name)
+                personality = character_config.get("personality", {})
+                return personality.get(
+                    "fallbackReply",
+                    "すみません、うまく聞き取れませんでした。もう一度お話しください。",
+                )
+            except FileNotFoundError:
+                pass
         return "すみません、うまく聞き取れませんでした。もう一度お話しください。"
-
-    def _finalize_roleplay_response_sync(
-        self,
-        response_text: str,
-        *,
-        stream_callback: Any = None,
-    ) -> str:
-        """Gemini 応答に SCENE_DESCRIPTION があれば画像生成し、表示用テキストへ整形する。"""
-        from ..services.roleplay_scene_image import finalize_roleplay_assistant_response
-
-        existing = getattr(self, "current_assistant_message_id", None)
-        if not existing:
-            self.current_assistant_message_id = str(uuid.uuid4())
-        assistant_message_id = self.current_assistant_message_id
-
-        async def _run() -> str:
-            return await finalize_roleplay_assistant_response(
-                self,
-                response_text,
-                message_id=assistant_message_id,
-                history=list(self.conversation_history),
-                stream_callback=stream_callback,
-            )
-
-        try:
-            result = self._safe_memory_operation(_run, timeout=120)
-        except Exception:
-            print("[GeminiLLMClient] Roleplay 画像生成に失敗したため本文のみ返します")
-            return response_text
-        if isinstance(result, str) and result.strip():
-            return result
-        return response_text
 
     def _run_memory_loop(self):
         """Run the persistent memory event loop in a background thread"""
@@ -3991,17 +4685,24 @@ class GeminiLLMClient:
             message_id=getattr(self, "current_assistant_message_id", None),
         )
 
-    def _plain_text_max_output_tokens(self) -> int:
-        default = 4096
-        if not self.config:
-            return default
-        configured = self.config.get("llm.gemini.plain_text_max_output_tokens")
-        try:
-            limit = max(1, int(configured)) if configured is not None else default
-        except (TypeError, ValueError):
-            limit = default
-        target = self.config.get("runtime.target_max_output_tokens")
-        return min(limit, max(1, int(target))) if target is not None else limit
+    def _chat_max_output_tokens(
+        self, requested: Optional[int], *, thinking_budget: int = 0,
+    ) -> int | None:
+        from .route_billing import explicit_output_limit
+        config = getattr(self, "config", None)
+        visible = config.get("llm.gemini.chat_max_output_tokens") if config else None
+        target = config.get("runtime.target_max_output_tokens") if config else None
+        guard = getattr(self, "_wire_guard", None)
+        configured = visible + max(0, int(thinking_budget)) if type(visible) is int and visible > 0 else None
+        return explicit_output_limit(requested, configured, target, getattr(guard, "output_limit", None))
+
+    def _plain_text_max_output_tokens(self, max_tokens: int | None = None) -> int | None:
+        from .route_billing import explicit_output_limit
+        config = getattr(self, "config", None)
+        configured = config.get("llm.gemini.plain_text_max_output_tokens") if config else None
+        target = config.get("runtime.target_max_output_tokens") if config else None
+        guard = getattr(self, "_wire_guard", None)
+        return explicit_output_limit(max_tokens, configured, target, getattr(guard, "output_limit", None))
 
     def _generate_plain_text(
         self,
@@ -4009,6 +4710,8 @@ class GeminiLLMClient:
         *,
         system_prompt: Optional[str] = None,
         request_type: str = "plain",
+        max_tokens: int | None = None,
+        image_data: Any = None,
     ) -> str:
         """Generate ephemeral text while preserving a reused Help client."""
 
@@ -4021,6 +4724,8 @@ class GeminiLLMClient:
                 prompt,
                 system_prompt=system_prompt,
                 request_type=request_type,
+                max_tokens=max_tokens,
+                image_data=image_data,
             )
 
         previous_gateway = getattr(self, "_privacy_gateway", None)
@@ -4031,8 +4736,17 @@ class GeminiLLMClient:
                 prompt,
                 # A Help provider helper must not accept a stale/custom system
                 # instruction as an alternate authority.
-                system_prompt=AOITALK_HELP_ISOLATED_SYSTEM_PROMPT,
+                system_prompt=(
+                    system_prompt
+                    if (not plain_generation_requires_help_prompt() or (
+                        getattr(get_turn_context(), "strict_project_scope", False)
+                        and getattr(get_turn_context(), "job_id", None)))
+                    and "aoitalk_help" not in (getattr(self, "current_command_capabilities", ()) or ())
+                    else AOITALK_HELP_ISOLATED_SYSTEM_PROMPT
+                ),
                 request_type=request_type,
+                max_tokens=max_tokens,
+                image_data=image_data,
             )
         finally:
             self._privacy_gateway = previous_gateway
@@ -4045,6 +4759,8 @@ class GeminiLLMClient:
         *,
         system_prompt: Optional[str] = None,
         request_type: str = "plain",
+        max_tokens: int | None = None,
+        image_data: Any = None,
     ) -> str:
         """Generate text with a fresh tool-free model and no conversation state."""
         self._refresh_plain_text_privacy_gateway()
@@ -4055,13 +4771,15 @@ class GeminiLLMClient:
         if system_prompt:
             model_kwargs["system_instruction"] = system_prompt
         model = self._new_gemini_model(**model_kwargs)
-        generation_config, _ = _gemini_generation_config(
-            {
-                "temperature": 0.2,
-                "max_output_tokens": self._plain_text_max_output_tokens(),
-                "candidate_count": 1,
-            }
-        )
+        wire_model = self.model_name.removeprefix("models/")
+        output_limit = self._plain_text_max_output_tokens(max_tokens)
+        if wire_model in GEMINI_4_TEXT_MODELS:
+            generation_config = _gemini4_generation_kwargs(wire_model, output_limit)
+        else:
+            generation_config, _ = _gemini_generation_config(
+                {"temperature": 0.2, "candidate_count": 1,
+                 **({"max_output_tokens": output_limit} if output_limit is not None else {})}
+            )
         descriptor = EgressDescriptor(
             action="model.generate",
             transport="gemini.generate_content",
@@ -4069,7 +4787,7 @@ class GeminiLLMClient:
             provider="gemini",
             model=str(self.model_name or ""),
         )
-        run_budget = get_agent_run_budget(self, config=getattr(self, "config", None))
+        run_budget = _gemini_plain_run_budget(self)
         request_started = False
 
         def send_plain_text_request(outbound: dict[str, Any]) -> Any:
@@ -4088,8 +4806,11 @@ class GeminiLLMClient:
             request_started = True
             from .generation_budget import record_bounded_model_request
             budget = record_bounded_model_request(outbound)
+            images = [{"inline_data": {"mime_type": item.get("mimeType") or mime, "data": data}}
+                      for item in outbound.get("images") or []
+                      for mime, data in [data_url_to_bytes(item["data"])]]
             return model.generate_content(
-                outbound_prompt,
+                [*images, outbound_prompt] if images else outbound_prompt,
                 generation_config=outbound.get("generation_config"),
                 **({"request_options": {"retry": None}} if budget else {}),
             )
@@ -4099,6 +4820,7 @@ class GeminiLLMClient:
                 {
                     "prompt": prompt or "",
                     "generation_config": generation_config,
+                    **({"images": images} if (images := normalize_image_payloads(image_data)) else {}),
                 },
                 provider="gemini",
                 descriptor=descriptor,
@@ -4122,9 +4844,9 @@ class GeminiLLMClient:
             model_name=self.model_name,
             request_type=request_type,
         )
-        return self._privacy_gateway.restore(
-            str(getattr(response, "text", "") or "")
-        )
+        _require_complete_gemini_plain(response, request_type=request_type)
+        text = _gemini_plain_response_text(response, request_type=request_type)
+        return self._privacy_gateway.restore(text)
 
     def _refresh_plain_text_privacy_gateway(self) -> OutboundPrivacyGateway:
         """Refresh request identity/policy before side-effect-free generation."""
@@ -4215,14 +4937,176 @@ class GeminiLLMClient:
         prompt: str,
         *,
         system_prompt: Optional[str] = None,
+        max_tokens: int | None = None,
+        image_data: Any = None,
     ) -> str:
-        """履歴・ツールを変更せずプレーンテキストを生成する。"""
+        """履歴・ツールを変更せずプレーンテキストを生成する。``image_data`` は指示に添える画像。"""
         return await asyncio.to_thread(
             self._generate_plain_text,
             prompt,
             system_prompt=system_prompt,
             request_type="plain",
+            max_tokens=max_tokens,
+            image_data=image_data,
         )
+
+    async def generate_job_text_async(self, messages: list[dict[str, Any]], *, max_tokens: int | None = None) -> str:
+        """Run one stateless Job turn without the chat controller's tool loop."""
+        system = "\n\n".join(str(message.get("content") or "") for message in messages if message.get("role") == "system")
+        history = "\n\n".join(f'{message["role"]}:\n{message.get("content") or ""}'
+                              for message in messages if message.get("role") in {"user", "assistant"})
+        return await self.generate_plain_text_async(history, system_prompt=system, max_tokens=max_tokens)
+
+    async def generate_job_native_async(self, messages: list[dict[str, Any]], *, tools: list[dict[str, Any]],
+                                        max_tokens: int | None = None) -> dict[str, Any]:
+        """Generate one Job turn with Gemini functions and replay the returned model parts."""
+        import base64
+
+        self._last_usage_metrics = {}
+        gateway = self._refresh_plain_text_privacy_gateway()
+        system = "\n\n".join(str(message.get("content") or "") for message in messages if message.get("role") == "system")
+        contents: list[dict[str, Any]] = []
+
+        def own_parts(content: Any) -> list[dict[str, Any]]:
+            """Text, and images as they came. Their bytes are put in only at the send."""
+            if not isinstance(content, list):
+                return [{"text": str(content or "")}]
+            found = []
+            for part in content:
+                url = str((part.get("image_url") or {}).get("url") or "") if part.get("type") == "image_url" else ""
+                head, _, data = url.partition(";base64,")
+                if data and head.startswith("data:"):
+                    found.append({"image": {"mime_type": head.removeprefix("data:"), "data": data}})
+                elif part.get("text"):
+                    found.append({"text": str(part["text"])})
+            return found or [{"text": ""}]
+
+        pending_calls: dict[str, tuple[str, str]] = {}
+        responses: dict[str, dict[str, Any]] = {}
+        for message in messages:
+            role = message.get("role")
+            if role == "system":
+                continue
+            if role == "tool":
+                local_id = message.get("tool_call_id")
+                if not isinstance(local_id, str) or local_id not in pending_calls or local_id in responses:
+                    raise ValueError("Gemini Job tool response does not match a pending call")
+                name, provider_id = pending_calls[local_id]
+                part = {"name": name, "response": {"result": message["content"]}}
+                if provider_id:
+                    part["id"] = provider_id
+                responses[local_id] = {"function_response": part}
+                if len(responses) == len(pending_calls):
+                    # Return the complete batch in model order. Older models
+                    # without IDs rely on positions even for same-name calls.
+                    contents.append({"role": "user", "parts": [responses[key] for key in pending_calls]})
+                    pending_calls.clear()
+                    responses.clear()
+                continue
+            if pending_calls:
+                raise ValueError("Gemini Job tool response batch is incomplete")
+            if role == "assistant" and message.get("gemini_parts"):
+                signed_parts = message["gemini_parts"]
+                wire_calls = []
+                for encoded in signed_parts:
+                    call = genai.protos.Part.deserialize(base64.b64decode(encoded, validate=True)).function_call
+                    if call.name:
+                        wire_calls.append((call.name, getattr(call, "id", "") or ""))
+                local_calls = message.get("tool_calls") or []
+                provider_ids = [provider_id for _, provider_id in wire_calls if provider_id]
+                if len(local_calls) != len(wire_calls) or len(set(provider_ids)) != len(provider_ids):
+                    raise ValueError("Gemini Job tool response history has ambiguous call identity")
+                for local_call, (name, provider_id) in zip(local_calls, wire_calls):
+                    local_id = local_call.get("id")
+                    if (not isinstance(local_id, str) or not local_id or local_id in pending_calls
+                            or (local_call.get("function") or {}).get("name") != name):
+                        raise ValueError("Gemini Job tool response history has mismatched call identity")
+                    # A catalog alias may rename the local result; the provider
+                    # only knows the function name in its original model part.
+                    pending_calls[local_id] = (name, provider_id)
+                contents.append({"role": "model", "signed_parts": signed_parts})
+            else:
+                contents.append({"role": "model" if role == "assistant" else "user",
+                                 "parts": own_parts(message.get("content"))})
+        if pending_calls:
+            raise ValueError("Gemini Job tool response batch is incomplete")
+
+        limit = self._plain_text_max_output_tokens(max_tokens)
+        wire_model = self.model_name.removeprefix("models/")
+        if wire_model in GEMINI_4_TEXT_MODELS:
+            generation_config = _gemini4_generation_kwargs(wire_model, limit)
+        else:
+            generation_config, _ = _gemini_generation_config({
+                **({"max_output_tokens": limit} if limit is not None else {}),
+                # edition:personal begin free-team
+                **({"candidate_count": 1} if getattr(self, "_wire_guard", None) is not None else {}),
+                # edition:personal end free-team
+            })
+
+        def replay_identity(items):
+            # A privacy policy may redact result data, but must not produce an
+            # invalid replay. Never put the original values back after review.
+            identity = []
+            for index, item in enumerate(items):
+                if "signed_parts" in item:
+                    identity.append((index, item["role"], tuple(item["signed_parts"])))
+                else:
+                    for part_index, part in enumerate(item["parts"]):
+                        response = part.get("function_response")
+                        if response is not None:
+                            identity.append((index, item["role"], part_index, response.get("name"), response.get("id")))
+            return identity
+
+        original_identity = replay_identity(contents)
+
+        async def send(outbound):
+            if replay_identity(outbound["contents"]) != original_identity:
+                raise PrivacyError("Gemini Job tool response identity changed during egress review")
+            declarations = [FunctionDeclaration(**item) for item in outbound["tools"]]
+            model = self._new_gemini_model(model_name=self.model_name, safety_settings=self._safety_settings,
+                                          system_instruction=outbound["system"] or None,
+                                          tools=[Tool(function_declarations=declarations)])
+            wire_contents = [
+                genai.protos.Content(role=item["role"], parts=[
+                    genai.protos.Part.deserialize(base64.b64decode(part, validate=True))
+                    for part in item["signed_parts"]
+                ]) if "signed_parts" in item else genai.protos.Content(role=item["role"], parts=[
+                    {"inline_data": {"mime_type": part["image"]["mime_type"], "data": base64.b64decode(part["image"]["data"])}}
+                    if "image" in part else part for part in item["parts"]])
+                for item in outbound["contents"]
+            ]
+            return await model.generate_content_async(wire_contents, generation_config=generation_config)
+
+        started = time.monotonic()
+        response = await gateway.execute(
+            {"contents": contents, "system": system, "tools": tools}, "gemini",
+            EgressDescriptor(action="model.generate", transport="gemini.generate_content",
+                             destination="https://generativelanguage.googleapis.com", provider="gemini", model=wire_model),
+            send, source_kind="chat", model=wire_model,
+        )
+        latency_ms = max(1, int(round((time.monotonic() - started) * 1000)))
+        self._record_gemini_usage(response, model_name=self.model_name, request_type="chat", latency_ms=latency_ms)
+        _require_complete_gemini_plain(response, request_type="chat")
+        candidates = getattr(response, "candidates", None) or []
+        content = getattr(candidates[0], "content", None) if candidates else None
+        parts = list(getattr(content, "parts", None) or [])
+        if not parts:
+            raise _gemini_incomplete(response, request_type="chat", reason="empty_output")
+        model_calls = [part.function_call for part in parts if part.function_call.name]
+        provider_ids = [call.id for call in model_calls if getattr(call, "id", "")]
+        if len(set(provider_ids)) != len(provider_ids):
+            raise _gemini_incomplete(response, request_type="chat", reason="ambiguous_tool_call_identity")
+        calls = []
+        for call in model_calls:
+            arguments = gateway.restore_tool_arguments(_plain_json_object(call.args), tool_name=call.name)
+            calls.append({"id": uuid.uuid4().hex, "type": "function", "function": {
+                "name": call.name, "arguments": json.dumps(arguments, ensure_ascii=False),
+            }})
+        text = "\n".join(part.text for part in parts if part.text and not getattr(part, "thought", False))
+        # This SDK's dict conversion drops newer provider fields, including
+        # the thought signature. Protobuf replay preserves the original parts.
+        return {"content": gateway.restore(text), "tool_calls": calls,
+                "gemini_parts": [base64.b64encode(genai.protos.Part.serialize(part)).decode("ascii") for part in parts]}
 
     async def generate_title_async(self, prompt: str) -> str:
         """Generate a side-effect-free Gemini title and meter it separately."""

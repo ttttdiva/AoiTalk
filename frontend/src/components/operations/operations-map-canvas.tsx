@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { AGENT_COMPOSITION_PATH } from "@/components/settings/agent-map/agent-map-links";
 import { Dialog as DialogPrimitive } from "@base-ui/react/dialog";
 import "@xyflow/react/dist/style.css";
 import {
@@ -468,7 +469,7 @@ function MapContent({ nodes, edges, loading, selectedNodeId, onSelectNode, onSel
           })}
           {!model.edges.length ? <span className="operations-map-muted">この範囲に取得済みの関係はありません</span> : null}
         </div>
-          <p className="operations-map-hint">記録された関係の表示です。Teamの関係はこのMapの「Team設計」で編集できます。</p>
+          <p className="operations-map-hint">記録された関係の表示です。担当の配置は <Link href={AGENT_COMPOSITION_PATH} className="underline">設定 › エージェント編成</Link> で変更できます。</p>
           <p className="operations-map-hint">ドラッグで移動 · スクロールで拡大・縮小 · 選択・ホバーで直接の関係を強調 · 空白または Esc で選択解除</p>
           <p className="operations-map-hint">全体操作で表示中のカードに合わせて移動・縮小できます。未展開Workは「記録・表示」で追加できます。選択で展開した記録は同じ範囲内で残ります。</p>
           </div></details>

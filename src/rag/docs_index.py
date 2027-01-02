@@ -31,6 +31,7 @@ import json
 import math
 import logging
 import time
+import threading
 import uuid
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -48,11 +49,11 @@ from ..memory.models import (
 )
 from ..security.field_crypto import decrypt_json_value_if_needed, decrypt_text_if_needed
 from ..services.docs_graph_service import docs_searchable_body_text
-from ..services.embedding_feature import runtime_embedding_enabled
+from ..services.embedding_feature import runtime_embedding_enabled, runtime_embedding_enabled_async
 from .config import RagConfig, get_rag_config
 from .docs_search_telemetry import DocsIndexSearchTelemetry
 from .embedding import EmbeddingGemma2Embedding, get_embedding
-from .qdrant_client import _LOCAL_INDEX_IO_LOCK, SharedQdrantClient
+from .qdrant_client import _LOCAL_INDEX_IO_LOCK, SharedQdrantClient, SharedQdrantServerClient
 from .index_io import run_index_io
 
 try:
@@ -83,6 +84,17 @@ REINDEX_WORKER_BACKOFF_INITIAL_SECONDS = 5.0
 REINDEX_WORKER_BACKOFF_MAX_SECONDS = 60.0
 DOCS_INDEX_INPUT_VERSION = 4
 SEARCH_REPLENISH_ROUNDS = 4
+# Units per persisted-vector verification retrieve. A full reconcile verifies
+# every unchanged unit; 128 keeps one response near 1-2 MB while cutting the
+# request count of a 140k-unit library from ~4,500 (at 32) to ~1,100.
+DOCS_INDEX_VERIFY_BATCH_SIZE = 128
+# Per-request limit for the bulk reads a reconcile issues (verification retrieves with
+# vectors, 2000-record scrolls with text payloads). The qdrant-client default of 5 seconds
+# made 8 of the 14 "Docs index delivery deferred" failures on 2026-11-13/14 ReadTimeouts
+# on a 142k-node library; interactive search keeps the client default.
+DOCS_INDEX_BULK_REQUEST_TIMEOUT_SECONDS = 60
+# Search and the dedicated delivery loop may initialize the same collection.
+_DOCS_COLLECTION_INIT_LOCK = threading.Lock()
 
 
 class _LocalNodeIdValues(list[str]):
@@ -107,6 +119,18 @@ def docs_rag_enabled(config: Optional[RagConfig] = None) -> bool:
     # Master semantic switch first: OFF returns before config resolution, model
     # load or index/Qdrant initialization. ON keeps the docs gate below as-is.
     if not runtime_embedding_enabled():
+        return False
+    cfg = config or get_rag_config()
+    return bool(getattr(cfg, "docs_enabled", False)) and QDRANT_AVAILABLE
+
+
+async def docs_rag_enabled_async(config: Optional[RagConfig] = None) -> bool:
+    """``docs_rag_enabled`` for code running on the event loop.
+
+    The master switch is a database read when its short cache is cold; a loop-side
+    caller must not wait for it (an 18 s PostgreSQL stall froze the whole server).
+    """
+    if not await runtime_embedding_enabled_async():
         return False
     cfg = config or get_rag_config()
     return bool(getattr(cfg, "docs_enabled", False)) and QDRANT_AVAILABLE
@@ -245,10 +269,14 @@ class DocsIndexService:
                 )
             else:
                 await qdrant_readiness.await_ready()
-                self.client = QdrantClient(
-                    host=self.config.qdrant.host,
-                    port=self.config.qdrant.port,
-                    api_key=self.config.qdrant.api_key,
+                # Building the client creates an SSL context (hundreds of ms on
+                # Windows); never do that on the event loop. The process-wide
+                # client keeps one keep-alive pool across every reconcile.
+                self.client = await self._index_io(
+                    SharedQdrantServerClient.get_client,
+                    self.config.qdrant.host,
+                    self.config.qdrant.port,
+                    self.config.qdrant.api_key,
                 )
                 self._is_local_mode = False
             await self._index_io(self._ensure_collection)
@@ -266,6 +294,12 @@ class DocsIndexService:
             return False
 
     def _ensure_collection(self) -> None:
+        # _index_io already owns the embedded Qdrant lock when applicable.
+        # Never take either lock on an event loop thread.
+        with _DOCS_COLLECTION_INIT_LOCK:
+            self._ensure_collection_locked()
+
+    def _ensure_collection_locked(self) -> None:
         if self.client is None or models is None:
             raise RuntimeError("Qdrant client is not initialized")
         payload_schema = {}
@@ -429,8 +463,8 @@ class DocsIndexService:
         only the affected node back through the embedding/upsert path.
         """
         mismatched: set[str | None] = set()
-        for start in range(0, len(entries), 32):
-            batch = entries[start:start + 32]
+        for start in range(0, len(entries), DOCS_INDEX_VERIFY_BATCH_SIZE):
+            batch = entries[start:start + DOCS_INDEX_VERIFY_BATCH_SIZE]
             expected_counts: dict[str, int] = {}
             expected_nodes_by_id: dict[str, set[str | None]] = {}
             expected: dict[str, tuple[str | None, object]] = {}
@@ -445,6 +479,7 @@ class DocsIndexService:
                 [str(point.id) for _node_id, point in batch],
                 with_vectors=True,
                 with_payload=True,
+                timeout=DOCS_INDEX_BULK_REQUEST_TIMEOUT_SECONDS,
             )
             saved_ids = [str(point.id) for point in saved]
             saved_counts: dict[str, int] = {}
@@ -540,7 +575,7 @@ class DocsIndexService:
                 if node_id in mismatched:
                     break
                 entries.append((node_id, point))
-                if len(entries) >= 32:
+                if len(entries) >= DOCS_INDEX_VERIFY_BATCH_SIZE:
                     await flush()
         await flush()
         return mismatched
@@ -629,6 +664,7 @@ class DocsIndexService:
                 ],
                 with_vectors=False,
                 offset=next_offset,
+                timeout=DOCS_INDEX_BULK_REQUEST_TIMEOUT_SECONDS,
             )
             for record in records:
                 payload = record.payload or {}
@@ -682,6 +718,7 @@ class DocsIndexService:
                 with_payload=["docs_library_id", "workspace_id"],
                 with_vectors=False,
                 offset=next_offset,
+                timeout=DOCS_INDEX_BULK_REQUEST_TIMEOUT_SECONDS,
             )
             for record in records:
                 payload = record.payload or {}
@@ -849,7 +886,7 @@ class DocsIndexService:
             ):
                 unchanged_records.append((node, text, tags))
                 unchanged_units += len(expected)
-                if unchanged_units >= 32:
+                if unchanged_units >= DOCS_INDEX_VERIFY_BATCH_SIZE:
                     await flush_unchanged_records()
                 continue
             await flush_unchanged_records()
@@ -1261,7 +1298,7 @@ async def search_docs_index_with_telemetry(
     re-check the master switch. ``None`` (other callers) keeps the guard here.
     """
     if _semantic_enabled is None:
-        _semantic_enabled = docs_rag_enabled()
+        _semantic_enabled = await docs_rag_enabled_async()
     if docs_library_id is None or not _semantic_enabled:
         return DocsIndexService._empty_search_result(fallback_reason="disabled")
     try:
@@ -1348,11 +1385,11 @@ async def flush_pending_docs_reindex() -> None:
 async def _drain_docs_reindex_once() -> bool:
     if not _dirty:
         return False
-    if not docs_rag_enabled():
+    if not await docs_rag_enabled_async():
         return False
     await _wait_reindex_worker_backoff()
     await asyncio.sleep(2.0)  # debounce a burst of edits
-    if not _dirty or not docs_rag_enabled():
+    if not _dirty or not await docs_rag_enabled_async():
         return False
     pending = list(_dirty)
     _dirty.clear()
@@ -1393,7 +1430,7 @@ async def _drain_worker() -> None:
             continue
     finally:
         _worker_started = False
-        if _dirty and docs_rag_enabled():
+        if _dirty and await docs_rag_enabled_async():
             try:
                 loop = asyncio.get_running_loop()
             except RuntimeError:

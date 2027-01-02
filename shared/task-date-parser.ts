@@ -120,16 +120,16 @@ function resolveDateKeyword(input: string): string | null {
   if (!query) return null;
   const entries = Object.entries(DATE_KEYWORD_ALIASES);
   const exact = entries.filter(([, aliases]) => aliases.includes(query));
-  if (exact.length === 1) return exact[0][0];
+  if (exact.length === 1 && exact[0]) return exact[0][0];
   const prefixes = entries.filter(([, aliases]) =>
     aliases.some((alias) => alias.startsWith(query)),
   );
-  return prefixes.length === 1 ? prefixes[0][0] : null;
+  return prefixes.length === 1 && prefixes[0] ? prefixes[0][0] : null;
 }
 
 function parseTime(
-  hourText: string,
-  minuteText: string,
+  hourText: string | undefined,
+  minuteText: string | undefined,
 ): [number, number] | null {
   const hour = Number(hourText);
   const minute = Number(minuteText);
@@ -220,7 +220,7 @@ export function parseFlexibleDate(
     if (!Number.isSafeInteger(days)) return null;
     const time = relativeDaysMatch[2]
       ? parseTime(relativeDaysMatch[2], relativeDaysMatch[3])
-      : [0, 0];
+      : [0, 0] as const;
     if (!time) return null;
     const date = new Date(current);
     date.setDate(date.getDate() + days);
@@ -232,7 +232,7 @@ export function parseFlexibleDate(
   const keywordMatch = lower.match(
     /^(next\s+)?([a-z]+)(?:\s+(\d{1,2}:\d{2}))?$/,
   );
-  if (keywordMatch) {
+  if (keywordMatch?.[2]) {
     const keyword = resolveDateKeyword(keywordMatch[2]);
     const next = !!keywordMatch[1];
     if (keyword && (!next || Object.hasOwn(WEEKDAY_ALIASES, keyword))) {
@@ -266,13 +266,14 @@ export function parseFlexibleDate(
   const weekdayMatch = lower.match(
     /^(next\s+)?(sunday|sun|monday|mon|tuesday|tue|tues|wednesday|wed|thursday|thu|thur|thurs|friday|fri|saturday|sat)(?:\s+(\d{1,2}):(\d{2}))?$/,
   );
-  if (weekdayMatch) {
+  if (weekdayMatch?.[2]) {
     const targetDay = WEEKDAY_ALIASES[weekdayMatch[2]];
+    if (targetDay === undefined) return null;
     let daysUntil = (targetDay - current.getDay() + 7) % 7;
     if (weekdayMatch[1] && daysUntil === 0) daysUntil = 7;
     const time = weekdayMatch[3]
       ? parseTime(weekdayMatch[3], weekdayMatch[4])
-      : [0, 0];
+      : [0, 0] as const;
     if (!time) return null;
     const date = new Date(current);
     date.setDate(date.getDate() + daysUntil);
@@ -308,7 +309,7 @@ export function parseFlexibleDate(
     /^(\d{1,2})\/(\d{1,2})(?:\s+(\d{1,2}):(\d{2}))?$/,
   );
   if (dateMatch) {
-    const time = dateMatch[3] ? parseTime(dateMatch[3], dateMatch[4]) : [0, 0];
+    const time = dateMatch[3] ? parseTime(dateMatch[3], dateMatch[4]) : [0, 0] as const;
     if (!time) return null;
     const date = createLocalDate(
       current.getFullYear(),
@@ -321,12 +322,12 @@ export function parseFlexibleDate(
   }
 
   const isoDateMatch = lower.match(
-    /^(\d{4})-(\d{1,2})-(\d{1,2})(?:[ t](\d{1,2}):(\d{2}))?$/,
+    /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[ t](\d{1,2}):(\d{2}))?$/,
   );
   if (isoDateMatch) {
     const time = isoDateMatch[4]
       ? parseTime(isoDateMatch[4], isoDateMatch[5])
-      : [0, 0];
+      : [0, 0] as const;
     if (!time) return null;
     const date = createLocalDate(
       Number(isoDateMatch[1]),
@@ -355,7 +356,7 @@ export function parseFlexibleDate(
 export function hasFlexibleDateTime(raw: string): boolean {
   const trimmed = raw.trim();
   return (
-    /^\d{4}-\d{2}-\d{2}[T\s]\d{2}:\d{2}/.test(trimmed) ||
+    /^\d{4}[-/]\d{1,2}[-/]\d{1,2}[T\s]\d{1,2}:\d{2}/.test(trimmed) ||
     /(^|\s)\d{1,2}:\d{2}$/.test(trimmed)
   );
 }

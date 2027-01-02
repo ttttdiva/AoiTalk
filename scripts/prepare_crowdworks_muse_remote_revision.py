@@ -248,18 +248,10 @@ def _route_override(base_revision: dict[str, Any]) -> dict[str, Any]:
 
 def _revision_post_body(base_revision: dict[str, Any]) -> dict[str, Any]:
     ceiling = list(dict.fromkeys([*base_revision["capability_ceiling"], CAPABILITY_ID]))
-    tools = list(dict.fromkeys([
-        *base_revision["tool_ids"],
-        CAPABILITY_ID,
-        "delegate_worker:muse",
-    ]))
+    tools = list(dict.fromkeys([*base_revision["tool_ids"], CAPABILITY_ID]))
     policy = copy.deepcopy(base_revision["delegate_policy"])
-    if set(policy) != {"agents", "workers"}:
+    if set(policy) != {"agents"}:
         raise OperationError("base_revision_delegate_policy_invalid", stage="base_revision_get")
-    workers = policy.get("workers")
-    if not isinstance(workers, list) or any(not isinstance(item, str) for item in workers):
-        raise OperationError("base_revision_delegate_policy_invalid", stage="base_revision_get")
-    policy["workers"] = list(dict.fromkeys([*workers, "muse"]))
     return {
         "display_name": base_revision.get("display_name"),
         "mission": base_revision.get("mission"),
@@ -293,8 +285,6 @@ def _revision_has_muse_authority(revision: dict[str, Any]) -> bool:
     return bool(
         CAPABILITY_ID in (ceiling or [])
         or CAPABILITY_ID in (tools or [])
-        or "delegate_worker:muse" in (tools or [])
-        or "muse" in ((policy or {}).get("workers") or [])
     )
 
 
@@ -428,7 +418,7 @@ async def _prepare_with_client(client: Any) -> dict[str, Any]:
         "route": copy.deepcopy(REMOTE_ROUTE),
         "capability_id": CAPABILITY_ID,
         "revision_capability_added": CAPABILITY_ID not in base_revision.get("capability_ceiling", []),
-        "revision_tool_added": "delegate_worker:muse" not in base_revision.get("tool_ids", []),
+        "revision_tool_added": CAPABILITY_ID not in base_revision.get("tool_ids", []),
         "revision_fields": [
             "display_name",
             "mission",

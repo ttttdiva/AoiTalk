@@ -21,6 +21,13 @@ from .engines.gemini_tts_engine import (
     GeminiTTSEngine,
     resolve_gemini_api_key,
 )
+from .engines.drama3_tts_engine import Drama3TTSEngine
+from .drama3_config import (
+    DRAMA3_TTS_ENGINE_NAME,
+    drama3_settings_from_config,
+    normalize_drama3_character_settings,
+    normalize_drama3_settings,
+)
 from .irodori_config import (
     IRODORI_TTS_CHECKPOINT,
     normalize_irodori_settings,
@@ -98,7 +105,10 @@ class TTSManager:
         self.engines: Dict[str, TTSEngineBase] = {}
         self.current_engine = None
         self.character_configs: Dict[str, Dict[str, Any]] = {}
-        self.config = config or {}
+        # Preserve the caller's dictionary identity even when it is currently
+        # empty; Config.save_to_file()/set() updates that same mapping after a
+        # settings PATCH and live engines must observe the change.
+        self.config = config if config is not None else {}
         # A character may select a different Irodori checkpoint without
         # replacing the manager's app-wide engine.  Wrappers are cheap and
         # model weights remain governed by the vendored process-global runtime
@@ -118,6 +128,17 @@ class TTSManager:
             asyncio.AbstractEventLoop, asyncio.Lock
         ] = weakref.WeakKeyDictionary()
         self._character_refresh_locks_guard = threading.Lock()
+        # Drama3 clients capture base URL/launcher settings at construction.
+        # Keep a per-loop refresh lock so a settings PATCH observed by two
+        # concurrent utterances creates one replacement client only.  The old
+        # client is retained until manager cleanup; swapping never cancels an
+        # in-flight request or sends shared-service unload.
+        self._drama3_engine_refresh_locks: weakref.WeakKeyDictionary[
+            asyncio.AbstractEventLoop, asyncio.Lock
+        ] = weakref.WeakKeyDictionary()
+        self._drama3_engine_refresh_locks_guard = threading.Lock()
+        self._drama3_engine_signature: Any | None = None
+        self._drama3_retired_engines: list[Any] = []
         
     def _preprocess_text(self, text: str) -> str:
         """Preprocess text to remove URLs before TTS
@@ -146,7 +167,21 @@ class TTSManager:
             name: Engine name
             engine: TTS engine instance
         """
+        previous = self.engines.get(name)
+        if (
+            name == DRAMA3_TTS_ENGINE_NAME
+            and previous is not None
+            and previous is not engine
+        ):
+            self._drama3_retired_engines.append(previous)
         self.engines[name] = engine
+        if name == DRAMA3_TTS_ENGINE_NAME:
+            try:
+                self._drama3_engine_signature = self._drama3_settings_signature(
+                    self._drama3_tts_settings()
+                )
+            except Exception:
+                self._drama3_engine_signature = None
         
     def set_engine(self, name: str) -> bool:
         """Set current TTS engine
@@ -211,6 +246,8 @@ class TTSManager:
         # forms without copying secrets or unrelated character fields.
         for key in (
             "caption",
+            "voice_caption",
+            "style_caption",
             "irodori_reference_assets",
             "ref_wavs",
             "ref_latents",
@@ -261,6 +298,33 @@ class TTSManager:
         base["_db_character"] = dict(db_character)
         return base
 
+    @staticmethod
+    async def resolve_variant_voice(character: Dict[str, Any]) -> Dict[str, Any]:
+        """Use the paired local voice for an unconfigured general roleplay card only."""
+        row = character.get("_db_character") or {}
+        slug = str(row.get("slug") or "")
+        voice = character.get("voice") or {}
+        if (
+            row.get("character_type") != "roleplay"
+            or not slug.endswith("_general")
+            or voice.get("engine") or voice.get("voice_name") or voice.get("voice_id")
+            or voice.get("speaker_id") is not None or voice.get("parameters")
+        ):
+            return character
+
+        from ..services.character_service import get_character_for_prompt
+
+        base = slug.removesuffix("_general")
+        paired = await get_character_for_prompt(base)
+        # The lookup also accepts aliases. Never substitute a different card
+        # or send text to a cloud provider the general card didn't select.
+        if (
+            not paired or paired.get("slug") != base or paired.get("character_type") != "roleplay"
+            or paired.get("voice_engine") not in {"irodori_tts", "voicevox", "voiceroid", "aivoice"}
+        ):
+            return character
+        return {**character, "voice": TTSManager._db_character_to_voice_config(paired, None)["voice"]}
+
     def _character_refresh_lock_for_current_loop(self) -> asyncio.Lock:
         loop = asyncio.get_running_loop()
         with self._character_refresh_locks_guard:
@@ -297,10 +361,14 @@ class TTSManager:
         try:
             from ..services.character_service import get_character_for_prompt
 
-            db_character = await asyncio.wait_for(
-                get_character_for_prompt(str(character_name)),
-                timeout=1.0,
-            )
+            async with asyncio.timeout(1.0):
+                db_character = await get_character_for_prompt(str(character_name))
+                if not isinstance(db_character, Mapping):
+                    return
+                cached = self.character_configs.get(str(character_name))
+                updated = await self.resolve_variant_voice(
+                    self._db_character_to_voice_config(db_character, cached)
+                )
         except asyncio.TimeoutError:
             print(
                 "[TTSManager] Character voice refresh timed out; "
@@ -317,12 +385,6 @@ class TTSManager:
             )
             return
 
-        if not isinstance(db_character, Mapping):
-            # None means a legitimate cache miss from get_character_for_prompt.
-            return
-
-        cached = self.character_configs.get(str(character_name))
-        updated = self._db_character_to_voice_config(db_character, cached)
         self.character_configs[str(character_name)] = updated
 
         voice = updated.get("voice")
@@ -348,6 +410,45 @@ class TTSManager:
                 self.register_engine(GEMINI_TTS_ENGINE_NAME, gemini_engine)
             if self.current_engine != GEMINI_TTS_ENGINE_NAME:
                 self.set_engine(GEMINI_TTS_ENGINE_NAME)
+            return
+
+        if preferred_engine == DRAMA3_TTS_ENGINE_NAME:
+            # Drama3 is a shared loopback service.  Register one lightweight
+            # client per manager and let the service own model/voice caches;
+            # refreshing a character never unloads or rebuilds that service.
+            if DRAMA3_TTS_ENGINE_NAME not in self.engines:
+                character_params = voice.get("parameters") if isinstance(voice, Mapping) else None
+                target_model = (
+                    character_params.get("drama3_model")
+                    if isinstance(character_params, Mapping)
+                    else None
+                )
+                try:
+                    if target_model:
+                        try:
+                            drama3_engine = await self.create_drama3_tts_engine(
+                                target_model=str(target_model)
+                            )
+                        except TypeError:
+                            drama3_engine = await self.create_drama3_tts_engine()
+                    else:
+                        drama3_engine = await self.create_drama3_tts_engine()
+                except Exception as exc:
+                    print(
+                        "[TTSManager] Drama3 TTS lazy initialization failed; "
+                        f"failing closed ({type(exc).__name__})"
+                    )
+                    # The database is authoritative for this character.  Do
+                    # not let an older engine (especially VOICEVOX) speak
+                    # after a Drama3 selection failed to initialize.
+                    self.current_engine = None
+                    return
+                if drama3_engine is None:
+                    self.current_engine = None
+                    return
+                self.register_engine(DRAMA3_TTS_ENGINE_NAME, drama3_engine)
+            if self.current_engine != DRAMA3_TTS_ENGINE_NAME:
+                self.set_engine(DRAMA3_TTS_ENGINE_NAME)
             return
 
         if preferred_engine == "irodori_tts":
@@ -747,6 +848,130 @@ class TTSManager:
             return None
         return engine
 
+    def _drama3_tts_settings(self) -> Mapping[str, Any]:
+        settings = drama3_settings_from_config(self.config)
+        normalize_drama3_settings(settings)
+        return settings
+
+    @staticmethod
+    def _drama3_freeze_setting(value: Any) -> Any:
+        if isinstance(value, Mapping):
+            return tuple(
+                sorted(
+                    (
+                        str(key),
+                        TTSManager._drama3_freeze_setting(item),
+                    )
+                    for key, item in value.items()
+                )
+            )
+        if isinstance(value, (list, tuple)):
+            return tuple(TTSManager._drama3_freeze_setting(item) for item in value)
+        if isinstance(value, set):
+            return tuple(sorted(TTSManager._drama3_freeze_setting(item) for item in value))
+        try:
+            hash(value)
+        except TypeError:
+            return repr(value)
+        return value
+
+    @classmethod
+    def _drama3_settings_signature(cls, settings: Mapping[str, Any]) -> Any:
+        # Only fields captured by Drama3TTSEngine are included.  Unrelated
+        # fallback-path metadata must not cause a client churn on every PATCH.
+        keys = (
+            "base_url",
+            "model",
+            "voice",
+            "reference_wavs",
+            "seed",
+            "temperature",
+            "top_k",
+            "top_p",
+            "response_format",
+            "timeout",
+            "startup_timeout",
+            "auto_start",
+            "launcher",
+            "v2",
+        )
+        return cls._drama3_freeze_setting(
+            {key: settings.get(key) for key in keys}
+        )
+
+    def _drama3_engine_refresh_lock_for_current_loop(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        with self._drama3_engine_refresh_locks_guard:
+            lock = self._drama3_engine_refresh_locks.get(loop)
+            if lock is None:
+                lock = asyncio.Lock()
+                self._drama3_engine_refresh_locks[loop] = lock
+            return lock
+
+    async def _ensure_drama3_engine_current(self) -> bool:
+        """Refresh a captured Drama3 client after global settings change."""
+
+        if self.current_engine != DRAMA3_TTS_ENGINE_NAME:
+            return True
+        current = self.engines.get(DRAMA3_TTS_ENGINE_NAME)
+        if current is None:
+            return False
+        try:
+            settings = self._drama3_tts_settings()
+            signature = self._drama3_settings_signature(settings)
+        except Exception as exc:
+            print(
+                "[TTSManager] Drama3 settings became invalid; "
+                f"not speaking with a stale client ({type(exc).__name__})"
+            )
+            return False
+        if self._drama3_engine_signature == signature:
+            return True
+
+        lock = self._drama3_engine_refresh_lock_for_current_loop()
+        async with lock:
+            # A concurrent utterance may have refreshed while this call was
+            # waiting for the lock.
+            if self._drama3_engine_signature == signature:
+                return True
+            try:
+                replacement = await self.create_drama3_tts_engine()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                print(
+                    "[TTSManager] Drama3 settings refresh failed; "
+                    f"keeping stale client unused ({type(exc).__name__})"
+                )
+                return False
+            if replacement is None:
+                return False
+            # register_engine retains the previous client for manager cleanup;
+            # it does not cancel active work or call unload on the shared
+            # service.
+            self.register_engine(DRAMA3_TTS_ENGINE_NAME, replacement)
+            return True
+
+    async def create_drama3_tts_engine(
+        self,
+        *,
+        target_model: Optional[str] = None,
+        startup_timeout: Optional[float] = None,
+    ) -> Optional[Drama3TTSEngine]:
+        """Create a client for the configured shared Drama3 service(s)."""
+
+        settings = self._drama3_tts_settings()
+        engine = Drama3TTSEngine(config={"tts_settings": {DRAMA3_TTS_ENGINE_NAME: settings}})
+        init_kwargs: dict[str, Any] = {}
+        if target_model is not None:
+            init_kwargs["target_model"] = target_model
+        if startup_timeout is not None:
+            init_kwargs["startup_timeout"] = startup_timeout
+        ready = await engine.initialize(**init_kwargs)
+        if not ready:
+            return None
+        return engine
+
     async def create_miotts_engine(
         self,
         model_id: Optional[str] = None,
@@ -855,7 +1080,8 @@ class TTSManager:
         )
         if irodori_model is not None:
             engine_kwargs["irodori_model"] = irodori_model
-        engine = IrodoriTTSEngine(**engine_kwargs)
+        # The first construction imports torch, which takes seconds.
+        engine = await asyncio.to_thread(IrodoriTTSEngine, **engine_kwargs)
         
         # Initialize engine
         if not await engine.initialize():
@@ -976,7 +1202,16 @@ class TTSManager:
         print(f"[TTSManager] 音声合成開始 - エンジン: {self.current_engine}, キャラクター: {character_name}, テキスト長: {len(text)}")
             
         # Preprocess text to remove URLs
-        processed_text = self._preprocess_text(text)
+        # Drama3 inline emotion/control tags are part of the model input.  Do
+        # not collapse surrounding whitespace or trim them as the legacy
+        # engine preprocessing does; remove URLs only for the shared safety
+        # rule while preserving the remaining text byte-for-byte.
+        if self.current_engine == DRAMA3_TTS_ENGINE_NAME:
+            processed_text = re.sub(r'https?://[^\s]+', '', text)
+        else:
+            processed_text = self._preprocess_text(text)
+        if self.current_engine == DRAMA3_TTS_ENGINE_NAME and not processed_text.strip():
+            processed_text = ""
         if not processed_text:
             print("[TTSManager] Text is empty after preprocessing")
             return None
@@ -989,6 +1224,10 @@ class TTSManager:
             if character_name and character_name in self.character_configs
             else {}
         )
+        if self.current_engine == DRAMA3_TTS_ENGINE_NAME:
+            if not await self._ensure_drama3_engine_current():
+                print("[TTSManager] Drama3 settings are unavailable; synthesis stopped")
+                return None
         engine = self.engines[self.current_engine]
         if self.current_engine == "irodori_tts":
             selected_engine = await self._irodori_engine_for_character(
@@ -1285,6 +1524,64 @@ class TTSManager:
                 for key in ('speaker_id', 'speed', 'pitch', 'intonation', 'volume', 'voice_name', 'voice_id'):
                     kwargs.pop(key, None)
 
+            elif self.current_engine == DRAMA3_TTS_ENGINE_NAME:
+                voice_config = char_config.get('voice', {})
+                if not isinstance(voice_config, Mapping):
+                    voice_config = {}
+                params = voice_config.get('parameters', {})
+                if not isinstance(params, Mapping):
+                    params = {}
+                try:
+                    drama3_settings = normalize_drama3_character_settings(
+                        params,
+                        base_dir=getattr(engine, "repo_root", None),
+                    )
+                except ValueError as exc:
+                    print(f"[TTSManager] Drama3 character settings are invalid: {exc}")
+                    return None
+                selected_voice = (
+                    drama3_settings.get("voice")
+                    if "drama3_voice" in params
+                    else kwargs.get("voice")
+                )
+                selected_refs = drama3_settings.get(
+                    "reference_wavs",
+                    kwargs.get("reference_wavs", kwargs.get("ref_wavs")),
+                )
+                # Persisted reference assets remain untouched in the
+                # character record, but Drama3's service contract treats a
+                # pre-generated voice file and references as mutually
+                # exclusive.  Voice-file characters therefore use an empty
+                # request list; switching back to ``none`` reuses the saved
+                # assets on the next utterance.
+                effective_voice = selected_voice or getattr(engine, "default_voice", "none")
+                if effective_voice and str(effective_voice).casefold() != "none":
+                    selected_refs = []
+                drama3_kwargs = {
+                    'model': drama3_settings.get('model', kwargs.get('model')),
+                    'voice': selected_voice,
+                    'emotion': drama3_settings.get('emotion', kwargs.get('emotion')),
+                    'reference_wavs': selected_refs,
+                    'seed': drama3_settings.get('seed', kwargs.get('seed')),
+                    'temperature': drama3_settings.get(
+                        'temperature', kwargs.get('temperature')
+                    ),
+                    'top_k': drama3_settings.get('top_k', kwargs.get('top_k')),
+                    'top_p': drama3_settings.get('top_p', kwargs.get('top_p')),
+                    'response_format': kwargs.get('response_format'),
+                }
+                kwargs.update(
+                    {key: value for key, value in drama3_kwargs.items() if value is not None}
+                )
+                # Keep LLM emotion/control tags in the text.  Numeric
+                # speed/pitch fields from the generic pipeline do not belong
+                # to Drama3 and are intentionally not forwarded.
+                for key in (
+                    'speaker_id', 'speed', 'pitch', 'intonation', 'volume',
+                    'voice_name', 'voice_id', 'voice_path', 'ref_wavs',
+                ):
+                    kwargs.pop(key, None)
+
             elif IrodoriTTSEngine is not None and self.current_engine == "irodori_tts" and isinstance(engine, IrodoriTTSEngine):
                 voice_config = char_config.get('voice', {})
                 params = voice_config.get('parameters', {})
@@ -1353,6 +1650,11 @@ class TTSManager:
                     ),
                     'ref_latents': explicit_ref_latents,
                     'caption': voice_config.get('caption', params.get('caption', kwargs.get('caption'))),
+                    'voice_caption': voice_config.get('voice_caption', params.get('voice_caption', kwargs.get('voice_caption'))),
+                    'style_caption': voice_config.get('style_caption', params.get('style_caption', kwargs.get('style_caption'))),
+                    'cfg_scale_voice': params.get('cfg_scale_voice', kwargs.get('cfg_scale_voice')),
+                    'cfg_scale_style': params.get('cfg_scale_style', kwargs.get('cfg_scale_style')),
+                    'cfg_scale_tag': params.get('cfg_scale_tag', kwargs.get('cfg_scale_tag')),
                     'no_ref': voice_config.get('no_ref', params.get('no_ref', kwargs.get('no_ref'))),
                     'seconds': params.get('seconds', kwargs.get('seconds')),
                     'min_seconds': params.get('min_seconds', kwargs.get('min_seconds')),
@@ -1376,7 +1678,20 @@ class TTSManager:
                     'cfg_scale_speaker': params.get('cfg_scale_speaker', kwargs.get('cfg_scale_speaker')),
                     'seed': params.get('seed', kwargs.get('seed')),
                 }
+                # Voice Design is an explicit no-reference mode. Keep saved
+                # assets in the profile for later reuse, but do not pass them
+                # to v5 together with a voice caption.
+                if getattr(engine, "_v5", False) and irodori_kwargs.get("no_ref") is True and str(irodori_kwargs.get("voice_caption") or "").strip():
+                    for key in ("ref_wav", "ref_wavs", "ref_latent", "ref_latents"):
+                        kwargs.pop(key, None)
+                        irodori_kwargs[key] = None
                 kwargs.update({key: value for key, value in irodori_kwargs.items() if value is not None})
+                if getattr(engine, "_v5", False) and params.get("v5_auto_tags") is True:
+                    from .irodori_tags import annotate_speech_if_enabled
+                    processed_text = await annotate_speech_if_enabled(
+                        processed_text, dict(params),
+                        str(kwargs.get("style_caption") or kwargs.get("caption") or ""),
+                    )
                 
         # Synthesize audio with processed text
         try:
@@ -1400,7 +1715,11 @@ class TTSManager:
         # a manager can switch checkpoints without replacing the public engine
         # slot.  Clean both collections, but deduplicate by object identity
         # because the active wrapper is commonly present in both.
-        engines = list(self.engines.values()) + list(self._irodori_engine_cache.values())
+        engines = (
+            list(self.engines.values())
+            + list(self._irodori_engine_cache.values())
+            + list(self._drama3_retired_engines)
+        )
         seen: set[int] = set()
         try:
             for engine in engines:
@@ -1408,14 +1727,17 @@ class TTSManager:
                 if identity in seen:
                     continue
                 seen.add(identity)
-                if hasattr(engine, 'stop_engine'):
-                    engine.stop_engine()
-                elif hasattr(engine, 'cleanup'):
+                # VOICEVOX and AivisSpeech close their HTTP clients before stopping the process.
+                if hasattr(engine, 'cleanup'):
                     if asyncio.iscoroutinefunction(engine.cleanup):
                         await engine.cleanup()
                     else:
                         engine.cleanup()
+                elif hasattr(engine, 'stop_engine'):
+                    engine.stop_engine()
         finally:
             # Do not retain wrappers (and their runtime references) after the
             # manager lifecycle ends, even when one engine cleanup raises.
             self._irodori_engine_cache.clear()
+            self._drama3_retired_engines.clear()
+            self._drama3_engine_signature = None

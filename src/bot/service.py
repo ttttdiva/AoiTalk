@@ -20,6 +20,14 @@ class DiscordBotServiceManager:
         self._config: Optional[Any] = None
         self._task: Optional[asyncio.Task] = None
         self._lock = asyncio.Lock()
+        self._owner_loop: asyncio.AbstractEventLoop | None = None
+
+    def bind_loop(self) -> None:
+        """Bind Discord tasks to the main runtime, not the Web API thread."""
+        loop = asyncio.get_running_loop()
+        if self._owner_loop is not None and self._owner_loop is not loop:
+            raise RuntimeError("Discord Bot owner loop is already bound")
+        self._owner_loop = loop
 
     def configure(self, config: Any) -> None:
         self._config = config
@@ -29,6 +37,14 @@ class DiscordBotServiceManager:
         return lifecycle.snapshot(task_running=task_running)
 
     async def ensure_started(self, config: Optional[Any] = None) -> dict[str, Any]:
+        if self._owner_loop is None:
+            self.bind_loop()
+        owner = self._owner_loop
+        if owner is not asyncio.get_running_loop():
+            if not owner.is_running():
+                raise RuntimeError("Discord Bot owner loop is not running")
+            future = asyncio.run_coroutine_threadsafe(self.ensure_started(config), owner)
+            return await asyncio.shield(asyncio.wrap_future(future))
         if config is not None:
             self.configure(config)
 
@@ -54,6 +70,12 @@ class DiscordBotServiceManager:
             return self.status()
 
     async def stop(self) -> dict[str, Any]:
+        owner = self._owner_loop
+        if owner is not None and owner is not asyncio.get_running_loop():
+            if not owner.is_running():
+                raise RuntimeError("Discord Bot owner loop is not running")
+            future = asyncio.run_coroutine_threadsafe(self.stop(), owner)
+            return await asyncio.shield(asyncio.wrap_future(future))
         task: Optional[asyncio.Task]
         async with self._lock:
             task = self._task
@@ -74,6 +96,8 @@ class DiscordBotServiceManager:
             lifecycle.mark_failed(exc)
             logger.warning("Discord bot stopped with error: %s", exc)
 
+        if task.done() and lifecycle.snapshot().get("state") != "failed":
+            lifecycle.mark_stopped()
         return self.status()
 
     async def _run(self, config: Any) -> None:

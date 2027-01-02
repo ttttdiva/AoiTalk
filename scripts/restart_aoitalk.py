@@ -1,79 +1,115 @@
-"""AoiTalk を最短の停止時間で再起動する（統括・運用者用の正規手順）。
-
-    venv\\Scripts\\python.exe scripts\\restart_aoitalk.py [--timeout 60] [--skip-build] [--force-after N]
-
-1. build  : 85 の Build-AoiTalk-Production.ps1 -Staged で、稼働中の .next を
-            そのままにして frontend/.next-staged を作る（稼働は止めない）。
-2. reserve: POST /api/admin/restart-drain で再起動を予約する。41 は新しい
-            agent work の開始を止め、中断できない区間（外部送信など）が
-            終わったら自分で GPU を解放して正常終了する。中断してよい work は
-            停止時に再キューされ、再起動後に続きから再開する。
-3. stop   : 3000/3002 が閉じるまで待つ。予約が上限時間で取り消されたら、
-            41 は元の状態に戻っているので、何も変えずに終了する。
-            --force-after N のときは、N 秒たっても drain が終わらなければ、
-            中断できない区間が開いていない限り、41 の main.py を process tree
-            ごと強制終了して先へ進む（止まった生成などで待ち続けないため）。
-4. swap   : .next-staged を .next に切り替える（数秒）。使えないときだけ、
-            停止中に従来どおり build する。
-5. start  : 前の supervisor の子（Start-AoiTalk-Supervised.ps1）の終了を確認し、
-            85 supervisor（127.0.0.1:6044）から起動する。--restart-supervisor の
-            ときは、その前に supervisor をタスク 85_CaddyGateway - Supervisor で
-            入れ替える（41 の launcher は supervisor の job object に入っていて
-            supervisor と一緒に終わるので、41 の停止中にだけ行う）。
-6. verify : health（新しい boot_id）、ログイン画面、管理者ログインを確認する。
-
-拒否・失敗のときは終了コード 2（41 は稼働のまま、設定変更なし）。
-停止後の確認に失敗したときは 3（41 が何も応答していなければ、その前に
-start と verify を 1 回だけやり直す）。停止したまま supervisor から起動できない
-ときは 4 で、出力の recovery に復旧手順を出す（復旧後は --start-only で
-start と verify だけを行う）。秘密値は表示しない。
-"""
+"""ビルドと再起動を分離し、あらゆる作業に優先して即時に再起動する。"""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
+from datetime import datetime, timezone
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
-import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
 import uuid
 from pathlib import Path
 
-AOI = Path(__file__).resolve().parents[1]
+if __name__ == "__main__":
+    import runtime_snapshot
+
+    try:
+        sys.exit(runtime_snapshot.run(
+            __file__,
+            selected=any(arg in sys.argv for arg in ("--start-only", "--verify-after", "--handoff")),
+            lock=False,
+        ))
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        sys.exit(f"起動ソースを用意できません。{error}")
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from src.runtime_paths import HOME_ROOT as AOI, SOURCE_ROOT, home_for  # noqa: E402
+
+
 GW = Path(os.environ.get("AOITALK_GATEWAY_ROOT") or AOI.parent / "85_CaddyGateway")
 HEALTH_URL = "http://127.0.0.1:3000/api/health"
 LOGIN_URL = "http://127.0.0.1:3002/at/login"
 SUPERVISOR_URL = "http://127.0.0.1:6044/at/.gateway/mobile/runtime"
 SUPERVISOR_HEADERS = {"Host": "127.0.0.1:6044"}
 SUPERVISOR_HEALTH_URL = "http://127.0.0.1:6199/__supervisor/healthz"
-POLL_SECONDS = 5.0
-# The server cancels its own reservation at the deadline; this only bounds the wait.
-LOCAL_SLACK_SECONDS = 120.0
 LAUNCHER_SCRIPT = "Start-AoiTalk-Supervised.ps1"
 LAUNCHER_EXIT_WAIT_SECONDS = 120.0
+LAUNCHER_FORCE_WAIT_SECONDS = 5.0
 START_ATTEMPTS = 3
-# After the supervisor reports ready, the new boot must answer /api/health.
 NEW_BOOT_WAIT_SECONDS = 30.0
-# After its ports closed, the previous main.py gets this long to end by itself.
+START_STALL_SECONDS = 300.0
+START_CEILING_SECONDS = 1500.0
+BOOT_POLL_SECONDS = 2.0
+NEXT_PORT = 3002
+SLOW_START_CODES = {"startup_timeout", "service_not_ready"}
+RETRYABLE_START_CODES = {"startup_failed", "port_conflict"}
 MAIN_EXIT_WAIT_SECONDS = 60.0
-# A forced stop never interrupts these: an external send or partial write may be open.
-UNFORCEABLE_REASONS = {"agent_work_non_preemptible"}
-# 41 is stopped and the supervisor did not start it: the operator must act now.
+FORCE_EXIT_GRACE_SECONDS = 15.0
+FORCE_PORT_WAIT_SECONDS = 20.0
 EXIT_START_BLOCKED = 4
 START_ONLY_COMMAND = r"venv\Scripts\python.exe scripts\restart_aoitalk.py --start-only"
 SUPERVISOR_TASK = "85_CaddyGateway - Supervisor"
+GATE_TIMEOUT_SECONDS = 1.0
+BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
 
-sys.path.insert(0, str(AOI / "plugins" / "AoiTalk_Plugin"))
-sys.path.insert(0, str(AOI))
+sys.path.insert(0, str(SOURCE_ROOT / "plugins" / "AoiTalk_Plugin"))
+
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+
+from scripts import build_native_runtime as native, native_bins, runtime_snapshot, start_native, windows_supervisor  # noqa: E402
+
+
+_web_headers: dict[str, str] | None = None
+_stopped_at_wall: float | None = None
+
+
+async def operator_session(fn):
+    """Use the authenticated Web request or the existing CLI operator login."""
+    if _web_headers is None:
+        from aoitalk_plugin import aoitalk_manage
+
+        return await aoitalk_manage._session(fn)
+    from types import SimpleNamespace
+    import httpx
+
+    async with httpx.AsyncClient(
+        base_url="http://127.0.0.1:3000", headers=_web_headers,
+        trust_env=False, follow_redirects=False, timeout=10.0,
+    ) as client:
+        return await fn(SimpleNamespace(http=client))
+
+
+def read_web_request() -> str:
+    global _web_headers
+    from src.services.managed_admin_restart import AUTH_HEADERS
+
+    try:
+        raw = sys.stdin.buffer.read(65537)
+        if len(raw) > 65536:
+            raise ValueError
+        request = json.loads(raw)
+        boot_id = str(uuid.UUID(request["boot_id"]))
+        headers = request["headers"]
+        if not isinstance(headers, dict) or not headers or any(
+            key not in AUTH_HEADERS or not isinstance(value, str)
+            or "\r" in value or "\n" in value
+            for key, value in headers.items()
+        ):
+            raise ValueError
+    except (ValueError, TypeError, KeyError, OSError):
+        raise Abort("pre", "Web再起動要求を読み取れません") from None
+    _web_headers = headers
+    return boot_id
 
 
 class Abort(Exception):
@@ -83,7 +119,99 @@ class Abort(Exception):
 
 
 def emit(stage: str, **fields) -> None:
-    print(json.dumps({"stage": stage, **fields}, ensure_ascii=False), flush=True)
+    print(json.dumps({"timestamp": datetime.now(timezone.utc).isoformat(), "stage": stage, **fields}, ensure_ascii=False), flush=True)
+
+
+def invoking_process() -> tuple[int, str | None]:
+    """PID and name of the caller, looking past the Windows venv redirector."""
+    pid = os.getppid()
+    try:
+        import psutil
+
+        process = psutil.Process()
+        parent = process.parent()
+        if (parent is not None and sys.prefix != sys.base_prefix
+                and os.path.normcase(parent.exe()) == os.path.normcase(sys.executable)):
+            pid, parent = parent.ppid(), parent.parent()
+        return pid, parent.name() if parent is not None else None
+    except Exception:  # noqa: BLE001 - the caller may be gone or protected
+        return pid, None
+
+
+def record_execution(mode: str) -> None:
+    """Append who ran this operator. Never record arguments, environment or user data.
+
+    A restart is also the recovery path, so a failed write is reported and ignored.
+    """
+    try:
+        parent_pid, parent_name = invoking_process()
+        line = json.dumps({
+            "execution_id": str(uuid.uuid4()),
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "mode": mode,
+            "parent_pid": parent_pid,
+            "parent_name": parent_name,
+            "cwd": os.getcwd(),
+        }) + "\n"
+        log = AOI / "logs" / "maintenance" / "restart-audit.jsonl"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        with log.open("ab", buffering=0) as out:
+            out.write(line.encode("ascii"))
+    except Exception as exc:  # noqa: BLE001 - never block a restart or recovery
+        emit("audit", ok=False, error=type(exc).__name__)
+
+
+def lower_priority() -> None:
+    """Lower the current build process priority so it never starves running work."""
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32
+            kernel32.SetPriorityClass(kernel32.GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS)
+        except Exception:  # noqa: BLE001 - best effort
+            pass
+    else:
+        try:
+            os.nice(10)
+        except Exception:  # noqa: BLE001 - best effort
+            pass
+
+
+@contextlib.contextmanager
+def startup_gate():
+    """Try the 58/85 launch gate briefly; never block or refuse a restart if unavailable."""
+    if os.name != "nt":
+        emit("gate", action="skipped", reason="not_windows")
+        yield None
+        return
+    started = time.monotonic()
+    with contextlib.ExitStack() as locks:
+        acquired_flag = False
+        try:
+            locks.enter_context(start_native.backup_start_gate(GW, timeout=GATE_TIMEOUT_SECONDS, clock=time))
+            acquired_flag = True
+        except TimeoutError:
+            emit("gate", action="skipped", reason="timeout",
+                 wait_seconds=round(time.monotonic() - started, 3))
+        except Exception as exc:  # noqa: BLE001 - restart never stops on gate errors
+            emit("gate", action="skipped", reason="error", error=type(exc).__name__,
+                 wait_seconds=round(time.monotonic() - started, 3))
+        if not acquired_flag:
+            yield None
+            return
+        acquired = datetime.now(timezone.utc).isoformat()
+        waited = round(time.monotonic() - started, 3)
+        state = {"stopped_at": None}
+        try:
+            emit("gate", action="acquired", acquired_at=acquired, wait_seconds=waited)
+            yield state
+        finally:
+            locks.close()
+            elapsed = (time.monotonic() - state["stopped_at"] if state["stopped_at"] is not None else None)
+            emit("gate", action="released", acquired_at=acquired,
+                 released_at=datetime.now(timezone.utc).isoformat(), wait_seconds=waited,
+                 stopped_to_release_seconds=round(elapsed, 3) if elapsed is not None else None)
 
 
 def http_json(url: str, *, method: str = "GET", headers=None, timeout: float = 10):
@@ -92,8 +220,10 @@ def http_json(url: str, *, method: str = "GET", headers=None, timeout: float = 1
         url, method=method, headers=headers or {}, data=b"" if method == "POST" else None
     )
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with windows_supervisor.OPEN.open(request, timeout=timeout) as response:
             raw, status = response.read(), response.status
+            if url == LOGIN_URL and not raw.strip():
+                return None, None
     except urllib.error.HTTPError as exc:
         raw, status = exc.read(), exc.code
     except Exception:  # noqa: BLE001 - refused / timeout
@@ -117,259 +247,548 @@ def health() -> dict | None:
     return body if status == 200 and isinstance(body, dict) and body.get("status") == "ok" else None
 
 
-def run_build(*, staged: bool) -> str:
-    """Run 85's branded build; staged leaves the served .next untouched."""
-    stage = "build" if staged else "rebuild"
-    pwsh = shutil.which("pwsh") or shutil.which("pwsh.exe")
-    script = GW / "scripts" / "Build-AoiTalk-Production.ps1"
-    if not pwsh or not script.is_file():
-        raise Abort(stage, "pwsh または 85 の Build-AoiTalk-Production.ps1 が見つかりません",
-                    code=2 if staged else 3)
-    # Output goes to a file: a pipe inherited by a long-lived child hung earlier scripts.
-    log_dir = AOI / "logs"
-    log_dir.mkdir(parents=True, exist_ok=True)
-    fd, log_name = tempfile.mkstemp(prefix="aoitalk-staged-build-", suffix=".log", dir=log_dir)
-    started = time.monotonic()
+def main_revision_safe() -> str | None:
     try:
-        with os.fdopen(fd, "wb") as log:
-            process = subprocess.Popen(
-                [pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)]
-                + (["-Staged"] if staged else []),
-                cwd=str(GW), stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-            )
-            try:
-                code = process.wait(3600)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
-                code = "timeout"
-    except BaseException:
-        Path(log_name).unlink(missing_ok=True)
-        raise
-    text = Path(log_name).read_text(encoding="utf-8", errors="replace")
-    match = re.search(r"AoiTalk staged build: (current|staged)", text) if staged else None
-    if code != 0 or (staged and not match):
-        reason = "staged build に失敗しました（41 は稼働のまま）" if staged else "停止中の build に失敗しました"
-        raise Abort(stage, reason, code=2 if staged else 3, log=log_name, tail=text[-1200:])
-    Path(log_name).unlink(missing_ok=True)
-    result = match.group(1) if match else "built"
-    emit(stage, ok=True, result=result, seconds=round(time.monotonic() - started))
-    return result
+        return runtime_snapshot.main_revision(AOI)
+    except Exception:  # noqa: BLE001
+        return None
 
 
-async def reserve_and_wait(boot_id: str, timeout: float, *, force_after: float | None = None) -> bool:
-    """Reserve the restart and follow it until 41 has started its shutdown.
-
-    Returns True when ``force_after`` passed with only forceable work left:
-    the caller then stops 41 by force.
-    """
-    from aoitalk_plugin import aoitalk_manage
-
-    operation_id = f"restart-{uuid.uuid4()}"
-
-    async def call(client):
-        response = await client.http.post(
-            "/api/admin/restart-drain",
-            # The reservation must outlive the force deadline it serves.
-            json={"expected_boot_id": boot_id, "operation_id": operation_id,
-                  "timeout_seconds": timeout if force_after is None else max(timeout, force_after + 60)},
+def native_environment() -> dict[str, str]:
+    """Use only the public settings that the supervised launcher resolves."""
+    if GW != AOI.parent / "85_CaddyGateway":
+        raise Abort("build", "起動と再起動の Gateway が異なります")
+    source = SOURCE_ROOT
+    script = source / "scripts" / "start_aoitalk_native.ps1"
+    try:
+        result = subprocess.run(
+            windows_supervisor.ps(script, "-PublicSettings"), cwd=AOI,
+            env={key: value for key, value in os.environ.items() if key.upper() in {
+                "PATH", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT",
+                "USERPROFILE", "APPDATA", "LOCALAPPDATA", "PROGRAMFILES", "PROGRAMDATA",
+                "TEMP", "TMP", "TMPDIR",
+            }},
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=30,
+            creationflags=windows_supervisor.HIDDEN,
         )
-        body = response.json() if response.content else {}
-        if response.status_code in (404, 405):
-            # A 41 started before the drain API existed (a catch-all route
-            # answers 405): one idle-only graceful shutdown attempt, never a
-            # retry loop.
-            legacy = await client.http.post(
-                "/api/admin/shutdown",
-                json={"expected_boot_id": boot_id, "operation_id": operation_id},
-            )
-            legacy_body = legacy.json() if legacy.content else {}
-            if legacy.status_code == 200 and legacy_body.get("success"):
-                emit("reserve", ok=True, mode="legacy_shutdown")
-                return {"stopping": True}
-            return {"refused": legacy_body.get("error") or f"http_{legacy.status_code}"}
-        if response.status_code != 202:
-            return {"refused": body.get("error") or f"http_{response.status_code}"}
-        emit("reserve", ok=True, operation_id=operation_id,
-             deadline_at=body.get("deadline_at"), waiting_count=body.get("waiting_count"))
-        reserved = time.monotonic()
-        local_deadline = reserved + timeout + LOCAL_SLACK_SECONDS
-        if force_after is not None:
-            local_deadline = max(local_deadline, reserved + force_after + LOCAL_SLACK_SECONDS)
-        last = None
-        try:
-            while time.monotonic() < local_deadline:
-                await asyncio.sleep(POLL_SECONDS)
-                try:
-                    response = await client.http.get("/api/admin/restart-drain")
-                except Exception:  # noqa: BLE001 - the server may be going away
-                    if listening(3000):
-                        continue
-                    return {"stopping": True}
-                if response.status_code != 200:
-                    continue
-                status = response.json()
-                if status.get("boot_id") != boot_id:
-                    return {"stopping": True}
-                state = status.get("state")
-                if state == "shutting_down":
-                    return {"stopping": True}
-                if state == "idle":
-                    return {"cancelled": status.get("last_result") or {}}
-                view = (status.get("waiting_count"), tuple(status.get("waiting_reasons") or ()))
-                if view != last:
-                    last = view
-                    emit("drain", waiting_count=view[0], waiting_reasons=list(view[1]),
-                         waiting_items=status.get("waiting_items"),
-                         remaining_seconds=status.get("remaining_seconds"))
-                if (force_after is not None and time.monotonic() - reserved >= force_after
-                        and not UNFORCEABLE_REASONS & set(view[1])):
-                    # The reservation stays: new work remains refused until the stop.
-                    return {"force": list(view[1])}
-            reason = "script_timeout"
-        except (asyncio.CancelledError, KeyboardInterrupt):
-            reason = "script_interrupted"
-        # Leave nothing half-done: hand the gates back to normal operation.
-        try:
-            await client.http.delete("/api/admin/restart-drain")
-        except Exception:  # noqa: BLE001
-            pass
-        return {"cancelled": {"reason": reason}}
+        if result.returncode:
+            raise ValueError("branding")
+        fields = json.loads(result.stdout.decode("utf-8-sig"))
+        allowed = {"AOITALK_PUBLIC_BASE_PATH", "NEXT_PUBLIC_BASE_PATH", "AOITALK_NEXT_PORT", "NEXT_PORT"}
+        for name in native.WEB_ENV:
+            allowed.update(("AOITALK_" + name, "NEXT_PUBLIC_" + name))
+        if (not isinstance(fields, dict) or fields.keys() != allowed
+                or any(not isinstance(value, str) for value in fields.values())):
+            raise ValueError("public settings")
+        return start_native.launch_environment(AOI, {**os.environ, **fields}, 3000, NEXT_PORT)
+    except Exception as error:
+        raise Abort("build", "公開パス・ポート・ブランド設定を確認できません",
+                    error=type(error).__name__) from error
 
+
+def build_copy(source: Path, env: dict, reuse=None):
+    digest, built = native_bins.ensure(AOI, source=source)
+    emit("build", binaries="built" if built else "verified", source=digest)
+    runtime_snapshot.dependencies(AOI, source, "browser")
+    candidate = native.build(root=AOI, source=source, environ=env, reuse=reuse)
+    if candidate.metadata["revision"] != source.name:
+        raise native.BuildError("起動するコミットと実行世代が一致しません。")
+    return candidate
+
+
+def _list_valid_generations(env: dict) -> list[tuple[float, str, native.NativeRuntime]]:
+    """List valid built generations sorted newest-first by manifest mtime."""
+    store = native._store(AOI)
+    candidates: list[tuple[float, str, native.NativeRuntime]] = []
+    seen: set[str] = set()
+    pointer = native._pointer(AOI)
+    order: list[str] = []
+    for key in ("current", "previous"):
+        name = pointer.get(key)
+        if isinstance(name, str) and name:
+            order.append(name)
+    if store.is_dir():
+        for entry in store.iterdir():
+            if entry.is_dir() and re.fullmatch("[0-9a-f]{64}", entry.name):
+                order.append(entry.name)
+    for name in order:
+        if name in seen:
+            continue
+        seen.add(name)
+        try:
+            rt = native.resolve_runtime(root=AOI, generation=name, environ=env)
+            manifest = store / name / "manifest.json"
+            mtime = manifest.stat().st_mtime if manifest.exists() else 0.0
+            candidates.append((mtime, name, rt))
+        except Exception:  # noqa: BLE001 - skip broken/incompatible generations
+            continue
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return candidates
+
+
+def select_existing_generation(env: dict, *, target_revision: str | None = None) -> tuple[str, str | None, str | None]:
+    """Pick the built generation for an immediate restart without building.
+
+    Returns ``(candidate_generation, fallback_generation, candidate_revision)``.
+    Refuses ONLY when zero runnable built generations exist.
+    """
+    valid = _list_valid_generations(env)
+    if not valid:
+        raise Abort("pre", "起動できるビルド済み世代が1つもありません", code=2)
+    pointer = native._pointer(AOI)
+    chosen = None
+    if target_revision:
+        for _mtime, _name, rt in valid:
+            if rt.metadata.get("revision") == target_revision:
+                chosen = rt
+                break
+    if chosen is None:
+        chosen = valid[0][2]
+    fallback = None
+    for candidate_name in (pointer.get("current"), pointer.get("previous")):
+        if candidate_name and candidate_name != chosen.generation:
+            if any(name == candidate_name for _m, name, _rt in valid):
+                fallback = candidate_name
+                break
+    if fallback is None:
+        for _m, name, _rt in valid:
+            if name != chosen.generation:
+                fallback = name
+                break
+    return chosen.generation, fallback, chosen.metadata.get("revision")
+
+
+def previous_runtime(env: dict):
+    pointer = native._pointer(AOI)
+    if not pointer["current"]:
+        return None
     try:
-        result = await aoitalk_manage._session(call)
-    except aoitalk_manage.ManageError as exc:
-        raise Abort("reserve", f"管理者ログインに失敗しました: {exc.code}") from None
-    if "force" in result:
-        emit("drain", ok=False, force=True, waiting_reasons=result["force"])
-        return True
-    if "refused" in result:
-        raise Abort("reserve", f"再起動予約が拒否されました: {result['refused']}")
-    if "cancelled" in result:
-        last = result["cancelled"]
-        raise Abort("drain", f"再起動予約は取り消されました: {last.get('reason')}",
-                    waiting_reasons=last.get("waiting_reasons"),
-                    waiting_items=last.get("waiting_items"))
-    return False
+        source = runtime_snapshot.selected_source(AOI)
+    except FileNotFoundError:
+        first = runtime_snapshot._git(
+            SOURCE_ROOT, "log", "-1", "--format=%H", "--diff-filter=A",
+            "HEAD", "--", "scripts/runtime_snapshot.py",
+        )
+        source = runtime_snapshot.snapshot(AOI, first)
+        emit("build", initial_recovery=first)
+        return build_copy(source, env)
+    try:
+        previous = native.resolve_runtime(root=AOI, environ=env)
+    except native.BuildError:
+        return build_copy(source, env)
+    native_bins.ensure(AOI, source=source)
+    return previous
+
+
+def run_update_build() -> tuple[str, str | None, str] | None:
+    """Build main latest at low priority under build.lock.
+
+    Returns ``(candidate_gen, fallback_gen, revision)``, or ``None`` if another
+    update build is already running (it will pick up the newest main).
+    If main advances during the build, skips intermediate commits and builds
+    only the latest.
+    """
+    lower_priority()
+    try:
+        lock_ctx = runtime_snapshot.build_lock(AOI, blocking=False)
+        with lock_ctx:
+            env = native_environment()
+            fallback = previous_runtime(env)
+            target_rev = runtime_snapshot.main_revision(AOI)
+            while True:
+                started = time.monotonic()
+                emit("build", action="start", revision=target_rev)
+                source = runtime_snapshot.snapshot(AOI, target_rev)
+                candidate = build_copy(source, env, fallback)
+                latest_rev = runtime_snapshot.main_revision(AOI)
+                emit("build", ok=True, generation=candidate.generation, revision=target_rev,
+                     seconds=round(time.monotonic() - started),
+                     superseded=(latest_rev != target_rev))
+                if latest_rev != target_rev:
+                    target_rev = latest_rev
+                    continue
+                fallback_gen = fallback.generation if fallback else None
+                if fallback_gen == candidate.generation:
+                    pointer = native._pointer(AOI)
+                    prior = pointer.get("previous")
+                    fallback_gen = prior if prior and prior != candidate.generation else None
+                return candidate.generation, fallback_gen, target_rev
+    except BlockingIOError:
+        emit("build", action="skipped", reason="build_already_running")
+        return None
+    except Abort:
+        raise
+    except Exception as error:
+        raise Abort("build", "実行世代を用意できないため、稼働状態を変更しません",
+                    error=type(error).__name__,
+                    detail=str(error) if isinstance(error, (native.BuildError, native_bins.BinaryError)) else None) from error
+
+
+def spawn_update_detached(revision: str | None = None) -> None:
+    """Start ``restart_aoitalk.py --update`` detached at low priority after boot."""
+    log = AOI / "logs" / "maintenance" / "auto-update.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    if os.name == "nt":
+        flags |= (
+            getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            | BELOW_NORMAL_PRIORITY_CLASS
+        )
+    script = AOI / "scripts" / "restart_aoitalk.py"
+    with log.open("ab") as out:
+        subprocess.Popen(
+            [sys.executable, "-B", "-u", str(script), "--update"],
+            cwd=AOI, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT,
+            close_fds=True, creationflags=flags,
+        )
+    emit("update", action="spawned", target_revision=revision, log=str(log))
+
+
+@contextlib.contextmanager
+def prepared_generation(generation: str):
+    """Pin selection across stop and swap. Never keep a lock during boot."""
+    env = native_environment()
+    with contextlib.ExitStack() as locks:
+        try:
+            selection = locks.enter_context(native.prepared_activation(
+                generation, root=AOI, environ=env,
+            ))
+            if selection.generation != generation:
+                raise Abort("build", "事前確認後に起動世代が変更されました")
+        except Abort:
+            raise
+        except Exception as exc:
+            raise Abort("build", "停止前の実行世代を確認できません",
+                        error=type(exc).__name__) from exc
+        yield selection
+
+
+def select_generation(selection: native.PreparedActivation, previous: str | None = None) -> None:
+    try:
+        native.resolve_runtime(root=AOI, generation=selection.generation, environ=native_environment())
+        selected = selection.commit(previous=previous)
+    except Exception as exc:
+        raise Abort(
+            "swap", "停止後の世代照合または選択に失敗しました", code=3,
+            error=type(exc).__name__, generation=selection.generation,
+            recovery=f"対応するソース・公開設定と選択世代を再確認後、{START_ONLY_COMMAND} で復旧してください",
+        ) from exc
+    emit("swap", ok=True, generation=selected.generation)
+
+
+def main_entry() -> Path:
+    try:
+        return runtime_snapshot.selected_source(AOI) / "main.py"
+    except FileNotFoundError:
+        return AOI / "main.py"
 
 
 def main_processes() -> list:
     """This checkout's running main.py processes (the venv launcher at the top)."""
     from src.utils.aoitalk_processes import main_processes as find
 
-    return find(AOI / "main.py")
+    return find(main_entry())
+
+
+def serving_main_processes(*, stage: str) -> list:
+    """Require a single serving root, including a Windows venv redirector."""
+    from types import SimpleNamespace
+    from src.utils.aoitalk_processes import boot_members
+
+    try:
+        candidates = main_processes()
+        if len(candidates) == 1:
+            root = candidates[0]
+            members = boot_members(root, main_entry())
+
+            def owns_pid(pid):
+                return root.is_running() and any(
+                    member.pid == pid and member.is_running() for member in members
+                )
+
+            owner = SimpleNamespace(owns_pid=owns_pid)
+            ports = (3000, NEXT_PORT) if stage == "verify" else (3000,)
+            if all(windows_supervisor.listener_owned(port, owner) for port in ports):
+                return candidates
+    except Exception as error:
+        raise Abort(stage, "起動プロセスの所有権を確認できません",
+                    code=3 if stage == "verify" else 2, error=type(error).__name__) from error
+    raise Abort(stage, "3000 の所有者をこの環境の main.py と照合できません",
+                code=3 if stage == "verify" else 2)
+
+
+def ensure_ports_owned_by_aoitalk() -> None:
+    """Refuse ONLY when port 3000 or 3002 is held by a non-AoiTalk program."""
+    from types import SimpleNamespace
+    from src.utils.aoitalk_processes import boot_members
+
+    busy_ports = [port for port in (3000, NEXT_PORT) if listening(port)]
+    if not busy_ports:
+        return
+    try:
+        candidates = main_processes()
+        if not candidates:
+            raise Abort("pre", f"ポート {busy_ports} を AoiTalk 以外のプログラムが使用中です", code=2,
+                        **diagnose_start_failure())
+        member_pids: set[int] = set()
+        for root in candidates:
+            if not root.is_running():
+                continue
+            for member in boot_members(root, main_entry()):
+                if member.is_running():
+                    member_pids.add(member.pid)
+        owner = SimpleNamespace(owns_pid=lambda pid: pid in member_pids)
+        foreign = [port for port in busy_ports if not windows_supervisor.listener_owned(port, owner)]
+    except Abort:
+        raise
+    except Exception as error:
+        raise Abort("pre", f"ポート {busy_ports} の所有者を確認できません", code=2,
+                    error=type(error).__name__) from error
+    if foreign:
+        raise Abort("pre", f"ポート {foreign} を AoiTalk 以外のプログラムが使用中です", code=2,
+                    **diagnose_start_failure())
 
 
 def kill_main(processes: list, reason: str) -> None:
-    from src.utils.aoitalk_processes import kill_tree
+    from src.utils.aoitalk_processes import BootIdentityError, kill_tree
 
     for process in processes:
-        kill_tree(process)
+        try:
+            kill_tree(process, main_py=main_entry())
+        except BootIdentityError as error:
+            raise Abort("stop", "プロセスの所有権を再確認できないため終了しません",
+                        code=3, pid=process.pid) from error
     emit("stop", forced=True, reason=reason, pids=[process.pid for process in processes])
 
 
-def force_stop() -> None:
-    """Kill this checkout's main.py and its children (Next.js, launchers).
+def app_log() -> Path | None:
+    from src.utils.aoitalk_processes import newest_app_log
 
-    Preemptible AgentWork leases expire and are retried after the restart; the
-    caller never forces while a non-preemptible section is open.
-    """
-    processes = main_processes()
-    if processes:
-        kill_main(processes, "force_after")
+    return newest_app_log(AOI / "main.py")
+
+
+def last_boot_failure() -> dict | None:
+    log = app_log()
+    if log is None:
+        return None
+    try:
+        with log.open("rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            handle.seek(max(0, handle.tell() - 60000))
+            tail = handle.read().decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    errors = [line.strip() for line in tail.splitlines()
+              if re.match(r"^[\w.]*(Error|Exception|AlreadyRunning): ", line.strip())]
+    return {"log": str(log), "error": errors[-1][:500]} if errors else None
+
+
+def diagnose_start_failure() -> dict:
+    from src.utils.owned_launch import port_holders
+
+    try:
+        holders = port_holders(3000, NEXT_PORT)
+    except Exception:  # noqa: BLE001
+        holders = None
+    return {"last_boot_failure": last_boot_failure(), "port_holders": holders}
+
+
+def cleanup_leftovers() -> dict:
+    from src.utils.aoitalk_processes import boot_is_starting
+
+    report: dict = {"main_killed": [], "main_starting": [], "frontend": None}
+    leftover = main_processes()
+    starting = [process for process in leftover if boot_is_starting(process, main_entry())]
+    stale = [process for process in leftover if process not in starting]
+    report["main_starting"] = [process.pid for process in starting]
+    if stale:
+        kill_main(stale, "leftover")
+        report["main_killed"] = [process.pid for process in stale]
+    try:
+        from src.utils.frontend_launch import reap_stale_frontend
+
+        reaped = reap_stale_frontend(AOI, NEXT_PORT)
+        report["frontend"] = {"outcome": reaped.outcome, "killed": reaped.termination.killed,
+                              "survivors": reaped.termination.survivors,
+                              "not_ours": reaped.termination.skipped,
+                              "kept": reaped.termination.kept}
+    except Exception as exc:  # noqa: BLE001
+        report["frontend"] = {"error": type(exc).__name__}
+    if report["main_killed"] or (report["frontend"] or {}).get("killed") or (report["frontend"] or {}).get("kept"):
+        emit("cleanup", **report)
+    return report
+
+
+def boot_fingerprint():
+    from src.utils.aoitalk_processes import boot_progress_fingerprint
+    from src.utils.frontend_launch import frontend_launcher_pids
+
+    return boot_progress_fingerprint(
+        main_processes(), main_entry(), log=app_log(),
+        frontend_pids=frontend_launcher_pids(AOI, NEXT_PORT),
+    )
+
+
+def wait_progressing_boot(old_boot_id: str | None) -> tuple[str | None, dict]:
+    from src.utils.owned_launch import wait_while_progressing
+
+    def new_boot() -> str | None:
+        check_boot()
+        current = health()
+        boot_id = current.get("boot_id") if current else None
+        return str(boot_id) if boot_id and boot_id != old_boot_id else None
+
+    result = wait_while_progressing(
+        new_boot, boot_fingerprint, alive=lambda: bool(main_processes()),
+        stall_seconds=START_STALL_SECONDS, ceiling_seconds=START_CEILING_SECONDS,
+        poll_seconds=BOOT_POLL_SECONDS,
+    )
+    info = {"reason": result.reason, "waited_seconds": round(result.waited_seconds),
+            "idle_seconds": round(result.idle_seconds)}
+    if result.value is None or result.waited_seconds >= 5:
+        emit("start", boot_wait=info)
+    return result.value, info
+
+
+def force_stop(processes: list | None = None) -> None:
+    owned = main_processes() if processes is None else processes
+    alive = [process for process in owned if process.is_running()]
+    if alive:
+        kill_main(alive, "immediate_restart")
     elif listening(3000):
-        raise Abort("stop", "3000 を持つ 41 の main.py が見つからないため、強制停止しません", code=2)
+        raise Abort("stop", "3000 を持つ 41 の main.py が見つからないため、停止しません", code=2)
 
 
-def wait_stopped(processes: list, *, graceful_only: bool = False) -> None:
-    """Stopped means the previous boot's main.py ended, not only that its ports closed.
-
-    2026-10-30 13:30: PID 57800 closed 3000/3002 and kept running its background
-    workers; one that does not end after its ports closed is killed with its tree.
-    """
-    deadline = time.monotonic() + 300
+def wait_stopped(processes: list) -> None:
+    deadline = time.monotonic() + FORCE_EXIT_GRACE_SECONDS
     while listening(3000) or listening(3002):
         if time.monotonic() >= deadline:
-            raise Abort("stop", "graceful shutdown 後 5 分たっても 3000/3002 が閉じません", code=3)
-        time.sleep(2)
-    exit_deadline = time.monotonic() + MAIN_EXIT_WAIT_SECONDS
+            force_stop(processes)
+            deadline = time.monotonic() + FORCE_PORT_WAIT_SECONDS
+            while listening(3000) or listening(3002):
+                if time.monotonic() >= deadline:
+                    raise Abort("stop", "強制停止後も3000/3002が閉じません", code=3,
+                                **diagnose_start_failure())
+                time.sleep(2)
+            break
+        time.sleep(1)
+    exit_deadline = time.monotonic() + min(MAIN_EXIT_WAIT_SECONDS, FORCE_EXIT_GRACE_SECONDS)
     alive = [process for process in processes if process.is_running()]
     while alive and time.monotonic() < exit_deadline:
-        time.sleep(2)
+        time.sleep(1)
         alive = [process for process in alive if process.is_running()]
     if alive:
-        if graceful_only:
-            raise Abort("stop", "正常停止後も旧 main が終了していません", code=3,
-                        pids=[process.pid for process in alive])
         kill_main(alive, "outlived_shutdown")
+        alive = [process for process in alive if process.is_running()]
+        if alive:
+            raise Abort("stop", "強制停止後も旧 main が終了していません", code=3,
+                        pids=[process.pid for process in alive])
     emit("stop", ok=True)
 
 
-def swap_frontend() -> None:
-    from src.service_manager._frontend_build import (
-        _frontend_build_rebuild_reason,
-        promote_staged_frontend_build,
-    )
-
-    try:
-        emit("swap", ok=True, result=promote_staged_frontend_build(AOI))
-    except Exception as exc:  # noqa: BLE001 - the previous .next is restored
-        emit("swap", ok=False, reason=type(exc).__name__)
-    # Startup refuses a build that does not match the source.  Only when the
-    # staged build could not be used, fall back to building while stopped.
-    reason, _ = _frontend_build_rebuild_reason(AOI / "frontend")
-    if reason:
-        emit("swap", ok=False, reason=reason, note="停止中に build します")
-        run_build(staged=False)
-
-
 def powershell(command: str, *, timeout: float = 60) -> subprocess.CompletedProcess | None:
-    """Run Windows PowerShell; None when it could not run or timed out."""
     try:
         return subprocess.run(
             ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
              "-Command", command],
-            capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL,
+            cwd=AOI, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL,
+            creationflags=windows_supervisor.HIDDEN,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
 
 
-def launcher_pids() -> list[int] | None:
-    """PIDs of the supervisor's AoiTalk launcher; None when they cannot be listed."""
-    result = powershell(
-        "Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and "
-        f"$_.CommandLine -like '*{LAUNCHER_SCRIPT}*' }} | ForEach-Object {{ $_.ProcessId }}"
-    )
-    if result is None or result.returncode != 0:
+def _is_launcher(process) -> bool:
+    name = (process.info.get("name") or "").lower()
+    if name == "aoitalk-launcher.exe":
+        if "--verify-only" in process.cmdline()[1:]:
+            return False
+        exe = Path(os.path.normcase(os.path.normpath(process.exe())))
+        return (exe.parent.parent == Path(os.path.normcase(os.path.normpath(native_bins.store(AOI))))
+                and re.fullmatch("[0-9a-f]{64}", exe.parent.name) is not None)
+    if name not in ("powershell.exe", "pwsh.exe", "python.exe", "pythonw.exe"):
+        return False
+    args = list(process.cmdline()[1:])
+    if name in ("powershell.exe", "pwsh.exe"):
+        while args and args[0].lower() in ("-noprofile", "-noninteractive", "-executionpolicy"):
+            count = 2 if args[0].lower() == "-executionpolicy" else 1
+            del args[:count]
+        if len(args) < 2 or args.pop(0).lower() != "-file":
+            return False
+        script, flags = Path(args[0]), {arg.lower() for arg in args[1:]}
+        if flags & {"-verifyonly", "-publicsettings"}:
+            return False
+        if script.name.lower() == LAUNCHER_SCRIPT.lower():
+            expected = GW / "scripts" / LAUNCHER_SCRIPT
+        elif script.name.lower() == "start_aoitalk_native.ps1" and "-unifiedconsole" in flags:
+            expected = AOI / "scripts" / "start_aoitalk_native.ps1"
+        else:
+            return False
+    else:
+        while args and args[0] in ("-I", "-B", "-u"):
+            del args[0]
+        if not args or "--verify-only" in args:
+            return False
+        script = Path(args[0])
+        if script.name.lower() != "start_native.py":
+            return False
+        expected = AOI / "scripts" / "start_native.py"
+    if not script.is_absolute():
+        script = Path(process.cwd()) / script
+    script = Path(os.path.normpath(script))
+    if expected.parent == AOI / "scripts" and script.parent.name == "scripts":
+        return home_for(script.parent.parent) == AOI
+    return script == expected
+
+
+def launcher_processes() -> list | None:
+    import psutil
+
+    found = []
+    try:
+        for process in psutil.process_iter(["name"]):
+            try:
+                if _is_launcher(process):
+                    found.append(process)
+            except (psutil.Error, OSError):
+                continue
+    except (psutil.Error, OSError):
         return None
-    return [int(value) for value in result.stdout.split() if value.isdigit()]
+    return found
+
+
+def launcher_pids() -> list[int] | None:
+    processes = launcher_processes()
+    return None if processes is None else [process.pid for process in processes]
+
+
+def kill_launchers(*, started_before: float | None) -> None:
+    import psutil
+    from src.utils.aoitalk_processes import own_lineage
+
+    keep = own_lineage()
+    killed = []
+    for process in launcher_processes() or []:
+        try:
+            if process.pid in keep or (
+                    started_before is not None and process.create_time() > started_before):
+                continue
+            process.kill()
+        except (psutil.Error, OSError):
+            continue
+        killed.append(process)
+    if killed:
+        psutil.wait_procs(killed, timeout=FORCE_EXIT_GRACE_SECONDS)
+        emit("start", forced_launchers=[process.pid for process in killed])
 
 
 def _gateway_common() -> str:
-    # Without Stop, a failed dot-source or command still exits 0.
-    return (f"$ErrorActionPreference = 'Stop'; . '{GW / 'scripts' / 'Gateway.Common.ps1'}'; "
-            "Initialize-GatewayRuntime; ")
-
-
-def check_supervisor_replaceable() -> None:
-    """Refuse --restart-supervisor while 41 is still running and nothing changed."""
-    result = powershell(
-        _gateway_common()
-        + "$o = Get-GatewaySupervisorPortOwner; "
-        "if ($null -eq $o -or -not (Test-GatewaySupervisorProcess -ProcessId ([int]$o.OwningProcess))) { exit 3 }; "
-        f"Get-ScheduledTask -TaskName '{SUPERVISOR_TASK}' -ErrorAction Stop | Out-Null; "
-        "if (-not $env:GATEWAY_SUPERVISOR_ACTIVATION_SECRET) { exit 4 }"
-    )
-    if result is None or result.returncode != 0:
-        reason = {3: "6199 の持ち主が 85 supervisor であることを確認できません",
-                  4: "supervisor の activation 値を復元できません"}.get(
-            getattr(result, "returncode", None), f"タスク {SUPERVISOR_TASK} を確認できません")
-        raise Abort("pre", f"--restart-supervisor を使えません: {reason}")
+    helper = str(GW / "scripts" / "Gateway.Common.ps1").replace("'", "''")
+    return f"$ErrorActionPreference = 'Stop'; . '{helper}'; Initialize-GatewayRuntime; "
 
 
 def service_listeners() -> dict[str, dict[int, int]]:
-    """Listening PID per upstream port of every 85 service (impact record)."""
     from urllib.parse import urlsplit
 
     registry = json.loads((GW / "supervisor" / "services.json").read_text(encoding="utf-8"))
@@ -393,36 +812,37 @@ def service_listeners() -> dict[str, dict[int, int]]:
 
 def supervisor_healthy() -> bool:
     status, body = http_json(SUPERVISOR_HEALTH_URL, timeout=5)
-    return status == 200 and isinstance(body, dict) and body.get("ok") is True
+    return (status == 200 and isinstance(body, dict) and body.get("ok") is True
+            and body.get("app") == "service-supervisor")
 
 
 def replace_supervisor() -> None:
-    """Swap the 85 supervisor while 41 is stopped.
-
-    Its non-detached children (the service launchers) share the supervisor's
-    job object and end with it; the services they started and detached
-    services keep running.  41 must therefore be stopped first.
-    """
+    """Swap the 85 supervisor while 41 is stopped."""
     recovery = (f"タスク {SUPERVISOR_TASK} を開始し、/__supervisor/healthz を確認してから "
                 f"{START_ONLY_COMMAND} を実行してください")
+    if listening(3000) or listening(NEXT_PORT) or main_processes():
+        raise Abort("supervisor", "41 の停止を確認できないため Supervisor は入れ替えません",
+                    code=EXIT_START_BLOCKED)
     before = service_listeners()
     result = powershell(
         _gateway_common()
         + "$o = Get-GatewaySupervisorPortOwner; "
         "$old = if ($null -ne $o) { [int]$o.OwningProcess } else { 0 }; "
+        "$p = $null; if ($old -gt 0) { "
+        "$p = Get-Process -Id $old -ErrorAction Stop; $null = $p.Handle; "
+        "if ($p.HasExited -or -not (Test-GatewaySupervisorProcess -ProcessId $old)) { exit 3 } }; "
         "Stop-GatewaySupervisor | Out-Null; "
-        # The graceful stop closes the listener; end the verified old node too.
         "$forced = $false; "
-        "if ($old -gt 0) { $p = Get-Process -Id $old -ErrorAction SilentlyContinue; "
-        "if ($null -ne $p -and -not $p.WaitForExit(15000)) { Stop-Process -Id $old -Force; $forced = $true } }; "
+        "if ($null -ne $p -and -not $p.WaitForExit(15000)) { "
+        "if (-not (Test-GatewaySupervisorProcess -ProcessId $old)) { exit 3 }; "
+        "$p.Kill(); $forced = $true; if (-not $p.WaitForExit(5000)) { exit 5 } }; "
         f"Start-ScheduledTask -TaskName '{SUPERVISOR_TASK}'; "
         "[pscustomobject]@{ old_pid = $old; forced = $forced } | ConvertTo-Json -Compress",
         timeout=120,
     )
     if result is None or result.returncode != 0:
-        tail = (result.stderr or result.stdout)[-600:] if result is not None else "timeout"
         raise Abort("supervisor", "supervisor を入れ替えられませんでした", code=EXIT_START_BLOCKED,
-                    tail=tail, recovery=recovery)
+                    returncode=getattr(result, "returncode", None), recovery=recovery)
     lines = [line for line in result.stdout.splitlines() if line.strip()]
     stopped = json.loads(lines[-1]) if lines else {}
     deadline = time.monotonic() + 60
@@ -439,11 +859,6 @@ def replace_supervisor() -> None:
 
 
 def new_boot_of(launchers: list[int], old_boot_id: str | None) -> str | None:
-    """The boot_id when a remaining launcher is the parent of a new boot's main.py.
-
-    The supervisor may start 41 by itself while it is stopped (a wake from a
-    client); that launcher stays until its main.py ends and is not a leftover.
-    """
     current = health()
     boot_id = current.get("boot_id") if current else None
     if not boot_id or boot_id == old_boot_id:
@@ -452,24 +867,93 @@ def new_boot_of(launchers: list[int], old_boot_id: str | None) -> str | None:
     for process in main_processes():
         try:
             parents.add(process.ppid())
-        except Exception:  # noqa: BLE001 - it ended meanwhile
+        except Exception:  # noqa: BLE001
             continue
     return str(boot_id) if parents & set(launchers) else None
 
 
-def wait_launcher_exited(old_boot_id: str | None = None) -> str | None:
-    """The supervisor starts a new launcher only after the previous one exited.
+_failure_marker: Path | None = None
 
-    Returns the new boot_id when the remaining launcher already runs a new boot
-    (2026-10-30 15:03/15:17: such a launcher was reported as a leftover).
-    """
-    deadline = time.monotonic() + LAUNCHER_EXIT_WAIT_SECONDS
+
+def watch_boot(source: Path) -> None:
+    global _failure_marker
+    _failure_marker = source.with_suffix(".failed")
+    _failure_marker.unlink(missing_ok=True)
+
+
+def check_boot() -> None:
+    if _failure_marker is None or not _failure_marker.exists():
+        return
+    detail = _failure_marker.read_text(encoding="utf-8", errors="replace").strip()
+    raise Abort("start", detail or "Web の起動に失敗しました", code=EXIT_START_BLOCKED,
+                error_code="backend_exit", log=str(app_log() or ""))
+
+
+def wake_supervisor():
+    result = []
+
+    def post():
+        result.append(http_json(SUPERVISOR_URL, method="POST", headers=SUPERVISOR_HEADERS, timeout=180))
+
+    thread = threading.Thread(target=post, daemon=True)
+    thread.start()
+    while thread.is_alive():
+        check_boot()
+        thread.join(0.25)
+    check_boot()
+    return result[0]
+
+
+def recover(boot_id, candidate, fallback, original):
+    """Rollback to the previous working generation when the new boot fails."""
+    try:
+        with startup_gate(), prepared_generation(fallback) as selection:
+            current = native._pointer(AOI)["current"]
+            if current not in (candidate, original["current"]):
+                return
+            running = health()
+            if running:
+                if (running.get("boot_id") == boot_id or running.get("native_generation") != candidate
+                        or http_json(LOGIN_URL, timeout=5)[0] == 200):
+                    return
+                processes = serving_main_processes(stage="pre")
+            else:
+                processes = main_processes()
+            if processes:
+                if current != candidate or (not running and listening(3000)):
+                    raise Abort("swap", "復旧前に別の起動を検出しました")
+                kill_main(processes, "failed_boot")
+                wait_stopped(processes)
+            if listening(3000) or listening(NEXT_PORT):
+                raise Abort("swap", "復旧ポートが使用中です")
+            source = runtime_snapshot._source_of(AOI, fallback)
+            watch_boot(source)
+            prior = original["previous"] if original["current"] == fallback else None
+            selection.select(prior)
+        emit("start", rollback=fallback)
+        if windows_supervisor.request_backend() != 0:
+            raise Abort("start", "復旧用の起動依頼に失敗しました")
+        asyncio.run(verify(boot_id, generation=fallback))
+        http_json(SUPERVISOR_URL, headers=SUPERVISOR_HEADERS)
+        emit("done", ok=False, restored=True, generation=fallback)
+    except Exception as error:
+        emit("start", ok=False, restored=False, generation=fallback,
+             reason=error.reason if isinstance(error, Abort) else type(error).__name__)
+
+
+def wait_launcher_exited(old_boot_id: str | None = None) -> str | None:
+    cutoff = _stopped_at_wall if _stopped_at_wall is not None else time.time()
+    started = time.monotonic()
+    deadline = started + LAUNCHER_EXIT_WAIT_SECONDS
     pids = launcher_pids()
     while pids and time.monotonic() < deadline:
+        check_boot()
         boot_id = new_boot_of(pids, old_boot_id)
         if boot_id:
             emit("start", launcher_of_new_boot=pids, boot_id=boot_id)
             return boot_id
+        if time.monotonic() - started >= LAUNCHER_FORCE_WAIT_SECONDS:
+            kill_launchers(started_before=cutoff)
         time.sleep(2)
         pids = launcher_pids()
     if pids:
@@ -477,23 +961,26 @@ def wait_launcher_exited(old_boot_id: str | None = None) -> str | None:
         if boot_id:
             emit("start", launcher_of_new_boot=pids, boot_id=boot_id)
             return boot_id
+        if main_processes():
+            boot_id, _ = wait_progressing_boot(old_boot_id)
+            if boot_id:
+                return boot_id
+            kill_main(main_processes(), "hung_boot")
+        kill_launchers(started_before=None)
+        pids = launcher_pids()
+    if pids:
         raise Abort("start", f"前の launcher ({LAUNCHER_SCRIPT}) が終了しません",
                     code=EXIT_START_BLOCKED, pids=pids,
                     recovery=f"PID {pids} の終了を確認してから {START_ONLY_COMMAND} を実行してください")
-    emit("start", launcher_exited=pids is not None)
+    emit("start", launcher_exited=True)
     return None
 
 
 def wait_supervisor_saw_stop() -> None:
-    """Let the supervisor see the stop before activating.
-
-    A status GET probes the service and replaces the previous boot's cached
-    ready with stopped; a supervisor without that fix in POST would otherwise
-    answer ready and start nothing.
-    """
     deadline = time.monotonic() + 60
     state = None
     while time.monotonic() < deadline:
+        check_boot()
         _status, body = http_json(SUPERVISOR_URL, headers=SUPERVISOR_HEADERS)
         state = body.get("state") if isinstance(body, dict) else None
         if state in ("stopped", "failed"):
@@ -503,35 +990,36 @@ def wait_supervisor_saw_stop() -> None:
 
 
 def wait_new_boot(old_boot_id: str | None) -> str | None:
-    """The boot_id of a 41 that is not ``old_boot_id``; None when none appears."""
     deadline = time.monotonic() + NEW_BOOT_WAIT_SECONDS
     while True:
+        check_boot()
         current = health()
-        if current and current.get("boot_id") != old_boot_id:
-            return str(current.get("boot_id"))
+        boot = (current or {}).get("boot_id")
+        if isinstance(boot, str) and boot.strip() and boot != old_boot_id:
+            return boot
         if time.monotonic() >= deadline:
             return None
         time.sleep(2)
 
 
-def start_via_supervisor(old_boot_id: str | None = None, *, restart_supervisor: bool = False,
-                         graceful_only: bool = False) -> None:
-    """Start 41 through the supervisor; success is a new boot, not the 200."""
-    if graceful_only and restart_supervisor:
-        raise Abort("start", "graceful-only では supervisor を置換できません")
+def start_via_supervisor(old_boot_id: str | None = None, *, force_replace_supervisor: bool = False) -> None:
+    """Start 41 through the supervisor; replace supervisor automatically if unresponsive."""
     boot_id = wait_launcher_exited(old_boot_id)
     if boot_id:
-        # Already started; replacing the supervisor now would end its launcher.
         emit("start", ok=True, attempt=0, boot_id=boot_id, supervisor_replaced=False)
         return
-    if restart_supervisor:
+    if force_replace_supervisor or not supervisor_healthy():
+        emit("supervisor", action="auto_replace",
+             reason="forced" if force_replace_supervisor else "unhealthy")
         replace_supervisor()
+
     code = body = None
-    for attempt in range(1, (1 if graceful_only else START_ATTEMPTS) + 1):
+    for attempt in range(1, START_ATTEMPTS + 1):
         wait_supervisor_saw_stop()
-        code, body = http_json(SUPERVISOR_URL, method="POST", headers=SUPERVISOR_HEADERS, timeout=180)
+        code, body = wake_supervisor()
         deadline = time.monotonic() + 240
         while code == 202 and time.monotonic() < deadline:
+            check_boot()
             time.sleep(2)
             code, body = http_json(SUPERVISOR_URL, headers=SUPERVISOR_HEADERS)
         if code == 200:
@@ -539,62 +1027,56 @@ def start_via_supervisor(old_boot_id: str | None = None, *, restart_supervisor: 
             if boot_id:
                 emit("start", ok=True, attempt=attempt, boot_id=boot_id)
                 return
-            # A supervisor still holding the previous boot's ready answers 200
-            # without starting anything; the next attempt's status GET clears it.
-            if graceful_only:
-                break
             emit("start", ok=False, attempt=attempt, retrying=True,
                  reason="supervisor は ready を返したが、新しい boot が出ません")
             continue
         error = body.get("error_code") if isinstance(body, dict) else None
-        # Only temporary failures carry retry_exhausted; anything else stays
-        # failed in the supervisor until an operator clears it.
+        if code in (None, 202) or error in SLOW_START_CODES:
+            boot_id, boot_wait = wait_progressing_boot(old_boot_id)
+            if boot_id:
+                emit("start", ok=True, attempt=attempt, boot_id=boot_id, slow_start=boot_wait)
+                return
         if not isinstance(body, dict) or body.get("retry_exhausted") is not False:
-            break
-        if graceful_only:
             break
         emit("start", ok=False, attempt=attempt, error_code=error, retrying=True)
         time.sleep(max(2.0, (body.get("retry_after_ms") or 0) / 1000 + 1))
     error = body.get("error_code") if isinstance(body, dict) else None
-    if code == 200:
-        raise Abort("start", "supervisor は ready を返しましたが、新しい boot が出ません",
-                    code=EXIT_START_BLOCKED,
-                    recovery=f"{START_ONLY_COMMAND} --restart-supervisor を実行してください")
     raise Abort(
         "start", f"supervisor から起動できませんでした (HTTP {code}, {error or 'no_response'})",
         code=EXIT_START_BLOCKED, error_code=error,
-        recovery=("85 supervisor がこの失敗を保持しています。"
-                  f"{START_ONLY_COMMAND} --restart-supervisor を実行してください"
-                  if error and code == 503 else
-                  f"85 supervisor (6199/6044) の状態を確認してから {START_ONLY_COMMAND} を実行してください"),
         log=str(GW / "runtime" / "logs" / "supervisor-at.err.log"),
+        **diagnose_start_failure(),
     )
 
 
-async def verify(old_boot_id: str | None) -> None:
+async def verify(old_boot_id: str | None, *, generation: str | None = None) -> None:
     from aoitalk_plugin import aoitalk_manage
 
     current = None
     deadline = time.monotonic() + 120
     while time.monotonic() < deadline:
+        check_boot()
         current = health()
-        if current and current.get("boot_id") != old_boot_id:
+        boot = (current or {}).get("boot_id")
+        if isinstance(boot, str) and boot.strip() and boot != old_boot_id:
             break
         time.sleep(2)
     else:
         raise Abort("verify", "新しい boot の health を確認できません", code=3)
+    if generation is not None and current.get("native_generation") != generation:
+        raise Abort("verify", "起動した実行世代が選択した候補と一致しません", code=3,
+                    expected_generation=generation, boot_id=current.get("boot_id"))
     login_status, _ = http_json(LOGIN_URL, timeout=15)
 
     async def call(client):
-        response = await client.http.get("/api/admin/restart-drain")
+        response = await client.http.get("/api/admin/restart")
         return {"status": response.status_code}
 
-    # reserve logged in moments ago, so the login limiter may still be closed.
-    # The new boot is already serving; waiting here delays only this report.
     login_deadline = time.monotonic() + 360
     while True:
         try:
-            admin = (await aoitalk_manage._session(call)).get("status")
+            serving_main_processes(stage="verify")
+            admin = (await operator_session(call)).get("status")
         except aoitalk_manage.ManageError as exc:
             admin = exc.code
             wait = min(max(exc.retry_after or 30, 5), 120)
@@ -602,122 +1084,257 @@ async def verify(old_boot_id: str | None) -> None:
                 time.sleep(wait)
                 continue
         break
-    ok = login_status == 200 and admin == 200
-    emit("verify", ok=ok, boot_id=current.get("boot_id"), login_page=login_status, admin_login=admin)
+    final = health()
+    ok = (login_status == 200 and admin == 200 and bool(final)
+          and final.get("boot_id") == current.get("boot_id")
+          and (generation is None or final.get("native_generation") == generation))
+    emit("verify", ok=ok, boot_id=current.get("boot_id"), native_generation=generation,
+         login_page=login_status, admin_login=admin)
     if not ok:
         raise Abort("verify", "ログイン確認に失敗しました", code=3)
 
 
-def start_and_verify(old_boot_id: str | None, *, restart_supervisor: bool = False,
-                     graceful_only: bool = False) -> None:
-    """Start and verify; when nothing came up, retry the start once."""
-    if graceful_only:
-        try:
-            start_via_supervisor(old_boot_id, restart_supervisor=restart_supervisor, graceful_only=True)
-            asyncio.run(verify(old_boot_id))
-        except Abort as exc:
-            try:
-                exc.detail["owned_main_pids"] = [process.pid for process in main_processes()]
-            except Exception:  # Keep the original start/verify failure if inspection fails.
-                exc.detail["owned_main_pids"] = None
-            raise
-        return
+def retry_plan(exc: Abort) -> dict | None:
+    if exc.detail.get("error_code") not in RETRYABLE_START_CODES or health() is not None:
+        return None
     try:
-        start_via_supervisor(old_boot_id, restart_supervisor=restart_supervisor)
-    except Abort as exc:
-        # A failed startup (a slow dependency, say) stays failed in the
-        # supervisor until it is replaced; replace it and start once more.
-        if exc.detail.get("error_code") != "startup_failed" or listening(3000) or listening(3002):
-            raise
-        emit("start", ok=False, reason=exc.reason, retry="restart_supervisor")
-        start_via_supervisor(old_boot_id, restart_supervisor=True)
+        cleanup = cleanup_leftovers()
+    except Exception:  # noqa: BLE001
+        return None
+    if cleanup["main_starting"]:
+        return None
+    if listening(3000) or listening(NEXT_PORT):
+        return None
+    return cleanup
+
+
+def start_and_verify(old_boot_id: str | None, *, generation: str | None = None) -> None:
+    """Start and verify; auto-replace supervisor once on retryable failure."""
     try:
-        asyncio.run(verify(old_boot_id))
-    except Abort as exc:
-        # Only a fully stopped 41 is restarted; one that answers (or is still
-        # binding its ports) is left alone with the original failure.
-        if exc.stage != "verify" or health() is not None or listening(3000) or listening(3002):
-            raise
-        emit("verify", ok=False, reason=exc.reason, retry="start_only")
         start_via_supervisor(old_boot_id)
-        asyncio.run(verify(old_boot_id))
+    except Abort as exc:
+        cleanup = retry_plan(exc)
+        if cleanup is None:
+            raise
+        emit("start", ok=False, reason=exc.reason, retry="replace_supervisor", cleanup=cleanup,
+             **diagnose_start_failure())
+        start_via_supervisor(old_boot_id, force_replace_supervisor=True)
+    try:
+        asyncio.run(verify(old_boot_id, generation=generation))
+    except Abort as exc:
+        if exc.stage != "verify" or health() is not None or listening(3000):
+            raise
+        try:
+            cleanup = cleanup_leftovers()
+        except Exception:  # noqa: BLE001
+            raise exc
+        if cleanup["main_starting"] or listening(3000) or listening(NEXT_PORT):
+            raise
+        emit("verify", ok=False, reason=exc.reason, retry="start_only", cleanup=cleanup)
+        start_via_supervisor(old_boot_id)
+        asyncio.run(verify(old_boot_id, generation=generation))
+
+
+async def handoff_restart(boot_id: str) -> None:
+    async def submit(client):
+        response = await client.http.post("/api/admin/restart", headers={"x-aoitalk-restart-boot": boot_id})
+        if response.status_code != 200 or response.json().get("managed") is not True:
+            raise Abort("reserve", "外部再起動の受付を確認できません", code=3)
+        return {"accepted": True}
+
+    await operator_session(submit)
+    emit("reserve", accepted=True, boot_id=boot_id, verify_args=["--verify-after", boot_id])
+
+
+def update_already_live(candidate: str, revision: str, running: dict | None) -> bool:
+    """Whether the healthy serving generation already is this build of the current main.
+
+    Call under restart_lock. Any doubt means False, so the restart goes ahead.
+    """
+    return (
+        running is not None
+        and running.get("native_generation") == candidate
+        and native._pointer(AOI).get("current") == candidate
+        and main_revision_safe() == revision
+        and http_json(LOGIN_URL, timeout=5)[0] == 200
+    )
+
+
+def _switch_and_start(
+    candidate: str,
+    fallback: str | None,
+    *,
+    expected_web_boot: str | None = None,
+    update_revision: str | None = None,
+) -> tuple[bool, str | None, str | None, dict | None]:
+    """Perform stop/swap/start/verify under restart_lock.
+
+    ``update_revision`` is set by ``--update`` only: another restart may have put the
+    same build live while this one waited. Every other mode always restarts.
+
+    Returns ``(already_restarted, old_boot_id, new_boot_id, original_pointer)``.
+    """
+    global _stopped_at_wall
+    with runtime_snapshot.restart_lock(AOI):
+        current_health = health()
+        old_boot_id = (current_health or {}).get("boot_id")
+        if expected_web_boot is not None and old_boot_id and old_boot_id != expected_web_boot:
+            emit("done", ok=True, already_restarted=True, boot_id=old_boot_id,
+                 expected_boot_id=expected_web_boot)
+            return True, old_boot_id, old_boot_id, None
+
+        ensure_ports_owned_by_aoitalk()
+
+        if update_revision is not None and update_already_live(candidate, update_revision, current_health):
+            emit("update", action="skipped", reason="already_live", generation=candidate,
+                 revision=update_revision)
+            return True, old_boot_id, old_boot_id, None
+
+        original = native._pointer(AOI)
+        previous = original.get("current")
+        if previous == candidate:
+            previous = original.get("previous")
+
+        # The launcher acquires the same gate and generation lock before boot.
+        with startup_gate() as gate, prepared_generation(candidate) as selection:
+            processes = main_processes()
+            if processes:
+                force_stop(processes)
+                wait_stopped(processes)
+            elif listening(3000) or listening(NEXT_PORT):
+                ensure_ports_owned_by_aoitalk()
+            _stopped_at_wall = time.time()
+            if gate is not None:
+                gate["stopped_at"] = time.monotonic()
+            watch_boot(runtime_snapshot._source_of(AOI, candidate))
+            select_generation(selection, previous=previous)
+
+        try:
+            start_and_verify(old_boot_id, generation=candidate)
+        except Abort as exc:
+            if exc.stage in ("start", "verify") and fallback and fallback != candidate:
+                recover(old_boot_id, candidate, fallback, original)
+            raise
+        final = health()
+        return False, old_boot_id, (final or {}).get("boot_id"), original
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--timeout", type=float, default=60.0,
-                        help="中断できない work（外部送信など）を待つ上限秒数（超えたら予約を取り消す）")
-    parser.add_argument("--skip-build", action="store_true", help="frontend の build を行わない")
+    choice = parser.add_mutually_exclusive_group()
+    choice.add_argument("--handoff", metavar="BOOT_ID", help="管理者認証後に外部へ再起動を依頼して受付時に戻る")
+    choice.add_argument("--verify-after", metavar="BOOT_ID", help="指定した旧bootからの復帰検証だけを行う")
+    choice.add_argument("--update", action="store_true",
+                        help="main の最新を低優先度でビルドしてから切替用ロックで再起動する")
+    parser.add_argument("--web-request", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--start-only", action="store_true",
                         help="停止中の 41 を supervisor から起動して確認だけ行う（終了コード 4 の復旧用）")
-    parser.add_argument("--force-after", type=float, default=None, metavar="N",
-                        help="drain が N 秒で終わらなければ、中断できない区間が無い限り 41 を強制停止して進む")
-    parser.add_argument("--restart-supervisor", action="store_true",
-                        help=f"41 の停止中に 85 supervisor をタスク {SUPERVISOR_TASK} で入れ替えてから起動する")
-    parser.add_argument("--graceful-only", action="store_true",
-                        help="強制停止せず、supervisor の起動を１回だけ試みる")
     args = parser.parse_args()
-    if args.graceful_only and (args.force_after is not None or args.restart_supervisor):
-        parser.error("--graceful-only は --force-after / --restart-supervisor と併用できません")
+
+    if args.handoff or args.verify_after:
+        if args.web_request or args.start_only or args.update:
+            parser.error("引継ぎ・復帰検証に他のオプションは指定できません")
+    if args.web_request and (args.start_only or args.update):
+        parser.error("Web再起動では正規の即時再起動のみ利用できます")
+    if args.start_only and args.update:
+        parser.error("--start-only と --update は併用できません")
+
+    record_execution(
+        "handoff" if args.handoff is not None else "verify_after" if args.verify_after is not None
+        else "update" if args.update else "start_only" if args.start_only
+        else "web_request" if args.web_request else "immediate"
+    )
+
     stage = "pre"
+    boot_id = fallback = candidate = None
+    original = None
     try:
-        if args.start_only:
-            if listening(3000) or listening(3002):
-                raise Abort("pre", "3000/3002 が使用中です。--start-only は停止中の 41 にだけ使います")
-            if args.restart_supervisor:
-                check_supervisor_replaceable()
-            leftover = main_processes()
-            if leftover:
-                if args.graceful_only:
-                    raise Abort("pre", "旧 main が残っているため起動しません", code=2,
-                                pids=[process.pid for process in leftover])
-                # A main.py without its ports is a previous boot that never ended.
-                kill_main(leftover, "leftover")
-            stage = "start"
-            if args.graceful_only:
-                start_and_verify(None, graceful_only=True)
+        if args.verify_after is not None or args.handoff is not None:
+            try:
+                old = str(uuid.UUID(args.verify_after or args.handoff or ""))
+            except ValueError:
+                raise Abort("pre", "旧boot IDが不正です") from None
+            if args.verify_after is not None:
+                asyncio.run(verify(old))
             else:
-                start_and_verify(None, restart_supervisor=args.restart_supervisor)
-            emit("done", ok=True)
+                if (health() or {}).get("boot_id") != old:
+                    raise Abort("pre", "再起動対象のbootが変わりました")
+                asyncio.run(handoff_restart(old))
             return 0
-        before = health()
-        supervisor, _ = http_json(SUPERVISOR_HEALTH_URL, timeout=5)
-        if not before or supervisor is None:
-            raise Abort("pre", "41 が health ok でない、または 85 supervisor (6199) が応答しません")
-        if args.restart_supervisor:
-            check_supervisor_replaceable()
-        boot_id = str(before.get("boot_id"))
-        previous = main_processes()
-        emit("pre", ok=True, boot_id=boot_id)
-        if not args.skip_build:
+
+        expected_web_boot = read_web_request() if args.web_request else None
+        if expected_web_boot is not None:
+            current_health = health()
+            current_boot = (current_health or {}).get("boot_id")
+            if current_boot and current_boot != expected_web_boot:
+                emit("done", ok=True, already_restarted=True, boot_id=current_boot,
+                     expected_boot_id=expected_web_boot)
+                return 0
+
+        if args.start_only:
+            ensure_ports_owned_by_aoitalk()
+            env = native_environment()
+            start_native.launcher_exe(AOI)
+            candidate = native.resolve_runtime(root=AOI, environ=env).generation
+            cleanup = cleanup_leftovers()
+            stage = "start"
+            original = native._pointer(AOI)
+            fallback = original.get("previous")
+            with runtime_snapshot.restart_lock(AOI):
+                if cleanup["main_starting"]:
+                    emit("start", waiting="boot_in_progress", pids=cleanup["main_starting"])
+                    boot_id, _ = wait_progressing_boot(None)
+                    if not boot_id:
+                        raise Abort("start", "進行中の起動が完了しません", code=EXIT_START_BLOCKED)
+                    asyncio.run(verify(None, generation=candidate))
+                else:
+                    watch_boot(runtime_snapshot._source_of(AOI, candidate))
+                    start_and_verify(None, generation=candidate)
+            emit("done", ok=True, generation=candidate, mode="start_only")
+            return 0
+
+        if args.update:
             stage = "build"
-            run_build(staged=True)
-        stage = "reserve"
-        forced = asyncio.run(reserve_and_wait(boot_id, args.timeout, force_after=args.force_after))
-        stage = "stop"
-        if forced:
-            if args.graceful_only:
-                raise Abort("stop", "graceful-only では強制停止できません", code=3)
-            force_stop()
-        if args.graceful_only:
-            wait_stopped(previous, graceful_only=True)
-        else:
-            wait_stopped(previous)
-        swap_frontend()
+            built = run_update_build()
+            if built is None:
+                emit("done", ok=True, mode="update_skipped", reason="build_already_running")
+                return 0
+            candidate, fallback, candidate_rev = built
+            stage = "start"
+            already, boot_id, new_boot_id, original = _switch_and_start(
+                candidate, fallback, expected_web_boot=None, update_revision=candidate_rev,
+            )
+            emit("done", ok=True, generation=candidate, revision=candidate_rev,
+                 boot_id=new_boot_id, mode="update", already_restarted=already)
+            return 0
+
+        # Immediate restart (default, no args, and Web UI button): NEVER build.
+        stage = "pre"
+        env = native_environment()
+        main_rev = main_revision_safe()
+        candidate, fallback, candidate_rev = select_existing_generation(env, target_revision=main_rev)
+        emit("select", generation=candidate, revision=candidate_rev, main_revision=main_rev, fallback=fallback)
+
         stage = "start"
-        if args.graceful_only:
-            start_and_verify(boot_id, graceful_only=True)
-        else:
-            start_and_verify(boot_id, restart_supervisor=args.restart_supervisor)
+        already, boot_id, new_boot_id, original = _switch_and_start(
+            candidate, fallback, expected_web_boot=expected_web_boot,
+        )
+        emit("done", ok=True, generation=candidate, revision=candidate_rev,
+             boot_id=new_boot_id, mode="immediate", already_restarted=already)
+
+        if main_rev and candidate_rev and main_rev != candidate_rev:
+            try:
+                spawn_update_detached(main_rev)
+            except Exception as exc:  # noqa: BLE001 - never fail an already-completed restart
+                emit("update", action="spawn_failed", error=type(exc).__name__)
+        return 0
     except Abort as exc:
         emit(exc.stage, ok=False, reason=exc.reason, **exc.detail)
         return exc.code
-    except KeyboardInterrupt:
-        emit(stage, ok=False, reason="interrupted")
-        return 2 if stage in ("pre", "build", "reserve") else 3
-    emit("done", ok=True)
-    return 0
+    except Exception as exc:  # noqa: BLE001
+        emit(stage, ok=False, reason=type(exc).__name__)
+        return 2
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())

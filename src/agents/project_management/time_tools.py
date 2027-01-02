@@ -10,6 +10,7 @@ from .common import (
     _run_async,
     _resolve_actor_and_project,
     _parse_datetime,
+    _parse_wall_clock_datetime,
     _json,
 )
 
@@ -130,8 +131,9 @@ def build_time_tools() -> list:
         project_id: str = "",
         start_from: str = "",
         end_to: str = "",
+        include_single: bool = False,
     ) -> str:
-        """List calendar occurrences. `project` accepts a UUID, slug, or project name."""
+        """List stored calendar occurrences and calculated future occurrences (generated: true). Results may be range_clipped or have_more. `project` accepts a UUID, slug, or project name."""
         from ...memory.database import get_database_manager
         from ...services.task_management_service import TaskManagementService
 
@@ -145,13 +147,38 @@ def build_time_tools() -> list:
                     project_id=project_id,
                 )
                 service = TaskManagementService()
-                return await service.list_occurrences(
+                parse = _parse_wall_clock_datetime if include_single else _parse_datetime
+                start = parse(start_from)
+                end = parse(end_to)
+                result = await service.list_occurrences_with_generated(
                     session,
                     user_id=user_id,
                     project_id=resolved_project_id,
-                    start_from=_parse_datetime(start_from),
-                    end_to=_parse_datetime(end_to),
+                    start_from=start,
+                    end_to=end,
                 )
+                if include_single:
+                    # The Calendar UI combines stored and generated occurrences
+                    # with scheduled non-recurring Tasks, which have no mirror row.
+                    from datetime import timedelta
+                    from ...services.task_management.due_completion import _auto_close_now
+
+                    start = start or (end - timedelta(days=90) if end else _auto_close_now())
+                    end = min(end or start + timedelta(days=90), start + timedelta(days=731))
+                    rows = result["occurrences"]
+                    existing = {row["task_id"] for row in rows}
+                    tasks = await service.list_tasks(session, user_id=user_id, project_id=resolved_project_id)
+                    for task in tasks:
+                        if task.get("recurrence") or task.get("recurrence_rule") or task.get("recurrence_rrule") or task["id"] in existing:
+                            continue
+                        first = parse(task.get("start_at") or task.get("end_at") or "")
+                        last = parse(task.get("end_at") or task.get("start_at") or "")
+                        if first is not None and last is not None and first <= end and last >= start:
+                            rows.append({**task, "task_id": task["id"], "source_kind": "task"})
+                    rows.sort(key=lambda row: row.get("start_at") or row.get("end_at") or "")
+                    result["has_more"] |= len(rows) > 500
+                    result["occurrences"] = rows[:500]
+                return result
             finally:
                 await session.close()
 
@@ -197,3 +224,23 @@ def build_time_tools() -> list:
         list_calendar,
         get_time_report,
     ]
+
+
+@tool
+async def update_calendar_occurrence(
+    occurrence_id: str, start_at: str = "", end_at: str = "", cancel: bool = False,
+) -> dict:
+    """Move or cancel one materialized Calendar occurrence, preserving its series."""
+    from ...memory.database import get_database_manager
+    from ...services.task_management_service import TaskManagementService
+
+    session = await get_database_manager().get_session()
+    try:
+        user_id, _ = await _resolve_actor_and_project(session)
+        return await TaskManagementService().update_occurrence(
+            session, user_id=user_id, occurrence_id=UUID(occurrence_id),
+            updates={"mode": "single", "start_at": _parse_wall_clock_datetime(start_at),
+                     "end_at": _parse_wall_clock_datetime(end_at), "status": "cancelled" if cancel else None},
+        )
+    finally:
+        await session.close()

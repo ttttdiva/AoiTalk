@@ -588,7 +588,7 @@ try {
     $productionHelper = [IO.File]::ReadAllText($ControlScriptPath)
     $productionLauncher = [IO.File]::ReadAllText($ControlScriptPath.Replace("plugin_launch_control.ps1", "connect_tunnel.ps1"))
     $runPluginBatch = [IO.File]::ReadAllText((Join-Path $RepositoryRoot "run_plugin.bat"))
-    Assert-True ($productionHelper -match '-WindowStyle Normal' -and $productionHelper -match 'WindowTitle\s*=\s*"AoiTalk Plugin"') "The production watcher must open one titled visible console."
+    Assert-True ($productionHelper -match '-WindowStyle Normal' -and $productionHelper -match 'WindowTitle\s*=\s*"41_AoiTalk - Plugin MCP watcher"') "The production watcher must open one titled visible console."
     Assert-True ($productionLauncher.Contains('AoiTalk Plugin tunnel runtime is healthy and ready') -and $productionLauncher.Contains('if (-not $Watch)')) "Non-Watch direct connect must keep its ready-and-return path."
     Assert-True ($productionLauncher.Contains('plugin_launch_control.ps1") -Mode WatchCurrent') -and $productionLauncher.Contains('plugin_launch_control.ps1") -Mode Stop')) "Direct -Watch and -Stop must share the launcher control contract."
     Assert-True ($runPluginBatch.Contains('[--stop]') -and $runPluginBatch.Contains('exit /b %ERRORLEVEL%')) "run_plugin.bat must expose only the ensure/--stop entrance and preserve exit codes."

@@ -5,7 +5,6 @@ This service enables the AI to recall and utilize information from past conversa
 sessions to provide more contextual and informed responses.
 """
 
-import re
 import logging
 import asyncio
 import threading
@@ -72,6 +71,7 @@ def _memory_inventory_statement(actor, *, include_masked=False):
     SearchSourceResolver. Migration repeats that boundary for each original.
     """
     from sqlalchemy import select, or_, exists
+    from .conversation_repository import exclude_work_chats
     from .models import ConversationSession, ConversationMessage, ConversationParticipant
     from ..services.privacy_masking_sql import privacy_masking_source_sql
     joined = exists(select(ConversationParticipant.id).where(
@@ -83,6 +83,7 @@ def _memory_inventory_statement(actor, *, include_masked=False):
         ConversationMessage.session_id == ConversationSession.id).where(
         or_(ConversationSession.user_id == str(actor), joined),
         ConversationSession.deleted_at.is_(None),
+        exclude_work_chats(),
         ConversationMessage.deleted_at.is_(None),
         ConversationMessage.is_active_branch.is_not(False))
     if not include_masked:
@@ -218,23 +219,6 @@ async def _read_current_memories(message_ids, *, user_id, character_name, projec
             raise FieldCryptoError("encrypted field authentication failed")
         return current
 
-# Keywords that trigger past conversation lookup
-TRIGGER_KEYWORDS_JA = [
-    "前に", "以前", "また", "覚えて", "話した", "言った", "教えた", 
-    "約束", "頼んだ", "お願いした", "聞いた", "質問した", "前回",
-    "続き", "だっけ",
-]
-TRIGGER_KEYWORDS_EN = [
-    "before", "previously", "again", "remember", "told you", "said",
-    "mentioned", "promised", "asked"
-]
-
-# Pronoun-only patterns (may indicate reference to past context)
-PRONOUN_PATTERNS = [
-    r"^(それ|あれ|これ|その|あの|この|何|どこ|いつ|who|what|where|when|that|this|it)\s*[\?？]?$",
-    r"^(それ|あれ|これ)って",
-]
-
 
 class _InitializationAttempt:
     """Thread-safe completion gate shared by callers of one init attempt."""
@@ -264,6 +248,9 @@ class CrossSessionMemoryService:
         self._initialized = False
         self.embedding = None
         self.qdrant = None
+        # Durable recovery indexes one message per call before (or without)
+        # full initialization; it reuses one manager instead of one per message.
+        self._recovery_qdrant = None
         self._initialization_attempt: Optional[_InitializationAttempt] = None
         
         # Configuration
@@ -421,40 +408,6 @@ class CrossSessionMemoryService:
                 # cleared attempt before its waiters are released.
                 attempt.done.set()
 
-    def should_search_past_conversations(self, user_input: str) -> bool:
-        """Check if the user input suggests referencing past conversations.
-        
-        Args:
-            user_input: User's input text
-            
-        Returns:
-            True if past conversation search should be triggered
-        """
-        if not user_input or len(user_input.strip()) < 2:
-            return False
-        
-        input_lower = user_input.lower()
-        
-        # Check for trigger keywords (Japanese)
-        for keyword in TRIGGER_KEYWORDS_JA:
-            if keyword in user_input:
-                logger.debug(f"[CrossSessionMemory] Trigger keyword found: {keyword}")
-                return True
-        
-        # Check for trigger keywords (English)
-        for keyword in TRIGGER_KEYWORDS_EN:
-            if keyword in input_lower:
-                logger.debug(f"[CrossSessionMemory] Trigger keyword found: {keyword}")
-                return True
-        
-        # Check for pronoun-only patterns
-        for pattern in PRONOUN_PATTERNS:
-            if re.match(pattern, user_input.strip(), re.IGNORECASE):
-                logger.debug(f"[CrossSessionMemory] Pronoun pattern matched")
-                return True
-        
-        return False
-    
     async def search_relevant_conversations(
         self, 
         user_id: str, 
@@ -818,8 +771,12 @@ class CrossSessionMemoryService:
         if encoder is None or qdrant is None:
             config = get_rag_config()
             encoder = encoder or get_embedding(config.embedding)
-            qdrant = qdrant or QdrantManager(replace(config.qdrant, collection_name=self.COLLECTION_NAME),
-                                           vector_size=encoder.dimension)
+            if qdrant is None:
+                if self._recovery_qdrant is None:
+                    self._recovery_qdrant = QdrantManager(
+                        replace(config.qdrant, collection_name=self.COLLECTION_NAME),
+                        vector_size=encoder.dimension)
+                qdrant = self._recovery_qdrant
         try:
             if not await qdrant.initialize():
                 return {"status": "failed", "reason": "memory_index_unavailable"}

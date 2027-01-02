@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import re
 from dataclasses import dataclass, field
@@ -12,9 +11,13 @@ from pathlib import Path
 from typing import Any, Mapping
 from uuid import UUID
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..memory.models import Project, ProjectQaEntry
+from ..llm.text_records import bounded_lines, log_dropped, read_records, split_columns
+from ..memory.models import KnowledgeNode, Project, ProjectQaEntry
+from .docs_graph_service import _parse_outline_text
+from .model_fallback import answer, main_model
 from .project_information_docs import update_project_information_doc
 from .project_qa_candidate_service import (
     _normalized_question_hash,
@@ -329,17 +332,20 @@ def scan_project_folder(
     *,
     max_files: int = 80,
     max_chars_per_file: int = 5000,
+    scan_stats: dict[str, int] | None = None,
 ) -> tuple[list[ScannedProjectFile], str]:
     target, relative_folder = resolve_project_folder(storage_root, project_id, requested_path)
     root = storage_root.resolve()
     files: list[ScannedProjectFile] = []
     for path in sorted(target.rglob("*"), key=lambda item: str(item).lower()):
-        if len(files) >= max_files:
-            break
         if not path.is_file() or path.name.startswith("."):
             continue
         ext = path.suffix.lower()
         if ext not in SUPPORTED_EXTENSIONS:
+            continue
+        if len(files) >= max_files:
+            if scan_stats is not None:
+                scan_stats["skipped_limit"] = scan_stats.get("skipped_limit", 0) + 1
             continue
         stat = path.stat()
         text, error = _extract_file_text(path, max_chars_per_file)
@@ -613,26 +619,46 @@ def _draft_to_dict(draft: OrganizationDraft) -> dict[str, Any]:
     }
 
 
-def _parse_json_object(text: str) -> dict[str, Any] | None:
-    text = text.strip()
-    if text.startswith("```"):
-        text = re.sub(r"^```(?:json)?", "", text).strip()
-        text = re.sub(r"```$", "", text).strip()
-    try:
-        value = json.loads(text)
-        return value if isinstance(value, dict) else None
-    except json.JSONDecodeError:
-        match = re.search(r"\{.*\}", text, flags=re.S)
-        if not match:
-            return None
-        try:
-            value = json.loads(match.group(0))
-            return value if isinstance(value, dict) else None
-        except json.JSONDecodeError:
-            return None
+def _read_organization(text: str, paths: set[str]) -> dict[str, Any]:
+    fields = {
+        "要約": "summary_md", "分類": "categories", "資料": "documents", "事実": "facts",
+        "目標": "goals", "制約": "constraints", "決定": "decisions", "要確認": "open_questions",
+    }
+    result: dict[str, Any] = {}
+    dropped = 0
+    for key, value in read_records(text, fields, job="project_information"):
+        if key == "summary_md":
+            result[key] = value
+            continue
+        item: Any = value
+        if key == "categories":
+            name, label, description = split_columns(value, 3)
+            if not label or name in CATEGORY_LABELS:
+                dropped += 1
+                continue
+            item = {"key": name, "label": label, "description": description}
+        elif key == "documents":
+            path, title, category, kind, role, description = split_columns(value, 6)
+            if path not in paths:
+                dropped += 1
+                continue
+            item = {"file_path": path, "title": title, "category_key": category,
+                    "document_type": kind, "role": role, "is_primary": role == "primary",
+                    "description": description}
+        elif key == "facts":
+            title, content, category, kind, source, importance = split_columns(value, 6)
+            if not title or not content or kind in {"document_summary", "file_inventory"} or _looks_like_table_row(content):
+                dropped += 1
+                continue
+            item = {"title": title, "content": content, "category_key": category,
+                    "fact_type": kind, "source_ref": source,
+                    "importance": importance if importance.isdecimal() and len(importance) <= 2 else 5}
+        result.setdefault(key, []).append(item)
+    log_dropped("project_information", dropped)
+    return result
 
 
-def _draft_from_llm_json(
+def _draft_from_fields(
     value: dict[str, Any],
     source_folder: str,
     fallback: OrganizationDraft,
@@ -745,81 +771,23 @@ async def organize_with_llm(
     *,
     usage_context: LLMUsageContext | Mapping[str, Any] | Any = None,
 ) -> OrganizationDraft:
-    payload = [
-        {
-            "path": file.path,
-            "name": file.name,
-            "extension": file.extension,
-            "text": _clip(file.extracted_text, 2500),
-            "extract_error": file.extract_error,
-        }
-        for file in files[:30]
-    ]
+    sources = bounded_lines((
+        f"[{file.path}]\n{bounded_lines(file.extracted_text.splitlines(), 2500) or file.extract_error or ''}"
+        for file in sorted(files, key=lambda file: file.modified_at, reverse=True)[:30]
+    ), 32_000)
     prompt = f"""
-あなたは案件情報整理エージェントです。
-プロジェクト「{project_name}」のファイラー資料を読み、案件情報Docs正本へ反映する構造化案を作ってください。
+案件「{project_name}」の資料（{source_folder or "直下"}）から、案件情報Docs用の案を1件1行で書いてください。
+要約: 案件の概要
+目標: 達成したいこと
+制約: 前提条件
+決定: 決定事項
+要確認: 未確定の点
+資料: パス | 資料名 | 分類キー | 種別 | primary/reference/management/draft | 用途
+事実: 見出し | 案件の知識（資料要約や表行を除く） | 分類キー | 種別 | 出典パス | 重要度1〜10
+分類キーは {", ".join(CATEGORY_LABELS)}。案件独自の分類があれば次の形で追加します。
+分類: 英字キー | 分類名 | 用途
 
-対象フォルダ: {source_folder or "プロジェクトファイラー直下"}
-
-重要:
-- 案件情報Docsの主語は資料ではなく案件です。
-- documents は根拠資料リンクです。資料名や資料要約を facts に複製しないでください。
-- facts には案件の概要、前提、要件、構成、決定事項、要確認事項、リスク、課題、検証条件など、案件そのものの知識だけを入れてください。
-- Markdown表、表の1行、CSV行、機器一覧、接続一覧、WBS行は facts に入れないでください。これらは record table / 台帳に分離する対象です。
-- fact_type に document_summary または file_inventory を使わないでください。
-
-カテゴリキーは必ず次のいずれかにしてください:
-overview, important_documents, decisions, open_questions, architecture, detail_design, verification
-
-Use default categories when they fit, but create project-specific categories
-when the documents reveal important recurring domain elements. For firewall
-introduction projects, categories such as existing_configuration,
-edge_firewall, building_switches, control_core_switch, and issue_management
-are valid when supported by the documents.
-
-返答はJSONのみ:
-{{
-  "summary_md": "案件の短い要約",
-  "categories": [
-    {{
-      "key": "snake_case_ascii_key",
-      "label": "案件専用カテゴリ名",
-      "description": "このカテゴリに何を保存するか",
-      "status": "active",
-      "sort_order": 100
-    }}
-  ],
-  "documents": [
-    {{
-      "title": "資料名",
-      "file_path": "プロジェクト相対パス",
-      "document_type": "document/design/parameter_sheet/diagram/wbs/issue/risk/minutes/verification",
-      "category_key": "important_documents",
-      "role": "primary/reference/management/draft",
-      "is_primary": false,
-      "ai_access_level": "read",
-      "description": "資料の用途",
-      "notes": ""
-    }}
-  ],
-  "facts": [
-    {{
-      "title": "案件情報タイトル",
-      "content": "案件そのものに長く効く事実。資料要約、表行、進捗だけの情報は入れない",
-      "category_key": "overview",
-      "fact_type": "fact/decision/open_question/design/verification/requirement/risk/issue/milestone",
-      "importance": 1,
-      "source_ref": "出典ファイルパス"
-    }}
-  ],
-  "goals": [],
-  "constraints": [],
-  "decisions": [],
-  "open_questions": []
-}}
-
-資料:
-{json.dumps(payload, ensure_ascii=False)}
+{sources}
 """.strip()
 
     def _generate() -> str:
@@ -829,16 +797,24 @@ are valid when supported by the documents.
         _apply_llm_usage_context(client, usage_context)
         return client.generate_response(prompt, stream=False)
 
+    parsed: dict[str, Any] = {}
+
+    def usable(text: str) -> None:
+        nonlocal parsed
+        parsed = _read_organization(text, {doc.file_path for doc in fallback.documents})
+        if not parsed:
+            raise ValueError("no usable project items")
+
     try:
-        response = await asyncio.to_thread(_generate)
+        await answer(
+            prompt, first=lambda _prompt: asyncio.to_thread(_generate), model=main_model(config), check=usable,
+            owner=getattr(usage_context, "user_id", None), project_id=getattr(usage_context, "project_id", None),
+        )
     except Exception as exc:
         logger.warning("Project information LLM organizer failed: %s", exc)
         return fallback
 
-    parsed = _parse_json_object(response)
-    if not parsed:
-        return fallback
-    return _draft_from_llm_json(parsed, source_folder, fallback)
+    return _draft_from_fields(parsed, source_folder, fallback)
 
 
 def _draft_to_markdown(draft: OrganizationDraft, scanned_files: list[ScannedProjectFile]) -> str:
@@ -896,6 +872,46 @@ def _draft_to_markdown(draft: OrganizationDraft, scanned_files: list[ScannedProj
     return "\n".join(lines).strip() + "\n"
 
 
+def _normalized_organization_line(value: str) -> str:
+    # The generated heading carries the run time, which is not part of the
+    # organized content and otherwise makes every retry look different.
+    value = re.sub(r"^資料整理 \d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC$", "資料整理", value)
+    return " ".join(value.split())
+
+
+async def _organization_already_present(session: AsyncSession, project: Project, markdown: str) -> bool:
+    if not project.knowledge_node_id:
+        return False
+    parsed = _parse_outline_text(markdown)
+    expected = [_normalized_organization_line(line.title) for line in parsed]
+    if not expected or any(line.depth != 0 for line in parsed):
+        return False
+    rows = (await session.execute(
+        select(KnowledgeNode).where(
+            KnowledgeNode.project_id == project.id,
+            KnowledgeNode.archived_at.is_(None),
+        ).order_by(KnowledgeNode.sort_order, KnowledgeNode.created_at, KnowledgeNode.id)
+    )).scalars().all()
+    children: dict[UUID, list[KnowledgeNode]] = {}
+    for row in rows:
+        if row.parent_id is not None:
+            children.setdefault(row.parent_id, []).append(row)
+    # Only traverse the actual canonical subtree, not unrelated project nodes.
+    pending = [project.knowledge_node_id]
+    seen: set[UUID] = set()
+    while pending:
+        parent_id = pending.pop()
+        if parent_id in seen:
+            continue
+        seen.add(parent_id)
+        siblings = children.get(parent_id, [])
+        titles = [_normalized_organization_line(node.title or "") for node in siblings]
+        if any(titles[i:i + len(expected)] == expected for i in range(len(titles) - len(expected) + 1)):
+            return True
+        pending.extend(node.id for node in siblings)
+    return False
+
+
 async def apply_organization_draft(
     session: AsyncSession,
     *,
@@ -908,13 +924,18 @@ async def apply_organization_draft(
     if project is None:
         raise ValueError("Project not found.")
 
-    node = await update_project_information_doc(
-        session,
-        project=project,
-        user_id=user_id,
-        append_text=_draft_to_markdown(draft, scanned_files),
-        change_summary="フォルダ整理結果を案件情報Docs正本へ反映",
-    )
+    markdown = _draft_to_markdown(draft, scanned_files)
+    already_present = await _organization_already_present(session, project, markdown)
+    if already_present:
+        node = await session.get(KnowledgeNode, project.knowledge_node_id)
+    else:
+        node = await update_project_information_doc(
+            session,
+            project=project,
+            user_id=user_id,
+            append_text=markdown,
+            change_summary="フォルダ整理結果を案件情報Docs正本へ反映",
+        )
     question_hashes: set[str] = set()
     for question in draft.open_questions:
         if not str(question or "").strip():
@@ -954,6 +975,7 @@ async def apply_organization_draft(
         "documents": len(draft.documents),
         "facts": len(draft.facts),
         "knowledge_node_id": str(node.id),
+        "skipped_duplicates": int(already_present),
     }
 
 
@@ -972,16 +994,18 @@ async def organize_project_folder(
     draft_override: dict[str, Any] | None = None,
     usage_context: LLMUsageContext | Mapping[str, Any] | Any = None,
 ) -> dict[str, Any]:
+    scan_stats: dict[str, int] = {}
     files, relative_folder = scan_project_folder(
         storage_root,
         project_id,
         folder_path,
         max_files=max_files,
+        scan_stats=scan_stats,
     )
     fallback = heuristic_organize(project_name, relative_folder, files)
     draft = fallback
     if draft_override and apply:
-        draft = _draft_from_llm_json(draft_override, relative_folder, fallback)
+        draft = _draft_from_fields(draft_override, relative_folder, fallback)
         draft.generated_by = _clean_text(
             draft_override.get("generated_by"),
             draft.generated_by,
@@ -996,7 +1020,17 @@ async def organize_project_folder(
             usage_context=usage_context,
         )
 
-    applied = {"documents": 0, "facts": 0}
+    unreadable_count = sum(bool(file.extract_error) for file in files)
+    skipped_limit = scan_stats.get("skipped_limit", 0)
+    degraded_reasons = []
+    if unreadable_count:
+        degraded_reasons.append("file_read_failed")
+    if skipped_limit:
+        degraded_reasons.append("file_limit")
+    if use_llm and files and not (draft_override and apply) and (not config or draft is fallback):
+        degraded_reasons.append("llm_failed")
+
+    applied = {"documents": 0, "facts": 0, "skipped_duplicates": 0}
     if apply:
         applied = await apply_organization_draft(
             session,
@@ -1008,6 +1042,10 @@ async def organize_project_folder(
 
     return {
         "success": True,
+        "degraded": bool(degraded_reasons),
+        "degraded_reasons": degraded_reasons,
+        "unreadable_files_count": unreadable_count,
+        "skipped_files_count": skipped_limit,
         "applied": apply,
         "source_folder": relative_folder,
         "scanned": {

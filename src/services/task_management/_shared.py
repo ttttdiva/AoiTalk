@@ -9,7 +9,8 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from typing import Any, Iterable, Optional
 from uuid import UUID, uuid4
 
@@ -39,8 +40,32 @@ from ...task_recurrence import (
 from ...utils.japanese_holidays import is_japanese_holiday, is_weekend
 from ..project_permissions import normalize_project_member_permissions
 
+
+
+def to_user_local_iso(value: datetime | str | None, tz_name: str | None = None) -> str | None:
+    """Render a UTC record timestamp in the user's timezone; preserve invalid input."""
+    if value is None:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00")) if isinstance(value, str) else value
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(ZoneInfo(tz_name or DEFAULT_TASK_TIMEZONE)).isoformat()
+    except (ValueError, TypeError, AttributeError, KeyError, OverflowError):
+        return value
+
+
+def localize_record_times(data: Any, tz_name: str | None = None) -> Any:
+    """Copy tool results while converting only record timestamps, not schedule fields."""
+    if isinstance(data, list):
+        return [localize_record_times(item, tz_name) for item in data]
+    if isinstance(data, dict):
+        record_fields = {"created_at", "updated_at", "completed_at", "closed_at", "archived_at", "deleted_at", "restored_at"}
+        return {key: to_user_local_iso(value, tz_name) if key in record_fields and isinstance(value, (datetime, str, type(None)))
+                else localize_record_times(value, tz_name) for key, value in data.items()}
+    return data
+
 VALID_TASK_STATUSES = {
-    "todo",
     "open",
     "in_progress",
     "blocked",
@@ -49,8 +74,8 @@ VALID_TASK_STATUSES = {
     "closed",
     "cancelled",
 }
-VALID_PRIORITIES = {"low", "medium", "high", "urgent"}
-DEFAULT_USER_NOTIFICATION_MINUTES = 5
+VALID_PRIORITIES = {"low", "medium", "high", "urgent", "none"}
+DEFAULT_USER_NOTIFICATION_MINUTES = 30
 DISALLOWED_PLACEHOLDER_TITLES = {"無題のタスク", "Untitled task"}
 # 繰り返し設定はユーザー入力かつ展開時に CPU / メモリを消費するため、API と
 # サービスの両方で同じ上限を適用する。サービス側の検証は、既存 DB の値や
@@ -90,11 +115,22 @@ DEFAULT_MEMBER_PERMISSIONS = {
     },
 }
 LEGACY_STATUS_MAP = {
-    "todo": "todo",
+    "todo": "open",
     "open": "open",
+    "\u30aa\u30fc\u30d7\u30f3": "open",
     "in_progress": "in_progress",
     # Docs #Task の状態フィールド（todo/doing/done）からの連携値
     "doing": "in_progress",
+    "in-progress": "in_progress",
+    "\u9032\u884c\u4e2d": "in_progress",
+    "completed": "closed",
+    "complete": "closed",
+    "finished": "closed",
+    "\u5b8c\u4e86": "closed",
+    "canceled": "cancelled",
+    "\u30ad\u30e3\u30f3\u30bb\u30eb": "cancelled",
+    "\u53d6\u308a\u6d88\u3057": "cancelled",
+    "\u672a\u7740\u624b": "open",
     "paused": "on_hold",
     "blocked": "blocked",
     "on_hold": "on_hold",
@@ -106,6 +142,17 @@ LEGACY_STATUS_MAP = {
 logger = logging.getLogger(__name__)
 
 
+_SAFE_TASK_ERROR_CODE_RE = re.compile(r"[a-z][a-z0-9_]{2,63}")
+
+_SAFE_TASK_ERROR_HINTS: dict[str, str] = {
+    "task_not_found": "指定されたタスクまたは親タスクが見つかりません。",
+    "task_permission_denied": "このタスクまたはプロジェクトに対する権限がありません。",
+    "task_conflict": "タスクの状態または更新が競合しました。最新状態を確認してください。",
+    "task_service_unavailable": "タスク検索・管理機能が一時的に利用できません。",
+    "task_validation_error": "タスクの指定内容を確認してください。",
+}
+
+
 class TaskManagementError(Exception):
     """Task management domain error with HTTP-like status information."""
 
@@ -115,11 +162,68 @@ class TaskManagementError(Exception):
         status_code: int = 400,
         *,
         detail: Optional[dict[str, Any]] = None,
+        safe_code: Optional[str] = None,
+        safe_hint: Optional[str] = None,
     ):
         super().__init__(message)
         self.message = message
         self.status_code = status_code
         self.detail = detail
+        self._safe_code = safe_code
+        self._safe_hint = safe_hint
+        if status_code == 400:
+            fixed_hints = {
+                "title is required": "A task title is required.",
+                "placeholder task titles are not allowed": "Use a descriptive task title.",
+                "end_at must be after start_at": "end_at must be after start_at.",
+                "end_to must be after start_from": "end_to must be after start_from.",
+                "Invalid occurrence start_at": "Provide a valid occurrence start_at.",
+                "Reminder offsets must be >= 0": "Reminder offsets must be non-negative.",
+                "Task cannot be its own parent": "A task cannot be its own parent.",
+                "Subtask parent must belong to the same project": "The parent task must belong to the same project.",
+                "Assignee is not an active Project member": "The assignee must be an active Project member.",
+                "browse_project_id and browse_space_id are mutually exclusive": "Specify only one of browse_project_id and browse_space_id.",
+                "browse scope cannot be combined with project_id or space_id": "Do not combine browse scope with project_id or space_id.",
+                "An explicit browse target is required": "An explicit browse target is required.",
+                "ended_at must be after started_at": "ended_at must be after started_at.",
+                "window_padding must be >= 0": "window_padding must be non-negative.",
+                "window_padding must be a duration": "window_padding must be a duration.",
+                "recurrence occurrence is outside the supported datetime range": "The recurrence date is outside the supported range.",
+                "task_notification_minutes_before must be >= 0": "task_notification_minutes_before must be non-negative.",
+                "task_notification_minutes_before must be an integer": "task_notification_minutes_before must be an integer.",
+            }
+            if message.startswith("Invalid priority:"):
+                safe_hint = "Allowed priorities: low, medium, high, urgent."
+            elif message.startswith("Invalid recurrence rule:"):
+                safe_hint = "Provide a valid recurrence rule."
+            self._safe_hint = safe_hint or fixed_hints.get(message)
+
+    @property
+    def safe_code(self) -> str:
+        if self._safe_code:
+            return self._safe_code
+        if isinstance(self.detail, dict):
+            code = self.detail.get("code")
+            if isinstance(code, str) and _SAFE_TASK_ERROR_CODE_RE.fullmatch(code):
+                return code
+        if self.status_code == 404:
+            return "task_not_found"
+        if self.status_code == 403:
+            return "task_permission_denied"
+        if self.status_code == 409:
+            return "task_conflict"
+        if self.status_code >= 500:
+            return "task_service_unavailable"
+        return "task_validation_error"
+
+    @property
+    def safe_hint(self) -> str:
+        if self._safe_hint:
+            return self._safe_hint
+        return _SAFE_TASK_ERROR_HINTS.get(
+            self.safe_code,
+            "タスク操作の条件を確認してください。",
+        )
 
 
 @dataclass
@@ -327,7 +431,11 @@ def normalize_task_status(status: str) -> str:
     normalized = (status or "").strip().lower()
     mapped = LEGACY_STATUS_MAP.get(normalized, normalized)
     if mapped not in VALID_TASK_STATUSES:
-        raise TaskManagementError(f"Invalid status: {status}", status_code=400)
+        raise TaskManagementError(
+            f"Invalid status: {status}", status_code=400,
+            safe_code="invalid_task_status",
+            safe_hint="Allowed task statuses: open, in_progress, blocked, on_hold, review, closed, cancelled.",
+        )
     return mapped
 
 
@@ -561,7 +669,13 @@ def build_occurrence_schedule(
     if not start_at or not end_at:
         return []
     duration = end_at - start_at
-    if duration < timedelta(0) or (duration == timedelta(0) and not all_day):
+    # Non-recurring tasks can be point-in-time appointments. Web and mobile
+    # already persist equal endpoints, and status-only updates must not fail
+    # when the occurrence materializer encounters one. Keep rejecting reversed
+    # ranges and zero-duration timed recurrence rules.
+    if duration < timedelta(0) or (
+        recurrence_rrule and duration == timedelta(0) and not all_day
+    ):
         raise TaskManagementError("end_at must be after start_at", status_code=400)
 
     # Date-only tasks created by older clients can represent a one-day event with
@@ -602,7 +716,8 @@ def build_occurrence_schedule(
             status_code=400,
         )
 
-    now = base_now or datetime.utcnow()
+    from .due_completion import _auto_close_now
+    now = _auto_close_now(base_now)
     if isinstance(window_padding, timedelta):
         padding = window_padding
     else:
@@ -721,7 +836,7 @@ def correct_likely_timer_started_at(
     return started_at
 
 
-def build_time_report(entries: Iterable[dict[str, Any]]) -> dict[str, Any]:
+def build_time_report(entries: Iterable[dict[str, Any]], *, date_from: Optional[datetime] = None, date_to: Optional[datetime] = None) -> dict[str, Any]:
     """Pure aggregation helper used by reports and tests."""
     summary = {
         "total_seconds": 0,
@@ -769,11 +884,11 @@ def build_time_report(entries: Iterable[dict[str, Any]]) -> dict[str, Any]:
         if not isinstance(started_at, datetime):
             continue
 
-        duration_seconds = timer_duration_seconds(
-            started_at,
-            ended_at if isinstance(ended_at, datetime) else None,
-            now=now,
-        )
+        effective_start = max(started_at, timer_db_datetime(date_from)) if date_from else started_at
+        effective_end = ended_at if isinstance(ended_at, datetime) else now
+        if date_to:
+            effective_end = min(effective_end, timer_db_datetime(date_to))
+        duration_seconds = timer_duration_seconds(effective_start, max(effective_start, effective_end), now=now)
         summary["total_seconds"] += duration_seconds
         summary["entry_count"] += 1
         if ended_at is None:
@@ -812,7 +927,7 @@ def build_time_report(entries: Iterable[dict[str, Any]]) -> dict[str, Any]:
         user_bucket["seconds"] += duration_seconds
         user_bucket["entries"] += 1
 
-        day_key = started_at.date().isoformat()
+        day_key = effective_start.date().isoformat()
         day_bucket = _bucket(by_day, day_key, day_key)
         day_bucket["seconds"] += duration_seconds
         day_bucket["entries"] += 1

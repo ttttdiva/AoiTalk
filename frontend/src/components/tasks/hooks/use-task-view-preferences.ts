@@ -102,7 +102,7 @@ export const TASK_LIST_COLUMN_MIN_WIDTHS: TaskListColumnWidths = {
 };
 
 export const TASK_LIST_COLUMN_MAX_WIDTHS: TaskListColumnWidths = {
-  taskName: 720,
+  taskName: 4096,
   project: 480,
   start: 480,
   due: 480,
@@ -129,6 +129,8 @@ export type TaskViewPreferences = {
   columns?: Partial<TaskListColumnVisibility>;
   /** Optional for backwards compatibility with pre-resizable preferences. */
   columnWidths?: Partial<TaskListColumnWidths>;
+  /** After a manual column resize, use the visible Task Name width instead of auto-fill. */
+  taskNameWidthFixed?: boolean;
 };
 
 export const DEFAULT_TASK_VIEW_PREFERENCES: TaskViewPreferences = {
@@ -224,6 +226,7 @@ export function parseTaskViewPreferences(
       viewMode?: unknown;
       columns?: unknown;
       columnWidths?: unknown;
+      taskNameWidthFixed?: unknown;
     } | null;
     if (!parsed || typeof parsed !== "object") return DEFAULT_TASK_VIEW_PREFERENCES;
     if (parsed.version === TASK_VIEW_PREFERENCES_VERSION) {
@@ -231,23 +234,15 @@ export function parseTaskViewPreferences(
         ? (() => {
             const columns = parseColumns(parsed.columns);
             const columnWidths = parseColumnWidths(parsed.columnWidths);
-            return columns
-              ? {
-                  version: TASK_VIEW_PREFERENCES_VERSION,
-                  viewMode: parsed.viewMode as TaskViewMode,
-                  columns,
-                  ...(columnWidths ? { columnWidths } : {}),
-                }
-              : columnWidths
-                ? {
-                    version: TASK_VIEW_PREFERENCES_VERSION,
-                    viewMode: parsed.viewMode as TaskViewMode,
-                    columnWidths,
-                  }
-                : {
-                    version: TASK_VIEW_PREFERENCES_VERSION,
-                    viewMode: parsed.viewMode as TaskViewMode,
-                  };
+            return {
+              version: TASK_VIEW_PREFERENCES_VERSION,
+              viewMode: parsed.viewMode as TaskViewMode,
+              ...(columns ? { columns } : {}),
+              ...(columnWidths ? { columnWidths } : {}),
+              ...(parsed.taskNameWidthFixed === true && columnWidths?.taskName !== undefined
+                ? { taskNameWidthFixed: true }
+                : {}),
+            };
           })()
         : DEFAULT_TASK_VIEW_PREFERENCES;
     }
@@ -868,15 +863,19 @@ export function useTaskViewPreferences() {
     [preferences.columnWidths],
   );
   const setColumnWidth = useCallback(
-    (column: TaskListResizableColumn, width: number) => {
+    (column: TaskListResizableColumn, width: number, fixedTaskNameWidth?: number) => {
       const normalized = resolveTaskColumnWidths({ [column]: width })[column];
       setSaveError(null);
       setPreferences((current) => ({
         ...current,
         columnWidths: {
           ...resolveTaskColumnWidths(current.columnWidths),
+          ...(fixedTaskNameWidth !== undefined
+            ? { taskName: resolveTaskColumnWidths({ taskName: fixedTaskNameWidth }).taskName }
+            : {}),
           [column]: normalized,
         },
+        ...(column === "taskName" || fixedTaskNameWidth !== undefined ? { taskNameWidthFixed: true } : {}),
       }));
     },
     [],

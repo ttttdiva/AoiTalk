@@ -22,8 +22,10 @@ DEFAULT_ERROR_PROTECT_CHARS = 8000
 
 SEARCH_TOOLS = {
     "web_search",
+    # edition:personal begin sns
     "x_search",
     "grok_x_search",
+    # edition:personal end sns
     "knowledge_search",
     "knowledge_query",
     "search_past_chats",
@@ -652,6 +654,7 @@ def _compress_docs_protocol(raw: str, max_chars: int) -> str | None:
             ensure_ascii=False, separators=(",", ":"))
     compact = {"schema": "docs_retrieval.v1", "hit_ids": value.get("hit_ids", []),
                "coverage_complete": False, "model_context_omitted": True,
+               "coverage_note": value.get("coverage_note", ""),
                "next_action": "Use docs_read(view='record') on the hit IDs for complete content"}
     return json.dumps(compact, ensure_ascii=False, separators=(",", ":"))
 

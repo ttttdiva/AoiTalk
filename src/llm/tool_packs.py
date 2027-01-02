@@ -17,6 +17,7 @@ from collections.abc import Mapping
 from typing import Any, Callable, Iterable, Optional
 
 from ..tools.core import ToolDefinition, ToolParam
+from ..persona_slot import current as persona
 from ..services.project_context import (
     get_runtime_project_context,
     project_context_activation_values,
@@ -49,6 +50,13 @@ def _strict_config_bool(value: Any, *, default: bool) -> bool:
 # still enforce authenticated principal and Project ACL checks at invocation.
 APPS_BOOTSTRAP_TOOL_NAMES: frozenset[str] = frozenset(
     {
+        "list_app_repositories",
+        "register_app_repository",
+        "unregister_app_repository",
+        "report_app_external_work",
+        "link_app_external_work",
+        "preview_app_repository_standard",
+        "apply_app_repository_standard",
         "create_app",
         "update_app",
         "list_apps",
@@ -59,6 +67,13 @@ APPS_BOOTSTRAP_TOOL_NAMES: frozenset[str] = frozenset(
 APP_BOOTSTRAP_TOOL_NAMES = APPS_BOOTSTRAP_TOOL_NAMES
 APPS_TOOL_NAMES: frozenset[str] = frozenset(
     {
+        "list_app_repositories",
+        "register_app_repository",
+        "unregister_app_repository",
+        "report_app_external_work",
+        "link_app_external_work",
+        "preview_app_repository_standard",
+        "apply_app_repository_standard",
         "create_app",
         "update_app",
         "list_apps",
@@ -171,9 +186,17 @@ _PROJECT_TABLES_FRAGMENT = "\n".join(
 DEFERRED_TOOL_PACKS: tuple[ToolPack, ...] = (
     ToolPack(
         pack_id="browser",
-        summary="選択した接続PCのEdgeとWindowsデスクトップを操作する",
+        summary="専用Chromium（ダウンロード無効）、選択したPCのEdgeとWindowsデスクトップを操作する",
         tool_names=frozenset({"browser_agent", "browser_agent_dedicated", "computer_observe", "computer_use"}),
-        prompt_fragment="Windowsの画面の読み取りにはcomputer_observe、操作にはcomputer_useを使う。browser_agentは選択PCのBridgeで明示選択した既存Edge targetを操作する。接続や候補判断の失敗時は停止する。返された観測に基づいて結果を説明する。",
+        prompt_fragment=(
+            "Windowsの画面の読み取りにはcomputer_observe、操作にはcomputer_useを使う。"
+            "公開ファイルの直リンクからの取得が許可されていれば、承認済みの既存手段で通常のHTTP GETを優先する。"
+            "ファイル取得でブラウザを使うのはJSやログイン、本人の操作が必要な場合に限る。"
+            "browser_agentはURL指定の閲覧・検索に専用Chromiumを使う。専用Chromiumではダウンロードは無効。"
+            "既存タブや確定操作はengine=edgeで選択PCのBridgeを指定する。"
+            "認証情報は求めず、拒否・403・429やアクセス制限を迂回しない。失敗時に操作先を自動変更しない。"
+            "操作結果が不明かブラウザ枠の解放が未確認なら再送しない。保存・取込は実際に確認できた結果だけを報告する。"
+        ),
     ),
     ToolPack(
         # App Development tools are registered alongside the root registry but
@@ -189,6 +212,7 @@ DEFERRED_TOOL_PACKS: tuple[ToolPack, ...] = (
             "承認、固定Releaseの読み取り専用境界を必ず維持する。"
         ),
     ),
+    # edition:personal begin media
     ToolPack(
         pack_id="spotify",
         summary="Spotify の再生・検索・プレイリスト操作",
@@ -227,6 +251,8 @@ DEFERRED_TOOL_PACKS: tuple[ToolPack, ...] = (
             "Listening activity操作を行い、実行結果を確認してからユーザーへ報告する。"
         ),
     ),
+    # edition:personal end media
+    # edition:personal begin media
     ToolPack(
         pack_id="media",
         summary="画像生成、YouTube / ニコニコなどのストリーミングメディア操作",
@@ -237,6 +263,7 @@ DEFERRED_TOOL_PACKS: tuple[ToolPack, ...] = (
             "テキストだけで済ませず、必ずツール結果を得てから回答する。"
         ),
     ),
+    # edition:personal end media
     ToolPack(
         pack_id="project_tables",
         summary="案件の台帳 / WBS / 課題管理表の作成・更新・同期",
@@ -245,10 +272,10 @@ DEFERRED_TOOL_PACKS: tuple[ToolPack, ...] = (
     ),
     ToolPack(
         pack_id="characters",
-        summary="この環境に登録されたキャラクターエージェントへの委譲",
+        summary=f"この環境に登録された{persona().noun}エージェントへの委譲",
         owners=frozenset({CHARACTER_TOOL_OWNER}),
         prompt_fragment=(
-            "各キャラクターツールは、そのキャラクターの人格と担当領域で応答する専門エージェント。"
+            f"各{persona().noun}ツールは、その{persona().noun}の人格と担当領域で応答する専門エージェント。"
             "依頼内容を要約せずそのまま渡し、返答をユーザーへ提示する。"
         ),
     ),
@@ -268,20 +295,15 @@ DEFERRED_TOOL_PACKS_BY_ID: dict[str, ToolPack] = {
 }
 
 
-def contextual_agent_team_scope(
+def contextual_app_scope(
     config: Any,
     *,
     client: Any = None,
     project_context: dict[str, Any] | None = None,
-    loaded_team_ids: Iterable[str] = (),
 ) -> dict[str, Any]:
-    """Return neutral App context for contextual tool-pack admission.
+    """Return App context for contextual tool-pack admission."""
 
-    The old name remains as an internal call-site seam until P3 registry
-    cleanup, but no Team topology or delegation setting is consulted.
-    """
-
-    del config, client, loaded_team_ids
+    del config, client
     project = project_context if isinstance(project_context, dict) else get_runtime_project_context()
     if not isinstance(project, dict):
         project = {}
@@ -296,13 +318,11 @@ def contextual_agent_team_scope(
         or app_context.get("development_status")
         or "working"
     ).strip().casefold()
-    app_active = bool(app_identity and status not in {"completed", "cancelled", "failed", "retired"})
+    app_active = bool(app_identity and status not in {"completed", "cancelled", "failed", "retired", "waiting_for_user", "done"})
     return {
         "context_tags": ["app_development"] if app_active else [],
         "app_context_active": bool(app_identity),
         "app_development_active": app_active,
-        "active_team_ids": [],
-        "active_subagent_ids": [],
         "app_target_id": str(
             activation.get("app_target_id")
             or app_context.get("target_key")
@@ -318,7 +338,6 @@ def contextual_tool_pack_allowed(
     client: Any = None,
     config: Any = None,
     project_context: dict[str, Any] | None = None,
-    loaded_team_ids: Iterable[str] = (),
     contextual_scope: Mapping[str, Any] | None = None,
 ) -> bool:
     """Check request-local gates for contextual packs.
@@ -355,10 +374,12 @@ def contextual_tool_pack_allowed(
                 _get("apps.enabled", True), default=True
             ):
                 return False
+            # edition:personal begin media
             if pack_name == "spotify" and not _strict_config_bool(
                 _get("integrations.spotify.enabled", False), default=False
             ):
                 return False
+            # edition:personal end media
             if pack_name == "browser":
                 try:
                     from ..services.browser_agent_models import BrowserAgentSettings
@@ -383,11 +404,13 @@ def contextual_tool_pack_allowed(
                     return False
         except (AttributeError, TypeError):
             # Malformed persisted config should not make optional packs
-            # executable.  The Apps/Spotify/Media/Team branches above are
+            # executable.  The capability branches above are
             # explicit capability gates and therefore fail closed.
             if pack_name in {
                 APPS_TOOL_PACK_ID,
+                # edition:personal begin media
                 "spotify",
+                # edition:personal end media
                 "media",
                 "browser",
             }:
@@ -397,11 +420,10 @@ def contextual_tool_pack_allowed(
         return True
     scope = contextual_scope
     if scope is None:
-        scope = contextual_agent_team_scope(
+        scope = contextual_app_scope(
             effective_config,
             client=client,
             project_context=project_context,
-            loaded_team_ids=loaded_team_ids,
         )
     return bool(scope.get("app_development_active"))
 
@@ -515,7 +537,7 @@ def auto_load_contextual_packs(
     effective_config = config if config is not None else getattr(client, "config", None)
     scope = contextual_scope
     if scope is None:
-        scope = contextual_agent_team_scope(
+        scope = contextual_app_scope(
             effective_config,
             client=client,
             project_context=project_context,
@@ -671,33 +693,11 @@ def browser_pack_prompt(pack: ToolPack, config: Any) -> str:
     prompt = pack.prompt_fragment
     if settings.jev_enabled:
         prompt += "候補判断には既存のJev経路を利用する。"
+    else:
+        prompt += "現在は専用Chromiumの自動操作が無効です。既存タブを操作するときは明示的にengine=edgeを指定する。"
     if settings.dedicated_enabled:
-        prompt += "browser_agent_dedicatedは同じPCのBridgeが所有する専用ブラウザを使う。ログインはユーザーへ引き継ぎ、最終送信・予約の確認は別に行う。"
+        prompt += "browser_agent_dedicatedは同じPCのBridgeが所有する専用ブラウザを使う。ログインはユーザーへ引き継ぐ。登録済みの自動実行で明示された通常の無償操作は設定を根拠に実行し、それ以外の最終送信・予約は既存の確認に従う。"
     return prompt
-
-
-def _bounded_decision_flag(config: Any, name: str, *, default: bool = True) -> bool:
-    if config is None:
-        return False
-    value: Any = None
-    getter = getattr(config, "get", None)
-    if callable(getter):
-        try:
-            value = getter(f"decision_layer.{name}", None)
-        except Exception:
-            value = None
-        if value is None:
-            try:
-                layer = getter("decision_layer", {}) or {}
-            except Exception:
-                layer = {}
-            if isinstance(layer, Mapping):
-                value = layer.get(name)
-    elif isinstance(config, Mapping):
-        layer = config.get("decision_layer", {}) or {}
-        if isinstance(layer, Mapping):
-            value = layer.get(name)
-    return _strict_config_bool(value, default=default)
 
 
 async def pre_route_tool_pack_for_request(
@@ -756,15 +756,6 @@ async def pre_route_tool_pack_for_request(
             "validation_result": "explicit_request_preserved",
         }
 
-    if not _bounded_decision_flag(
-        effective_config, "jev_tool_pack_prerouting_enabled", default=True
-    ):
-        return {
-            "status": "skipped",
-            "reason": "jev_tool_pack_prerouting_disabled",
-            "trusted_loaded": list(trusted_loaded),
-        }
-
     packs = tuple(
         pack
         for pack in available_packs_for_registry(
@@ -788,6 +779,7 @@ async def pre_route_tool_pack_for_request(
         CandidateDecisionError,
         CandidateDecisionRouter,
     )
+    from ..services.decision_provider import selected_decision_service
     from ..services.jev_decision_service import JevDecisionService
     from ..services.decision_receipt_service import finalize_decision_receipt
     from ..services.outbound_privacy_service import (
@@ -809,8 +801,10 @@ async def pre_route_tool_pack_for_request(
     }
     router = CandidateDecisionRouter(
         llm_choose=_never_llm,
-        jev=JevDecisionService(
+        jev=selected_decision_service(
+            effective_config,
             OutboundPrivacyGateway(effective_config),
+            jev_factory=JevDecisionService,
             timeout_seconds=5,
             max_retries=0,
             purpose="tool_pack",
@@ -826,8 +820,10 @@ async def pre_route_tool_pack_for_request(
             {"request": str(request_text)[:3000]},
             (
                 "Choose at most one optional tool pack that is materially needed "
-                "for the trusted user request. Choose none when core/currently "
-                "loaded tools are sufficient."
+                "for the trusted user request. Compare each pack's summary and actual "
+                "tool names with the requested operation; a related topic alone is not "
+                "enough. Prefer the most directly necessary pack. Choose none when "
+                "core/currently loaded tools are sufficient or no pack clearly fits."
             ),
             candidates,
             decision_kind="tool_pack",
@@ -930,16 +926,7 @@ def build_load_tool_pack_tool(
         contextual_scope=contextual_scope,
     )
     if not packs:
-        # Keep the bounded presentation exemption present for Agent turns.
-        # An empty enum offers no pack and the execution guard rejects every
-        # attempted id; ordinary unscoped turns still omit the unused control.
-        try:
-            from .tool_policy import get_current_agent_tool_scope
-
-            if get_current_agent_tool_scope() is None:
-                return None
-        except Exception:
-            return None
+        return None
     pack_ids = [pack.pack_id for pack in packs]
 
     def _current_pack_ids() -> list[str]:

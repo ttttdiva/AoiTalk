@@ -20,10 +20,11 @@ import time
 from typing import Any, Callable
 from urllib.parse import urlsplit
 
-from ..services.provider_failure_metadata import extract_provider_failure
+from ..services.provider_failure_metadata import extract_provider_failure, retry_after_seconds
+from .generation_error import daily_rate_limit
 
 MAX_PHYSICAL_ATTEMPTS = 3
-DEFAULT_PROVIDER_CONCURRENCY = 2
+DEFAULT_PROVIDER_CONCURRENCY = 3
 MAX_COOLDOWN_SECONDS = 30.0
 _DEFAULT_BACKOFF_SECONDS = 1.0
 _POLL_SECONDS = 0.05
@@ -173,13 +174,19 @@ def retry_delay(info: dict[str, Any], attempt: int, remaining: float | None) -> 
 def should_retry_429(error: BaseException, attempt: int, key: tuple[str, ...], checkpoint: Checkpoint) -> bool:
     """Record the shared cooldown for a retryable 429 and say whether to retry."""
 
+    daily = daily_rate_limit(error)
+    hinted = retry_after_seconds(error)
+    if daily or hinted:
+        reset = daily.reset_at_epoch if daily else None
+        GOVERNOR.note_rate_limited(key, max(hinted or 0, (reset or 0) - time.time()))
+    if daily:
+        return False
     info = temporary_429(error)
     if info is None:
         return False
-    # Other tasks on the same key must learn the RetryAfter even when this task cannot retry.
-    hinted = info.get("retry_after_seconds")
-    hint_delay = float(hinted) if hinted is not None else _DEFAULT_BACKOFF_SECONDS * attempt
-    GOVERNOR.note_rate_limited(key, min(hint_delay, MAX_COOLDOWN_SECONDS))
+    # The patience of one caller never shortens another caller's embargo.
+    if hinted is None:
+        GOVERNOR.note_rate_limited(key, _DEFAULT_BACKOFF_SECONDS * attempt)
     if attempt >= MAX_PHYSICAL_ATTEMPTS:
         return False
     delay = retry_delay(info, attempt, checkpoint())

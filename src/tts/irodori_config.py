@@ -2,9 +2,22 @@
 
 from __future__ import annotations
 
+import os
+from pathlib import Path
 from collections.abc import Mapping
 from typing import Any, MutableMapping, Optional
 
+
+IRODORI_V5_SMALL_CHECKPOINT = "Aratako/Irodori-TTS-v5-Small"
+IRODORI_MODEL_V5_SMALL = "v5-small"
+IRODORI_V5_SMALL_MF_CHECKPOINT = "Aratako/Irodori-TTS-v5-Small-MF"
+IRODORI_MODEL_V5_SMALL_MF = "v5-small-mf"
+# DeNA's distilled v5 Small: 4 passes in place of 24 guided ones, same inputs.
+IRODORI_V5_SMALL_PDD_CHECKPOINT = "dena-ai/Irodori-TTS-v5-Small-PDD-4step"
+IRODORI_MODEL_V5_SMALL_PDD = "v5-small-pdd"
+IRODORI_V5_CHECKPOINTS = (
+    IRODORI_V5_SMALL_CHECKPOINT, IRODORI_V5_SMALL_MF_CHECKPOINT, IRODORI_V5_SMALL_PDD_CHECKPOINT,
+)
 
 IRODORI_TTS_CHECKPOINT = "Aratako/Irodori-TTS-v4.1-Small"
 IRODORI_V4_LARGE_CHECKPOINT = "Aratako/Irodori-TTS-v4-Large"
@@ -20,6 +33,9 @@ IRODORI_MODEL_V4_LARGE = "v4-large"
 IRODORI_MODEL_V4_1_ANIME = "v4.1-anime"
 IRODORI_MODEL_V3_VOICE_DESIGN = "v3-voice-design"
 IRODORI_MODEL_CHECKPOINTS = {
+    IRODORI_MODEL_V5_SMALL: IRODORI_V5_SMALL_CHECKPOINT,
+    IRODORI_MODEL_V5_SMALL_MF: IRODORI_V5_SMALL_MF_CHECKPOINT,
+    IRODORI_MODEL_V5_SMALL_PDD: IRODORI_V5_SMALL_PDD_CHECKPOINT,
     IRODORI_MODEL_V4_1_SMALL: IRODORI_TTS_CHECKPOINT,
     IRODORI_MODEL_V4_LARGE: IRODORI_V4_LARGE_CHECKPOINT,
     IRODORI_MODEL_V4_1_ANIME: IRODORI_V4_1_ANIME_CHECKPOINT,
@@ -39,6 +55,14 @@ def normalize_irodori_model(value: Any) -> Optional[str]:
         return None
     raw = value.strip().lower()
     aliases = {
+        "v5-mf": IRODORI_MODEL_V5_SMALL_MF,
+        "v5 small mf": IRODORI_MODEL_V5_SMALL_MF,
+        "irodori-tts-v5-small-mf": IRODORI_MODEL_V5_SMALL_MF,
+        "aratako/irodori-tts-v5-small-mf": IRODORI_MODEL_V5_SMALL_MF,
+        "v5": IRODORI_MODEL_V5_SMALL,
+        "v5 small": IRODORI_MODEL_V5_SMALL,
+        "irodori-tts-v5-small": IRODORI_MODEL_V5_SMALL,
+        "aratako/irodori-tts-v5-small": IRODORI_MODEL_V5_SMALL,
         "v4": IRODORI_MODEL_V4_1_SMALL,
         "v4.1": IRODORI_MODEL_V4_1_SMALL,
         "v4.1 small": IRODORI_MODEL_V4_1_SMALL,
@@ -60,6 +84,38 @@ def normalize_irodori_model(value: Any) -> Optional[str]:
     return raw if raw in IRODORI_MODEL_CHECKPOINTS else None
 
 
+def cached_v5_checkpoint(source: str) -> Path | None:
+    """A complete v5 export in the Hugging Face cache, without asking the network."""
+    if source not in IRODORI_V5_CHECKPOINTS:
+        return None
+    from huggingface_hub.constants import HF_HUB_CACHE
+
+    folder = Path(HF_HUB_CACHE) / f"models--{source.replace('/', '--')}"
+    try:
+        current = (folder / "refs" / "main").read_text(encoding="utf-8").strip()
+    except OSError:
+        current = ""
+    # refs/main can name a snapshot of which only a small file was fetched.
+    for snapshot in sorted((folder / "snapshots").glob("*"), key=lambda path: path.name != current):
+        if complete := _complete_v5_export(snapshot):
+            return complete
+    return None
+
+
+def _complete_v5_export(directory: Path) -> Path | None:
+    needed = ("model.safetensors", "tokenizer/tokenizer.json", "tokenizer/tokenizer_config.json")
+    return (directory / needed[0]).absolute() if all((directory / name).is_file() for name in needed) else None
+
+
+def shared_v5_checkpoint(source: str, repo_root: Path) -> Path | None:
+    """Reuse a complete shared v5 export; never copy model weights into the repo."""
+    if source not in IRODORI_V5_CHECKPOINTS:
+        return None
+    configured = os.environ.get("IRODORI_MODEL_ROOT")
+    root = Path(configured).expanduser() if configured else Path(repo_root.anchor) / "AI" / "models" / "Cold_F" / "tts"
+    return _complete_v5_export(root / source.rsplit("/", 1)[-1])
+
+
 def resolve_irodori_checkpoint(
     settings: Mapping[str, Any] | None = None,
     *,
@@ -67,7 +123,9 @@ def resolve_irodori_checkpoint(
 ) -> str:
     """Resolve one Irodori selector/settings mapping to a checkpoint string.
 
-    Precedence is deliberately compatibility-first:
+    A saved v5 Small RF Voice Design selection is explicit. It keeps any
+    older custom reference-model setting for when the operator leaves design
+    mode. Other profiles preserve their historical precedence:
 
     1. An explicit ``hf_checkpoint`` (including a local path) is preserved.
     2. The legacy ``voice_design_checkpoint`` alias is promoted unchanged.
@@ -83,7 +141,15 @@ def resolve_irodori_checkpoint(
     primary = settings if isinstance(settings, Mapping) else {}
     fallback = fallback_settings if isinstance(fallback_settings, Mapping) else {}
 
-    # Character-level explicit checkpoint/legacy alias always wins.
+    if (
+        primary.get("no_ref") is True
+        and isinstance(primary.get("voice_caption"), str)
+        and primary["voice_caption"].strip()
+        and normalize_irodori_model(primary.get("irodori_model")) == IRODORI_MODEL_V5_SMALL
+    ):
+        return IRODORI_V5_SMALL_CHECKPOINT
+
+    # Outside Voice Design keep the character's explicit checkpoint or alias.
     for source in (primary,):
         checkpoint = source.get("hf_checkpoint")
         if isinstance(checkpoint, str) and checkpoint.strip():
@@ -157,6 +223,14 @@ def normalize_irodori_settings(settings: MutableMapping[str, Any]) -> bool:
 
 
 __all__ = [
+    "IRODORI_V5_SMALL_CHECKPOINT",
+    "IRODORI_MODEL_V5_SMALL",
+    "IRODORI_MODEL_V5_SMALL_MF",
+    "IRODORI_V5_SMALL_MF_CHECKPOINT",
+    "IRODORI_MODEL_V5_SMALL_PDD",
+    "IRODORI_V5_SMALL_PDD_CHECKPOINT",
+    "cached_v5_checkpoint",
+    "shared_v5_checkpoint",
     "IRODORI_TTS_CHECKPOINT",
     "IRODORI_V4_LARGE_CHECKPOINT",
     "IRODORI_V4_1_ANIME_CHECKPOINT",

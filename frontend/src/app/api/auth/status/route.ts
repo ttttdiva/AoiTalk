@@ -16,6 +16,8 @@ export async function GET() {
   const authSource = safeAuthSource(
     (user as typeof user & { authSource?: unknown }).authSource,
   );
+  const publicSettings = { ...((user.userSettings ?? {}) as Record<string, unknown>) };
+  delete publicSettings.crowdworks_applicant_profile;
   return NextResponse.json({
     authenticated: true,
     user: {
@@ -26,7 +28,7 @@ export async function GET() {
       avatar_url: avatarUrl(user.id, user.avatarPath),
       password_reset_required: user.isPasswordResetRequired,
       auth_source: authSource,
-      user_settings: user.userSettings ?? {},
+      user_settings: publicSettings,
     },
   });
 }

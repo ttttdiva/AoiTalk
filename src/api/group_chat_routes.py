@@ -1,19 +1,22 @@
 """
 グループチャット API ルート
 
-複数キャラクターが参加するグループチャットセッションの
-作成と応答生成を提供する。
+人を招待して共有する会話（任意で AI の参加者を含む）の
+作成・招待・退席と応答生成を提供する。
 """
 
 import logging
-import random
+from datetime import UTC, datetime
 from typing import List, Optional
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import JSONResponse
+from src.api.operations import Operations, Depends
+from ..persona_slot import current as persona
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import JSONResponse
 from pydantic import BaseModel
-from sqlalchemy import select, update as sa_update
+from sqlalchemy import func, select, update as sa_update
 
 logger = logging.getLogger(__name__)
 
@@ -45,10 +48,23 @@ def _looks_like_builtin_masking_token(value: object) -> bool:
 class CreateGroupSessionRequest(BaseModel):
     """グループセッション作成リクエスト"""
 
-    character_names: List[str]
+    character_names: List[str] = []
+    title: str = ""
     user_ids: List[str] = []
     agent_ids: List[str] = []
     project_id: Optional[str] = None
+
+
+class InviteGroupUsersRequest(BaseModel):
+    """Users to add to an existing group.
+
+    ``detach_project`` unlinks the conversation from its Project in the same
+    transaction as the invitation, so users without access to that Project can
+    be invited.  It mirrors "start without the Project" at group creation.
+    """
+
+    user_ids: List[str]
+    detach_project: bool = False
 
 
 class GroupRespondRequest(BaseModel):
@@ -61,13 +77,57 @@ class GroupRespondRequest(BaseModel):
 # ── ファクトリ関数 ──
 
 
+def _parse_pagination(request: Request | None) -> tuple[int, int]:
+    """Parse limit/offset query values with safe bounds."""
+    params = request.query_params if request is not None else {}
+    try:
+        limit = int(str(params.get("limit") or "200").strip())
+    except (TypeError, ValueError):
+        limit = 200
+    try:
+        offset = int(str(params.get("offset") or "0").strip())
+    except (TypeError, ValueError):
+        offset = 0
+    return max(1, min(limit, 500)), max(0, offset)
+
+
+TITLE_MAX_LENGTH = 255
+TITLE_MEMBER_LIMIT = 3
+
+
+def _people_title(names: list[str]) -> str:
+    """参加者名から、題名を指定しない会話の名前を作る。"""
+
+    shown = "、".join(names[:TITLE_MEMBER_LIMIT])
+    rest = len(names) - TITLE_MEMBER_LIMIT
+    return (shown + (f" ほか{rest}名" if rest > 0 else ""))[:TITLE_MAX_LENGTH]
+
+
+def _directory_user(
+    user,
+    *,
+    eligible: bool,
+    ineligible_reason: str | None = None,
+) -> dict:
+    """Minimal directory DTO: no email, role, settings or other attributes."""
+    entry = {
+        "id": str(user.id),
+        "username": user.username,
+        "display_name": user.display_name or user.username,
+        "eligible": eligible,
+    }
+    if not eligible and ineligible_reason:
+        entry["ineligible_reason"] = ineligible_reason
+    return entry
+
+
 def create_group_chat_router(
     require_auth,
     get_current_user,
     config=None,
     masking_handler=None,
     chat_admission_dependency=None,
-) -> APIRouter:
+) -> Operations:
     """グループチャットルーターを作成する。
 
     Args:
@@ -85,7 +145,7 @@ def create_group_chat_router(
     Returns:
         APIRouter
     """
-    router = APIRouter(prefix="/api/conversations", tags=["group-chat"])
+    router = Operations(prefix="/api/conversations", tags=["group-chat"])
     require_group_chat_admission = chat_admission_dependency or require_auth
 
     # リポジトリの利用可否
@@ -118,75 +178,346 @@ def create_group_chat_router(
         _: None = Depends(require_auth),
         request: Request = None,
     ):
-        """Return active users that can be invited to a shared chat."""
-        try:
-            from ..memory.database import get_database_manager
-            from ..memory.models import Project, User
-            from ..memory.project_repository import ProjectRepository
-            from ..services.project_permissions import normalize_project_member_permissions
+        """Return active users that can be invited to a shared chat.
 
-            current = await _current_user(request)
-            project_id = _parse_project_id(
-                request.query_params.get("project_id") if request else None
-            )
-            if project_id is None:
-                return JSONResponse({"users": []})
+        Project-less: every active user (except the caller) is eligible.
+        Project-scoped: every active user is returned with an eligibility
+        flag.  Only the project owner or a member with project ``write``
+        permission can fully take part (read + send), because
+        ``user_has_session_write_access`` requires project write.  Users
+        with read-only or no project access are listed with a reason so
+        the client can explain and offer to start without the project.
+        An empty list and a fetch failure are distinct: failures return
+        500, while a project the caller cannot read returns an empty
+        list with ``project_readable`` false.
+        """
+        from ..memory.database import get_database_manager
+        from ..memory.models import Project, User
+        from ..memory.project_repository import ProjectRepository
+        from ..services.project_permissions import (
+            has_effective_project_permission,
+        )
+
+        current = await _current_user(request)
+        project_id = _parse_project_id(
+            request.query_params.get("project_id") if request else None
+        )
+        limit, offset = _parse_pagination(request)
+        actor_id_str = str(current.get("id") or "")
+
+        db_manager = get_database_manager()
+        db_session = await db_manager.get_session()
+        try:
             try:
-                actor_id = UUID(str(current.get("id")))
+                actor_uuid = UUID(actor_id_str)
             except (TypeError, ValueError, AttributeError):
-                return JSONResponse({"users": []})
-            db_manager = get_database_manager()
-            db_session = await db_manager.get_session()
-            try:
-                project = await db_session.get(Project, project_id)
-                if project is None or project.deleted_at is not None:
-                    return JSONResponse({"users": []})
-                if not await ProjectRepository.has_permission(
+                actor_uuid = None
+            conditions = [User.is_active.is_(True)]
+            if actor_uuid is not None:
+                conditions.append(User.id != actor_uuid)
+            total = int(
+                await db_session.scalar(
+                    select(func.count()).select_from(User).where(*conditions)
+                )
+                or 0
+            )
+            user_result = await db_session.execute(
+                select(User)
+                .where(*conditions)
+                .order_by(User.username)
+                .limit(limit)
+                .offset(offset)
+            )
+            users = list(user_result.scalars().all())
+
+            if project_id is None:
+                entries = [
+                    _directory_user(user, eligible=True) for user in users
+                ]
+                return JSONResponse(
+                    {
+                        "users": entries,
+                        "total": total,
+                        "limit": limit,
+                        "offset": offset,
+                        "has_more": offset + len(entries) < total,
+                        "project_id": None,
+                        "project_readable": True,
+                    }
+                )
+
+            if actor_uuid is None:
+                return JSONResponse(
+                    {"detail": "アクセス拒否"}, status_code=403
+                )
+            project = await db_session.get(Project, project_id)
+            project_readable = (
+                project is not None
+                and project.deleted_at is None
+                and await ProjectRepository.has_permission(
                     db_session,
                     project_id=project_id,
-                    user_id=actor_id,
+                    user_id=actor_uuid,
+                    permission="read",
+                )
+            )
+            if not project_readable:
+                # The actor lost project access (or the project is gone).
+                # The full active directory is still returned so every
+                # user can be selected; the client offers an explicit
+                # "start without the project" path instead.  No project
+                # metadata is exposed here.
+                entries = [
+                    _directory_user(user, eligible=True) for user in users
+                ]
+                return JSONResponse(
+                    {
+                        "users": entries,
+                        "total": total,
+                        "limit": limit,
+                        "offset": offset,
+                        "has_more": offset + len(entries) < total,
+                        "project_id": str(project_id),
+                        "project_readable": False,
+                    }
+                )
+            entries = []
+            for user in users:
+                member = await ProjectRepository.get_member(
+                    db_session, project_id, user.id
+                )
+                member_permissions = (
+                    getattr(member, "permissions", None)
+                    if member is not None
+                    else None
+                )
+                # Same policy as ProjectRepository.has_permission, applied
+                # to the already-fetched member row so the eligibility
+                # check costs one query per user, not two.
+                if has_effective_project_permission(
+                    user_id=user.id,
+                    user_role=getattr(user, "role", None),
+                    project_owner_id=project.owner_id,
+                    member_permissions=member_permissions,
+                    permission="write",
+                ):
+                    entries.append(_directory_user(user, eligible=True))
+                elif has_effective_project_permission(
+                    user_id=user.id,
+                    user_role=getattr(user, "role", None),
+                    project_owner_id=project.owner_id,
+                    member_permissions=member_permissions,
                     permission="read",
                 ):
-                    return JSONResponse({"users": []})
-                user_result = await db_session.execute(
-                    select(User)
-                    .where(User.is_active.is_(True))
-                    .order_by(User.username)
-                    .limit(200)
-                )
-                users = list(user_result.scalars().all())
-                allowed_users = []
-                for user in users:
-                    if user.id == actor_id:
-                        continue
-                    if user.id == project.owner_id:
-                        allowed_users.append(user)
-                        continue
-                    member = await ProjectRepository.get_member(
-                        db_session,
-                        project_id,
-                        user.id,
+                    entries.append(
+                        _directory_user(
+                            user,
+                            eligible=False,
+                            ineligible_reason=(
+                                "このProjectの読取権限のみです（送信できません）"
+                            ),
+                        )
                     )
-                    permissions = normalize_project_member_permissions(
-                        getattr(member, "permissions", None)
-                        if member is not None
-                        else None
+                else:
+                    entries.append(
+                        _directory_user(
+                            user,
+                            eligible=False,
+                            ineligible_reason="このProjectのアクセス権がありません",
+                        )
                     )
-                    if permissions.get("read") is True:
-                        allowed_users.append(user)
-            finally:
-                await db_session.close()
             return JSONResponse(
                 {
-                    "users": [
-                        user.to_dict(include_sensitive=False)
-                        for user in allowed_users
-                    ]
+                    "users": entries,
+                    "total": total,
+                    "limit": limit,
+                    "offset": offset,
+                    "has_more": offset + len(entries) < total,
+                    "project_id": str(project_id),
+                    "project_readable": True,
                 }
             )
         except Exception as e:
-            logger.warning("ユーザー候補取得を拒否: %s", e)
-            return JSONResponse({"users": []})
+            logger.warning("ユーザー候補取得に失敗: %s", e)
+            return JSONResponse(
+                {"detail": "ユーザー候補の取得に失敗しました"},
+                status_code=500,
+            )
+        finally:
+            await db_session.close()
+
+    @router.post("/{session_id}/participants/users")
+    async def invite_group_users(
+        session_id: str,
+        payload: InviteGroupUsersRequest,
+        _: None = Depends(require_auth),
+        request: Request = None,
+    ):
+        """Add active users atomically while retaining existing participant roles."""
+        from ..memory.database import get_database_manager
+        from ..memory.models import ConversationParticipant, ConversationSession, User
+        from ..memory.project_repository import ProjectRepository
+
+        current = await _current_user(request)
+        try:
+            actor_id = UUID(str(current.get("id") or ""))
+            conversation_id = UUID(session_id)
+            user_ids = list(dict.fromkeys(str(UUID(str(value))) for value in payload.user_ids))
+        except (ValueError, TypeError, AttributeError):
+            raise HTTPException(status_code=404, detail="アクセス拒否")
+        if not user_ids:
+            raise HTTPException(status_code=400, detail="招待するユーザーを選択してください")
+
+        db = await get_database_manager().get_session()
+        try:
+            result = await db.execute(
+                select(ConversationSession)
+                .where(ConversationSession.id == conversation_id)
+                .with_for_update()
+            )
+            conversation = result.scalar_one_or_none()
+            if conversation is None or conversation.deleted_at is not None or not conversation.is_group_chat:
+                raise HTTPException(status_code=404, detail="アクセス拒否")
+
+            result = await db.execute(
+                select(ConversationParticipant).where(
+                    ConversationParticipant.session_id == conversation_id,
+                    ConversationParticipant.participant_type == "user",
+                ).with_for_update()
+            )
+            participants = {row.participant_id: row for row in result.scalars().all()}
+            actor = participants.get(str(actor_id))
+            if not (
+                current.get("role") == "admin"
+                or str(conversation.user_id) == str(actor_id)
+                or (actor and actor.status == "joined" and actor.role in {"owner", "admin"})
+            ):
+                raise HTTPException(status_code=404, detail="アクセス拒否")
+
+            # Only the conversation owner / admin reaches this point (checked
+            # above), which is exactly who may unlink the Project.  Detaching
+            # does not need Project access: the actor may have lost it, and
+            # leaving the Project is how the group becomes usable again.
+            project_id = conversation.project_id
+            detach_project = bool(payload.detach_project) and project_id is not None
+            if project_id is not None and not detach_project:
+                # Project membership mutations take this same lock.  Check
+                # permissions only after obtaining it, and hold it to commit.
+                project = await ProjectRepository.get_by_id_for_update(db, project_id)
+                if project is None or project.deleted_at is not None or not await ProjectRepository.has_permission(
+                    db, project_id=project_id, user_id=actor_id, permission="write"
+                ):
+                    raise HTTPException(status_code=404, detail="アクセス拒否")
+            elif detach_project:
+                # Same lock as Project membership mutations, so a concurrent
+                # Project change cannot interleave with the unlink.
+                await ProjectRepository.get_by_id_for_update(db, project_id)
+
+            users = []
+            for user_id in user_ids:
+                user = await db.get(User, UUID(user_id))
+                if user is None or not user.is_active:
+                    raise HTTPException(status_code=404, detail="アクセス拒否")
+                if (
+                    project_id is not None
+                    and not detach_project
+                    and not await ProjectRepository.has_permission(
+                        db, project_id=project_id, user_id=user.id, permission="write"
+                    )
+                ):
+                    raise HTTPException(status_code=404, detail="アクセス拒否")
+                users.append(user)
+
+            added = []
+            for user in users:
+                user_id = str(user.id)
+                participant = participants.get(user_id)
+                if participant is None:
+                    db.add(ConversationParticipant(
+                        session_id=conversation_id,
+                        participant_type="user",
+                        participant_id=user_id,
+                        display_name=user.display_name or user.username or user_id,
+                        role="member",
+                        status="joined",
+                        auto_respond=False,
+                    ))
+                    added.append(user_id)
+                elif participant.status != "joined":
+                    participant.status = "joined"
+                    participant.role = "member"
+                    added.append(user_id)
+            if detach_project:
+                conversation.project_id = None
+            if added:
+                # An old group must surface in a new member's first page.
+                # The session row is locked above, so this cannot overwrite a
+                # later activity time written by a concurrent sender.
+                now = datetime.now(UTC).replace(tzinfo=None)
+                if conversation.last_activity is None or conversation.last_activity < now:
+                    conversation.last_activity = now
+            await db.commit()
+            return {
+                "success": True,
+                "added_user_ids": added,
+                "project_detached": detach_project,
+            }
+        except Exception:
+            await db.rollback()
+            raise
+        finally:
+            await db.close()
+
+    @router.delete("/{session_id}/participants/me")
+    async def leave_group_session(
+        session_id: str,
+        _: None = Depends(require_auth),
+        request: Request = None,
+    ):
+        """Leave a shared conversation.  The creator deletes it instead."""
+        from ..memory.database import get_database_manager
+        from ..memory.models import ConversationParticipant, ConversationSession
+
+        current = await _current_user(request)
+        try:
+            actor_id = UUID(str(current.get("id") or ""))
+            conversation_id = UUID(session_id)
+        except (ValueError, TypeError, AttributeError):
+            raise HTTPException(status_code=404, detail="アクセス拒否")
+
+        db = await get_database_manager().get_session()
+        try:
+            result = await db.execute(
+                select(ConversationSession)
+                .where(ConversationSession.id == conversation_id)
+                .with_for_update()
+            )
+            conversation = result.scalar_one_or_none()
+            if conversation is None or conversation.deleted_at is not None or not conversation.is_group_chat:
+                raise HTTPException(status_code=404, detail="アクセス拒否")
+            result = await db.execute(
+                select(ConversationParticipant).where(
+                    ConversationParticipant.session_id == conversation_id,
+                    ConversationParticipant.participant_type == "user",
+                    ConversationParticipant.participant_id == str(actor_id),
+                ).with_for_update()
+            )
+            participant = result.scalar_one_or_none()
+            if participant is None or participant.status != "joined":
+                raise HTTPException(status_code=404, detail="アクセス拒否")
+            if str(conversation.user_id) == str(actor_id) or participant.role == "owner":
+                raise HTTPException(
+                    status_code=409,
+                    detail="会話を作成した人は退席できません。会話を削除してください。",
+                )
+            participant.status = "left"
+            await db.commit()
+            return {"success": True}
+        except Exception:
+            await db.rollback()
+            raise
+        finally:
+            await db.close()
 
     @router.post("/group")
     async def create_group_session(
@@ -198,18 +529,6 @@ def create_group_chat_router(
         if not REPO_AVAILABLE:
             raise HTTPException(status_code=503, detail="データベースが利用できません")
 
-        total_participants = (
-            len(set(payload.character_names))
-            + len(set(payload.user_ids))
-            + len(set(payload.agent_ids))
-            + 1
-        )
-        if total_participants < 2:
-            raise HTTPException(
-                status_code=400,
-                detail="グループチャットには2名以上の参加者が必要です",
-            )
-
         try:
             user_info = await _current_user(request)
             user_id = str(user_info.get("id") or "default_user")
@@ -218,9 +537,58 @@ def create_group_chat_router(
             except (TypeError, ValueError, AttributeError) as exc:
                 raise HTTPException(status_code=403, detail="アクセス拒否") from exc
 
+            # Parse every invited user ID once into its canonical UUID
+            # string.  The same list is used for the participant count,
+            # validation and participant creation, so a UUID written in
+            # another notation (no hyphens, upper-case) is the same user
+            # everywhere: self is excluded and duplicates collapse.
+            # user_ids=[self] alone is one person, not a group.
+            effective_characters = {
+                name
+                for name in payload.character_names
+                if name and str(name).strip()
+            }
+            actor_canonical = str(actor_uuid)
+            invited_canonical: list[str] = []
+            seen_canonical: set[str] = set()
+            has_malformed_user_id = False
+            for invited in payload.user_ids:
+                if not invited or str(invited).strip() == "":
+                    continue
+                try:
+                    canonical = str(UUID(str(invited)))
+                except (TypeError, ValueError, AttributeError):
+                    has_malformed_user_id = True
+                    continue
+                if canonical == actor_canonical or canonical in seen_canonical:
+                    continue
+                seen_canonical.add(canonical)
+                invited_canonical.append(canonical)
+            effective_agents = {
+                agent_id
+                for agent_id in payload.agent_ids
+                if agent_id and str(agent_id).strip()
+            }
+            if (
+                len(effective_characters)
+                + len(invited_canonical)
+                + len(effective_agents)
+                + 1
+                < 2
+            ):
+                raise HTTPException(
+                    status_code=400,
+                    detail="グループチャットには2名以上の参加者が必要です",
+                )
+
             # Validate the Project scope and every invited user before any
-            # conversation row is created.  Projectless sessions may still
-            # use characters/agents, but cannot invite arbitrary users.
+            # conversation row is created.  Project-less sessions may
+            # invite any active user; project-scoped sessions additionally
+            # require project ``write`` (or ownership) so an invited user
+            # can both read and send.  A read-only member would be invited
+            # but unable to send, so read alone is not enough.  Failures
+            # use 404 without naming the user, so a failed lookup does not
+            # become an existence oracle.
             normalized_project_uuid = _parse_project_id(payload.project_id)
             normalized_project_id = (
                 str(normalized_project_uuid)
@@ -230,19 +598,10 @@ def create_group_chat_router(
             from ..memory.database import get_database_manager
             from ..memory.models import Project, User
             from ..memory.project_repository import ProjectRepository
-            from ..services.project_permissions import normalize_project_member_permissions
 
             db_manager = get_database_manager()
             db_session = await db_manager.get_session()
             repo = ConversationRepository(db_session)
-            if normalized_project_uuid is None and any(
-                str(invited).strip() and str(invited) != user_id
-                for invited in payload.user_ids
-            ):
-                raise HTTPException(
-                    status_code=403,
-                    detail="Project scope is required for user invitations",
-                )
             project = None
             if normalized_project_uuid is not None:
                 project = await db_session.get(Project, normalized_project_uuid)
@@ -256,37 +615,40 @@ def create_group_chat_router(
                 ):
                     raise HTTPException(status_code=404, detail="アクセス拒否")
 
-                for invited_user_id in dict.fromkeys(payload.user_ids):
-                    if not invited_user_id or str(invited_user_id) == user_id:
-                        continue
-                    try:
-                        invited_uuid = UUID(str(invited_user_id))
-                    except (TypeError, ValueError, AttributeError) as exc:
-                        raise HTTPException(status_code=404, detail="アクセス拒否") from exc
-                    invited_user = await db_session.get(User, invited_uuid)
-                    if invited_user is None or not bool(getattr(invited_user, "is_active", False)):
-                        raise HTTPException(status_code=404, detail="アクセス拒否")
-                    if invited_uuid == project.owner_id:
-                        continue
-                    member = await ProjectRepository.get_member(
-                        db_session,
-                        normalized_project_uuid,
-                        invited_uuid,
-                    )
-                    permissions = normalize_project_member_permissions(
-                        getattr(member, "permissions", None)
-                        if member is not None
-                        else None
-                    )
-                    if member is None or permissions.get("read") is not True:
-                        raise HTTPException(status_code=404, detail="アクセス拒否")
+            # A malformed ID is rejected here (after the 400 count check,
+            # so a payload of only malformed IDs is still 400).
+            if has_malformed_user_id:
+                raise HTTPException(status_code=404, detail="アクセス拒否")
+            invited_display_names: dict[str, str] = {}
+            for invited_user_id in invited_canonical:
+                invited_uuid = UUID(invited_user_id)
+                invited_user = await db_session.get(User, invited_uuid)
+                if invited_user is None or not bool(getattr(invited_user, "is_active", False)):
+                    raise HTTPException(status_code=404, detail="アクセス拒否")
+                invited_display_names[invited_user_id] = str(
+                    invited_user.display_name
+                    or invited_user.username
+                    or invited_user_id
+                )
+                if normalized_project_uuid is not None and not await ProjectRepository.has_permission(
+                    db_session,
+                    project_id=normalized_project_uuid,
+                    user_id=invited_uuid,
+                    permission="write",
+                ):
+                    raise HTTPException(status_code=404, detail="アクセス拒否")
 
             # セッションの作成（character_name は先頭キャラを代表値として使用）
             primary_character = payload.character_names[0] if payload.character_names else "group"
+            title = payload.title.strip()[:TITLE_MAX_LENGTH]
+            if not title and not effective_characters and invited_canonical:
+                title = _people_title(
+                    [_display_name(user_info), *invited_display_names.values()]
+                )
             session = await repo.create_session(
                 user_id=user_id,
                 character_name=primary_character,
-                title="",
+                title=title,
                 project_id=normalized_project_id,
             )
             await repo.ensure_participant(
@@ -299,7 +661,7 @@ def create_group_chat_router(
             )
 
             from ..memory.models import ConversationSession
-            # グループチャットフラグとキャラクター一覧を更新
+            # グループチャットフラグと担当の一覧を更新
             stmt = (
                 sa_update(ConversationSession)
                 .where(ConversationSession.id == session.id)
@@ -311,16 +673,17 @@ def create_group_chat_router(
             await db_session.execute(stmt)
             await db_session.commit()
 
-            for invited_user_id in dict.fromkeys(payload.user_ids):
-                if invited_user_id and invited_user_id != user_id:
-                    await repo.ensure_participant(
-                        str(session.id),
-                        "user",
-                        invited_user_id,
-                        display_name=invited_user_id,
-                        role="member",
-                        status="joined",
-                    )
+            for invited_user_id in invited_canonical:
+                await repo.ensure_participant(
+                    str(session.id),
+                    "user",
+                    invited_user_id,
+                    display_name=invited_display_names.get(
+                        invited_user_id, invited_user_id
+                    ),
+                    role="member",
+                    status="joined",
+                )
 
             for agent_id in dict.fromkeys(payload.agent_ids):
                 if agent_id:
@@ -334,50 +697,10 @@ def create_group_chat_router(
                         auto_respond=True,
                     )
 
-            # 各キャラクターの first_message を挿入
-            first_messages = []
-            try:
-                from ..services.character_service import get_character_for_prompt
-
-                for char_slug in payload.character_names:
-                    await repo.ensure_participant(
-                        str(session.id),
-                        "character",
-                        char_slug,
-                        display_name=char_slug,
-                        role="member",
-                        status="joined",
-                        auto_respond=True,
-                    )
-                    char_data = await get_character_for_prompt(char_slug)
-                    if not char_data:
-                        continue
-
-                    first_msg_content = char_data.get("first_message", "")
-                    if not first_msg_content and char_data.get("alternate_greetings"):
-                        greetings = char_data["alternate_greetings"]
-                        if greetings:
-                            first_msg_content = random.choice(greetings)
-
-                    if first_msg_content:
-                        msg = await repo.add_message(
-                            session_id=str(session.id),
-                            role="assistant",
-                            content=first_msg_content,
-                            metadata={"character_name": char_slug},
-                            sender_type="character",
-                            sender_id=char_slug,
-                            sender_display_name=char_data.get("name", char_slug),
-                        )
-                        first_messages.append(
-                            {
-                                "character_slug": char_slug,
-                                "character_name": char_data.get("name", char_slug),
-                                "content": first_msg_content,
-                            }
-                        )
-            except Exception as e:
-                logger.warning(f"first_message の取得に失敗: {e}")
+            # 担当の参加と最初の発言を挿入
+            first_messages = await persona().add_group_members(
+                repo, str(session.id), payload.character_names
+            )
 
             # セッション情報を再取得
             updated_session = await repo.get_session_by_id(str(session.id))
@@ -558,7 +881,7 @@ def create_group_chat_router(
                 )
 
             # ユーザーメッセージを保存
-            await repo.add_message(
+            source_message = await repo.add_message(
                 session_id=session_id,
                 role="user",
                 content=payload.message,
@@ -567,41 +890,12 @@ def create_group_chat_router(
                 sender_display_name=_display_name(user_info),
             )
 
-            # 既存メッセージを履歴として取得
-            messages = await repo.get_session_messages(session_id, limit=50)
-            history = []
-            for msg in messages:
-                try:
-                    from ..services.privacy_masking_projection import (
-                        is_privacy_masking_source,
-                    )
-
-                    if is_privacy_masking_source(msg):
-                        continue
-                except Exception:
-                    # If the structural marker helper is unavailable, fail
-                    # closed for group provider history rather than risk
-                    # replaying a raw masking source.
-                    continue
-                meta = msg.message_metadata or {}
-                char_name = meta.get("character_name", "")
-                if msg.role == "assistant" and char_name:
-                    history.append(
-                        {
-                            "role": "assistant",
-                            "content": f"[{char_name}]: {msg.content}",
-                        }
-                    )
-                else:
-                    history.append({"role": msg.role, "content": msg.content})
-
-            # GroupChatManager で応答生成
-            from ..llm.group_chat_manager import GroupChatManager
-
-            character_slugs = session.group_character_names or []
-            manager = GroupChatManager(
+            # 担当のグループ応答を生成
+            responses, finish_group = await persona().group_responses(
                 config=config,
-                character_slugs=character_slugs,
+                names=session.group_character_names or [],
+                session_context=getattr(session, "context", None),
+                response_model=None,
                 # Usage persistence must use the authenticated API principal
                 # and the conversation's durable scope, not the manager's
                 # legacy ``default_user``/NULL fallback.
@@ -612,16 +906,15 @@ def create_group_chat_router(
                     if getattr(session, "project_id", None)
                     else None
                 ),
-            )
-            responses = await manager.generate_responses(
                 user_message=payload.message,
-                history=history,
                 strategy=payload.strategy,
+                source_message_id=str(source_message.id),
             )
 
             # 各応答をDBに保存
+            saved_messages = []
             for resp in responses:
-                await repo.add_message(
+                saved = await repo.add_message(
                     session_id=session_id,
                     role="assistant",
                     content=resp["content"],
@@ -630,6 +923,9 @@ def create_group_chat_router(
                     sender_id=resp["character_slug"],
                     sender_display_name=resp.get("character_name"),
                 )
+                saved_messages.append((resp["character_slug"], str(saved.id)))
+
+            await finish_group(saved_messages)
 
             return JSONResponse(
                 {

@@ -32,7 +32,7 @@ from sqlalchemy.dialects.postgresql import UUID
 
 from .base import Base, _encrypted_json_property
 
-# source DTO の固定境界（docs/design/personal-agents-20261022/tool-contracts.json）。
+# source DTO の固定境界（engineering/design/personal-agents-20261022/tool-contracts.json）。
 SOURCE_SHA256_PATTERN = r"^[0-9a-f]{64}$"
 MAX_SOURCE_BYTES = 10_485_760
 MAX_MIME_TYPE_CHARS = 128

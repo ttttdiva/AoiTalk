@@ -1,0 +1,13 @@
+.total, .asset { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.total progress { flex: 1; accent-color: var(--primary); }
+.total, .asset small { font-size: var(--text-support); color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
+.asset { padding-bottom: 8px; border-bottom: 1px solid var(--border); }
+.asset > div { display: grid; gap: 2px; flex: 1 1 10rem; }
+.asset button { padding: 4px 6px; font-size: var(--text-item); }
+.upload { display: grid; gap: 8px; border-radius: var(--radius); border: 1px dashed var(--input); padding: 12px; }
+.upload[data-over=true] { background: var(--accent); border-color: var(--primary); }
+
+.tags { display: flex; flex-wrap: wrap; gap: 4px; padding: 6px; max-height: 10rem; overflow: auto;
+  border: 1px solid var(--border); border-radius: var(--radius); background: var(--sidebar); }
+.tags button { font-size: var(--text-item); }
+.tags [aria-selected=true] { color: var(--accent-foreground); background: var(--accent); outline: 1px solid var(--primary); }

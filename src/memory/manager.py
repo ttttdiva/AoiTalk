@@ -24,6 +24,21 @@ from ..utils.logging_config import FILE_ONLY_LOG_EXTRA
 logger = logging.getLogger(__name__)
 
 
+def _memory_cleanup_marker(marker: str) -> None:
+    """Emit only fixed, file-only lifecycle markers on a best-effort basis."""
+    if type(marker) is not str or marker not in (
+        "memory_scope_start", "memory_scope_completed",
+        "memory_scope_interrupted", "memory_scope_failed",
+        "memory_database_start", "memory_database_completed",
+        "memory_database_interrupted", "memory_database_failed",
+    ):
+        return
+    try:
+        logger.info("memory_cleanup_phase %s", marker, extra=FILE_ONLY_LOG_EXTRA)
+    except Exception:
+        pass
+
+
 class ConversationMemoryManager:
     """Main manager for conversation memory and summarization"""
     
@@ -59,7 +74,7 @@ class ConversationMemoryManager:
         
         # Keep the repository aware of whether semantic search is enabled.
         self.repository = ConversationRepository(enable_search=self.config.enable_search)
-        self.summarization_service = SummarizationService(self.config)
+        self.summarization_service = SummarizationService(self.config, app_config=app_config)
         # Keep cross-session search dependencies lazy until a search is requested.
         self._search_service = None
         self.history_service = ConversationHistoryService(self.config)
@@ -625,6 +640,9 @@ class ConversationMemoryManager:
             session: Conversation session
             llm_client: LLM client for summarization
         """
+        if (getattr(session, "context", None) or {}).get("surface") == "chat":
+            return
+
         # Get messages to summarize (all except the most recent ones to keep)
         get_active = getattr(self.repository, "get_active_branch_messages", None)
         all_messages = await (
@@ -654,11 +672,32 @@ class ConversationMemoryManager:
             return
         
         # Create summary
-        summary = await self.summarization_service.create_summary(
-            messages_to_summarize,
-            llm_client,
-            previous_summary=getattr(session, "current_summary", None),
-        )
+        project_metadata = None
+        if getattr(session, "project_id", None) not in (None, ""):
+            from ..llm import aux_text
+
+            try:
+                loaded, ok = await aux_text.resolve_session_project_metadata(session)
+            except Exception:
+                logger.debug("Summary aux project privacy lookup failed", exc_info=True)
+                loaded, ok = None, False
+            project_metadata = loaded if ok else aux_text.PROJECT_PRIVACY_UNRESOLVED
+        if isinstance(self.summarization_service, SummarizationService):
+            summary = await self.summarization_service.create_summary(
+                messages_to_summarize,
+                llm_client,
+                previous_summary=getattr(session, "current_summary", None),
+                app_config=self.app_config,
+                owner_user_id=getattr(session, "user_id", None),
+                session_context=getattr(session, "context", None),
+                project_metadata=project_metadata,
+            )
+        else:
+            summary = await self.summarization_service.create_summary(
+                messages_to_summarize,
+                llm_client,
+                previous_summary=getattr(session, "current_summary", None),
+            )
 
         if not summary:
             print(f"[ConversationMemoryManager] Failed to create summary")
@@ -761,7 +800,7 @@ class ConversationMemoryManager:
 
         messages = await self.repository.get_recent_messages(session.id, count)
         # This method feeds legacy memory-prefill consumers (for example the
-        # Discord adapter), not the user-facing conversation-history API.  A
+        # external chat adapters), not the user-facing conversation-history API.  A
         # masking source remains durable in the latter but must never become
         # future provider context through this compatibility projection.
         projected: list[dict[str, Any]] = []
@@ -827,8 +866,14 @@ class ConversationMemoryManager:
         # cancels unfinished tasks and awaits every one before we release the
         # database they may still be using.
         try:
+            _memory_cleanup_marker("memory_scope_start")
             await self._resource_scope.aclose()
+            _memory_cleanup_marker("memory_scope_completed")
+        except asyncio.CancelledError:
+            _memory_cleanup_marker("memory_scope_interrupted")
+            raise
         except Exception as exc:
+            _memory_cleanup_marker("memory_scope_failed")
             # One background cleanup failure must not prevent the database
             # manager from being closed.  AsyncResourceScope itself continues
             # through all registered cleanups before reporting failures.
@@ -840,11 +885,17 @@ class ConversationMemoryManager:
 
         # Close database connections only after all owned tasks have stopped.
         try:
+            _memory_cleanup_marker("memory_database_start")
             from .database import get_database_manager
 
             db_manager = get_database_manager()
             await db_manager.close()
+            _memory_cleanup_marker("memory_database_completed")
+        except asyncio.CancelledError:
+            _memory_cleanup_marker("memory_database_interrupted")
+            raise
         except Exception as exc:
+            _memory_cleanup_marker("memory_database_failed")
             # Preserve the existing shutdown behavior: database cleanup errors
             # are logged/suppressed rather than escaping process teardown.
             print(f"[ConversationMemoryManager] Database cleanup error: {exc}")

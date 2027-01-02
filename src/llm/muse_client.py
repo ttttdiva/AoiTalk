@@ -62,6 +62,8 @@ class MuseChatClient:
     """Chat-only provider client for ``provider=muse-remote``/``muse-chat``."""
 
     provider_label = PROVIDER_ID
+    # No tool-free send path: a character chat answers as an ordinary chat.
+    private_character_reply = False
     model_name = MODEL_ID
 
     def __init__(self, config: Any, *, service_factory: ServiceFactory | None = None):
@@ -99,12 +101,7 @@ class MuseChatClient:
 
     def _default_service_factory(self, _snapshot: MuseChatSettings) -> MuseChatService:
         settings = require_muse_chat_settings(self.config)
-        if settings.native_link:
-            from ..services.muse_native_port import NativeMuseSidePort
-
-            port = NativeMuseSidePort(self.config)
-        else:
-            port = CLISideSessionPort(self.config)
+        port = CLISideSessionPort(self.config)
         return MuseChatService(settings, port)
 
     async def _close_service_port(self, service: Any) -> None:
@@ -119,7 +116,7 @@ class MuseChatClient:
         except (KeyboardInterrupt, SystemExit):
             raise
         except BaseException:
-            # Closing a native socket is best-effort and must not replace the
+            # Closing the side session port is best-effort and must not replace the
             # Chat result or expose provider details.
             pass
 
@@ -241,7 +238,8 @@ class MuseChatClient:
         if image_data:
             raise MuseChatUnavailable("IMAGE_UNSUPPORTED", "Muse Chatは画像入力に対応していません。")
         owner_id, chat_id, turn_key = self._turn_identity()
-        service = self._service_factory(self.settings)
+        # Construct the side-session service off the event loop.
+        service = await asyncio.to_thread(self._service_factory, self.settings)
         cancel_event = threading.Event()
         try:
             result = await service.send_turn(

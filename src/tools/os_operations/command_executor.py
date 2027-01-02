@@ -15,21 +15,21 @@ import os
 import platform
 import queue
 import re
-import shlex
+import shutil
 import subprocess
 import threading
 import time
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Generator, List, Optional, Set
+from typing import Generator, List, Optional
 
-from ...utils.subprocess_env import build_aoitalk_subprocess_env
+from ...utils.subprocess_env import USER_PLACE_ENV_NAMES, build_aoitalk_subprocess_env
 
 logger = logging.getLogger(__name__)
 
 
-SUPPORTED_SHELLS = ("auto", "cmd", "powershell", "bash")
+SUPPORTED_SHELLS = ("auto", "cmd", "powershell", "bash", "fastsh")
 
 
 # 停止時に terminate → kill へ切り替えるまでの猶予（秒）
@@ -78,16 +78,7 @@ class _BoundedStreamCapture:
 
 
 def _trusted_stream_output_limit(*, default: int = 32_768) -> int:
-    try:
-        from ...security.harness_execution_scope import (
-            get_current_harness_execution_scope,
-        )
-
-        upper = get_current_harness_execution_scope()
-        limits = getattr(upper, "resource_limits", None)
-        return max(1, int(getattr(limits, "max_output_bytes", default)))
-    except (ImportError, TypeError, ValueError):
-        return max(1, int(default))
+    return default
 
 
 def build_process_group_kwargs() -> dict:
@@ -139,6 +130,22 @@ def _signal_process_group(process: subprocess.Popen, sig: int) -> None:
             pass
 
 
+def _owned_verification(scope) -> bool:
+    return bool(os.name == "nt" and scope is not None
+                and (getattr(scope, "baseline_git_state", {}) or {}).get("owned_verification_commands") is True)
+
+
+def _finish_owned_verification(process) -> bool:
+    tree = getattr(process, "_aoitalk_verification_tree", None)
+    if tree is None:
+        return False
+    # A shell may already have exited while its detached children are alive.
+    # Use the private Job Object, never a process-name or PID sweep.
+    process._aoitalk_verification_tree = None
+    tree.terminate_and_wait(5)
+    return True
+
+
 def terminate_process_tree(
     process: subprocess.Popen,
     grace_seconds: float = TERMINATE_GRACE_SECONDS,
@@ -148,6 +155,8 @@ def terminate_process_tree(
     シェル経由で起動しているため、シェルだけを殺すと孫プロセス
     （実際のサーバやビルドプロセス）が残る。必ずツリー全体を対象にする。
     """
+    if _finish_owned_verification(process):
+        return
     if process.poll() is not None:
         return
 
@@ -200,7 +209,7 @@ def resolve_shell_name(shell: Optional[str]) -> str:
     Windows は powershell、Unix 系は $SHELL（未設定なら bash）を使う。
 
     Args:
-        shell: auto / cmd / powershell / bash（None は auto 扱い）
+        shell: auto / cmd / powershell / bash / fastsh（None は auto 扱い）
 
     Returns:
         str: 解決後のシェル名
@@ -225,12 +234,25 @@ def resolve_shell_name(shell: Optional[str]) -> str:
     return base or "bash"
 
 
+def broad_stop_refusal(command: str, shell: Optional[str]) -> Optional[str]:
+    """Why a command that stops processes by name does not run, for every command that a worker gives AoiTalk."""
+    from ...services import process_guard
+
+    try:
+        name = resolve_shell_name(shell)
+        if name == "fastsh":  # Without fastsh the command runs in the other shell unchanged.
+            name = "powershell" if build_shell_command(command, name)[0] == "powershell.exe" else "bash"
+    except ValueError:
+        return None  # The caller refuses an unknown shell itself.
+    return process_guard.refusal(command, name, tool="execute_command")
+
+
 def build_shell_command(command: str, shell: Optional[str] = None) -> List[str]:
     """シェル名からサブプロセス起動用の引数リストを組み立てる。
 
     Args:
         command: 実行するコマンド文字列
-        shell: auto / cmd / powershell / bash
+        shell: auto / cmd / powershell / bash / fastsh（OFF・利用不可時は Windows で PowerShell、それ以外で bash）
 
     Returns:
         List[str]: subprocess へ渡す引数リスト
@@ -252,11 +274,82 @@ def build_shell_command(command: str, shell: Optional[str] = None) -> List[str]:
         ]
     if name == "bash":
         return ["bash", "-c", command]
+    if name == "fastsh":
+        from ...services.fastsh_runtime import find_fastsh_binary
+        from ...app_config_store import AppConfigSnapshotUnavailable, load_app_config_snapshot_sync
+        try:
+            exe = find_fastsh_binary(load_app_config_snapshot_sync())
+        except AppConfigSnapshotUnavailable:
+            # If settings cannot be loaded, preserve normal shell execution.
+            exe = None
+        if exe:
+            return [exe, "run", command]
+        if platform.system() == "Windows":
+            return [
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                _POWERSHELL_UTF8_PREFIX + command,
+            ]
+        return ["bash", "-c", command]
 
     # $SHELL から解決した zsh / fish などはそのまま -c で起動する
     env_shell = os.environ.get("SHELL", "")
     executable = env_shell if env_shell and os.path.basename(env_shell) == name else name
     return [executable, "-c", command]
+
+
+def _git_bash() -> Optional[str]:
+    """Not the WSL one: Windows finds that first by the bare name."""
+    git = shutil.which("git")
+    for folder in Path(git).parents if git else ():
+        if (found := folder / "bin/bash.exe").is_file():
+            return str(found)
+    return None
+
+
+def keeps_deleted() -> bool:
+    from ...features import Features
+    return os.name == "nt" and Features.profile_name() == "personal"
+
+
+def host_command(command: str, shell: Optional[str], scope: object = None) -> tuple[List[str], dict]:
+    """The command for this PC, whose deletions go to the trash, and the environment that takes them there."""
+    if not keeps_deleted():
+        return build_shell_command(command, shell), {}
+    from ...services import trash
+
+    name = resolve_shell_name(shell)
+    if name == "fastsh" and re.search(r"(?<![\w./\\-])rm(?![\w./\\-])", command) and _git_bash():
+        name = "bash"  # fastsh deletes by itself.
+    argv = build_shell_command(command, name)
+    if argv[0] == "powershell.exe":
+        argv[-1] = _POWERSHELL_UTF8_PREFIX + trash.powershell_line(command)
+    elif argv[0] == "cmd.exe":
+        argv[-1] = trash.cmd_line(command)
+    elif argv[0] == "bash":
+        argv[0] = _git_bash() or argv[0]
+    return argv, trash.environment(scope_work(scope), [scope.canonical_root] if scope is not None else ())
+
+
+def host_places(scope: object = None) -> tuple:
+    """Where the owner's tools keep their logins. Nobody else's command gets to know."""
+    if scope is not None:
+        return USER_PLACE_ENV_NAMES
+    from ...app_config_store import AppConfigSnapshotUnavailable, load_app_config_snapshot_sync
+    from ...jobs.executors.tool_bridge import native_windows_owner_allowed
+    from .tools import get_current_user_context
+
+    user = get_current_user_context()["user_id"]
+    try:
+        return USER_PLACE_ENV_NAMES if user and native_windows_owner_allowed(load_app_config_snapshot_sync(), str(user)) else ()
+    except AppConfigSnapshotUnavailable:
+        return ()
+
+
+def scope_work(scope: object) -> str:
+    return str((getattr(scope, "baseline_git_state", None) or {}).get("work") or "") if scope is not None else ""
 
 
 @dataclass
@@ -269,6 +362,7 @@ class CommandResult:
     timed_out: bool = False
     error_message: str = ""
     duration_seconds: float = 0.0
+    error_code: str = ""
 
 
 class CommandExecutor:
@@ -282,12 +376,10 @@ class CommandExecutor:
     - Security restrictions (allowed paths, command blacklist)
     """
     
-    # Dangerous commands that should be blocked
+    # What wipes a whole disk or stops the PC. Ordinary clean-up inside a folder is not in here.
     DANGEROUS_PATTERNS: List[str] = [
-        r"rm\s+-rf\s+/",           # rm -rf /
-        r"rm\s+-rf\s+\*",          # rm -rf *
-        r"del\s+/[sf]\s+",         # Windows del /s /f
-        r"format\s+[a-zA-Z]:",     # Windows format drive
+        r"rm\s+-rf\s+/(?:\s|\*|;|&|$)",  # rm -rf /
+        r"(?<![-\w.])format(?:\.com)?\s+[a-zA-Z]:",  # Windows format drive
         r"mkfs\.",                 # Linux format
         r":(){.*};:",              # Fork bomb
         r">\s*/dev/sd",            # Overwrite disk
@@ -405,7 +497,7 @@ class CommandExecutor:
         return (
             "run-scoped shell execution is disabled for streaming in the "
             "generic command executor: use the bounded foreground WSL2 "
-            "file-scoped backend or agent_harness/Codex; cwd/command-text "
+            "file-scoped backend; cwd/command-text "
             "checks are not a mutation boundary"
         )
 
@@ -414,7 +506,6 @@ class CommandExecutor:
 
         try:
             from ...security.agent_run_scope import get_current_run_scope
-            from ...security.harness_execution_scope import resolve_command_backend_kind
         except ImportError as exc:  # pragma: no cover - defensive for stripped builds
             return None, f"file-scoped command backend is unavailable: {exc}"
 
@@ -422,7 +513,7 @@ class CommandExecutor:
         if scope is None:
             return None, None
         try:
-            backend_kind = resolve_command_backend_kind(run_scope=scope)
+            backend_kind = scope.backend_kind
             if backend_kind == "native_windows":
                 return (scope, "native_windows"), None
             if backend_kind != "wsl_bwrap":
@@ -447,8 +538,19 @@ class CommandExecutor:
     def _from_scoped_backend_result(result) -> CommandResult:
         """Adapt ``SandboxResult`` without coupling the security module to tools."""
 
+        success = bool(result.success)
+        timed_out = bool(result.timed_out)
+        error_message = str(result.error_message or "")
+        error_code = str(getattr(result, "error_code", "") or "")
+        if not success and not error_code:
+            if timed_out:
+                error_code = "command_timed_out"
+            elif not error_message:
+                error_code = "command_nonzero_exit"
+            else:
+                error_code = "command_execution_error"
         return CommandResult(
-            success=bool(result.success),
+            success=success,
             stdout=str(result.stdout or ""),
             stderr=str(result.stderr or ""),
             return_code=(
@@ -456,9 +558,10 @@ class CommandExecutor:
                 if result.return_code is not None
                 else 0
             ),
-            timed_out=bool(result.timed_out),
-            error_message=str(result.error_message or ""),
+            timed_out=timed_out,
+            error_message=error_message,
             duration_seconds=float(result.duration_seconds or 0.0),
+            error_code=error_code,
         )
         
     def execute(
@@ -475,7 +578,7 @@ class CommandExecutor:
             command: The command to execute.
             cwd: Working directory for the command.
             timeout: Timeout in seconds (uses default if not specified).
-            shell: シェル種別（auto / cmd / powershell / bash）。None は auto。
+            shell: シェル種別（auto / cmd / powershell / bash / fastsh）。None は auto。
 
         Returns:
             CommandResult with stdout, stderr, return code, duration, and status.
@@ -488,18 +591,31 @@ class CommandExecutor:
         try:
             cwd_path = self._validate_cwd(cwd)
         except ValueError as e:
-            return CommandResult(success=False, error_message=str(e))
+            cause_name = type(e.__cause__).__name__ if e.__cause__ is not None else ""
+            cwd_code = (
+                "command_scope_denied"
+                if cause_name == "RunScopeViolation"
+                else "command_cwd_invalid"
+            )
+            return CommandResult(success=False, error_message=str(e), error_code=cwd_code)
 
         # Security checks
         if self._is_dangerous_command(command):
             return CommandResult(
                 success=False,
-                error_message=f"Command blocked for safety: matches dangerous pattern"
+                error_message="Command blocked for safety: matches dangerous pattern",
+                error_code="command_dangerous_blocked",
             )
+        if refused := broad_stop_refusal(command, shell):
+            return CommandResult(success=False, error_message=refused, error_code="command_broad_stop_blocked")
 
         scoped_backend, backend_error = self._get_scoped_backend()
         if backend_error:
-            return CommandResult(success=False, error_message=backend_error)
+            return CommandResult(
+                success=False,
+                error_message=backend_error,
+                error_code="command_backend_unavailable",
+            )
         native_scoped = False
         if scoped_backend is not None:
             scope, backend = scoped_backend
@@ -510,6 +626,8 @@ class CommandExecutor:
                 native_scoped = True
             else:
                 try:
+                    from ...services.shared_resources.command import mark_unowned_command_attempt
+                    mark_unowned_command_attempt()
                     result = backend.run(
                         scope,
                         command,
@@ -523,28 +641,36 @@ class CommandExecutor:
                     return CommandResult(
                         success=False,
                         error_message=f"file-scoped command backend failed: {exc}",
+                        error_code="command_backend_unavailable",
                     )
                 return self._from_scoped_backend_result(result)
 
         try:
-            full_cmd = build_shell_command(command, shell)
+            full_cmd, trash_env = host_command(command, shell, scope if native_scoped else None)
         except ValueError as e:
-            return CommandResult(success=False, error_message=str(e))
+            return CommandResult(
+                success=False,
+                error_message=str(e),
+                error_code="command_shell_invalid",
+            )
 
         logger.info(f"Executing command: {command[:100]}..." if len(command) > 100 else f"Executing command: {command}")
 
         started_at = time.monotonic()
+        process = None
         try:
             # Set up environment
-            env = build_aoitalk_subprocess_env()
+            env = {**build_aoitalk_subprocess_env(inherit_keys=host_places(scope if native_scoped else None)), **trash_env}
             process_group_kwargs = build_process_group_kwargs()
             if native_scoped and os.name == "nt":
                 process_group_kwargs["creationflags"] |= getattr(
                     subprocess, "CREATE_NO_WINDOW", 0
                 )
 
-            process = subprocess.Popen(
+            from ...services.shared_resources.command import spawn_command_process
+            process = spawn_command_process(
                 full_cmd,
+                owned_verification=native_scoped and _owned_verification(scope),
                 cwd=str(cwd_path) if cwd_path else None,
                 stdin=subprocess.DEVNULL,  # 入力待ちでハングさせない
                 stdout=subprocess.PIPE,
@@ -555,7 +681,13 @@ class CommandExecutor:
                 errors="replace",
                 **process_group_kwargs
             )
-
+            from ...services.shared_resources.command import process_started, process_finished
+            try:
+                tracking = process_started(process)
+            except BaseException:
+                terminate_process_tree(process)
+                process.communicate()
+                raise
             try:
                 stdout, stderr = process.communicate(timeout=timeout)
             except subprocess.TimeoutExpired:
@@ -566,21 +698,27 @@ class CommandExecutor:
                     stdout, stderr = process.communicate(timeout=5)
                 except Exception:
                     stdout, stderr = "", ""
+                else:
+                    if process.poll() is not None:
+                        process_finished(tracking)
                 return CommandResult(
                     success=False,
                     stdout=stdout or "",
                     stderr=stderr or "",
                     timed_out=True,
                     error_message=f"Command timed out after {timeout} seconds",
-                    duration_seconds=time.monotonic() - started_at
+                    duration_seconds=time.monotonic() - started_at,
+                    error_code="command_timed_out",
                 )
 
+            process_finished(tracking)
             return CommandResult(
                 success=process.returncode == 0,
                 stdout=stdout or "",
                 stderr=stderr or "",
                 return_code=process.returncode,
-                duration_seconds=time.monotonic() - started_at
+                duration_seconds=time.monotonic() - started_at,
+                error_code="" if process.returncode == 0 else "command_nonzero_exit",
             )
 
         except FileNotFoundError as e:
@@ -588,7 +726,8 @@ class CommandExecutor:
             return CommandResult(
                 success=False,
                 error_message=f"Shell not found: {full_cmd[0]}",
-                duration_seconds=time.monotonic() - started_at
+                duration_seconds=time.monotonic() - started_at,
+                error_code="command_shell_not_found",
             )
 
         except Exception as e:
@@ -596,8 +735,12 @@ class CommandExecutor:
             return CommandResult(
                 success=False,
                 error_message=f"Unexpected error: {str(e)}",
-                duration_seconds=time.monotonic() - started_at
+                duration_seconds=time.monotonic() - started_at,
+                error_code="command_execution_error",
             )
+        finally:
+            if process is not None:
+                _finish_owned_verification(process)
             
     def execute_streaming(
         self,
@@ -659,6 +802,8 @@ class CommandExecutor:
                 success=False,
                 error_message=f"Command blocked for safety: matches dangerous pattern"
             )
+        if refused := broad_stop_refusal(command, shell):
+            return CommandResult(success=False, error_message=refused, error_code="command_broad_stop_blocked")
 
         scoped_backend, backend_error = self._get_scoped_backend(
             scope_override=scope_override
@@ -670,6 +815,8 @@ class CommandExecutor:
         if scoped_backend is not None:
             scope, backend = scoped_backend
             if backend != "native_windows":
+                from ...services.shared_resources.command import mark_unowned_command_attempt
+                mark_unowned_command_attempt()
                 return (yield from self._execute_streaming_with_backend(
                     backend,
                     scope,
@@ -683,20 +830,23 @@ class CommandExecutor:
         logger.info(f"Executing (streaming): {command[:50]}...")
         
         try:
-            full_cmd = build_shell_command(command, shell)
+            full_cmd, trash_env = host_command(command, shell, scope if native_scoped else None)
         except ValueError as exc:
             return CommandResult(success=False, error_message=str(exc))
 
+        process = None
         try:
-            env = build_aoitalk_subprocess_env()
+            env = {**build_aoitalk_subprocess_env(inherit_keys=host_places(scope if native_scoped else None)), **trash_env}
             process_group_kwargs = build_process_group_kwargs()
             if native_scoped and os.name == "nt":
                 process_group_kwargs["creationflags"] |= getattr(
                     subprocess, "CREATE_NO_WINDOW", 0
                 )
             
-            process = subprocess.Popen(
+            from ...services.shared_resources.command import spawn_command_process
+            process = spawn_command_process(
                 full_cmd,
+                owned_verification=native_scoped and _owned_verification(scope),
                 cwd=str(cwd_path) if cwd_path else None,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -786,6 +936,9 @@ class CommandExecutor:
                 success=False,
                 error_message=f"Unexpected error: {str(e)}"
             )
+        finally:
+            if process is not None:
+                _finish_owned_verification(process)
 
     def _execute_streaming_with_backend(
         self,
@@ -897,6 +1050,9 @@ class CommandExecutor:
                     yield line
 
             process.wait(timeout=5)
+            confirm = getattr(backend, "confirm_process_completion", None)
+            if confirm is not None:
+                confirm(process)
             reader_stop.set()
             stdout_thread.join(timeout=1.0)
             stderr_thread.join(timeout=1.0)

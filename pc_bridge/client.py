@@ -24,7 +24,10 @@ from .edge_broker_control import EdgeBrokerControlClient, EdgeBrokerControlError
 from .profile_browser_driver import dedicated_runtime_available
 from .managed_profile_backend import ManagedProfileBrowserBridge
 from .purpose_browser_bridge import PurposeBrowserBridge
+from .sites import AUTO_OPEN_ORIGINS, OPEN_TARGET_URLS
+# edition:personal begin sns
 from .media_asset_transfer import MediaAssetTransferStore
+# edition:personal end sns
 from .action_identity import boot_id as current_boot_id
 from .action_identity import stable_machine_id
 from .action_protocol import ActionProtocolError
@@ -45,9 +48,6 @@ _BROWSER_RECONNECT_TERMINAL_CODES = frozenset({
     "browser_setup_target_ambiguous", "browser_setup_target_open_scope_invalid",
     "agent_browser_target_open_scope_invalid",
 })
-_CROWDWORKS_RECONNECT_ORIGINS = frozenset({
-    "https://crowdworks.jp", "https://www.crowdworks.jp",
-})
 _BROWSER_RECONNECT_BACKOFF_SECONDS = (1, 2, 4, 8, 15)
 _BROWSER_HEALTH_PROBE_INTERVAL_SECONDS = 15.0
 _BROWSER_HEALTH_PROBE_TIMEOUT_SECONDS = 5.0
@@ -65,7 +65,7 @@ _BROWSER_RECOVERY_ERROR_CODES = frozenset({
     "browser_setup_targets_invalid", "browser_setup_selection_unverified",
     "agent_browser_targets_invalid", "edge_broker_client_connect_failed",
     "edge_broker_default_context_unavailable", "edge_broker_storage_unavailable",
-    "edge_broker_unavailable", "edge_broker_event_monitor_unavailable",
+    "edge_broker_unavailable", "edge_broker_disconnect_listener_unavailable",
     "agent_browser_quiescence_unavailable", "agent_browser_disconnect_monitor_unavailable",
     "edge_broker_operation_outcome_unknown", "agent_browser_session_faulted",
     "agent_browser_target_unavailable", "agent_browser_target_gone",
@@ -116,7 +116,7 @@ def _select_reconnected_target(backend, policy):
         return outcome(False, "browser_setup_target_policy_required", 0, 0)
     origin = policy["origin"]
     open_if_missing = policy.get("open_target_if_missing") is True
-    if open_if_missing and origin not in _CROWDWORKS_RECONNECT_ORIGINS:
+    if open_if_missing and origin not in AUTO_OPEN_ORIGINS:
         return outcome(False, "browser_setup_target_open_scope_invalid", 0, 0)
     try:
         try:
@@ -154,7 +154,9 @@ def _select_reconnected_target(backend, policy):
             "edge_broker_endpoint_required", "edge_broker_endpoint_invalid",
             "edge_broker_client_connect_failed", "edge_broker_default_context_unavailable",
             "edge_broker_client_command_failed", "agent_browser_target_open_failed",
-            "edge_broker_event_monitor_unavailable",
+            # edition:personal begin integrations
+            "edge_broker_disconnect_listener_unavailable",
+            # edition:personal end integrations
             "edge_broker_browser_disconnected", "edge_broker_browser_context_closed",
             "agent_browser_target_open_scope_invalid", "agent_browser_targets_invalid",
             "agent_browser_no_targets", "agent_browser_session_faulted",
@@ -268,7 +270,7 @@ class BridgeClient:
                 open_target_if_missing = (
                     previous.get('open_target_if_missing') is True if same_origin else False
                 )
-            if open_target_if_missing and normalized not in _CROWDWORKS_RECONNECT_ORIGINS:
+            if open_target_if_missing and normalized not in AUTO_OPEN_ORIGINS:
                 raise ValueError('browser_setup_target_open_scope_invalid')
             policy_changed = not same_origin or previous.get(
                 'open_target_if_missing') is not open_target_if_missing
@@ -964,7 +966,10 @@ class BridgeClient:
         # metadata and never starts a Playwright connection.
         general_commands = sorted(GENERAL_BROWSER_COMMANDS)
         dedicated_commands = sorted(DEDICATED_BROWSER_COMMANDS) if dedicated_runtime_available() else []
-        capabilities = ['computer', 'media_asset', 'media_prepare']
+        capabilities = ['computer']
+        # edition:personal begin sns
+        capabilities += ['media_asset', 'media_prepare']
+        # edition:personal end sns
         if self.action_runner is not None and self.action_runner.enabled:
             capabilities.append('apps')
         return {'type': 'hello', 'protocol': 1, 'version': VERSION,
@@ -994,9 +999,11 @@ class BridgeClient:
         self.edge.bind_connection(owner, reply.get('connection_epoch'), reply.get('browser_profiles'))
         self.dedicated.bind_connection(owner, reply.get('connection_epoch'),
                                       enabled=reply.get('dedicated_browser_enabled', False))
+        # edition:personal begin sns
         self.media_asset_store = MediaAssetTransferStore(
             device_id=reply['device_id'], connection_epoch=reply['connection_epoch'],
             browser=self.edge.preparation, cancel_event=self.operation_cancelled)
+        # edition:personal end sns
         if self._browser_transport_lost.is_set():
             self._start_browser_recovery()
         elif self._browser_transport_failed():
@@ -1015,8 +1022,7 @@ class BridgeClient:
                 or (action == 'discover_targets' and params)
                 or (action == 'select_target' and (set(params) != {'tab_id'} or type(params['tab_id']) is not int))
                 or (action == 'open_target' and (set(params) != {'url'} or not isinstance(params.get('url'), str)
-                    or params.get('url') not in {
-                    'https://crowdworks.jp/', 'https://www.crowdworks.jp/'}))
+                    or params.get('url') not in OPEN_TARGET_URLS))
                 or (action == 'open_profile' and set(params) != {'platform_account_id'})):
             raise ValueError('agent_browser_setup_invalid')
         if self.stopped.is_set() or self.operation_cancelled.is_set():

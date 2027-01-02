@@ -12,8 +12,9 @@ from urllib.parse import urlparse
 from abc import ABC, abstractmethod
 from typing import Optional, Dict, Any
 from pathlib import Path
-from src.tools.keyword.character_manager import get_character_manager
+from src.persona_slot import switch_manager as get_character_manager
 from src.features import Features
+from src.runtime_paths import HOME_ROOT
 from src.utils.startup_timing import get_startup_timer
 from src.utils.startup_console import safe_startup_reason, startup_console
 from src.utils.logging_config import FILE_ONLY_LOG_EXTRA
@@ -38,7 +39,7 @@ if platform.system() == 'Linux':
         with open('/proc/version', 'r') as f:
             if 'microsoft' in f.read().lower():
                 from dotenv import load_dotenv
-                load_dotenv()
+                load_dotenv(HOME_ROOT / ".env")
                 
                 pulse_runtime_path = os.getenv('PULSE_RUNTIME_PATH', '/mnt/wslg/runtime-dir/pulse')
                 if os.path.exists(pulse_runtime_path):
@@ -125,9 +126,12 @@ class BaseAssistant(ABC):
         self._cleanup_started = False
         self._cleanup_done = False
         
-        # Load character configuration
+        # Load character configuration. Agent mode has no character selection,
+        # so an empty default_character means no character, not a startup error.
         self.character_name = self.config.default_character
-        self.character_config = self.config.get_character_config(self.character_name)
+        self.character_config = (
+            self.config.get_character_config(self.character_name) if self.character_name else {}
+        )
         
         try:
             # Register character switch callback before common components are
@@ -158,7 +162,9 @@ class BaseAssistant(ABC):
             logger.info("[標準モード] 基本的なLLMクライアントを使用します", extra=_startup_detail_extra())
 
         logger.info("[BaseAssistant] LLMクライアント作成開始", extra=_startup_detail_extra())
-        self.llm_client = create_llm_client(self.config)
+        from ..llm.route_billing import apply_main_route_billing
+        from ..services.model_roles_service import resolve_execution_main_route
+        self.llm_client = create_llm_client(apply_main_route_billing(self.config, resolve_execution_main_route(self.config)))
         logger.info("[BaseAssistant] LLMクライアント作成完了", extra=_startup_detail_extra())
         
         # Set LLM system prompt
@@ -198,7 +204,7 @@ class BaseAssistant(ABC):
             return False
         try:
             logger.info(
-                "初期化中... (キャラクター: %s)",
+                "初期化中... (担当: %s)",
                 self.character_name,
                 extra=_startup_detail_extra(),
             )
@@ -253,7 +259,7 @@ class BaseAssistant(ABC):
                 )
                 self._memory_init_task = memory_init_task
 
-            # Mode-specific initialization (e.g., VOICEVOX) runs in parallel
+            # Mode-specific initialization (e.g. optional speech engines) runs in parallel
             mode_init_result = await self._initialize_mode_specific()
 
             # Optionally wait for memory init with a short timeout
@@ -363,8 +369,8 @@ class BaseAssistant(ABC):
         except Exception:
             advertised_host = ""
 
-        # Only rewrite the FastAPI wildcard listener.  A Caddy callback may
-        # intentionally return a real public hostname while FastAPI itself is
+        # Only rewrite the Axum wildcard listener.  A Caddy callback may
+        # intentionally return a real public hostname while Axum itself is
         # bound to 0.0.0.0; replacing that URL would hide the operator-facing
         # proxy endpoint and open the wrong port.
         if host_value in wildcard_hosts and advertised_host in {
@@ -375,7 +381,7 @@ class BaseAssistant(ABC):
         }:
             return f"{protocol}://127.0.0.1:{port}"
 
-        # Additional safeguard: uvicorn may report the bound URL as 0.0.0.0 even if
+        # Additional safeguard: Axum may report the bound URL as 0.0.0.0 even if
         # host string had extra formatting. Rewrite those cases as well.
         if advertised_host in {"0.0.0.0", "::", "[::]"}:
             return f"{protocol}://127.0.0.1:{port}"
@@ -394,7 +400,7 @@ class BaseAssistant(ABC):
         
         if ssl_enabled:
             # Resolve relative paths from project root
-            project_root = Path(__file__).parent.parent.parent
+            project_root = HOME_ROOT
             
             if ssl_keyfile and not Path(ssl_keyfile).is_absolute():
                 ssl_keyfile = str(project_root / ssl_keyfile)
@@ -419,7 +425,13 @@ class BaseAssistant(ABC):
 
     def _start_web_interface(self, input_callback, host: str = '127.0.0.1', port: int = 3000,
                               auto_open_browser: bool = True) -> Optional[str]:
-        """Start FastAPI-based web interface shared across modes"""
+        """Start Axum-based web interface shared across modes"""
+        require_web = (
+            getattr(self, "_web_interface_ready_callback", None) is not None
+            or os.getenv("AOITALK_SUPERVISED_STARTUP", "").lower() in {"1", "true"}
+            or os.getenv("AOITALK_REQUIRE_DATABASE", "").lower() in {"1", "true", "yes", "on"}
+            or Features.is_enterprise()
+        )
         try:
             from src.api.web_interface import create_web_interface
         except ImportError as exc:
@@ -429,14 +441,11 @@ class BaseAssistant(ABC):
             )
             startup_console.error(reason)
             logger.error(
-                "Web interface dependencies are unavailable; install fastapi, uvicorn[standard], and websockets",
+                "Web interface dependencies are unavailable; run setup to verify the native runtime and application dependencies",
                 exc_info=True,
                 extra=FILE_ONLY_LOG_EXTRA,
             )
-            require_runtime = os.getenv("AOITALK_REQUIRE_DATABASE", "").lower() in {
-                "1", "true", "yes", "on"
-            } or Features.is_enterprise()
-            if require_runtime:
+            if require_web:
                 self._startup_failed = True
                 raise RuntimeError(reason) from exc
             return None
@@ -490,7 +499,7 @@ class BaseAssistant(ABC):
             if hasattr(self.llm_client, 'clear_history'):
                 self.web_interface.set_clear_chat_callback(self.llm_client.clear_history)
             
-            with _startup_timer.phase("startup.web.fastapi.start"):
+            with _startup_timer.phase("startup.web.axum.start"):
                 server_url = self.web_interface.start_server(
                     host=host, port=port,
                     ssl_keyfile=ssl_keyfile, ssl_certfile=ssl_certfile
@@ -504,10 +513,8 @@ class BaseAssistant(ABC):
                 "Web interface startup failed",
                 extra=FILE_ONLY_LOG_EXTRA,
             )
-            require_runtime = os.getenv("AOITALK_REQUIRE_DATABASE", "").lower() in {
-                "1", "true", "yes", "on"
-            } or Features.is_enterprise()
-            if require_runtime:
+            if require_web:
+                self._startup_failed = True
                 raise
             return None
 
@@ -519,17 +526,15 @@ class BaseAssistant(ABC):
                 if isinstance(failure_message, str) and failure_message.strip()
                 else f"Webインターフェースを起動できませんでした: {host}:{port}"
             )
-            require_runtime = os.getenv("AOITALK_REQUIRE_DATABASE", "").lower() in {
-                "1", "true", "yes", "on"
-            } or Features.is_enterprise()
-            if require_runtime:
+            if require_web:
+                self._startup_failed = True
                 raise RuntimeError(
                     failure_message
                     if isinstance(failure_message, str) and failure_message.strip()
-                    else f"Enterprise WebUI did not become ready on {host}:{port}"
+                    else f"WebUI did not become ready on {host}:{port}"
                 )
             return None
-        # FastAPI readiness is the backend stage.  Caddy is started only after
+        # Axum readiness is the backend stage.  Caddy is started only after
         # that readiness signal and may return the actual public URL.
         startup_console.stage("[OK] Backend")
         public_url: str | None = None
@@ -546,12 +551,12 @@ class BaseAssistant(ABC):
             except Exception as exc:
                 self.web_interface.stop_server()
                 self._startup_failed = True
-                # The FastAPI listener was healthy, but the required Caddy
+                # The Axum listener was healthy, but the required Caddy
                 # boundary could not be established. Keep the cause visible
                 # to the operator and let ``main`` return a non-zero exit
                 # status instead of silently degrading to a false Ready state.
                 logger.exception(
-                    "Caddy startup failed after FastAPI became ready",
+                    "Caddy startup failed after Axum became ready",
                     extra=FILE_ONLY_LOG_EXTRA,
                 )
                 startup_console.error(
@@ -574,7 +579,7 @@ class BaseAssistant(ABC):
         return browser_url
 
     def set_web_interface_ready_callback(self, callback) -> None:
-        """Register orchestration to run after FastAPI reports readiness."""
+        """Register orchestration to run after Axum reports readiness."""
         self._web_interface_ready_callback = callback
 
     def _open_browser_async(self, server_url: str):
@@ -654,7 +659,7 @@ class BaseAssistant(ABC):
                     # Unregister is best-effort for custom manager doubles;
                     # the owner is still marked released to keep cleanup
                     # idempotent.
-                    print(f"キャラクターコールバック解除エラー: {e}")
+                    print(f"担当の切り替えコールバック解除エラー: {e}")
         finally:
             # Also mark attempted release when a custom manager raises
             # CancelledError (a BaseException) so cleanup cannot loop forever.
@@ -667,11 +672,13 @@ class BaseAssistant(ABC):
             character_name: New character name
             yaml_filename: YAML filename (without extension)
         """
-        print(f"[BaseAssistant] キャラクター切り替え: {self.character_name} -> {character_name}")
+        print(f"[BaseAssistant] 担当の切り替え: {self.character_name} -> {character_name}")
         
         # Update character configuration
         self.character_name = character_name
-        self.character_config = self.config.get_character_config(character_name)
+        self.character_config = (
+            self.config.get_character_config(character_name) if character_name else {}
+        )
         
         # Update LLM client with new character
         llm_client = getattr(self, "llm_client", None)
@@ -679,10 +686,10 @@ class BaseAssistant(ABC):
             # Use update_character/set_character if available on the LLM client.
             if hasattr(llm_client, 'update_character'):
                 llm_client.update_character(yaml_filename)
-                print(f"[BaseAssistant] LLMキャラクターを更新しました (update_character)")
+                print(f"[BaseAssistant] LLMの担当を更新しました (update_character)")
             elif hasattr(llm_client, 'set_character'):
                 llm_client.set_character(character_name)
-                print(f"[BaseAssistant] LLMキャラクターを更新しました (set_character)")
+                print(f"[BaseAssistant] LLMの担当を更新しました (set_character)")
             else:
                 # Fallback: set_system_prompt for non-CLI backends
                 personality = self.character_config.get('personality', {})
@@ -765,7 +772,7 @@ class BaseAssistant(ABC):
                 finally:
                     self._memory_init_task = None
 
-            # WebUI owns a separate uvicorn thread/event loop. Stop it before
+            # WebUI owns a separate Axum thread/event loop. Stop it before
             # mode-specific and LLM cleanup so supervisor/Docker shutdown
             # cannot leave a live listener behind.
             web_interface = getattr(self, "web_interface", None)

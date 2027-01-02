@@ -31,15 +31,15 @@ class StrataManifest:
 
 STRATA_MANIFEST = StrataManifest(
     repository="Niko1221/Strata",
-    release_tag="v0.2.9",
-    revision="c62d5e3a15b40ea51c96aae9e8d36928965f53ab",
-    engine_version="0.1.55",
-    archive_sha256="ed63c4da7a87694641e958c5d20c8cb35ae9edeb6b2fcb82d92e785ed4ebf147",
-    tree_sha256="bcb1a95b3303cd3740eaf2c7955ace7266a74bb2a1b72f0498592c79b88cdefd",
-    tree_sha256_normalized="f259f0b78e091ede4be75d16ef9aad1fd432dff4cfa6b38dc5d3f4791b32dd49",
-    file_count=5319,
-    tree_bytes=86_361_397,
-    tree_bytes_normalized=86_360_395,
+    release_tag="v0.2.21",
+    revision="d46f5f268f8ed797e83a5c63a69bffbd7a581cf6",
+    engine_version="0.1.67",
+    archive_sha256="e23078def6ce4f772cedd0fe86034159d1b4fd2fb8e7bf1f60de3213edee058f",
+    tree_sha256="6c3c0fe7234f6d54c72ae7fc07ef32f2fa43a2c8b2676b25eec1dd42ba7fc4f7",
+    tree_sha256_normalized="2f3b01c5716ae52238f0d29d41b121ba65073f330d707b7a8ec17a4952b430f9",
+    file_count=8456,
+    tree_bytes=147_019_993,
+    tree_bytes_normalized=147_019_011,
 )
 
 # DeepSeek V4.1 is shipped by the same upstream project, but it is not

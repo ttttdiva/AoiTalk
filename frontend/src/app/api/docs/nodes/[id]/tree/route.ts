@@ -247,7 +247,7 @@ export async function POST(
     return NextResponse.json({ detail: "アーカイブ済みnodeの下には作成できません" }, { status: 409 });
   }
   if (String(access.node.systemKey ?? "").trim() === "project_information_root") {
-    return NextResponse.json({ detail: "案件情報hub直下にはProject経由でのみ作成できます" }, { status: 409 });
+    return NextResponse.json({ detail: "プロジェクトルート直下にはProject経由でのみ作成できます" }, { status: 409 });
   }
   const pointerRows = await db
     .select()

@@ -83,7 +83,9 @@ _SEARCH_CAPABILITY_VALUES = frozenset(
     {
         "search",
         "web_search",
+        # edition:personal begin sns
         "x_search",
+        # edition:personal end sns
         "public_search",
         "external_search",
         "search_capability",
@@ -1315,6 +1317,9 @@ class MCPClient:
                 self._starting_tasks[name] = current
 
         try:
+            from src.mcp_server_entry import bundled_command
+
+            command, args = bundled_command(command, args)
             server_params = StdioServerParameters(
                 command=command,
                 args=args,

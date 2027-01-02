@@ -32,6 +32,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Mapping, Sequence, Iterable
 
+from src.runtime_paths import HOME_ROOT
 from .sensitive_files import is_sensitive_relative_path
 
 
@@ -62,6 +63,7 @@ _SCOPED_PROVIDER_ENV_NAMES = frozenset(
         "AOITALK_AGENT_AUTHORITY_DIGEST",
         "AOITALK_AGENT_LEASE_OWNER",
         "AOITALK_AGENT_LEASE_TOKEN",
+        "AOITALK_AGENT_NATIVE_MCP_EPOCH",
         "POSTGRES_HOST",
         "POSTGRES_PORT",
         "POSTGRES_DB",
@@ -73,6 +75,10 @@ _SCOPED_GUEST_PATH = "/opt/aoitalk/toolchain/bin:/usr/bin:/bin"
 _TOOLCHAIN_GUEST_ROOT = "/opt/aoitalk/toolchain"
 _CODEX_GUEST_EXECUTABLE = "/opt/aoitalk/providers/codex"
 _COMMAND_TRANSPORT_PATH = "/tmp/.aoitalk-command.sh"
+# Claude's config directory when the provider cache is not an issued scratch
+# mount (for example a read-only scope).  ``/tmp`` is the run's private
+# ephemeral mount, so this one fixed path never reaches host or shared state.
+CLAUDE_EPHEMERAL_CONFIG_DIR = "/tmp/aoitalk-claude"
 _ORIGINAL_MKDTEMP = tempfile.mkdtemp
 
 
@@ -139,7 +145,7 @@ def _verification_temp_dir() -> Path:
     temp root inside the repository before creating any verification data.
     """
 
-    repo_root = Path(__file__).resolve().parents[2]
+    repo_root = HOME_ROOT
     temp_root = Path(tempfile.gettempdir()).resolve()
     if temp_root == repo_root or repo_root in temp_root.parents:
         raise WslBwrapError("verification temp is inside the repository")
@@ -158,6 +164,23 @@ def _mkdtemp_for_verification(prefix: str) -> Path:
     if maker is _ORIGINAL_MKDTEMP:
         return Path(maker(prefix=prefix, dir=str(_verification_temp_dir())))
     return Path(maker(prefix=prefix))
+
+
+def _supervisor_argv(argv: list[str], receipt: str, token: str) -> list[str]:
+    # The shell is outside bwrap's PID and mount namespaces.  Only it can see
+    # the receipt path.  A signal-killed monitor is deliberately inconclusive.
+    script = ('receipt=$1; token=$2; shift 2; "$@"; status=$?; '
+              'if [ "$status" -lt 128 ]; then printf %s "$token" > "$receipt"; fi; '
+              'exit "$status"')
+    return [*argv[:4], '/bin/sh', '-c', script, 'aoitalk-supervisor',
+            receipt, token, *argv[4:]]
+
+
+def _receipt_matches(path: Path, token: str) -> bool:
+    try:
+        return path.read_bytes() == token.encode('ascii')
+    except (OSError, UnicodeError):
+        return False
 
 
 @dataclass(frozen=True)
@@ -279,8 +302,7 @@ class _FinalizationState:
         self.monitor_roots = tuple(monitor_roots)
         self.verification_workspace = verification_workspace
         self._verification_released = False
-        limits = backend._trusted_resource_limits(scope)
-        self.finalization_timeout_seconds = float(getattr(limits, "timeout_seconds", 10.0))
+        self.finalization_timeout_seconds = 10.0
         self._finalization_deadline: float | None = None
         self.baseline_bytes = sum(
             entry.size
@@ -852,6 +874,7 @@ class WslBwrapBackend:
         wsl_executable: str = "wsl.exe",
         bwrap_executable: str = "/usr/bin/bwrap",
         workspace_mount: str = "/workspace",
+        isolate_network: bool = False,
         toolchain_root: str | None = None,
         codex_linux_executable: str | None = None,
         # A cold WSL distribution can take several seconds to start on
@@ -859,6 +882,7 @@ class WslBwrapBackend:
         translation_timeout_seconds: float = 30.0,
     ) -> None:
         self.distribution = str(distribution or "Debian")
+        self.isolate_network = isolate_network
         self.wsl_executable = str(wsl_executable or "wsl.exe")
         self.bwrap_executable = str(bwrap_executable or "/usr/bin/bwrap")
         self.workspace_mount = str(workspace_mount or "/workspace").rstrip("/") or "/workspace"
@@ -1038,7 +1062,7 @@ class WslBwrapBackend:
     def is_runtime_ready(self) -> bool:
         """Smoke-test the configured distribution and the backend's safe flags.
 
-        ``is_available`` only tells callers that ``wsl.exe`` exists.  CrowdWorks
+        ``is_available`` only tells callers that ``wsl.exe`` exists.  A caller
         must not treat that as an executable customer-code boundary: the
         selected distribution, bubblewrap binary, and the namespace flags used
         by :meth:`_build_argv_and_plan` also have to work.  When deployment
@@ -1070,10 +1094,10 @@ class WslBwrapBackend:
                     "--unshare-user",
                     "--disable-userns",
                     "--unshare-pid",
+                    *(["--unshare-net"] if self.isolate_network else []),
                     "--unshare-ipc",
                     "--unshare-uts",
                     "--unshare-cgroup-try",
-                    "--unshare-net",
                     "--ro-bind",
                     "/usr",
                     "/usr",
@@ -1091,7 +1115,8 @@ class WslBwrapBackend:
                     *self._runtime_probe_command(),
                 ],
                 capture_output=True,
-                timeout=min(max(self.translation_timeout_seconds, 0.1), 10.0),
+                # The first offline test can be the operation that cold-starts WSL.
+                timeout=min(max(self.translation_timeout_seconds, 0.1), 30.0 if self.isolate_network else 10.0),
                 check=False,
             )
         except (OSError, subprocess.SubprocessError, WslBwrapError):
@@ -1152,149 +1177,6 @@ class WslBwrapBackend:
     def _scratch_aliases(self, scope: Any) -> dict[Path, str]:
         return {root: _safe_alias(root, "scratch") for root in self._roots(scope, "scratch_roots")}
 
-    @staticmethod
-    def _trusted_upper_scope(scope: Any) -> Any | None:
-        """Return the matching server-issued upper scope, or fail closed."""
-
-        try:
-            from .harness_execution_scope import get_current_harness_execution_scope
-
-            upper = get_current_harness_execution_scope()
-        except Exception:
-            upper = None
-        if upper is None:
-            # Legacy Personal repository scopes remain supported, but an
-            # Enterprise process lane without the server-issued upper
-            # capability would lose principal identity, resource ceilings,
-            # secret masking and forced copy-on-write publication.
-            try:
-                from ..features import Features
-
-                enterprise = bool(Features.is_enterprise())
-            except Exception:
-                enterprise = True
-            if enterprise:
-                raise WslBwrapError(
-                    "Enterprise WSL execution requires a server-issued "
-                    "HarnessExecutionScope"
-                )
-            return None
-        try:
-            if str(getattr(upper, "run_id", "")) != str(getattr(scope, "run_id", "")):
-                raise WslBwrapError(
-                    "trusted harness scope run identity does not match AgentRunScope"
-                )
-            if _path_key(Path(upper.canonical_root)) != _path_key(Path(scope.canonical_root)):
-                raise WslBwrapError(
-                    "trusted harness scope root does not match AgentRunScope"
-                )
-            expected = upper.to_agent_run_scope()
-            if str(getattr(expected, "repo_identity", "")) != str(
-                getattr(scope, "repo_identity", "")
-            ):
-                raise WslBwrapError(
-                    "trusted harness scope repository identity does not match AgentRunScope"
-                )
-            if str(getattr(expected, "workspace_access_level", "")) != str(
-                getattr(scope, "workspace_access_level", "")
-            ):
-                raise WslBwrapError(
-                    "trusted harness workspace access does not match AgentRunScope"
-                )
-            for name in (
-                "read_roots",
-                "write_roots",
-                "delete_roots",
-                "command_roots",
-                "scratch_roots",
-            ):
-                expected_keys = {
-                    _path_key(item) for item in getattr(expected, name, ()) or ()
-                }
-                actual_keys = {
-                    _path_key(item) for item in getattr(scope, name, ()) or ()
-                }
-                if expected_keys != actual_keys:
-                    raise WslBwrapError(
-                        f"trusted harness {name} do not match AgentRunScope"
-                    )
-        except WslBwrapError:
-            raise
-        except Exception as exc:
-            raise WslBwrapError(f"invalid trusted harness execution scope: {exc}") from exc
-        return upper
-
-    @classmethod
-    def _trusted_resource_limits(cls, scope: Any) -> Any | None:
-        upper = cls._trusted_upper_scope(scope)
-        return getattr(upper, "resource_limits", None) if upper is not None else None
-
-    def _network_flags(self, scope: Any) -> list[str]:
-        """Resolve network capability from the trusted upper harness scope.
-
-        AgentRunScope intentionally has no network authority.  Therefore the
-        default (and every unbound/mismatched upper scope) remains fully
-        isolated.  Only an explicitly-issued ``BROAD`` upper capability can
-        remove ``--unshare-net``; organization/allowlist modes require a
-        broker/firewall implementation that this backend does not provide.
-        """
-
-        upper = self._trusted_upper_scope(scope)
-        if upper is None:
-            return ["--unshare-net"]
-        try:
-            capability = getattr(getattr(upper, "network_capability", None), "value", None)
-            capability = str(capability or getattr(upper, "network_capability", "none")).strip().lower()
-        except WslBwrapError:
-            raise
-        except Exception as exc:
-            raise WslBwrapError(f"invalid trusted harness network scope: {exc}") from exc
-        if capability == "none":
-            return ["--unshare-net"]
-        if capability == "broad":
-            return []
-        raise WslBwrapError(
-            f"network capability {capability!r} requires an approved network broker/allowlist"
-        )
-
-    @classmethod
-    def _resource_limited_command(cls, scope: Any, command: str) -> str:
-        """Prefix trusted finite POSIX resource limits, when supplied."""
-
-        limits = cls._trusted_resource_limits(scope)
-        if limits is None:
-            return command
-        clauses: list[str] = []
-        for attr, option in (("max_cpu_seconds", "-t"), ("max_processes", "-u")):
-            value = getattr(limits, attr, None)
-            if value is None:
-                continue
-            try:
-                integer = int(value)
-            except (TypeError, ValueError) as exc:
-                raise WslBwrapError(f"invalid trusted resource limit {attr}") from exc
-            if integer <= 0:
-                raise WslBwrapError(f"invalid trusted resource limit {attr}")
-            clauses.append(f"ulimit {option} {integer}")
-        memory = getattr(limits, "max_memory_bytes", None)
-        if memory is not None:
-            try:
-                kb = max(int(memory) // 1024, 1)
-            except (TypeError, ValueError) as exc:
-                raise WslBwrapError("invalid trusted resource limit max_memory_bytes") from exc
-            clauses.append(f"ulimit -v {kb}")
-        disk = getattr(limits, "max_disk_bytes", None)
-        if disk is not None:
-            try:
-                # bash's ``ulimit -f`` uses 1024-byte blocks on the supported
-                # WSL distributions.  Aggregate staged growth is monitored on
-                # the host as a second boundary.
-                blocks = max((int(disk) + 1023) // 1024, 1)
-            except (TypeError, ValueError) as exc:
-                raise WslBwrapError("invalid trusted resource limit max_disk_bytes") from exc
-            clauses.append(f"ulimit -f {blocks}")
-        return "; ".join((*clauses, command)) if clauses else command
-
     def _external_read_roots(self, scope: Any) -> tuple[Path, ...]:
         """Select explicit read roots that are not represented by workspace mounts."""
 
@@ -1317,21 +1199,12 @@ class WslBwrapBackend:
         scope: Any,
         roots: Sequence[Path],
     ) -> dict[Path, str]:
-        """Use server-issued friendly aliases when an upper scope is bound."""
-
-        issued: dict[str, str] = {}
-        upper = self._trusted_upper_scope(scope)
-        if upper is not None:
-            for grant in getattr(upper, "external_read_grants", ()) or ():
-                alias = str(getattr(grant, "mount_alias", "") or "").strip()
-                if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}", alias):
-                    raise WslBwrapError("trusted external read grant has an unsafe mount alias")
-                issued[_path_key(Path(grant.root))] = alias
+        """Give external read roots stable, distinct mount aliases."""
 
         result: dict[Path, str] = {}
         used: set[str] = set()
         for root in roots:
-            alias = issued.get(_path_key(root), _safe_alias(root, "input"))
+            alias = _safe_alias(root, "input")
             if alias.casefold() in used:
                 raise WslBwrapError("trusted external read grant aliases collide")
             used.add(alias.casefold())
@@ -1545,13 +1418,16 @@ class WslBwrapBackend:
                 text = _SCOPED_GUEST_PATH
             elif key == "CLAUDE_CONFIG_DIR":
                 path = PurePosixPath(text)
-                if (
+                if text != CLAUDE_EPHEMERAL_CONFIG_DIR and (
                     not path.is_absolute()
                     or len(path.parts) < 3
                     or path.parts[1] != "scratch"
                     or ".." in path.parts
                 ):
-                    raise WslBwrapError("Claude config directory must be under /scratch")
+                    raise WslBwrapError(
+                        "Claude config directory must be under /scratch "
+                        f"or be {CLAUDE_EPHEMERAL_CONFIG_DIR}"
+                    )
             elif key == "AOITALK_PROVIDER_AUTH_STDIN":
                 if text != _SCOPED_PROVIDER_ENV_MARKER:
                     raise WslBwrapError("unsupported scoped provider authentication environment")
@@ -1586,8 +1462,6 @@ class WslBwrapBackend:
     def verification_workspace(self, scope: Any):
         """Own transient dependency storage for one trusted verification plan."""
 
-        if self._trusted_upper_scope(scope) is None:
-            raise WslBwrapError("verification workspace requires a trusted harness scope")
         if str(getattr(scope, "workspace_access_level", "")) != "write":
             raise WslBwrapError("verification workspace requires a writable verification scope")
         state = _VerificationWorkspace(scope)
@@ -1605,18 +1479,11 @@ class WslBwrapBackend:
         target_full = self._target_full_mutation(scope)
         scratch_roots = self._roots(scope, "scratch_roots")
         writable_scope = str(getattr(scope, "workspace_access_level", "write")) == "write"
-        # A general Enterprise harness scope always uses copy-on-write staging,
-        # even when it grants full mutation of the private user workspace.
-        # This keeps disk limits, write/delete separation and all-or-nothing
-        # publication effective for arbitrary shell behavior.  Legacy
-        # repository-only AgentRunScope calls retain their established direct
-        # bind behavior when no trusted upper scope is present.
-        force_staging = self._trusted_upper_scope(scope) is not None
 
         # Read-only scopes never need a staging copy.  For writable scopes,
         # every target lacking *both* full write and full delete authority is
         # staged so shell-side arbitrary mutations cannot bypass policy.
-        stage_target = writable_scope and (force_staging or not target_full)
+        stage_target = writable_scope and not target_full
         stage_scratch: dict[Path, bool] = {}
         for root in scratch_roots:
             full = self._scratch_full_mutation(scope, root)
@@ -1624,7 +1491,7 @@ class WslBwrapBackend:
             # writable scratch gets an empty staged tree and is created on
             # publication instead.
             stage_scratch[root] = writable_scope and (
-                force_staging or not full or not root.exists()
+                not full or not root.exists()
             )
 
         if not stage_target and not any(stage_scratch.values()):
@@ -1645,14 +1512,14 @@ class WslBwrapBackend:
             baseline = _snapshot_tree(
                 target,
                 excluded_prefixes=excludes,
-                exclude_sensitive=force_staging,
+                exclude_sensitive=False,
             )
             stage_root = stage_parent / "workspace"
             _copy_tree(
                 target,
                 stage_root,
                 excluded_prefixes=excludes,
-                exclude_sensitive=force_staging,
+                exclude_sensitive=False,
             )
             # Leave a mountpoint for .git, including worktree ``.git`` files.
             git_metadata = target / ".git"
@@ -1667,7 +1534,7 @@ class WslBwrapBackend:
                     stage_root,
                     baseline,
                     tuple(excludes),
-                    exclude_sensitive=force_staging,
+                    exclude_sensitive=False,
                 )
             )
 
@@ -1680,12 +1547,12 @@ class WslBwrapBackend:
                     raise WslBwrapError(f"scratch root must be a directory: {scratch}")
                 baseline = _snapshot_tree(
                     scratch,
-                    exclude_sensitive=force_staging,
+                    exclude_sensitive=False,
                 )
                 _copy_tree(
                     scratch,
                     stage_root,
-                    exclude_sensitive=force_staging,
+                    exclude_sensitive=False,
                 )
             else:
                 stage_root.mkdir(parents=True, exist_ok=True)
@@ -1695,7 +1562,7 @@ class WslBwrapBackend:
                     scratch,
                     stage_root,
                     baseline,
-                    exclude_sensitive=force_staging,
+                    exclude_sensitive=False,
                 )
             )
         return stage_parent, tuple(trees)
@@ -1726,19 +1593,17 @@ class WslBwrapBackend:
         self._require_available()
         self._validate_toolchain(scope)
         codex_mounts = self._codex_mount_args(scope)
-        network_flags = self._network_flags(scope)
-        trusted_limits = self._trusted_resource_limits(scope)
         guest_values = self._guest_env(guest_env)
         provider_auth_env = guest_values.pop("AOITALK_PROVIDER_AUTH_STDIN", None)
         hide_provider_proc = guest_values.pop("AOITALK_PROVIDER_HIDE_PROC", None) == "1"
-        command_for_shell = self._resource_limited_command(scope, command)
+        command_for_shell = command
         if hide_provider_proc:
             command_for_shell = _nested_limited_proc_command(
                 command_for_shell,
                 bwrap_executable=self.bwrap_executable,
             )
         if verification_workspace is not None:
-            if not isinstance(verification_workspace, _VerificationWorkspace) or trusted_limits is None:
+            if not isinstance(verification_workspace, _VerificationWorkspace):
                 raise WslBwrapError("invalid trusted verification workspace")
             verification_workspace.assert_owner(scope)
             if str(getattr(scope, "workspace_access_level", "")) != "write":
@@ -1753,17 +1618,6 @@ class WslBwrapBackend:
                     verification_workspace.relative_dirs if verification_workspace is not None else ()
                 ),
             )
-            # Read-only trusted scopes do not need a copy of the target tree,
-            # but finite limits still require host-backed ephemeral mounts and
-            # exactly-once cleanup/finalization.  Keep an empty stage plan so
-            # the process cannot inherit the host WSL temp/root namespace.
-            if trusted_limits is not None and stage_parent is None:
-                stage_parent = Path(tempfile.mkdtemp(prefix="aoitalk-wsl-stage-"))
-            if hide_provider_proc:
-                if trusted_limits is None or stage_parent is None:
-                    raise WslBwrapError(
-                        "provider limited proc view requires a finite trusted scope"
-                    )
             stage_by_canonical = {_path_key(tree.canonical_root): tree for tree in trees}
             target = Path(scope.canonical_root)
             target_tree = stage_by_canonical.get(_path_key(target))
@@ -1785,24 +1639,6 @@ class WslBwrapBackend:
             )
             ephemeral_mounts: dict[str, Path] = {}
             monitor_roots: tuple[Path, ...] = ()
-            if trusted_limits is not None:
-                if stage_parent is None:
-                    raise WslBwrapError(
-                        "trusted harness execution requires staged ephemeral storage"
-                    )
-                ephemeral_base = stage_parent / "ephemeral"
-                for name in ("tmp", "root", "mnt", "inputs", "scratch", "dev-shm"):
-                    mount_root = ephemeral_base / name
-                    mount_root.mkdir(parents=True, exist_ok=True)
-                    ephemeral_mounts[name] = mount_root
-                for alias in external_aliases.values():
-                    (ephemeral_mounts["inputs"] / alias).mkdir(parents=True)
-                for alias in scratch_aliases.values():
-                    (ephemeral_mounts["scratch"] / alias).mkdir(parents=True)
-                monitor_roots = (ephemeral_base,)
-                if verification_workspace is not None:
-                    monitor_roots += (verification_workspace.root,)
-
             git_metadata = target / ".git"
             translated_git = None
             if git_metadata.exists():
@@ -1846,12 +1682,12 @@ class WslBwrapBackend:
             # boundary disables userns before any provider code executes.
             *([] if hide_provider_proc else ["--disable-userns"]),
             "--unshare-pid",
+            *(["--unshare-net"] if self.isolate_network else []),
             "--unshare-ipc",
             "--unshare-uts",
             "--unshare-cgroup-try",
             "--hostname",
             "aoitalk-sandbox",
-            *network_flags,
             "--ro-bind",
             "/usr",
             "/usr",
@@ -1909,12 +1745,6 @@ class WslBwrapBackend:
             self.workspace_mount,
             ]
 
-            # A trusted read-only target is mounted directly because there is
-            # no publication plan.  Keep credential-like descendants hidden in
-            # that direct mount just as forced copy-on-write staging does.
-            if trusted_limits is not None and target_tree is None:
-                argv.extend(self._sensitive_mount_masks(target, self.workspace_mount))
-
             if verification_workspace is not None:
                 for relative in verification_workspace.relative_dirs:
                     argv.extend([
@@ -1933,13 +1763,6 @@ class WslBwrapBackend:
                     raise WslBwrapError(f"scratch root does not exist: {scratch}")
                 mode = "--bind" if tree or self._scratch_full_mutation(scope, scratch) else "--ro-bind"
                 argv.extend([mode, self.translate_windows_path(source), f"/scratch/{scratch_aliases[scratch]}"])
-                if trusted_limits is not None and tree is None:
-                    argv.extend(
-                        self._sensitive_mount_masks(
-                            scratch,
-                            f"/scratch/{scratch_aliases[scratch]}",
-                        )
-                    )
 
             # Explicit external read grants are always read-only and are never
             # exposed through their host /mnt path.
@@ -2001,12 +1824,8 @@ class WslBwrapBackend:
                 provider_auth_env=provider_auth_env,
             ),
             ])
-            if trees or (trusted_limits is not None and stage_parent is not None):
-                max_disk = (
-                    getattr(trusted_limits, "max_disk_bytes", None)
-                    if trusted_limits is not None
-                    else None
-                )
+            if trees:
+                max_disk = None
                 state = _FinalizationState(
                     self,
                     scope,
@@ -2365,18 +2184,6 @@ class WslBwrapBackend:
     ) -> subprocess.Popen:
         """Spawn a scoped command for callers that need stream/process control."""
 
-        if timeout is None:
-            limits = self._trusted_resource_limits(scope)
-            if limits is not None:
-                background_limit = getattr(limits, "max_background_seconds", None)
-                timeout = float(getattr(limits, "timeout_seconds"))
-                if background_limit is not None:
-                    timeout = min(timeout, float(background_limit))
-        else:
-            limits = self._trusted_resource_limits(scope)
-            if limits is not None:
-                ceiling = float(getattr(limits, "timeout_seconds"))
-                timeout = min(float(timeout), ceiling)
         argv, state = self._build_argv_and_plan(
             scope,
             command,
@@ -2385,6 +2192,26 @@ class WslBwrapBackend:
             guest_env=guest_env,
             verification_workspace=verification_workspace,
         )
+        # The existing staging parent is outside the mounted trees.  If any
+        # other grant exposes it, do not create a completion channel at all.
+        receipt_path = None
+        receipt_token = None
+        if state is not None and state.stage_parent is not None:
+            parent = state.stage_parent.resolve()
+            roots = (Path(scope.canonical_root), *self._scratch_aliases(scope),
+                     *self._external_read_roots(scope), *state.monitor_roots)
+            if verification_workspace is not None:
+                roots += (verification_workspace.root,)
+            if not any(_is_within(parent, Path(root).resolve()) for root in roots):
+                import uuid
+                receipt_token = uuid.uuid4().hex
+                receipt_path = parent / ("completion-" + uuid.uuid4().hex)
+                try:
+                    guest_receipt = self.translate_windows_path(receipt_path)
+                    argv = _supervisor_argv(argv, guest_receipt, receipt_token)
+                except WslBwrapError:
+                    receipt_path = receipt_token = None
+
         kwargs: dict[str, Any] = {
             "stdin": subprocess.DEVNULL,
             "stdout": subprocess.PIPE,
@@ -2416,6 +2243,18 @@ class WslBwrapBackend:
             except Exception:
                 pass
             if state is not None:
+                receipt_ready = threading.Event()
+                setattr(process, "_aoitalk_receipt_ready", receipt_ready)
+                setattr(process, "_aoitalk_receipt_confirmed", False)
+                tracking = None
+                if receipt_path is not None:
+                    try:
+                        from ..services.shared_resources.command import process_started
+                        tracking = process_started(process)
+                    except Exception:
+                        # An unrecorded identity cannot be used to release a hold.
+                        tracking = None
+                setattr(process, "_aoitalk_receipt_tracking", tracking)
                 # Consumers of ``spawn`` (streaming/background) retain the
                 # ordinary Popen object.  A daemon watcher carries the staging
                 # capability until the wrapper exits and finalizes exactly
@@ -2434,6 +2273,9 @@ class WslBwrapBackend:
                         # Even if wait is interrupted, publication is only
                         # attempted after the host wrapper is no longer alive.
                         state.cancel("sandbox process wait failed")
+                    if receipt_path is not None and receipt_token is not None:
+                        process._aoitalk_receipt_confirmed = _receipt_matches(receipt_path, receipt_token)
+                    receipt_ready.set()
                     outcome = state.finalize(exit_code)
                     try:
                         setattr(process, "_aoitalk_finalization_result", dict(outcome))
@@ -2525,16 +2367,7 @@ class WslBwrapBackend:
         """Run a bounded command and kill the WSL wrapper on timeout."""
 
         effective_timeout = 120.0 if timeout is None else max(float(timeout), 0.01)
-        limits = self._trusted_resource_limits(scope)
-        if limits is not None:
-            effective_timeout = min(
-                effective_timeout,
-                max(float(getattr(limits, "timeout_seconds", effective_timeout)), 0.01),
-            )
-        max_output_bytes = max(
-            int(getattr(limits, "max_output_bytes", 32_768)) if limits is not None else 32_768,
-            1,
-        )
+        max_output_bytes = 32_768
         started = time.monotonic()
         try:
             process = self.spawn(
@@ -2613,6 +2446,7 @@ class WslBwrapBackend:
         stdout, stderr = stdout_capture.text(), stderr_capture.text()
 
         finalization = self._await_process_finalization(process)
+        self.confirm_process_completion(process)
         finalization_error = ""
         if finalization and not finalization.get("success", False):
             finalization_error = str(finalization.get("error", "staged publication denied"))
@@ -2628,6 +2462,23 @@ class WslBwrapBackend:
                 or ((stderr or "").strip() if process.returncode else "")
             ),
         )
+
+    @staticmethod
+    def confirm_process_completion(process: subprocess.Popen) -> bool:
+        """Consume a private supervisor observation for this process only."""
+        ready = getattr(process, "_aoitalk_receipt_ready", None)
+        if ready is None or not ready.wait(timeout=5):
+            return False
+        state = getattr(process, "_aoitalk_finalization_state", None)
+        if state is not None and getattr(state, "cancel_reason", None):
+            return False
+        tracking = getattr(process, "_aoitalk_receipt_tracking", None)
+        if not getattr(process, "_aoitalk_receipt_confirmed", False) or tracking is None:
+            return False
+        from ..services.shared_resources.command import process_finished
+        process_finished(tracking)
+        process._aoitalk_receipt_tracking = None
+        return True
 
     @staticmethod
     def _await_process_finalization(process: subprocess.Popen) -> dict[str, Any] | None:
@@ -2660,14 +2511,15 @@ def scoped_codex_executable(configured_bin: str) -> str:
     return configured_bin
 
 
-def get_wsl_bwrap_backend() -> WslBwrapBackend:
+def get_wsl_bwrap_backend(*, isolate_network: bool = False) -> WslBwrapBackend:
     """Return a fresh backend (configuration is immutable per invocation)."""
 
     return WslBwrapBackend(
         distribution=os.environ.get("AOITALK_WSL_DISTRIBUTION", "Debian"),
         bwrap_executable=os.environ.get("AOITALK_BWRAP_EXECUTABLE", "/usr/bin/bwrap"),
-        toolchain_root=os.environ.get("AOITALK_CLIENT_TOOLCHAIN_ROOT") or None,
-        codex_linux_executable=os.environ.get("AOITALK_CODEX_LINUX_EXECUTABLE") or None,
+        isolate_network=isolate_network,
+        toolchain_root=None if isolate_network else os.environ.get("AOITALK_CLIENT_TOOLCHAIN_ROOT") or None,
+        codex_linux_executable=None if isolate_network else os.environ.get("AOITALK_CODEX_LINUX_EXECUTABLE") or None,
     )
 
 

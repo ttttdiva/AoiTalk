@@ -97,14 +97,16 @@ export function ExplorerToolbar({
 
   const canWrite = capabilities.canCreate;
   return (
-    <div className="flex min-h-9 items-center justify-between gap-2 border-0 bg-transparent px-0 py-0">
-      <div className="flex min-w-0 items-center gap-1">
+    <div className="flex min-h-9 min-w-0 items-center justify-end border-0 bg-transparent px-0 py-0">
+      <div className="flex min-w-0 flex-wrap items-center justify-end gap-1">
       <Button
         variant="ghost"
         size="icon-sm"
         className="text-muted-foreground hover:bg-surface-container-high hover:text-foreground"
         onClick={refresh}
-        title="更新"
+        title="更新 (Shift+F5)"
+        aria-label="更新"
+        aria-keyshortcuts="Shift+F5"
       >
         <RefreshCw className="size-3.5" />
       </Button>
@@ -129,17 +131,19 @@ export function ExplorerToolbar({
             className="h-8 gap-1.5 rounded bg-primary-container px-3 text-xs font-semibold text-on-primary-container hover:bg-primary hover:text-primary-foreground"
             onClick={onNewFolder}
             title="新規フォルダ"
+            aria-label="新規フォルダ"
           >
             <Plus className="size-3.5" />
-            <span className="hidden sm:inline">New</span>
+            <span>新規フォルダ</span>
           </Button>
           <Button
             variant="ghost"
-            size="icon-sm"
-            className="text-muted-foreground hover:bg-surface-container-high hover:text-foreground"
+            size="sm"
+            className="h-8 gap-1.5 px-2 text-xs hover:bg-surface-container-high"
             onClick={() => fileInputRef.current?.click()}
             disabled={uploading}
             title={uploading ? "アップロード中" : "アップロード"}
+            aria-label={uploading ? "アップロード中" : "アップロード"}
             aria-busy={uploading}
           >
             {uploading ? (
@@ -147,19 +151,8 @@ export function ExplorerToolbar({
             ) : (
               <Upload className="size-3.5" />
             )}
+            <span>{uploading ? "転送中" : "アップロード"}</span>
           </Button>
-          {hasDownloadSelection && onDownloadSelection ? (
-            <Button
-              variant="ghost"
-              size="icon-sm"
-              className="text-muted-foreground hover:bg-surface-container-high hover:text-foreground"
-              onClick={onDownloadSelection}
-              title="選択した項目をダウンロード"
-              aria-label="選択した項目をダウンロード"
-            >
-              <Download className="size-3.5" />
-            </Button>
-          ) : null}
           <input
             ref={fileInputRef}
             type="file"
@@ -169,17 +162,31 @@ export function ExplorerToolbar({
           />
         </>
       )}
-      <div className="ml-1 flex items-center overflow-hidden rounded border border-border bg-surface-container">
+      {hasDownloadSelection && onDownloadSelection ? (
+        <Button
+          variant="ghost"
+          size="sm"
+          className="h-8 gap-1.5 px-2 text-xs hover:bg-surface-container-high"
+          onClick={onDownloadSelection}
+          title="選択した項目をダウンロード"
+          aria-label="選択した項目をダウンロード"
+        >
+          <Download className="size-3.5" />
+          <span>ダウンロード</span>
+        </Button>
+      ) : null}
+      <div role="group" aria-label="表示形式" className="ml-1 flex shrink-0 items-center rounded border border-border bg-surface-container">
         <Button
           variant="ghost"
           size="icon-sm"
           className={
             viewMode === "grid"
-              ? "rounded-none bg-surface-container-high text-primary hover:bg-surface-container-highest"
+              ? "rounded-none bg-primary-container text-on-primary-container hover:bg-primary-container"
               : "rounded-none text-muted-foreground hover:bg-surface-container-high"
           }
           onClick={() => setViewMode("grid")}
           title="グリッド表示"
+          aria-label="グリッド表示"
           aria-pressed={viewMode === "grid"}
         >
           <LayoutGrid className="size-3.5" />
@@ -189,11 +196,12 @@ export function ExplorerToolbar({
           size="icon-sm"
           className={
             viewMode === "list"
-              ? "rounded-none border-l border-border bg-surface-container-high text-primary hover:bg-surface-container-highest"
+              ? "rounded-none border-l border-border bg-primary-container text-on-primary-container hover:bg-primary-container"
               : "rounded-none border-l border-border text-muted-foreground hover:bg-surface-container-high"
           }
           onClick={() => setViewMode("list")}
           title="リスト表示"
+          aria-label="リスト表示"
           aria-pressed={viewMode === "list"}
         >
           <List className="size-3.5" />

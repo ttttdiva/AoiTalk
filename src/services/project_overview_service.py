@@ -5,19 +5,30 @@ from __future__ import annotations
 import asyncio
 import copy
 import inspect
-import json
 import logging
 import re
 import threading
+import time
 import uuid
+from collections import Counter
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from datetime import datetime
 from typing import Any, Awaitable, Callable, Iterable, Mapping
+from unicodedata import normalize
 from urllib.parse import urlsplit
 
 from sqlalchemy import or_, select
 
 from ..app_config_store import AppConfigSnapshotUnavailable
+from ..llm.text_records import log_dropped, read_records, split_columns
+from ..llm.call_observation import (
+    call_facts_sink,
+    format_call_facts,
+    install_header_timing,
+    known_model_ids,
+    observe_call,
+)
 from ..memory.database import get_db_session
 from ..memory.models import (
     ContextMemory,
@@ -25,29 +36,34 @@ from ..memory.models import (
     ProjectOverview,
     ProjectOverviewRefreshJob,
 )
+from .model_fallback import MODEL_ATTEMPT_SECONDS, NoModelAnswered, answered, ask_free_models, rest, resting
 from .project_automation_model import (
     ProjectAutomationRouteError,
     cleanup_project_automation_llm_client,
     create_project_overview_llm_client,
     diagnose_project_automation_client,
     diagnose_project_automation_route,
+    effective_automation_model,
+    resolve_project_automation_route,
 )
 from .project_overview_schema import (
     ProjectOverviewLayoutError,
     build_project_memory_digest,
-    build_project_memory_snapshot,
+    MAX_SECTION_MEMORY_IDS,
+    SECTION_KINDS,
+    GRAPH_NODE_KINDS,
     empty_project_overview_layout,
     validate_project_overview_layout,
 )
 
 logger = logging.getLogger(__name__)
 
-PROJECT_OVERVIEW_GENERATION_TIMEOUT_SECONDS = 90.0
-
 _SAFE_TIMEOUT_ERROR = "overview_generation_timeout"
 _SAFE_PROVIDER_ERROR = "overview_provider_error"
+_SAFE_RATE_LIMITED = "overview_rate_limited"
+_SAFE_QUOTA_EXHAUSTED = "overview_quota_exhausted"
+overview_failure_count: ContextVar[int | None] = ContextVar("overview_failure_count", default=None)
 _SAFE_CONFIG_UNAVAILABLE = "config_unavailable"
-_SAFE_JSON_ERROR = "overview_invalid_json"
 _SAFE_VALIDATION_ERROR = "overview_layout_validation_failed"
 _SAFE_SOURCE_CHANGED = "source_changed_during_generation"
 
@@ -55,8 +71,9 @@ _SAFE_OVERVIEW_ERROR_CODES = frozenset(
     {
         _SAFE_TIMEOUT_ERROR,
         _SAFE_PROVIDER_ERROR,
+        _SAFE_RATE_LIMITED,
+        _SAFE_QUOTA_EXHAUSTED,
         _SAFE_CONFIG_UNAVAILABLE,
-        _SAFE_JSON_ERROR,
         _SAFE_VALIDATION_ERROR,
         _SAFE_SOURCE_CHANGED,
         "project_not_found",
@@ -93,7 +110,11 @@ _OVERVIEW_DIAGNOSTICS: dict[str, dict[str, Any]] = {}
 _OVERVIEW_DIAGNOSTICS_GUARD = threading.Lock()
 _MAX_OVERVIEW_DIAGNOSTICS = 256
 
+# Two registries on purpose. The refresh lock spans every model attempt. The enqueue lock only covers the short
+# "is a pending request there? else create one" step.  Sharing one lock made every memory write that
+# committed during a generation wait (inside its own post-commit enqueue) until the generation ended.
 _REFRESH_LOCKS: dict[str, tuple[asyncio.Lock, int]] = {}
+_ENQUEUE_LOCKS: dict[str, tuple[asyncio.Lock, int]] = {}
 _REFRESH_LOCKS_GUARD = threading.Lock()
 
 SessionFactory = Callable[[], Awaitable[Any]]
@@ -389,11 +410,14 @@ async def _open_session(session_factory: SessionFactory | None = None) -> Any:
 
 
 @asynccontextmanager
-async def _project_refresh_lock(project_id: uuid.UUID):
+async def _keyed_project_lock(
+    registry: dict[str, tuple[asyncio.Lock, int]],
+    project_id: uuid.UUID,
+):
     key = str(project_id)
     with _REFRESH_LOCKS_GUARD:
-        lock, references = _REFRESH_LOCKS.get(key, (asyncio.Lock(), 0))
-        _REFRESH_LOCKS[key] = (lock, references + 1)
+        lock, references = registry.get(key, (asyncio.Lock(), 0))
+        registry[key] = (lock, references + 1)
 
     acquired = False
     try:
@@ -404,16 +428,32 @@ async def _project_refresh_lock(project_id: uuid.UUID):
         if acquired:
             lock.release()
         with _REFRESH_LOCKS_GUARD:
-            current = _REFRESH_LOCKS.get(key)
+            current = registry.get(key)
             if current is None:
                 return
             current_lock, references = current
             if current_lock is not lock:
                 return
             if references <= 1:
-                _REFRESH_LOCKS.pop(key, None)
+                registry.pop(key, None)
             else:
-                _REFRESH_LOCKS[key] = (lock, references - 1)
+                registry[key] = (lock, references - 1)
+
+
+@asynccontextmanager
+async def _project_refresh_lock(project_id: uuid.UUID):
+    """Serialise refreshes (generation + save) of one Project.  Held for the whole LLM call."""
+
+    async with _keyed_project_lock(_REFRESH_LOCKS, project_id):
+        yield
+
+
+@asynccontextmanager
+async def _project_enqueue_lock(project_id: uuid.UUID):
+    """Serialise enqueue requests of one Project.  Short: never held across a generation."""
+
+    async with _keyed_project_lock(_ENQUEUE_LOCKS, project_id):
+        yield
 
 
 def _active_memory_statement(project_id: uuid.UUID):
@@ -504,128 +544,128 @@ async def _ensure_overview(
     return overview
 
 
-def _memory_prompt_record(memory: Mapping[str, Any] | Any) -> dict[str, Any]:
-    memory_id = str(_value(memory, "id") or "")
-    return {
-        "id": memory_id,
-        "type": str(_value(memory, "memory_type") or ""),
-        "title": str(_value(memory, "title") or ""),
-        "content": str(_value(memory, "content") or ""),
-        "importance": int(_value(memory, "importance") or 0),
-        "confidence": float(_value(memory, "confidence") or 0.0),
-        "is_pinned": bool(_value(memory, "is_pinned") or False),
-    }
-
-
-def _ordered_generation_memories(
-    memories: Iterable[Mapping[str, Any] | Any],
-) -> list[dict[str, Any]]:
-    source = list(memories)
-    by_id = {
-        str(_value(memory, "id") or ""): memory
-        for memory in source
-    }
-    snapshot = build_project_memory_snapshot(source)
-    result: list[dict[str, Any]] = []
-    for row in snapshot:
-        memory = by_id.get(str(row["id"]))
-        if memory is None:
-            continue
-        result.append(_memory_prompt_record(memory))
-    return result
-
-
 def _generation_prompt(
     *,
     project_id: uuid.UUID,
     active_memories: Iterable[Mapping[str, Any] | Any],
-) -> str:
-    memories = _ordered_generation_memories(active_memories)
-    input_json = json.dumps(
-        memories,
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
+) -> tuple[str, list[Any]]:
+    """Interleave recent changes and high-priority context, keeping whole memories."""
+    active = [
+        row for row in active_memories
+        if _value(row, "status") == "active" and _value(row, "scope_type") == "project"
+    ]
+    recent = sorted(active, key=lambda row: (
+        str(_value(row, "updated_at") or ""), str(_value(row, "id"))
+    ), reverse=True)
+    important = sorted(recent, key=lambda row: (
+        bool(_value(row, "is_pinned")), int(_value(row, "importance") or 0),
+        float(_value(row, "confidence") or 0),
+    ), reverse=True)
+    prompt = (
+        f"プロジェクト {project_id} の概要を作ります。関連する記憶の番号をまとめ、見出しごとに1行書いてください。\n"
+        "見出し: タイトル | 1,2 | bullets\n"
+        "表示は highlight / bullets / cards / timeline。人物・システムの関係もあれば次の形で書きます。\n"
+        "登場: A | 名前 | 1,2 | member\n"
+        "関係: A | B | 関係の説明 | 2\n"
+        "記憶:\n"
     )
+    selected = []
+    seen = set()
+    for pair in zip(recent, important):
+        for row in pair:
+            key = _value(row, "id")
+            if key in seen:
+                continue
+            seen.add(key)
+            body = " ".join(f"{_value(row, 'title') or ''} {_value(row, 'content') or ''}".split())
+            line = f"[{len(selected) + 1}] {body}\n"
+            if body and len(prompt) + len(line) <= 12_000:
+                selected.append(row)
+                prompt += line
+                if len(selected) == MAX_SECTION_MEMORY_IDS:
+                    return prompt, selected
+    return prompt, selected
 
-    return (
-        "You generate the declarative Project Overview layout for AoiTalk.\n"
-        "Return exactly one JSON object and no prose, markdown, code fence, "
-        "tool call, CSS, HTML, Mermaid, script, color, or executable content.\n\n"
-        "The JSON schema is closed and has schema_version=1.\n"
-        "Top-level shape:\n"
-        '{"schema_version":1,"sections":[],"graph":{"nodes":[],"edges":[]}}\n\n'
-        "sections: at most 8 objects. Each object must contain:\n"
-        "- optional id: stable opaque string used only as a declarative identity\n"
-        '- kind: one of "highlight", "bullets", "cards", "timeline"\n'
-        "- title: short plain text\n"
-        '- emphasis: one of "normal", "primary", "warning", "critical"\n'
-        "- columns: 1 or 2\n"
-        '- density: one of "compact", "normal"\n'
-        "- memory_ids: array containing only active Project Memory UUIDs "
-        "from the supplied input\n\n"
-        "graph may contain optional title: short plain text. "
-        "Do not put presentation instructions in it.\n\n"
-        "graph.nodes: at most 24 objects. Each node must contain:\n"
-        "- id: a stable opaque string. It is NOT required to be a UUID. "
-        "Keep graph IDs opaque; do not reinterpret or normalize them as UUIDs.\n"
-        '- kind: one of "lead", "member", "stakeholder", "system", "other"\n'
-        "- label: short plain text\n"
-        "- subtitle: optional short plain text\n"
-        "- memory_ids: one or more supplied active Project Memory UUIDs\n\n"
-        "graph.edges: at most 48 objects. Each edge must contain:\n"
-        "- optional id: stable opaque string\n"
-        "- source and target: opaque node IDs that exist in graph.nodes\n"
-        "- label: optional short plain text\n"
-        "- memory_ids: one or more supplied active Project Memory UUIDs\n"
-        "Every edge must have referenced-memory evidence shared by both "
-        "endpoint nodes.\n\n"
-        "Do not invent facts. Every displayed section, graph node, and graph "
-        "relationship must be grounded in the supplied Project Memory. "
-        "Omit unsupported structure rather than guessing.\n\n"
-        f"Project identity: {project_id}\n"
-        "Active Project Memory JSON:\n"
-        f"{input_json}"
+
+def _overview_rows(text: str) -> list[tuple[str, str]]:
+    # Some answers expand the heading with one bullet per memory. The UI
+    # renders the original memories, so keep their references, not the prose.
+    fields = {"見出し": "sections", "登場": "nodes", "関係": "edges", "補足": "detail"}
+    text = re.sub(
+        r"(?m)^[ \t]*[-・*•] [^|｜\n]*[（(]([\d,，、 \t]+)[）)][ \t]*$",
+        r"補足: \1", text,
     )
+    rows: list[tuple[str, str]] = []
+    for group, value in read_records(text, fields, job="project_overview", unlabelled_columns="sections"):
+        if group != "detail":
+            rows.append((group, value))
+        elif rows and rows[-1][0] == "sections":
+            title, numbers, kind = split_columns(rows[-1][1], 3)
+            rows[-1] = ("sections", f"{title} | {numbers},{value} | {kind}")
+    return rows
 
 
-def _strip_single_json_fence(text: str) -> str:
-    clean = str(text or "").strip()
-    if not clean.startswith("```"):
-        return clean
-    lines = clean.splitlines()
-    if len(lines) < 3 or not lines[-1].strip().startswith("```"):
-        return clean
-    opening = lines[0].strip().casefold()
-    if opening not in {"```", "```json"}:
-        return clean
-    return "\n".join(lines[1:-1]).strip()
+def _endpoint(name: str, nodes: list[dict[str, Any]]) -> str | None:
+    if any(node["id"] == name for node in nodes):
+        return name
+    key = normalize("NFKC", name).casefold()
+    matches = {node["id"] for node in nodes for field in ("id", "label")
+               if normalize("NFKC", node[field]).casefold() == key}
+    return matches.pop() if len(matches) == 1 else None
 
 
-def _parse_generated_json(text: str) -> dict[str, Any]:
-    clean = _strip_single_json_fence(text)
-    if not clean:
-        raise ProjectOverviewGenerationError(
-            _SAFE_JSON_ERROR,
-            stage="response_parse",
-            diagnostic_code="empty_response",
-        )
-    try:
-        payload = json.loads(clean)
-    except (json.JSONDecodeError, TypeError, ValueError) as exc:
-        raise ProjectOverviewGenerationError(
-            _SAFE_JSON_ERROR,
-            stage="response_parse",
-            diagnostic_code="invalid_json",
-            exception_type=type(exc).__name__,
-        ) from exc
-    if not isinstance(payload, dict):
-        raise ProjectOverviewGenerationError(
-            _SAFE_JSON_ERROR,
-            stage="response_parse",
-            diagnostic_code="json_not_object",
-        )
-    return payload
+def _read_overview(text: str, selected: list[Any]) -> dict[str, Any]:
+    """Map short references back to visible IDs. Resolve edges after both nodes."""
+    job = "project_overview"
+    rows = _overview_rows(text)
+    layout = empty_project_overview_layout()
+    refs = {str(i): str(_value(row, "id")) for i, row in enumerate(selected, 1)}
+    dropped: Counter[str] = Counter()
+    ignored: Counter[str] = Counter()
+    for group, value in sorted(rows, key=lambda row: row[0] == "edges"):
+        if group == "sections":
+            title, numbers, kind = split_columns(value, 3)
+            kind = kind.casefold()
+            item = {"title": title, "kind": kind if kind in SECTION_KINDS else "bullets"}
+        elif group == "nodes":
+            node, label, numbers, kind = split_columns(value, 4)
+            kind = kind.casefold()
+            item = {"id": node, "label": label, "kind": kind if kind in GRAPH_NODE_KINDS else "other"}
+        else:
+            source, target, label, numbers = split_columns(value, 4)
+            nodes = layout["graph"]["nodes"]
+            source, target = _endpoint(source, nodes), _endpoint(target, nodes)
+            if not source or not target:
+                dropped["edges.unresolved_endpoint"] += 1
+                continue
+            item = {"source": source, "target": target, "label": label}
+        ids = []
+        for number in re.split(r"[,、;\s\[\]【】()]+", normalize("NFKC", numbers)):
+            if not number:
+                continue
+            ref = refs.get(str(int(number))) if re.fullmatch(r"\d{1,3}", number) else None
+            if not ref:
+                ignored[f"{group}.invalid_ref"] += 1
+            elif ref not in ids:
+                ids.append(ref)
+        if not ids:
+            dropped[f"{group}.no_valid_ref"] += 1
+            continue
+        item["memory_ids"] = ids
+        items = layout[group] if group == "sections" else layout["graph"][group]
+        items.append(item)
+        try:
+            layout = validate_project_overview_layout(layout, active_memories=selected)
+        except ProjectOverviewLayoutError as exc:
+            items.pop()
+            dropped[f"{group}.{exc.reason}"] += 1
+    log_dropped(job, dropped)
+    if ignored:
+        logger.info("model reply job=%s ignored_refs=%d %s", job, ignored.total(),
+                    " ".join(f"{key}={n}" for key, n in sorted(ignored.items())))
+    if not layout["sections"] and not layout["graph"]["nodes"]:
+        raise ProjectOverviewLayoutError("no grounded overview items")
+    return layout
 
 
 async def _generate_text(client: Any, prompt: str) -> str:
@@ -664,12 +704,82 @@ async def _generate_text(client: Any, prompt: str) -> str:
     )
 
 
+class _OverviewCallRecord:
+    """What one Overview generation can say about itself, for ONE log line (counts, ms and closed values only; no text of any kind).
+
+    Layer A (measured by this service, always available): how the generation ended, the prompt and response sizes, the number of active
+    memories, the time the generation call took.  Layer B (``call_*``: attempts, 429, header / body / incomplete ms, finish, usage, model) arrives
+    only from a request path that reports to the observer; ``call_observed=none`` says no such report arrived (an unsupported path), which is not the
+    same as zero attempts.
+    """
+
+    OUTCOMES = frozenset({
+        "completed", "provider_timeout", "provider_error", "layout_validation_failed", "cancelled",
+    })
+
+    def __init__(self, project_id: uuid.UUID, *, prompt_chars: int, active_memories: int, header_timing: bool, sdk_max_retries: Any) -> None:
+        self.project_id = project_id
+        self.prompt_chars = prompt_chars
+        self.active_memories = active_memories
+        self.header_timing = header_timing
+        self.sdk_max_retries = sdk_max_retries if isinstance(sdk_max_retries, int) and not isinstance(sdk_max_retries, bool) else None
+        self.outcome = "cancelled"  # replaced on every normal exit; an external cancellation leaves it
+        self.response_chars: int | None = None
+        self.generation_ms: int | None = None
+        self.facts: dict[str, Any] = {}
+        self.error_code: str | None = None
+        self.http_status: int | None = None
+        self.consecutive_failures = overview_failure_count.get()
+
+    def line(self) -> str:
+        outcome = self.outcome if self.outcome in self.OUTCOMES else "provider_error"
+        failure_count = self.consecutive_failures
+        if failure_count is not None:
+            failure_count = 0 if outcome == "completed" else failure_count + (outcome != "cancelled")
+        parts = [
+            f"project_id={str(self.project_id)[:8]}",
+            f"outcome={outcome}",
+            f"error_code={self.error_code or chr(45)}",
+            f"http_status={self.http_status if self.http_status is not None else chr(45)}",
+            f"consecutive_failures={failure_count if failure_count is not None else chr(45)}",
+            f"generation_ms={self.generation_ms if self.generation_ms is not None else '-'}",
+            f"prompt_chars={self.prompt_chars}",
+            f"response_chars={self.response_chars if self.response_chars is not None else '-'}",
+            f"active_memories={self.active_memories}",
+            f"call_observed={'yes' if 'call_attempts' in self.facts else 'none'}",
+            f"header_timing={'yes' if self.header_timing else 'no'}",
+            f"sdk_max_retries={self.sdk_max_retries if self.sdk_max_retries is not None else '-'}",
+        ]
+        call_part = format_call_facts(self.facts)
+        if call_part:
+            parts.append(call_part)
+        return "Project Overview call facts: " + " ".join(parts)
+
+    def emit(self) -> None:
+        try:
+            logger.info(self.line())
+        except Exception:  # a record must never change what the generation did
+            logger.debug("Project Overview call facts could not be written", exc_info=True)
+
+
+async def _observed_generate_text(client: Any, prompt: str, record: _OverviewCallRecord, known_models: Any) -> str:
+    """``_generate_text`` with its model-call facts delivered to ``record`` however it ends (result, error, cancellation at the limit)."""
+
+    started = time.monotonic()
+    try:
+        with call_facts_sink(record.facts.update):
+            with observe_call(known_models):
+                return await _generate_text(client, prompt)
+    finally:
+        record.generation_ms = max(0, int((time.monotonic() - started) * 1000))
+
+
 async def generate_project_overview(
     config: Any,
     *,
     project_id: str | uuid.UUID,
     active_memories: Iterable[Mapping[str, Any] | Any],
-    timeout_seconds: float = PROJECT_OVERVIEW_GENERATION_TIMEOUT_SECONDS,
+    timeout_seconds: float = MODEL_ATTEMPT_SECONDS,
 ) -> dict[str, Any]:
     """Generate and validate schema-v1 layout from active Project Memory."""
 
@@ -700,6 +810,7 @@ async def generate_project_overview(
     )
 
     client = None
+    record: _OverviewCallRecord | None = None
     try:
         try:
             client = create_project_overview_llm_client(config)
@@ -776,16 +887,31 @@ async def generate_project_overview(
                 route_diagnostic.get("proxy_origin") or "<none>",
             )
 
-        prompt = _generation_prompt(
+        prompt, selected = _generation_prompt(
             project_id=project_uuid,
             active_memories=memories,
         )
+        record = _OverviewCallRecord(
+            project_uuid,
+            prompt_chars=len(prompt),
+            active_memories=len(memories),
+            header_timing=install_header_timing(client),
+            sdk_max_retries=getattr(getattr(client, "_openai_client", None), "max_retries", None),
+        )
         try:
             raw = await asyncio.wait_for(
-                _generate_text(client, prompt),
+                _observed_generate_text(
+                    client,
+                    prompt,
+                    record,
+                    known_model_ids(config, extra=(route_diagnostic.get("model"),)),
+                ),
                 timeout=max(0.1, float(timeout_seconds)),
             )
+            record.response_chars = len(raw)
         except asyncio.TimeoutError as exc:
+            record.outcome = "provider_timeout"
+            record.error_code = _SAFE_TIMEOUT_ERROR
             raise ProjectOverviewGenerationError(
                 _SAFE_TIMEOUT_ERROR,
                 stage="provider_generation",
@@ -794,6 +920,9 @@ async def generate_project_overview(
                 exception_type=type(exc).__name__,
             ) from exc
         except ProjectOverviewGenerationError as exc:
+            record.outcome = "provider_error"
+            record.error_code = exc.safe_error
+            record.http_status = exc.http_status
             if not exc.route:
                 exc.route = _safe_route_fields(route_diagnostic)
             if not exc.exception_type:
@@ -810,14 +939,23 @@ async def generate_project_overview(
             )
             raise
         except Exception as exc:
+            record.outcome = "provider_error"
             http_status = _safe_http_status(exc)
+            safe_error = (_SAFE_RATE_LIMITED if http_status == 429 else
+                          _SAFE_QUOTA_EXHAUSTED if http_status == 402 else
+                          _SAFE_TIMEOUT_ERROR if "timeout" in type(exc).__name__.casefold() else
+                          _SAFE_PROVIDER_ERROR)
+            record.error_code = safe_error
+            record.http_status = http_status
+            if safe_error == _SAFE_TIMEOUT_ERROR:
+                record.outcome = "provider_timeout"
             diagnostic_code = (
                 f"provider_http_{http_status}"
                 if http_status is not None
                 else "provider_request_failed"
             )
             raise ProjectOverviewGenerationError(
-                _SAFE_PROVIDER_ERROR,
+                safe_error,
                 stage="provider_generation",
                 diagnostic_code=diagnostic_code,
                 route=route_diagnostic,
@@ -825,13 +963,13 @@ async def generate_project_overview(
                 http_status=http_status,
             ) from exc
 
-        payload = _parse_generated_json(raw)
         try:
-            return validate_project_overview_layout(
-                payload,
-                active_memories=memories,
-            )
+            layout = _read_overview(raw, selected)
+            record.outcome = "completed"
+            return layout
         except ProjectOverviewLayoutError as exc:
+            record.outcome = "layout_validation_failed"
+            record.error_code = _SAFE_VALIDATION_ERROR
             raise ProjectOverviewGenerationError(
                 _SAFE_VALIDATION_ERROR,
                 stage="layout_validation",
@@ -840,6 +978,8 @@ async def generate_project_overview(
                 exception_type=type(exc).__name__,
             ) from exc
     finally:
+        if record is not None:
+            record.emit()
         if client is not None:
             try:
                 await cleanup_project_automation_llm_client(client)
@@ -855,19 +995,73 @@ async def build_project_overview(
     *,
     project_id: str | uuid.UUID,
     active_memories: Iterable[Mapping[str, Any] | Any],
-    timeout_seconds: float = PROJECT_OVERVIEW_GENERATION_TIMEOUT_SECONDS,
+    timeout_seconds: float = MODEL_ATTEMPT_SECONDS,
 ) -> dict[str, Any]:
     """Build a validated Overview layout without persisting it."""
 
     memories = list(active_memories)
     if not memories:
         return empty_project_overview_layout()
-    return await generate_project_overview(
-        config,
-        project_id=project_id,
-        active_memories=memories,
-        timeout_seconds=timeout_seconds,
-    )
+    # Diagnostics can redact a model ID, and inherited routes may use a
+    # different model. Skip the actual first target throughout this sweep.
+    try:
+        route = resolve_project_automation_route(config)
+        first = (route.provider, effective_automation_model(route))
+    except ProjectAutomationRouteError:
+        first = ("", "")  # generate_project_overview reports the route failure.
+    if resting(first):
+        layout = await _build_with_free_models(project_id, memories, first)
+        if layout is None:
+            raise NoModelAnswered([], retryable=True)
+        return layout
+    try:
+        layout = await generate_project_overview(
+            config,
+            project_id=project_id,
+            active_memories=memories,
+            timeout_seconds=timeout_seconds,
+        )
+        answered(first)
+        return layout
+    except ProjectOverviewGenerationError as exc:
+        if exc.stage == "config_snapshot":
+            raise
+        if first[0]:
+            rest(first)
+        layout = await _build_with_free_models(project_id, memories, first)
+        if layout is None:
+            if exc.http_status in {402, 429}:
+                raise NoModelAnswered([], retryable=True) from exc
+            raise
+        return layout
+
+
+async def _build_with_free_models(
+    project_id: str | uuid.UUID,
+    memories: list[Any],
+    first: tuple[str, str],
+) -> dict[str, Any] | None:
+    """設定のモデルが答えられないとき、次の無料モデルで同じ概要を作る。"""
+
+    prompt, selected = _generation_prompt(project_id=_uuid(project_id), active_memories=memories)
+    result = None
+
+    def check(text: str) -> None:
+        nonlocal result
+        result = _read_overview(text, selected)
+
+    try:
+        await ask_free_models(
+            prompt, project_id=project_id, check=check, failed={first: ""},
+        )
+        return result
+    except NoModelAnswered as error:
+        logger.warning("Project Overview に答えられる無料モデルがありません: %s", error)
+        if error.retryable:
+            raise
+    except Exception as error:  # noqa: BLE001 - the selected model's failure is reported instead
+        logger.warning("Project Overview の無料モデルでの生成に失敗しました: %s", type(error).__name__)
+    return None
 
 
 async def enqueue_project_overview_refresh(
@@ -890,7 +1084,9 @@ async def enqueue_project_overview_refresh(
         actor = _clean_actor(requested_by)
         clean_reason = _clean_reason(reason)
 
-        async with _project_refresh_lock(project_uuid):
+        # NOT the refresh lock: a memory write that commits while a generation is running must be able
+        # to queue its follow-up request immediately (see the docstring above).
+        async with _project_enqueue_lock(project_uuid):
             session = await _open_session(session_factory)
             async with session:
                 try:
@@ -910,7 +1106,7 @@ async def enqueue_project_overview_refresh(
                         .with_for_update()
                     )
                     if pending is not None:
-                        if clean_reason and not pending.reason:
+                        if clean_reason == "manual_refresh" or (clean_reason and not pending.reason):
                             pending.reason = clean_reason
                             pending.updated_at = datetime.utcnow()
                             await session.commit()
@@ -980,9 +1176,9 @@ async def _mark_building(
             raise
 
 
-async def _mark_failed(
+async def _mark_incomplete(
     project_id: uuid.UUID,
-    safe_error: str,
+    safe_error: str | None,
     *,
     session_factory: SessionFactory | None,
     diagnostics: Mapping[str, Any] | None = None,
@@ -994,15 +1190,13 @@ async def _mark_failed(
             overview = await _ensure_overview(
                 session,
                 project_id,
-                status="failed",
+                status="failed" if safe_error else "pending",
             )
 
             # Last-known-good fields are deliberately untouched:
             # layout_json, source_digest, generated_at and generation_version.
-            overview.status = "failed"
-            overview.error_message = str(
-                safe_error or _SAFE_PROVIDER_ERROR
-            )[:500]
+            overview.status = "failed" if safe_error else "pending"
+            overview.error_message = safe_error[:500] if safe_error else None
             overview.updated_at = datetime.utcnow()
 
             await session.commit()
@@ -1097,7 +1291,6 @@ async def _save_if_digest_unchanged(
 
 _FAILURE_STAGE_BY_ERROR: dict[str, str] = {
     _SAFE_TIMEOUT_ERROR: "provider_generation",
-    _SAFE_JSON_ERROR: "response_parse",
     _SAFE_VALIDATION_ERROR: "layout_validation",
     _SAFE_PROVIDER_ERROR: "provider_generation",
     _SAFE_CONFIG_UNAVAILABLE: "config_snapshot",
@@ -1109,8 +1302,6 @@ def _overview_error_action(error_code: str | None) -> str | None:
     if not code:
         return None
     if code == _SAFE_TIMEOUT_ERROR:
-        return "retry_refresh"
-    if code == _SAFE_JSON_ERROR:
         return "retry_refresh"
     if code == _SAFE_VALIDATION_ERROR:
         return "retry_refresh"
@@ -1237,7 +1428,7 @@ async def refresh_project_overview(
     config: Any,
     *,
     reason: str = "project_memory_changed",
-    timeout_seconds: float = PROJECT_OVERVIEW_GENERATION_TIMEOUT_SECONDS,
+    timeout_seconds: float = MODEL_ATTEMPT_SECONDS,
     session_factory: SessionFactory | None = None,
 ) -> dict[str, Any]:
     """Refresh Project Overview while preserving last-known-good state.
@@ -1267,6 +1458,17 @@ async def refresh_project_overview(
                     active_memories=memories,
                     timeout_seconds=timeout_seconds,
                 )
+        except NoModelAnswered:
+            # The worker coalesces pending requests and spaces automatic starts
+            # ten minutes apart, including retries of a manual refresh.
+            queued = await enqueue_project_overview_refresh(
+                project_uuid, actor, "models_resting", session_factory=session_factory,
+            )
+            result = await _mark_incomplete(
+                project_uuid, None if queued else _SAFE_PROVIDER_ERROR, session_factory=session_factory,
+            )
+            _clear_overview_diagnostics(project_uuid)
+            return {**result, "memory_count": len(memories), "requeued": queued is not None}
         except ProjectOverviewGenerationError as exc:
             diagnostics = _failure_diagnostic_payload(
                 project_id=project_uuid,
@@ -1278,7 +1480,7 @@ async def refresh_project_overview(
                 http_status=exc.http_status,
             )
             _remember_overview_diagnostics(project_uuid, diagnostics)
-            result = await _mark_failed(
+            result = await _mark_incomplete(
                 project_uuid,
                 exc.safe_error,
                 session_factory=session_factory,
@@ -1296,7 +1498,7 @@ async def refresh_project_overview(
                 exception_type="TimeoutError",
             )
             _remember_overview_diagnostics(project_uuid, diagnostics)
-            result = await _mark_failed(
+            result = await _mark_incomplete(
                 project_uuid,
                 _SAFE_TIMEOUT_ERROR,
                 session_factory=session_factory,
@@ -1320,7 +1522,7 @@ async def refresh_project_overview(
                 exception_type=type(exc).__name__,
             )
             _remember_overview_diagnostics(project_uuid, diagnostics)
-            result = await _mark_failed(
+            result = await _mark_incomplete(
                 project_uuid,
                 _SAFE_PROVIDER_ERROR,
                 session_factory=session_factory,
@@ -1348,7 +1550,7 @@ async def refresh_project_overview(
                 http_status=exc.http_status,
             )
             _remember_overview_diagnostics(project_uuid, diagnostics)
-            result = await _mark_failed(
+            result = await _mark_incomplete(
                 project_uuid,
                 exc.safe_error,
                 session_factory=session_factory,
@@ -1372,7 +1574,7 @@ async def refresh_project_overview(
                 exception_type=type(exc).__name__,
             )
             _remember_overview_diagnostics(project_uuid, diagnostics)
-            result = await _mark_failed(
+            result = await _mark_incomplete(
                 project_uuid,
                 _SAFE_PROVIDER_ERROR,
                 session_factory=session_factory,
@@ -1401,7 +1603,6 @@ async def refresh_project_overview(
 
 
 __all__ = [
-    "PROJECT_OVERVIEW_GENERATION_TIMEOUT_SECONDS",
     "ProjectOverviewGenerationError",
     "ProjectOverviewNotFound",
     "ProjectOverviewServiceError",

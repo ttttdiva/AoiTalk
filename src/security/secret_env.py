@@ -15,11 +15,12 @@ import stat as stat_module
 from pathlib import Path
 from typing import Any, Mapping, MutableMapping
 
+from src.runtime_paths import SOURCE_ROOT
 
 _MAX_SECRET_FILE_BYTES = 8 * 1024
 _ENV_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
 _FILE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
-_SCHEMA_PATH = Path(__file__).resolve().parents[2] / "deploy" / "enterprise" / "secret-schema.json"
+_SCHEMA_PATH = SOURCE_ROOT / "deploy" / "enterprise" / "secret-schema.json"
 
 # Kept only for installed/non-source launchers where deployment assets are not
 # packaged.  The repository and Enterprise image always use the JSON contract.
@@ -35,6 +36,9 @@ _FALLBACK_SECRET_ENV_NAMES: tuple[str, ...] = (
     "AOITALK_BOOTSTRAP_ADMIN_PASSWORD",
     "AOITALK_FIELD_CRYPTO_KEY_B64",
     "OPENAI_API_KEY",
+    # edition:personal begin personal-ai
+    "GPT_DOTS_SLACK_USER_TOKEN",
+    # edition:personal end personal-ai
     "OPENAI_ADMIN_KEY",
     "OPENROUTER_API_KEY",
     "MOONSHOT_API_KEY",
@@ -42,21 +46,31 @@ _FALLBACK_SECRET_ENV_NAMES: tuple[str, ...] = (
     "GOOGLE_API_KEY",
     "XAI_API_KEY",
     "ANTHROPIC_API_KEY",
+    # edition:personal begin voice
     "NIJIVOICE_API_KEY",
+    # edition:personal end voice
     "OPENWEATHER_API_KEY",
     "WEBEX_CLIENT_SECRET",
     "WEBEX_STATE_SECRET",
     "DEEPSEEK_API_KEY",
     "DEEPINFRA_TOKEN",
+    # edition:personal begin free-team
+    "HIAPI_API_KEY",
+    # edition:personal end free-team
+    # edition:personal begin voice
     "DISCORD_BOT_TOKEN",
+    # edition:personal end voice
     "OLLAMA_API_KEY",
     "OPENAI_COMPATIBLE_LOCAL_API_KEY",
     "SGLANG_API_KEY",
     "HF_TOKEN",
     "HUGGING_FACE_HUB_TOKEN",
+    # edition:personal begin free-team
     "GEMINI_FREE_API_KEY",
     "OPENROUTER_FREE_TEAM_API_KEY",
     "GEMINI_PROMO_API_KEY",
+    "GEMINI_PAID_API_KEY",
+    # edition:personal end free-team
 )
 
 
@@ -123,6 +137,27 @@ def _load_schema() -> dict[str, Any]:
 SECRET_SCHEMA: dict[str, Any] = _load_schema()
 SECRET_SCHEMA_PATH = _SCHEMA_PATH
 SECRET_SPECS: tuple[dict[str, Any], ...] = tuple(SECRET_SCHEMA["secrets"])
+
+
+def _extra_specs(*names: str) -> tuple[dict[str, Any], ...]:
+    return tuple(
+        {"env": name, "file": name.lower(), "required": False, "kind": "integration", "services": ["aoitalk"]}
+        for name in names
+        if all(spec["env"] != name for spec in SECRET_SPECS)
+    )
+
+
+# Secrets used only outside the Enterprise deployment contract.
+# edition:personal begin personal-ai
+SECRET_SPECS += _extra_specs("GPT_DOTS_SLACK_USER_TOKEN")
+# edition:personal end personal-ai
+# edition:personal begin voice
+SECRET_SPECS += _extra_specs("NIJIVOICE_API_KEY", "DISCORD_BOT_TOKEN")
+# edition:personal end voice
+# edition:personal begin free-team
+SECRET_SPECS += _extra_specs(
+    "GEMINI_FREE_API_KEY", "OPENROUTER_FREE_TEAM_API_KEY", "GEMINI_PROMO_API_KEY", "GEMINI_PAID_API_KEY")
+# edition:personal end free-team
 SECRET_ENV_NAMES: tuple[str, ...] = tuple(spec["env"] for spec in SECRET_SPECS)
 SECRET_FILE_NAMES: tuple[str, ...] = tuple(spec["file"] for spec in SECRET_SPECS)
 PROVIDER_SECRET_NAMES: Mapping[str, tuple[str, ...]] = {

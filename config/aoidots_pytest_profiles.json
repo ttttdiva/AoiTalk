@@ -1,0 +1,58 @@
+[
+  {
+    "name": "Firecrawl Local・Scrapling",
+    "tests": [
+      "tests/test_web_acquisition_firecrawl_live.py",
+      "tests/test_web_acquisition_firecrawl.py",
+      "tests/test_web_acquisition_scrapling.py"
+    ],
+    "env": {
+      "AOITALK_LIVE_FIRECRAWL_LOCAL": "1",
+      "AOITALK_LIVE_FIRECRAWL": "0",
+      "AOITALK_REQUIRE_SCRAPLING": "1",
+      "AOITALK_FIRECRAWL_BINARY": {
+        "repository_file": "artifacts/firecrawl-local/aoitalk-0.1.1-windows-x64-offline-tls/firecrawl-local.exe",
+        "sha256": "e56944e56b3e259e2e6dd5fa10dae7573a57a17044f908703f5ca1fb0fd3f7f7"
+      },
+      "AOITALK_FIRECRAWL_EGRESS_TEST_BINARY": {
+        "repository_file": "artifacts/firecrawl-local/aoitalk-0.1.1-windows-x64-offline-tls/firecrawl-local.exe",
+        "sha256": "e56944e56b3e259e2e6dd5fa10dae7573a57a17044f908703f5ca1fb0fd3f7f7"
+      }
+    },
+    "platforms": [
+      "win32"
+    ]
+  },
+  {
+    "name": "公開ページ取得",
+    "tests": [
+      "tests/test_web_acquisition_live.py",
+      "tests/test_web_acquisition_firecrawl_live.py"
+    ],
+    "env": {
+      "AOITALK_LIVE_WEB": "1",
+      "AOITALK_LIVE_FIRECRAWL": "1",
+      "AOITALK_LIVE_FIRECRAWL_LOCAL": "0",
+      "AOITALK_MEASURE_PUBLIC_ACQUISITION": "1",
+      "AOITALK_FIRECRAWL_BINARY": {
+        "repository_file": "artifacts/firecrawl-local/aoitalk-0.1.1-windows-x64-offline-tls/firecrawl-local.exe",
+        "sha256": "e56944e56b3e259e2e6dd5fa10dae7573a57a17044f908703f5ca1fb0fd3f7f7"
+      }
+    },
+    "platforms": [
+      "win32"
+    ]
+  },
+  {
+    "name": "分離ブラウザーによる取得",
+    "tests": [
+      "tests/test_web_acquisition_boundary.py"
+    ],
+    "env": {
+      "AOITALK_LIVE_ACQUISITION_BROKER": "1"
+    },
+    "platforms": [
+      "win32"
+    ]
+  }
+]

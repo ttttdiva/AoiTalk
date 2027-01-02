@@ -18,6 +18,7 @@ from pathlib import Path
 from uuid import UUID
 
 from .app_git_service import AppGitError
+from .app_repository_git_settings import GIT_PATH_FLAGS
 from .app_storage import get_app_workspace_path, is_credential_app_path
 
 _OBJECT_ID = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
@@ -55,8 +56,9 @@ class _CommitReader:
     def run(self, *args: str) -> bytes:
         try:
             result = subprocess.run(
-                [str(self.git), "-c", "protocol.allow=never", *args], cwd=self.workspace, env=self.env,
+                [str(self.git), *GIT_PATH_FLAGS, "-c", "protocol.allow=never", *args], cwd=self.workspace, env=self.env,
                 capture_output=True, check=True, timeout=60,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             return result.stdout
         except (OSError, subprocess.SubprocessError) as exc:

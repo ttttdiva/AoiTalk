@@ -6,11 +6,12 @@ resolves the current DB row, Project/Space boundary and storage trust boundary.
 
 from __future__ import annotations
 
+from .project_docs_labels import PROJECT_HUB_TITLES
+
 from dataclasses import dataclass, field
 from pathlib import Path
 import os
 import stat
-import tempfile
 from typing import Any, AsyncIterator
 from types import SimpleNamespace
 from urllib.parse import quote
@@ -18,11 +19,14 @@ import uuid
 
 from sqlalchemy import select, and_, or_, literal, func
 
+from .. import feature_modules
 from ..memory.models import (
     ConversationMessage,
     ConversationSession,
     ConversationParticipant,
+    # edition:personal begin media
     GeneratedMedia,
+    # edition:personal end media
     TaskAttachment,
     Task,
     KnowledgeAttachment,
@@ -32,8 +36,6 @@ from ..memory.models import (
     Project,
     MeetingProcessingJob,
     User,
-    GenerationOutput,
-    MediaAssetRevision,
     ProjectMember,
     Space,
     DocsLibrary,
@@ -298,9 +300,11 @@ class SearchSourceResolver:
 
     async def _allowed_refs(self, unique, actor, *, require_local_original):
         specs = {
-            'generation_output': (GenerationOutput, GenerationOutput.owner_user_id, GenerationOutput.project_id),
+            **{kind: source.acl_columns() for kind, source in feature_modules.search_source_kinds().items()},
+            # edition:personal begin media
             'generated_media': (GeneratedMedia, GeneratedMedia.owner_user_id, GeneratedMedia.context_type,
                                 GeneratedMedia.context_id, GeneratedMedia.status),
+            # edition:personal end media
             'chat_attachment': (ConversationMessage, ConversationMessage.session_id, ConversationMessage.deleted_at,
                                 ConversationMessage.is_active_branch, ConversationMessage.message_metadata),
             'conversation_message': (ConversationMessage, ConversationMessage.session_id, ConversationMessage.deleted_at,
@@ -329,8 +333,10 @@ class SearchSourceResolver:
         rows = {kind: await self._acl_rows(spec[0], ids[kind], *spec[1:]) for kind, spec in specs.items()}
         messages = {**rows['chat_attachment'], **rows['conversation_message']}
         session_ids = {r.session_id for r in messages.values()}
+        # edition:personal begin media
         session_ids.update(ident for r in rows['generated_media'].values() if r.context_type == 'conversation'
                            for ident in [_acl_uuid(r.context_id)] if ident is not None)
+        # edition:personal end media
         conversations = await self._acl_rows(ConversationSession, session_ids, ConversationSession.user_id,
                                              ConversationSession.project_id, ConversationSession.deleted_at,
                                              ConversationSession.character_name)
@@ -366,12 +372,12 @@ class SearchSourceResolver:
             for row in result:
                 if row.docs_library_id == nodes[row.parent_id].docs_library_id:
                     children.setdefault(row.parent_id, set()).add(row.project_id)
-        revisions = {}
-        for batch in _acl_batches(ids['generation_output']):
-            result = await self.session.execute(select(MediaAssetRevision.generation_output_id, MediaAssetRevision.owner_user_id,
-                                                       MediaAssetRevision.project_id).where(MediaAssetRevision.generation_output_id.in_(batch)))
-            revisions.update((r.generation_output_id, SimpleNamespace(**r._mapping)) for r in result)
-        project_ids = {r.project_id for collection in [conversations, tasks, nodes, rows['generation_output'], revisions]
+        feature_sources = feature_modules.search_source_kinds()
+        feature_rows = {}
+        for kind, source in feature_sources.items():
+            feature_rows[kind] = await source.acl_related(self.session, _acl_batches(ids[kind]))
+        project_ids = {r.project_id for collection in [conversations, tasks, nodes,
+                       *[rows[kind] for kind in feature_sources], *feature_rows.values()]
                        for r in collection.values() if r.project_id is not None}
         project_ids.update(project for values in children.values() for project in values)
         project_ids.update(r.owner_id for r in rows['workspace_file'].values()
@@ -434,13 +440,13 @@ class SearchSourceResolver:
                     and hub and hub.docs_library_id == node.docs_library_id
                     and str(hub.system_key or '').strip() == 'project_information_root'
                     and hub.parent_id is None and hub.root_page_id in (None, hub.id)
-                    and hub.archived_at is None and str(hub.title or '').strip() == '案件情報'
+                    and hub.archived_at is None and str(hub.title or '').strip() in PROJECT_HUB_TITLES
                     and (node.id, node.docs_library_id) in tagged)
             if node.project_id is not None:
                 return projects[node.project_id].read
             if system == 'project_information_root':
                 if not (library.library_type == 'personal' and node.parent_id is None
-                        and node.root_page_id in (None, node.id) and str(node.title or '').strip() == '案件情報'):
+                        and node.root_page_id in (None, node.id) and str(node.title or '').strip() in PROJECT_HUB_TITLES):
                     return False
                 if any(projects.get(p) and projects[p].read for p in children.get(node.id, ())):
                     return True
@@ -452,11 +458,10 @@ class SearchSourceResolver:
             if r is None:
                 continue
             permitted = False
-            if kind == 'generation_output':
-                revision = revisions.get(identifier)
-                permitted = bool(revision and scoped(r.project_id)
-                    and operations_access(r.project_id, r.owner_user_id)
-                    and operations_access(revision.project_id, revision.owner_user_id))
+            if kind in feature_sources:
+                permitted = feature_sources[kind].permitted(
+                    r, feature_rows[kind].get(identifier), scoped, operations_access)
+            # edition:personal begin media
             elif kind == 'generated_media':
                 if r.status == 'succeeded':
                     if r.context_type == 'conversation':
@@ -466,6 +471,7 @@ class SearchSourceResolver:
                             and (str(r.owner_user_id) == str(actor.id) or str(session.user_id) == str(actor.id)))
                     else:
                         permitted = str(r.owner_user_id) == str(actor.id) and scoped(None)
+            # edition:personal end media
             elif kind in {'chat_attachment', 'conversation_message'}:
                 permitted = (r.deleted_at is None and r.is_active_branch is not False
                              and not is_privacy_masking_source(r.message_metadata) and conversation(r.session_id))
@@ -659,78 +665,13 @@ class SearchSourceResolver:
         path, text, segments = None, "", []
         resource = None
         meta: dict[str, Any] = {"source_id": ref.key, "source_kind": ref.kind}
-        if ref.kind == "generation_output":
-            from .media_asset_service import MediaAssetService
-            from .media_operations_service import MediaOperationsError
-
-            output = await self.session.get(
-                GenerationOutput, uuid.UUID(ref.id), populate_existing=True
-            )
-            if output is None:
-                raise SourceUnavailable()
-            await self._project(output.project_id)
-            service = MediaAssetService(workspace_root=self.workspace_root)
-            actor = await self._actor()
-            try:
-                await service._assert_entity_access(
-                    self.session, actor, output, permission="read"
-                )
-                revision = (
-                    await self.session.execute(
-                        select(MediaAssetRevision)
-                        .where(MediaAssetRevision.generation_output_id == output.id)
-                        .execution_options(populate_existing=True)
-                    )
-                ).scalar_one_or_none()
-                if revision is None:
-                    raise SourceUnavailable(
-                        reason="generation_output_not_registered_as_managed_asset"
-                    )
-                if open_file:
-                    # Copy through the descriptor-pinned reader. Reopening its
-                    # original pathname would lose replacement protection.
-                    scratch = Path(__file__).resolve().parents[2] / ".local"
-                    scratch.mkdir(parents=True, exist_ok=True)
-                    resource = tempfile.TemporaryDirectory(
-                        prefix="eg2-source-", dir=scratch
-                    )
-                    target = Path(resource.name) / "payload"
-                    try:
-                        materialized = await service.materialize_for_provider(
-                            self.session,
-                            output.id,
-                            owner_user_id=revision.owner_user_id,
-                            project_id=revision.project_id,
-                            expected_sha256=revision.sha256,
-                            target=target,
-                        )
-                        if materialized is None:
-                            raise SourceUnavailable(reason="managed_asset_unavailable")
-                        await service.get_asset(
-                            self.session, await self._actor(), output.id
-                        )
-                        await self._project(output.project_id)
-                        path = materialized.path
-                        verified = revision
-                    except BaseException:
-                        resource.cleanup()
-                        raise
-                else:
-                    await service.get_asset(self.session, actor, output.id)
-                    verified = revision
-            except MediaOperationsError as exc:
-                raise SourceUnavailable(reason="managed_asset_unavailable") from exc
-            title = f"Output {output.external_asset_id}"
-            text = (
-                f"generation_output_id: {output.id}\nasset_revision_id: {verified.id}"
-            )
-            meta.update(
-                project_id=str(output.project_id) if output.project_id else None,
-                asset_revision_id=str(verified.id),
-                mime_type=verified.mime_type,
-                original_url=f"/api/operations/media/assets/{output.id}/preview?expected_sha256={verified.sha256}",
-            )
+        feature_source = feature_modules.search_source_kinds().get(ref.kind)
+        if feature_source is not None:
+            title, text, path, resource = await feature_source.resolve(
+                self, ref, open_file=open_file, meta=meta)
         elif ref.kind == "generated_media":
+            found = False
+            # edition:personal begin media
             from .generated_media_service import (
                 user_can_access_media,
                 resolve_media_file,
@@ -766,6 +707,10 @@ class SearchSourceResolver:
             path = resolve_media_file(row, create_root=False) if open_file else None
             if open_file and path is None:
                 raise SourceUnavailable(reason="original_missing")
+            found = True
+            # edition:personal end media
+            if not found:
+                raise SourceUnavailable("Source unavailable")
         elif ref.kind in {"chat_attachment", "conversation_message"}:
             parts = ref.id.split(":")
             row = await self.session.get(
@@ -889,7 +834,7 @@ class SearchSourceResolver:
                 try:
                     path = ClipIngestStorage(
                         self.workspace_root, create_root=False
-                    ).resolve_attachment_path(row.file_path)
+                    ).resolve_attachment_path(row.file_path, mime_type=row.mime_type, node_id=row.node_id)
                 except ClipUploadError as exc:
                     raise SourceUnavailable(reason=exc.reason) from exc
         elif ref.kind == "knowledge_document":
@@ -1066,8 +1011,11 @@ class SearchSourceResolver:
     async def inventory(self, *, kinds=None) -> AsyncIterator[SourceRef]:
         """Bounded keyset enumeration; resolve each row before indexing/querying."""
         models = {
-            "generation_output": GenerationOutput,
+            **{kind: source.inventory_model()
+               for kind, source in feature_modules.search_source_kinds().items()},
+            # edition:personal begin media
             "generated_media": GeneratedMedia,
+            # edition:personal end media
             "task_attachment": TaskAttachment,
             "docs_attachment": KnowledgeAttachment,
             "knowledge_document": KnowledgeDocument,

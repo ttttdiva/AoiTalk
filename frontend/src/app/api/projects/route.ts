@@ -1,3 +1,4 @@
+import { visibleProjectMetadata, mergeOrdinaryProjectMetadata } from "@/lib/server/project-metadata";
 import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/db";
 import { projects, projectMembers } from "@/db/schema";
@@ -98,13 +99,6 @@ function toSnake(row: Record<string, unknown>): Record<string, unknown> {
   return out;
 }
 
-function parseProjectMetadata(value: unknown): Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return {};
-  }
-  return { ...(value as Record<string, unknown>) };
-}
-
 function normalizeAliases(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
   return [
@@ -123,9 +117,10 @@ function serializeProject(
   isParticipating?: boolean,
   membership?: { role: string | null; permissions: unknown } | null,
   canManageSettings?: boolean,
+  userId?: string,
 ): Record<string, unknown> {
   const result = toSnake(row);
-  const metadata = parseProjectMetadata(result.metadata);
+  const metadata = visibleProjectMetadata(result.metadata, row.ownerId, userId ?? String(row.ownerId));
   const aliases = normalizeAliases(metadata.aliases);
   const color = typeof metadata.color === "string" ? metadata.color : null;
   result.metadata = metadata;
@@ -230,6 +225,7 @@ export async function GET() {
         isParticipating,
         membership,
         canManageSettings,
+        user.id,
       );
     }))).filter(Boolean);
   return NextResponse.json({ projects: result, total: result.length });
@@ -282,7 +278,7 @@ export async function POST(request: NextRequest) {
   }
 
   const mergedMetadata = {
-    ...parseProjectMetadata(metadata),
+    ...mergeOrdinaryProjectMetadata({}, metadata),
     aliases: normalizeAliases(aliases),
     color: typeof color === "string" && color.trim() ? color.trim() : null,
   };

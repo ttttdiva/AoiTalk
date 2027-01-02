@@ -1,0 +1,81 @@
+.work, .content, .item, .form, .fields, .review {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  min-width: 0;
+}
+.work { min-height: 0; overflow-wrap: anywhere; }
+.work h3 { font-size: var(--text-heading); margin: 0; }
+.bar, .switches, .row, .entry, .check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.bar { justify-content: space-between; }
+.work > .bar { padding: 10px clamp(14px, 3vw, 42px); border-bottom: 1px solid var(--border); gap: 8px 20px; }
+.work > .bar h1 { font-size:var(--text-heading); }
+.work > .bar > .small { max-width:14rem; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.work > .bar .switches button:nth-child(8) { margin-inline-start: 8px; }
+.work > .bar .switches button:nth-child(n+8) { font-size: var(--text-support); }
+.work > .bar .switches { margin-right: auto; }
+.switches { gap: 3px; }
+.switches button[aria-pressed="true"] { background: var(--accent); color: var(--accent-foreground); }
+.content {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  gap: 16px;
+  padding: 18px clamp(14px, 3vw, 42px) 48px;
+  overflow: auto;
+  scrollbar-gutter: stable;
+}
+.content > * { flex-shrink: 0; max-width: 68rem; }
+.wide > * { max-width: none; }
+.content > button, .form { align-self: flex-start; }
+.small, .empty, .work summary, .work label { font-size: var(--text-support); }
+.small, .empty { color: var(--muted-foreground); }
+.empty { padding: 24px 0; }
+.work label:not(.check) { display: grid; gap: 4px; min-width: 0; }
+.work :is(input, textarea, select) { max-width: 100%; }
+.work textarea { resize: vertical; }
+.work pre { font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; padding: 10px; max-height: 16rem; overflow: auto; background: var(--muted); }
+.work summary { cursor: pointer; color: var(--primary); }
+.form, .fields, .review { gap: 12px; }
+.fields { margin: 0; padding: 0; border: 0; }
+.fields .row { align-items: flex-end; }
+.work details[open] .form { padding-block: 10px; }
+.item, .entry { gap: 10px; padding-block: 12px; border-top: 1px solid var(--border); }
+.entry > :first-child { flex: 1 1 16rem; }
+.entry > strong { font-variant-numeric: tabular-nums; }
+.item > .entry { border: none; padding: 0; }
+.entry .form, .row .form { align-self: center; }
+.columns { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr)); gap: 12px; }
+.form:has(.columns), .content > .form { width: 100%; }
+.badge { color: var(--accent-foreground); background: var(--accent); font-size: var(--text-label); border-radius: 5px; padding: 2px 6px; }
+.profile { display: grid; grid-template-columns: auto 1fr; gap: 8px 20px; }
+.profile dt { color: var(--muted-foreground); }
+.review { border-left: 3px solid var(--primary); background: var(--muted); padding: 12px 16px; gap: 5px; }
+.review p:empty { display: none; }
+.options { max-height: 18rem; overflow: auto; }
+.options .check { padding-block: 6px; }
+.section { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.section + .section { margin-top: 12px; }
+.section h2 { font-size: var(--text-heading); margin: 0; }
+.list { list-style: none; margin: 0; padding: 0; }
+.list > .item { gap: 8px; }
+.list p { margin: 0; }
+.decide { align-items: flex-end; }
+.decide > button { margin-bottom: 3px; }
+.outlined { border: 1px solid var(--input); font-size: var(--text-label); border-radius: 5px; padding: 1px 6px; }
+.facts { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 2px 16px; margin: 0; font-size: var(--text-support); }
+.facts dt { color: var(--muted-foreground); }
+.facts dd { margin: 0; }
+.warn { color: var(--destructive); font-size: var(--text-support); }
+.files > li { display: flex; align-items: center; gap: 8px; padding-block: 6px; border-top: 1px solid var(--border); }
+.files > li > span:first-child { flex: 1; min-width: 0; }
+@media (max-width: 760px) {
+  .work > .bar h1 { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
+  .work > .bar { padding: 8px 14px; gap: 8px; }
+  .fields .row > label:not(.check) { flex: 1 1 10rem; }
+}

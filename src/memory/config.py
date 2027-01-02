@@ -5,25 +5,15 @@ Configuration for memory management system
 from dataclasses import dataclass, field
 from typing import Optional
 import os
-from pathlib import Path
 import re
 
 from dotenv import load_dotenv
 
 from ..security.secret_env import load_secret_environment
-from src.runtime_release_contract import is_runtime_release_active
+from src.runtime_paths import HOME_ROOT
 
 
-_source_root = Path(__file__).resolve().parents[2]
-_runtime_config_root = (
-    os.environ.get("AOITALK_RUNTIME_CONFIG_ROOT", "").strip()
-    if is_runtime_release_active(_source_root)
-    else ""
-)
-_dotenv_root = Path(_runtime_config_root) if _runtime_config_root else _source_root
-if _runtime_config_root and not _dotenv_root.is_absolute():
-    raise ValueError("AOITALK_RUNTIME_CONFIG_ROOT must be absolute")
-load_dotenv(_dotenv_root / ".env")
+load_dotenv(HOME_ROOT / ".env")
 load_secret_environment()
 
 

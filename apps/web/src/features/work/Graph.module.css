@@ -1,0 +1,36 @@
+.graph {
+  width: calc(100vw - 32px);
+  height: calc(100dvh - 32px);
+  max-width: none;
+  max-height: none;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--background);
+  color: var(--foreground);
+}
+.graph[open] { display: flex; flex-direction: column; }
+.graph > header, .state {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 6px 12px;
+  font-size: var(--text-support);
+}
+.graph > header { border-bottom: var(--shell-divider); }
+.graph > header > a:first-child { font-weight: 650; text-decoration: none; }
+.graph > header > a:first-child:hover { text-decoration: underline; }
+.graph > header > a + a, .graph > header > span { color: var(--muted-foreground); }
+.graph > header > a + a { margin-inline-end: auto; }
+.graph > header > :is(select, strong) { max-width: min(40vw, 26rem); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.graph > [role=alert] { padding: 4px 12px; }
+.graph > iframe { width: 100%; flex: 1; min-height: 0; border: 0; }
+.state { flex: 1; justify-content: center; }
+.danger { color: var(--destructive); }
+@media (max-width: 640px) {
+  .graph { width: 100vw; height: 100dvh; border: 0; border-radius: 0; }
+  .graph > header { padding-inline: 8px; gap: 4px; }
+  .graph > header > button:last-child { margin-inline-start: auto; }
+}

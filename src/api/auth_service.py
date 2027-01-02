@@ -5,7 +5,7 @@ Authentication service with JWT token management
 import secrets
 import logging
 from datetime import datetime, timedelta
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, Literal
 from uuid import UUID
 
 import jwt
@@ -17,6 +17,7 @@ logger = logging.getLogger(__name__)
 
 class TokenPayload(BaseModel):
     """JWT token payload"""
+    type: Literal["access"]
     user_id: str
     username: str
     role: str
@@ -140,6 +141,7 @@ class AuthService:
                 raise jwt.InvalidTokenError("Only access tokens can be verified")
             
             return TokenPayload(
+                type=payload["type"],
                 user_id=payload["user_id"],
                 username=payload["username"],
                 role=payload["role"],
@@ -246,6 +248,7 @@ class AuthService:
                 ):
                     return None
                 payload = TokenPayload(
+                    type=raw_payload["type"],
                     user_id=raw_payload["user_id"],
                     username=raw_payload["username"],
                     role=raw_payload["role"],

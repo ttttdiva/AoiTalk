@@ -36,11 +36,18 @@ import {
 import {
   formatClipIngestBreadcrumb,
   isAllowedClipIngestTarget,
-} from "@/lib/clip-ingest-settings";
+} from "../../../../shared/clip-ingest-settings";
 import { formatBytes } from "@/lib/utils";
+import type { components } from "@/lib/api-types.gen";
 import { apiFetch } from "./docs-utils";
 
-export type DocsClipIngestResult = {
+type ClipIngestResultSchema = components["schemas"]["ClipIngestResultResponse"];
+type DocsIngestBodySchema = components["schemas"]["DocsIngestBody"];
+export type DocsIngestRetryBody = components["schemas"]["DocsIngestRetryBody"];
+
+export type DocsClipIngestResult = Partial<
+  Pick<ClipIngestResultSchema, "supertag" | "model_tier" | "decision_engine" | "preview_used">
+> & {
   target_id: string;
   target_label: string;
   action: "create" | "append" | "duplicate_skip";
@@ -72,8 +79,10 @@ export type DocsClipIngestSubmission = {
   targetNodeId?: string | null;
   upload_ids?: string[];
   skip_image_recognition?: boolean;
-  /** 今回の取り込みでURL/Webによる追加調査を許可する。省略時はtrue。 */
-  enable_external_research?: boolean;
+  detail_level?: DocsIngestBodySchema["detail_level"];
+  quality?: DocsIngestBodySchema["quality"];
+  /** 今回の取り込みでURL/Webによる追加調査を許可する。 */
+  enable_external_research?: DocsIngestBodySchema["enable_external_research"];
 };
 
 type DocsClipTargetOption = {
@@ -235,7 +244,9 @@ export function DocsClipIngestDialog({
 }) {
   const [source, setSource] = useState("");
   const [skipImageRecognition, setSkipImageRecognition] = useState(false);
-  const [enableExternalResearch, setEnableExternalResearch] = useState(true);
+  const [enableExternalResearch, setEnableExternalResearch] = useState(false);
+  const [detailed, setDetailed] = useState(false);
+  const [highQuality, setHighQuality] = useState(false);
   const [files, setFiles] = useState<PendingClipFile[]>([]);
   const [dragActive, setDragActive] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -303,7 +314,9 @@ export function DocsClipIngestDialog({
     setTargetLoading(false);
     setTargetError("");
     setSkipImageRecognition(false);
-    setEnableExternalResearch(true);
+    setEnableExternalResearch(false);
+    setDetailed(false);
+    setHighQuality(false);
     setError("");
     setDragActive(false);
     dragDepthRef.current = 0;
@@ -397,16 +410,13 @@ export function DocsClipIngestDialog({
   const handleSubmit = useCallback(async () => {
     const trimmedSource = source.trim();
     if (submitting || (!trimmedSource && files.length === 0)) return;
-    const submissionForSource = (): DocsClipIngestSubmission | string => {
-      if (enableExternalResearch) {
-        return target ? { source, target_node_id: target.id } : source;
-      }
-      return {
-        source,
-        enable_external_research: false,
-        ...(target ? { target_node_id: target.id } : {}),
-      };
-    };
+    const submissionForSource = (): DocsClipIngestSubmission => ({
+      source,
+      enable_external_research: enableExternalResearch,
+      detail_level: detailed ? "detailed" : "brief",
+      quality: highQuality ? "high" : "auto",
+      ...(target ? { target_node_id: target.id } : {}),
+    });
     // Keep the original text-only path synchronous for keyboard/button callers
     // and for consumers that immediately open the history panel. Uploads and
     // the image-recognition skip option takes the async staging path below.
@@ -433,7 +443,9 @@ export function DocsClipIngestDialog({
         source,
         upload_ids: uploadIds,
         skip_image_recognition: skipImageRecognition,
-        ...(enableExternalResearch ? {} : { enable_external_research: false }),
+        enable_external_research: enableExternalResearch,
+        detail_level: detailed ? "detailed" : "brief",
+        quality: highQuality ? "high" : "auto",
         ...(target ? { target_node_id: target.id } : {}),
       };
       // Preserve the long-standing text-only callback shape. Upload and image
@@ -449,7 +461,7 @@ export function DocsClipIngestDialog({
       setSubmitting(false);
       setError(submitError instanceof Error ? submitError.message : "ファイルのstagingに失敗しました");
     }
-  }, [close, enableExternalResearch, files, onSubmit, skipImageRecognition, source, submitting, target]);
+  }, [close, detailed, enableExternalResearch, files, highQuality, onSubmit, skipImageRecognition, source, submitting, target]);
 
   const hasInput = source.trim().length > 0 || files.length > 0;
 
@@ -643,6 +655,15 @@ export function DocsClipIngestDialog({
             </span>
           </label>
 
+          <label className="flex items-center gap-2 text-sm">
+            <Checkbox checked={detailed} onCheckedChange={(checked) => setDetailed(checked === true)} disabled={submitting} />
+            詳しく残す
+          </label>
+          <label className="flex items-center gap-2 text-sm">
+            <Checkbox checked={highQuality} onCheckedChange={(checked) => setHighQuality(checked === true)} disabled={submitting} />
+            高精度
+          </label>
+
           <label className="flex items-start gap-2 text-sm">
             <Checkbox
               checked={enableExternalResearch}
@@ -652,7 +673,7 @@ export function DocsClipIngestDialog({
             <span>
               追加調査を行う
               <span className="mt-0.5 block text-xs text-muted-foreground">
-                OFFにするとURL本文の取得やWeb検索による追加調査を行わず、入力した文章と添付内容だけを整理して保存します。
+                入力URLの取得に加えて、外部検索による追加調査を行います。
               </span>
             </span>
           </label>

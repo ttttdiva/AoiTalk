@@ -10,7 +10,7 @@ from __future__ import annotations
 from typing import Optional
 from uuid import UUID
 
-from fastapi import HTTPException
+from starlette.exceptions import HTTPException
 
 
 def parse_uuid_or_400(value: Optional[str], field_name: str) -> Optional[UUID]:

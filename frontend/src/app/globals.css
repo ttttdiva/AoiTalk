@@ -1,4 +1,5 @@
-@import "tailwindcss";
+@import "tailwindcss" source(none);
+@source "../";
 @import "tw-animate-css";
 @import "shadcn/tailwind.css";
 
@@ -220,60 +221,60 @@
 }
 
 .dark {
-  /* Stitch Professional dark surface system.  All existing semantic tokens
-     remain wired to shadcn primitives; only their visual values change. */
+  /* Readable neutral dark surfaces. Semantic tokens preserve existing component
+     contracts; text and control boundaries remain distinguishable. */
   color-scheme: dark;
-  --background: #131313;
-  --foreground: #e5e2e1;
-  --card: #201f1f;
-  --card-foreground: #e5e2e1;
-  --popover: #2a2a2a;
-  --popover-foreground: #e5e2e1;
+  --background: #25292f;
+  --foreground: #f0f2f5;
+  --card: #30353d;
+  --card-foreground: #f0f2f5;
+  --popover: #3a4049;
+  --popover-foreground: #f0f2f5;
   --primary: #44ddc1;
   --primary-foreground: #00382f;
-  --secondary: #242426;
-  --secondary-foreground: #e5e2e1;
-  --muted: #1c1b1b;
-  --muted-foreground: #9ba1a6;
-  --accent: #2a2a2a;
-  --accent-foreground: #e5e2e1;
+  --secondary: #373d46;
+  --secondary-foreground: #f0f2f5;
+  --muted: #363c45;
+  --muted-foreground: #c7cfd9;
+  --accent: #444c57;
+  --accent-foreground: #f0f2f5;
   --destructive: #ffb4ab;
-  --border: #333335;
-  --input: #333335;
+  --border: #56616e;
+  --input: #9aa8b8;
   --ring: #44ddc1;
   --chart-1: #44ddc1;
   --chart-2: #67d9c9;
   --chart-3: #bbc8d0;
   --chart-4: #9facb3;
   --chart-5: #ffb4ab;
-  --sidebar: #1a1a1b;
-  --sidebar-foreground: #e5e2e1;
+  --sidebar: #2b3038;
+  --sidebar-foreground: #f0f2f5;
   --sidebar-primary: #44ddc1;
   --sidebar-primary-foreground: #00382f;
-  --sidebar-accent: #2a2a2a;
-  --sidebar-accent-foreground: #e5e2e1;
-  --sidebar-border: #333335;
+  --sidebar-accent: #414953;
+  --sidebar-accent-foreground: #f0f2f5;
+  --sidebar-border: #505b68;
   --sidebar-ring: #44ddc1;
-  --surface: #131313;
-  --surface-dim: #131313;
-  --surface-bright: #393939;
-  --surface-container-lowest: #0e0e0e;
-  --surface-container-low: #1c1b1b;
-  --surface-container: #201f1f;
-  --surface-container-high: #2a2a2a;
-  --surface-container-highest: #353534;
-  --surface-charcoal: #1a1a1b;
-  --surface-slate: #242426;
-  --on-surface: #e5e2e1;
-  --on-surface-variant: #bbcac4;
-  --primary-container: #00bfa5;
-  --on-primary-container: #00473c;
-  --outline-variant: #3c4a46;
-  --border-subtle: #333335;
+  --surface: #30353d;
+  --surface-dim: #25292f;
+  --surface-bright: #4b5562;
+  --surface-container-lowest: #25292f;
+  --surface-container-low: #2b3038;
+  --surface-container: #353b44;
+  --surface-container-high: #414953;
+  --surface-container-highest: #4b5562;
+  --surface-charcoal: #2b3038;
+  --surface-slate: #373d46;
+  --on-surface: #f0f2f5;
+  --on-surface-variant: #c7cfd9;
+  --primary-container: #18554e;
+  --on-primary-container: #b6f5e7;
+  --outline-variant: #667383;
+  --border-subtle: #48525f;
   --runtime-active: #00bfa5;
-  --runtime-idle: #455a64;
-  --text-primary: #ffffff;
-  --text-secondary: #9ba1a6;
+  --runtime-idle: #a6b1bf;
+  --text-primary: #f5f7fa;
+  --text-secondary: #c7cfd9;
   --success: #86efac;
   --warning: #fde047;
   --info: #93c5fd;
@@ -283,17 +284,17 @@
   --mention-app: #fdba74;
   --mention-docs: #a5b4fc;
   --mention-chat: #67e8f9;
-  --surface-variant: #353534;
+  --surface-variant: #4b5562;
   --surface-tint: #44ddc1;
-  --outline: #85948f;
-  --secondary-container: #21a293;
-  --on-secondary-container: #00302b;
+  --outline: #a0adbc;
+  --secondary-container: #28544f;
+  --on-secondary-container: #c7f5eb;
   --tertiary: #bbc8d0;
-  --tertiary-container: #9facb3;
+  --tertiary-container: #44505c;
   --on-tertiary: #263238;
-  --on-tertiary-container: #344047;
-  --error-container: #93000a;
-  --on-error: #690005;
+  --on-tertiary-container: #e5eef6;
+  --error-container: #642d35;
+  --on-error: #562027;
   --on-error-container: #ffdad6;
   --inverse-surface: #e5e2e1;
   --inverse-on-surface: #313030;
@@ -353,6 +354,11 @@
 
   .ao-main-scroll {
     background: var(--card);
+  }
+
+  /* A direct dialog header must not overlap the optional close affordance. */
+  :where([data-slot="dialog-content"]:has(> [data-slot="dialog-close"])) > [data-slot="dialog-header"] {
+    padding-inline-end: 2rem;
   }
 
   .ao-topbar {
@@ -2452,7 +2458,7 @@ html:not(.dark) .ao-calendar-canvas .fc .event-cancelled {
 }
 
 /* ────────────────────────────────────────────────────────────────
-   Stitch Professional shared foundation
+   Shared workspace visual foundation
    Keep this layer at the end of the file so it is the single visual source
    for the shell even when legacy workspace adapters still carry Tailwind
    surface/width utilities.  Behaviour and slot ownership stay in the
@@ -2460,7 +2466,7 @@ html:not(.dark) .ao-calendar-canvas .fc .event-cancelled {
    and tonal layering.
    ──────────────────────────────────────────────────────────────── */
 .ao-shell-root {
-  --ao-global-rail-width: 4rem;
+  --ao-global-rail-width: 4.5rem;
   --ao-global-context-height: 3.5rem;
   --ao-workspace-nav-width: 15rem;
   --ao-context-rail-width: 18.75rem;
@@ -2489,18 +2495,31 @@ html:not(.dark) .ao-calendar-canvas .fc .event-cancelled {
 }
 
 .ao-global-rail-nav {
-  gap: 4px;
-  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 5px 4px;
 }
 
 .ao-global-rail-nav .ao-global-rail-button {
   width: 100%;
   min-width: 0;
-  min-height: 2.75rem;
+  min-height: 2.875rem;
+  flex: 0 0 auto;
+  flex-direction: column;
+  gap: 3px;
+  padding: 3px 1px;
   margin-inline: 0;
-  border-radius: 4px;
-  color: var(--muted-foreground);
-  font-size: 11px;
+  border-radius: 5px;
+  color: var(--sidebar-foreground);
+}
+
+.ao-global-rail-label {
+  max-width: 100%;
+  font-size: 10px;
+  line-height: 1.15;
+  text-align: center;
+  white-space: nowrap;
 }
 
 .ao-global-rail-nav .ao-global-rail-button:hover,
@@ -2509,23 +2528,50 @@ html:not(.dark) .ao-calendar-canvas .fc .event-cancelled {
   color: var(--foreground);
 }
 
-.ao-global-rail-nav .ao-global-rail-button.is-active {
-  background: var(--surface-container-high);
-  color: var(--primary);
+.ao-global-rail-nav .ao-global-rail-button[aria-current="page"] {
+  background: var(--primary-container);
+  color: var(--on-primary-container);
+  font-weight: 600;
 }
 
 .ao-global-rail-button.is-active::before {
-  left: 0;
-  top: 4px;
-  bottom: 4px;
-  width: 2px;
-  border-radius: 0;
+  content: none;
+}
+
+.ao-global-rail-button:focus-visible,
+.ao-global-rail-brand:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: -2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ao-global-rail-button,
+  .ao-global-rail-brand {
+    transition: none;
+  }
+}
+
+/* Preserve a visible current-page marker when Windows forces system colors. */
+@media (forced-colors: active) {
+  .ao-global-rail-nav .ao-global-rail-button[aria-current="page"] {
+    outline: 1px solid Highlight;
+    outline-offset: -2px;
+  }
+
+  .ao-global-rail-button:focus-visible,
+  .ao-global-rail-brand:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
 }
 
 .ao-global-rail-utility {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
   gap: 2px;
   border-color: var(--border);
-  padding: 8px;
+  padding: 6px 4px;
 }
 
 .ao-global-rail-utility .ao-global-rail-button {
@@ -2821,4 +2867,34 @@ html:not(.dark) .ao-calendar-canvas .fc .event-cancelled {
   .ao-chat-character-still {
     max-height: 70dvh;
   }
+}
+
+/* Agent Map */
+:root {
+  --map-canvas:#f3f6f9;--map-dot:#d0d9e2;--map-node:#ffffff;--map-node-border:#cbd5df;--map-sh1:#e7edf2;--map-sh2:#c6d0da;
+  --map-text:#172033;--map-muted:#5f6b7a;--map-lane:#eaf0f5;--map-sel:#2f7fb5;--map-sel-ring:#2f7fb533;--map-edge:#9aa8b5;--map-panel:#ffffff;
+  --t-ready-bg:#dcf3e7;--t-ready:#166534;--t-active-bg:#dcecf8;--t-active:#1d5f8f;--t-attn-bg:#fbefd9;--t-attn:#854d0e;
+  --t-fail-bg:#fbe1e1;--t-fail:#a12d2d;--t-neutral-bg:#eef1f4;--t-neutral:#5f6b7a;--t-reserve-bg:#ece6f8;--t-reserve:#5b3fa3;--dirty:#c27c0e;
+}
+.dark {
+  --map-canvas:#282e35;--map-dot:#414b57;--map-node:#373e47;--map-node-border:#8c9baa;--map-sh1:#2f363e;--map-sh2:#4b5662;
+  --map-text:#f0f2f5;--map-muted:#c0c8d2;--map-lane:#303740;--map-sel:#75b8e5;--map-sel-ring:#75b8e52e;--map-edge:#8795a3;--map-panel:#343b44;
+  --t-ready-bg:#19362d;--t-ready:#76c69c;--t-active-bg:#1c3541;--t-active:#8bc9ee;--t-attn-bg:#403323;--t-attn:#dec185;
+  --t-fail-bg:#43292c;--t-fail:#e3999d;--t-neutral-bg:#414953;--t-neutral:#c9d2dc;--t-reserve-bg:#2f2740;--t-reserve:#c3a8ee;--dirty:#e0a43a;
+}
+
+/* Calendar-only interaction and contrast; the task list is not affected. */
+.ao-calendar-canvas .fc .fc-button:focus-visible,
+.ao-calendar-navigation .ao-calendar-mini-day:focus-visible,
+.ao-calendar-navigation .ao-calendar-icon-button:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: -2px;
+}
+.ao-calendar-mini-day.is-outside {
+  color: var(--muted-foreground);
+  background: color-mix(in srgb, var(--background) 60%, transparent);
+}
+.ao-calendar-mini-day.is-outside.is-selected {
+  color: var(--primary-foreground);
+  background: var(--primary);
 }

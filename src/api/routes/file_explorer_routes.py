@@ -10,8 +10,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 from uuid import UUID
 
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
-from fastapi.responses import FileResponse, JSONResponse, Response
+from src.api.operations import Depends, Application, Query
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field, StrictStr, field_validator, model_validator
 from sqlalchemy.exc import IntegrityError
 from starlette.concurrency import run_in_threadpool
@@ -22,6 +24,10 @@ _MOVE_OVERWRITE_UNDO_LIMITATION = (
     "通常のUndo/Redoでは元に戻せません"
 )
 
+from ..file_parameters import register_file_parameters
+from .. import prepared_downloads
+from ..uploads import upload_source
+from ...services.upload_staging import workspace_upload_directory
 from ..router_helpers import (
     await_task_completion_before_cancellation,
     cookie_auth_dependency,
@@ -113,6 +119,9 @@ except ImportError:
 
 try:
     from ...tools.file_explorer.file_explorer_service import (
+        _sanitize_name,
+        _sanitize_relative_file_path,
+        is_managed_workspace_entry,
         finalize_move_item as explorer_finalize_move_item,
         inspect_move_item_collision as explorer_inspect_move_item_collision,
         rollback_move_item as explorer_rollback_move_item,
@@ -133,6 +142,20 @@ class _TemporaryFileResponse(FileResponse):
             # FileResponse closes its file before returning or propagating a send error,
             # so synchronous unlink is safe here on Windows as well.
             remove_temp_download(Path(self.path))
+
+
+def _prepared_download(user_id, download) -> JSONResponse:
+    return JSONResponse(
+        prepared_downloads.register(
+            user_id=user_id,
+            scope="explorer",
+            path=download.path,
+            filename=download.filename,
+            mime_type=download.mime_type,
+            temporary=download.temporary,
+        ),
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 def _download_response(download) -> FileResponse:
@@ -261,9 +284,25 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def register_file_explorer_routes(app: FastAPI, server: "WebChatServer") -> None:
+class SystemRootResponse(BaseModel):
+    """Host OS absolute path of one Files source root."""
+
+    root: str
+
+
+def register_file_explorer_routes(app: Application, server: "WebChatServer") -> None:
     """filer / explorer / bookmark / editor 系ルートを登録する"""
     require_auth = cookie_auth_dependency(server._enforce_cookie_auth)
+    register_file_parameters(app, server, require_auth)
+    @app.get("/api/migemo")
+    async def migemo_terms(q: str = "", limit: int = 240, _: None = Depends(require_auth)):
+        from ...tools.file_explorer.migemo import lookup
+
+        if len(q) > 256:
+            raise HTTPException(status_code=400, detail="検索語が長すぎます。")
+        result = await run_in_threadpool(lookup, q, limit)
+        return JSONResponse(result, headers={"Cache-Control": "private, no-store"})
+
     video_thumbnail_slots = asyncio.Semaphore(3)
     image_thumbnail_slots = asyncio.Semaphore(4)
     video_thumbnail_flights: dict[str, asyncio.Task[Path | None]] = {}
@@ -296,30 +335,15 @@ def register_file_explorer_routes(app: FastAPI, server: "WebChatServer") -> None
     _PROJECT_SEGMENT = re.compile(r"^project_([0-9a-f]{8}-[0-9a-f-]{27})$", re.IGNORECASE)
     _USER_SEGMENT = re.compile(r"^user_([0-9a-f]{8}-[0-9a-f-]{27})$", re.IGNORECASE)
 
-    async def authorize_explorer_paths(
-        request: Request,
-        paths: list[str],
-        *,
-        write: bool = False,
-        allow_project_transfer: bool = False,
-        project_permission: Literal["read", "write", "delete"] | None = None,
-    ) -> tuple[list[str], bool]:
-        """Authorize generic explorer namespaces before resolving filesystem paths.
+    def require_mutable_entry(path: str, child: str = "") -> None:
+        """Check the actual publication name, distinct from its authorized parent."""
+        parts = [p for p in path.replace("\\", "/").split("/") if p]
+        if child:
+            parts.append(child)
+        if not parts or is_managed_workspace_entry(parts):
+            raise HTTPException(status_code=403, detail="管理対象のディレクトリは変更できません")
 
-        Project workspaces have project-specific APIs which perform the quota
-        admission/row-lock protocol.  The legacy generic explorer therefore
-        permits project reads only and rejects every project write unless the
-        caller is one of the transfer endpoints below.  Transfer authorization
-        is intentionally explicit so rename/delete/upload and the other
-        generic writers keep the historical guard.  User storage remains
-        available only to its owner for non-admin users.
-        """
-
-        if allow_project_transfer and not project_permission:
-            raise RuntimeError("project transfer authorization requires a permission")
-        if write and allow_project_transfer and project_permission != "write":
-            raise RuntimeError("project transfer writes require write permission")
-
+    async def explorer_reader(request: Request) -> tuple[bool, UUID | None]:
         is_admin = await server._is_admin_user(request)
         user_id: UUID | None = None
         auth_disabled = getattr(server, "auth_enabled", None) is False
@@ -338,6 +362,38 @@ def register_file_explorer_routes(app: FastAPI, server: "WebChatServer") -> None
         # auth_enabled=True and therefore remains ACL-scoped.
         if auth_disabled:
             is_admin = True
+        return is_admin, user_id
+
+    async def authorize_explorer_paths(
+        request: Request,
+        paths: list[str],
+        *,
+        write: bool = False,
+        allow_project_transfer: bool = False,
+        project_permission: Literal["read", "write", "delete"] | None = None,
+        reader: tuple[bool, UUID | None] | None = None,
+    ) -> tuple[list[str], bool]:
+        """Authorize generic explorer namespaces before resolving filesystem paths.
+
+        Project workspaces have project-specific APIs which perform the quota
+        admission/row-lock protocol.  The legacy generic explorer therefore
+        permits project reads only and rejects every project write unless the
+        caller is one of the transfer endpoints below.  Transfer authorization
+        is intentionally explicit so rename/delete/upload and the other
+        generic writers keep the historical guard.  User storage remains
+        available only to its owner for non-admin users.
+        """
+
+        if allow_project_transfer and not project_permission:
+            raise RuntimeError("project transfer authorization requires a permission")
+        if write and allow_project_transfer and project_permission != "write":
+            raise RuntimeError("project transfer writes require write permission")
+
+        # Reuse identity only for one authorized collection read. Each path
+        # still goes through namespace, project permission and existence checks.
+        if reader is not None and (write or allow_project_transfer or project_permission):
+            raise RuntimeError("a collection reader cannot authorize mutations")
+        is_admin, user_id = reader if reader is not None else await explorer_reader(request)
         workspace_root = (
             explorer_get_root_dir() if explorer_get_root_dir is not None else None
         )
@@ -346,6 +402,8 @@ def register_file_explorer_routes(app: FastAPI, server: "WebChatServer") -> None
 
         for raw_value in paths:
             raw = str(raw_value or "")
+            if (write or project_permission) and raw != raw.strip():
+                raise HTTPException(status_code=403, detail="無効なパスです")
             if raw == "__drives__":
                 if not is_admin:
                     raise HTTPException(status_code=403, detail="管理者権限が必要です")
@@ -403,15 +461,17 @@ def register_file_explorer_routes(app: FastAPI, server: "WebChatServer") -> None
                 normalized.append(raw)
                 continue
 
+            if (write or project_permission) and any(part.endswith((".", " ")) or ":" in part for part in parts):
+                raise HTTPException(status_code=403, detail="無効なパスです")
+            if folded and folded[0] == ".aoitalk":
+                raise HTTPException(status_code=403, detail="無効なパスです")
+
             if folded and folded[0] == "_projects":
-                if len(parts) < 2:
-                    # 管理者はプロジェクト領域の親コンテナも閲覧できる。
-                    # list_directory が返す parent_path をそのまま辿れるようにし、
-                    # ここからワークスペース全体・絶対パス閲覧へ進める。
-                    if not is_admin or write:
-                        raise HTTPException(
-                            status_code=403, detail="プロジェクトパスが必要です"
-                        )
+                # Only project_* is a project boundary. Ordinary siblings and
+                # their parent use the workspace administrator's permissions.
+                if len(parts) == 1 or not folded[1].startswith("project_"):
+                    if not is_admin:
+                        raise HTTPException(status_code=403, detail="プロジェクトパスが必要です")
                 else:
                     match = _PROJECT_SEGMENT.fullmatch(parts[1])
                     if match is None:
@@ -443,7 +503,7 @@ def register_file_explorer_routes(app: FastAPI, server: "WebChatServer") -> None
                         raise HTTPException(
                             status_code=403, detail="無効なユーザーパスです"
                         )
-                    if not is_admin and UUID(match.group(1)) != user_id:
+                    if user_id is not None and (not is_admin or write) and UUID(match.group(1)) != user_id:
                         raise HTTPException(
                             status_code=403,
                             detail="他ユーザーのファイルにはアクセスできません",
@@ -606,6 +666,7 @@ def register_file_explorer_routes(app: FastAPI, server: "WebChatServer") -> None
         source: str,
         destination: str,
         overwrite: bool = False,
+        require_existing_destination: bool = False,
     ) -> dict:
         """Run a User↔Project transfer under the existing Project protocol."""
 
@@ -656,6 +717,7 @@ def register_file_explorer_routes(app: FastAPI, server: "WebChatServer") -> None
                 status_code=400,
                 detail="Project or user storage root cannot be transferred",
             )
+        require_mutable_entry(authorized_source)
         if source_project_id is not None and destination_project_id is not None:
             raise HTTPException(
                 status_code=400,
@@ -730,6 +792,9 @@ def register_file_explorer_routes(app: FastAPI, server: "WebChatServer") -> None
                 authorized_destination,
                 is_admin=is_admin,
             )
+            require_mutable_entry(authorized_destination, source_absolute.name)
+            if require_existing_destination and not destination_absolute.is_dir():
+                raise HTTPException(status_code=400, detail="移動先のディレクトリが見つかりません")
 
             if is_move and explorer_inspect_move_item_collision is not None:
                 collision = await run_in_threadpool(
@@ -799,6 +864,7 @@ def register_file_explorer_routes(app: FastAPI, server: "WebChatServer") -> None
                     is_admin=is_admin,
                     allow_overwrite=overwrite,
                     retain_overwrite_backup=True,
+                    **({"require_existing_destination": True} if require_existing_destination else {}),
                 )
             else:
                 result = await run_in_threadpool(
@@ -1075,6 +1141,7 @@ def register_file_explorer_routes(app: FastAPI, server: "WebChatServer") -> None
 
     class ExplorerDownloadPayload(BaseModel):
         paths: list[StrictStr] = Field(min_length=1, max_length=100)
+        prepare_only: bool = False
 
         @field_validator("paths")
         @classmethod
@@ -1095,7 +1162,7 @@ def register_file_explorer_routes(app: FastAPI, server: "WebChatServer") -> None
 
         try:
             [root], _ = await authorize_explorer_paths(request, [root])
-            result = explorer_get_directory_tree(root_path=root)
+            result = await asyncio.to_thread(explorer_get_directory_tree, root_path=root)
             return JSONResponse(result)
         except HTTPException:
             raise
@@ -1159,7 +1226,10 @@ def register_file_explorer_routes(app: FastAPI, server: "WebChatServer") -> None
             # Check if user is admin to allow browsing outside user_files
             [path], is_admin = await authorize_explorer_paths(request, [path])
 
-            result = explorer_list_directory(path, is_admin=is_admin)
+            result = await asyncio.to_thread(
+                explorer_list_directory, path, is_admin=is_admin,
+                **({"details": False} if request.query_params.get("details") == "0" else {}),
+            )
             if not result.get("success"):
                 raise HTTPException(
                     status_code=400,
@@ -1188,8 +1258,9 @@ def register_file_explorer_routes(app: FastAPI, server: "WebChatServer") -> None
             [authorized_path], is_admin = await authorize_explorer_paths(
                 request, [payload.path], write=True
             )
-            result = explorer_create_directory(
-                authorized_path, payload.name, is_admin=is_admin
+            require_mutable_entry(authorized_path, _sanitize_name(payload.name))
+            result = await await_task_completion_before_cancellation(
+                asyncio.to_thread(explorer_create_directory, authorized_path, payload.name, is_admin=is_admin)
             )
             if not result.get("success"):
                 raise HTTPException(
@@ -1206,8 +1277,6 @@ def register_file_explorer_routes(app: FastAPI, server: "WebChatServer") -> None
     @app.post("/api/explorer/upload")
     async def explorer_upload(
         request: Request,
-        file: UploadFile = File(...),
-        relative_path: str = Form(""),
         path: str = "",
         overwrite: bool = False,
         _: None = Depends(require_auth),
@@ -1222,27 +1291,42 @@ def register_file_explorer_routes(app: FastAPI, server: "WebChatServer") -> None
             [authorized_path], is_admin = await authorize_explorer_paths(
                 request, [path], write=True
             )
-            # Validate the browser-supplied relative filename as part of the
-            # same namespace decision, but keep the service's directory
-            # argument separate from the filename.
-            upload_target = _join_explorer_upload_path(
-                authorized_path,
-                relative_path,
-            )
-            await authorize_explorer_paths(request, [upload_target], write=True)
-            filename = relative_path or file.filename or "unnamed_file"
-            await file.seek(0)
-            result = await await_task_completion_before_cancellation(
-                asyncio.to_thread(
-                    explorer_upload_file_stream,
-                    authorized_path,
-                    filename,
-                    file.file,
-                    is_admin,
-                    allow_external=is_admin,
-                    allow_overwrite=overwrite,
+            info = await server._get_user_info_from_request(request)
+            owner = (info or {}).get("id") or "development"
+            directory = workspace_upload_directory(explorer_get_root_dir())
+            async with upload_source(request, owner, directory=directory) as source:
+                relative_path = source.relative_path
+                # Validate the browser-supplied relative filename as part of the
+                # same namespace decision, but keep the service's directory
+                # argument separate from the filename.
+                if relative_path:
+                    upload_target = _join_explorer_upload_path(
+                        authorized_path,
+                        relative_path,
+                    )
+                    await authorize_explorer_paths(request, [upload_target], write=True)
+                if not relative_path and (
+                    source.name in (".", "..") or any(c in source.name for c in "/\\:\0")
+                ):
+                    raise HTTPException(status_code=400, detail="無効なアップロード先です")
+                filename = relative_path or source.name
+                try:
+                    folders, name = _sanitize_relative_file_path(filename)
+                except ValueError:
+                    raise HTTPException(status_code=400, detail="無効なアップロード先です")
+                # A folder upload creates intermediate directories as well.
+                require_mutable_entry(authorized_path, folders[0] if folders else name)
+                result = await await_task_completion_before_cancellation(
+                    asyncio.to_thread(
+                        explorer_upload_file_stream,
+                        authorized_path,
+                        filename,
+                        source.path,
+                        is_admin,
+                        allow_external=is_admin,
+                        allow_overwrite=overwrite,
+                    )
                 )
-            )
 
             if not result.get("success"):
                 raise HTTPException(
@@ -1265,7 +1349,8 @@ def register_file_explorer_routes(app: FastAPI, server: "WebChatServer") -> None
 
     @app.get("/api/explorer/download")
     async def explorer_download(
-        request: Request, path: str, _: None = Depends(require_auth)
+        request: Request, path: str, prepare_only: bool = False,
+        _: None = Depends(require_auth)
     ):
         """Download a file or folder"""
         if not FILE_EXPLORER_AVAILABLE:
@@ -1280,6 +1365,9 @@ def register_file_explorer_routes(app: FastAPI, server: "WebChatServer") -> None
         if download is None:
             raise HTTPException(status_code=404, detail="File not found")
 
+        if prepare_only:
+            user_info = await server._get_user_info_from_request(request)
+            return _prepared_download((user_info or {}).get("id"), download)
         return _download_response(download)
 
     @app.post("/api/explorer/download")
@@ -1303,7 +1391,37 @@ def register_file_explorer_routes(app: FastAPI, server: "WebChatServer") -> None
         if download is None:
             raise HTTPException(status_code=404, detail="File not found")
 
+        if payload.prepare_only:
+            user_info = await server._get_user_info_from_request(request)
+            return _prepared_download((user_info or {}).get("id"), download)
         return _download_response(download)
+
+    @app.get("/api/explorer/download/{ticket}")
+    async def explorer_download_prepared(
+        ticket: str, request: Request, _: None = Depends(require_auth)
+    ):
+        user_info = await server._get_user_info_from_request(request)
+        entry = prepared_downloads.lookup(
+            ticket, user_id=(user_info or {}).get("id"), scope="explorer")
+        if entry is None or not entry["path"].is_file():
+            raise HTTPException(
+                status_code=404,
+                detail="ダウンロードの有効期限が切れました。もう一度お試しください")
+        return FileResponse(
+            path=entry["path"],
+            media_type=entry["mime_type"],
+            filename=entry["filename"],
+            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+        )
+
+    @app.delete("/api/explorer/download/{ticket}")
+    async def explorer_download_discard(
+        ticket: str, request: Request, _: None = Depends(require_auth)
+    ):
+        user_info = await server._get_user_info_from_request(request)
+        prepared_downloads.drop(
+            ticket, user_id=(user_info or {}).get("id"), scope="explorer")
+        return Response(status_code=204, headers={"Cache-Control": "no-store"})
 
     @app.get("/api/explorer/serve")
     async def explorer_serve(
@@ -1368,28 +1486,14 @@ def register_file_explorer_routes(app: FastAPI, server: "WebChatServer") -> None
         Pillow 未導入時は原本を FileResponse で返却する。"""
         size = max(32, min(1024, size))
         try:
-            from PIL import Image, ImageOps  # type: ignore
-            import io as _io
+            from ...services.thumbnail_service import build_image_thumbnail
 
-            with Image.open(file_path) as im:
-                im = ImageOps.exif_transpose(im)
-                if im.mode not in ("RGB", "RGBA"):
-                    im = im.convert("RGB")
-                im.thumbnail((size, size), Image.LANCZOS)
-                buf = _io.BytesIO()
-                # RGBA は PNG、それ以外は JPEG
-                fmt = "PNG" if im.mode == "RGBA" else "JPEG"
-                save_kwargs: dict = {}
-                if fmt == "JPEG":
-                    save_kwargs = {"quality": 82, "optimize": True}
-                im.save(buf, format=fmt, **save_kwargs)
-                data = buf.getvalue()
-                mt = "image/png" if fmt == "PNG" else "image/jpeg"
-                return Response(
-                    content=data,
-                    media_type=mt,
-                    headers={"Cache-Control": "public, max-age=3600"},
-                )
+            data, mt = build_image_thumbnail(file_path, size, format_policy="files")
+            return Response(
+                content=data,
+                media_type=mt,
+                headers={"Cache-Control": "public, max-age=3600"},
+            )
         except Exception as e:
             logger.warning(
                 f"image thumbnail generation failed for {file_path}: {e}"
@@ -1508,7 +1612,7 @@ def register_file_explorer_routes(app: FastAPI, server: "WebChatServer") -> None
 
         try:
             [path], is_admin = await authorize_explorer_paths(request, [path])
-            result = explorer_get_file_info(path, is_admin=is_admin)
+            result = await asyncio.to_thread(explorer_get_file_info, path, is_admin=is_admin)
             if not result.get("success"):
                 raise HTTPException(
                     status_code=404, detail=result.get("error", "Not found")
@@ -1519,6 +1623,73 @@ def register_file_explorer_routes(app: FastAPI, server: "WebChatServer") -> None
         except Exception as e:
             logger.error(f"Failed to get file info: {e}")
             raise HTTPException(status_code=500, detail=str(e))
+
+    def _system_root_workspace() -> Path:
+        resolve_root = getattr(server, "_resolve_workspace_root", None)
+        if callable(resolve_root):
+            return Path(resolve_root()).resolve()
+        return Path(explorer_get_root_dir()).resolve()
+
+    def _existing_workspace_directory(relative: str) -> Path:
+        """Lexically resolve a managed root without creating or following it."""
+        workspace_root = _system_root_workspace()
+        relative_path = Path(relative)
+        if relative_path.is_absolute() or ".." in relative_path.parts:
+            raise HTTPException(status_code=400, detail="Invalid storage path")
+        target = workspace_root / relative_path
+        if not explorer_is_safe_workspace_path(workspace_root, target):
+            raise HTTPException(status_code=404, detail="Not found")
+        if not target.is_dir():
+            raise HTTPException(status_code=404, detail="Not found")
+        return target
+
+    @app.get("/api/explorer/system-root")
+    async def explorer_system_root(
+        request: Request,
+        kind: str,
+        id: str = "",
+        _: None = Depends(require_auth),
+    ) -> SystemRootResponse:
+        """Return the host OS absolute directory of one Files source root (read-only)."""
+        if not FILE_EXPLORER_AVAILABLE:
+            raise HTTPException(
+                status_code=503, detail="File explorer is not available"
+            )
+        if kind == "root":
+            # The workspace root is the admin-only parent of _users/_projects.
+            is_admin, _user_id = await explorer_reader(request)
+            if not is_admin:
+                raise HTTPException(status_code=403, detail="管理者権限が必要です")
+            target = await asyncio.to_thread(_existing_workspace_directory, ".")
+            return SystemRootResponse(root=str(target))
+        if kind == "storage":
+            from .storage_root_routes import load_storage_root
+
+            root, _actor = await load_storage_root(server, id, request)
+            return SystemRootResponse(root=str(root.path))
+        if kind not in {"user", "workspace"}:
+            raise HTTPException(status_code=400, detail="kind must be root, user, workspace or storage")
+        try:
+            owner_id = UUID(str(id))
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=404, detail="Not found")
+
+        if kind == "user":
+            [path], _is_admin = await authorize_explorer_paths(
+                request, [f"_users/user_{owner_id}"]
+            )
+        else:
+            from ...memory.project_repository import ProjectRepository
+
+            # Same read ACL as GET /api/projects/{id}/files, including admins.
+            [_], _is_admin = await authorize_explorer_paths(
+                request,
+                [f"_projects/project_{owner_id}"],
+                project_permission="read",
+            )
+            path = await ProjectRepository.get_storage_path(owner_id)
+        target = await asyncio.to_thread(_existing_workspace_directory, path)
+        return SystemRootResponse(root=str(target))
 
     @app.get("/api/explorer/preview")
     async def explorer_preview(
@@ -1532,7 +1703,7 @@ def register_file_explorer_routes(app: FastAPI, server: "WebChatServer") -> None
 
         try:
             [path], is_admin = await authorize_explorer_paths(request, [path])
-            result = explorer_get_preview(path, is_admin=is_admin)
+            result = await asyncio.to_thread(explorer_get_preview, path, is_admin=is_admin)
             if not result.get("success"):
                 raise HTTPException(
                     status_code=404, detail=result.get("error", "Not found")
@@ -1543,6 +1714,19 @@ def register_file_explorer_routes(app: FastAPI, server: "WebChatServer") -> None
         except Exception as e:
             logger.error(f"Failed to get preview: {e}")
             raise HTTPException(status_code=500, detail=str(e))
+
+    async def _run_explorer_rename(request: Request, path: str, new_name: str, *, no_replace: bool = False) -> dict:
+        [authorized_path], is_admin = await authorize_explorer_paths(request, [path], write=True)
+        require_mutable_entry(authorized_path)
+        parent = authorized_path.replace("\\", "/").rstrip("/").rpartition("/")[0]
+        require_mutable_entry(parent, _sanitize_name(new_name))
+        result = await asyncio.to_thread(
+            explorer_rename_item, authorized_path, new_name, is_admin=is_admin,
+            **({"no_replace": True} if no_replace else {}),
+        )
+        if not result.get("success"):
+            raise HTTPException(status_code=400, detail=result.get("error", "Failed to rename"))
+        return result
 
     @app.post("/api/explorer/rename")
     async def explorer_rename(
@@ -1557,16 +1741,9 @@ def register_file_explorer_routes(app: FastAPI, server: "WebChatServer") -> None
             )
 
         try:
-            [authorized_path], is_admin = await authorize_explorer_paths(
-                request, [payload.path], write=True
+            result = await await_task_completion_before_cancellation(
+                _run_explorer_rename(request, payload.path, payload.new_name, no_replace=True)
             )
-            result = explorer_rename_item(
-                authorized_path, payload.new_name, is_admin=is_admin
-            )
-            if not result.get("success"):
-                raise HTTPException(
-                    status_code=400, detail=result.get("error", "Failed to rename")
-                )
             return JSONResponse(result)
         except HTTPException:
             raise
@@ -1636,8 +1813,8 @@ def register_file_explorer_routes(app: FastAPI, server: "WebChatServer") -> None
             [dest], _ = await authorize_explorer_paths(
                 request, [payload.dest], write=True
             )
-            result = explorer_archive_items(
-                paths, dest, is_admin=is_admin
+            result = await await_task_completion_before_cancellation(
+                asyncio.to_thread(explorer_archive_items, paths, dest, is_admin=is_admin)
             )
             if not result.get("success"):
                 raise HTTPException(
@@ -1667,8 +1844,8 @@ def register_file_explorer_routes(app: FastAPI, server: "WebChatServer") -> None
             [dest], _ = await authorize_explorer_paths(
                 request, [payload.dest], write=True
             )
-            result = explorer_extract_archives(
-                paths, dest, is_admin=is_admin
+            result = await await_task_completion_before_cancellation(
+                asyncio.to_thread(explorer_extract_archives, paths, dest, is_admin=is_admin)
             )
             if not result.get("success"):
                 raise HTTPException(
@@ -1695,17 +1872,16 @@ def register_file_explorer_routes(app: FastAPI, server: "WebChatServer") -> None
             [path], is_admin = await authorize_explorer_paths(
                 request, [path], write=True
             )
+            require_mutable_entry(path)
             # First-party workspace deletes are reversible by contract.  The
             # service's fail-soft default remains available to explicit
             # external/admin absolute paths, but this route must not fall back
             # to an irreversible physical delete when trashing fails.
-            result = explorer_delete_item(
-                path,
-                is_admin=is_admin,
-                require_trash=not _is_external_admin_absolute_path(
-                    path,
-                    is_admin=is_admin,
-                ),
+            result = await await_task_completion_before_cancellation(
+                asyncio.to_thread(
+                    explorer_delete_item, path, is_admin=is_admin,
+                    require_trash=not _is_external_admin_absolute_path(path, is_admin=is_admin),
+                )
             )
             if not result.get("success"):
                 raise HTTPException(
@@ -1741,7 +1917,9 @@ def register_file_explorer_routes(app: FastAPI, server: "WebChatServer") -> None
             )
 
         try:
-            result = explorer_restore_from_trash(payload.token)
+            result = await await_task_completion_before_cancellation(
+                asyncio.to_thread(explorer_restore_from_trash, payload.token)
+            )
             if not result.get("success"):
                 status_code = 404 if result.get("code") == "not_found" else 400
                 raise HTTPException(
@@ -1952,6 +2130,7 @@ def register_file_explorer_routes(app: FastAPI, server: "WebChatServer") -> None
         path: str,
         *,
         target: str,
+        reader: tuple[bool, UUID | None] | None = None,
     ) -> str:
         """Authorize a persisted bookmark/launcher target at registration time."""
 
@@ -1975,9 +2154,14 @@ def register_file_explorer_routes(app: FastAPI, server: "WebChatServer") -> None
         if not FILE_EXPLORER_AVAILABLE or explorer_get_file_info is None:
             raise HTTPException(status_code=503, detail="File explorer is not available")
 
-        authorized_paths, is_admin = await authorize_explorer_paths(request, [raw])
+        authorized_paths, is_admin = await authorize_explorer_paths(request, [raw], reader=reader)
         authorized_path = authorized_paths[0]
-        result = explorer_get_file_info(authorized_path, is_admin=is_admin)
+        # A shared collection validates every destination, but never consumes
+        # child counts. Keep path resolution, existence and type checks intact.
+        result = await asyncio.to_thread(
+            explorer_get_file_info, authorized_path, is_admin=is_admin,
+            **({"count_items": False} if reader is not None else {}),
+        )
         if not result.get("success"):
             raise HTTPException(
                 status_code=404,
@@ -1991,11 +2175,13 @@ def register_file_explorer_routes(app: FastAPI, server: "WebChatServer") -> None
             )
         return authorized_path
 
-    async def _validate_shared_bookmark_target(request: Request, path: str) -> str:
+    async def _validate_shared_bookmark_target(
+        request: Request, path: str, *, reader: tuple[bool, UUID | None] | None = None
+    ) -> str:
         raw = str(path or "").strip()
         if Path(raw).is_absolute() or raw.startswith(("/", "\\")) or re.match(r"^[A-Za-z]:[\\/]", raw):
             raise HTTPException(status_code=400, detail="絶対パスは共有Spaceへ登録できません")
-        return await _validate_sidebar_target(request, raw, target="bookmark")
+        return await _validate_sidebar_target(request, raw, target="bookmark", reader=reader)
 
     async def _validate_shared_sidebar_target(
         request: Request,
@@ -2214,6 +2400,9 @@ def register_file_explorer_routes(app: FastAPI, server: "WebChatServer") -> None
                     ):
                         visible_projects.add(project_id)
 
+        reader = await explorer_reader(request) if validate_bookmark_targets else None
+        if reader is not None and reader[1] is not None and reader[1] != user_id:
+            raise HTTPException(status_code=401, detail="User changed during collection read")
         direct_visibility: dict[UUID, bool] = {}
         children: dict[UUID, list] = {}
         for item in items:
@@ -2233,7 +2422,7 @@ def register_file_explorer_routes(app: FastAPI, server: "WebChatServer") -> None
             project_id = _shared_target_project_id(path)
             if validate_bookmark_targets:
                 try:
-                    await _validate_shared_bookmark_target(request, path)
+                    await _validate_shared_bookmark_target(request, path, reader=reader)
                     direct_visibility[item_id] = True
                 except Exception:
                     # Authorization, availability and missing targets all fail closed.
@@ -3072,6 +3261,7 @@ def register_file_explorer_routes(app: FastAPI, server: "WebChatServer") -> None
         path: str
         content: str
         encoding: str = "utf-8"
+        etag: str | None = None
 
     @app.put("/api/explorer/save")
     async def explorer_save_file_endpoint(
@@ -3088,15 +3278,15 @@ def register_file_explorer_routes(app: FastAPI, server: "WebChatServer") -> None
             [authorized_path], is_admin = await authorize_explorer_paths(
                 request, [payload.path], write=True
             )
-            result = explorer_save_file(
-                authorized_path,
-                payload.content,
-                payload.encoding,
-                is_admin=is_admin,
-            )
+            require_mutable_entry(authorized_path)
+            options = {"expected_etag": payload.etag} if payload.etag is not None else {}
+            result = await await_task_completion_before_cancellation(asyncio.to_thread(
+                explorer_save_file, authorized_path, payload.content, payload.encoding,
+                is_admin=is_admin, **options,
+            ))
             if not result.get("success"):
                 raise HTTPException(
-                    status_code=400,
+                    status_code=409 if result.get("code") == "version_conflict" else 400,
                     detail=result.get("error", "Failed to save file"),
                 )
             return JSONResponse(result)
@@ -3119,7 +3309,7 @@ def register_file_explorer_routes(app: FastAPI, server: "WebChatServer") -> None
             )
         try:
             [path], is_admin = await authorize_explorer_paths(request, [path])
-            result = explorer_get_full_content(path, is_admin=is_admin)
+            result = await asyncio.to_thread(explorer_get_full_content, path, is_admin=is_admin)
             if not result.get("success"):
                 raise HTTPException(
                     status_code=400,
@@ -3209,8 +3399,8 @@ def register_file_explorer_routes(app: FastAPI, server: "WebChatServer") -> None
             return await _explorer_content_search(request, q, root, limit, regex)
         try:
             [root], is_admin = await authorize_explorer_paths(request, [root])
-            result = explorer_search_workspace_entries(
-                q,
+            result = await asyncio.to_thread(
+                explorer_search_workspace_entries, q,
                 path=root,
                 include_dirs=True,
                 include_files=True,

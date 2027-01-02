@@ -8,8 +8,8 @@ import type { ConversationDiagnostics } from "../models";
 import { conversationPerformanceDiagnostics } from "../performance-diagnostics";
 import { CharacterSelector } from "../character-selector";
 import { AgentSelector } from "../agent-selector";
-import { AoiDotsTrigger } from "../../aoidots/context";
 import { useChatWaveTouchGuard } from "./chat-wave-touch-context";
+import { ConversationMuteToggle } from "./ConversationMuteToggle";
 
 export type ChatHeaderStatusProps = {
   diagnostics: ConversationDiagnostics;
@@ -30,14 +30,6 @@ export type ChatHeaderStatusProps = {
   onRenameTitle?: () => void;
 };
 
-export function isProtectedAoiDotsRootSession(session: ConversationSession | null): boolean {
-  if (session?.private_agent_root === true) return true;
-  if (session?.purpose === "aoidots" && session.readonly_binding === true) return true;
-  // Nested context is not authoritative. Backend flat projections are the
-  // only marker used to lock ordinary Chat mutation controls.
-  return false;
-}
-
 /** Compact native navigation controls that keep long names readable. */
 export const ChatHeaderStatus = React.memo(function ChatHeaderStatus({
   diagnostics, session, projects, currentProjectId, pendingCount,
@@ -50,7 +42,6 @@ export const ChatHeaderStatus = React.memo(function ChatHeaderStatus({
   const headerMaxHeight = Number.isFinite(windowHeight) && windowHeight > 0
     ? Math.max(1, Math.floor(windowHeight * 0.5))
     : 360;
-  const rootLocked = isProtectedAoiDotsRootSession(session);
   const markWaveTouchIgnored = useChatWaveTouchGuard();
   return (
     <View testID="chat-header" style={[styles.header, { maxHeight: headerMaxHeight }]} onTouchStart={markWaveTouchIgnored}>
@@ -67,15 +58,17 @@ export const ChatHeaderStatus = React.memo(function ChatHeaderStatus({
           <IconButton icon="arrow-left" size={22} iconColor="#cdd6f4"
             style={styles.icon} onPress={onBack} accessibilityLabel="チャット一覧へ戻る" />
           <View style={styles.actions}>
-            {onNewSameAgentChat && session?.agent_id && !rootLocked ? <IconButton icon="plus-box-outline" size={19}
+            {onNewSameAgentChat && session?.agent_id ? <IconButton icon="plus-box-outline" size={19}
               iconColor="#89b4fa" style={styles.action} onPress={onNewSameAgentChat}
               accessibilityLabel="同じAgentで新しいChatを開始" /> : null}
             {onRenameTitle ? <IconButton icon="pencil-outline" size={19}
               iconColor="#a6adc8" style={styles.action} onPress={onRenameTitle}
               accessibilityLabel="セッションタイトルを変更" /> : null}
-            <AoiDotsTrigger compact />
           </View>
         </View>
+        <ConversationMuteToggle
+          sessionId={session && !session.is_local_only ? session.id : null}
+        />
         <View style={styles.selectors}>
           <View style={styles.selector}>
             <ScopeSwitcher variant="inline" projectNameOnly projects={projects}
@@ -83,18 +76,17 @@ export const ChatHeaderStatus = React.memo(function ChatHeaderStatus({
               projectId={currentProjectId} onSelectProject={onChangeProject}
               allLabel="プロジェクト未選択"
               accessibilityLabel="プロジェクトを選択"
-              disabled={rootLocked || diagnostics.runState !== "idle" || pendingCount > 0} />
+              disabled={diagnostics.runState !== "idle" || pendingCount > 0} />
           </View>
           <View style={styles.selector}>
             <CharacterSelector compact session={session} runState={diagnostics.runState}
               onChange={onChangeCharacter}
-              locked={rootLocked} />
+              />
           </View>
           <View style={styles.selector}>
             <AgentSelector compact session={session} agents={agents} loading={agentCatalogLoading}
               runState={diagnostics.runState} pendingCount={pendingCount}
               onChange={onChangeAgent ?? (async () => undefined)}
-              bindingLocked={rootLocked}
               onRefresh={onRefreshAgents ?? (async () => undefined)}
               onAdoptServerAgent={onAdoptServerAgent} />
           </View>

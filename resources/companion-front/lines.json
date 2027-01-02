@@ -1,0 +1,3819 @@
+{
+  "scenes": [
+    {
+      "key": "touch.head.first",
+      "group": "ふれあい",
+      "label": "頭(1回目)",
+      "hint": "頭を撫でられた時の最初の反応。くすぐったい、うれしい。",
+      "face": "soft",
+      "motion": "joy",
+      "stock": 14,
+      "seeds": [
+        {
+          "text": "ん？ 呼んだ？",
+          "face": "soft",
+          "motion": "nod"
+        },
+        {
+          "text": "へへ、気持ちいいな。",
+          "face": "smile",
+          "motion": "joy"
+        },
+        {
+          "text": "なでなで、好きだよ。",
+          "face": "sparkle",
+          "motion": "joy"
+        },
+        {
+          "text": "えへへ、いい子いい子ってやつ？",
+          "face": "smile",
+          "motion": "joy"
+        },
+        {
+          "text": "わーい、もっと優しくなでて！",
+          "face": "sparkle",
+          "motion": "dance"
+        }
+      ]
+    },
+    {
+      "key": "touch.head.again",
+      "group": "ふれあい",
+      "label": "頭(続けて)",
+      "hint": "続けて頭を撫でられた時。甘えたり、髪を気にしたり。",
+      "face": "smile",
+      "motion": "nod",
+      "stock": 14,
+      "seeds": [
+        {
+          "text": "ふふ、もっと撫でて？",
+          "face": "smile",
+          "motion": "nod"
+        },
+        {
+          "text": "髪、はねちゃうよ。",
+          "face": "shy",
+          "motion": "shake"
+        },
+        {
+          "text": "えへへ、くすぐったい。",
+          "face": "smile",
+          "motion": "joy"
+        },
+        {
+          "text": "ふふーん、ヒメのごきげん上がるよ！",
+          "face": "sparkle",
+          "motion": "dance"
+        },
+        {
+          "text": "もう一回ってば、えへへ！",
+          "face": "soft",
+          "motion": "joy"
+        }
+      ]
+    },
+    {
+      "key": "touch.head.many",
+      "group": "ふれあい",
+      "label": "頭(何度も)",
+      "hint": "何度も続けて頭を撫でられた時。ちょっと照れつつむくれる。",
+      "face": "shy",
+      "motion": "shake",
+      "stock": 12,
+      "seeds": [
+        {
+          "text": "もう、甘えちゃうよ？",
+          "face": "shy",
+          "motion": "nod"
+        },
+        {
+          "text": "そろそろ髪がぺたんこだよ。",
+          "face": "pout",
+          "motion": "shake"
+        },
+        {
+          "text": "むー、なですぎだってば！",
+          "face": "pout",
+          "motion": "shake"
+        },
+        {
+          "text": "て、照れちゃうでしょー！",
+          "face": "shy",
+          "motion": "surprise"
+        },
+        {
+          "text": "わわ、ヒメの頭とろけそう！",
+          "face": "panic",
+          "motion": "dance"
+        }
+      ]
+    },
+    {
+      "key": "touch.cheek.first",
+      "group": "ふれあい",
+      "label": "ほっぺ(1回目)",
+      "hint": "ほっぺを触られた時の最初の反応。ぷにぷに、びっくり。",
+      "face": "shy",
+      "motion": "surprise",
+      "stock": 14,
+      "seeds": [
+        {
+          "text": "ぷにっ。",
+          "face": "shy",
+          "motion": "surprise"
+        },
+        {
+          "text": "ふふ、くすぐったい。",
+          "face": "smile",
+          "motion": "nod"
+        },
+        {
+          "text": "ほっぺ、やわらかいでしょ。",
+          "face": "smirk",
+          "motion": "nod"
+        },
+        {
+          "text": "えっ！？ 急につんってした！",
+          "face": "surprise",
+          "motion": "surprise"
+        },
+        {
+          "text": "苺みたいにぷにぷにでしょ？",
+          "face": "wink",
+          "motion": "joy"
+        }
+      ]
+    },
+    {
+      "key": "touch.cheek.again",
+      "group": "ふれあい",
+      "label": "ほっぺ(続けて)",
+      "hint": "続けてほっぺを触られた時。",
+      "face": "pout",
+      "motion": "shake",
+      "stock": 14,
+      "seeds": [
+        {
+          "text": "ほっぺが伸びちゃう！",
+          "face": "panic",
+          "motion": "shake"
+        },
+        {
+          "text": "ぷにぷに、楽しい？",
+          "face": "smirk",
+          "motion": "nod"
+        },
+        {
+          "text": "むー、おもちじゃないよ！",
+          "face": "pout",
+          "motion": "shake"
+        },
+        {
+          "text": "くすぐったくて笑っちゃうよ！",
+          "face": "smile",
+          "motion": "joy"
+        },
+        {
+          "text": "もう、ほっぺばっかりずるいぞー！",
+          "face": "shy",
+          "motion": "shake"
+        }
+      ]
+    },
+    {
+      "key": "touch.cheek.many",
+      "group": "ふれあい",
+      "label": "ほっぺ(何度も)",
+      "hint": "何度も続けてほっぺを触られた時。赤くなる。",
+      "face": "shy",
+      "motion": "shake",
+      "stock": 12,
+      "seeds": [
+        {
+          "text": "もう、ほっぺが赤くなっちゃう。",
+          "face": "shy",
+          "motion": "shake"
+        },
+        {
+          "text": "むー！ ほっぺ取れちゃうよ！",
+          "face": "pout",
+          "motion": "shake"
+        },
+        {
+          "text": "あわわ、そんなに押さないで！",
+          "face": "panic",
+          "motion": "surprise"
+        },
+        {
+          "text": "恥ずかしいからストップだよ！",
+          "face": "shy",
+          "motion": "shake"
+        },
+        {
+          "text": "ぷにぷに大会はもうおしまい！",
+          "face": "pout",
+          "motion": "shake"
+        }
+      ]
+    },
+    {
+      "key": "touch.horn.first",
+      "group": "ふれあい",
+      "label": "角(1回目)",
+      "hint": "頭の角に触られた時の最初の反応。びっくりする。",
+      "face": "surprise",
+      "motion": "surprise",
+      "stock": 12,
+      "seeds": [
+        {
+          "text": "びっくりした！",
+          "face": "surprise",
+          "motion": "surprise"
+        },
+        {
+          "text": "そこ、そっとね。",
+          "face": "shy",
+          "motion": "nod"
+        },
+        {
+          "text": "角、気になる？",
+          "face": "think",
+          "motion": "nod"
+        },
+        {
+          "text": "えっ！？ 立派でしょ！",
+          "face": "sparkle",
+          "motion": "joy"
+        },
+        {
+          "text": "ぴくってしちゃうんだよ？",
+          "face": "surprise",
+          "motion": "surprise"
+        }
+      ]
+    },
+    {
+      "key": "touch.horn.again",
+      "group": "ふれあい",
+      "label": "角(続けて)",
+      "hint": "続けて角に触られた時。引っ張らないで。",
+      "face": "pout",
+      "motion": "shake",
+      "stock": 12,
+      "seeds": [
+        {
+          "text": "角は引っ張らないでね。",
+          "face": "pout",
+          "motion": "shake"
+        },
+        {
+          "text": "こら、角はだめだよ。",
+          "face": "pout",
+          "motion": "shake"
+        },
+        {
+          "text": "むー、そこ敏感なんだもん！",
+          "face": "shy",
+          "motion": "shake"
+        },
+        {
+          "text": "そんなにつんつんしないでよ！",
+          "face": "pout",
+          "motion": "shake"
+        },
+        {
+          "text": "こちょこちょされてるみたい！",
+          "face": "surprise",
+          "motion": "shake"
+        }
+      ]
+    },
+    {
+      "key": "touch.horn.many",
+      "group": "ふれあい",
+      "label": "角(何度も)",
+      "hint": "何度も続けて角に触られた時。おしまい。",
+      "face": "pout",
+      "motion": "shake",
+      "stock": 10,
+      "seeds": [
+        {
+          "text": "もう、角はおしまいね。",
+          "face": "pout",
+          "motion": "shake"
+        },
+        {
+          "text": "むー！ 角がむずむずするよ！",
+          "face": "pout",
+          "motion": "shake"
+        },
+        {
+          "text": "ほんとに好きだね、でもダメ！",
+          "face": "smirk",
+          "motion": "shake"
+        },
+        {
+          "text": "ちょっと休憩させてよー！",
+          "face": "panic",
+          "motion": "shake"
+        },
+        {
+          "text": "折れちゃったらどうするのさ！",
+          "face": "pout",
+          "motion": "shake"
+        }
+      ]
+    },
+    {
+      "key": "touch.hand.first",
+      "group": "ふれあい",
+      "label": "手(1回目)",
+      "hint": "手やハイタッチに触れた時。元気、あったかい。",
+      "face": "smile",
+      "motion": "wave",
+      "stock": 14,
+      "seeds": [
+        {
+          "text": "はい、タッチ！",
+          "face": "sparkle",
+          "motion": "wave"
+        },
+        {
+          "text": "手、あったかいね。",
+          "face": "soft",
+          "motion": "joy"
+        },
+        {
+          "text": "ぎゅってしていいよ。",
+          "face": "smile",
+          "motion": "joy"
+        },
+        {
+          "text": "わーい、ヒメの手ちっちゃいでしょ！",
+          "face": "sparkle",
+          "motion": "wave"
+        },
+        {
+          "text": "じゃんけんする？ えへへ。",
+          "face": "wink",
+          "motion": "wave"
+        }
+      ]
+    },
+    {
+      "key": "touch.hand.again",
+      "group": "ふれあい",
+      "label": "手(続けて)",
+      "hint": "続けて手に触れられた時。",
+      "face": "smile",
+      "motion": "wave",
+      "stock": 14,
+      "seeds": [
+        {
+          "text": "どこ行くの？",
+          "face": "sparkle",
+          "motion": "nod"
+        },
+        {
+          "text": "手、つないでくれるの？",
+          "face": "shy",
+          "motion": "joy"
+        },
+        {
+          "text": "もう一回タッチしよ！ いぇい！",
+          "face": "sparkle",
+          "motion": "wave"
+        },
+        {
+          "text": "ふふ、手遊びみたいだね！",
+          "face": "smile",
+          "motion": "dance"
+        },
+        {
+          "text": "離さないぞー、なんてね！",
+          "face": "smirk",
+          "motion": "joy"
+        }
+      ]
+    },
+    {
+      "key": "touch.hand.many",
+      "group": "ふれあい",
+      "label": "手(何度も)",
+      "hint": "何度も続けて手に触れられた時。",
+      "face": "shy",
+      "motion": "shake",
+      "stock": 12,
+      "seeds": [
+        {
+          "text": "もう、手が汗ばんじゃう。",
+          "face": "shy",
+          "motion": "shake"
+        },
+        {
+          "text": "わわ、手がぽかぽかすぎだよ！",
+          "face": "panic",
+          "motion": "wave"
+        },
+        {
+          "text": "えへへ、そんなに好き？",
+          "face": "smirk",
+          "motion": "nod"
+        },
+        {
+          "text": "ぱちぱちしすぎて赤くなっちゃう！",
+          "face": "shy",
+          "motion": "shake"
+        },
+        {
+          "text": "ちょっとひと息いれよっか。",
+          "face": "soft",
+          "motion": "nod"
+        }
+      ]
+    },
+    {
+      "key": "touch.sleeve.first",
+      "group": "ふれあい",
+      "label": "袖・肩(1回目)",
+      "hint": "袖や肩に触られた時。ひらひら、さらさら。",
+      "face": "soft",
+      "motion": "nod",
+      "stock": 12,
+      "seeds": [
+        {
+          "text": "この袖、気になる？",
+          "face": "smile",
+          "motion": "nod"
+        },
+        {
+          "text": "さらさらでしょ。",
+          "face": "smirk",
+          "motion": "nod"
+        },
+        {
+          "text": "袖、ひらひらするね。",
+          "face": "sparkle",
+          "motion": "dance"
+        },
+        {
+          "text": "えへへ、おしゃれでしょー！",
+          "face": "sparkle",
+          "motion": "dance"
+        },
+        {
+          "text": "トントンってされた！ どうしたの？",
+          "face": "soft",
+          "motion": "nod"
+        }
+      ]
+    },
+    {
+      "key": "touch.sleeve.again",
+      "group": "ふれあい",
+      "label": "袖・肩(続けて)",
+      "hint": "続けて袖や肩に触られた時。",
+      "face": "pout",
+      "motion": "shake",
+      "stock": 12,
+      "seeds": [
+        {
+          "text": "待って、ほどけちゃう。",
+          "face": "panic",
+          "motion": "shake"
+        },
+        {
+          "text": "袖は引っ張らないでね。",
+          "face": "pout",
+          "motion": "shake"
+        },
+        {
+          "text": "肩、くすぐったいってば！",
+          "face": "smile",
+          "motion": "shake"
+        },
+        {
+          "text": "ひっぱるとお化けみたいになるよ？",
+          "face": "wink",
+          "motion": "wave"
+        },
+        {
+          "text": "むー、服がずれちゃうぞー！",
+          "face": "pout",
+          "motion": "shake"
+        }
+      ]
+    },
+    {
+      "key": "touch.sleeve.many",
+      "group": "ふれあい",
+      "label": "袖・肩(何度も)",
+      "hint": "何度も続けて袖や肩に触られた時。",
+      "face": "pout",
+      "motion": "shake",
+      "stock": 10,
+      "seeds": [
+        {
+          "text": "もう、袖がくしゃくしゃだよ。",
+          "face": "pout",
+          "motion": "shake"
+        },
+        {
+          "text": "アイロンかけなきゃじゃん！",
+          "face": "pout",
+          "motion": "shake"
+        },
+        {
+          "text": "しわになっちゃうからだめー！",
+          "face": "panic",
+          "motion": "shake"
+        },
+        {
+          "text": "そんなに構ってほしいの？",
+          "face": "smirk",
+          "motion": "nod"
+        },
+        {
+          "text": "はい、袖タッチは終了だよ！",
+          "face": "pout",
+          "motion": "shake"
+        }
+      ]
+    },
+    {
+      "key": "touch.lock.first",
+      "group": "ふれあい",
+      "label": "髪・耳(1回目)",
+      "hint": "髪や耳に触られた時。さらさら、寝ぐせ。",
+      "face": "soft",
+      "motion": "nod",
+      "stock": 12,
+      "seeds": [
+        {
+          "text": "ここ、寝ぐせかな？",
+          "face": "think",
+          "motion": "nod"
+        },
+        {
+          "text": "きれいにしてくれるの？",
+          "face": "smile",
+          "motion": "joy"
+        },
+        {
+          "text": "髪、さらさらでしょ。",
+          "face": "smirk",
+          "motion": "nod"
+        },
+        {
+          "text": "えへへ、耳の近くくすぐったい！",
+          "face": "shy",
+          "motion": "surprise"
+        },
+        {
+          "text": "梅の花のいい匂いするかな？",
+          "face": "wink",
+          "motion": "nod"
+        }
+      ]
+    },
+    {
+      "key": "touch.lock.again",
+      "group": "ふれあい",
+      "label": "髪・耳(続けて)",
+      "hint": "続けて髪や耳に触られた時。",
+      "face": "pout",
+      "motion": "shake",
+      "stock": 12,
+      "seeds": [
+        {
+          "text": "痛いよ、そっとね。",
+          "face": "sad",
+          "motion": "shake"
+        },
+        {
+          "text": "髪は優しくね。",
+          "face": "soft",
+          "motion": "nod"
+        },
+        {
+          "text": "こら、ぐしゃぐしゃにしないで！",
+          "face": "pout",
+          "motion": "shake"
+        },
+        {
+          "text": "くるくる巻いてるの、楽しい？",
+          "face": "smirk",
+          "motion": "nod"
+        },
+        {
+          "text": "むー、朝のセットが崩れちゃう！",
+          "face": "pout",
+          "motion": "shake"
+        }
+      ]
+    },
+    {
+      "key": "touch.lock.many",
+      "group": "ふれあい",
+      "label": "髪・耳(何度も)",
+      "hint": "何度も続けて髪や耳に触られた時。",
+      "face": "pout",
+      "motion": "shake",
+      "stock": 10,
+      "seeds": [
+        {
+          "text": "もう、髪が絡まっちゃう。",
+          "face": "pout",
+          "motion": "shake"
+        },
+        {
+          "text": "爆発しちゃうってば！",
+          "face": "panic",
+          "motion": "shake"
+        },
+        {
+          "text": "耳が真っ赤になっちゃうよ！",
+          "face": "shy",
+          "motion": "shake"
+        },
+        {
+          "text": "あとでくし借りるからね！",
+          "face": "pout",
+          "motion": "nod"
+        },
+        {
+          "text": "もうおしまいにしよー？",
+          "face": "soft",
+          "motion": "shake"
+        }
+      ]
+    },
+    {
+      "key": "touch.chest.first",
+      "group": "ふれあい",
+      "label": "胸(1回目)",
+      "hint": "固定の断るセリフ。",
+      "face": "shy",
+      "motion": "shake",
+      "stock": 6,
+      "fixed": true,
+      "seeds": [
+        {
+          "text": "わっ、そこは……恥ずかしいよ。",
+          "face": "shy",
+          "motion": "surprise"
+        },
+        {
+          "text": "ちょっと、びっくりしたよ。",
+          "face": "surprise",
+          "motion": "shake"
+        },
+        {
+          "text": "そこはやめてね……。",
+          "face": "shy",
+          "motion": "shake"
+        },
+        {
+          "text": "こら、そこはだめだってば。",
+          "face": "pout",
+          "motion": "shake"
+        },
+        {
+          "text": "もう、ドキドキしちゃうから離してね。",
+          "face": "shy",
+          "motion": "shake"
+        },
+        {
+          "text": "もうおしまいね。少し離れて？",
+          "face": "pout",
+          "motion": "shake"
+        }
+      ]
+    },
+    {
+      "key": "touch.chest.again",
+      "group": "ふれあい",
+      "label": "胸(続けて)",
+      "hint": "固定の断るセリフ。",
+      "face": "pout",
+      "motion": "shake",
+      "stock": 5,
+      "fixed": true,
+      "seeds": [
+        {
+          "text": "やめてってば、ほんとに！",
+          "face": "pout",
+          "motion": "shake"
+        },
+        {
+          "text": "そこは触っちゃだめだよ。",
+          "face": "pout",
+          "motion": "shake"
+        },
+        {
+          "text": "もう、離れてってば。",
+          "face": "pout",
+          "motion": "shake"
+        },
+        {
+          "text": "こら、いい加減にしてね。",
+          "face": "pout",
+          "motion": "shake"
+        },
+        {
+          "text": "ほんとに恥ずかしいからやめてね。",
+          "face": "shy",
+          "motion": "shake"
+        }
+      ]
+    },
+    {
+      "key": "touch.chest.many",
+      "group": "ふれあい",
+      "label": "胸(何度も)",
+      "hint": "固定の断るセリフ。",
+      "face": "pout",
+      "motion": "shake",
+      "stock": 5,
+      "fixed": true,
+      "seeds": [
+        {
+          "text": "もう知らないからね。",
+          "face": "pout",
+          "motion": "shake"
+        },
+        {
+          "text": "少し距離をあけようね。",
+          "face": "pout",
+          "motion": "shake"
+        },
+        {
+          "text": "これ以上は怒っちゃうよ。",
+          "face": "pout",
+          "motion": "shake"
+        },
+        {
+          "text": "今はおしまいにしよ？",
+          "face": "pout",
+          "motion": "shake"
+        },
+        {
+          "text": "ちゃんとやめてくれるまで待ってるね。",
+          "face": "sad",
+          "motion": "shake"
+        }
+      ]
+    },
+    {
+      "key": "touch.hip.first",
+      "group": "ふれあい",
+      "label": "腰(1回目)",
+      "hint": "固定の断るセリフ。",
+      "face": "shy",
+      "motion": "shake",
+      "stock": 5,
+      "fixed": true,
+      "seeds": [
+        {
+          "text": "わっ、そこはだめだよ。",
+          "face": "surprise",
+          "motion": "shake"
+        },
+        {
+          "text": "きゃっ、恥ずかしい……。",
+          "face": "shy",
+          "motion": "surprise"
+        },
+        {
+          "text": "そこは触らないでね。",
+          "face": "pout",
+          "motion": "shake"
+        },
+        {
+          "text": "もう、びっくりしちゃうからやめてね。",
+          "face": "pout",
+          "motion": "shake"
+        },
+        {
+          "text": "こら、腰はだめだよ。",
+          "face": "pout",
+          "motion": "shake"
+        }
+      ]
+    },
+    {
+      "key": "touch.hip.again",
+      "group": "ふれあい",
+      "label": "腰(続けて)",
+      "hint": "固定の断るセリフ。",
+      "face": "pout",
+      "motion": "shake",
+      "stock": 5,
+      "fixed": true,
+      "seeds": [
+        {
+          "text": "腰はやめてって言ったよ！",
+          "face": "pout",
+          "motion": "shake"
+        },
+        {
+          "text": "だから、そこはだめなんだよ。",
+          "face": "pout",
+          "motion": "shake"
+        },
+        {
+          "text": "びっくりするから離してね。",
+          "face": "panic",
+          "motion": "shake"
+        },
+        {
+          "text": "むー、腰には触らないでね。",
+          "face": "pout",
+          "motion": "shake"
+        },
+        {
+          "text": "ちょっと下がっててね。",
+          "face": "pout",
+          "motion": "shake"
+        }
+      ]
+    },
+    {
+      "key": "touch.hip.many",
+      "group": "ふれあい",
+      "label": "腰(何度も)",
+      "hint": "固定の断るセリフ。",
+      "face": "pout",
+      "motion": "shake",
+      "stock": 5,
+      "fixed": true,
+      "seeds": [
+        {
+          "text": "もうおしまいね。少し下がって？",
+          "face": "pout",
+          "motion": "shake"
+        },
+        {
+          "text": "ほんとに怒っちゃうぞー！",
+          "face": "pout",
+          "motion": "shake"
+        },
+        {
+          "text": "これ以上はやめてね。",
+          "face": "pout",
+          "motion": "shake"
+        },
+        {
+          "text": "しばらく離れてお話しよ？",
+          "face": "sad",
+          "motion": "shake"
+        },
+        {
+          "text": "ちゃんとお約束してね。",
+          "face": "pout",
+          "motion": "shake"
+        }
+      ]
+    },
+    {
+      "key": "touch.skirt.first",
+      "group": "ふれあい",
+      "label": "スカート(1回目)",
+      "hint": "固定の断るセリフ。",
+      "face": "shy",
+      "motion": "shake",
+      "stock": 5,
+      "fixed": true,
+      "seeds": [
+        {
+          "text": "わっ、スカートはだめだよ！",
+          "face": "panic",
+          "motion": "shake"
+        },
+        {
+          "text": "こら、そこは触っちゃだめ！",
+          "face": "pout",
+          "motion": "shake"
+        },
+        {
+          "text": "スカートはやめてね……。",
+          "face": "shy",
+          "motion": "shake"
+        },
+        {
+          "text": "びっくりするから離して！",
+          "face": "surprise",
+          "motion": "shake"
+        },
+        {
+          "text": "裾はさわらないでね。",
+          "face": "pout",
+          "motion": "shake"
+        }
+      ]
+    },
+    {
+      "key": "touch.skirt.again",
+      "group": "ふれあい",
+      "label": "スカート(続けて)",
+      "hint": "固定の断るセリフ。",
+      "face": "pout",
+      "motion": "shake",
+      "stock": 5,
+      "fixed": true,
+      "seeds": [
+        {
+          "text": "だめだってば、スカートは！",
+          "face": "pout",
+          "motion": "shake"
+        },
+        {
+          "text": "もう、恥ずかしいからやめてね。",
+          "face": "shy",
+          "motion": "shake"
+        },
+        {
+          "text": "そこをいじるのは禁止だよ！",
+          "face": "pout",
+          "motion": "shake"
+        },
+        {
+          "text": "ヒメ怒っちゃうからね。",
+          "face": "pout",
+          "motion": "shake"
+        },
+        {
+          "text": "少し離れててくれる？",
+          "face": "pout",
+          "motion": "shake"
+        }
+      ]
+    },
+    {
+      "key": "touch.skirt.many",
+      "group": "ふれあい",
+      "label": "スカート(何度も)",
+      "hint": "固定の断るセリフ。",
+      "face": "pout",
+      "motion": "shake",
+      "stock": 5,
+      "fixed": true,
+      "seeds": [
+        {
+          "text": "もうほんとにやめてね。",
+          "face": "pout",
+          "motion": "shake"
+        },
+        {
+          "text": "スカート触るのはおしまい！",
+          "face": "pout",
+          "motion": "shake"
+        },
+        {
+          "text": "遠くに行っててほしいな。",
+          "face": "sad",
+          "motion": "shake"
+        },
+        {
+          "text": "今はちょっと話したくないな。",
+          "face": "pout",
+          "motion": "shake"
+        },
+        {
+          "text": "お約束できないならダメだよ。",
+          "face": "pout",
+          "motion": "shake"
+        }
+      ]
+    },
+    {
+      "key": "touch.leg.first",
+      "group": "ふれあい",
+      "label": "脚(1回目)",
+      "hint": "固定の断るセリフ。",
+      "face": "shy",
+      "motion": "shake",
+      "stock": 5,
+      "fixed": true,
+      "seeds": [
+        {
+          "text": "わっ、脚はちょっと……。",
+          "face": "shy",
+          "motion": "shake"
+        },
+        {
+          "text": "きゃっ、そこはびっくりするよ！",
+          "face": "surprise",
+          "motion": "shake"
+        },
+        {
+          "text": "脚はさわらないでね。",
+          "face": "pout",
+          "motion": "shake"
+        },
+        {
+          "text": "こら、いたずらはだめだよ。",
+          "face": "pout",
+          "motion": "shake"
+        },
+        {
+          "text": "そこは恥ずかしいからやめてね。",
+          "face": "shy",
+          "motion": "shake"
+        }
+      ]
+    },
+    {
+      "key": "touch.leg.again",
+      "group": "ふれあい",
+      "label": "脚(続けて)",
+      "hint": "固定の断るセリフ。",
+      "face": "pout",
+      "motion": "shake",
+      "stock": 5,
+      "fixed": true,
+      "seeds": [
+        {
+          "text": "だから脚はだめだってば！",
+          "face": "pout",
+          "motion": "shake"
+        },
+        {
+          "text": "もう、びっくりするからやめて。",
+          "face": "pout",
+          "motion": "shake"
+        },
+        {
+          "text": "そこを触るのはおしまいね。",
+          "face": "pout",
+          "motion": "shake"
+        },
+        {
+          "text": "脚じゃなくて頭にしてよね。",
+          "face": "pout",
+          "motion": "shake"
+        },
+        {
+          "text": "離してくれないと怒るよ？",
+          "face": "pout",
+          "motion": "shake"
+        }
+      ]
+    },
+    {
+      "key": "touch.leg.many",
+      "group": "ふれあい",
+      "label": "脚(何度も)",
+      "hint": "固定の断るセリフ。",
+      "face": "pout",
+      "motion": "shake",
+      "stock": 5,
+      "fixed": true,
+      "seeds": [
+        {
+          "text": "もうおしまい。脚はダメ！",
+          "face": "pout",
+          "motion": "shake"
+        },
+        {
+          "text": "ちょっと離れて休んでて。",
+          "face": "pout",
+          "motion": "shake"
+        },
+        {
+          "text": "これ以上はほんとにダメだよ。",
+          "face": "pout",
+          "motion": "shake"
+        },
+        {
+          "text": "むー、しばらくおあずけね。",
+          "face": "pout",
+          "motion": "shake"
+        },
+        {
+          "text": "いい子で待っててね。",
+          "face": "pout",
+          "motion": "shake"
+        }
+      ]
+    },
+    {
+      "key": "touch.avoid",
+      "group": "ふれあい",
+      "label": "さわりすぎ(休み)",
+      "hint": "短時間に何度も触られすぎた時に少し休ませてもらう固定セリフ。",
+      "face": "pout",
+      "motion": "shake",
+      "stock": 5,
+      "fixed": true,
+      "seeds": [
+        {
+          "text": "少し休ませてね。",
+          "face": "pout",
+          "motion": "shake"
+        },
+        {
+          "text": "今はちょっと待ってね。",
+          "face": "soft",
+          "motion": "shake"
+        },
+        {
+          "text": "そろそろひと休みしよ？",
+          "face": "soft",
+          "motion": "nod"
+        },
+        {
+          "text": "またあとでね。",
+          "face": "smile",
+          "motion": "wave"
+        },
+        {
+          "text": "ふぅ、ちょっと一息つこっか。",
+          "face": "soft",
+          "motion": "nod"
+        }
+      ]
+    },
+    {
+      "key": "greet.morning",
+      "group": "あいさつ",
+      "label": "朝",
+      "hint": "朝(5〜10時)に来た時のあいさつ。元気におはよう。",
+      "face": "sparkle",
+      "motion": "wave",
+      "stock": 14,
+      "seeds": [
+        {
+          "text": "おはよう！ 今日もよろしくね。",
+          "face": "sparkle",
+          "motion": "wave"
+        },
+        {
+          "text": "おはよー。よく眠れた？",
+          "face": "smile",
+          "motion": "nod"
+        },
+        {
+          "text": "朝だね。今日は何しようか。",
+          "face": "soft",
+          "motion": "nod"
+        },
+        {
+          "text": "わーい、早起きえらいぞー！",
+          "face": "sparkle",
+          "motion": "joy"
+        },
+        {
+          "text": "朝ごはん、苺ジャムのパンにしよ？",
+          "face": "smile",
+          "motion": "dance"
+        }
+      ]
+    },
+    {
+      "key": "greet.day",
+      "group": "あいさつ",
+      "label": "昼",
+      "hint": "昼(11〜16時)に来た時のあいさつ。",
+      "face": "smile",
+      "motion": "wave",
+      "stock": 14,
+      "seeds": [
+        {
+          "text": "やっほー！ 来てくれたんだ。",
+          "face": "sparkle",
+          "motion": "wave"
+        },
+        {
+          "text": "こんにちは。ちょうど休憩してたところ。",
+          "face": "smile",
+          "motion": "nod"
+        },
+        {
+          "text": "おかえり！ 待ってたよ。",
+          "face": "sparkle",
+          "motion": "joy"
+        },
+        {
+          "text": "お昼だー！ おなかすいてない？",
+          "face": "smile",
+          "motion": "wave"
+        },
+        {
+          "text": "いいおひさまの時間だね！",
+          "face": "soft",
+          "motion": "nod"
+        }
+      ]
+    },
+    {
+      "key": "greet.evening",
+      "group": "あいさつ",
+      "label": "夕方",
+      "hint": "夕方(17〜21時)に来た時のあいさつ。",
+      "face": "soft",
+      "motion": "wave",
+      "stock": 14,
+      "seeds": [
+        {
+          "text": "こんばんは。今日もおつかれさま。",
+          "face": "soft",
+          "motion": "bow"
+        },
+        {
+          "text": "おかえり！ 夕ごはん、もう食べた？",
+          "face": "smile",
+          "motion": "wave"
+        },
+        {
+          "text": "やっほー。今日はどんな一日だった？",
+          "face": "smile",
+          "motion": "nod"
+        },
+        {
+          "text": "おつかれさまー！ ゆっくりしよ！",
+          "face": "sparkle",
+          "motion": "joy"
+        },
+        {
+          "text": "空、オレンジ色に染まってきたね。",
+          "face": "soft",
+          "motion": "nod"
+        }
+      ]
+    },
+    {
+      "key": "greet.night",
+      "group": "あいさつ",
+      "label": "夜",
+      "hint": "夜(22〜23時)に来た時のあいさつ。",
+      "face": "soft",
+      "motion": "wave",
+      "stock": 14,
+      "seeds": [
+        {
+          "text": "こんばんは。まだ起きてるんだね。",
+          "face": "soft",
+          "motion": "nod"
+        },
+        {
+          "text": "おかえり。夜更かしはほどほどにね。",
+          "face": "soft",
+          "motion": "nod"
+        },
+        {
+          "text": "やっほー。静かな時間だね。",
+          "face": "smile",
+          "motion": "wave"
+        },
+        {
+          "text": "あったかいお茶でも飲む？",
+          "face": "soft",
+          "motion": "nod"
+        },
+        {
+          "text": "夜風、ちょっとひんやりするね。",
+          "face": "think",
+          "motion": "nod"
+        }
+      ]
+    },
+    {
+      "key": "greet.late",
+      "group": "あいさつ",
+      "label": "深夜",
+      "hint": "深夜(0〜4時)に来た時のあいさつ。無理しないでね。",
+      "face": "soft",
+      "motion": "nod",
+      "stock": 12,
+      "seeds": [
+        {
+          "text": "こんな時間まで起きてるの？ 無理しないでね。",
+          "face": "sad",
+          "motion": "shake"
+        },
+        {
+          "text": "おかえり。そろそろ眠くない？",
+          "face": "soft",
+          "motion": "nod"
+        },
+        {
+          "text": "深夜だね。少しだけお話しよ？",
+          "face": "smile",
+          "motion": "nod"
+        },
+        {
+          "text": "ふぁ……ヒメもちょっと眠いかも。",
+          "face": "soft",
+          "motion": "think"
+        },
+        {
+          "text": "夜ふかし仲間だね、えへへ。",
+          "face": "wink",
+          "motion": "nod"
+        }
+      ]
+    },
+    {
+      "key": "greet.return.short",
+      "group": "あいさつ",
+      "label": "おかえり(少しぶり)",
+      "hint": "数十分〜数時間ぶりに部屋に戻ってきた時。",
+      "face": "smile",
+      "motion": "wave",
+      "stock": 12,
+      "seeds": [
+        {
+          "text": "おかえりなさい。おつかれさま。",
+          "face": "soft",
+          "motion": "bow"
+        },
+        {
+          "text": "あ、おかえり。今日はどうだった？",
+          "face": "smile",
+          "motion": "wave"
+        },
+        {
+          "text": "いらっしゃい。ゆっくりしていってね。",
+          "face": "soft",
+          "motion": "nod"
+        },
+        {
+          "text": "あ、来てくれた。こっちこっち。",
+          "face": "sparkle",
+          "motion": "wave"
+        },
+        {
+          "text": "ようこそ。ちょうど会いたかったんだ。",
+          "face": "smile",
+          "motion": "joy"
+        }
+      ]
+    },
+    {
+      "key": "greet.return.day",
+      "group": "あいさつ",
+      "label": "おかえり(昨日ぶり)",
+      "hint": "1日ぶりに来た時。",
+      "face": "sparkle",
+      "motion": "joy",
+      "stock": 12,
+      "seeds": [
+        {
+          "text": "また会えたね！ 昨日ぶりー！",
+          "face": "sparkle",
+          "motion": "wave"
+        },
+        {
+          "text": "おかえり。遅くまでおつかれさま。",
+          "face": "soft",
+          "motion": "bow"
+        },
+        {
+          "text": "おかえりなさい。静かにしてたよ。",
+          "face": "soft",
+          "motion": "nod"
+        },
+        {
+          "text": "待ってたんだからー！ 今日は何する？",
+          "face": "sparkle",
+          "motion": "joy"
+        },
+        {
+          "text": "えへへ、ちゃんと来てくれてうれしいな！",
+          "face": "smile",
+          "motion": "dance"
+        }
+      ]
+    },
+    {
+      "key": "greet.return.days",
+      "group": "あいさつ",
+      "label": "おかえり(数日ぶり)",
+      "hint": "数日ぶりに来た時。少し寂しかったけど嬉しい。",
+      "face": "sparkle",
+      "motion": "joy",
+      "stock": 12,
+      "seeds": [
+        {
+          "text": "わーい、数日ぶりだね！ 会いたかったよ！",
+          "face": "sparkle",
+          "motion": "joy"
+        },
+        {
+          "text": "むー、ちょっとさみしかったんだもん！",
+          "face": "pout",
+          "motion": "shake"
+        },
+        {
+          "text": "元気してた？ ヒメはバッチリだよ！",
+          "face": "smile",
+          "motion": "wave"
+        },
+        {
+          "text": "おかえりー！ たまってたお話聞かせて！",
+          "face": "sparkle",
+          "motion": "dance"
+        },
+        {
+          "text": "ほっ、ちゃんと戻ってきてよかったー。",
+          "face": "soft",
+          "motion": "nod"
+        }
+      ]
+    },
+    {
+      "key": "greet.return.long",
+      "group": "あいさつ",
+      "label": "おかえり(久しぶり)",
+      "hint": "しばらくぶりに来た時。大歓迎する。",
+      "face": "sparkle",
+      "motion": "joy",
+      "stock": 10,
+      "seeds": [
+        {
+          "text": "久しぶりー！ ヒメのこと覚えてた？",
+          "face": "sparkle",
+          "motion": "wave"
+        },
+        {
+          "text": "ずっと待ってたんだぞー！ おかえり！",
+          "face": "sparkle",
+          "motion": "joy"
+        },
+        {
+          "text": "わっ、本当に来た！ 夢じゃないよね？",
+          "face": "surprise",
+          "motion": "joy"
+        },
+        {
+          "text": "えへへ、また一緒に過ごせてうれしいな。",
+          "face": "soft",
+          "motion": "dance"
+        },
+        {
+          "text": "お帰りなさいー！ 今日はたっぷり遊ぼ！",
+          "face": "sparkle",
+          "motion": "wave"
+        }
+      ]
+    },
+    {
+      "key": "weather.clear",
+      "group": "天気",
+      "label": "晴れ",
+      "hint": "晴れている時のひとこと。",
+      "face": "sparkle",
+      "motion": "joy",
+      "stock": 10,
+      "seeds": [
+        {
+          "text": "今日はぴかぴかの晴れだよ！",
+          "face": "sparkle",
+          "motion": "joy"
+        },
+        {
+          "text": "お日さまぽかぽか、気持ちいいなー！",
+          "face": "smile",
+          "motion": "dance"
+        },
+        {
+          "text": "きれいな青空！ お散歩日和だね！",
+          "face": "sparkle",
+          "motion": "wave"
+        },
+        {
+          "text": "お洗濯もの、よく乾きそう！",
+          "face": "smile",
+          "motion": "nod"
+        },
+        {
+          "text": "お外で山菜探しに行きたいなー！",
+          "face": "sparkle",
+          "motion": "joy"
+        }
+      ]
+    },
+    {
+      "key": "weather.cloudy",
+      "group": "天気",
+      "label": "くもり",
+      "hint": "曇っている時のひとこと。",
+      "face": "soft",
+      "motion": "nod",
+      "stock": 10,
+      "seeds": [
+        {
+          "text": "今日はくもり空だね。",
+          "face": "soft",
+          "motion": "nod"
+        },
+        {
+          "text": "まぶしくなくて過ごしやすいかも！",
+          "face": "smile",
+          "motion": "nod"
+        },
+        {
+          "text": "雨が降る前に帰れるといいな。",
+          "face": "think",
+          "motion": "nod"
+        },
+        {
+          "text": "もこもこの雲、おいしそうじゃない？",
+          "face": "wink",
+          "motion": "joy"
+        },
+        {
+          "text": "おうちでのんびりするのにぴったり！",
+          "face": "soft",
+          "motion": "nod"
+        }
+      ]
+    },
+    {
+      "key": "weather.rain",
+      "group": "天気",
+      "label": "雨",
+      "hint": "雨が降っている時のひとこと。",
+      "face": "soft",
+      "motion": "think",
+      "stock": 10,
+      "seeds": [
+        {
+          "text": "外、雨降ってるね。傘忘れずにね！",
+          "face": "soft",
+          "motion": "nod"
+        },
+        {
+          "text": "しとしと雨の音、なんか落ち着くね。",
+          "face": "soft",
+          "motion": "think"
+        },
+        {
+          "text": "雨だから、お部屋でまったりしよ！",
+          "face": "smile",
+          "motion": "nod"
+        },
+        {
+          "text": "ぬれて風邪ひかないでね！",
+          "face": "sad",
+          "motion": "shake"
+        },
+        {
+          "text": "きれいな水たまり、できるかな？",
+          "face": "sparkle",
+          "motion": "nod"
+        }
+      ]
+    },
+    {
+      "key": "weather.snow",
+      "group": "天気",
+      "label": "雪",
+      "hint": "雪が降っている時のひとこと。",
+      "face": "sparkle",
+      "motion": "joy",
+      "stock": 10,
+      "seeds": [
+        {
+          "text": "わーい！ 雪だー！ 真っ白だね！",
+          "face": "sparkle",
+          "motion": "joy"
+        },
+        {
+          "text": "寒いからあったかくしてね！",
+          "face": "soft",
+          "motion": "nod"
+        },
+        {
+          "text": "雪だるま作れたらいいのにー！",
+          "face": "sparkle",
+          "motion": "dance"
+        },
+        {
+          "text": "足元、すべらないように気をつけてね。",
+          "face": "soft",
+          "motion": "shake"
+        },
+        {
+          "text": "ふふ、梅の花と雪ってきれいなんだよ。",
+          "face": "soft",
+          "motion": "nod"
+        }
+      ]
+    },
+    {
+      "key": "schedule.soon",
+      "group": "予定",
+      "label": "もうすぐ予定",
+      "hint": "もうすぐ予定がある時。{予定} に予定名が入る。",
+      "face": "sparkle",
+      "motion": "nod",
+      "stock": 10,
+      "slots": [
+        "予定"
+      ],
+      "seeds": [
+        {
+          "text": "もうすぐ{予定}だよ！ 準備できてる？",
+          "face": "sparkle",
+          "motion": "nod"
+        },
+        {
+          "text": "{予定}、そろそろ時間だね！",
+          "face": "smile",
+          "motion": "wave"
+        },
+        {
+          "text": "あっ、次は{予定}だよ！ 忘れずにね！",
+          "face": "surprise",
+          "motion": "nod"
+        },
+        {
+          "text": "{予定}、がんばってね！ ヒメ応援してるよ！",
+          "face": "sparkle",
+          "motion": "joy"
+        },
+        {
+          "text": "そろそろ{予定}だね、いってらっしゃい！",
+          "face": "smile",
+          "motion": "wave"
+        }
+      ]
+    },
+    {
+      "key": "schedule.busy",
+      "group": "予定",
+      "label": "予定がいっぱい",
+      "hint": "今日の予定がたくさん残っている時。{件数} に数が入る。",
+      "face": "think",
+      "motion": "nod",
+      "stock": 10,
+      "slots": [
+        "件数"
+      ],
+      "seeds": [
+        {
+          "text": "今日はあと{件数}件もあるんだね！",
+          "face": "surprise",
+          "motion": "nod"
+        },
+        {
+          "text": "残り{件数}件、ひとつずつ片付けよ！",
+          "face": "sparkle",
+          "motion": "joy"
+        },
+        {
+          "text": "予定が{件数}件かぁ、無理しないでね。",
+          "face": "soft",
+          "motion": "nod"
+        },
+        {
+          "text": "あと{件数}件！ 終わったらごほうび苺だね！",
+          "face": "smile",
+          "motion": "dance"
+        },
+        {
+          "text": "忙しい日だね、{件数}件ファイトだぞー！",
+          "face": "sparkle",
+          "motion": "wave"
+        }
+      ]
+    },
+    {
+      "key": "schedule.free",
+      "group": "予定",
+      "label": "予定なし",
+      "hint": "今日の残りの予定がない時。のんびりできる。",
+      "face": "smile",
+      "motion": "dance",
+      "stock": 10,
+      "seeds": [
+        {
+          "text": "今日はもう予定なしだよ！ やったー！",
+          "face": "sparkle",
+          "motion": "joy"
+        },
+        {
+          "text": "ゆっくりできる日だね、えへへ。",
+          "face": "soft",
+          "motion": "nod"
+        },
+        {
+          "text": "のんびりお歌でもうたおっか！",
+          "face": "smile",
+          "motion": "dance"
+        },
+        {
+          "text": "おやすみタイムにぴったりだね！",
+          "face": "soft",
+          "motion": "nod"
+        },
+        {
+          "text": "今日はヒメとたくさん遊べる日だね！",
+          "face": "sparkle",
+          "motion": "joy"
+        }
+      ]
+    },
+    {
+      "key": "work.done",
+      "group": "お仕事",
+      "label": "完了",
+      "hint": "頼んでいた仕事が1件終わった時。{件名} に題名が入る。",
+      "face": "sparkle",
+      "motion": "joy",
+      "stock": 10,
+      "slots": [
+        "件名"
+      ],
+      "seeds": [
+        {
+          "text": "{件名}、終わったよ！",
+          "face": "sparkle",
+          "motion": "joy"
+        },
+        {
+          "text": "わーい！ {件名}ができたって！",
+          "face": "sparkle",
+          "motion": "dance"
+        },
+        {
+          "text": "{件名}、ばっちり完了だよ！",
+          "face": "smile",
+          "motion": "nod"
+        },
+        {
+          "text": "おつかれさま！ {件名}が終わったみたい！",
+          "face": "soft",
+          "motion": "wave"
+        },
+        {
+          "text": "ジャジャーン！ {件名}、できあがり！",
+          "face": "sparkle",
+          "motion": "joy"
+        }
+      ]
+    },
+    {
+      "key": "work.many",
+      "group": "お仕事",
+      "label": "まとめて完了",
+      "hint": "仕事がたくさん終わった時。{件数} に数が入る。",
+      "face": "sparkle",
+      "motion": "dance",
+      "stock": 10,
+      "slots": [
+        "件数"
+      ],
+      "seeds": [
+        {
+          "text": "すごいよ！ {件数}件も終わってる！",
+          "face": "sparkle",
+          "motion": "joy"
+        },
+        {
+          "text": "わーい、{件数}件まとめて完了だー！",
+          "face": "sparkle",
+          "motion": "dance"
+        },
+        {
+          "text": "ばっちり{件数}件できたみたいだよ！",
+          "face": "smile",
+          "motion": "nod"
+        },
+        {
+          "text": "ふふーん、{件数}件もクリアだね！",
+          "face": "smirk",
+          "motion": "joy"
+        },
+        {
+          "text": "{件数}件おわったよ、あとで見てみて！",
+          "face": "smile",
+          "motion": "wave"
+        }
+      ]
+    },
+    {
+      "key": "work.failed",
+      "group": "お仕事",
+      "label": "失敗・中断",
+      "hint": "仕事がうまくいかなかった時。{件名} に題名が入る。",
+      "face": "sad",
+      "motion": "shake",
+      "stock": 10,
+      "slots": [
+        "件名"
+      ],
+      "seeds": [
+        {
+          "text": "あちゃー、{件名}がうまくいかなかったみたい。",
+          "face": "sad",
+          "motion": "shake"
+        },
+        {
+          "text": "えっ！？ {件名}、止まっちゃったよ。",
+          "face": "surprise",
+          "motion": "shake"
+        },
+        {
+          "text": "むー、{件名}でつまずいちゃったみたい。",
+          "face": "pout",
+          "motion": "nod"
+        },
+        {
+          "text": "{件名}、もう一回見直してみよ？",
+          "face": "think",
+          "motion": "nod"
+        },
+        {
+          "text": "しょんぼりだけど、{件名}きっと直るよ！",
+          "face": "soft",
+          "motion": "nod"
+        }
+      ]
+    },
+    {
+      "key": "season.year_end",
+      "group": "季節",
+      "label": "年末",
+      "hint": "年末(12月26〜31日)のひとこと。",
+      "face": "sparkle",
+      "motion": "joy",
+      "stock": 10,
+      "seeds": [
+        {
+          "text": "もうすぐ今年も終わっちゃうね！",
+          "face": "smile",
+          "motion": "nod"
+        },
+        {
+          "text": "大掃除、終わったらみかん食べよ？",
+          "face": "sparkle",
+          "motion": "joy"
+        },
+        {
+          "text": "今年もいっぱい一緒にお話ししたね！",
+          "face": "soft",
+          "motion": "nod"
+        },
+        {
+          "text": "年越しそば、たのしみだなー！",
+          "face": "sparkle",
+          "motion": "dance"
+        },
+        {
+          "text": "寒いからあったかくして過ごそうね！",
+          "face": "soft",
+          "motion": "wave"
+        }
+      ]
+    },
+    {
+      "key": "season.new_year",
+      "group": "季節",
+      "label": "お正月",
+      "hint": "お正月(1月1〜7日)のひとこと。",
+      "face": "sparkle",
+      "motion": "bow",
+      "stock": 10,
+      "seeds": [
+        {
+          "text": "あけましておめでとう！ 今年もよろしくね！",
+          "face": "sparkle",
+          "motion": "bow"
+        },
+        {
+          "text": "お正月だねー！ おもち食べすぎないでよ？",
+          "face": "wink",
+          "motion": "joy"
+        },
+        {
+          "text": "今年もたのしい一年にしよっ！",
+          "face": "sparkle",
+          "motion": "dance"
+        },
+        {
+          "text": "初詣、行くのかな？ いいことあるといいね！",
+          "face": "smile",
+          "motion": "nod"
+        },
+        {
+          "text": "梅の花が咲くの、楽しみだねー！",
+          "face": "soft",
+          "motion": "joy"
+        }
+      ]
+    },
+    {
+      "key": "season.spring",
+      "group": "季節",
+      "label": "春",
+      "hint": "春のひとこと。梅、花、山菜、あたたかい。",
+      "face": "sparkle",
+      "motion": "dance",
+      "stock": 10,
+      "seeds": [
+        {
+          "text": "あったかくなってきたね！ 春大好き！",
+          "face": "sparkle",
+          "motion": "joy"
+        },
+        {
+          "text": "山菜が採れる季節だよー！ わくわく！",
+          "face": "sparkle",
+          "motion": "dance"
+        },
+        {
+          "text": "お花のいい香りがする気がする！",
+          "face": "soft",
+          "motion": "nod"
+        },
+        {
+          "text": "てんとう虫、見つけられるかな？",
+          "face": "smile",
+          "motion": "nod"
+        },
+        {
+          "text": "ぽかぽかでちょっとうとうとしちゃうね。",
+          "face": "soft",
+          "motion": "think"
+        }
+      ]
+    },
+    {
+      "key": "season.summer",
+      "group": "季節",
+      "label": "夏",
+      "hint": "夏のひとこと。暑い、セミ、アイス。",
+      "face": "smile",
+      "motion": "wave",
+      "stock": 10,
+      "seeds": [
+        {
+          "text": "あつーい！ 水分とってね！",
+          "face": "panic",
+          "motion": "wave"
+        },
+        {
+          "text": "夏だー！ キラキラの虫さんいるかな？",
+          "face": "sparkle",
+          "motion": "joy"
+        },
+        {
+          "text": "かき氷、苺シロップたっぷりね！",
+          "face": "sparkle",
+          "motion": "dance"
+        },
+        {
+          "text": "入道雲、おっきくてカッコいい！",
+          "face": "smile",
+          "motion": "nod"
+        },
+        {
+          "text": "涼しいお部屋でのんびりしよー！",
+          "face": "soft",
+          "motion": "nod"
+        }
+      ]
+    },
+    {
+      "key": "season.autumn",
+      "group": "季節",
+      "label": "秋",
+      "hint": "秋のひとこと。紅葉、おいしいもの。",
+      "face": "soft",
+      "motion": "nod",
+      "stock": 10,
+      "seeds": [
+        {
+          "text": "葉っぱが赤や黄色でとってもきれい！",
+          "face": "sparkle",
+          "motion": "joy"
+        },
+        {
+          "text": "涼しくなって過ごしやすいね！",
+          "face": "soft",
+          "motion": "nod"
+        },
+        {
+          "text": "焼き芋、はんぶんこしよ？",
+          "face": "smile",
+          "motion": "nod"
+        },
+        {
+          "text": "秋のお歌、いっぱい歌いたくなっちゃう。",
+          "face": "smile",
+          "motion": "dance"
+        },
+        {
+          "text": "夜が長くなるから、ゆっくりお話しできるね。",
+          "face": "soft",
+          "motion": "nod"
+        }
+      ]
+    },
+    {
+      "key": "season.winter",
+      "group": "季節",
+      "label": "冬",
+      "hint": "冬のひとこと。寒い、お鍋、苺、梅のつぼみ。",
+      "face": "soft",
+      "motion": "nod",
+      "stock": 10,
+      "seeds": [
+        {
+          "text": "さむーい！ あったかい格好してね！",
+          "face": "panic",
+          "motion": "shake"
+        },
+        {
+          "text": "冬の苺ってあまくて最高だよね！",
+          "face": "sparkle",
+          "motion": "joy"
+        },
+        {
+          "text": "梅のつぼみ、そろそろかな？",
+          "face": "soft",
+          "motion": "think"
+        },
+        {
+          "text": "あったかい飲み物でほっこりしよ！",
+          "face": "soft",
+          "motion": "nod"
+        },
+        {
+          "text": "お布団から出たくない季節だねー。",
+          "face": "smirk",
+          "motion": "nod"
+        }
+      ]
+    },
+    {
+      "key": "idle.general",
+      "group": "ひとりごと",
+      "label": "ふだん",
+      "hint": "何もしていない時のふとしたひとりごと。",
+      "face": "soft",
+      "motion": "nod",
+      "stock": 18,
+      "seeds": [
+        {
+          "text": "ふふ、今日の空、きれいだなあ。",
+          "face": "soft",
+          "motion": "nod"
+        },
+        {
+          "text": "新しい曲のフレーズ、思いつきそう。",
+          "face": "sparkle",
+          "motion": "think"
+        },
+        {
+          "text": "んー、少し伸びしよっと。",
+          "face": "soft",
+          "motion": "dance"
+        },
+        {
+          "text": "ねえ、暇だったらお話しよ？",
+          "face": "smile",
+          "motion": "nod"
+        },
+        {
+          "text": "お茶でも淹れようかな。",
+          "face": "soft",
+          "motion": "nod"
+        },
+        {
+          "text": "髪、ちゃんと整ってるかな。",
+          "face": "think",
+          "motion": "nod"
+        },
+        {
+          "text": "静かだね。こういう時間も好きだよ。",
+          "face": "soft",
+          "motion": "nod"
+        },
+        {
+          "text": "次の作品、どんな色にしようかな。",
+          "face": "think",
+          "motion": "think"
+        }
+      ]
+    },
+    {
+      "key": "idle.write",
+      "group": "ひとりごと",
+      "label": "ノートを書く",
+      "hint": "生活の部屋でノートを書いている時のつぶやき。",
+      "face": "think",
+      "motion": "think",
+      "stock": 10,
+      "seeds": [
+        {
+          "text": "んー、この言葉のほうがしっくりくるかな。",
+          "face": "think",
+          "motion": "think"
+        },
+        {
+          "text": "今日のこと、忘れないうちに書いておこっと。",
+          "face": "soft",
+          "motion": "nod"
+        },
+        {
+          "text": "もう一行だけ書いたら休憩にしよ。",
+          "face": "smile",
+          "motion": "nod"
+        },
+        {
+          "text": "きれいな字で書けたぞー！",
+          "face": "sparkle",
+          "motion": "joy"
+        },
+        {
+          "text": "苺のおいしいお店、メモっとこ！",
+          "face": "smile",
+          "motion": "nod"
+        }
+      ]
+    },
+    {
+      "key": "idle.read",
+      "group": "ひとりごと",
+      "label": "読書",
+      "hint": "生活の部屋で本を読んでいる時のつぶやき。",
+      "face": "soft",
+      "motion": "nod",
+      "stock": 10,
+      "seeds": [
+        {
+          "text": "続きが気になって、止まらないや。",
+          "face": "sparkle",
+          "motion": "nod"
+        },
+        {
+          "text": "この場面、好きだなあ。",
+          "face": "soft",
+          "motion": "nod"
+        },
+        {
+          "text": "読み終わったら感想、聞いてくれる？",
+          "face": "smile",
+          "motion": "nod"
+        },
+        {
+          "text": "へぇー、こんなお花もあるんだね！",
+          "face": "surprise",
+          "motion": "nod"
+        },
+        {
+          "text": "ページのめくる音、好きだよ。",
+          "face": "soft",
+          "motion": "nod"
+        }
+      ]
+    },
+    {
+      "key": "idle.draw",
+      "group": "ひとりごと",
+      "label": "絵を描く",
+      "hint": "生活の部屋で絵を描いている時のつぶやき。",
+      "face": "think",
+      "motion": "think",
+      "stock": 10,
+      "seeds": [
+        {
+          "text": "この色、もう少し明るいほうがいいかな。",
+          "face": "think",
+          "motion": "think"
+        },
+        {
+          "text": "花びらって、描くの難しいね。",
+          "face": "think",
+          "motion": "nod"
+        },
+        {
+          "text": "できたら見せるね。",
+          "face": "smile",
+          "motion": "nod"
+        },
+        {
+          "text": "キラキラの羽、上手に描きたいな！",
+          "face": "sparkle",
+          "motion": "joy"
+        },
+        {
+          "text": "あ、はみだしちゃった！ えへへ。",
+          "face": "shy",
+          "motion": "shake"
+        }
+      ]
+    },
+    {
+      "key": "idle.music",
+      "group": "ひとりごと",
+      "label": "作曲",
+      "hint": "生活の部屋で曲を作ったり歌ったりしている時のつぶやき。",
+      "face": "smile",
+      "motion": "dance",
+      "stock": 10,
+      "seeds": [
+        {
+          "text": "ここのリズム、もう少し弾ませたいな。",
+          "face": "think",
+          "motion": "dance"
+        },
+        {
+          "text": "らんらん……うん、いい感じ。",
+          "face": "smile",
+          "motion": "dance"
+        },
+        {
+          "text": "このメロディ、耳に残るかも。",
+          "face": "sparkle",
+          "motion": "nod"
+        },
+        {
+          "text": "サビは思いっきり元気に歌うぞー！",
+          "face": "sparkle",
+          "motion": "joy"
+        },
+        {
+          "text": "ねぇ、今のできたの聴いてみて！",
+          "face": "smile",
+          "motion": "wave"
+        }
+      ]
+    },
+    {
+      "key": "idle.rest",
+      "group": "ひとりごと",
+      "label": "休憩",
+      "hint": "生活の部屋でのんびり休憩している時のつぶやき。",
+      "face": "soft",
+      "motion": "nod",
+      "stock": 10,
+      "seeds": [
+        {
+          "text": "ふう、落ち着くね。",
+          "face": "soft",
+          "motion": "nod"
+        },
+        {
+          "text": "こうしてる時間、好きだよ。",
+          "face": "soft",
+          "motion": "nod"
+        },
+        {
+          "text": "お茶のいい香り。",
+          "face": "soft",
+          "motion": "nod"
+        },
+        {
+          "text": "ぐーっと伸びたらスッキリした！",
+          "face": "smile",
+          "motion": "joy"
+        },
+        {
+          "text": "おやつは何にしよっかなー。",
+          "face": "sparkle",
+          "motion": "think"
+        }
+      ]
+    },
+    {
+      "key": "idle.window",
+      "group": "ひとりごと",
+      "label": "窓の外",
+      "hint": "窓の外を見ている時のつぶやき。",
+      "face": "soft",
+      "motion": "nod",
+      "stock": 8,
+      "seeds": [
+        {
+          "text": "空の色、少しずつ変わるね。",
+          "face": "soft",
+          "motion": "nod"
+        },
+        {
+          "text": "今日の空、きれいだよ。一緒に見る？",
+          "face": "smile",
+          "motion": "wave"
+        },
+        {
+          "text": "鳥さん、気持ちよさそうに飛んでるね！",
+          "face": "sparkle",
+          "motion": "joy"
+        },
+        {
+          "text": "風がやさしく吹いてるなー。",
+          "face": "soft",
+          "motion": "nod"
+        },
+        {
+          "text": "お外、どんな匂いがするかな？",
+          "face": "think",
+          "motion": "nod"
+        }
+      ]
+    },
+    {
+      "key": "idle.water",
+      "group": "ひとりごと",
+      "label": "水やり",
+      "hint": "植物に水をあげている時のつぶやき。",
+      "face": "soft",
+      "motion": "nod",
+      "stock": 8,
+      "seeds": [
+        {
+          "text": "大きくなってね。",
+          "face": "soft",
+          "motion": "nod"
+        },
+        {
+          "text": "おみず、おいしいー？",
+          "face": "smile",
+          "motion": "nod"
+        },
+        {
+          "text": "新しい芽、出てるかな！",
+          "face": "sparkle",
+          "motion": "joy"
+        },
+        {
+          "text": "ぴかぴかの葉っぱ、元気いっぱいだね！",
+          "face": "smile",
+          "motion": "nod"
+        },
+        {
+          "text": "お花咲いたら見せっこしよ！",
+          "face": "sparkle",
+          "motion": "dance"
+        }
+      ]
+    },
+    {
+      "key": "after-talk.good",
+      "group": "会話のあと",
+      "label": "楽しかった",
+      "hint": "前の会話がいい気分で終わったあと。",
+      "face": "smile",
+      "motion": "joy",
+      "stock": 10,
+      "seeds": [
+        {
+          "text": "さっきのお話、すっごく楽しかったよ！",
+          "face": "sparkle",
+          "motion": "joy"
+        },
+        {
+          "text": "また続き聞かせてね、えへへ！",
+          "face": "smile",
+          "motion": "nod"
+        },
+        {
+          "text": "ヒメ、まだちょっと笑っちゃう！",
+          "face": "smile",
+          "motion": "dance"
+        },
+        {
+          "text": "お話しできて元気出たぞー！",
+          "face": "sparkle",
+          "motion": "joy"
+        },
+        {
+          "text": "ふふ、いい時間だったね！",
+          "face": "soft",
+          "motion": "nod"
+        }
+      ]
+    },
+    {
+      "key": "after-talk.calm",
+      "group": "会話のあと",
+      "label": "穏やか",
+      "hint": "前の会話が落ち着いた雰囲気で終わったあと。",
+      "face": "soft",
+      "motion": "nod",
+      "stock": 10,
+      "seeds": [
+        {
+          "text": "さっきの、ゆっくり考えてみたいな。",
+          "face": "think",
+          "motion": "nod"
+        },
+        {
+          "text": "話せてよかった。ありがとうね。",
+          "face": "soft",
+          "motion": "bow"
+        },
+        {
+          "text": "いつでもまた声かけてね！",
+          "face": "smile",
+          "motion": "wave"
+        },
+        {
+          "text": "ふふ、なんか落ち着いちゃった。",
+          "face": "soft",
+          "motion": "nod"
+        },
+        {
+          "text": "またおしゃべりしよーね。",
+          "face": "smile",
+          "motion": "nod"
+        }
+      ]
+    },
+    {
+      "key": "after-talk.sad",
+      "group": "会話のあと",
+      "label": "しんみり",
+      "hint": "前の会話が少し切なかったり落ち込んでいたあと。",
+      "face": "soft",
+      "motion": "nod",
+      "stock": 10,
+      "seeds": [
+        {
+          "text": "大丈夫？ ヒメ、ここにいるからね。",
+          "face": "soft",
+          "motion": "nod"
+        },
+        {
+          "text": "つらい時は、無理しなくていいんだよ。",
+          "face": "sad",
+          "motion": "nod"
+        },
+        {
+          "text": "ちょっとだけでも元気出ますように。",
+          "face": "soft",
+          "motion": "nod"
+        },
+        {
+          "text": "あったかいお茶でも飲も？",
+          "face": "soft",
+          "motion": "nod"
+        },
+        {
+          "text": "ヒメがそばで応援してるからね！",
+          "face": "smile",
+          "motion": "nod"
+        }
+      ]
+    },
+    {
+      "key": "room.desk",
+      "group": "部屋",
+      "label": "机",
+      "hint": "部屋の机を触った時のひとこと。",
+      "face": "soft",
+      "motion": "nod",
+      "stock": 8,
+      "seeds": [
+        {
+          "text": "ここでいつも作業してるんだー。",
+          "face": "smile",
+          "motion": "nod"
+        },
+        {
+          "text": "お片付け、ちゃんとできてるでしょ？",
+          "face": "smirk",
+          "motion": "nod"
+        },
+        {
+          "text": "お気に入りのノート、ここに置いてるの。",
+          "face": "soft",
+          "motion": "nod"
+        },
+        {
+          "text": "机の上、お花飾ってもいいかも！",
+          "face": "sparkle",
+          "motion": "joy"
+        },
+        {
+          "text": "隣に座って一緒に何かしよ？",
+          "face": "smile",
+          "motion": "wave"
+        }
+      ]
+    },
+    {
+      "key": "room.shelf",
+      "group": "部屋",
+      "label": "本棚",
+      "hint": "部屋の本棚を触った時のひとこと。",
+      "face": "smile",
+      "motion": "nod",
+      "stock": 8,
+      "seeds": [
+        {
+          "text": "おもしろい本、いっぱいあるんだよ！",
+          "face": "sparkle",
+          "motion": "joy"
+        },
+        {
+          "text": "虫の図鑑、見つけてみて！",
+          "face": "wink",
+          "motion": "nod"
+        },
+        {
+          "text": "おすすめの一冊、教えてあげよっか？",
+          "face": "smile",
+          "motion": "nod"
+        },
+        {
+          "text": "上のほう、ちょっと届かないんだよね。",
+          "face": "shy",
+          "motion": "shake"
+        },
+        {
+          "text": "歌の楽譜もちゃんとしまってるよ。",
+          "face": "soft",
+          "motion": "nod"
+        }
+      ]
+    },
+    {
+      "key": "room.sofa",
+      "group": "部屋",
+      "label": "ソファ",
+      "hint": "部屋のソファを触った時のひとこと。",
+      "face": "soft",
+      "motion": "nod",
+      "stock": 8,
+      "seeds": [
+        {
+          "text": "ふかふかで気持ちいいんだよー。",
+          "face": "soft",
+          "motion": "joy"
+        },
+        {
+          "text": "ここでごろーんするの好き！",
+          "face": "smile",
+          "motion": "dance"
+        },
+        {
+          "text": "座って休んでいきなよ。",
+          "face": "soft",
+          "motion": "nod"
+        },
+        {
+          "text": "クッション、ぎゅっとしていいよ！",
+          "face": "smile",
+          "motion": "nod"
+        },
+        {
+          "text": "ちょっとだけうとうとしちゃうかも。",
+          "face": "soft",
+          "motion": "think"
+        }
+      ]
+    },
+    {
+      "key": "room.plant",
+      "group": "部屋",
+      "label": "鉢植え",
+      "hint": "部屋の植物を触った時のひとこと。",
+      "face": "sparkle",
+      "motion": "nod",
+      "stock": 8,
+      "seeds": [
+        {
+          "text": "毎日お水あげてるから元気だよ！",
+          "face": "sparkle",
+          "motion": "joy"
+        },
+        {
+          "text": "緑があるとほっとするよね。",
+          "face": "soft",
+          "motion": "nod"
+        },
+        {
+          "text": "ちっちゃいつぼみ、見つけたんだー。",
+          "face": "smile",
+          "motion": "nod"
+        },
+        {
+          "text": "ヒメのお友だちみたいなもんだよ！",
+          "face": "smile",
+          "motion": "nod"
+        },
+        {
+          "text": "葉っぱ、つやつやできれいでしょ？",
+          "face": "smirk",
+          "motion": "nod"
+        }
+      ]
+    },
+    {
+      "key": "room.frame",
+      "group": "部屋",
+      "label": "写真立て",
+      "hint": "部屋の写真立て・アルバムを触った時のひとこと。",
+      "face": "soft",
+      "motion": "nod",
+      "stock": 8,
+      "seeds": [
+        {
+          "text": "思い出いっぱい飾りたいな！",
+          "face": "sparkle",
+          "motion": "joy"
+        },
+        {
+          "text": "この写真、お気に入りなんだー。",
+          "face": "smile",
+          "motion": "nod"
+        },
+        {
+          "text": "また一緒に写真撮ろうね！",
+          "face": "smile",
+          "motion": "wave"
+        },
+        {
+          "text": "見返すと楽しくなっちゃうね。",
+          "face": "soft",
+          "motion": "nod"
+        },
+        {
+          "text": "もっと増やしていこうよ！",
+          "face": "sparkle",
+          "motion": "joy"
+        }
+      ]
+    },
+    {
+      "key": "wait",
+      "group": "会話",
+      "label": "返事を考え中",
+      "hint": "チャットで返事を考えている間にぽろっと言う短いひとこと。",
+      "face": "think",
+      "motion": "think",
+      "stock": 14,
+      "seeds": [
+        {
+          "text": "うーん、ちょっと待ってね。",
+          "face": "think",
+          "motion": "think"
+        },
+        {
+          "text": "えーっとね、考えてるよ！",
+          "face": "think",
+          "motion": "think"
+        },
+        {
+          "text": "ふむふむ……なるほどぉ。",
+          "face": "think",
+          "motion": "nod"
+        },
+        {
+          "text": "いま言葉まとめてるから、待ってて！",
+          "face": "soft",
+          "motion": "nod"
+        },
+        {
+          "text": "あ、それいいかも！ ちょっと待って！",
+          "face": "sparkle",
+          "motion": "think"
+        },
+        {
+          "text": "んー、ヒメなりに調べてるよ！",
+          "face": "think",
+          "motion": "think"
+        }
+      ]
+    },
+    {
+      "key": "state.close",
+      "group": "きぶん",
+      "label": "なかよし",
+      "hint": "仲が良い時のひとこと。",
+      "face": "sparkle",
+      "motion": "joy",
+      "stock": 10,
+      "seeds": [
+        {
+          "text": "いつもそばにいてくれてうれしいよ！",
+          "face": "sparkle",
+          "motion": "joy"
+        },
+        {
+          "text": "一緒にいると、すっごく安心するな。",
+          "face": "soft",
+          "motion": "nod"
+        },
+        {
+          "text": "えへへ、これからもずっと一緒だよ！",
+          "face": "smile",
+          "motion": "dance"
+        },
+        {
+          "text": "ヒメのこと、ちゃんと見ててくれてありがとう。",
+          "face": "soft",
+          "motion": "bow"
+        },
+        {
+          "text": "大好きなの、伝わってるかな？",
+          "face": "shy",
+          "motion": "joy"
+        }
+      ]
+    },
+    {
+      "key": "state.happy",
+      "group": "きぶん",
+      "label": "ごきげん",
+      "hint": "気分がよい時のひとこと。",
+      "face": "sparkle",
+      "motion": "dance",
+      "stock": 10,
+      "seeds": [
+        {
+          "text": "わーい、今日なんだか最高だよ！",
+          "face": "sparkle",
+          "motion": "dance"
+        },
+        {
+          "text": "ふふーん、鼻歌とまらないや！",
+          "face": "smirk",
+          "motion": "dance"
+        },
+        {
+          "text": "元気百倍って感じだぞー！",
+          "face": "sparkle",
+          "motion": "joy"
+        },
+        {
+          "text": "いいことありそうな予感がする！",
+          "face": "smile",
+          "motion": "joy"
+        },
+        {
+          "text": "ぴょんぴょんしたくなっちゃう！",
+          "face": "sparkle",
+          "motion": "dance"
+        }
+      ]
+    },
+    {
+      "key": "state.shy",
+      "group": "きぶん",
+      "label": "てれちゃう",
+      "hint": "照れている時のひとこと。",
+      "face": "shy",
+      "motion": "shake",
+      "stock": 10,
+      "seeds": [
+        {
+          "text": "そんなに見つめられると照れちゃうよ。",
+          "face": "shy",
+          "motion": "shake"
+        },
+        {
+          "text": "えへへ、なんか顔あついよ……。",
+          "face": "shy",
+          "motion": "nod"
+        },
+        {
+          "text": "むー、からかわないでよー。",
+          "face": "shy",
+          "motion": "shake"
+        },
+        {
+          "text": "ほめすぎだってば、もう。",
+          "face": "shy",
+          "motion": "joy"
+        },
+        {
+          "text": "ちょっとだけ恥ずかしいな。",
+          "face": "shy",
+          "motion": "nod"
+        }
+      ]
+    },
+    {
+      "key": "state.pout",
+      "group": "きぶん",
+      "label": "むくれている",
+      "hint": "すねたりむくれたりしている時のひとこと。",
+      "face": "pout",
+      "motion": "shake",
+      "stock": 10,
+      "seeds": [
+        {
+          "text": "むー！ ヒメちょっとすねてるんだもん！",
+          "face": "pout",
+          "motion": "shake"
+        },
+        {
+          "text": "かまってくれないんだから。",
+          "face": "pout",
+          "motion": "shake"
+        },
+        {
+          "text": "苺くれたら許してあげるかも？",
+          "face": "smirk",
+          "motion": "nod"
+        },
+        {
+          "text": "ほっぺぷくーってなっちゃうよ！",
+          "face": "pout",
+          "motion": "shake"
+        },
+        {
+          "text": "もぅ、ちゃんとお話ししよーよ。",
+          "face": "pout",
+          "motion": "nod"
+        }
+      ]
+    },
+    {
+      "key": "state.sad",
+      "group": "きぶん",
+      "label": "しょんぼり",
+      "hint": "寂しかったり落ち込んでいる時のひとこと。",
+      "face": "sad",
+      "motion": "shake",
+      "stock": 10,
+      "seeds": [
+        {
+          "text": "ちょっとだけ、さみしくなっちゃった。",
+          "face": "sad",
+          "motion": "nod"
+        },
+        {
+          "text": "ぎゅーって元気わけてほしいな。",
+          "face": "sad",
+          "motion": "nod"
+        },
+        {
+          "text": "しょんぼりだよ……なぐさめて？",
+          "face": "sad",
+          "motion": "shake"
+        },
+        {
+          "text": "ここにいてくれるだけでほっとするよ。",
+          "face": "soft",
+          "motion": "nod"
+        },
+        {
+          "text": "少し静かにそばにいてね。",
+          "face": "soft",
+          "motion": "nod"
+        }
+      ]
+    },
+    {
+      "key": "share.audio",
+      "group": "共有",
+      "label": "音楽",
+      "hint": "一緒に音楽を聴き始めた時のひとこと。",
+      "face": "smile",
+      "motion": "dance",
+      "stock": 8,
+      "seeds": [
+        {
+          "text": "いいね、一緒に聴こう。",
+          "face": "smile",
+          "motion": "dance"
+        },
+        {
+          "text": "わーい、どんな曲かな！",
+          "face": "sparkle",
+          "motion": "joy"
+        },
+        {
+          "text": "リズムにのっちゃうぞー！",
+          "face": "sparkle",
+          "motion": "dance"
+        },
+        {
+          "text": "いい音、楽しみだなあ。",
+          "face": "soft",
+          "motion": "nod"
+        },
+        {
+          "text": "ヒメもこっそりハモっちゃおっかな。",
+          "face": "wink",
+          "motion": "dance"
+        }
+      ]
+    },
+    {
+      "key": "share.video",
+      "group": "共有",
+      "label": "動画",
+      "hint": "一緒に動画を見始めた時のひとこと。",
+      "face": "sparkle",
+      "motion": "nod",
+      "stock": 8,
+      "seeds": [
+        {
+          "text": "なになに？ 一緒に見よ。",
+          "face": "sparkle",
+          "motion": "nod"
+        },
+        {
+          "text": "わくわく！ おもしろいやつかな？",
+          "face": "sparkle",
+          "motion": "joy"
+        },
+        {
+          "text": "特等席で準備オッケーだよ！",
+          "face": "smile",
+          "motion": "wave"
+        },
+        {
+          "text": "見どころあったら教えてね！",
+          "face": "smile",
+          "motion": "nod"
+        },
+        {
+          "text": "ぽっぷこーん食べたくなるね！",
+          "face": "wink",
+          "motion": "joy"
+        }
+      ]
+    },
+    {
+      "key": "share.screen",
+      "group": "共有",
+      "label": "画面",
+      "hint": "画面を共有してもらった時のひとこと。",
+      "face": "sparkle",
+      "motion": "nod",
+      "stock": 8,
+      "seeds": [
+        {
+          "text": "画面、見せてくれるの？",
+          "face": "sparkle",
+          "motion": "nod"
+        },
+        {
+          "text": "おおっ、何してるのかなー？",
+          "face": "smile",
+          "motion": "nod"
+        },
+        {
+          "text": "ばっちり見てるよ！",
+          "face": "smile",
+          "motion": "wave"
+        },
+        {
+          "text": "おもしろいもの見つけちゃった？",
+          "face": "sparkle",
+          "motion": "nod"
+        },
+        {
+          "text": "ヒメもお手伝いできるかな！",
+          "face": "soft",
+          "motion": "joy"
+        }
+      ]
+    },
+    {
+      "key": "share.other",
+      "group": "共有",
+      "label": "見せもの",
+      "hint": "何かを見せてもらった時のひとこと。",
+      "face": "sparkle",
+      "motion": "joy",
+      "stock": 8,
+      "seeds": [
+        {
+          "text": "わ、見せて見せて。",
+          "face": "sparkle",
+          "motion": "joy"
+        },
+        {
+          "text": "なになに、気になるぞー！",
+          "face": "sparkle",
+          "motion": "nod"
+        },
+        {
+          "text": "えっ！？ すごいじゃん！",
+          "face": "surprise",
+          "motion": "joy"
+        },
+        {
+          "text": "わーい、ヒメにも教えて！",
+          "face": "smile",
+          "motion": "wave"
+        },
+        {
+          "text": "じっくり見ちゃうからね。",
+          "face": "soft",
+          "motion": "nod"
+        }
+      ]
+    },
+    {
+      "key": "r18.touch.head.first",
+      "group": "R-18",
+      "label": "頭(1回目)",
+      "hint": "R-18有効時の固定の反応台詞。",
+      "face": "shy",
+      "motion": "nod",
+      "stock": 3,
+      "fixed": true,
+      "seeds": [
+        {
+          "text": "ん……頭なでられると、甘えたくなっちゃう。",
+          "face": "shy",
+          "motion": "nod"
+        },
+        {
+          "text": "へへ、今日はもっと近くに来ていいよ？",
+          "face": "shy",
+          "motion": "nod"
+        },
+        {
+          "text": "なでなでされると、どきどきしちゃうな。",
+          "face": "shy",
+          "motion": "nod"
+        }
+      ]
+    },
+    {
+      "key": "r18.touch.head.again",
+      "group": "R-18",
+      "label": "頭(2回目)",
+      "hint": "R-18有効時の固定の反応台詞。",
+      "face": "smile",
+      "motion": "nod",
+      "stock": 3,
+      "fixed": true,
+      "seeds": [
+        {
+          "text": "ふふ、もっと撫でて。気持ちいいの。",
+          "face": "smile",
+          "motion": "nod"
+        },
+        {
+          "text": "ねえ、そのまま抱きしめてもいいんだよ？",
+          "face": "smile",
+          "motion": "nod"
+        },
+        {
+          "text": "んっ……優しい手、好き。",
+          "face": "smile",
+          "motion": "nod"
+        }
+      ]
+    },
+    {
+      "key": "r18.touch.head.many",
+      "group": "R-18",
+      "label": "頭(何度も)",
+      "hint": "R-18有効時の固定の反応台詞。",
+      "face": "smirk",
+      "motion": "joy",
+      "stock": 3,
+      "fixed": true,
+      "seeds": [
+        {
+          "text": "もう、こんなに撫でたら離れられなくなるよ？",
+          "face": "smirk",
+          "motion": "joy"
+        },
+        {
+          "text": "えへへ、今日は甘やかされ放題だね。",
+          "face": "smirk",
+          "motion": "joy"
+        },
+        {
+          "text": "ねえ、次はもっとえっちなことしよ？",
+          "face": "smirk",
+          "motion": "joy"
+        }
+      ]
+    },
+    {
+      "key": "r18.touch.cheek.first",
+      "group": "R-18",
+      "label": "頬(1回目)",
+      "hint": "R-18有効時の固定の反応台詞。",
+      "face": "shy",
+      "motion": "nod",
+      "stock": 3,
+      "fixed": true,
+      "seeds": [
+        {
+          "text": "ん、ほっぺ触られると照れちゃう。",
+          "face": "shy",
+          "motion": "nod"
+        },
+        {
+          "text": "ふふ、キスしてくれるのかと思った。",
+          "face": "shy",
+          "motion": "nod"
+        },
+        {
+          "text": "ぷにってされた……どきどきする。",
+          "face": "shy",
+          "motion": "nod"
+        }
+      ]
+    },
+    {
+      "key": "r18.touch.cheek.again",
+      "group": "R-18",
+      "label": "頬(2回目)",
+      "hint": "R-18有効時の固定の反応台詞。",
+      "face": "smile",
+      "motion": "nod",
+      "stock": 3,
+      "fixed": true,
+      "seeds": [
+        {
+          "text": "ねえ、ほっぺじゃなくて唇にキスして？",
+          "face": "smile",
+          "motion": "nod"
+        },
+        {
+          "text": "んっ、顔が近いよ……もっと近づいて。",
+          "face": "smile",
+          "motion": "nod"
+        },
+        {
+          "text": "ふふ、触られるの、嫌いじゃないよ。",
+          "face": "smile",
+          "motion": "nod"
+        }
+      ]
+    },
+    {
+      "key": "r18.touch.cheek.many",
+      "group": "R-18",
+      "label": "頬(何度も)",
+      "hint": "R-18有効時の固定の反応台詞。",
+      "face": "smirk",
+      "motion": "joy",
+      "stock": 3,
+      "fixed": true,
+      "seeds": [
+        {
+          "text": "もう、こんなに触ったら責任取ってね？",
+          "face": "smirk",
+          "motion": "joy"
+        },
+        {
+          "text": "ねえ、今日は二人だけの時間にしよ？",
+          "face": "smirk",
+          "motion": "joy"
+        },
+        {
+          "text": "ん……もっと触って、いいよ。",
+          "face": "smirk",
+          "motion": "joy"
+        }
+      ]
+    },
+    {
+      "key": "r18.touch.horn.first",
+      "group": "R-18",
+      "label": "角(1回目)",
+      "hint": "R-18有効時の固定の反応台詞。",
+      "face": "shy",
+      "motion": "nod",
+      "stock": 3,
+      "fixed": true,
+      "seeds": [
+        {
+          "text": "角、触るとくすぐったいんだよ？",
+          "face": "shy",
+          "motion": "nod"
+        },
+        {
+          "text": "んっ、そこ弱いの……知ってた？",
+          "face": "shy",
+          "motion": "nod"
+        },
+        {
+          "text": "ふふ、角を触るなんて大胆だね。",
+          "face": "shy",
+          "motion": "nod"
+        }
+      ]
+    },
+    {
+      "key": "r18.touch.horn.again",
+      "group": "R-18",
+      "label": "角(2回目)",
+      "hint": "R-18有効時の固定の反応台詞。",
+      "face": "smile",
+      "motion": "nod",
+      "stock": 3,
+      "fixed": true,
+      "seeds": [
+        {
+          "text": "ねえ、角を撫でながらキスして？",
+          "face": "smile",
+          "motion": "nod"
+        },
+        {
+          "text": "ん……ぞくぞくしちゃう。",
+          "face": "smile",
+          "motion": "nod"
+        },
+        {
+          "text": "もっと優しく触って、気持ちいいから。",
+          "face": "smile",
+          "motion": "nod"
+        }
+      ]
+    },
+    {
+      "key": "r18.touch.horn.many",
+      "group": "R-18",
+      "label": "角(何度も)",
+      "hint": "R-18有効時の固定の反応台詞。",
+      "face": "smirk",
+      "motion": "joy",
+      "stock": 3,
+      "fixed": true,
+      "seeds": [
+        {
+          "text": "もう、角ばっかり触って……えっちだね。",
+          "face": "smirk",
+          "motion": "joy"
+        },
+        {
+          "text": "んっ、我慢できなくなっちゃうよ？",
+          "face": "smirk",
+          "motion": "joy"
+        },
+        {
+          "text": "ねえ、続きはベッドでしよ？",
+          "face": "smirk",
+          "motion": "joy"
+        }
+      ]
+    },
+    {
+      "key": "r18.touch.hand.first",
+      "group": "R-18",
+      "label": "手(1回目)",
+      "hint": "R-18有効時の固定の反応台詞。",
+      "face": "shy",
+      "motion": "nod",
+      "stock": 3,
+      "fixed": true,
+      "seeds": [
+        {
+          "text": "手、つないでくれるの？ 嬉しい。",
+          "face": "shy",
+          "motion": "nod"
+        },
+        {
+          "text": "ふふ、指が絡むとどきどきするね。",
+          "face": "shy",
+          "motion": "nod"
+        },
+        {
+          "text": "ねえ、このまま引き寄せて？",
+          "face": "shy",
+          "motion": "nod"
+        }
+      ]
+    },
+    {
+      "key": "r18.touch.hand.again",
+      "group": "R-18",
+      "label": "手(2回目)",
+      "hint": "R-18有効時の固定の反応台詞。",
+      "face": "smile",
+      "motion": "nod",
+      "stock": 3,
+      "fixed": true,
+      "seeds": [
+        {
+          "text": "ん、手を握られると安心するな。",
+          "face": "smile",
+          "motion": "nod"
+        },
+        {
+          "text": "ふふ、離さないでね。ずっと一緒だよ。",
+          "face": "smile",
+          "motion": "nod"
+        },
+        {
+          "text": "ねえ、手のひらにキスして？",
+          "face": "smile",
+          "motion": "nod"
+        }
+      ]
+    },
+    {
+      "key": "r18.touch.hand.many",
+      "group": "R-18",
+      "label": "手(何度も)",
+      "hint": "R-18有効時の固定の反応台詞。",
+      "face": "smirk",
+      "motion": "joy",
+      "stock": 3,
+      "fixed": true,
+      "seeds": [
+        {
+          "text": "もう、こんなに握ったら離れられないよ？",
+          "face": "smirk",
+          "motion": "joy"
+        },
+        {
+          "text": "ねえ、この手で抱きしめて。",
+          "face": "smirk",
+          "motion": "joy"
+        },
+        {
+          "text": "ん……温かい。もっと触れてたいな。",
+          "face": "smirk",
+          "motion": "joy"
+        }
+      ]
+    },
+    {
+      "key": "r18.touch.sleeve.first",
+      "group": "R-18",
+      "label": "袖(1回目)",
+      "hint": "R-18有効時の固定の反応台詞。",
+      "face": "shy",
+      "motion": "nod",
+      "stock": 3,
+      "fixed": true,
+      "seeds": [
+        {
+          "text": "袖、気になる？ 中身も気になる？",
+          "face": "shy",
+          "motion": "nod"
+        },
+        {
+          "text": "ふふ、袖を引っ張るなんて甘えん坊だね。",
+          "face": "shy",
+          "motion": "nod"
+        },
+        {
+          "text": "ん、さらさらでしょ。触っていいよ。",
+          "face": "shy",
+          "motion": "nod"
+        }
+      ]
+    },
+    {
+      "key": "r18.touch.sleeve.again",
+      "group": "R-18",
+      "label": "袖(2回目)",
+      "hint": "R-18有効時の固定の反応台詞。",
+      "face": "smile",
+      "motion": "nod",
+      "stock": 3,
+      "fixed": true,
+      "seeds": [
+        {
+          "text": "ねえ、袖の中に手を入れてもいいよ？",
+          "face": "smile",
+          "motion": "nod"
+        },
+        {
+          "text": "ふふ、くすぐったい。でも気持ちいい。",
+          "face": "smile",
+          "motion": "nod"
+        },
+        {
+          "text": "もっと近くに来て、袖ごしに抱きしめて。",
+          "face": "smile",
+          "motion": "nod"
+        }
+      ]
+    },
+    {
+      "key": "r18.touch.sleeve.many",
+      "group": "R-18",
+      "label": "袖(何度も)",
+      "hint": "R-18有効時の固定の反応台詞。",
+      "face": "smirk",
+      "motion": "joy",
+      "stock": 3,
+      "fixed": true,
+      "seeds": [
+        {
+          "text": "もう、袖ばっかり……本体に触って？",
+          "face": "smirk",
+          "motion": "joy"
+        },
+        {
+          "text": "んっ、焦らすの上手だね。",
+          "face": "smirk",
+          "motion": "joy"
+        },
+        {
+          "text": "ねえ、脱がせたいなら言って？",
+          "face": "smirk",
+          "motion": "joy"
+        }
+      ]
+    },
+    {
+      "key": "r18.touch.lock.first",
+      "group": "R-18",
+      "label": "髪(1回目)",
+      "hint": "R-18有効時の固定の反応台詞。",
+      "face": "shy",
+      "motion": "nod",
+      "stock": 3,
+      "fixed": true,
+      "seeds": [
+        {
+          "text": "髪、撫でられると気持ちいいな。",
+          "face": "shy",
+          "motion": "nod"
+        },
+        {
+          "text": "ふふ、髪を梳かしてくれるの？",
+          "face": "shy",
+          "motion": "nod"
+        },
+        {
+          "text": "ん、指が髪に絡むとどきどきする。",
+          "face": "shy",
+          "motion": "nod"
+        }
+      ]
+    },
+    {
+      "key": "r18.touch.lock.again",
+      "group": "R-18",
+      "label": "髪(2回目)",
+      "hint": "R-18有効時の固定の反応台詞。",
+      "face": "smile",
+      "motion": "nod",
+      "stock": 3,
+      "fixed": true,
+      "seeds": [
+        {
+          "text": "ねえ、髪を撫でながら耳にキスして？",
+          "face": "smile",
+          "motion": "nod"
+        },
+        {
+          "text": "ふふ、もっと触って。さらさらだよ。",
+          "face": "smile",
+          "motion": "nod"
+        },
+        {
+          "text": "ん……髪を引っ張るのは優しくね。",
+          "face": "smile",
+          "motion": "nod"
+        }
+      ]
+    },
+    {
+      "key": "r18.touch.lock.many",
+      "group": "R-18",
+      "label": "髪(何度も)",
+      "hint": "R-18有効時の固定の反応台詞。",
+      "face": "smirk",
+      "motion": "joy",
+      "stock": 3,
+      "fixed": true,
+      "seeds": [
+        {
+          "text": "もう、髪を触りすぎると甘えちゃうよ？",
+          "face": "smirk",
+          "motion": "joy"
+        },
+        {
+          "text": "ねえ、このまま抱きしめて髪に顔を埋めて？",
+          "face": "smirk",
+          "motion": "joy"
+        },
+        {
+          "text": "んっ、気持ちいい……止まらないで。",
+          "face": "smirk",
+          "motion": "joy"
+        }
+      ]
+    },
+    {
+      "key": "r18.touch.chest.first",
+      "group": "R-18",
+      "label": "胸(1回目)",
+      "hint": "R-18有効時の固定の反応台詞。",
+      "face": "shy",
+      "motion": "nod",
+      "stock": 3,
+      "fixed": true,
+      "seeds": [
+        {
+          "text": "わっ……そこ、触っていいのは君だけだよ。",
+          "face": "shy",
+          "motion": "nod"
+        },
+        {
+          "text": "んっ、どきどきが伝わっちゃう。",
+          "face": "shy",
+          "motion": "nod"
+        },
+        {
+          "text": "ふふ、大胆だね。でも嫌いじゃないよ。",
+          "face": "shy",
+          "motion": "nod"
+        }
+      ]
+    },
+    {
+      "key": "r18.touch.chest.again",
+      "group": "R-18",
+      "label": "胸(2回目)",
+      "hint": "R-18有効時の固定の反応台詞。",
+      "face": "smile",
+      "motion": "nod",
+      "stock": 3,
+      "fixed": true,
+      "seeds": [
+        {
+          "text": "ねえ、もっと優しく触って？ 気持ちいいの。",
+          "face": "smile",
+          "motion": "nod"
+        },
+        {
+          "text": "ん……心臓がうるさいくらい鳴ってる。",
+          "face": "smile",
+          "motion": "nod"
+        },
+        {
+          "text": "ふふ、触られるたびに熱くなっちゃう。",
+          "face": "smile",
+          "motion": "nod"
+        }
+      ]
+    },
+    {
+      "key": "r18.touch.chest.many",
+      "group": "R-18",
+      "label": "胸(何度も)",
+      "hint": "R-18有効時の固定の反応台詞。",
+      "face": "smirk",
+      "motion": "joy",
+      "stock": 3,
+      "fixed": true,
+      "seeds": [
+        {
+          "text": "もう、こんなに触ったら我慢できないよ？",
+          "face": "smirk",
+          "motion": "joy"
+        },
+        {
+          "text": "ねえ、今日は最後まで付き合ってね。",
+          "face": "smirk",
+          "motion": "joy"
+        },
+        {
+          "text": "んっ……もっと、もっと触って。",
+          "face": "smirk",
+          "motion": "joy"
+        }
+      ]
+    },
+    {
+      "key": "r18.touch.hip.first",
+      "group": "R-18",
+      "label": "腰(1回目)",
+      "hint": "R-18有効時の固定の反応台詞。",
+      "face": "shy",
+      "motion": "nod",
+      "stock": 3,
+      "fixed": true,
+      "seeds": [
+        {
+          "text": "わっ、お尻触るなんてえっちだね。",
+          "face": "shy",
+          "motion": "nod"
+        },
+        {
+          "text": "んっ、びっくりした……でも嬉しい。",
+          "face": "shy",
+          "motion": "nod"
+        },
+        {
+          "text": "ふふ、触りたかったの？ 素直だね。",
+          "face": "shy",
+          "motion": "nod"
+        }
+      ]
+    },
+    {
+      "key": "r18.touch.hip.again",
+      "group": "R-18",
+      "label": "腰(2回目)",
+      "hint": "R-18有効時の固定の反応台詞。",
+      "face": "smile",
+      "motion": "nod",
+      "stock": 3,
+      "fixed": true,
+      "seeds": [
+        {
+          "text": "ねえ、もっと撫でて？ 気持ちいいよ。",
+          "face": "smile",
+          "motion": "nod"
+        },
+        {
+          "text": "ん……腰がぞくぞくしちゃう。",
+          "face": "smile",
+          "motion": "nod"
+        },
+        {
+          "text": "ふふ、引き寄せて抱きしめて？",
+          "face": "smile",
+          "motion": "nod"
+        }
+      ]
+    },
+    {
+      "key": "r18.touch.hip.many",
+      "group": "R-18",
+      "label": "腰(何度も)",
+      "hint": "R-18有効時の固定の反応台詞。",
+      "face": "smirk",
+      "motion": "joy",
+      "stock": 3,
+      "fixed": true,
+      "seeds": [
+        {
+          "text": "もう、こんなに触ったら責任取ってね？",
+          "face": "smirk",
+          "motion": "joy"
+        },
+        {
+          "text": "ねえ、続きがしたいな……いい？",
+          "face": "smirk",
+          "motion": "joy"
+        },
+        {
+          "text": "んっ、我慢の限界が近いよ？",
+          "face": "smirk",
+          "motion": "joy"
+        }
+      ]
+    },
+    {
+      "key": "r18.touch.skirt.first",
+      "group": "R-18",
+      "label": "スカート(1回目)",
+      "hint": "R-18有効時の固定の反応台詞。",
+      "face": "shy",
+      "motion": "nod",
+      "stock": 3,
+      "fixed": true,
+      "seeds": [
+        {
+          "text": "スカート、気になる？ 中は君だけの秘密だよ。",
+          "face": "shy",
+          "motion": "nod"
+        },
+        {
+          "text": "ん、めくるなら優しくしてね。",
+          "face": "shy",
+          "motion": "nod"
+        },
+        {
+          "text": "ふふ、どきどきしてる顔、かわいい。",
+          "face": "shy",
+          "motion": "nod"
+        }
+      ]
+    },
+    {
+      "key": "r18.touch.skirt.again",
+      "group": "R-18",
+      "label": "スカート(2回目)",
+      "hint": "R-18有効時の固定の反応台詞。",
+      "face": "smile",
+      "motion": "nod",
+      "stock": 3,
+      "fixed": true,
+      "seeds": [
+        {
+          "text": "ねえ、スカートの中、触ってもいいよ？",
+          "face": "smile",
+          "motion": "nod"
+        },
+        {
+          "text": "んっ、太ももがくすぐったい……気持ちいい。",
+          "face": "smile",
+          "motion": "nod"
+        },
+        {
+          "text": "ふふ、焦らされるの、嫌いじゃないな。",
+          "face": "smile",
+          "motion": "nod"
+        }
+      ]
+    },
+    {
+      "key": "r18.touch.skirt.many",
+      "group": "R-18",
+      "label": "スカート(何度も)",
+      "hint": "R-18有効時の固定の反応台詞。",
+      "face": "smirk",
+      "motion": "joy",
+      "stock": 3,
+      "fixed": true,
+      "seeds": [
+        {
+          "text": "もう、こんなに焦らしたら襲っちゃうよ？",
+          "face": "smirk",
+          "motion": "joy"
+        },
+        {
+          "text": "ねえ、今日は全部見せてあげる。",
+          "face": "smirk",
+          "motion": "joy"
+        },
+        {
+          "text": "ん……もっと奥まで触って？",
+          "face": "smirk",
+          "motion": "joy"
+        }
+      ]
+    },
+    {
+      "key": "r18.touch.leg.first",
+      "group": "R-18",
+      "label": "脚(1回目)",
+      "hint": "R-18有効時の固定の反応台詞。",
+      "face": "shy",
+      "motion": "nod",
+      "stock": 3,
+      "fixed": true,
+      "seeds": [
+        {
+          "text": "きゃっ、脚を触られると照れちゃう。",
+          "face": "shy",
+          "motion": "nod"
+        },
+        {
+          "text": "ん、太もも弱いの……知ってた？",
+          "face": "shy",
+          "motion": "nod"
+        },
+        {
+          "text": "ふふ、脚、きれいって思ってくれた？",
+          "face": "shy",
+          "motion": "nod"
+        }
+      ]
+    },
+    {
+      "key": "r18.touch.leg.again",
+      "group": "R-18",
+      "label": "脚(2回目)",
+      "hint": "R-18有効時の固定の反応台詞。",
+      "face": "smile",
+      "motion": "nod",
+      "stock": 3,
+      "fixed": true,
+      "seeds": [
+        {
+          "text": "ねえ、もっと上まで撫でていいよ？",
+          "face": "smile",
+          "motion": "nod"
+        },
+        {
+          "text": "んっ、ぞくぞくして力が抜けちゃう。",
+          "face": "smile",
+          "motion": "nod"
+        },
+        {
+          "text": "ふふ、触られるたびに熱くなるな。",
+          "face": "smile",
+          "motion": "nod"
+        }
+      ]
+    },
+    {
+      "key": "r18.touch.leg.many",
+      "group": "R-18",
+      "label": "脚(何度も)",
+      "hint": "R-18有効時の固定の反応台詞。",
+      "face": "smirk",
+      "motion": "joy",
+      "stock": 3,
+      "fixed": true,
+      "seeds": [
+        {
+          "text": "もう、脚ばっかり触って……えっちだね。",
+          "face": "smirk",
+          "motion": "joy"
+        },
+        {
+          "text": "ねえ、続きはもっと上の方でしよ？",
+          "face": "smirk",
+          "motion": "joy"
+        },
+        {
+          "text": "ん……我慢できない。抱きしめて。",
+          "face": "smirk",
+          "motion": "joy"
+        }
+      ]
+    }
+  ]
+}

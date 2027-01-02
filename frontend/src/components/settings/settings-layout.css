@@ -1,35 +1,225 @@
-/* Center settings in the main pane, independently of the navigation rails. */
+/*
+ * Settings shows one category at a time as a single grouped list: one
+ * bordered surface, one row per item, a divider between rows.  Sections
+ * still render their own Card / SettingsDisclosure; inside the list their
+ * outer chrome (border, radius, background, padding) is folded into the
+ * row so every item reads the same, whichever component draws it.
+ *
+ * A "row" is a direct child of the stack, or a direct child of the legacy
+ * integrations wrapper (which joins the list through display: contents).
+ */
 .settings-page {
-  --settings-standard-width: 65rem;
+  --settings-standard-width: 60rem;
   --settings-wide-width: 85rem;
-  max-width: calc(var(--settings-wide-width) + 3rem);
+  max-width: none;
   margin-inline: auto;
 }
 
 .settings-page-header,
-.settings-page-status,
-.settings-group-heading,
-.settings-section-stack > * {
+.settings-page-notice,
+.settings-page-body {
   width: 100%;
   min-width: 0;
   max-width: var(--settings-standard-width);
   margin-inline: auto;
 }
 
-.settings-section-stack {
-  display: grid;
-  gap: 0.75rem;
+.settings-page-header {
+  padding-bottom: 0.75rem;
+  margin-bottom: 0.75rem;
+  border-bottom: 1px solid var(--border);
 }
 
-/* Closed headers keep the same edges; only content that needs room expands. */
-.settings-section-stack > [data-settings-width="wide"]:has([aria-expanded="true"]) {
+.settings-page-notice {
+  margin-bottom: 1rem;
+}
+
+/* The list widens with the item that needs room, and only while it is open. */
+.settings-page-body:has(
+    > [data-settings-group]:not([hidden]) [data-settings-width="wide"] [aria-expanded="true"]:not([data-slot="help-popover-trigger"])
+  ) {
   max-width: var(--settings-wide-width);
 }
 
-/* Column count follows the available content width, including inline rails. */
-.settings-integrations-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr));
-  align-items: start;
-  gap: 0.75rem;
+.settings-page-body:has(
+    > [data-settings-group]:not([hidden]) [data-settings-width="full"] [aria-expanded="true"]:not([data-slot="help-popover-trigger"])
+  ) {
+  max-width: none;
+}
+
+.settings-section-stack {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: calc(var(--radius) + 2px);
+  background: var(--card);
+}
+
+.settings-section-stack > [data-settings-integrations-grid] {
+  display: contents;
+}
+
+/* A row's own card or section loses its separate-card chrome. */
+.settings-section-stack > [data-slot="card"],
+.settings-section-stack > * > [data-slot="card"],
+.settings-section-stack > * > * > [data-slot="card"],
+.settings-section-stack > [data-settings-integrations-grid] > * > [data-slot="card"],
+.settings-section-stack > * > section,
+.settings-section-stack > [data-settings-integrations-grid] > section {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.settings-section-stack > [data-slot="card"],
+.settings-section-stack > * > [data-slot="card"],
+.settings-section-stack > * > * > [data-slot="card"],
+.settings-section-stack > [data-settings-integrations-grid] > * > [data-slot="card"] {
+  padding-block: 0;
+  gap: 0;
+}
+
+/* One divider between rows, however the row is wrapped. */
+.settings-section-stack > * + *,
+.settings-section-stack > [data-settings-integrations-grid] > * + * {
+  border-top: 1px solid var(--border);
+}
+
+/* Rows that draw several cards (for example the reading settings). */
+.settings-section-stack > * > [data-slot="card"] + [data-slot="card"],
+.settings-section-stack > * > * > [data-slot="card"] + [data-slot="card"],
+.settings-section-stack > [data-settings-integrations-grid] > * > [data-slot="card"] + [data-slot="card"] {
+  border-top: 1px solid var(--border);
+}
+
+/* Cards a row stacks with spacing utilities sit flush, divided like rows. */
+.settings-section-stack > * > * > [data-slot="card"] {
+  margin-block: 0;
+}
+
+/* A collapsed header that draws its own bottom rule would double the divider. */
+.settings-section-stack > * > [data-slot="card"] > [data-slot="card-header"]:last-child,
+.settings-section-stack > * > * > [data-slot="card"] > [data-slot="card-header"]:last-child,
+.settings-section-stack > [data-settings-integrations-grid] > * > [data-slot="card"] > [data-slot="card-header"]:last-child {
+  border-bottom-width: 0;
+}
+
+/* Collapsed row headers share one height, centre their content and lose the
+   inner band.  The "?" help trigger also carries aria-expanded; leave it be. */
+.settings-section-stack [data-slot="card-header"] > :is(button, [role="button"])[aria-expanded]:not([data-slot="help-popover-trigger"]),
+.settings-section-stack [data-slot="card-header"] > div > button[aria-expanded]:not([data-slot="help-popover-trigger"]),
+.settings-section-stack [data-slot="card-header"][aria-expanded],
+.settings-section-stack [data-agent-map-row] .am-row-link,
+.settings-section-stack [data-llm-model-row] .llm-row-link {
+  min-height: 3rem;
+  background: transparent;
+}
+
+.settings-section-stack [data-slot="card-header"] > [role="button"][aria-expanded] {
+  display: flex;
+  align-items: center;
+}
+
+.settings-section-stack [data-slot="card-header"][aria-expanded] {
+  align-content: center;
+  padding-inline: 0.75rem;
+}
+
+.settings-section-stack > * > section {
+  padding-inline: 0.75rem;
+}
+
+.settings-section-stack [data-slot="card-header"] > :is(button, [role="button"])[aria-expanded]:not([data-slot="help-popover-trigger"]):hover,
+.settings-section-stack [data-slot="card-header"] > div > button[aria-expanded]:not([data-slot="help-popover-trigger"]):hover,
+.settings-section-stack [data-slot="card-header"][aria-expanded]:hover,
+.settings-section-stack [data-agent-map-row] .am-row-link:hover,
+.settings-section-stack [data-llm-model-row] .llm-row-link:hover {
+  background: var(--muted);
+}
+
+/* Round the hover band of the first and last rows with the list. */
+.settings-section-stack > :first-child,
+.settings-section-stack > :first-child > [data-slot="card"]:first-child {
+  border-top-left-radius: inherit;
+  border-top-right-radius: inherit;
+}
+
+.settings-section-stack > :last-child,
+.settings-section-stack > :last-child > [data-slot="card"]:last-child {
+  border-bottom-left-radius: inherit;
+  border-bottom-right-radius: inherit;
+}
+
+/* The phone-width category row scrolls on its own, edge to edge. */
+.settings-category-chips-frame {
+  margin-inline: -1rem;
+}
+
+.settings-category-chips {
+  padding-inline: 1rem;
+  scrollbar-width: none;
+}
+
+.settings-category-chips::-webkit-scrollbar {
+  display: none;
+}
+
+/* The row a search result or deep link opened is marked for a moment. */
+[data-settings-page] [data-settings-highlight] {
+  animation: settings-row-highlight 1.6s ease-out;
+}
+
+@keyframes settings-row-highlight {
+  0%,
+  35% {
+    background-color: color-mix(in srgb, var(--primary) 14%, transparent);
+    box-shadow: inset 2px 0 0 var(--primary);
+  }
+  100% {
+    background-color: transparent;
+    box-shadow: inset 2px 0 0 transparent;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-settings-page] [data-settings-highlight] {
+    animation: none;
+    box-shadow: inset 2px 0 0 var(--primary);
+  }
+}
+
+/* Phone width: the agent composition summary wraps under its title as one row. */
+@media (max-width: 767px) {
+  .settings-section-stack [data-agent-map-row] .am-row-link {
+    flex-wrap: wrap;
+    row-gap: 0.25rem;
+  }
+
+  .settings-section-stack [data-agent-map-row] .am-row-link > .am-sum {
+    order: 3;
+    flex-basis: 100%;
+    padding-left: 1.5rem;
+  }
+}
+
+/* The composition row links to its own page, so it has no chevron: keep its
+   "?" in the same column as every other row's "?" (gap + chevron + edge). */
+.settings-section-stack [data-agent-map-row] > div > span:last-child,
+.settings-section-stack [data-llm-model-row] > div > span:last-child {
+  padding-right: 2.25rem;
+}
+
+@media (max-width: 767px) {
+  .settings-section-stack [data-agent-map-row] .am-row-link,
+  .settings-section-stack [data-llm-model-row] .llm-row-link {
+    padding-block: 0.875rem;
+  }
+
+  .settings-section-stack [data-agent-map-row] > div > span:last-child,
+  .settings-section-stack [data-llm-model-row] > div > span:last-child {
+    align-self: flex-start;
+    padding-top: 0.875rem;
+  }
 }

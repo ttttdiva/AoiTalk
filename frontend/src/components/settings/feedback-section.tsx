@@ -1,11 +1,12 @@
 "use client";
 
 import { useState, useCallback } from "react";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { SettingsDisclosure } from "./settings-disclosure";
+import { SettingsInlineNotice } from "./settings-connection";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Checkbox } from "@/components/ui/checkbox";
-import { MessageSquareWarning, ChevronDown, ChevronUp, Check, Loader2 } from "lucide-react";
+import { MessageSquareWarning, Check, Loader2 } from "lucide-react";
 import {
   Dialog,
   DialogContent,
@@ -46,6 +47,8 @@ async function pyFetch<T = unknown>(path: string, init?: RequestInit): Promise<T
   return res.json();
 }
 
+const PAGE_SIZE = 20;
+
 export function FeedbackSection() {
   const [entries, setEntries] = useState<FeedbackEntry[]>([]);
   const [expanded, setExpanded] = useState(false);
@@ -54,10 +57,14 @@ export function FeedbackSection() {
   const [entryFilter, setEntryFilter] = useState<"all" | "manual" | "auto">("all");
   const [resolvingId, setResolvingId] = useState<string | null>(null);
   const [selected, setSelected] = useState<FeedbackEntry | null>(null);
+  const [loadError, setLoadError] = useState(false);
+  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
 
   const fetchFeedback = useCallback(
     async (withResolved?: boolean) => {
       setLoading(true);
+      setLoadError(false);
+      setVisibleCount(PAGE_SIZE);
       try {
         const resolved = withResolved ?? includeResolved;
         const data = await pyFetch<{ feedback: FeedbackEntry[]; count: number }>(
@@ -66,6 +73,7 @@ export function FeedbackSection() {
         setEntries(data.feedback);
       } catch {
         setEntries([]);
+        setLoadError(true);
       } finally {
         setLoading(false);
       }
@@ -73,10 +81,13 @@ export function FeedbackSection() {
     [includeResolved]
   );
 
-  const handleToggle = useCallback(() => {
-    if (!expanded && entries.length === 0) fetchFeedback();
-    setExpanded((v) => !v);
-  }, [expanded, entries.length, fetchFeedback]);
+  const handleOpenChange = useCallback(
+    (next: boolean) => {
+      if (next && entries.length === 0) fetchFeedback();
+      setExpanded(next);
+    },
+    [entries.length, fetchFeedback],
+  );
 
   const handleResolve = useCallback(
     async (id: string) => {
@@ -128,40 +139,24 @@ export function FeedbackSection() {
   });
 
   return (
-    <Card size="sm" className="rounded-md border-border dark:border-[#333335] bg-card dark:bg-[#1a1a1b] py-0">
-      <CardHeader
-        className="cursor-pointer select-none"
-        role="button"
-        tabIndex={0}
-        aria-expanded={expanded}
-        data-settings-target-activation="feedback"
-        onClick={handleToggle}
-        onKeyDown={(event) => {
-          if (event.key === "Enter" || event.key === " ") {
-            event.preventDefault();
-            handleToggle();
-          }
-        }}
-      >
-        <CardTitle className="flex items-center justify-between text-sm">
-          <span className="flex items-center gap-2">
-            <MessageSquareWarning className="size-4" />
-            フィードバック
-            {unresolvedCount > 0 && (
-              <Badge variant="destructive" className="text-[10px]">
-                {unresolvedCount}件未解決
-              </Badge>
-            )}
-          </span>
-          {expanded ? (
-            <ChevronUp className="size-4" />
-          ) : (
-            <ChevronDown className="size-4" />
-          )}
-        </CardTitle>
-      </CardHeader>
+    <>
+    <SettingsDisclosure
+      title="フィードバック"
+      icon={<MessageSquareWarning className="size-4" />}
+      summary={
+        unresolvedCount > 0 ? (
+          <Badge variant="destructive" className="text-[10px]">
+            {unresolvedCount}件未解決
+          </Badge>
+        ) : undefined
+      }
+      id="feedback"
+      targetId="feedback"
+      open={expanded}
+      onOpenChange={handleOpenChange}
+    >
       {expanded && (
-        <CardContent className="space-y-3">
+        <>
           <div className="flex items-center gap-3">
             <div className="flex items-center gap-1.5">
               <Checkbox
@@ -192,13 +187,20 @@ export function FeedbackSection() {
               <Loader2 className="size-3 animate-spin" />
               取得中...
             </div>
+          ) : loadError ? (
+            <SettingsInlineNotice
+              tone="error"
+              action={{ label: "再読み込み", onClick: () => void fetchFeedback() }}
+            >
+              フィードバックを読み込めませんでした。
+            </SettingsInlineNotice>
           ) : filteredEntries.length === 0 ? (
             <p className="text-sm text-muted-foreground">
               フィードバックがありません
             </p>
           ) : (
-            <div className="max-h-80 space-y-2 overflow-auto">
-              {filteredEntries.map((entry) => (
+            <div className="space-y-2">
+              {filteredEntries.slice(0, visibleCount).map((entry) => (
                 <div
                   key={entry.id}
                   className={`rounded-md border p-2.5 ${
@@ -219,7 +221,7 @@ export function FeedbackSection() {
                         </Badge>
                         {entry.category === "auto_failure" && (
                           <Badge variant="secondary" className="text-[10px]">
-                            auto
+                            自動
                           </Badge>
                         )}
                         {entry.character && (
@@ -231,17 +233,7 @@ export function FeedbackSection() {
                           {formatDate(entry.created_at || entry.timestamp || "")}
                         </span>
                       </div>
-                      <p className="text-xs">{entry.message}</p>
-                      {entry.comment && (
-                        <p className="mt-1 text-xs text-muted-foreground">
-                          {entry.comment}
-                        </p>
-                      )}
-                      {entry.user_input && (
-                        <p className="mt-1 text-[10px] text-muted-foreground truncate">
-                          入力: {entry.user_input}
-                        </p>
-                      )}
+                      <p className="line-clamp-2 break-words text-xs">{entry.message}</p>
                     </div>
                     {!entry.resolved && (
                       <Button
@@ -264,10 +256,22 @@ export function FeedbackSection() {
                   </div>
                 </div>
               ))}
+              {filteredEntries.length > visibleCount && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="w-full"
+                  onClick={() => setVisibleCount((count) => count + PAGE_SIZE)}
+                >
+                  もっと見る（残り {filteredEntries.length - visibleCount} 件）
+                </Button>
+              )}
             </div>
           )}
-        </CardContent>
+        </>
       )}
+    </SettingsDisclosure>
       <Dialog open={!!selected} onOpenChange={(open) => !open && setSelected(null)}>
         <DialogContent size="2xl">
           <DialogHeader>
@@ -280,7 +284,7 @@ export function FeedbackSection() {
                   {CATEGORY_LABELS[selected.category] || selected.category}
                 </Badge>
                 {selected.category === "auto_failure" && (
-                  <Badge variant="secondary">auto</Badge>
+                  <Badge variant="secondary">自動</Badge>
                 )}
                 {selected.character && (
                   <Badge variant="secondary">{selected.character}</Badge>
@@ -298,7 +302,7 @@ export function FeedbackSection() {
               {selected.user_input && (
                 <div>
                   <p className="text-xs font-medium text-muted-foreground">ユーザー入力</p>
-                  <div className="mt-1 rounded-md border p-3 whitespace-pre-wrap">
+                  <div className="mt-1 max-h-56 overflow-auto break-words rounded-md border p-3 whitespace-pre-wrap">
                     {selected.user_input}
                   </div>
                 </div>
@@ -306,7 +310,7 @@ export function FeedbackSection() {
               {selected.comment && (
                 <div>
                   <p className="text-xs font-medium text-muted-foreground">補足コメント</p>
-                  <div className="mt-1 rounded-md border p-3 whitespace-pre-wrap">
+                  <div className="mt-1 max-h-56 overflow-auto break-words rounded-md border p-3 whitespace-pre-wrap">
                     {selected.comment}
                   </div>
                 </div>
@@ -319,6 +323,6 @@ export function FeedbackSection() {
           )}
         </DialogContent>
       </Dialog>
-    </Card>
+    </>
   );
 }

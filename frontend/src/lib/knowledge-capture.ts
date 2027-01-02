@@ -813,12 +813,47 @@ export function getKnowledgeCaptureNotificationDeepLink(
   return `/chat?${params.toString()}`;
 }
 
+/** Operations > Connections shows the CrowdWorks browser session and lane readiness. */
+const CROWDWORKS_SCAN_ALERT_ROUTE = "/operations?tab=connections";
+const CROWDWORKS_LOGIN_ALERT_ROUTE = "/operations?tab=connections&open_login_browser=1";
+
+/** `type` / `notification_type` as the API returns them; a disagreement has no kind. */
+function notificationKind(notification: NotificationLike): string {
+  const values = [notification.type, notification.notification_type]
+    .map((value) => (typeof value === "string" ? value.trim() : ""))
+    .filter(Boolean);
+  return values.length > 0 && values.every((value) => value === values[0])
+    ? values[0]
+    : "";
+}
+
 export function getNotificationInternalRoute(
   notification: NotificationLike,
 ): string | null {
   if (isKnowledgeCaptureNotificationType(notification)) return null;
   const taskId = notification.task_id;
-  return typeof taskId === "string" && taskId.trim()
-    ? `/tasks/${encodeURIComponent(taskId)}`
-    : null;
+  if (typeof taskId === "string" && taskId.trim()) {
+    return `/tasks/${encodeURIComponent(taskId)}`;
+  }
+  const payload = notificationPayload(notification);
+  switch (notificationKind(notification)) {
+    case "conversation_message": {
+      const sessionId = stringValue(payload.session_id);
+      return sessionId ? `/chat?s=${encodeURIComponent(sessionId)}` : null;
+    }
+    case "docs_mention": {
+      const nodeId = stringValue(payload.node_id);
+      return nodeId ? `/docs/${encodeURIComponent(nodeId)}` : null;
+    }
+    case "system_alert":
+      // The local browser alert (dedupe_key `browser:*`, empty payload) has no
+      // screen that shows its state, so it deliberately stays without a route.
+      if (payload.kind !== "crowdworks_scan_alert") return null;
+      return payload.reason_code === "skipped_browser_login_required" ||
+        payload.detail_code === "browser_login_required"
+        ? CROWDWORKS_LOGIN_ALERT_ROUTE
+        : CROWDWORKS_SCAN_ALERT_ROUTE;
+    default:
+      return null;
+  }
 }

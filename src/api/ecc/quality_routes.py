@@ -5,8 +5,10 @@ from __future__ import annotations
 import logging
 from typing import Any, Callable
 
-from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import JSONResponse
+from src.api.operations import Operations, Depends
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import JSONResponse
 
 from ...services.quality_verification_service import QualityVerificationService
 from .schemas import UpdateQualityConfigRequest, VerifyRequest
@@ -14,10 +16,10 @@ from .schemas import UpdateQualityConfigRequest, VerifyRequest
 logger = logging.getLogger(__name__)
 
 
-def build_quality_router(require_auth: Callable[..., Any]) -> APIRouter:
+def build_quality_router(require_auth: Callable[..., Any]) -> Operations:
     """品質検証の APIRouter を構築する。"""
 
-    quality_router = APIRouter(
+    quality_router = Operations(
         prefix="/api/quality",
         tags=["quality"],
     )

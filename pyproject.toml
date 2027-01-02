@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "aoitalk"
 version = "0.1.0"
-description = "AI-powered voice conversation agent with Discord integration"
+description = "AI agent workspace"
 readme = "README.md"
 requires-python = ">=3.12"
 license = {text = "MIT"}
@@ -15,13 +15,19 @@ authors = [
 
 # Core dependencies (必須依存 - 会社用エージェントでも使用)
 dependencies = [
+    # edition:personal begin media
+    "sd-parsers",
+    # edition:personal end media
+    # edition:personal begin sns
+    "twscrape==0.21.1",
+    # edition:personal end sns
     # LLM & AI
     "openai>=2.0.0",
     "google-generativeai==0.8.6",
     "mcp[cli]>=1.0.0,<2.0.0",
 
-    # Web Interface (FastAPI)
-    "fastapi>=0.109.0",
+    # Axum hosts the network layer. Starlette supplies in-process request/response primitives.
+    "starlette>=1.7,<2",
     "python-multipart>=0.0.9",
     "uvicorn[standard]>=0.27.0",
     "websockets>=12.0",
@@ -69,9 +75,11 @@ dependencies = [
     # Knowledge Note Frontmatter
     "python-frontmatter>=1.1.0",
 
+    # edition:personal begin media
     # Video Streaming
     "yt-dlp>=2024.0.0",
     "ffmpeg-python>=0.2.0",
+    # edition:personal end media
 
     # Graph Analysis
     "python-louvain>=0.16",
@@ -85,9 +93,11 @@ dependencies = [
     # ZoneInfo needs an IANA database on Windows and minimal containers.
     "tzdata>=2025.2",
     "numpy>=1.26.0",
+    # edition:personal begin voice
     # Irodori v4-Large requires Hugging Face Hub >=1.5 via Transformers 5.x.
     # Hub 1.16.3+ raises Click to >=8.4, which conflicts with gTTS 2.5.x
     # (Click <8.2), so keep the newest compatible Hub line here.
+    # edition:personal end voice
     "huggingface-hub>=0.34.0,<1.16.3",
     "click>=8.1.7,<8.2",
     "requests>=2.31.0",
@@ -104,6 +114,11 @@ dependencies = [
     # User-supplied Files regex searches require interruptible matching.
     "regex>=2024.11.6",
     "beautifulsoup4>=4.12.0",
+    # Common web acquisition: Scrapling base package only (parser/adaptive
+    # selectors).  Do not add the fetchers/rag/ai/all extras: they require
+    # click>=8.3 and mcp>=2, which conflict with the pins above.
+    "scrapling==0.5.1",
+    "markdownify>=1.2.0",
     "Pillow>=10.0.0",
     "croniter>=1.3.0",
     "nest-asyncio>=1.5.0",
@@ -112,12 +127,16 @@ dependencies = [
     # Cross-process media-index source locks; keep the thread_local=False API
     # used by the async executor handoff on the audited 4.0 line.
     "filelock>=4.0.12,<4.1.0",
+    "portalocker>=3.2,<4",
 
+    # edition:personal begin media
     # Spotify (Optional but in core)
     "spotipy>=2.24.0",
+    # edition:personal end media
 ]
 
 [project.optional-dependencies]
+# edition:personal begin voice
 # Audio processing dependencies (音声入出力・TTS・ASR・再生・録音)
 audio = [
     # Basic Audio
@@ -151,11 +170,14 @@ audio = [
     "discord-ext-voice-recv @ git+https://github.com/rdphillips7/discord-ext-voice-recv.git@6b9fb95",
     "PyNaCl>=1.5.0",
 ]
+# edition:personal end voice
 
 # Windows-specific dependencies (Windows専用)
 windows = [
+    # edition:personal begin voice
     "pyvcroid2 @ git+https://github.com/Nkyoku/pyvcroid2.git",
     "pythonnet>=3.0.0",
+    # edition:personal end voice
     "pywin32",
 ]
 
@@ -170,11 +192,14 @@ test = [
     "ruff>=0.9.0",
     "aiosqlite>=0.19.0",
     "aiohttp>=3.9.0",
+    # edition:personal begin voice
     "discord.py[voice]>=2.7.1,<2.8.0",
     "discord-ext-voice-recv @ git+https://github.com/rdphillips7/discord-ext-voice-recv.git@6b9fb95",
+    # edition:personal end voice
     "h2>=4.3.0,<5.0.0",
 ]
 
+# edition:personal begin voice
 # Irodori-TTS dependencies (Irodori-TTS関連)
 irodori = [
     # DACVAE itself is installed by setup.bat/setup.sh with its runtime
@@ -204,7 +229,9 @@ irodori = [
     "transformers>=5.12.1,<6",
     "tqdm>=4.67.3",
 ]
+# edition:personal end voice
 
+# edition:personal begin voice
 # MioTTS dependencies (MioTTS関連)
 miotts = [
     "accelerate>=1.12.0",
@@ -217,7 +244,9 @@ miotts = [
     "torchaudio>=2.10.0",
     "transformers>=4.57.6,<5",
 ]
+# edition:personal end voice
 
+# edition:personal begin voice
 # TTS共通の日本語誤読リスク検出（各TTSエンジンから独立）
 yomi-linter = [
     "huggingface-hub>=0.34.0,<1.16.3",
@@ -225,6 +254,7 @@ yomi-linter = [
     "torch>=2.2.0,<2.11.0",
     "transformers>=4.48.0,<6",
 ]
+# edition:personal end voice
 
 [tool.ruff]
 # 初期導入のため致命的ルールのみに限定（構文エラー・比較ミス・未定義名など）
@@ -253,7 +283,10 @@ where = ["."]
 include = ["src", "src.*", "pc_bridge", "pc_bridge.*"]
 
 [tool.setuptools.package-data]
+"pc_bridge" = ["vendor/cua_driver/*"]
+# edition:personal begin voice
 "src.vendor.irodori_tts" = ["LICENSE", "VENDORED.md"]
+# edition:personal end voice
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -1,0 +1,244 @@
+/* Agent Map › Agent とつながり。色は agent-map.css と同じ --map-* / --t-* を使う。 */
+.agent-map.ag-view { --ag-in: #b45309; --ag-out: #0284c7; }
+.dark .agent-map.ag-view { --ag-in: #f59e0b; --ag-out: #38bdf8; }
+.agent-map.ag-hidden { display: none; }
+.agent-map .ag-tabs { display: inline-flex; }
+.agent-map .ag-toolbar .ag-search { height: 28px; width: 200px; border: 1px solid var(--map-node-border); border-radius: 5px; background: var(--map-canvas); color: var(--map-text); padding: 0 8px; font-size: 12px; }
+.agent-map .ag-match { margin: 0; }
+.agent-map .ag-check { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
+.agent-map .ag-canvas-wrap { flex: 1; min-width: 0; position: relative; }
+.agent-map .ag-canvas { position: absolute; inset: 0; background: var(--map-canvas); }
+.agent-map .ag-canvas .react-flow { --xy-background-color: var(--map-canvas); background: var(--map-canvas); }
+.agent-map .ag-canvas .react-flow__pane { cursor: grab; }
+.agent-map .ag-canvas .react-flow__node { border-radius: 10px; color: var(--map-text); font-size: 12px; }
+.agent-map .ag-canvas .react-flow__node:focus-visible { outline: 2px solid var(--map-sel); outline-offset: 2px; }
+.agent-map .ag-canvas .react-flow__node > div { width: 100%; height: 100%; box-sizing: border-box; }
+.agent-map .ag-canvas .react-flow__edge.selected .react-flow__edge-path,
+.agent-map .ag-canvas .react-flow__edge:focus-visible .react-flow__edge-path { stroke: var(--map-sel) !important; }
+
+/* ゾーン見出し */
+.agent-map .ag-zone-cap { display: inline-flex; align-items: center; gap: 6px; font-size: 10.5px; font-weight: 700; letter-spacing: .04em; color: var(--map-muted); white-space: nowrap; pointer-events: none; }
+.agent-map .ag-zone-sub { font-weight: 500; letter-spacing: 0; padding: 0 6px; border-radius: 8px; background: var(--map-lane); border: 1px solid var(--map-node-border); font-size: 10px; color: var(--map-muted); }
+
+/* 持ち主アンカー（あなた） & 会話バッジ */
+.agent-map .ag-owner-pill { border-radius: 22px; background: var(--map-node); border: 1.5px solid var(--map-sel); box-shadow: 0 2px 8px var(--map-sel-ring); display: flex; align-items: center; justify-content: center; gap: 8px; font-weight: 700; font-size: 13px; color: var(--map-text); padding: 0 12px; }
+.agent-map .ag-owner-avatar { width: 26px; height: 26px; border-radius: 50%; background: var(--t-active-bg); color: var(--t-active); display: inline-flex; align-items: center; justify-content: center; font-size: 13px; flex: 0 0 26px; }
+.ag-conv-badge { position: absolute; pointer-events: none; padding: 1px 8px; border-radius: 10px; background: var(--map-panel); border: 1px solid var(--map-sel); color: var(--map-sel); font-size: 10.5px; font-weight: 600; white-space: nowrap; z-index: 6; }
+
+/* Agent カード */
+.agent-map .ag-node { position: relative; border: 1px solid var(--map-node-border); border-radius: 10px; background: var(--map-node); padding: 7px 10px; box-shadow: 0 2px 6px rgba(15, 23, 42, .05), 2px 2px 0 var(--map-sh1); cursor: pointer; transition: opacity .15s, border-color .15s, box-shadow .15s; }
+.agent-map .ag-node:hover { border-color: var(--map-sel); }
+.agent-map .ag-node.is-frontdesk { border: 1.5px solid var(--map-sel); background: linear-gradient(180deg, color-mix(in srgb, var(--map-sel) 7%, var(--map-node)), var(--map-node) 48%); }
+.agent-map .ag-node.is-commander { border: 1.5px solid #334155; background: linear-gradient(180deg, color-mix(in srgb, #334155 8%, var(--map-node)), var(--map-node) 48%); }
+.dark .agent-map .ag-node.is-commander { border-color: #64748b; }
+.agent-map .ag-node.is-selected { border-color: var(--map-sel); box-shadow: 0 0 0 3px var(--map-sel-ring), 0 4px 12px rgba(15, 23, 42, .08); }
+.agent-map .ag-node.is-hl { border-color: var(--map-sel); }
+.agent-map .ag-node.is-dim { opacity: .28; }
+.agent-map .ag-node.is-off { background: repeating-linear-gradient(135deg, transparent 0 6px, var(--t-neutral-bg) 6px 8px), var(--map-node); }
+.agent-map .ag-node.is-match { box-shadow: 0 0 0 3px color-mix(in srgb, #eab308 65%, transparent); }
+.agent-map .ag-node.is-new { border-style: dashed; border-color: var(--dirty); }
+
+/* チーム内メンバーのコンパクトカード */
+.agent-map .ag-node.is-compact { padding: 3px 8px; border-radius: 8px; box-shadow: 0 1px 2px rgba(15, 23, 42, .04); display: flex; align-items: center; }
+.agent-map .ag-compact-row { display: flex; align-items: center; gap: 5px; width: 100%; min-width: 0; font-size: 11px; line-height: 16px; }
+.agent-map .ag-node.is-compact .ag-dot { width: 6px; height: 6px; flex: 0 0 6px; }
+.agent-map .ag-node.is-compact .ag-name { font-size: 11px; font-weight: 600; flex: 1 1 auto; }
+
+.agent-map .ag-t { display: flex; align-items: center; gap: 5px; min-width: 0; font-size: 13px; font-weight: 700; line-height: 19px; }
+.agent-map .ag-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1 1 auto; }
+.agent-map .ag-dot { width: 7px; height: 7px; border-radius: 50%; flex: 0 0 7px; background: var(--t-neutral); }
+.agent-map .ag-dot.active { background: var(--t-ready); }
+.agent-map .ag-dot.draft { background: transparent; border: 1.5px dashed var(--dirty); }
+.agent-map .ag-dirty { width: 7px; height: 7px; border-radius: 50%; background: var(--dirty); flex: 0 0 7px; }
+.agent-map .ag-s { margin-top: 1px; color: var(--map-muted); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.agent-map .ag-scope { margin-left: auto; flex: 0 0 auto; border-radius: 9px; padding: 0 6px; font-size: 10.5px; font-weight: 500; line-height: 16px; white-space: nowrap; }
+.agent-map .ag-scope.any { border: 1px dashed var(--map-sel); color: var(--map-sel); }
+.agent-map .ag-scope.lock { border: 1px solid var(--map-node-border); color: var(--map-muted); }
+.agent-map .ag-scope.list { border: 1px solid var(--map-node-border); color: var(--map-text); }
+.agent-map .ag-chip { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; margin-top: 4px; border-radius: 6px; background: color-mix(in srgb, var(--map-sel) 8%, transparent); padding: 1px 6px; font-size: 11px; white-space: nowrap; min-width: 0; }
+.agent-map .ag-chip.none { background: transparent; color: var(--map-muted); padding-left: 0; }
+.agent-map .ag-chip.nsfw { border: 1px solid #be185d88; background: #be185d14; color: #be185d; }
+.dark .agent-map .ag-chip.nsfw { color: #f472b6; border-color: #f472b688; }
+.agent-map .ag-chip-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.agent-map .ag-chip-eff { color: var(--map-muted); flex: 0 0 auto; }
+.agent-map .ag-chip-cap { flex: 0 0 auto; font-size: 10px; padding: 0 5px; border-radius: 6px; border: 1px solid var(--map-node-border); background: var(--map-lane); color: var(--map-muted); white-space: nowrap; line-height: 16px; }
+.agent-map .ag-supervisor-preview { padding-inline-start: 1.5em; list-style: decimal; font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
+.agent-map .ag-tag { flex: 0 0 auto; border-radius: 9px; padding: 0 5px; font-size: 10px; line-height: 16px; }
+.agent-map .ag-tag.free { background: #04785718; color: #047857; }
+.agent-map .ag-tag.subscription { background: #6d28d918; color: #6d28d9; }
+.agent-map .ag-tag.local { background: #47556918; color: #475569; }
+.agent-map .ag-tag.app { background: #0369a118; color: #0369a1; }
+.agent-map .ag-tag.paid { background: #be123c18; color: #be123c; }
+.dark .agent-map .ag-tag.free { color: #6ee7b7; }
+.dark .agent-map .ag-tag.subscription { color: #c4b5fd; }
+.dark .agent-map .ag-tag.local { color: #cbd5e1; }
+.dark .agent-map .ag-tag.app { color: #7dd3fc; }
+.dark .agent-map .ag-tag.paid { color: #fda4af; }
+
+/* 線を引く丸: 箱の右（出す）と全体（受ける）。選んだ箱と hover で見える */
+.agent-map .ag-handle { width: 12px; height: 12px; border: 2px solid var(--ag-out); background: var(--map-node); border-radius: 50%; opacity: 0; transition: opacity .12s, transform .12s; }
+.agent-map .ag-handle.out { right: -7px; cursor: crosshair; }
+.agent-map .ag-handle.out:hover { background: var(--ag-out); }
+.agent-map .ag-handle.in { left: 0; top: 0; width: 100%; height: 100%; transform: none; border: 0; border-radius: 10px; background: transparent; opacity: 1; pointer-events: none; }
+.agent-map .ag-canvas.ag-connecting .ag-handle.in { pointer-events: all; }
+.agent-map .ag-canvas.ag-connecting .ag-node:hover { border-color: var(--ag-out); }
+.agent-map .ag-handle.in.connectingto, .agent-map .ag-handle.in.valid { box-shadow: 0 0 0 3px var(--map-sel-ring); outline: 2px solid var(--ag-out); }
+.agent-map .ag-node:hover .ag-handle.out, .agent-map .ag-node.is-selected .ag-handle.out { opacity: 1; }
+.agent-map .ag-canvas .react-flow__handle.connectionindicator { pointer-events: all; }
+
+/* チーム・共有・未所属の枠 */
+.agent-map .ag-team { position: relative; border: 1.5px solid var(--c); border-radius: 12px; background: color-mix(in srgb, var(--c) 4.5%, var(--map-node)); cursor: default; transition: box-shadow .15s, background .15s, border-style .15s; }
+.agent-map .ag-team.is-shared { border-color: #5b8fb9; background: color-mix(in srgb, #5b8fb9 5%, var(--map-node)); }
+.agent-map .ag-team.is-unassigned { border-style: dashed; border-color: #64748b; background: color-mix(in srgb, #64748b 5%, var(--map-canvas)); }
+.agent-map .ag-team.is-inactive { border-style: dashed; border-color: var(--map-node-border); background: color-mix(in srgb, var(--map-lane) 50%, var(--map-canvas)); }
+.agent-map .ag-team.is-selected { box-shadow: 0 0 0 3px color-mix(in srgb, var(--c) 30%, transparent); }
+.agent-map .ag-team.is-drop { border-style: dashed; background: color-mix(in srgb, var(--c) 14%, var(--map-node)); box-shadow: 0 0 0 3px color-mix(in srgb, var(--c) 32%, transparent); }
+.agent-map .ag-team.collapsed { background: color-mix(in srgb, var(--c) 10%, var(--map-node)); }
+.agent-map .ag-team-head { position: absolute; left: 10px; top: -11px; display: inline-flex; align-items: center; gap: 4px; max-width: calc(100% - 20px); height: 22px; background: var(--map-canvas); border: 1px solid color-mix(in srgb, var(--c) 45%, transparent); padding: 0 7px 0 4px; border-radius: 6px; color: var(--c); font-weight: 700; font-size: 11.5px; white-space: nowrap; cursor: pointer; }
+.agent-map .ag-team.collapsed .ag-team-head { top: 9px; background: transparent; border-color: transparent; }
+.agent-map .ag-fold { border: 0; background: transparent; color: inherit; padding: 0 2px; font-size: 11px; min-width: 18px; min-height: 18px; cursor: pointer; }
+.agent-map .ag-team-name { flex-shrink: 0; }
+.agent-map .ag-team-note { color: var(--map-muted); font-weight: 500; font-size: 10.5px; overflow: hidden; text-overflow: ellipsis; }
+.agent-map .ag-team-drop-hint { position: absolute; inset: 4px; border-radius: 9px; background: color-mix(in srgb, var(--c) 18%, var(--map-node)); color: var(--c); font-weight: 700; font-size: 12px; display: flex; align-items: center; justify-content: center; text-align: center; padding: 8px; pointer-events: none; z-index: 15; }
+.agent-map .ag-unassigned-guide { position: absolute; left: 12px; right: 12px; bottom: 10px; font-size: 10.5px; color: var(--map-muted); line-height: 1.4; padding: 5px 8px; border-radius: 7px; background: var(--map-node); border: 1px solid var(--map-node-border); pointer-events: none; }
+.agent-map .ag-team-empty { width: 100%; height: 100%; display: flex; align-items: center; font-size: 10.5px; color: var(--map-muted); padding: 0 4px; pointer-events: none; }
+
+/* 線のラベル（選んだ線の「✕ 外す」、畳んだチームへまとめた本数） */
+.ag-edge-label { position: absolute; pointer-events: all; display: inline-flex; gap: 4px; z-index: 10; }
+.ag-edge-remove { border: 1px solid var(--map-sel); background: var(--map-panel); color: var(--map-sel); border-radius: 10px; padding: 0 8px; font-size: 12px; line-height: 20px; cursor: pointer; box-shadow: 0 2px 6px rgba(15, 23, 42, .12); }
+.ag-edge-count { border: 1px solid var(--map-node-border); background: var(--map-panel); color: var(--map-muted); border-radius: 9px; padding: 0 6px; font-size: 11px; }
+
+/* 凡例カード（左下・ズームコントロールの右横） */
+.agent-map .ag-legend-card { position: absolute; left: 48px; bottom: 10px; width: 238px; padding: 9px 11px; border-radius: 10px; background: var(--map-panel); border: 1px solid var(--map-node-border); box-shadow: 0 2px 8px rgba(15, 23, 42, .06); z-index: 5; pointer-events: none; }
+.agent-map .ag-legend-title { font-size: 10.5px; font-weight: 700; color: var(--map-muted); margin-bottom: 6px; }
+.agent-map .ag-lg-row { display: flex; align-items: center; gap: 7px; font-size: 10.5px; margin-bottom: 4px; color: var(--map-text); line-height: 1.35; }
+.agent-map .ag-lg-row:last-of-type { margin-bottom: 0; }
+.agent-map .ag-lg-svg { width: 30px; height: 12px; flex: 0 0 30px; overflow: visible; }
+.agent-map .ag-lg-hint { margin-top: 6px; padding-top: 6px; border-top: 1px solid var(--map-node-border); font-size: 10px; color: var(--map-muted); line-height: 1.45; }
+.agent-map .ag-lg-dot { color: var(--ag-out); }
+@media (max-width: 1120px) {
+  .agent-map .ag-legend-card { width: 210px; padding: 7px 9px; }
+  .agent-map .ag-lg-hint { display: none; }
+}
+@media (max-width: 700px) {
+  .agent-map .ag-legend-card { display: none; }
+}
+
+.agent-map .ag-empty, .agent-map .ag-retired { position: absolute; right: 14px; bottom: 8px; margin: 0; color: var(--map-muted); font-size: 11.5px; z-index: 5; }
+.agent-map .am-body:has(> .insp:not(.sheet)) .ag-retired { right: calc(var(--am-panel-w) + 14px); }
+.agent-map .ag-empty { left: 50%; right: auto; top: 40%; bottom: auto; transform: translateX(-50%); font-size: 14px; }
+.agent-map .ag-back-list { position: absolute; left: 10px; top: 10px; z-index: 6; }
+
+/* パネル */
+.agent-map.ag-view { --am-panel-w: 372px; }
+.agent-map .ag-title-input { width: 100%; border: 1px solid transparent; border-radius: 5px; background: transparent; color: var(--map-text); font: inherit; padding: 1px 4px; margin-left: -5px; }
+.agent-map .ag-title-input:hover, .agent-map .ag-title-input:focus { border-color: var(--map-node-border); background: var(--map-canvas); }
+.agent-map .ag-model-row { display: flex; align-items: center; gap: 6px; }
+.agent-map .ag-prompt-preview { display: grid; gap: 4px; width: 100%; border: 1px solid var(--map-node-border); border-radius: 6px; background: var(--map-canvas); color: var(--map-text); padding: 8px 10px; text-align: left; font-size: 12px; }
+.agent-map .ag-prompt-preview:hover { border-color: var(--map-sel); }
+.agent-map .ag-prompt-line { display: grid; grid-template-columns: auto auto 1fr; gap: 6px; align-items: baseline; min-width: 0; }
+.agent-map .ag-prompt-line > span { color: var(--map-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.agent-map .ag-prompt-line b { font-weight: 600; white-space: nowrap; }
+.agent-map .ag-dirty-inline { font-style: normal; color: var(--dirty); font-size: 11px; white-space: nowrap; }
+.agent-map .ag-prompt-open { justify-self: end; color: var(--map-sel); font-weight: 600; }
+.agent-map .ag-scope-seg { margin-bottom: 6px; }
+.agent-map .ag-sub-h { margin-top: 12px !important; }
+.agent-map .ag-tools { margin: 0 0 4px; font-size: 12px; line-height: 1.6; word-break: break-word; }
+.agent-map .ag-edit-link { font-size: 12px; }
+.agent-map .ag-targets { max-height: 260px; overflow: auto; }
+.agent-map .ag-toast-warn { display: block; color: var(--t-attn); margin-top: 2px; }
+.agent-map .ag-failures { color: var(--t-fail); }
+.agent-map .ag-failures ul { margin: 2px 0 0; padding-left: 18px; }
+.agent-map .ag-savepop { width: min(460px, calc(100% - 20px)); max-height: calc(100% - 16px); overflow: auto; }
+.agent-map .ag-savepop ul ul { padding-left: 14px; list-style: circle; }
+.agent-map .ag-warn { color: var(--t-attn); }
+.agent-map .ag-list .lv-card .row { gap: 6px; }
+
+@media (max-width: 700px) {
+  .agent-map .ag-toolbar .ag-search { flex: 1; width: auto; min-width: 120px; }
+  .agent-map .ag-toolbar .ag-check { display: none; }
+  .agent-map .ag-toolbar .ag-edge-mode { display: none; }
+}
+.agent-map .seg button[aria-selected="true"], .agent-map .seg button[aria-checked="true"] { background: var(--map-node); color: var(--map-text); font-weight: 600; box-shadow: 0 0 0 1px var(--map-node-border); }
+
+/* モデルの出どころ: この Agent だけの指定（はっきり）／全体の決まり（控えめ） */
+.agent-map .ag-chip.own { border: 1px solid color-mix(in srgb, var(--map-sel) 45%, transparent); }
+.agent-map .ag-chip.inherit { border: 1px dashed var(--map-node-border); background: transparent; color: var(--map-muted); }
+.agent-map .ag-chip.inherit .ag-tag { opacity: .8; }
+.agent-map .ag-chip { align-items: center; white-space: normal; }
+.agent-map .ag-chip-name { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 1; line-clamp: 1; overflow: hidden; overflow-wrap: anywhere; line-height: 15px; }
+.agent-map .ag-model-row { flex-wrap: wrap; }
+.agent-map .ag-model-row .badge.kind { flex: 0 0 auto; }
+.agent-map .ag-model-row.inherit [data-testid="chat-model-picker-chip"] { background: transparent; border: 1px dashed var(--map-node-border); color: var(--map-muted); }
+.agent-map .ag-model-row.own [data-testid="chat-model-picker-chip"] { border: 1px solid color-mix(in srgb, var(--map-sel) 45%, transparent); }
+.ag-picker-scope { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; white-space: normal; }
+.ag-clear-model { border: 1px solid var(--border, #cbd5e1); border-radius: 6px; padding: 1px 8px; color: var(--foreground, inherit); background: transparent; cursor: pointer; }
+.ag-clear-model:hover { border-color: var(--primary); }
+
+/* 見方のタブの未保存の印 */
+.agent-map .ag-tabs button { position: relative; }
+.agent-map .ag-tab-dirty { display: inline-block; width: 7px; height: 7px; margin-left: 5px; border-radius: 50%; background: var(--dirty); vertical-align: middle; }
+
+/* トーストの「線でつないだ相手だけに切り替える」 */
+.agent-map .toast .ag-toast-action { font-weight: 600; }
+
+/* ツールバーは 1 段: 1280px でも検索・持ち主・短縮ラベルで収まり、「保存」は常に右端 */
+.agent-map .ag-brief { display: none; }
+@media (min-width: 701px) {
+  .agent-map .ag-toolbar { flex-wrap: nowrap; container-type: inline-size; container-name: ag-toolbar; gap: 6px; }
+  .agent-map .ag-toolbar > * { flex-shrink: 0; }
+  .agent-map .ag-toolbar .ag-search { flex: 0 4 200px; min-width: 105px; width: auto; }
+  .agent-map .ag-toolbar .am-select { flex: 0 1 170px; min-width: 110px; }
+  .agent-map .ag-toolbar .tb-sp { flex: 1 1 0; min-width: 0; }
+  .agent-map .ag-toolbar .saved-msg { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+}
+@container ag-toolbar (max-width: 1080px) {
+  .agent-map .ag-toolbar .ag-undo .tb-label { display: none; }
+  .agent-map .ag-toolbar .ag-full { display: none; }
+  .agent-map .ag-toolbar .ag-brief { display: inline; }
+}
+
+/* 節点: 先頭の経路のチップと「＋3 ／ 予備 5」 */
+.agent-map .ag-chip-row { display: flex; align-items: center; gap: 4px; min-width: 0; margin-top: 4px; flex-wrap: nowrap; }
+.agent-map .ag-chip-row .ag-chip { margin-top: 0; min-width: 0; flex: 0 1 auto; }
+.agent-map .ag-chip-more { flex: 0 0 auto; border: 1px solid color-mix(in srgb, var(--map-sel) 45%, transparent); border-radius: 6px; padding: 0 5px; color: var(--map-muted); font-size: 10.5px; line-height: 16px; white-space: nowrap; }
+.agent-map .ag-chip-row:has(.ag-chip-more) .ag-chip-name { display: block; white-space: nowrap; text-overflow: ellipsis; overflow-wrap: normal; min-width: 3em; }
+.agent-map .ag-chip-row:has(.ag-chip-more) .ag-chip .ag-tag { display: none; }
+
+/* 会話の経路: 番号つきの 2 つの並び（通常・予備） */
+.agent-map .ag-routes { margin-bottom: 2px; }
+.agent-map .ag-routes .ag-route-row { gap: 4px; flex-wrap: wrap; }
+.agent-map .ag-route-pick { flex: 1 1 130px; min-width: 0; display: flex; }
+.agent-map .ag-route-pick [data-testid="chat-model-picker-chip"] { max-width: 100%; flex: 1 1 auto; justify-content: flex-start; border: 1px solid color-mix(in srgb, var(--map-sel) 45%, transparent); }
+.agent-map .ag-route-name { flex: 1 1 130px; font-size: 12px; }
+.agent-map .ag-route-btns { display: inline-flex; gap: 2px; margin-left: auto; flex: 0 0 auto; }
+.agent-map .ag-tag.notool { background: var(--t-attn-bg); color: var(--t-attn); }
+.agent-map .ag-route-add { margin: 4px 0 2px; }
+.agent-map .ag-route-add [data-testid="chat-model-picker-chip"] { background: transparent; border: 1px dashed var(--map-node-border); color: var(--map-sel); }
+.agent-map .ag-routes .ag-tag { font-size: 12px; }
+
+/* 役割タグ */
+.agent-map .ag-role { flex: 0 0 auto; border: 1px solid var(--map-node-border); border-radius: 8px; padding: 0 5px; color: var(--map-muted); background: var(--map-canvas); font-size: 10px; line-height: 15px; white-space: nowrap; }
+.agent-map .ag-role.front { border-color: var(--map-sel); color: var(--map-sel); background: var(--t-active-bg); font-weight: 600; }
+.agent-map .ag-role.staff { border-color: #0e7490; color: #0e7490; background: color-mix(in srgb, #0e7490 12%, transparent); font-weight: 600; }
+.dark .agent-map .ag-role.staff { border-color: #38bdf8; color: #7dd3fc; }
+.agent-map .ag-role.cmd { border-color: #475569; color: var(--map-text); background: var(--map-lane); font-weight: 600; }
+.agent-map .ag-role.leader { border-color: var(--t-ready); color: var(--t-ready); background: var(--t-ready-bg); font-weight: 600; }
+.agent-map .ag-role.reviewer { border-color: var(--t-reserve); color: var(--t-reserve); background: var(--t-reserve-bg); }
+.agent-map .ag-role.verifier { border-color: var(--t-active); color: var(--t-active); background: var(--t-active-bg); }
+.agent-map .ag-role.unassigned { border-style: dashed; color: var(--map-muted); }
+
+/* チーム内の共有参照ピル・展開チップ */
+.agent-map .ag-extra-wrap { position: relative; width: 100%; height: 100%; }
+.agent-map .ag-extra { width: 100%; height: 100%; min-width: 0; display: flex; align-items: center; gap: 4px; border: 1px dashed var(--map-node-border); border-radius: 7px; background: transparent; color: var(--map-muted); cursor: pointer; padding: 2px 7px; font-size: 10.5px; white-space: nowrap; overflow: hidden; }
+.agent-map .ag-extra:hover { border-color: var(--map-sel); color: var(--map-sel); }
+.agent-map .ag-extra.is-ref.is-selected { border-color: var(--map-sel); color: var(--map-sel); background: var(--t-active-bg); }
+.agent-map .ag-extra.is-more { border-color: var(--c, var(--map-sel)); color: var(--c, var(--map-sel)); background: color-mix(in srgb, var(--c, var(--map-sel)) 8%, transparent); font-weight: 600; justify-content: center; }
+.agent-map .ag-extra-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.agent-map .ag-shared-handle { opacity: 0; pointer-events: none; width: 1px; height: 1px; min-width: 0; min-height: 0; border: 0; }
+
+/* 役割の補足は要約と同じ行に収め、長いラベルは全文を title に残す。 */
+.agent-map .ag-detail { display: flex; align-items: center; gap: 4px; min-width: 0; margin-top: 2px; }
+.agent-map .ag-detail .ag-s { margin-top: 0; min-width: 0; flex: 1 1 auto; }
+.agent-map .ag-uses { flex: 0 0 auto; color: var(--map-muted); font-size: 10.5px; white-space: nowrap; }
+.agent-map .ag-label { flex: 0 1 auto; min-width: 0; max-width: 5em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--map-muted); font-size: 10.5px; }

@@ -1,3 +1,4 @@
+import { workspacePalette } from "../../../components/workspace-palette";
 import React, { useState, useCallback, useMemo, useEffect, useRef } from "react";
 import {
   Alert,
@@ -101,7 +102,7 @@ const STATUS_COLORS: Record<string, string> = {
   open: "#89b4fa",
   in_progress: "#f38ba8",
   closed: "#a6e3a1",
-  cancelled: "#a6adc8",
+  cancelled: workspacePalette.muted,
   on_hold: "#f5c2e7",
   review: "#89dceb",
 };
@@ -275,6 +276,7 @@ export default function CalendarScreen() {
   const selectedMonthRef = useRef(monthKey(selectedDate));
   const calendarAnchorMonthRef = useRef(calendarAnchorMonth);
   const calendarListRef = useRef<CalendarListHandle | null>(null);
+  const taskListRef = useRef<FlatList<CalendarItem>>(null);
   const calendarWidthRef = useRef(0);
   const calendarWindowEpochRef = useRef(0);
   const activeScrollEpochRef = useRef<number | null>(null);
@@ -344,6 +346,25 @@ export default function CalendarScreen() {
       calendarWindowEpochRef.current += 1;
     }
   }, [calendarWindowEpoch]);
+
+  const handleTodayPress = useCallback(() => {
+    const dateString = format(new Date(), "yyyy-MM-dd");
+    const nextMonth = monthKey(dateString);
+    const needsJump =
+      selectedMonthRef.current !== nextMonth || scrollPhaseRef.current !== "idle";
+    activeScrollEpochRef.current = null;
+    activeArrowEpochRef.current = null;
+    scrollPhaseRef.current = "idle";
+    selectedMonthRef.current = nextMonth;
+    setSelectedDate(dateString);
+    if (needsJump) {
+      calendarAnchorMonthRef.current = nextMonth;
+      setCalendarAnchorMonth(nextMonth);
+      setCalendarJumpRevision((revision) => revision + 1);
+      calendarWindowEpochRef.current += 1;
+    }
+    taskListRef.current?.scrollToOffset({ offset: 0, animated: false });
+  }, []);
 
   const handleCalendarScrollBeginDrag = useCallback(
     (_event: NativeSyntheticEvent<NativeScrollEvent>) => {
@@ -890,12 +911,28 @@ export default function CalendarScreen() {
     <View style={styles.container}>
       <ScreenHeader
         title="Calendar"
+        primaryAction={
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="今日"
+            accessibilityHint="今日の日付と予定を表示します"
+            onPress={handleTodayPress}
+            style={({ pressed }) => [
+              styles.todayButton,
+              pressed && styles.todayButtonPressed,
+            ]}
+          >
+            <Text style={styles.todayButtonLabel} maxFontSizeMultiplier={1.3}>
+              今日
+            </Text>
+          </Pressable>
+        }
         right={
           <View style={styles.headerActions}>
             <ScopeSwitcher variant="chip" allLabel="全体" projectNameOnly />
             <IconButton
               icon="plus"
-              iconColor="#cdd6f4"
+              iconColor={workspacePalette.text}
               accessibilityLabel="選択日のタスクを作成"
               onPress={() => {
                 const query = selectedProjectId
@@ -910,6 +947,7 @@ export default function CalendarScreen() {
         }
       />
       <FlatList
+        ref={taskListRef}
         data={selectedItems}
         style={styles.taskList}
         ListHeaderComponent={
@@ -1006,7 +1044,7 @@ export default function CalendarScreen() {
                                     backgroundColor:
                                       item.projectColor ||
                                       STATUS_COLORS[item.status] ||
-                                      "#585b70",
+                                      workspacePalette.dim,
                                   },
                                 ]}
                               />
@@ -1037,20 +1075,20 @@ export default function CalendarScreen() {
                   onScrollEndDrag={handleCalendarScrollEndDrag}
                   onMomentumScrollEnd={handleCalendarMomentumScrollEnd}
                   theme={{
-                    calendarBackground: "#181825",
-                    monthTextColor: "#cdd6f4",
+                    calendarBackground: workspacePalette.low,
+                    monthTextColor: workspacePalette.text,
                     textMonthFontWeight: "bold",
                     textMonthFontSize: 16,
                     arrowColor: "#7c3aed",
                     todayTextColor: "#7c3aed",
                     todayBackgroundColor: "transparent",
-                    dayTextColor: "#cdd6f4",
-                    textDisabledColor: "#585b70",
+                    dayTextColor: workspacePalette.text,
+                    textDisabledColor: workspacePalette.dim,
                     selectedDayBackgroundColor: "#4c1d95",
-                    selectedDayTextColor: "#cdd6f4",
+                    selectedDayTextColor: workspacePalette.text,
                     textDayFontSize: 14,
                     textDayHeaderFontSize: 12,
-                    textSectionTitleColor: "#a6adc8",
+                    textSectionTitleColor: workspacePalette.muted,
                     stylesheet: {
                       calendar: {
                         header: {
@@ -1093,7 +1131,7 @@ export default function CalendarScreen() {
                     ? "check-circle"
                     : "circle-outline"
               }
-              iconColor={STATUS_COLORS[item.status] || "#a6adc8"}
+              iconColor={STATUS_COLORS[item.status] || workspacePalette.muted}
               size={20}
               onPress={() =>
                 item.isRemote
@@ -1111,7 +1149,7 @@ export default function CalendarScreen() {
                   openRemoteDialog(item);
                   return;
                 }
-                router.push(`/(tabs)/tasks/${item.taskId}`);
+                router.push({ pathname: "/(tabs)/calendar/[taskId]", params: { taskId: item.taskId } });
               }}
               onLongPress={() => handleDeleteOccurrence(item)}
             >
@@ -1120,7 +1158,7 @@ export default function CalendarScreen() {
                   styles.taskTitle,
                   item.status === "closed" && {
                     textDecorationLine: "line-through",
-                    color: "#a6adc8",
+                    color: workspacePalette.muted,
                   },
                 ]}
               >
@@ -1136,7 +1174,7 @@ export default function CalendarScreen() {
                 <Text
                   style={[
                     styles.statusChip,
-                    { color: STATUS_COLORS[item.status] || "#a6adc8" },
+                    { color: STATUS_COLORS[item.status] || workspacePalette.muted },
                   ]}
                 >
                   {STATUS_LABELS[item.status] || item.status}
@@ -1155,7 +1193,7 @@ export default function CalendarScreen() {
                       key={tag.id}
                       style={[
                         styles.tagDot,
-                        { backgroundColor: tag.color || "#45475a" },
+                        { backgroundColor: tag.color || workspacePalette.border },
                       ]}
                     >
                       <Text style={styles.tagDotText}>{tag.name}</Text>
@@ -1192,13 +1230,22 @@ export default function CalendarScreen() {
 }
 
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: "#11111b" },
+  container: { flex: 1, backgroundColor: workspacePalette.background },
   headerActions: { flexDirection: "row", alignItems: "center" },
+  todayButton: {
+    minWidth: 44,
+    minHeight: 44,
+    alignItems: "center",
+    justifyContent: "center",
+    borderRadius: 8,
+  },
+  todayButtonPressed: { backgroundColor: workspacePalette.raised },
+  todayButtonLabel: { color: workspacePalette.text, fontSize: 13, fontWeight: "600" },
   header: {
     paddingTop: 4,
     paddingBottom: 8,
     paddingHorizontal: 16,
-    backgroundColor: "#1e1e2e",
+    backgroundColor: workspacePalette.surface,
   },
   toggleRow: { flexDirection: "row", gap: 12 },
   toggleItem: {
@@ -1207,27 +1254,30 @@ const styles = StyleSheet.create({
     alignItems: "center",
     justifyContent: "space-between",
   },
-  toggleLabel: { color: "#a6adc8", fontSize: 12 },
+  toggleLabel: { color: workspacePalette.muted, fontSize: 12 },
   taskList: { flex: 1 },
   calendarHeader: { marginHorizontal: -8 },
   calendarViewport: { width: "100%" },
   monthDay: {
+    // CalendarList centers custom days in equal-width columns. Fill the
+    // entire column even when there are no task titles to give it width.
+    width: "100%",
     minHeight: 62,
     paddingHorizontal: 2,
     paddingTop: 2,
     borderRadius: 6,
     justifyContent: "flex-start",
   },
-  monthDaySelected: { backgroundColor: "#313244" },
+  monthDaySelected: { backgroundColor: workspacePalette.raised },
   monthDayOutside: { opacity: 0.45 },
   monthDayNumber: {
-    color: "#cdd6f4",
+    color: workspacePalette.text,
     fontSize: 12,
     fontWeight: "700",
     textAlign: "center",
     marginBottom: 2,
   },
-  monthDayNumberOutside: { color: "#6c7086" },
+  monthDayNumberOutside: { color: workspacePalette.dim },
   monthDayNumberToday: { color: "#cba6f7" },
   monthDayNumberSelected: { color: "#ffffff" },
   monthTaskStack: { gap: 1 },
@@ -1247,7 +1297,7 @@ const styles = StyleSheet.create({
   monthTaskTitle: {
     minWidth: 0,
     flexShrink: 1,
-    color: "#cdd6f4",
+    color: workspacePalette.text,
     fontSize: 8,
     lineHeight: 10,
   },
@@ -1262,13 +1312,13 @@ const styles = StyleSheet.create({
     paddingLeft: 6,
   },
   taskListHeader: {
-    backgroundColor: "#11111b",
+    backgroundColor: workspacePalette.background,
     paddingHorizontal: 16,
     paddingVertical: 10,
   },
-  taskListTitle: { color: "#a6adc8", fontSize: 13, fontWeight: "bold" },
+  taskListTitle: { color: workspacePalette.muted, fontSize: 13, fontWeight: "bold" },
   taskItem: {
-    backgroundColor: "#1e1e2e",
+    backgroundColor: workspacePalette.surface,
     borderRadius: 8,
     padding: 8,
     marginBottom: 4,
@@ -1277,8 +1327,8 @@ const styles = StyleSheet.create({
     gap: 4,
   },
   projectStripe: { width: 4, alignSelf: "stretch", borderRadius: 999 },
-  taskTitle: { color: "#cdd6f4", fontSize: 14 },
-  projectName: { color: "#bac2de", fontSize: 11, marginTop: 2 },
+  taskTitle: { color: workspacePalette.text, fontSize: 14 },
+  projectName: { color: workspacePalette.secondary, fontSize: 11, marginTop: 2 },
   taskMeta: {
     flexDirection: "row",
     alignItems: "center",
@@ -1286,15 +1336,15 @@ const styles = StyleSheet.create({
     marginTop: 2,
     flexWrap: "wrap",
   },
-  taskTime: { color: "#a6adc8", fontSize: 11 },
+  taskTime: { color: workspacePalette.muted, fontSize: 11 },
   statusChip: { fontSize: 10 },
   occurrenceBadge: { color: "#f9e2af", fontSize: 10 },
   remoteBadge: { color: "#89b4fa", fontSize: 10, fontWeight: "700" },
   tagRow: { flexDirection: "row", gap: 4, marginTop: 4, flexWrap: "wrap" },
   tagDot: { paddingHorizontal: 6, paddingVertical: 1, borderRadius: 3 },
-  tagDotText: { color: "#cdd6f4", fontSize: 9 },
+  tagDotText: { color: workspacePalette.text, fontSize: 9 },
   emptyText: {
-    color: "#585b70",
+    color: workspacePalette.dim,
     textAlign: "center",
     paddingVertical: 20,
     fontSize: 13,

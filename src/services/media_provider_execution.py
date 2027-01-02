@@ -38,6 +38,7 @@ from uuid import UUID
 import httpx
 from sqlalchemy import select, update, exists
 
+from src.runtime_paths import HOME_ROOT
 from ..memory.models import GenerationOutput, ExternalAction, ExternalActionAttempt, ContentVariantRevision
 from ..security.media_credential_crypto import decrypt_media_credential, encrypt_media_credential
 from ..security.http_log_redaction import install_http_log_redaction
@@ -459,7 +460,7 @@ class MediaProviderExecutionRouter:
                 expected_state_hash=state_hash,
                 expected_platform=platform,
             ) as credential:
-                scratch = Path(__file__).resolve().parents[2] / ".local" / "media-provider"
+                scratch = HOME_ROOT / ".local" / "media-provider"
                 scratch.mkdir(parents=True, exist_ok=True)
                 with tempfile.TemporaryDirectory(prefix="attempt-", dir=scratch) as temporary:
                     async with self._client_factory() as raw_client:
@@ -578,7 +579,8 @@ class MediaProviderExecutionRouter:
             return dict(loaded)
         # The reviewed revision, rather than mutable output metadata, owns the
         # expected digest. Refresh both rows even if this session cached them.
-        from .operations_service import _media_revision_content_hash, canonical_json
+        from ..feature_modules.sns.operations_kernel import _media_revision_content_hash
+        from .operations_service import canonical_json
         from .media_operations_content_service import canonical_publication_payload
         revision_result = await session.execute(select(ContentVariantRevision).where(
             ContentVariantRevision.id == getattr(action, "content_variant_revision_id", None)

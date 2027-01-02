@@ -11,10 +11,11 @@ import { mediaAssetsApi, assetInScope, assetPreviewUrl, type MediaAssetReceipt, 
 import { withPublicationLock } from "@/lib/media-publication-submission";
 import type { PersonaWorkspaceScope } from "@/lib/persona-workspace-model";
 import { hashMediaFile } from "@/lib/media-file-hash";
+import { describeSettingsSaveError } from "@/components/settings/settings-connection";
 
 const options = { shouldRetryOnError: false, revalidateOnFocus: false };
 type Marker = { key: string; fingerprint: string; operation: "upload" | "register"; outputId: string | null; sha256: string | null; state: "submitting" | "unknown" | "recorded" };
-const fail = (error: unknown) => error instanceof Error ? error.message : "制作物の登録記録を確認できません。保存状態を照合してください。";
+const fail = (error: unknown) => describeSettingsSaveError(error, "制作物の登録記録を確認できません。保存状態を照合してください。");
 const sourceKey = (source: MediaAssetSource) => `${source.source_kind}:${source.source_id}`;
 const sourceNames = { generated_media: "生成済み画像・動画", library_file: "保存済みファイル", generation_output: "既存制作output" };
 

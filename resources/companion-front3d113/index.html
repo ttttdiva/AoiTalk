@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>character-01 ・ 3D</title>
+<link rel="icon" href="data:,">
+<script>if (window.AoiTouch && !location.search) history.replaceState(null, '', '?embed&controls&view=full'); // Android の部屋も、操作の帯なしで画面いっぱいに描く
+if (new URLSearchParams(location.search).has('embed')) document.documentElement.className = 'embed';</script>
+<style>
+  html,body{margin:0;height:100%;background:#d6d6d6;overflow:hidden;font-family:"Yu Gothic UI","Hiragino Sans",sans-serif}
+  .embed,.embed body{background:transparent}
+  #c{display:block;width:100vw;height:100vh;touch-action:none;cursor:grab}
+  #c:active{cursor:grabbing}
+  #ov{position:fixed;inset:0;width:100vw;height:100vh;pointer-events:none;display:none}
+  #tip{position:fixed;left:50%;top:16px;transform:translateX(-50%);margin:0;padding:7px 14px;border-radius:7px;background:#ffffffd9;color:#4a3040;font-size:13px;white-space:nowrap}
+  #load{position:fixed;inset:0;display:grid;place-items:center;color:#6b4a5c;font-size:14px}
+  nav{position:fixed;left:0;right:0;bottom:16px;display:flex;flex-wrap:wrap;justify-content:center;gap:8px;pointer-events:none}
+  nav div{display:flex;gap:2px;background:#ffffffd9;border-radius:9px;padding:4px;pointer-events:auto}
+  button{border:0;background:transparent;color:#4a3040;font:inherit;font-size:13px;padding:8px 13px;border-radius:6px;cursor:pointer;white-space:nowrap}
+  button:hover{background:#f3dfe9}
+  button[aria-pressed=true]{background:#c43a58;color:#fff}
+  :is(button,input):focus-visible{outline:2px solid #c43a58;outline-offset:1px}
+  #panel{position:fixed;right:16px;top:16px;width:304px;box-sizing:border-box;max-height:calc(100% - 96px);overflow-y:auto;padding:12px 14px 14px;border-radius:11px;background:#ffffffe6;color:#4a3040;font-size:13px}
+  #panel section+section{margin-top:12px;padding-top:11px;border-top:1px solid #e9d5df}
+  #panel h2{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:0 0 6px;font-size:13px;font-weight:600}
+  #panel h2 label{display:flex;align-items:center;gap:6px;font-weight:400;font-size:12px}
+  .chips{display:flex;flex-wrap:wrap;gap:4px}
+  #panel button{padding:6px 9px;background:#f7ebf1}
+  #panel button:hover{background:#f3dfe9}
+  #panel button[aria-pressed=true]{background:#c43a58;color:#fff}
+  input[type=range]{width:96px;margin:0;accent-color:#c43a58}
+  #caption{position:fixed;left:50%;transform:translateX(-50%);bottom:64px;max-width:85%;width:max-content;box-sizing:border-box;
+    background:#16203aed;color:white;padding:10px 20px;border-radius:20px;font-size:15px;overflow-wrap:anywhere;pointer-events:none;z-index:2}
+  #caption:empty{display:none}
+  .dots{display:inline-flex;align-items:center;gap:5px;height:18px;vertical-align:middle}
+  .dots i{display:block;width:7px;height:7px;border-radius:50%;background:currentColor;opacity:.45;animation:dotBounce 1.1s infinite ease-in-out}
+  .dots i:nth-child(2){animation-delay:.16s}
+  .dots i:nth-child(3){animation-delay:.32s}
+  @keyframes dotBounce{0%,80%,100%{transform:translateY(0);opacity:.35}40%{transform:translateY(-4px);opacity:1}}
+  @media (prefers-reduced-motion:reduce){.dots i{animation:none;opacity:.7}}
+  .embed #caption{bottom:28px}
+  .embed :is(nav,#panel,#tip),[hidden]{display:none!important}
+  @media (max-width:860px){
+    nav{bottom:8px;gap:5px;padding:0 6px}
+    nav button{font-size:12px;padding:7px 9px}
+    #panel{left:8px;right:8px;top:auto;width:auto;max-height:38vh;padding:10px 12px}
+    #tip{white-space:normal;width:80vw;text-align:center}
+  }
+  #comparisonView{position:fixed;inset:0;display:flex;flex-direction:column;background:#d6d6d6;color:#342736;font-size:12px;color-scheme:light}
+  #study{position:relative;flex:1;min-height:0}
+  #motionCanvas{width:100%;height:100%;display:block;touch-action:none;cursor:grab}
+  #sep{position:absolute;left:50%;top:0;height:100%;border-left:1px solid #fff9;pointer-events:none}
+  #study :is(b,#stats,#gripStatus),#normalGrip{position:absolute;padding:5px 10px;border-radius:7px;background:#ffffffe0;pointer-events:none;font-variant-numeric:tabular-nums}
+  #off,#on,#normalGrip{left:12px;top:12px}
+  #normalGrip{font-size:12px;color:#342736}
+  #study #on{left:calc(50% + 12px);background:#b12d48;color:white}
+  #stats{bottom:4px;right:12px}
+  #gripStatus{bottom:34px;left:12px}
+  #studyControls,.motion{display:flex;flex-wrap:wrap;justify-content:center;align-items:center;gap:4px}
+  #studyControls{max-height:36vh;overflow:auto;padding:6px 8px;background:#fff}
+  .motion select{padding:5px 2px;max-width:100%}
+  .motion button{padding:6px 8px}
+  #timeline input{width:clamp(50px,18vw,180px)}
+  #num{font-variant-numeric:tabular-nums}
+</style>
+</head>
+<body>
+<canvas id="c" aria-label="3Dモデル。ドラッグで回転、ホイールで拡大縮小、クリックでさわる"></canvas>
+<div id="load">読み込み中…</div>
+<p id="tip" hidden>丸い印をつまんで動かします（頭・胸・腰・手・ひじ・足・ひざ）</p>
+<aside id="panel" aria-label="表情と動き" hidden>
+  <section>
+    <h2>表情 <label>強さ <input id="amount" type="range" min="0" max="100" value="100"></label></h2>
+    <div id="faces" class="chips"></div>
+  </section>
+  <section>
+    <h2>リアクション <button id="stop" type="button">止める</button></h2>
+    <div id="acts" class="chips"></div>
+  </section>
+  <section>
+    <h2>視線</h2>
+    <div class="chips">
+      <button id="g-camera" type="button" aria-pressed="true">カメラ</button>
+      <button id="g-pointer" type="button" aria-pressed="false">ポインタを追う</button>
+      <button id="g-front" type="button" aria-pressed="false">追わない</button>
+      <button id="g-away" type="button">そらす</button>
+      <button id="g-blink" type="button">まばたき</button>
+    </div>
+  </section>
+  <section>
+    <h2>口 <label>開き <input id="open" type="range" min="0" max="100" value="0"></label></h2>
+    <div class="chips"><span id="vows" class="chips"></span><button id="talk" type="button">口パクを試す</button></div>
+  </section>
+</aside>
+<nav>
+  <div role="group" aria-label="視点">
+    <button id="full" type="button" aria-pressed="false">全身</button>
+    <button id="bust" type="button" aria-pressed="false">上半身</button>
+    <button id="face" type="button" aria-pressed="false">顔</button>
+    <button id="spin" type="button" aria-pressed="false">自動回転</button>
+  </div>
+  <div role="group" aria-label="動き">
+    <button id="idle" type="button" aria-pressed="true">待機</button>
+    <button id="walk" type="button" aria-pressed="false">歩く</button>
+    <button id="rest" type="button" aria-pressed="false">静止</button>
+    <button id="more" type="button" aria-pressed="false">表情とリアクション</button>
+  </div>
+  <div role="group" aria-label="揺れと関節">
+    <button id="wind" type="button" aria-pressed="false">風</button>
+    <button id="grab" type="button" aria-pressed="false">関節を動かす</button>
+    <button id="undo" type="button" hidden>姿勢を戻す</button>
+    <button id="bone" type="button" aria-pressed="false">骨を表示</button>
+  </div>
+</nav>
+<div id="normalGrip" hidden></div>
+<div id="comparisonView" hidden>
+  <input type="hidden" id="style"><input type="hidden" id="shoes">
+<main id="study">
+  <canvas id="motionCanvas" aria-label="動作再生。ON側の対象部位をドラッグして局所変形"></canvas>
+  <div id="sep" hidden></div><b id="off" hidden>OFF</b><b id="on" hidden>ON</b>
+  <div id="gripStatus"></div><div id="stats" title="各部位の最大変位"></div>
+</main>
+<div id="studyControls" role="group" aria-label="動作比較">
+  <div class="motion" id="clips" role="group" aria-label="動作"></div>
+  <div class="motion" id="timeline">
+    <button id="play">Ⅱ 停止</button><button id="prev" aria-label="前のコマ">◀</button><button id="next" aria-label="次のコマ">▶</button><select id="speed" aria-label="再生速度"><option>0.25×</option><option selected>0.5×</option><option>1×</option><option>1.5×</option></select><input id="bar" aria-label="コマ" type="range" min="0"><span id="num"></span>
+  </div>
+  <div class="motion" id="comparison">
+    <select id="mode" aria-label="揺れの表示"><option>左右比較</option><option>揺れ OFF</option><option selected>揺れ ON</option></select>
+    <select id="part" aria-label="対象部位"><option value="all">全て</option><option value="0">臀部だけ</option><option value="1">大腿部だけ</option><option value="chest">胸部だけ</option><option value="lower">臀部＋大腿部</option><option value="2">骨盤下部（正中）だけ</option></select>
+
+    <label><input type="checkbox" id="analysisSuit">解析スーツ</label>
+  </div>
+  <div class="motion">
+    <select id="angle" aria-label="方向"><option value="34" selected>斜め前</option><option value="145">斜め後ろ</option><option value="180">背面</option><option value="90">側面</option><option value="0">正面</option><option value="below">斜め下から</option><option disabled value="">自由視点</option></select>
+    <select id="expression" aria-label="表情"></select>
+    <select id="focus" aria-label="注視部位"><option>全身</option><option>臀部</option><option>大腿部</option><option>胸部</option></select>
+  </div>
+</div>
+</div>
+<output id="caption" aria-live="polite"></output>
+<script src="model.js"></script>
+<script src="model2.js"></script>
+<script src="engine.js"></script>
+<script src="home.js"></script>
+</body>
+</html>

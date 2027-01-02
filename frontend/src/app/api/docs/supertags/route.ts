@@ -18,6 +18,10 @@ export async function POST(request: NextRequest) {
   }
 
   const body = await request.json().catch(() => ({}));
+  const definitionRole = body.definition_role ?? "label";
+  if (definitionRole !== "label" && definitionRole !== "record_schema") {
+    return NextResponse.json({ detail: "invalid definition_role" }, { status: 400 });
+  }
   const workspace = await ensureDocsWorkspace(user);
   const name = cleanString(body.name, "", 120);
   if (!name) {
@@ -45,6 +49,7 @@ export async function POST(request: NextRequest) {
     .values({
       docsLibraryId: workspace.id,
       parentSupertagId,
+      definitionRole,
       name,
       baseType: cleanString(body.base_type, "note", 40),
       description: cleanOptionalString(body.description, 2000),

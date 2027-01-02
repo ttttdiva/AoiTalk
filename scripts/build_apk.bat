@@ -4,6 +4,7 @@ setlocal EnableExtensions
 for %%I in ("%~dp0..") do set "PROJECT_DIR=%%~fI"
 set "BUILD_HELPER=%PROJECT_DIR%\scripts\build_mobile_apk.ps1"
 
+rem Verified artifacts: artifacts/releases/mobile/vVERSION/aoitalk-mobile.apk
 rem build_mobile_apk.ps1 owns snapshot pinning, short workspace setup,
 rem transactional artifact replacement, and the explicit publish-only path.
 if /I "%~1"=="__AOITALK_SNAPSHOT_BUILD" goto snapshot_build

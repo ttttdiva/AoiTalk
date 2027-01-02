@@ -33,12 +33,13 @@ from ..services.storage_roots import (
     lexical_path,
     read_registry,
 )
-from ..services.media_asset_storage import open_asset, remove_asset
+from ..services.pinned_storage import open_asset, remove_asset
 from .docs_index import DocsIndexService
 from ..knowledge.index_service import HashingSparseEncoder, KnowledgeIndexService
 from .embedding_identity import DIMENSION, embedding_collection_name
 from .media import MediaPreparationService
 from .media_index import MediaIndexService
+from src.runtime_paths import HOME_ROOT
 from .runtime_candidate import RuntimeCandidate, _input_digest
 from .shadow_migration import MAX_SHADOW_RECORDS, read_only_source_session
 from . import runtime_transfer as rt
@@ -78,14 +79,18 @@ REGISTRATION_COLUMNS = {
         dbm.KnowledgeDocument,
         "id source_id path resolved_absolute_path title extension mime_type content_hash size_bytes status project_refs task_refs frontmatter_json updated_at",
     ),
+    # edition:personal begin media
     "generated_media": (
         dbm.GeneratedMedia,
         "id owner_user_id context_type context_id bind_type bind_id storage_key relative_path mime_type byte_size status prompt_meta updated_at",
     ),
+    # edition:personal end media
+    # edition:personal begin sns
     "generation_output": (
         dbm.GenerationOutput,
         "id owner_user_id project_id external_asset_id external_output_version byte_binding_state sha256 mime_type provenance_hash",
     ),
+    # edition:personal end sns
     "meeting_audio": (
         dbm.MeetingProcessingJob,
         "id actor_user_id request_sha256 _request_json audio_upload_id audio_file_name audio_mime_type audio_size_bytes audio_sha256 status updated_at",
@@ -116,10 +121,12 @@ AUTHORITY_COLUMNS = (
         "id session_id participant_type participant_id status",
     ),
     (dbm.Task, "id project_id deleted_at"),
+    # edition:personal begin sns
     (
         dbm.MediaAssetRevision,
         "id generation_output_id owner_user_id project_id persona_id relative_path sha256 mime_type size_bytes revision_hash",
     ),
+    # edition:personal end sns
 )
 
 
@@ -249,10 +256,10 @@ def _validate_scratch_root(source, scratch, protected_roots):
         "Canonical scratch root is linked or noncanonical",
     )
     assert_no_links(scratch, allow_missing=True)
-    protected = [source.target, source.manifest, *protected_roots]
+    protected = [source.target, source.manifest, HOME_ROOT, *protected_roots]
     for provider in json.loads(source.binding[7]):
         protected.extend([Path(provider[1]), Path(provider[5])])
-    # A shared .local parent may contain sibling candidate stores. It may
+    # A shared temp parent may contain sibling candidate stores. It may
     # never itself be an input store, or lie inside one. The random child is
     # additionally checked with the transfer's symmetric separation rule.
     for path in protected:
@@ -455,16 +462,14 @@ class CanonicalSnapshot(RuntimeCandidate):
         authority = await registration_authority_digest(session)
         # The same production media preparation code gets a fresh cache each
         # pass, so no old derivative can impersonate current canonical bytes.
-        scratch = Path(__file__).resolve().parents[2] / ".local"
-        _validate_scratch_root(self.candidate, scratch, self.protected_roots)
-        scratch.mkdir(exist_ok=True)
+        scratch = Path(tempfile.gettempdir()).absolute()
         _validate_scratch_root(self.candidate, scratch, self.protected_roots)
         with tempfile.TemporaryDirectory(
             prefix="canonical-proof-", dir=scratch
         ) as temporary:
             self.scratch = Path(temporary)
             rt.validate_output_paths(self.candidate, [self.scratch])
-            for root in self.protected_roots:
+            for root in (*self.protected_roots, HOME_ROOT):
                 rt._separate(self.scratch, root)
             domains = ["docs", "knowledge", "memory", "media"]
             if self.candidate.binding[0] == "shared_candidate_v2":

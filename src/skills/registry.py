@@ -24,6 +24,24 @@ class SkillRegistry:
         self._alias_map: Dict[str, str] = {}  # alias(小文字) -> skill name
         self._project_skills: Dict[str, Dict[str, SkillDefinition]] = {}
         self._project_aliases: Dict[str, Dict[str, str]] = {}
+        self._user_skills: Dict[str, Dict[str, SkillDefinition]] = {}
+        self._user_aliases: Dict[str, Dict[str, str]] = {}
+
+    def replace_user_skills(self, user_id: str, skills: List[SkillDefinition]) -> None:
+        """本人専用スキルを置き換える。共有のスキルとは別の名前空間にする。"""
+        key = str(user_id)
+        entries: Dict[str, SkillDefinition] = {}
+        aliases: Dict[str, str] = {}
+        for skill in skills:
+            tokens = [skill.name, *skill.aliases]
+            if any(aliases.get(_identity(v), skill.name) != skill.name for v in tokens):
+                logger.warning("[SkillRegistry] 名前が重複する個人スキルを除外: %s", skill.name)
+                continue
+            entries[skill.name] = skill
+            for value in tokens:
+                aliases[_identity(value)] = skill.name
+        self._user_skills[key] = entries
+        self._user_aliases[key] = aliases
 
     def register(self, skill: SkillDefinition, project_id: str | None = None) -> None:
         """スキルを登録"""
@@ -65,28 +83,44 @@ class SkillRegistry:
         for skill in skills:
             self.register(skill, project_id=str(project_id))
 
-    def get(self, name: str, project_id: str | None = None) -> Optional[SkillDefinition]:
+    def get(
+        self, name: str, project_id: str | None = None, user_id: str | None = None,
+    ) -> Optional[SkillDefinition]:
         """名前でスキル取得"""
         if project_id is not None:
             skill = self._project_skills.get(str(project_id), {}).get(name)
             if skill:
                 return skill
+        if user_id is not None:
+            skill = self._user_skills.get(str(user_id), {}).get(name)
+            if skill:
+                return skill
         return self._skills.get(name)
 
-    def get_by_alias(self, alias: str, project_id: str | None = None) -> Optional[SkillDefinition]:
+    def get_by_alias(
+        self, alias: str, project_id: str | None = None, user_id: str | None = None,
+    ) -> Optional[SkillDefinition]:
         """エイリアスでスキル取得"""
         if project_id is not None:
             project_name = self._project_aliases.get(str(project_id), {}).get(_identity(alias))
             if project_name:
                 return self._project_skills[str(project_id)].get(project_name)
+        if user_id is not None:
+            user_name = self._user_aliases.get(str(user_id), {}).get(_identity(alias))
+            if user_name:
+                return self._user_skills[str(user_id)].get(user_name)
         skill_name = self._alias_map.get(_identity(alias))
         if skill_name:
             return self._skills.get(skill_name)
         return None
 
-    def get_all(self, project_id: str | None = None) -> List[SkillDefinition]:
-        """全スキルを取得"""
+    def get_all(
+        self, project_id: str | None = None, user_id: str | None = None,
+    ) -> List[SkillDefinition]:
+        """全スキルを取得。``user_id`` を渡したときだけ、その人の個人スキルを含める。"""
         merged = dict(self._skills)
+        if user_id is not None:
+            merged.update(self._user_skills.get(str(user_id), {}))
         if project_id is not None:
             merged.update(self._project_skills.get(str(project_id), {}))
         return list(merged.values())

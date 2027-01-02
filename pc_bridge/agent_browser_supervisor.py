@@ -112,7 +112,7 @@ class AgentBrowserSessionPlan:
         inherited = os.environ if inherited_environment is None else inherited_environment
         # Do not inherit the server's keys, browser providers, restore settings,
         # profiles, plugins, or a user's unrelated agent-browser configuration.
-        allowed = {"SYSTEMROOT", "WINDIR", "TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA", "APPDATA"}
+        allowed = {"SYSTEMROOT", "WINDIR", "PROGRAMDATA", "TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA", "APPDATA"}
         self._environment = {
             key: value for key, value in inherited.items() if key.upper() in allowed
         }

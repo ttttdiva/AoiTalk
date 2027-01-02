@@ -1,5 +1,7 @@
 "use client";
 
+import { FREE_CLOUD_KEYED_PROVIDERS } from "@/lib/free-cloud-providers";
+
 import {
   createContext,
   useCallback,
@@ -50,6 +52,10 @@ const API_KEY_GATED_PROVIDERS = new Set([
   "deepseek",
   "deepinfra",
   "kimi",
+  "hiapi",
+  "opencode-go",
+  "mistral",
+  ...FREE_CLOUD_KEYED_PROVIDERS,
 ]);
 
 export type RuntimeFeatureState = {

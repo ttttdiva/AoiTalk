@@ -82,7 +82,7 @@ def download_user_file(filename: str) -> Dict[str, Any]:
 
 @function_tool
 def list_user_files() -> Dict[str, Any]:
-    """保存されているユーザーファイルの一覧を取得する
+    """ユーザーファイルの直下の一覧を取得する。子フォルダと隠しファイルは含まない。
 
     Returns:
         Dict[str, Any]: ファイル一覧

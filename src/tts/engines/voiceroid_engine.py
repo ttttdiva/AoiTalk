@@ -4,9 +4,10 @@ VOICEROID TTS engine implementation
 """
 import csv
 import platform
-from pathlib import Path
 from typing import Optional, List
 import warnings
+
+from src.runtime_paths import SOURCE_ROOT
 
 
 def _normalize_voice_key(value: str) -> str:
@@ -28,7 +29,7 @@ def _load_voice_aliases() -> dict:
     }
 
     try:
-        repository_root = Path(__file__).resolve().parents[3]
+        repository_root = SOURCE_ROOT
         # The canonical character registry lives with the other maintained
         # reference tables. Keep the historical path as a read-only fallback
         # for packaged/older installations, but never require it.

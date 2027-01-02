@@ -5,10 +5,15 @@
 from typing import Optional, Any, Dict
 import logging
 from ...features import Features
+from ...persona_slot import current as persona
 from ...utils.logging_config import FILE_ONLY_LOG_EXTRA
 from .manager import get_keyword_manager
+# edition:personal begin voice
 from .detectors.speech_rate_detector import SpeechRateDetector
-from .detectors.character_switch_detector import CharacterSwitchDetector
+# edition:personal end voice
+
+
+logger = logging.getLogger(__name__)
 
 
 logger = logging.getLogger(__name__)
@@ -34,6 +39,7 @@ def initialize_keyword_detectors(llm_client: Optional[Any] = None, config: Optio
         )
         return
     
+    # edition:personal begin media
     # Spotify LLM検出器を登録
     try:
         spotify_config = keyword_config.get('spotify', {})
@@ -82,7 +88,9 @@ def initialize_keyword_detectors(llm_client: Optional[Any] = None, config: Optio
             exc_info=True,
             extra=FILE_ONLY_LOG_EXTRA,
         )
+    # edition:personal end media
     
+    # edition:personal begin voice
     # 話速調整検出器を登録
     try:
         speech_rate_config = keyword_config.get('speech_rate', {})
@@ -118,31 +126,17 @@ def initialize_keyword_detectors(llm_client: Optional[Any] = None, config: Optio
             exc_info=True,
             extra=FILE_ONLY_LOG_EXTRA,
         )
+    # edition:personal end voice
     
-    # キャラクター切り替え検出器を登録
+    # 会話の担当の切り替え検出器を登録
     try:
-        character_switch_config = keyword_config.get('character_switch', {})
-        character_switch_enabled = character_switch_config.get('enabled', True)
-        
-        if character_switch_enabled:
-            character_switch_detector = CharacterSwitchDetector(
-                enabled=character_switch_enabled,
-                config=config
-            )
-
-            manager.register_detector(character_switch_detector)
-            logger.info(
-                "Character-switch keyword detector registered (enabled=%s)",
-                character_switch_enabled,
-            )
-        else:
-            logger.info(
-                "Character-switch keyword detector disabled",
-            )
+        for detector in persona().keyword_detectors(keyword_config, config):
+            manager.register_detector(detector)
+            logger.info("Persona-switch keyword detector registered")
 
     except Exception:
         logger.warning(
-            "Character-switch keyword detector setup failed; continuing without it",
+            "Persona-switch keyword detector setup failed; continuing without it",
             exc_info=True,
             extra=FILE_ONLY_LOG_EXTRA,
         )
@@ -172,18 +166,22 @@ def _get_keyword_config(config: Optional[Any]) -> Dict[str, Any]:
     default_config = {
         'enabled': True,
         'llm_model': 'gpt-5.6-luna',
+        # edition:personal begin media
         'spotify': {
             'enabled': False,
             'use_llm_extraction': True,
             'confidence_threshold': 0.7,
             'fallback_to_regex': True
         },
+        # edition:personal end media
+        # edition:personal begin voice
         'speech_rate': {
             'enabled': True,
             'use_llm_extraction': True,
             'confidence_threshold': 0.7,
             'fallback_to_regex': True
         },
+        # edition:personal end voice
         'character_switch': {
             'enabled': True
         }
@@ -227,6 +225,7 @@ def _get_keyword_config(config: Optional[Any]) -> Dict[str, Any]:
     return default_config
 
 
+# edition:personal begin media
 def _spotify_integration_enabled(config: Optional[Any]) -> bool:
     """Read canonical Shared Integration availability; fail closed."""
 
@@ -249,6 +248,7 @@ def _spotify_integration_enabled(config: Optional[Any]) -> bool:
     return False
 
 
+# edition:personal end media
 def get_llm_client_for_keywords(config: Optional[Any] = None):
     """
     キーワード検出用のLLMクライアントを取得

@@ -4,29 +4,26 @@
 import os
 import sys
 
+if __name__ == "__main__":
+    from src.mcp_logging import configure_logging
+    configure_logging("utility_mcp")
+
 real_stdout = sys.stdout
 sys.stdout = sys.stderr
 
 # --- ここから安全にインポート可能 ---
 import logging
-from pathlib import Path
 
 from dotenv import load_dotenv
+from src.runtime_paths import HOME_ROOT
 
 # プロジェクトルートの .env を読み込む
-_project_root = Path(__file__).resolve().parents[4]  # src/tools/external/utility_mcp -> project root
-_env_path = _project_root / ".env"
+_env_path = HOME_ROOT / ".env"
 if _env_path.exists():
     load_dotenv(_env_path)
 
 from mcp.server.fastmcp import FastMCP
 
-# ログ設定 (stderr のみ)
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-    stream=sys.stderr,
-)
 logger = logging.getLogger("utility-mcp")
 
 # stdout を MCP プロトコル用に復元

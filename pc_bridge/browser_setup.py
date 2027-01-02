@@ -20,6 +20,7 @@ import threading
 import unicodedata
 from urllib.parse import urlsplit, urlunsplit
 
+from .sites import OPEN_TARGET_URLS
 from .edge_cdp import EdgeCdpError, validate_broker_websocket_endpoint
 
 BACKENDS = ("agent_browser",)
@@ -234,16 +235,18 @@ _MESSAGES = {
     "edge_broker_client_connect_failed": "Gateway brokerへ接続できませんでした",
     "edge_broker_default_context_unavailable": "Gateway brokerに既定ブラウザcontextがありません",
     "edge_broker_client_command_failed": "Gateway brokerのブラウザ操作に失敗しました",
-    "edge_broker_event_monitor_unavailable": "Gateway brokerの切断監視を開始できませんでした",
+    # edition:personal begin integrations
+    "edge_broker_disconnect_listener_unavailable": "Gateway brokerの切断監視を開始できませんでした",
+    # edition:personal end integrations
     "edge_broker_browser_disconnected": "Gateway brokerのブラウザ接続が切断されました",
     "edge_broker_browser_context_closed": "Gateway brokerのブラウザcontextが閉じられました",
     "edge_broker_operation_outcome_unknown": "ブラウザ操作の結果が不明です。Bridgeは再接続を確認しています",
     "agent_browser_operation_still_running": "以前のブラウザ操作が終了するまで再接続を待っています",
     "agent_browser_quiescence_unavailable": "以前のブラウザ操作の終了を確認できず再接続を停止しました",
     "agent_browser_disconnect_monitor_unavailable": "ブラウザ切断を監視できず再接続を停止しました",
-    "agent_browser_target_open_failed": "CrowdWorksの専用タブを開けませんでした",
-    "agent_browser_target_open_scope_invalid": "専用タブのURLはCrowdWorksのトップページに限られます",
-    "browser_setup_target_open_scope_invalid": "専用タブのURLはCrowdWorksのトップページに限られます",
+    "agent_browser_target_open_failed": "専用タブを開けませんでした",
+    "agent_browser_target_open_scope_invalid": "専用タブのURLは登録されたサイトのトップページに限られます",
+    "browser_setup_target_open_scope_invalid": "専用タブのURLは登録されたサイトのトップページに限られます",
     "browser_setup_target_open_rejected": "専用タブを開けませんでした",
     "profile_driver_connection_required": "Bridgeに接続してから人格・アカウントを選んでください",
     "profile_driver_profile_selection_required": "専用ブラウザを開いて対象タブを選んでください",
@@ -521,8 +524,7 @@ class BrowserSetupController:
         return self._request("select_target", {"tab_id": tab_id})
 
     def open_target(self, url):
-        if self.purpose != "general" or not isinstance(url, str) or url not in {
-                "https://crowdworks.jp/", "https://www.crowdworks.jp/"}:
+        if self.purpose != "general" or not isinstance(url, str) or url not in OPEN_TARGET_URLS:
             self.error = "agent_browser_target_open_scope_invalid"
             return False
         return self._request("open_target", {"url": url})
@@ -557,7 +559,7 @@ class BrowserSetupController:
                         try:
                             # Pin the selected origin without clearing a
                             # headless startup policy that permits one fixed
-                            # CrowdWorks tab to be opened after a disconnect.
+                            # site tab to be opened after a disconnect.
                             setter(selected_row["origin"])
                         except ValueError:
                             # A selected target without a normal origin remains usable,
@@ -586,7 +588,7 @@ class BrowserSetupController:
                     "STRICT_REF_REQUIRED", "DIALOG_BLOCKED", "FOCUS_CHANGED", "tab_gone", "rebind_pending",
                     "edge_broker_endpoint_required", "edge_broker_endpoint_invalid",
                     "edge_broker_client_connect_failed", "edge_broker_default_context_unavailable",
-                    "edge_broker_client_command_failed", "edge_broker_event_monitor_unavailable",
+                    "edge_broker_client_command_failed", "edge_broker_disconnect_listener_unavailable",
                     "edge_broker_browser_disconnected", "edge_broker_browser_context_closed",
                     "edge_broker_operation_outcome_unknown", "agent_browser_session_faulted",
                     "agent_browser_target_unavailable", "agent_browser_target_gone",

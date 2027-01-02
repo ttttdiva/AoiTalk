@@ -1,0 +1,30 @@
+{
+  "schema": 1,
+  "public_url": "https://192.0.2.10:6002",
+  "env": {
+    "AOITALK_PUBLIC_HOST": "192.0.2.10",
+    "AOITALK_PUBLIC_BIND_ADDRESS": "0.0.0.0",
+    "AOITALK_HTTPS_PORT": "6002",
+    "AOITALK_TIMEZONE": "Asia/Tokyo",
+    "AOITALK_EXTERNAL_MODEL": "qwen3.8-27b"
+  },
+  "router": {
+    "url": "http://127.0.0.1:18080",
+    "models_dir": "/var/lib/aoitalk-router/models",
+    "preset_file": null,
+    "restart_command": ["systemctl", "restart", "aoitalk-llama-router.service"],
+    "api_key_file": null
+  },
+  "candidate_models": [],
+  "keep": {
+    "router_files": []
+  },
+  "remove": {
+    "extra_paths": [],
+    "docker_images": [],
+    "build_cache": false
+  },
+  "carry_over": [
+    {"root": "data", "path": "caddy/certs"}
+  ]
+}

@@ -1,6 +1,11 @@
 "use client";
 
+import { ApplicationPortRegistry, registryRootId } from "./docs-application-port-registry";
+import { AlbumDetail, PhotoLibrary } from "./docs-album";
+
 import { AppSelect } from "@/components/ui/app-select";
+import { DocsRoster } from "./docs-roster";
+import { ContactMediaPanel } from "./contact-media-panel";
 import {
   ReadOnlyBadge,
   StatusBadge,
@@ -32,6 +37,7 @@ import {
   History,
   ListTree,
   ListFilter,
+  MoreHorizontal,
   Plus,
   Share2,
   Settings2,
@@ -49,6 +55,7 @@ import {
   Button,
 } from "@/components/ui/button";
 import { HelpPopover } from "@/components/ui/help-popover";
+import { DropdownMenu, DropdownMenuTrigger, DropdownMenuContent, DropdownMenuItem } from "@/components/ui/dropdown-menu";
 import {
   Skeleton,
 } from "@/components/ui/skeleton";
@@ -160,8 +167,10 @@ import {
   DOCS_WORKSPACE_UNMOUNTED_MESSAGE,
   SUPERTAGS_OVERVIEW_ID,
   buildOutlineChildren,
+  siblingBeforeNode,
   fieldsForNode,
   hoistedVisibleChildren,
+  nextDocsPage,
   isDocsNodeTitleVisible,
   isLegacyEmailEmptyLineNode,
   isLegacyEmailOutlineCandidate,
@@ -200,10 +209,15 @@ import {
   DocsAiPreviewDialog,
 } from "./docs-dialogs";
 import {
+  FieldRows,
   PageTitleEditor,
   TaskBindingButton,
   ZoomReferences,
 } from "./docs-page-editor";
+import {
+  SupertagAppPanel,
+  supertagAppForPage,
+} from "./supertag-views/supertag-app-panel";
 import {
   DocsNodeContextMenu,
   type DocsNodeContextMenuPosition,
@@ -226,6 +240,7 @@ import {
 import {
   SupertagPage,
 } from "./docs-supertag-page";
+import { DailyLedgerCard } from "./docs-daily-ledger-card";
 import {
   RightPanel,
 } from "./docs-right-panel";
@@ -294,7 +309,7 @@ type DocsNavigationHistoryEntry = {
   selectedNodeId: string | null;
   selectedNodeIds: string[];
   selectionAnchorNodeId: string | null;
-  mainView: "trash" | "search" | null;
+  mainView: "trash" | "search" | "roster" | null;
   tagPageId: string | null;
   splitNodeId: string | null;
   collapsedNodeIds: string[];
@@ -763,7 +778,7 @@ export function DocsWorkspace({
   const [wideDocsViewport, setWideDocsViewport] = useState(false);
   const [propertiesTagId, setPropertiesTagId] = useState<string | null>(null);
   // ゴミ箱 / Search nodes はメイン領域にフルビューとして開く。tagPageId と排他。
-  const [mainView, setMainView] = useState<"trash" | "search" | null>(null);
+  const [mainView, setMainView] = useState<"trash" | "search" | "roster" | null>(null);
   const mainViewRef = useRef(mainView);
   mainViewRef.current = mainView;
   const [searchNodeTagFilter, setSearchNodeTagFilter] = useState("");
@@ -791,6 +806,8 @@ export function DocsWorkspace({
   const [splitNodeId, setSplitNodeId] = useState<string | null>(null);
   const [newTagName, setNewTagName] = useState("");
   const [tagPageId, setTagPageId] = useState<string | null>(null);
+  const [registryOutlineId, setRegistryOutlineId] = useState<string | null>(null);
+  const [photoOutlineId, setPhotoOutlineId] = useState<string | null>(null);
   const tagPageIdRef = useRef(tagPageId);
   tagPageIdRef.current = tagPageId;
   const [activeSupertagViewId, setActiveSupertagViewId] = useState<string | null>(null);
@@ -1294,7 +1311,7 @@ export function DocsWorkspace({
     selectedNodeCanWrite,
     actorDocsLibraryIdRef.current,
   );
-  const activeTagPage = tagPageId && tagPageId !== SUPERTAGS_OVERVIEW_ID ? tagById.get(tagPageId) ?? null : null;
+  const activeTagPage = tagPageId && tagPageId !== SUPERTAGS_OVERVIEW_ID && tagPageId !== "__docs_labels__" && tagPageId !== "__docs_records__" ? tagById.get(tagPageId) ?? null : null;
   const canEditActiveTagDefinitions = canEditDefinitions
     && (!activeTagPage || activeTagPage.docs_library_id === actorDocsLibraryIdRef.current);
   const roots = useMemo(
@@ -4019,8 +4036,8 @@ export function DocsWorkspace({
               ]
             : currentState.node_supertags,
         }));
-        if (isLatestOperation && !responseMatchesDesired) toast.error("Supertagの確定状態をサーバーに合わせました");
-        if (data.task_binding_error) toast.error("Supertagは更新されましたが、タスク連携に失敗しました");
+        if (isLatestOperation && !responseMatchesDesired) toast.error("タグの確定状態をサーバーに合わせました");
+        if (data.task_binding_error) toast.error("タグの更新後にタスク連携が失敗しました");
       } catch (error) {
         const latestDesiredIds = nodeTagIdsRef.current.get(node.id) ?? [];
         if (JSON.stringify(latestDesiredIds) === JSON.stringify(desiredIds)) {
@@ -4316,13 +4333,14 @@ export function DocsWorkspace({
   };
 
   const createSupertagTable = async (name: string) => {
-    if (!canEditDefinitions) throw new Error("Supertagを変更できません");
+    if (!canEditDefinitions) throw new Error("レコード定義を作成できません");
     const data = await apiFetch<{ supertag: DocsSupertag }>("/api/docs/supertags", {
       method: "POST",
       body: JSON.stringify({
         ...(activeDocsLibraryId ? { docs_library_id: activeDocsLibraryId } : {}),
         name,
         base_type: "record",
+        definition_role: "record_schema",
         color: "#2563eb",
         icon: "table-2",
         config_json: { default_layout: "table" },
@@ -4436,14 +4454,17 @@ export function DocsWorkspace({
     return data.view;
   };
 
-  const createTaggedNode = async (tag: DocsSupertag) => {
+  const photoRoot = visibleNodes.find((node) => node.system_key === "docs_photo_album_root" && node.docs_library_id === activeDocsLibraryId);
+  const createTaggedNode = async (tag: DocsSupertag, title?: string) => {
     // Tag creation is an explicit node action, not an editor blank row. Use a
     // meaningful temporary title so the API invariant is preserved; callers
     // can immediately rename it in the outline editor.
-    const node = await createNode(focusNode?.id ?? null, null, "新しいノード");
-    await applyTag(node, tag.id);
+    const node = tag.system_key === "album"
+      ? await createNode(photoRoot?.id ?? null, null, title?.trim() || "新しいアルバム", { nodeType: "page", supertagIds: [tag.id], focusOnCreate: false })
+      : await createNode(focusNode?.id ?? null, null, "新しいノード");
+    if (tag.system_key !== "album") await applyTag(node, tag.id);
     openDocsNode(node.id);
-    setFocusRequestNodeId(node.id);
+    if (tag.system_key !== "album") setFocusRequestNodeId(node.id);
     return node;
   };
 
@@ -4506,10 +4527,6 @@ export function DocsWorkspace({
   };
 
   const createBlockNode = (input: BlockCreateInput) => {
-    // `insertAtStart` is added by the outline editor for an Enter-at-start
-    // split. Keep this intersection while older editor test fixtures omit the
-    // optional field; the ordinary null-afterNode path must remain append.
-    const insertAtStart = (input as BlockCreateInput & { insertAtStart?: boolean }).insertAtStart === true;
     const explicitBlank = input.blank === true
       && input.title === ""
       && (input.kind ?? "paragraph") === "paragraph";
@@ -4517,7 +4534,11 @@ export function DocsWorkspace({
       throw new Error("空行はDocs nodeとして保存できません");
     }
     const nextTitle = explicitBlank ? "" : input.title;
-    const afterNode = input.afterNodeId ? nodesById.get(input.afterNodeId) ?? null : null;
+    let afterNode = input.afterNodeId ? nodesById.get(input.afterNodeId) ?? null : null;
+    if (input.beforeNodeId) {
+      const siblings = input.parentId ? childrenByParent.get(input.parentId) ?? [] : roots;
+      afterNode = siblingBeforeNode(siblings, input.beforeNodeId);
+    }
     const displayPatch = input.kind === "checkbox"
       ? { show_checkbox: true, checked: input.checked === true }
       : {};
@@ -4536,7 +4557,7 @@ export function DocsWorkspace({
       nodeType: input.kind === "search" ? "search" : "node",
       optimistic: true,
       focusOnCreate: input.focusOnCreate !== false,
-      insertAtStart,
+      insertAtStart: Boolean(input.beforeNodeId && !afterNode),
       onPersistenceError: (nodeId, error) => {
         failedOptimisticNodeIdsRef.current.add(nodeId);
         // A failed optimistic POST must not leave a phantom create in the
@@ -4708,7 +4729,7 @@ export function DocsWorkspace({
     if (!parent) return null;
     const tags = nodeTags.get(parent.id) ?? [];
     if (tags.length !== 1) {
-      toast.error("Fieldの所属先を一意に決められません。対象ノードにSupertagを1つ設定してください");
+      toast.error("フィールドの所属先を決められません。対象ノードにタグを1つ設定してください");
       return null;
     }
     return await createField(tags[0].id, name, "text") ?? null;
@@ -5154,17 +5175,69 @@ export function DocsWorkspace({
   );
 
   const renderPanel = (node: DocsNode | null, rows: Array<{ node: DocsNode; depth: number }>, compact = false) => {
+    const portRegistryTag = !compact && node ? state.supertags.find((tag) => registryRootId(tag) === node.id && tag.docs_library_id === node.docs_library_id) : undefined;
+    if (node && portRegistryTag && registryOutlineId !== node.id) {
+      return <ApplicationPortRegistry key={node.id} apiFetch={apiFetch} rootId={node.id} tag={portRegistryTag} fields={fieldsByTag.get(portRegistryTag.id) ?? []} onOpenNode={openDocsNode} onShowOutline={() => setRegistryOutlineId(node.id)} />;
+    }
+    if (!compact && node?.system_key === "docs_photo_album_root") {
+      const photoTag = state.supertags.find((tag) => tag.system_key === "album" && tag.docs_library_id === node.docs_library_id);
+      const cameraAlbum = visibleNodes.find((item) => item.docs_library_id === node.docs_library_id && item.system_key?.startsWith("docs_album_import:camera") && nodeTags.get(item.id)?.some((tag) => tag.id === photoTag?.id));
+      return <PhotoLibrary key={node.id} tagId={photoTag?.id} cameraId={cameraAlbum?.id} canUpload={!!cameraAlbum && canWriteNode(cameraAlbum)} readOnly={!canWriteNode(node) || !photoTag || node.docs_library_id !== activeDocsLibraryId} onOpenNode={openDocsNode} onCreate={(title) => photoTag ? createTaggedNode(photoTag, title) : Promise.reject(new Error("アルバムの設定がありません"))} />;
+    }
+    const isAlbum = !!node && !!nodeTags.get(node.id)?.some((tag) => tag.system_key === "album");
+    if (!compact && node && isAlbum && photoOutlineId !== node.id) {
+      const camera = node.system_key?.startsWith("docs_album_import:camera");
+      return <AlbumDetail key={node.id} nodeId={node.id} title={camera ? "未分類" : node.title} readOnly={!canWriteNode(node)} onBack={photoRoot ? () => openDocsNode(photoRoot.id) : undefined} onRename={!camera ? (title) => commitTitle(node, title) : undefined} onDetails={!camera ? () => setPhotoOutlineId(node.id) : undefined} />;
+    }
     const panelBreadcrumb = buildBreadcrumb(node, nodesById);
     const directChildren = node
       ? hoistedVisibleChildren(childrenByParent, node.id, isNodeProjectionVisible)
       : [];
-    const childrenLayout = node?.display_props?.children_layout === "table" ? "table" : "outline";
+    // Supertagアプリ: 配下レコードの表・グラフを本文最上部の主画面にする。
+    // レコード行とその見出しはアウトラインから外し、表側に一本化する。
+    const appDescendants: DocsNode[] = [];
+    if (node && !compact) {
+      let frontier = childrenByParent.get(node.id) ?? [];
+      for (let depth = 0; depth < 3 && frontier.length > 0; depth += 1) {
+        appDescendants.push(...frontier);
+        frontier = frontier.flatMap((child) => childrenByParent.get(child.id) ?? []);
+      }
+    }
+    const appTag = node && !compact
+      ? supertagAppForPage({
+        displayProps: node.display_props,
+        tags: state.supertags.filter((tag) => tag.docs_library_id === node.docs_library_id),
+        descendantTags: appDescendants.flatMap((child) => nodeTags.get(child.id) ?? []),
+      })
+      : null;
+    const appRecordIds = new Set(
+      appTag
+        ? appDescendants
+          .filter((child) => nodeTags.get(child.id)?.some((tag) => tag.id === appTag.id))
+          .map((child) => child.id)
+        : [],
+    );
+    const appSectionIds = new Set(
+      appTag
+        ? appDescendants
+          .filter((child) => {
+            if (appRecordIds.has(child.id)) return false;
+            const kids = (childrenByParent.get(child.id) ?? []).filter((kid) => !kid.archived_at);
+            return kids.length > 0 && kids.every((kid) => appRecordIds.has(kid.id));
+          })
+          .map((child) => child.id)
+        : [],
+    );
+    const childrenLayout = !appTag && node?.display_props?.children_layout === "table" ? "table" : "outline";
     const projectIdentityProtected = Boolean(node && isProjectIdentityNode(node));
     const documentFields = node ? fieldsForNode(node, nodeTags, fieldsByTag) : [];
     const documentFieldValues = node ? fieldValuesByNodeId.get(node.id) ?? [] : [];
+    const appFilteredRows = appTag
+      ? rows.filter((row) => !appRecordIds.has(row.node.id) && !appSectionIds.has(row.node.id))
+      : rows;
     const visibleRows = node
       ? suppressLegacyEmailOutlineRows(
-        rows,
+        appFilteredRows,
         node,
         nodeTags.get(node.id) ?? [],
         documentFields,
@@ -5173,6 +5246,16 @@ export function DocsWorkspace({
         nodeHasChildren,
       )
       : rows;
+    const nextPage = node && nextDocsPage(
+      node.id,
+      childrenByParent,
+      state.children_next_cursor_by_parent,
+      isNodeProjectionVisible,
+      (id) => childrenLayout === "outline" && !nodeIsCollapsed(id),
+    );
+    const loadNextPage = () => nextPage
+      ? loadNodeChildren(nextPage.id, nextPage.cursor)
+      : Promise.resolve(null);
     const outlineEditorRows: OutlineEditorRow[] = visibleRows.map((row) => ({
       ...row,
       checked: checkedForNode(row.node),
@@ -5192,7 +5275,7 @@ export function DocsWorkspace({
       attachments: attachmentsByNodeId.get(node.id) ?? [],
       taskBinding: taskBindingsByNodeId.get(node.id) ?? null,
     } : null;
-    const showContextRail = wideDocsViewport && !compact && (propertiesOpen || node?.node_type === "search");
+    const showContextRail = wideDocsViewport && !compact && node?.node_type === "search";
     return (
     <>
     <section
@@ -5203,8 +5286,10 @@ export function DocsWorkspace({
       data-shell-region="docs-document"
       data-docs-panel={compact ? "split" : "document"}
     >
-      <div className="border-b border-border bg-background px-5 py-3">
-        <div className={cn("mx-auto w-full", compact ? "max-w-none" : "max-w-5xl")}>
+      {portRegistryTag ? <div className="border-b px-5 py-2"><Button variant="outline" size="sm" onClick={() => setRegistryOutlineId(null)}>台帳ビューに戻る</Button></div> : null}
+      {isAlbum && photoOutlineId === node?.id && <div className="border-b px-4 py-1"><Button size="sm" variant="ghost" onClick={() => setPhotoOutlineId(null)}>写真ビューに戻る</Button></div>}
+      <div className="border-b border-border bg-background px-4 py-2.5">
+        <div className={cn("mx-auto w-full", compact ? "max-w-none" : childrenLayout === "table" ? "max-w-none" : "max-w-4xl")}>
         {compact ? (
           <div className="mb-3 flex h-7 items-center justify-between border-b border-border pb-2 text-[11px] text-muted-foreground">
             <span className="flex min-w-0 items-center gap-2">
@@ -5216,15 +5301,16 @@ export function DocsWorkspace({
             </button>
           </div>
         ) : null}
-        <div className="flex min-w-0 items-center gap-2 text-[11px] text-muted-foreground">
-          {panelBreadcrumb.map((item) => (
-            <button key={item.id} type="button" className="truncate transition-colors hover:text-primary" onClick={() => openDocsNode(item.id)}>
-              {nodeText(item)}
-            </button>
+        <nav aria-label="Docsの階層" className="flex min-w-0 items-center gap-1 overflow-x-auto text-xs text-muted-foreground">
+          {panelBreadcrumb.map((item, index) => (
+            <span key={item.id} className="flex min-w-0 shrink-0 items-center gap-1">
+              {index > 0 && <span aria-hidden="true" className="text-muted-foreground/70">/</span>}
+              <button type="button" className="max-w-48 truncate rounded px-1 py-0.5 transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring" title={nodeText(item)} onClick={() => openDocsNode(item.id)}>{nodeText(item)}</button>
+            </span>
           ))}
-        </div>
+        </nav>
         {node ? (
-           <div className="mt-3 flex items-start justify-between gap-3">
+           <div className="mt-2 flex items-start justify-between gap-2">
             <div className="min-w-0 flex-1">
               <PageTitleEditor
                 node={node}
@@ -5330,7 +5416,7 @@ export function DocsWorkspace({
               <div className="mt-2 flex flex-wrap items-center gap-1.5">
                 {node.node_type === "day" && <StatusBadge tone="info" className="text-xs font-normal">Daily</StatusBadge>}
                 <TaskBindingButton task={taskBindingsByNodeId.get(node.id) ?? null} onOpenTask={setTaskModalId} />
-                {!projectIdentityProtected ? <div className="flex items-center rounded border bg-muted/20 p-0.5" aria-label="子ノードの表示形式">
+                {!projectIdentityProtected && !appTag ? <div className="flex items-center rounded border bg-muted/20 p-0.5" aria-label="子ノードの表示形式">
                   <button
                     type="button"
                     aria-label="子ノードをアウトライン表示"
@@ -5359,39 +5445,53 @@ export function DocsWorkspace({
                     <Table2 className="size-3.5" />
                   </button>
                 </div> : null}
-                {!projectIdentityProtected ? <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  className="h-6 px-2 text-xs"
-                  onClick={() => setAliasEditorNode(node)}
-                >
-                  エイリアス
-                  {(node.aliases?.length ?? 0) > 0 ? ` ${node.aliases.length}` : ""}
-                </Button> : null}
-                {node.permission === "owner" && !projectIdentityProtected ? (
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    className="h-6 px-2 text-xs"
-                    title="Docsを共有"
-                    aria-label="Docsを共有"
-                    onClick={() => setShareNode(node)}
-                  >
-                    <Share2 className="mr-1 size-3.5" />
-                    共有
-                  </Button>
-                ) : null}
+                {!projectIdentityProtected && (
+                  <DropdownMenu>
+                    <DropdownMenuTrigger
+                      aria-label="Docsのその他の操作"
+                      title="Docsのその他の操作"
+                      className="inline-flex size-7 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring"
+                    >
+                      <MoreHorizontal className="size-4" aria-hidden="true" />
+                    </DropdownMenuTrigger>
+                    <DropdownMenuContent align="start">
+                      <DropdownMenuItem onClick={() => setAliasEditorNode(node)}>
+                        エイリアス{(node.aliases?.length ?? 0) > 0 ? " " + node.aliases.length : ""}
+                      </DropdownMenuItem>
+                      {node.permission === "owner" && (
+                        <DropdownMenuItem onClick={() => setShareNode(node)}>
+                          <Share2 className="size-4" aria-hidden="true" /> Docsを共有
+                        </DropdownMenuItem>
+                      )}
+                    </DropdownMenuContent>
+                  </DropdownMenu>
+                )}
               </div>
             </div>
             {!compact && (
               <div className="flex items-center gap-1">
+                <DropdownMenu>
+                  <DropdownMenuTrigger
+                    aria-label="履歴"
+                    title="履歴"
+                    className="inline-flex size-7 items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring"
+                  >
+                    <History className="size-4" aria-hidden="true" />
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="end">
+                    <DropdownMenuItem disabled>
+                      作成: {node.created_at ? new Date(node.created_at).toLocaleString("ja-JP") : "—"}
+                    </DropdownMenuItem>
+                    <DropdownMenuItem disabled>
+                      更新: {node.updated_at ? new Date(node.updated_at).toLocaleString("ja-JP") : "—"}
+                    </DropdownMenuItem>
+                  </DropdownMenuContent>
+                </DropdownMenu>
                 <Button
                   variant="ghost"
                   size="icon-sm"
-                  title="Supertag・Field設定"
-                  aria-label="Supertag・Field設定"
+                  title="タグ・フィールド設定"
+                  aria-label="タグ・フィールド設定"
                   onClick={() => {
                     setPropertiesTagId(null);
                     setRightPanel("tags");
@@ -5400,7 +5500,7 @@ export function DocsWorkspace({
                 >
                   <Settings2 className="size-4" />
                 </Button>
-                <Button variant="ghost" size="icon-sm" title="分割表示" onClick={() => setSplitNodeId(node.id)}>
+                <Button variant="ghost" size="icon-sm" title="分割表示" aria-label="分割表示" onClick={() => setSplitNodeId(node.id)}>
                   <Columns2 className="size-4" />
                 </Button>
               </div>
@@ -5410,17 +5510,44 @@ export function DocsWorkspace({
         </div>
       </div>
        <div
-         className="min-h-0 flex-1 overflow-auto px-5 py-4"
+         className="min-h-0 flex-1 overflow-auto px-4 py-3"
          data-docs-scroll-container
          data-docs-history-main-scroll={compact ? "split" : "main"}
        >
          {node ? (
           <>
+            {node.node_type === "day" && node.day_date ? <DailyLedgerCard dayDate={node.day_date} onOpenNode={openDocsNode} /> : null}
+            {!compact && documentFields.length > 0 ? (
+              <FieldRows
+                node={node}
+                fields={documentFields}
+                tags={nodeTags.get(node.id) ?? []}
+                values={fieldValuesByKey}
+                nodes={visibleNodes}
+                projects={projects}
+                suggestions={state.ai_suggestions}
+                onSuggestionStatus={updateSuggestionStatus}
+                onRunAi={() => void runDocsAiCommand(node, "fill_fields")}
+                onSave={saveField}
+                readOnly={!canWriteNode(node)}
+              />
+            ) : null}
+            {appTag ? (
+              <div className="mx-auto w-full max-w-6xl">
+                <SupertagAppPanel
+                  apiFetch={apiFetch}
+                  tag={appTag}
+                  fields={fieldsByTag.get(appTag.id) ?? []}
+                  onOpenNode={openDocsNode}
+                />
+              </div>
+            ) : null}
             <div
               data-docs-editor-surface
               className={cn(
-                 "mx-auto mt-2 w-full max-w-4xl space-y-0 overflow-x-auto",
-                 compact && "max-w-none px-1",
+                 "mx-auto w-full space-y-0 overflow-x-auto",
+                 childrenLayout === "table" || compact ? "max-w-none" : "max-w-4xl",
+                 compact && "px-1",
                )}
             >
               {childrenLayout === "table" ? (
@@ -5434,12 +5561,9 @@ export function DocsWorkspace({
                   onCommitField={(row, field, value) => void saveField(row, field, value)}
                   onOpenNode={openDocsNode}
                   onAddRow={() => void createChildTableRow(node, directChildren)}
-                  hasMoreRows={Boolean(state.children_next_cursor_by_parent?.[node.id])}
-                  loadingMore={loadingNodeIds.has(node.id)}
-                  onLoadMoreRows={() => {
-                    const cursor = state.children_next_cursor_by_parent?.[node.id];
-                    if (cursor) void loadNodeChildren(node.id, cursor);
-                  }}
+                  hasMoreRows={Boolean(nextPage)}
+                  loadingMore={Boolean(nextPage && loadingNodeIds.has(nextPage.id))}
+                  onLoadMoreRows={loadNextPage}
                 />
               ) : (
               <DocsEditorProvider value={docsEditorContextValue}>
@@ -5448,11 +5572,8 @@ export function DocsWorkspace({
                 rows={outlineEditorRows}
                 documentRow={documentEditorRow}
                 emptyParentId={node.id}
-                hasMoreRows={Boolean(state.children_next_cursor_by_parent?.[node.id])}
-                onLoadMoreRows={() => {
-                  const cursor = state.children_next_cursor_by_parent?.[node.id];
-                  return cursor ? loadNodeChildren(node.id, cursor) : Promise.resolve(null);
-                }}
+                hasMoreRows={Boolean(nextPage)}
+                onLoadMoreRows={loadNextPage}
                 selectedNodeIds={selectedNodeIdSet}
                 requestFocusNodeId={focusRequestNodeId}
                 nodes={visibleNodes}
@@ -5495,6 +5616,13 @@ export function DocsWorkspace({
               />
               </DocsEditorProvider>
               )}
+              {!compact && !node.project_id && nodeTags.get(node.id)?.some((tag) => tag.system_key === "contact") ? (
+                <ContactMediaPanel
+                  key={node.id}
+                  nodeId={node.id}
+                  canEdit={canWriteNode(node)}
+                />
+              ) : null}
               {!compact ? (
                 <ZoomReferences
                   references={pageReferences}
@@ -5556,7 +5684,7 @@ export function DocsWorkspace({
       <div className="border-b border-border px-4 py-3">
         <div className="mb-3 flex items-center justify-between">
           <div className="flex items-center gap-1">
-            <span className="text-sm font-semibold text-foreground">Documentation</span>
+            <span className="text-sm font-semibold text-foreground">Docs</span>
             <HelpPopover label="Docsのキーボード操作">
               <p>Ctrl+Enter: 選択中のノードを開きます。</p>
               <p>Alt+← / Alt+→: Docs内の移動履歴を戻る / 進みます。</p>
@@ -5643,18 +5771,46 @@ export function DocsWorkspace({
             />
           </>
         ) : null}
+        {docsSource === "local" ? (
+          <SidebarButton
+            icon={Tags}
+            label="スーパータグ"
+            active={tagPageId === SUPERTAGS_OVERVIEW_ID}
+            onClick={() => {
+              invalidatePendingDocsNavigation();
+              setMainView(null);
+              setTagPageId(SUPERTAGS_OVERVIEW_ID);
+              setActiveSupertagViewId(null);
+              setRightPanel("tags");
+            }}
+          />
+        ) : null}
         <SidebarButton
-          icon={Tags}
-          label="Supertags"
-          active={tagPageId === SUPERTAGS_OVERVIEW_ID}
+          icon={Settings2}
+          label="タグ・レコード設定"
+          active={tagPageId === "__docs_labels__" || tagPageId === "__docs_records__" || Boolean(activeTagPage)}
           onClick={() => {
             invalidatePendingDocsNavigation();
             setMainView(null);
-            setTagPageId(SUPERTAGS_OVERVIEW_ID);
+            setTagPageId("__docs_labels__");
             setActiveSupertagViewId(null);
             setRightPanel("tags");
           }}
         />
+        {isDocsRoute && docsSource === "local" && !docsReadOnly ? (
+          <SidebarButton
+            icon={ListTree}
+            label="活動アカウント名簿"
+            active={mainView === "roster"}
+            onClick={() => {
+              void flushPendingDocsEditorWritesBeforeNavigation().then(() => {
+                invalidatePendingDocsNavigation();
+                setTagPageId(null);
+                setMainView("roster");
+              }).catch((error) => toast.error(error instanceof Error ? error.message : "Docsの保存に失敗しました"));
+            }}
+          />
+        ) : null}
         <SidebarButton
           icon={ListFilter}
           label="Search nodes"
@@ -5814,6 +5970,10 @@ export function DocsWorkspace({
           <SupertagPage
             apiFetch={apiFetch}
             tag={activeTagPage}
+            catalogue={docsSource === "local" && tagPageId === SUPERTAGS_OVERVIEW_ID}
+            definitionMode={tagPageId === "__docs_records__" ? "record" : "label"}
+            onOpenRoster={isDocsRoute && docsSource === "local" && !docsReadOnly ? () => { setTagPageId(null); setMainView("roster"); } : undefined}
+            onOpenDefinitions={(mode) => { setTagPageId(mode === "record" ? "__docs_records__" : "__docs_labels__"); setActiveSupertagViewId(null); }}
           activeViewId={activeSupertagViewId}
           onActiveViewChange={setActiveSupertagViewId}
           tagFilter={supertagTagFilter}
@@ -5845,6 +6005,14 @@ export function DocsWorkspace({
             onCreateView={createSavedView}
             onUpdateView={updateSavedView}
             readOnly={!canEditActiveTagDefinitions}
+          />
+        ) : mainView === "roster" || (!mainView && focusNode?.system_key?.startsWith("event_monitor_roster:")) ? (
+          <DocsRoster
+            key={currentUserId ?? "anonymous"}
+            libraryId={null}
+            userId={currentUserId ?? null}
+            onOpenNode={openDocsNode}
+            referenceNodeId={mainView ? undefined : focusNode?.id}
           />
         ) : mainView === "trash" ? (
           <TrashMainView
@@ -5882,10 +6050,10 @@ export function DocsWorkspace({
         )}
         {!tagPageId && !mainView && splitNode ? <div className="hidden min-w-0 flex-1 border-l border-border bg-background xl:flex" data-docs-split-view>{renderPanel(splitNode, splitRows, true)}</div> : null}
       </div>
-      <Sheet open={propertiesOpen && !wideDocsViewport} onOpenChange={setPropertiesOpen}>
+      <Sheet open={propertiesOpen} onOpenChange={setPropertiesOpen}>
         <SheetContent side="right" className="w-[min(92vw,34rem)] overflow-auto sm:max-w-[34rem]">
           <SheetHeader>
-            <SheetTitle>Docs設定</SheetTitle>
+            <SheetTitle>タグ・フィールド設定</SheetTitle>
           </SheetHeader>
           {renderRightPanel()}
         </SheetContent>

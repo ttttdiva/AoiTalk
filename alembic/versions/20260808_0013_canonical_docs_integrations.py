@@ -1,7 +1,7 @@
 """Canonical project Docs, subtree ACLs, integration credentials, and task policy.
 
 This migration is deliberately the single cross-client contract for the
-canonical Docs workspace, per-user Hugging Face/Hydrus settings, and the
+canonical Docs workspace, per-user external integration settings, and the
 ``auto_close_on_due`` task flag.  Sensitive integration data is stored only as
 application field-crypto ciphertext in ``encrypted_payload``.
 """
@@ -309,6 +309,7 @@ def upgrade() -> None:
         "ix_knowledge_node_shares_user", "knowledge_node_shares", ["user_id"]
     )
 
+    # edition:personal begin integrations
     def _credential_columns() -> tuple[sa.Column, ...]:
         return (
             sa.Column("id", postgresql.UUID(as_uuid=True), nullable=False),
@@ -365,15 +366,18 @@ def upgrade() -> None:
             sa.PrimaryKeyConstraint("id"),
         )
         op.create_index(user_index, table_name, ["user_id"])
+    # edition:personal end integrations
 
 
 def downgrade() -> None:
+    # edition:personal begin integrations
     for table_name, user_index in (
         ("user_hydrus_credentials", "ix_user_hydrus_credentials_user"),
         ("user_hf_credentials", "ix_user_hf_credentials_user"),
     ):
         op.drop_index(user_index, table_name=table_name)
         op.drop_table(table_name)
+    # edition:personal end integrations
 
     op.drop_index("ix_knowledge_node_shares_user", table_name="knowledge_node_shares")
     op.drop_index("ix_knowledge_node_shares_node", table_name="knowledge_node_shares")

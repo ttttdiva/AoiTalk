@@ -9,6 +9,7 @@ describe("FallbackConditionsEditor", () => {
   it("controls default, explicit and disabled values from props", async () => {
     const user = userEvent.setup(); const change = vi.fn();
     const view = render(<FallbackConditionsEditor value={null} onChange={change} idPrefix="test" />);
+    expect(screen.queryByText("サインインが必要")).toBeNull();
     const defaults = screen.getByRole("checkbox", { name: "既定の技術エラー条件を使う" });
     expect(defaults).toBeChecked(); expect(screen.getByRole("checkbox", { name: "レート制限に達した" })).toHaveAttribute("aria-disabled", "true");
     await user.click(defaults); expect(change).toHaveBeenLastCalledWith([...FALLBACK_CONDITION_CODES]);

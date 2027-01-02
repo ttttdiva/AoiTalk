@@ -10,17 +10,20 @@ import shlex
 import time
 from urllib.parse import urlsplit
 import uuid
-from pathlib import Path
 
-from src.runtime_release_contract import persistent_path
+from src.runtime_paths import HOME_ROOT
 
-ROOT = persistent_path(
-    "cache/shared_local_runtime", Path(__file__).resolve().parents[2]
-)
+ROOT = HOME_ROOT / "cache/shared_local_runtime"
 LLAMA_KEYS = frozenset("executable model_path model_root model_dir model_alias host port context_size gpu_layers extra_args auto_start readiness_timeout reasoning_effort mtp_enabled".split())
-PROFILE_KEYS = frozenset("model_path model_alias context_size extra_args gpu_layers reasoning_effort mtp_enabled auto_start readiness_timeout".split())
+PROFILE_KEYS = frozenset("model_path model_root model_alias context_size extra_args gpu_layers reasoning_effort mtp_enabled auto_start readiness_timeout".split())
 FREETOKEN_KEYS = frozenset("host port auto_start readiness_timeout readiness_timeout_seconds extra_args".split())
 STRATA_KEYS = frozenset("source_root data_dir gguf_dir deepseek_source_root deepseek_model_dir host port context_size vision auto_start readiness_timeout prefill vram_reserve_mib expert_cache".split())
+
+
+STRATA_SECTION_KEYS = {
+    "qwen4_unbound": {"mtp_enabled"},
+    "qwen4_ud": {"mtp_enabled", "ple_io", "mtp_spec"},
+}
 
 
 _PROFILE_OPTION_ALIASES = {
@@ -222,7 +225,14 @@ def snapshot(config, model, overrides=None):
             # a Qwen snapshot, where they would change its IPC identity despite
             # having no effect on Qwen's launch plan.
             from src.llm.openai_compatible_local_profiles import STRATA_DEEPSEEK_MODEL_ID
+            from src.services.strata_runtime import strata_config_key
 
+            section = strata_config_key(str(model or "")).rsplit(".", 1)[-1]
+            if section != "strata":
+                nested = raw.get(section)
+                nested = nested if isinstance(nested, dict) else {}
+                section_keys = STRATA_KEYS | STRATA_SECTION_KEYS.get(section, set())
+                filtered = {section: {key: nested[key] for key in section_keys if key in nested}}
             if str(model or "").strip().casefold() != STRATA_DEEPSEEK_MODEL_ID.casefold():
                 filtered.pop("deepseek_source_root", None)
                 filtered.pop("deepseek_model_dir", None)
@@ -256,6 +266,7 @@ def snapshot(config, model, overrides=None):
 # Only these known launch/deployment inputs are isolated in the coordinator.
 # PATH, CUDA/device visibility, model-cache and storage safety policy stay intact.
 RUNTIME_ENV_INPUTS = frozenset("""
+PYTHONPATH PYTHONSAFEPATH
 LLAMA_CPP_AUTO_START LLAMA_CPP_CONTEXT_SIZE LLAMA_CPP_EXTRA_ARGS LLAMA_CPP_GPU_LAYERS
 LLAMA_CPP_HOST LLAMA_CPP_MODEL_ALIAS LLAMA_CPP_MODEL_PATH LLAMA_CPP_MODEL_ROOT
 LLAMA_CPP_PORT LLAMA_CPP_READINESS_TIMEOUT LLAMA_CPP_EXECUTABLE LLAMA_SERVER_EXE
@@ -284,6 +295,13 @@ def effective_snapshot(config, model, core, overrides=None):
     data = snapshot(config, model, overrides)
     local = data["openai_compatible_local"]
     runtime = core.managed_local_runtime_for_model(config, model)
+    if runtime == "basalt":
+        from src.llm.basalt_profile import basalt_base_url
+
+        # This pack has a fixed endpoint. Paths and command arguments are
+        # resolved from the broker's verified installation, never from IPC.
+        data["llm_base_url"] = local["base_url"] = basalt_base_url(model)
+        return data
     if runtime == "llama_cpp":
         settings = core._llama_cpp_settings(config, model=model, overrides=overrides, is_windows=core._IS_WINDOWS)
         keys = LLAMA_KEYS
@@ -298,7 +316,51 @@ def effective_snapshot(config, model, core, overrides=None):
         endpoint = core.strata_base_url(config, model=model)
     else:
         raise ValueError("Only managed local profiles have effective snapshots")
-    local[runtime].update({key: settings[key] for key in keys if key in settings})
+    target = local[runtime]
+    if runtime == "strata":
+        from src.services.strata_runtime import strata_config_key
+
+        section = strata_config_key(model).rsplit(".", 1)[-1]
+        if section != "strata":
+            target = target[section]
+        keys = keys | STRATA_SECTION_KEYS.get(section, set())
+    target.update({key: settings[key] for key in keys if key in settings})
+    if runtime == "llama_cpp":
+        # Freeze the executable the launch plan actually resolves, not the
+        # raw persisted setting.  A stale stock executable is recovered to
+        # the profile's managed distribution (for example a locally built
+        # runtime) during planning; an older broker that does not know the
+        # profile yet must still launch that same binary, because the
+        # trusted profile argv may require its flags.  Planning failures
+        # keep the raw setting so the broker prepare path surfaces the
+        # canonical launch error instead of failing snapshot registration.
+        launch_plan = getattr(core, "_llama_cpp_launch_plan", None)
+        if callable(launch_plan):
+            try:
+                planned_args, _planned_cwd = launch_plan(
+                    config,
+                    model=model,
+                    overrides=overrides,
+                    is_windows=getattr(core, "_IS_WINDOWS", None),
+                )
+            except Exception:
+                planned_args = []
+            if planned_args:
+                target["executable"] = str(planned_args[0])
+        from src.llm.openai_compatible_local_profiles import llama_cpp_model_profile
+        from src.services.local_llm_paths import llama_cpp_profile_runtime_storage_key
+
+        profile = llama_cpp_model_profile(model)
+        has_profile_root = profile and settings.get("model_root_source") == "profile"
+        if profile and profile.get("preferred_runtime_settings"):
+            # The resolved values include request overrides for this exact
+            # model. Keep that launch independent of saved profile defaults.
+            target.pop("profile_runtime", None)
+        if has_profile_root:
+            # The snapshot is scoped to one profile. The effective top-level
+            # root also lets older brokers resolve this launch's artifacts.
+            key = llama_cpp_profile_runtime_storage_key(profile["id"])
+            target.setdefault("profile_runtime", {}).setdefault(key, {})["model_root"] = settings["model_root"]
     local["runtime_root"] = str(resolve_managed_runtime_root(config, create=False).path)
     if not local["llama_cpp"].get("model_root"):
         local["llama_cpp"]["model_root"] = str(resolve_llama_cpp_model_root(config, create=False).path)

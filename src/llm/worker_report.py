@@ -1,4 +1,4 @@
-"""Structured result contract for Agent Team worker runs.
+"""Structured result contract for Job work Step runs.
 
 Workers historically returned an arbitrary string.  The coordinator still
 needs to accept that shape, but durable run metadata and parent decisions need

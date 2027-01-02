@@ -17,13 +17,16 @@ import uuid
 from typing import Any, Awaitable, Callable, Dict, Generator, Optional
 
 from ..memory.history import HistoryManager
+from ..services import grok_bot_desktop
 from ..services.grok_bot_chat_service import (
     MODEL_ID,
     PROVIDER_ID,
     REMOTE_CANCEL,
     REMOTE_TERMINAL,
+    RECOVERY_WINDOW_EXPIRED,
     STATE_PENDING,
     STATE_EMPTY_RESPONSE,
+    STATE_EXPIRED,
     STATE_INCOMPLETE_RESPONSE,
     STATE_REPLIED,
     STATE_REPLY_OBSERVED,
@@ -41,6 +44,8 @@ from .provider_capabilities import ProviderCapabilities
 StreamCallback = Callable[[str, Dict[str, Any]], Awaitable[None]]
 SteeringCallback = Callable[[], Awaitable[list[str]]]
 ServiceFactory = Callable[[GrokBotChatSettings], Any]
+
+_ACTIVE_SENDS: set[str] = set()
 
 GROK_WAITING_TEXT = (
     "【Grok作業中】Grok Botに作業を送信しました。返信が届き次第、この会話に自動で表示されます。"
@@ -62,6 +67,10 @@ _STATE_ERRORS = {
     ),
     "rejected": ("SEND_REJECTED", "Grok Botが送信を受け付けませんでした。"),
     "failed": ("SEND_FAILED", "Grok Botへ送信できませんでした。"),
+    STATE_EXPIRED: (
+        RECOVERY_WINDOW_EXPIRED,
+        "Grok Botの返信を回収期間（14日）内に確認できなかったため、このターンは終了しました。再送はしていません。",
+    ),
     "misrouted": (
         "MISROUTED",
         "Grok Botの送信先または応答の対応付けが一致しないため、応答を表示しません。",
@@ -77,10 +86,13 @@ class GrokBotChatClient:
     """Chat-only provider client for ``provider=grok-bot``."""
 
     provider_label = PROVIDER_ID
+    # No tool-free send path: a character chat answers as an ordinary chat.
+    private_character_reply = False
     model_name = MODEL_ID
 
-    def __init__(self, config: Any, *, service_factory: ServiceFactory | None = None):
+    def __init__(self, config: Any, *, service_factory: ServiceFactory | None = None, resource_runtime: Any = None):
         self.config = config
+        self._resource_runtime = resource_runtime
         # Raises GrokBotChatUnavailable when the explicit binding is missing.
         self.settings = require_grok_bot_chat_settings(config)
         # The default factory re-reads the binding at send time, so a binding
@@ -278,7 +290,12 @@ class GrokBotChatClient:
         owner_id, chat_id, turn_key = self._turn_identity()
         binding = self.settings.binding_for(owner_id)
         generation = binding.generation if binding is not None else None
-        service = self._service_factory(self.settings)
+        desktop = await asyncio.to_thread(grok_bot_desktop.ensure_grok_bot_desktop, self.config)
+        if not desktop.ready:
+            raise GrokBotChatUnavailable("GROK_DESKTOP_NOT_READY", desktop.message)
+        # The native transport opens the agent-link journal (SQLite) when it is
+        # built; keep that off the event loop.
+        service = await asyncio.to_thread(self._service_factory, self.settings)
         cancel_event = threading.Event()
         send_started = threading.Event()
         cancelled_before_start = threading.Event()
@@ -296,32 +313,91 @@ class GrokBotChatClient:
                 cancel_event=cancel_event,
             )
 
-        worker = asyncio.create_task(
-            asyncio.to_thread(invoke_send)
-        )
-        close_deferred = False
-        try:
-            result = await asyncio.shield(worker)
-        except asyncio.CancelledError:
-            cancel_event.set()
-            if send_started.is_set():
-                close_deferred = True
-                self._defer_close_after_worker(service, worker)
-            else:
-                # Preserve the existing no-admission guarantee when cancel
-                # wins while the default executor has not started the send.
-                cancelled_before_start.set()
-                worker.cancel()
-            if generation is not None:
-                operation_id = build_operation_id(owner_id, chat_id, generation, turn_key)
-                try:
-                    service.cancel_local(owner_id, chat_id, operation_id)
-                except (GrokBotChatError, GrokBotChatUnavailable):
-                    pass
-            raise
-        finally:
-            if not close_deferred:
+        from ..services.shared_resources.boundary import _context, bind_resource_context, resource_section
+        from contextlib import nullcontext
+        from ..services.shared_resources.runtime import SharedResourceRuntime
+        from ..services.shared_resources.targets import conversation_target
+
+        target = conversation_target("grok_bot")
+        if generation is None:
+            await self._close_service(service)
+            raise GrokBotChatUnavailable("BINDING_NOT_CONFIGURED", "Grok Botの送信先が設定されていません。")
+        operation_id = build_operation_id(owner_id, chat_id, generation, turn_key)
+        identity = {"execution": operation_id}
+        existing_context = _context.get()
+        if existing_context is not None and existing_context[0].get("owner_user_id") != str(owner_id):
+            raise RuntimeError("resource owner mismatch")
+        runtime = existing_context[1] if existing_context is not None else self._resource_runtime
+        if runtime is None:
+            from ..memory.database import get_database_manager
+            runtime = SharedResourceRuntime(get_database_manager().get_session)
+        # A durable receipt is authoritative on retries. Never claim a second
+        # execution of an already admitted turn.
+        store = getattr(service, "store", None)
+        existing = await asyncio.to_thread(store.get_operation, operation_id) if store is not None else None
+        if existing is not None:
+            try:
+                # The service validates the original prompt and only reconciles
+                # an existing receipt; it never sends that operation again.
+                result = await asyncio.to_thread(invoke_send)
+                from ..services.grok_bot_chat_recovery import _release_terminal_grok_operations
+                await _release_terminal_grok_operations(self.config, runtime, store, owner_id, chat_id, self.settings)
+            finally:
                 await self._close_service(service)
+        else:
+            worker_created = [False]
+            try:
+                with (nullcontext() if existing_context is not None else
+                      bind_resource_context(owner_user_id=owner_id, runtime=runtime)):
+                    async with resource_section(target, operation_id=operation_id) as section:
+                        await section.begin_operation(adapter="grok_bot", identity=identity)
+                        worker_created[0] = True
+                        _ACTIVE_SENDS.add(operation_id)
+                        worker = asyncio.create_task(
+                            asyncio.to_thread(invoke_send)
+                        )
+                        worker.add_done_callback(lambda _task: _ACTIVE_SENDS.discard(operation_id))
+                        close_deferred = False
+                        try:
+                            result = await asyncio.shield(worker)
+                        except asyncio.CancelledError:
+                            cancel_event.set()
+                            if send_started.is_set():
+                                close_deferred = True
+                                self._defer_close_after_worker(service, worker)
+                            else:
+                                # Preserve the existing no-admission guarantee when cancel
+                                # wins while the default executor has not started the send.
+                                cancelled_before_start.set()
+                                worker.cancel()
+                            if generation is not None:
+                                operation_id = build_operation_id(owner_id, chat_id, generation, turn_key)
+
+                                def cancel_locally() -> None:
+                                    try:
+                                        service.cancel_local(owner_id, chat_id, operation_id)
+                                    except (GrokBotChatError, GrokBotChatUnavailable):
+                                        pass
+
+                                # The receipt write runs on a worker thread.  It is submitted
+                                # before this await, so a repeated cancellation cannot drop it.
+                                local_cancel = asyncio.get_running_loop().run_in_executor(None, cancel_locally)
+                                try:
+                                    await asyncio.shield(local_cancel)
+                                except asyncio.CancelledError:
+                                    pass
+                            raise
+                        finally:
+                            if not close_deferred:
+                                await self._close_service(service)
+                        if (result is not None and result.operation_id == operation_id
+                                and result.remote_terminal_supported is True
+                                and result.state not in {STATE_PENDING, STATE_SENT, STATE_UNCERTAIN, STATE_REPLY_OBSERVED, "cancelled_local"}
+                                and result.remote_terminal in {"completed", "cancelled", "error"}):
+                            await section.finish_operation(adapter="grok_bot", identity=identity, confirmed=True)
+            finally:
+                if not worker_created[0]:
+                    await self._close_service(service)
         self._last_generation_metadata = {
             "provider": PROVIDER_ID,
             "model": MODEL_ID,

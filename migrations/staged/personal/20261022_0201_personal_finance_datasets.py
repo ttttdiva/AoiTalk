@@ -25,14 +25,48 @@ def upgrade() -> None:
         sa.Column("idempotency_key", sa.String(128), nullable=False),
         sa.Column("content_digest", sa.String(64), nullable=False),
         sa.Column("confirmed_by_kind", sa.String(16), nullable=False),
+        sa.Column("supersedes_entry_id", UUID(as_uuid=True), nullable=True),
+        sa.Column("entry_kind", sa.String(8), nullable=False, server_default="record"),
+        sa.Column("origin_kind", sa.String(24), nullable=False, server_default="manual"),
+        sa.Column("match_key", sa.String(64), nullable=True),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
         sa.Column("payload", sa.JSON(), nullable=False),
         sa.UniqueConstraint("owner_user_id", "idempotency_key", name="uq_personal_finance_entries_owner_idempotency_key"),
         sa.UniqueConstraint("owner_user_id", "row_ref", name="uq_personal_finance_entries_owner_row_ref"),
         sa.UniqueConstraint("owner_user_id", "id", name="uq_personal_finance_entries_owner_id"),
+        sa.ForeignKeyConstraint(
+            ["owner_user_id", "supersedes_entry_id"],
+            ["personal_finance_entries.owner_user_id", "personal_finance_entries.id"],
+            name="fk_personal_finance_entries_owned_superseded",
+        ),
         sa.CheckConstraint("confirmed_by_kind = 'user_action'", name="ck_personal_finance_entries_owner_confirmed"),
+        sa.CheckConstraint("entry_kind IN ('record', 'void')", name="ck_personal_finance_entries_entry_kind"),
+        sa.CheckConstraint(
+            "origin_kind IN ('manual', 'statement_import', 'receipt')",
+            name="ck_personal_finance_entries_origin_kind",
+        ),
+        sa.CheckConstraint(
+            "entry_kind <> 'void' OR supersedes_entry_id IS NOT NULL",
+            name="ck_personal_finance_entries_void_supersedes",
+        ),
+        sa.CheckConstraint(
+            "supersedes_entry_id IS NULL OR supersedes_entry_id <> id",
+            name="ck_personal_finance_entries_no_self_supersede",
+        ),
     )
     op.create_index("ix_personal_finance_entries_owner_user_id", "personal_finance_entries", ["owner_user_id"])
+    op.create_index(
+        "uq_personal_finance_entries_single_successor",
+        "personal_finance_entries",
+        ["supersedes_entry_id"],
+        unique=True,
+        postgresql_where=sa.text("supersedes_entry_id IS NOT NULL"),
+    )
+    op.create_index(
+        "ix_personal_finance_entries_owner_match_key",
+        "personal_finance_entries",
+        ["owner_user_id", "match_key"],
+    )
 
     op.create_table(
         "personal_finance_datasets",

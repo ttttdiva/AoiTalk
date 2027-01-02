@@ -8,17 +8,21 @@ from __future__ import annotations
 from contextlib import ExitStack
 from dataclasses import replace
 import json
+import os
 from pathlib import Path
 import tempfile
 
+from src.runtime_paths import HOME_ROOT
 from .media import MediaPreparationError, MediaPreparationService
 from .media_index import CanonicalMediaExclusion, MediaIndexService
 from .runtime_candidate import CandidateCoverageError, RuntimeCandidate
 from . import runtime_transfer as rt
+from . import runtime_freeze_proof as fp
+from ..services.storage_roots import assert_no_links, lexical_path
 from ..services.search_sources import SourceRef, SourceUnavailable
 from ..security.field_crypto import _readonly_data_key_access
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = HOME_ROOT
 DEFAULT_LEDGER = ROOT / "data/search/embeddinggemma2.sqlite"
 MEDIA_KINDS = frozenset({"generation_output", "generated_media", "task_attachment",
                          "docs_attachment", "knowledge_document", "meeting_audio", "chat_attachment"})
@@ -144,6 +148,26 @@ async def adopt_media(source, client, session, config, *, target_endpoint, recei
     outputs += [Path(str(ledger_path) + suffix) for suffix in ("-wal", "-shm", "-journal")]
     inputs = [*evidence_paths, receipt_path, Path(str(receipt_path) + ".lock")]
     rt.validate_output_paths(source, outputs, inputs)
+    rt._require(isinstance(canonical_proof, fp.CanonicalProof) and canonical_proof.protected_roots,
+                "Fresh canonical proof with protected original roots is required")
+    roots = canonical_proof.protected_roots
+    rt._require(all(isinstance(root, Path) and root.is_absolute() and root.resolve() in roots
+                    for root in roots), "Canonical original roots are invalid")
+    required = {lexical_path("data"), lexical_path("workspaces"),
+                lexical_path(os.environ.get("AOITALK_WORKSPACES_DIR") or "./workspaces")}
+    if config.qdrant.local_path:
+        required.add(lexical_path(config.qdrant.local_path))
+    rt._require(required.issubset(roots), "Canonical original root inventory is incomplete")
+    providers = json.loads(source.binding[7])
+    protected = [source.target, source.manifest, HOME_ROOT,
+                 *roots, *inputs, *outputs]
+    for provider in providers:
+        protected.extend((Path(provider[1]).absolute(), Path(provider[5]).absolute()))
+    # Preserve lexical registrations and their resolved aliases, including future paths.
+    protected = [Path(p).absolute() for p in protected]
+    protected += [p.resolve() for p in protected]
+    scratch_root = Path(tempfile.gettempdir()).absolute()
+    fp._validate_scratch_root(source, scratch_root, protected)
     with ExitStack() as stack:
         locks.mkdir(parents=True, exist_ok=True)
         rt._lock(stack, endpoint_lock)
@@ -167,14 +191,11 @@ async def adopt_media(source, client, session, config, *, target_endpoint, recei
                         "Live media inventory is absent from fresh canonical proof")
         # Decoder scratch is exclusive and removed on every exit. Never use
         # the ordinary cache, which could alias a protected candidate input.
-        scratch_root = ROOT / ".local"
-        rt._require(scratch_root.resolve() == scratch_root, "Operator scratch root is linked")
-        protected_dirs = [source.target] + [Path(p[1]).absolute() for p in json.loads(source.binding[7])]
-        rt._require(all(scratch_root != p and p not in scratch_root.parents for p in protected_dirs),
-                    "Operator scratch root is inside an input store")
-        scratch_root.mkdir(parents=True, exist_ok=True)
         scratch = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="media-adoption-", dir=scratch_root)))
+        assert_no_links(scratch)
         rt.validate_output_paths(source, [scratch], inputs)
+        for path in protected:
+            rt._separate(scratch, path)
         service = MediaIndexService(replace(config, qdrant=replace(config.qdrant, local_path=None)),
                                     ledger_path=ledger_path, client=client)
         service.preparation = MediaPreparationService(cache_dir=scratch)

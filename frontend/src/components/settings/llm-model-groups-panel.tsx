@@ -1,17 +1,23 @@
 "use client";
 
+import { ProviderMark } from "@/components/chat/chat-model-picker";
+
+import { effortLabel } from "@/lib/effort-labels";
 import { AppSelect } from "@/components/ui/app-select";
 
 import type { Dispatch, SetStateAction } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { FREE_CLOUD_KEYED_PROVIDERS } from "@/lib/free-cloud-providers";
 import {
   providerSelection,
   reasoningEffortOptionsForModel,
   type LlmModelCatalogResponse,
   type ModelClassDraft,
 } from "./llm-model-section-types";
+
+const SECRET_KEY_PROVIDERS: ReadonlySet<string> = new Set(["hiapi", "opencode-go", "mistral", ...FREE_CLOUD_KEYED_PROVIDERS]);
 
 type ClassDraftMap = Record<"vision" | "audio" | "video" | "clip_ingest", ModelClassDraft>;
 
@@ -29,6 +35,8 @@ export type ConnectionSettingsProps = {
   showConnectionSettings: boolean;
   showReasoningEffort: boolean;
   handleProviderSettingsSave: () => void;
+  /** Set when a field of this form is not loaded (e.g. the model list failed): the save is disabled with this reason. */
+  unsavableReason?: string | null;
 };
 
 export function LlmModelGroupsPanel({
@@ -85,7 +93,7 @@ export function LlmModelGroupsPanel({
             </AppSelect>
           </div>
           <div className="grid gap-2 md:grid-cols-2">
-            <AppSelect
+            <div className="flex items-center gap-1">{classDrafts.vision.provider && <ProviderMark id={classDrafts.vision.provider} label={classDrafts.vision.provider} className="size-4" />}<AppSelect
               value={classDrafts.vision.provider}
               onChange={(event) => {
                 const nextProvider = event.target.value;
@@ -103,7 +111,7 @@ export function LlmModelGroupsPanel({
               {(catalog?.providers ?? []).filter((item) => !item.id.endsWith("-cli") && item.id !== "deepseek").map((item) => (
                 <option key={item.id} value={item.id}>{item.label}</option>
               ))}
-            </AppSelect>
+            </AppSelect></div>
             <Input
               value={classDrafts.vision.customModel || classDrafts.vision.model}
               onChange={(event) =>
@@ -126,7 +134,7 @@ export function LlmModelGroupsPanel({
                   vision: { ...current.vision, baseUrl: event.target.value },
                 }))
               }
-              placeholder="Base URL"
+              placeholder="接続先の URL（Base URL）"
               disabled={savingRouting || imageMode === "off"}
               className="h-8"
             />
@@ -164,7 +172,7 @@ export function LlmModelGroupsPanel({
           </AppSelect>
           {classDrafts.audio.engine === "llm" && (
             <div className="grid gap-2 md:grid-cols-2">
-              <AppSelect
+              <div className="flex items-center gap-1">{classDrafts.audio.provider && <ProviderMark id={classDrafts.audio.provider} label={classDrafts.audio.provider} className="size-4" />}<AppSelect
                 value={classDrafts.audio.provider}
                 onChange={(event) => {
                   const nextProvider = event.target.value;
@@ -184,7 +192,7 @@ export function LlmModelGroupsPanel({
                   .map((item) => (
                     <option key={item.id} value={item.id}>{item.label}</option>
                   ))}
-              </AppSelect>
+              </AppSelect></div>
               <Input
                 value={classDrafts.audio.customModel || classDrafts.audio.model}
                 onChange={(event) =>
@@ -209,7 +217,7 @@ export function LlmModelGroupsPanel({
                     audio: { ...current.audio, baseUrl: event.target.value },
                   }))
                 }
-                placeholder="Base URL"
+                placeholder="接続先の URL（Base URL）"
                 disabled={savingRouting}
                 className="h-8"
               />
@@ -232,7 +240,7 @@ export function LlmModelGroupsPanel({
       {showConnectionSettings && (
         <div className="grid gap-3 md:grid-cols-2">
           <div className="space-y-1">
-            <Label className="text-xs">Base URL</Label>
+            <Label className="text-xs">接続先の URL（Base URL）</Label>
             <Input
               value={baseUrl}
               onChange={(event) => setBaseUrl(event.target.value)}
@@ -242,8 +250,11 @@ export function LlmModelGroupsPanel({
             />
           </div>
           <div className="space-y-1">
-            <Label className="text-xs">API key</Label>
+            <Label className="text-xs" htmlFor="provider-api-key">API key</Label>
             <Input
+              id="provider-api-key"
+              type={SECRET_KEY_PROVIDERS.has(selectedProvider?.id ?? "") ? "password" : "text"}
+              autoComplete={SECRET_KEY_PROVIDERS.has(selectedProvider?.id ?? "") ? "new-password" : undefined}
               value={apiKey}
               onChange={(event) => setApiKey(event.target.value)}
               placeholder={
@@ -260,7 +271,7 @@ export function LlmModelGroupsPanel({
 
       {showReasoningEffort && (
         <div className="max-w-xs space-y-1">
-          <Label className="text-xs">Effort</Label>
+          <Label className="text-xs">推論の強さ</Label>
           <AppSelect
             value={reasoningEffort}
             onChange={(event) => setReasoningEffort(event.target.value)}
@@ -270,7 +281,7 @@ export function LlmModelGroupsPanel({
             {(reasoningEffortOptions.length ? reasoningEffortOptions : ["medium"]).map(
               (item) => (
                 <option key={item} value={item}>
-                  {item}
+                  {effortLabel(item)}
                 </option>
               ),
             )}
@@ -284,10 +295,11 @@ export function LlmModelGroupsPanel({
             size="sm"
             variant="outline"
             onClick={handleProviderSettingsSave}
-            disabled={saving || !selectedModelId.trim()}
+            disabled={saving || !selectedModelId.trim() || Boolean(connection.unsavableReason)}
           >
-            設定を保存
+            接続設定を保存
           </Button>
+          {connection.unsavableReason && <p role="status" className="text-xs text-muted-foreground">{connection.unsavableReason}</p>}
         </div>
       )}
     </div>

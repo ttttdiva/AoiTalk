@@ -4,13 +4,17 @@ ComfyUI Management API Routes
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from pathlib import Path
 from collections.abc import Mapping
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Request, UploadFile, File
-from fastapi.responses import JSONResponse
+from src.api.operations import Operations, Depends, File
+from starlette.datastructures import UploadFile
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from ..services.comfyui_service import (
@@ -39,16 +43,17 @@ class WorkflowSaveRequest(BaseModel):
     name: str
     workflow: dict
 
-def create_comfyui_router(app_instance: Any) -> APIRouter:
+def create_comfyui_router(app_instance: Any) -> Operations:
     """ComfyUI管理用APIRouterを作成する。"""
 
-    router = APIRouter(prefix="/api/comfyui", tags=["comfyui"])
+    router = Operations(prefix="/api/comfyui", tags=["comfyui"])
 
     def require_auth(request: Request) -> None:
         app_instance._enforce_cookie_auth(request)
 
     async def require_admin(request: Request) -> None:
-        app_instance._enforce_cookie_auth(request)
+        # Synchronous session check (database read): keep it off the event loop.
+        await asyncio.to_thread(app_instance._enforce_cookie_auth, request)
         if not await app_instance._is_admin_user(request):
             raise HTTPException(
                 status_code=403,

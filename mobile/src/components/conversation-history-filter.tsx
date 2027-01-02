@@ -22,23 +22,38 @@ export function ConversationHistoryFilter({
   disabled = false,
 }: ConversationHistoryFilterProps) {
   const [visible, setVisible] = useState(false);
+  const [menuGeneration, setMenuGeneration] = useState(0);
   const selectedLabel = useMemo(() => chatHistoryFilterLabel(value), [value]);
+
+  const anchorButton = (
+    <IconButton
+      icon="filter-variant"
+      iconColor="#cdd6f4"
+      size={20}
+      style={{ width: 44, height: 44, minWidth: 44, minHeight: 44, margin: 0 }}
+      disabled={disabled}
+      accessibilityLabel={`履歴フィルター（${selectedLabel}）`}
+      onPress={() => {
+        setMenuGeneration((current) => current + 1);
+        setVisible(true);
+      }}
+    />
+  );
+
+  // react-native-paper's Menu runs an uncancelled 250ms hide() animation on
+  // initial mount (visible=false) and on close whose end callback resets
+  // rendered=false. Mount Menu only when opened and bump its key on reopen so
+  // an earlier hide() callback cannot unmount a newly opened menu.
+  if (menuGeneration === 0) {
+    return anchorButton;
+  }
 
   return (
     <Menu
+      key={menuGeneration}
       visible={visible}
       onDismiss={() => setVisible(false)}
-      anchor={(
-        <IconButton
-          icon="filter-variant"
-          iconColor="#cdd6f4"
-          size={20}
-          style={{ width: 44, height: 44, minWidth: 44, minHeight: 44, margin: 0 }}
-          disabled={disabled}
-          accessibilityLabel={`履歴フィルター（${selectedLabel}）`}
-          onPress={() => setVisible(true)}
-        />
-      )}
+      anchor={anchorButton}
     >
       {CHAT_HISTORY_FILTER_OPTIONS.map((option) => {
         const selected = option.value === value;

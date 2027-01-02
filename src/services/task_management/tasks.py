@@ -15,6 +15,8 @@ from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import load_only, selectinload
 
+from ..task_agent_assignees import normalize_task_agent_metadata, task_agent_metadata_update
+
 from ...memory.models import (
     NotificationDelivery,
     Project,
@@ -49,6 +51,7 @@ from ...memory.project_repository import ProjectRepository
 from ...task_time import (
     DEFAULT_TASK_TIMEZONE, normalize_task_timezone, timer_db_datetime, timer_now_db,
 )
+from ...exact_search_skip import exact_match_skip_reason, may_have_exact_match
 from ..docs_acl import can_write_node
 from ..managed_docs_policy import policy_for_node
 from ..project_color_service import extract_project_color
@@ -58,6 +61,7 @@ from ..task_project_invariants import (
     prepare_task_parent_update,
     prepare_task_project_move,
 )
+from .position import SiblingPosition, sibling_rank
 from ._shared import (
     DEFAULT_MEMBER_PERMISSIONS,
     DEFAULT_USER_NOTIFICATION_MINUTES,
@@ -102,6 +106,25 @@ def _assert_generation_mutation_allowed() -> None:
     except ImportError:
         return
     raise_if_generation_mutation_blocked()
+
+
+def _calendar_window(statement, first: datetime | None, last: datetime | None):
+    """Apply before paging. All-day end dates are inclusive, timed ends exclusive.
+
+    A single timestamp (including a zero-duration event) is a point. It is
+    still visible at midnight on the first day of the viewport.
+    """
+    if first is not None:
+        statement = statement.where(or_(
+            Task.end_at > first,
+            and_(Task.end_at == first, or_(
+                Task.all_day.is_(True), Task.start_at.is_(None), Task.start_at == Task.end_at,
+            )),
+            and_(Task.end_at.is_(None), Task.start_at >= first),
+        ))
+    if last is not None:
+        statement = statement.where(func.coalesce(Task.start_at, Task.end_at) <= last)
+    return statement
 
 
 class TaskCrudMixin:
@@ -197,8 +220,12 @@ class TaskCrudMixin:
         project_ids: Iterable[UUID | str | None],
         user_id: UUID,
         require_read: bool = False,
+        read_only_project_ids: Iterable[UUID] = (),
     ) -> None:
         """Recheck project ACLs while holding the rows a mutation consults.
+
+        ``read_only_project_ids`` are locked with the others but only need
+        ``read``: the mutation refers to them without changing their tasks.
 
         The public task APIs perform an early permission check for a useful
         response, but that check is not a transaction boundary.  Acquire the
@@ -224,6 +251,7 @@ class TaskCrudMixin:
 
         await lock_task_project_ids(session, ordered_ids)
 
+        reference_ids = set(read_only_project_ids)
         locked_projects: list[Project] = []
         for project_id in ordered_ids:
             project_result = await session.execute(
@@ -258,14 +286,15 @@ class TaskCrudMixin:
                 .execution_options(populate_existing=True)
                 .with_for_update()
             )
-            if not await ProjectRepository.has_permission(
+            read_only = project.id in reference_ids
+            if not read_only and not await ProjectRepository.has_permission(
                 session,
                 project_id=project.id,
                 user_id=user_id,
                 permission="write",
             ):
                 raise TaskManagementError("Project permission denied", status_code=403)
-            if require_read and not await ProjectRepository.has_permission(
+            if (require_read or read_only) and not await ProjectRepository.has_permission(
                 session,
                 project_id=project.id,
                 user_id=user_id,
@@ -614,7 +643,7 @@ class TaskCrudMixin:
         description: Optional[str] = None,
         project_id: Optional[UUID] = None,
         knowledge_node_id: Optional[UUID] = None,
-        status: str = "todo",
+        status: str = "open",
         priority: Optional[str] = None,
         start_at: Optional[datetime] = None,
         end_at: Optional[datetime] = None,
@@ -633,6 +662,7 @@ class TaskCrudMixin:
         legacy_local_task_id: Optional[UUID] = None,
         task_id: Optional[UUID] = None,
         agent_run_id: str | UUID | None = None,
+        position: SiblingPosition | None = None,
         commit: bool = True,
     ) -> dict[str, Any]:
         normalized_title = _normalize_task_title(title)
@@ -676,15 +706,6 @@ class TaskCrudMixin:
             result = await session.execute(select(User).where(User.id == user_id))
             user = result.scalar_one_or_none()
             notifications_enabled = _get_user_task_notifications_default_enabled(user)
-        # Web / mobile と同じく、トップレベルは全 Project、サブタスクは
-        # 同じ親の中で先頭になるように採番する。
-        accessible_project_ids = await self._get_accessible_project_ids(session, user_id)
-        sort_project_ids = accessible_project_ids or [target_project_id]
-        sort_conditions = [
-            Task.project_id.in_(sort_project_ids),
-            Task.parent_task_id.is_(None),
-            Task.deleted_at.is_(None),
-        ]
         if parent_task_id is not None:
             # Parent creation and project moves share the same advisory lock
             # namespace. Lock the project first, then re-read the parent row so
@@ -702,16 +723,30 @@ class TaskCrudMixin:
                 raise TaskManagementError(
                     "Subtask parent must belong to the same project", status_code=400
                 )
-            sort_conditions = [
-                Task.project_id == target_project_id,
-                Task.parent_task_id == parent_task_id,
-                Task.deleted_at.is_(None),
-            ]
-        min_sort_result = await session.execute(
-            select(func.min(Task.sort_order)).where(*sort_conditions)
-        )
-        next_sort_order = float(min_sort_result.scalar_one_or_none() or 0) - 1
+        if position is not None:
+            next_sort_order = await sibling_rank(
+                session, position, project_id=target_project_id,
+                parent_id=parent_task_id, moving_id=task_id,
+            )
+        else:
+            # Ordinary creation still prepends across visible projects for
+            # top-level rows, or inside the current parent's children.
+            sort_projects = [target_project_id]
+            if parent_task_id is None:
+                sort_projects = await self._get_accessible_project_ids(session, user_id) or sort_projects
+            min_sort_result = await session.execute(
+                select(func.min(Task.sort_order)).where(
+                    Task.project_id.in_(sort_projects),
+                    Task.parent_task_id == parent_task_id,
+                    Task.deleted_at.is_(None),
+                )
+            )
+            next_sort_order = float(min_sort_result.scalar_one_or_none() or 0) - 1
 
+        try:
+            task_metadata = normalize_task_agent_metadata(task_metadata)
+        except ValueError as exc:
+            raise TaskManagementError(str(exc), status_code=400) from exc
         task = Task(
             id=task_id or uuid4(),
             project_id=target_project_id,
@@ -784,6 +819,7 @@ class TaskCrudMixin:
             session,
             task,
             recurrence_rrule=recurrence.rrule if recurrence else None,
+            recurrence_end=recurrence.end_date if recurrence and recurrence.recur_forever is False else None,
             horizon_days=recurrence.horizon_days if recurrence else 90,
             skip_weekend=bool(recurrence.skip_weekend) if recurrence else False,
             skip_holiday=bool(recurrence.skip_holiday) if recurrence else False,
@@ -821,6 +857,75 @@ class TaskCrudMixin:
         if commit:
             await self._broadcast("task_created", payload)
         return payload
+
+    async def list_today_summary(
+        self,
+        session: AsyncSession,
+        *,
+        user_id: UUID,
+        project_id: Optional[UUID] = None,
+        space_id: Optional[UUID] = None,
+        browse_project_id: Optional[UUID | str] = None,
+        browse_space_id: Optional[UUID | str] = None,
+    ) -> list[dict[str, Any]]:
+        """Return only Home fields, without loading task bodies, tags or histories."""
+        project_ids = await self.resolve_read_project_ids(
+            session,
+            user_id=user_id,
+            project_id=project_id,
+            space_id=space_id,
+            browse_project_id=browse_project_id,
+            browse_space_id=browse_space_id,
+        )
+        if not project_ids:
+            return []
+        running = (
+            select(TimeEntry.id)
+            .where(
+                TimeEntry.task_id == Task.id,
+                TimeEntry.user_id == user_id,
+                TimeEntry.ended_at.is_(None),
+                TimeEntry.deleted_at.is_(None),
+            )
+            .exists()
+        )
+        stmt = (
+            select(
+                Task.id, Task.title, Task.priority, Task.status,
+                Task.project_id, Project.name.label("project_name"),
+                Task.start_at, Task.end_at, Task.all_day,
+                Task.task_metadata["agent_triage_status"].as_string().label("triage"),
+                running.label("running"),
+            )
+            .join(Project, Project.id == Task.project_id)
+            .where(
+                Task.project_id.in_(project_ids),
+                Task.parent_task_id.is_(None),
+                Task.deleted_at.is_(None),
+                Task.archived_at.is_(None),
+                Task.status.not_in(("closed", "done", "cancelled", "completed")),
+                Project.deleted_at.is_(None),
+                Project.is_completed.is_(False),
+            )
+            .order_by(Task.id)
+        )
+        rows = (await session.execute(stmt)).mappings().all()
+        return [
+            {
+                "id": str(row["id"]),
+                "project_id": str(row["project_id"]),
+                "project_name": row["project_name"],
+                "title": row["title"],
+                "priority": row["priority"],
+                "status": "open" if row["status"] == "todo" else row["status"],
+                "start_at": row["start_at"].isoformat() if row["start_at"] else None,
+                "end_at": row["end_at"].isoformat() if row["end_at"] else None,
+                "all_day": row["all_day"],
+                "running": row["running"],
+                "triage": row["triage"],
+            }
+            for row in rows
+        ]
 
     async def list_tasks(
         self,
@@ -870,7 +975,11 @@ class TaskCrudMixin:
         )
 
         if status:
-            stmt = stmt.where(Task.status == normalize_task_status(status))
+            normalized_filter = normalize_task_status(status)
+            if normalized_filter == "open":
+                stmt = stmt.where(Task.status.in_(("open", "todo")))
+            else:
+                stmt = stmt.where(Task.status == normalized_filter)
         if search:
             like_term = f"%{search.strip()}%"
             stmt = stmt.where(
@@ -882,7 +991,80 @@ class TaskCrudMixin:
         result = await session.execute(stmt)
         return [task.to_dict() for task in result.scalars().unique().all()]
 
-    async def list_tasks_compact(
+    async def list_tasks_for_chat(
+        self, session, *, user_id, project_id=None, status=None, search=None,
+        include_closed=False, limit=100, offset=0,
+    ):
+        from .effective_state import effective_states
+        from ..work_intelligence import _CLOSED_TASK_STATUSES
+
+        project_ids = await self.resolve_read_project_ids(
+            session, user_id=user_id, project_id=project_id
+        )
+        empty = {"tasks": [], "recurring_waiting": [], "recurring_waiting_more": 0, "omitted_closed": 0, "has_more": False}
+        if not project_ids:
+            return empty
+        stmt = (select(Task).options(
+            selectinload(Task.project),
+            selectinload(Task.assignees).selectinload(TaskAssignee.user),
+            selectinload(Task.recurrence_rule),
+            selectinload(Task.task_tags).selectinload(TaskTag.tag),
+        ).where(Task.project_id.in_(project_ids), Task.archived_at.is_(None),
+                Task.deleted_at.is_(None)).order_by(
+            Task.sort_order.asc().nulls_last(), Task.project_id.asc(),
+            Task.parent_task_id.asc().nulls_first(), Task.created_at.asc(), Task.id.asc()))
+        if search:
+            term = f"%{search.strip()}%"
+            stmt = stmt.where(or_(Task.title.ilike(term), Task.description.ilike(term)))
+        result = await session.execute(stmt)
+        tasks = list(result.scalars().unique().all())
+        from .due_completion import _auto_close_now
+        now = _auto_close_now()
+        states = await effective_states(session, tasks, now=now)
+        active, waiting = [], []
+        omitted = 0
+        if status and status != "waiting_next_occurrence":
+            # Accept the same spellings the other task reads accept (「done」→「closed」 …).
+            status = normalize_task_status(status)
+        for task in tasks:
+            state = states[task.id]
+            if status and state.status != status:
+                continue
+            closed = state.status.lower() in _CLOSED_TASK_STATUSES
+            if closed and not (include_closed or status == "closed"):
+                omitted += int(state.status == "closed")
+                continue
+            row = task.to_dict()
+            row = {key: row[key] for key in (
+                "id", "title", "priority", "parent_task_id", "start_at", "end_at",
+                "completed_at", "created_at")}
+            row["status"] = state.status
+            due = task.end_at or task.start_at
+            row["overdue"] = (state.current_occurrence_start_at is not None if state.is_recurring
+                              else bool(not closed and due and due < now))
+            row["assignees"] = [a.user.display_name or a.user.username for a in task.assignees if a.user]
+            row["tags"] = [tt.tag.name for tt in task.task_tags if tt.tag]
+            row["description_excerpt"] = self._task_candidate_snippet(task.description, max_len=240)
+            if state.is_recurring:
+                row["recurrence"] = state.recurrence(task.recurrence_rule)
+                # The series row keeps the dates of its first turn; the dates that matter are in `recurrence`.
+                for key in ("start_at", "end_at", "completed_at"):
+                    row.pop(key, None)
+            if state.status == "waiting_next_occurrence" and state.is_recurring:
+                waiting.append((state.next_occurrence_at, row))
+            else:
+                date = state.current_occurrence_start_at if state.is_recurring else (task.start_at or task.end_at)
+                active.append((date, row))
+        active.sort(key=lambda item: (item[0] is None, item[0] or datetime.max))
+        waiting.sort(key=lambda item: (item[0] is None, item[0] or datetime.max))
+        limit = max(1, min(200, limit))
+        offset = max(0, offset)
+        return {"tasks": [row for _, row in active[offset:offset + limit]],
+                "recurring_waiting": [row for _, row in waiting[:50]],
+                "recurring_waiting_more": max(0, len(waiting) - 50),
+                "omitted_closed": omitted, "has_more": len(active) > offset + limit}
+
+    async def _compact_query(
         self,
         session: AsyncSession,
         *,
@@ -892,14 +1074,19 @@ class TaskCrudMixin:
         browse_project_id: Optional[UUID | str] = None,
         browse_space_id: Optional[UUID | str] = None,
         status: Optional[str] = None,
+        priority: Optional[str] = None,
+        unfinished: bool = False,
+        hide_future: bool = False,
+        overdue: bool = False,
         assignee_id: Optional[UUID] = None,
         search: Optional[str] = None,
         due_before: Optional[datetime] = None,
         updated_before: Optional[datetime] = None,
-        limit: int = 50,
-        offset: int = 0,
-    ) -> tuple[list[dict[str, Any]], bool]:
-        """Return a bounded Task summary projection and one-row lookahead."""
+        schedule_from: Optional[datetime] = None,
+        schedule_to: Optional[datetime] = None,
+    ):
+        from .list_filters import filter_dates, match_text
+
         project_ids = await self.resolve_read_project_ids(
             session,
             user_id=user_id,
@@ -909,44 +1096,28 @@ class TaskCrudMixin:
             browse_space_id=browse_space_id,
         )
         if not project_ids:
-            return [], False
+            return None
 
         stmt = (
-            select(Task, Project.name, func.substr(Task.description, 1, 241))
-            .options(
-                load_only(
-                    Task.id,
-                    Task.project_id,
-                    Task.title,
-                    Task.status,
-                    Task.priority,
-                    Task.start_at,
-                    Task.end_at,
-                    Task.updated_at,
-                    Task.parent_task_id,
-                )
-            )
+            select(Task)
             .join(Project, Project.id == Task.project_id)
             .where(
                 Task.project_id.in_(project_ids),
                 Task.archived_at.is_(None),
                 Task.deleted_at.is_(None),
             )
-            .order_by(
-                Task.sort_order.asc().nulls_last(),
-                Task.project_id.asc(),
-                Task.parent_task_id.asc().nulls_first(),
-                Task.created_at.asc(),
-                Task.id.asc(),
-            )
         )
         if status:
-            stmt = stmt.where(Task.status == normalize_task_status(status))
-        if search:
-            like_term = f"%{search.strip()}%"
-            stmt = stmt.where(
-                or_(Task.title.ilike(like_term), Task.description.ilike(like_term))
-            )
+            normalized_filter = normalize_task_status(status)
+            if normalized_filter == "open":
+                stmt = stmt.where(Task.status.in_(("open", "todo")))
+            else:
+                stmt = stmt.where(Task.status == normalized_filter)
+        if priority:
+            stmt = stmt.where(Task.priority == normalize_priority(priority))
+        if search and search.strip():
+            stmt = match_text(stmt, search.strip())
+        stmt = filter_dates(stmt, unfinished=unfinished, hide_future=hide_future, overdue=overdue)
         if assignee_id:
             stmt = stmt.where(
                 Task.id.in_(
@@ -959,6 +1130,56 @@ class TaskCrudMixin:
             stmt = stmt.where(Task.end_at.is_not(None), Task.end_at < due_before)
         if updated_before is not None:
             stmt = stmt.where(Task.updated_at < updated_before)
+        return _calendar_window(stmt, schedule_from, schedule_to)
+
+    async def count_tasks(self, session: AsyncSession, *, rules=None, day=None, **filters):
+        from .counts import aggregate_counts
+
+        stmt = await self._compact_query(session, **filters)
+        return await aggregate_counts(session, stmt, rules, day)
+
+    async def list_tasks_compact(
+        self,
+        session: AsyncSession,
+        *,
+        user_id: UUID,
+        timing: bool = False,
+        filter_fields: bool = False,
+        limit: int = 50,
+        offset: int = 0,
+        **filters,
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """Return a bounded Task summary projection and one-row lookahead."""
+        from .list_filters import page_timing
+
+        stmt = await self._compact_query(session, user_id=user_id, **filters)
+        if stmt is None:
+            return [], False
+        stmt = (
+            stmt.add_columns(Project.name, func.substr(Task.description, 1, 241))
+            .options(
+                load_only(
+                    Task.id,
+                    Task.project_id,
+                    Task.title,
+                    Task.status,
+                    Task.priority,
+                    Task.all_day,
+                    Task.start_at,
+                    Task.end_at,
+                    Task.updated_at,
+                    Task.parent_task_id,
+                ),
+                selectinload(Task.recurrence_rule),
+            )
+            .order_by(
+                Task.sort_order.asc().nulls_last(),
+                Task.project_id.asc(),
+                Task.parent_task_id.asc().nulls_first(),
+                Task.created_at.asc(),
+                Task.id.asc(),
+            )
+        )
         result = await session.execute(stmt.limit(limit + 1).offset(offset))
         rows = list(result.unique().all())
         has_more = len(rows) > limit
@@ -995,13 +1216,15 @@ class TaskCrudMixin:
                 .join(User, User.id == TaskAssignee.user_id)
                 .where(TaskAssignee.task_id.in_(task_ids))
             ).subquery()
-            assignee_rows = await session.execute(
-                select(assignee_ranked).where(assignee_ranked.c.row_number <= 10)
-            )
+            assignees = select(assignee_ranked).order_by(assignee_ranked.c.task_id, assignee_ranked.c.row_number)
+            if not filter_fields:
+                assignees = assignees.where(assignee_ranked.c.row_number <= 10)
+            assignee_rows = await session.execute(assignees)
             for row in assignee_rows.mappings().all():
                 assignees_by_task[row["task_id"]].append(
                     {
                         "id": str(row["user_id"]),
+                        **({"user_id": str(row["user_id"])} if filter_fields else {}),
                         "display_name": row["display_name"],
                         "username": row["username"],
                     }
@@ -1023,9 +1246,10 @@ class TaskCrudMixin:
                 .join(Tag, Tag.id == TaskTag.tag_id)
                 .where(TaskTag.task_id.in_(task_ids))
             ).subquery()
-            tag_rows = await session.execute(
-                select(tag_ranked).where(tag_ranked.c.row_number <= 10)
-            )
+            tags = select(tag_ranked).order_by(tag_ranked.c.task_id, tag_ranked.c.row_number)
+            if not filter_fields:
+                tags = tags.where(tag_ranked.c.row_number <= 10)
+            tag_rows = await session.execute(tags)
             for row in tag_rows.mappings().all():
                 tags_by_task[row["task_id"]].append(
                     {
@@ -1034,19 +1258,28 @@ class TaskCrudMixin:
                         "color": row["color"],
                     }
                 )
+        from .effective_state import effective_states
+        states = await effective_states(session, tasks)
+        totals, running = await page_timing(session, user_id, task_ids) if timing else ({}, {})
         summaries = []
         for task in tasks:
             summaries.append(
                 {
                     "id": str(task.id),
                     "title": task.title,
-                    "status": task.status,
+                    "status": "open" if task.status == "todo" else task.status,
+                    "effective_status": states[task.id].status,
+                    **({"recurrence": states[task.id].recurrence(task.recurrence_rule)} if states[task.id].is_recurring else {}),
                     "priority": task.priority,
                     "project_id": str(task.project_id),
                     "project_name": project_names.get(task.id),
+                    **(states[task.id].display_dates(task) if filter_fields else {}),
+                    **({"tracked_seconds": totals.get(task.id, 0),
+                        "active_time_entry": running.get(task.id)} if timing else {}),
                     "parent_task_id": (
                         str(task.parent_task_id) if task.parent_task_id else None
                     ),
+                    "all_day": bool(task.all_day),
                     "start_at": task.start_at.isoformat() if task.start_at else None,
                     "end_at": task.end_at.isoformat() if task.end_at else None,
                     "updated_at": task_audit_iso(task.updated_at),
@@ -1119,74 +1352,6 @@ class TaskCrudMixin:
                 )
             return current
 
-        semantic_ids: list[str] = []
-        semantic_hashes: dict[str, str] = {}
-        semantic_enabled = False
-        task_index_service = None
-        if search:
-            from ...rag.task_index import (
-                TaskIndexError,
-                get_task_index_service,
-                task_content_hash,
-                task_semantic_search_enabled,
-            )
-
-            semantic_enabled = task_semantic_search_enabled()
-            if semantic_enabled:
-                task_index_service = get_task_index_service()
-                scope_attempts = 2
-                for scope_attempt in range(scope_attempts):
-                    current_scope = list(participating_project_ids)
-                    try:
-                        semantic_hits = await task_index_service.search_task_hits(
-                            session,
-                            current_scope,
-                            search=search,
-                            status=normalized_status,
-                            assignee_id=assignee_id,
-                            limit=bounded_limit,
-                            refresh_project_ids=refresh_projects,
-                        )
-                        semantic_ids = [hit.task_id for hit in semantic_hits]
-                        semantic_hashes = {
-                            hit.task_id: hit.content_hash for hit in semantic_hits
-                        }
-                    except TaskIndexError as exc:
-                        # An unavailable/incomplete semantic lane must never become
-                        # a successful empty duplicate search.
-                        raise TaskManagementError(
-                            "Taskの意味検索を完了できません",
-                            status_code=503,
-                            detail={"code": exc.code},
-                        ) from exc
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as exc:
-                        raise TaskManagementError(
-                            "Taskの意味検索を完了できません",
-                            status_code=503,
-                            detail={"code": "task_semantic_failed"},
-                        ) from exc
-
-                    refreshed_scope = await refresh_projects()
-                    if not refreshed_scope:
-                        return []
-                    if set(refreshed_scope) == set(current_scope):
-                        participating_project_ids = refreshed_scope
-                        break
-                    participating_project_ids = refreshed_scope
-                    if scope_attempt + 1 >= scope_attempts:
-                        raise TaskManagementError(
-                            "Taskの権限範囲が検索中に変化しました",
-                            status_code=503,
-                            detail={"code": "task_scope_changed"},
-                        )
-            else:
-                refreshed_scope = await refresh_projects()
-                if not refreshed_scope:
-                    return []
-                participating_project_ids = refreshed_scope
-
         def candidate_statement(*, ids: Sequence[str] | None = None, lexical: bool):
             statement = (
                 select(Task)
@@ -1198,8 +1363,9 @@ class TaskCrudMixin:
                         Task.project_id,
                         Task.parent_task_id,
                         Task.updated_at,
-                        Task.description,
-                    )
+                        Task.description, Task.start_at, Task.end_at, Task.all_day,
+                    ),
+                    selectinload(Task.recurrence_rule),
                 )
                 .where(
                     Task.project_id.in_(participating_project_ids),
@@ -1210,7 +1376,10 @@ class TaskCrudMixin:
             if ids is not None:
                 statement = statement.where(Task.id.in_([UUID(value) for value in ids]))
             if normalized_status:
-                statement = statement.where(Task.status == normalized_status)
+                if normalized_status == "open":
+                    statement = statement.where(Task.status.in_(("open", "todo")))
+                else:
+                    statement = statement.where(Task.status == normalized_status)
             if lexical and search:
                 like_term = f"%{search.strip()}%"
                 predicates = [
@@ -1236,8 +1405,114 @@ class TaskCrudMixin:
                 ).limit(bounded_limit)
             return statement.execution_options(populate_existing=True)
 
-        lexical_result = await session.execute(candidate_statement(lexical=True))
-        lexical_tasks = list(lexical_result.scalars().unique().all())
+        semantic_ids: list[str] = []
+        semantic_hashes: dict[str, str] = {}
+        semantic_enabled = False
+        task_index_service = None
+        prefetched_lexical: list[Any] | None = None
+        prefetched_scope: set[UUID] | None = None
+        exact_skip = False
+        if search:
+            from ...rag.task_index import (
+                TaskIndexError,
+                get_task_index_service,
+                task_content_hash,
+                task_semantic_search_enabled,
+            )
+
+            semantic_enabled = task_semantic_search_enabled()
+            if semantic_enabled and may_have_exact_match(search):
+                # 完全一致で十分なら意味検索の推論を省略する。判定は
+                # 参加プロジェクト（ACL・スコープ）適用後の文字検索結果に対して行う。
+                prefetch_result = await session.execute(
+                    candidate_statement(lexical=True)
+                )
+                prefetched_lexical = list(
+                    prefetch_result.scalars().unique().all()
+                )
+                prefetched_scope = set(participating_project_ids)
+                if exact_match_skip_reason(search, prefetched_lexical):
+                    refreshed_scope = await refresh_projects()
+                    if not refreshed_scope:
+                        return []
+                    if set(refreshed_scope) == prefetched_scope:
+                        exact_skip = True
+                    # スコープが変わった場合は省略せず通常のハイブリッド検索へ進む。
+            if semantic_enabled and not exact_skip:
+                task_index_service = get_task_index_service()
+                scope_attempts = 2
+                for scope_attempt in range(scope_attempts):
+                    current_scope = list(participating_project_ids)
+                    try:
+                        semantic_hits = await task_index_service.search_task_hits(
+                            session,
+                            current_scope,
+                            search=search,
+                            status=normalized_status,
+                            assignee_id=assignee_id,
+                            limit=bounded_limit,
+                            refresh_project_ids=refresh_projects,
+                        )
+                        semantic_ids = [hit.task_id for hit in semantic_hits]
+                        semantic_hashes = {
+                            hit.task_id: hit.content_hash for hit in semantic_hits
+                        }
+                    except TaskIndexError as exc:
+                        logger.warning(
+                            "Task semantic search failed (%s); falling back to lexical search.",
+                            exc.code,
+                        )
+                        semantic_ids = []
+                        semantic_hashes = {}
+                        refreshed_scope = await refresh_projects()
+                        if not refreshed_scope:
+                            return []
+                        participating_project_ids = refreshed_scope
+                        break
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.warning(
+                            "Task semantic search failed (%s); falling back to lexical search.",
+                            type(exc).__name__,
+                        )
+                        semantic_ids = []
+                        semantic_hashes = {}
+                        refreshed_scope = await refresh_projects()
+                        if not refreshed_scope:
+                            return []
+                        participating_project_ids = refreshed_scope
+                        break
+
+                    refreshed_scope = await refresh_projects()
+                    if not refreshed_scope:
+                        return []
+                    if set(refreshed_scope) == set(current_scope):
+                        participating_project_ids = refreshed_scope
+                        break
+                    participating_project_ids = refreshed_scope
+                    if scope_attempt + 1 >= scope_attempts:
+                        raise TaskManagementError(
+                            "Taskの権限範囲が検索中に変化しました",
+                            status_code=503,
+                            detail={"code": "task_scope_changed"},
+                        )
+            elif not semantic_enabled:
+                refreshed_scope = await refresh_projects()
+                if not refreshed_scope:
+                    return []
+                participating_project_ids = refreshed_scope
+
+        if (
+            prefetched_lexical is not None
+            and prefetched_scope == set(participating_project_ids)
+        ):
+            # 前倒しした文字検索を再利用する。最終再取得で現在の
+            # スコープ・本文に対して再検証されるため、古い候補は残らない。
+            lexical_tasks = prefetched_lexical
+        else:
+            lexical_result = await session.execute(candidate_statement(lexical=True))
+            lexical_tasks = list(lexical_result.scalars().unique().all())
         semantic_tasks: list[Any] = []
         if semantic_ids:
             semantic_result = await session.execute(
@@ -1337,17 +1612,26 @@ class TaskCrudMixin:
                 detail={"code": "task_scope_changed"},
             )
 
+        from .effective_state import effective_states
+        states = await effective_states(session, ordered_tasks)
         return [
             {
                 "id": str(task.id),
                 "title": task.title,
-                "status": task.status,
+                "status": states[task.id].status,
+                **({"recurrence": states[task.id].recurrence(task.recurrence_rule)} if states[task.id].is_recurring else {}),
                 "project_id": str(task.project_id),
                 "parent_task_id": (
                     str(task.parent_task_id) if task.parent_task_id else None
                 ),
                 "updated_at": (
                     task.updated_at.isoformat() if task.updated_at else None
+                ),
+                "start_at": (
+                    task.start_at.isoformat() if getattr(task, "start_at", None) else None
+                ),
+                "end_at": (
+                    task.end_at.isoformat() if getattr(task, "end_at", None) else None
                 ),
                 "snippet": self._task_candidate_snippet(task.description),
             }
@@ -2046,12 +2330,15 @@ class TaskCrudMixin:
         await self.require_project_permission(
             session, project_id=project_id, user_id=user_id, permission="write"
         )
+        await self._lock_project_acl_for_task_write(
+            session, project_ids=(project_id,), user_id=user_id
+        )
         result = await session.execute(
             select(Task.id).where(
                 Task.project_id == project_id,
                 Task.parent_task_id.is_(None),
                 Task.deleted_at.is_(None),
-            )
+            ).order_by(Task.id).with_for_update()
         )
         top_level_ids = set(result.scalars().all())
         requested_ids = set(task_ids)
@@ -2111,10 +2398,26 @@ class TaskCrudMixin:
                 status_code=400,
             )
 
-        for project_id in {task.project_id for task in tasks_by_id.values()}:
+        projects = {task.project_id for task in tasks_by_id.values()}
+        for project_id in projects:
             await self.require_project_permission(
                 session, project_id=project_id, user_id=user_id, permission="write"
             )
+        await self._lock_project_acl_for_task_write(
+            session, project_ids=projects, user_id=user_id
+        )
+        # Global reorder shares the project lock order with anchor insertion.
+        # Validate again after waiting, as a task could have moved since the
+        # initial lookup. Never update a project outside the locked ACL set.
+        result = await session.execute(
+            select(Task).where(
+                Task.id.in_(unique_ids), Task.project_id.in_(projects),
+                Task.parent_task_id.is_(None), Task.deleted_at.is_(None),
+            ).order_by(Task.id).with_for_update().execution_options(populate_existing=True)
+        )
+        tasks_by_id = {task.id: task for task in result.scalars().all()}
+        if len(tasks_by_id) != len(unique_ids):
+            raise TaskManagementError("Task order changed", status_code=409)
 
         for index, task_id in enumerate(unique_ids):
             tasks_by_id[task_id].sort_order = float(index)
@@ -2129,8 +2432,9 @@ class TaskCrudMixin:
         task_id: UUID,
         browse_project_id: Optional[UUID | str] = None,
         browse_space_id: Optional[UUID | str] = None,
+        panel: bool = False,
     ) -> dict[str, Any]:
-        task = await self._load_task(session, task_id)
+        task = await self._load_task(session, task_id, include_activities=not panel)
         scoped_project_ids: list[UUID] | None = None
         if browse_project_id is not None or browse_space_id is not None:
             # Resolve the explicit target before checking the task's project ACL
@@ -2148,12 +2452,15 @@ class TaskCrudMixin:
             session, project_id=task.project_id, user_id=user_id, permission="read"
         )
 
-        active_entry = await self.get_active_time_entry(
-            session, user_id=user_id, task_id=task.id
-        )
         result = task.to_dict()
+        from .effective_state import effective_states
+        state = (await effective_states(session, [task]))[task.id]
+        result["effective_status"] = state.status
+        if state.is_recurring:
+            result["recurrence"] = state.recurrence(task.recurrence_rule)
         result["comments"] = [comment.to_dict() for comment in task.comments]
-        result["activities"] = [activity.to_dict() for activity in task.activities]
+        if not panel:
+            result["activities"] = [activity.to_dict() for activity in task.activities]
         result["occurrences"] = [
             occurrence.to_dict()
             for occurrence in sorted(task.occurrences, key=lambda item: item.start_at)
@@ -2167,8 +2474,43 @@ class TaskCrudMixin:
             for entry in task.time_entries
             if entry.deleted_at is None
         ]
-        result["active_time_entry"] = active_entry
+        # The loaded time entries already carry the authorized Task, user and
+        # occurrence. Derive the active timer from the same snapshot.
+        result["active_time_entry"] = next((
+            item for item in result["time_entries"]
+            if item.get("ended_at") is None and str(item.get("user_id")) == str(user_id)
+        ), None)
+        result["subtasks"] = await self._subtask_payloads(session, task.id)
         return result
+
+    async def _subtask_payloads(self, session: AsyncSession, parent_id: UUID) -> list[dict[str, Any]]:
+        """Web の Task 詳細（Next.js）と同じ条件・並びで、削除されていない子の Task を返す。"""
+        rows = (await session.execute(
+            select(Task)
+            .options(
+                selectinload(Task.recurrence_rule),
+                selectinload(Task.project),
+                selectinload(Task.assignees),
+                selectinload(Task.task_tags).selectinload(TaskTag.tag),
+            )
+            .where(Task.parent_task_id == parent_id, Task.deleted_at.is_(None))
+            .order_by(Task.sort_order.asc().nulls_last(), Task.created_at.asc(), Task.id.asc())
+        )).scalars().all()
+        if not rows:
+            return []
+        from .effective_state import effective_states
+        states = await effective_states(session, rows)
+        payloads = []
+        for child in rows:
+            item = child.to_dict()
+            item["effective_status"] = states[child.id].status
+            item["assignees"] = []
+            item["tags"] = []
+            item["active_time_entry"] = None
+            item["subtasks"] = []
+            item["has_recurrence"] = child.recurrence_rule is not None
+            payloads.append(item)
+        return payloads
 
     async def update_task(
         self,
@@ -2178,6 +2520,7 @@ class TaskCrudMixin:
         task_id: UUID,
         updates: dict[str, Any],
         close_incomplete_subtasks: bool = False,
+        position: SiblingPosition | None = None,
         expected_updated_at: Optional[datetime] = None,
         commit: bool = True,
     ) -> dict[str, Any]:
@@ -2216,7 +2559,8 @@ class TaskCrudMixin:
             project_ids=(task.project_id, target_project_id),
             user_id=user_id,
             require_read=(
-                updates.get("tag_ids") is not None
+                position is not None
+                or updates.get("tag_ids") is not None
                 or target_project_id != task.project_id
             ),
         )
@@ -2269,6 +2613,30 @@ class TaskCrudMixin:
             if "parent_task_id" in updates
             else (None if project_will_change else task.parent_task_id)
         )
+        if position is not None:
+            if task.archived_at is not None:
+                raise TaskManagementError("アーカイブ済みのタスクは移動できません。", status_code=409)
+            rank = await sibling_rank(
+                session, position, project_id=target_project_id,
+                parent_id=requested_parent_id, moving_id=task_id,
+            )
+            # Reordering alone must not rewrite recurrence, calendar or tags.
+            if (
+                not project_will_change and requested_parent_id == task.parent_task_id
+                and set(updates) <= {"parent_task_id", "project_id"}
+            ):
+                task.sort_order = rank
+                task.updated_at = datetime.now(timezone.utc).replace(tzinfo=None)
+                if commit:
+                    _assert_generation_mutation_allowed()
+                    await session.commit()
+                else:
+                    await session.flush()
+                task = await self._load_task(session, task_id, populate_existing=True)
+                payload = {**task.to_dict(), "position_only": True}
+                if commit:
+                    await self._broadcast("task_updated", payload)
+                return payload
         locked_parent: Task | None = None
         if not project_will_change and "parent_task_id" in updates:
             # Same-project reparenting must use the same advisory-lock-first
@@ -2284,6 +2652,20 @@ class TaskCrudMixin:
             # Same-project closes retain the historical confirmation semantics,
             # but acquire the parent row lock before touching its children.
             task = await self._load_task_for_update(session, task_id)
+
+        # A card may update its own Task. That is not a new request, so a due date does not start it again.
+        from ..turn_context import get_turn_context
+
+        own_card = None
+        if job_id := get_turn_context().job_id:
+            from ...memory.models import KanbanCard
+            from ..kanban_attempts import launch_id
+            try:
+                own_card = await session.get(KanbanCard, UUID(str(job_id)))
+            except ValueError:
+                pass
+        if own_card is not None and (own_card.task_id != task.id or own_card.options.get("launch") != launch_id(task)):
+            own_card = None
 
         incomplete_children: list[Task] = []
         if is_close_request and not project_will_change:
@@ -2403,6 +2785,22 @@ class TaskCrudMixin:
                 task.completed_at = None
         if "priority" in updates and updates["priority"] is not None:
             task.priority = normalize_priority(updates["priority"])
+        # The tool carries date-only intent into the locked transaction: compute
+        # the shift from the current row, not a potentially stale pre-lock read.
+        shift_to = updates.get("_date_only_shift_to")
+        if shift_to is not None:
+            # All-day end timestamps are exclusive, so the named deadline
+            # is the preceding calendar day.
+            end_anchor = updates.get("_date_only_shift_anchor") == "end"
+            anchor = (task.end_at if end_anchor else task.start_at) or task.start_at or task.end_at
+            if anchor is not None:
+                anchor_date = anchor.date()
+                if end_anchor and task.all_day and task.end_at is not None:
+                    anchor_date -= timedelta(days=1)
+                delta = shift_to.date() - anchor_date
+                updates["start_at"] = task.start_at + delta if task.start_at is not None else None
+                updates["end_at"] = task.end_at + delta if task.end_at is not None else None
+                updates["all_day"] = task.all_day
         if "start_at" in updates:
             task.start_at = updates["start_at"]
         if "end_at" in updates:
@@ -2438,10 +2836,26 @@ class TaskCrudMixin:
                         "Subtask parent must belong to the same project", status_code=400
                     )
             task.parent_task_id = next_parent_id
+        if position is not None:
+            task.sort_order = rank
         if "task_metadata" in updates and updates["task_metadata"] is not None:
-            merged_metadata = dict(task.task_metadata or {})
-            merged_metadata.update(updates["task_metadata"])
+            # The Task may already be in the identity map from the pre-lock
+            # read. Query the column after taking its row lock so a concurrent
+            # assignee patch cannot be overwritten by that stale instance.
+            current_metadata = task.task_metadata
+            if isinstance(session, AsyncSession):
+                current_metadata = (await session.execute(
+                    select(Task.task_metadata).where(Task.id == task_id)
+                )).scalar_one()
+            merged_metadata = dict(current_metadata or {})
+            try:
+                metadata_patch = task_agent_metadata_update(updates["task_metadata"])
+            except ValueError as exc:
+                raise TaskManagementError(str(exc), status_code=400) from exc
+            merged_metadata.update(metadata_patch or {})
             task.task_metadata = merged_metadata
+        if own_card is not None and not project_will_change:
+            own_card.options = {**own_card.options, "launch": launch_id(task)}
         recurrence = await self._upsert_recurrence(
             session,
             task=task,
@@ -2477,6 +2891,7 @@ class TaskCrudMixin:
             session,
             task,
             recurrence_rrule=recurrence.rrule if recurrence else None,
+            recurrence_end=recurrence.end_date if recurrence and recurrence.recur_forever is False else None,
             horizon_days=recurrence.horizon_days if recurrence else 90,
             skip_weekend=bool(recurrence.skip_weekend) if recurrence else False,
             skip_holiday=bool(recurrence.skip_holiday) if recurrence else False,

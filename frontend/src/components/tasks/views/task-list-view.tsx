@@ -9,6 +9,7 @@ import React, {
   useRef,
 } from "react";
 
+import { TaskExecutionBadge, useTaskExecutionMap } from "@/components/tasks/task-execution-view";
 import { Badge } from "@/components/ui/badge";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Button } from "@/components/ui/button";
@@ -147,6 +148,7 @@ export type TaskListTableLayoutInput = {
   showAssigneeColumn: boolean;
   showTimeColumn: boolean;
   wrapperWidth?: number | null;
+  taskNameWidthFixed?: boolean;
 };
 
 export type TaskListTableLayout = {
@@ -156,8 +158,9 @@ export type TaskListTableLayout = {
 };
 
 /**
- * Keep the table's saved widths stable while allowing only Task Name to fill
- * spare desktop space.  A zero/unknown wrapper width deliberately falls back
+ * Auto-fill spare desktop space until a column is explicitly resized.
+ * Fixed widths are exact, even if the table is narrower than the wrapper.
+ * A zero/unknown wrapper width deliberately falls back
  * to the intrinsic base width so SSR and jsdom renders remain deterministic.
  */
 export function calculateTaskListTableLayout({
@@ -169,6 +172,7 @@ export function calculateTaskListTableLayout({
   showAssigneeColumn,
   showTimeColumn,
   wrapperWidth,
+  taskNameWidthFixed = false,
 }: TaskListTableLayoutInput): TaskListTableLayout {
   const baseWidth =
     TASK_LIST_STATIC_COLUMN_WIDTH +
@@ -183,12 +187,12 @@ export function calculateTaskListTableLayout({
     typeof wrapperWidth === "number" && Number.isFinite(wrapperWidth)
       ? Math.max(0, wrapperWidth)
       : 0;
-  const tableWidth = Math.max(baseWidth, measuredWidth);
+  const tableWidth = taskNameWidthFixed ? baseWidth : Math.max(baseWidth, measuredWidth);
   return {
     baseWidth,
     tableWidth,
     renderedTaskNameWidth:
-      columnWidths.taskName + Math.max(0, measuredWidth - baseWidth),
+      columnWidths.taskName + (taskNameWidthFixed ? 0 : Math.max(0, measuredWidth - baseWidth)),
   };
 }
 
@@ -513,6 +517,15 @@ function MobileTaskCard({
   );
 }
 
+function taskMatchesSearch(task: Task, query: string): boolean {
+  const q = query.toLowerCase();
+  return (
+    task.title.toLowerCase().includes(q) ||
+    Boolean(task.description?.toLowerCase().includes(q)) ||
+    task.tags.some((tag) => tag.name.toLowerCase().includes(q))
+  );
+}
+
 export function isTaskListTaskReadOnly(
   task: Task,
   projectById: ReadonlyMap<string, Pick<Project, "source" | "can_write">>,
@@ -541,9 +554,11 @@ type TaskListViewProps = {
   columnVisibility?: TaskListColumnVisibility;
   onColumnVisibilityChange?: (column: TaskListColumn, visible: boolean) => void;
   columnWidths?: TaskListColumnWidths;
+  taskNameWidthFixed?: boolean;
   onColumnWidthChange?: (
     column: TaskListResizableColumn,
     width: number,
+    fixedTaskNameWidth?: number,
   ) => void;
   selectedTaskId: string | null;
   draftTask: Partial<Task> | null;
@@ -597,6 +612,7 @@ export function TaskListView({
   columnVisibility = DEFAULT_TASK_COLUMN_VISIBILITY,
   onColumnVisibilityChange = () => undefined,
   columnWidths = DEFAULT_TASK_COLUMN_WIDTHS,
+  taskNameWidthFixed = false,
   onColumnWidthChange = () => undefined,
   selectedTaskId,
   draftTask,
@@ -1252,6 +1268,7 @@ export function TaskListView({
   const [localColumnWidths, setLocalColumnWidths] =
     useState<TaskListColumnWidths>(columnWidths);
   const localColumnWidthsRef = useRef(localColumnWidths);
+  const [localTaskNameWidthFixed, setLocalTaskNameWidthFixed] = useState(taskNameWidthFixed);
   const resizeCleanupRef = useRef<(() => void) | null>(null);
   const desktopTableWrapperRef = useRef<HTMLDivElement | null>(null);
   const [desktopTableWrapperNode, setDesktopTableWrapperNode] =
@@ -1268,9 +1285,13 @@ export function TaskListView({
     localColumnWidthsRef.current = localColumnWidths;
   }, [localColumnWidths]);
   useEffect(() => {
+    // Reconcile locally previewed widths with the hydrated account preference.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     setLocalColumnWidths(columnWidths);
     localColumnWidthsRef.current = columnWidths;
-  }, [columnWidths]);
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    setLocalTaskNameWidthFixed(taskNameWidthFixed);
+  }, [columnWidths, taskNameWidthFixed]);
   useEffect(() => {
     const wrapper = desktopTableWrapperNode;
     if (!wrapper) {
@@ -1344,72 +1365,91 @@ export function TaskListView({
     showAssigneeColumn,
     showTimeColumn,
     wrapperWidth: desktopWrapperWidth,
+    taskNameWidthFixed: localTaskNameWidthFixed,
   });
   const desktopTableWidth = desktopTableLayout.tableWidth;
   const renderedTaskNameWidth = desktopTableLayout.renderedTaskNameWidth;
 
   const beginColumnResize = useCallback(
     (column: TaskListResizableColumn, event: React.PointerEvent) => {
+      if (event.button !== 0) return;
       event.preventDefault();
       event.stopPropagation();
       resizeCleanupRef.current?.();
 
       const startX = event.clientX;
-      const startWidth = localColumnWidthsRef.current[column];
+      const pointerId = event.pointerId;
+      const handle = event.currentTarget;
+      const previousWidths = localColumnWidthsRef.current;
+      const previousWidth = previousWidths[column];
+      const wasFixed = localTaskNameWidthFixed;
+      // Task Name may currently be much wider than its saved baseline.
+      const startWidth = column === "taskName" ? renderedTaskNameWidth : previousWidth;
+      let nextWidth = startWidth;
       setResizingColumn(column);
+      handle.setPointerCapture?.(pointerId);
 
-      const handlePointerMove = (moveEvent: PointerEvent) => {
-        const nextWidth = Math.min(
+      const updateWidth = (clientX: number) => {
+        nextWidth = Math.min(
           TASK_LIST_COLUMN_MAX_WIDTHS[column],
           Math.max(
             TASK_LIST_COLUMN_MIN_WIDTHS[column],
-            Math.round(startWidth + moveEvent.clientX - startX),
+            Math.round(startWidth + clientX - startX),
           ),
         );
-        setLocalColumnWidths((current) => ({
-          ...current,
-          [column]: nextWidth,
-        }));
-        localColumnWidthsRef.current = {
-          ...localColumnWidthsRef.current,
-          [column]: nextWidth,
+        const changed = nextWidth !== startWidth;
+        const width = changed ? nextWidth : previousWidth;
+        // Freeze the visible Task Name width while resizing any other column;
+        // otherwise auto-fill absorbs the movement of that column's boundary.
+        setLocalTaskNameWidthFixed(changed || wasFixed);
+        const widths = {
+          ...previousWidths,
+          taskName: changed ? renderedTaskNameWidth : previousWidths.taskName,
+          [column]: width,
         };
+        setLocalColumnWidths(widths);
+        localColumnWidthsRef.current = widths;
+      };
+      const handlePointerMove = (moveEvent: PointerEvent) => {
+        if (moveEvent.pointerId === pointerId) updateWidth(moveEvent.clientX);
       };
       let finished = false;
       const finishResize = (commit: boolean, revert = true) => {
         if (finished) return;
         finished = true;
-        window.removeEventListener("pointermove", handlePointerMove);
-        window.removeEventListener("pointerup", handlePointerUp);
-        window.removeEventListener("pointercancel", handlePointerCancel);
+        window.removeEventListener("pointermove", handlePointerMove, true);
+        window.removeEventListener("pointerup", handlePointerUp, true);
+        window.removeEventListener("pointercancel", handlePointerCancel, true);
         window.removeEventListener("blur", handleWindowBlur);
+        if (handle.hasPointerCapture?.(pointerId)) handle.releasePointerCapture(pointerId);
         resizeCleanupRef.current = null;
         setResizingColumn(null);
-        if (commit) {
-          onColumnWidthChange(column, localColumnWidthsRef.current[column]);
+        if (commit && nextWidth !== startWidth) {
+          onColumnWidthChange(column, nextWidth, column !== "taskName" && !wasFixed ? renderedTaskNameWidth : undefined);
         } else if (revert) {
-          setLocalColumnWidths((current) => ({
-            ...current,
-            [column]: startWidth,
-          }));
-          localColumnWidthsRef.current = {
-            ...localColumnWidthsRef.current,
-            [column]: startWidth,
-          };
+          setLocalTaskNameWidthFixed(wasFixed);
+          setLocalColumnWidths(previousWidths);
+          localColumnWidthsRef.current = previousWidths;
         }
       };
-      const handlePointerUp = () => finishResize(true);
-      const handlePointerCancel = () => finishResize(false);
+      const handlePointerUp = (upEvent: PointerEvent) => {
+        if (upEvent.pointerId !== pointerId) return;
+        updateWidth(upEvent.clientX);
+        finishResize(true);
+      };
+      const handlePointerCancel = (cancelEvent: PointerEvent) => {
+        if (cancelEvent.pointerId === pointerId) finishResize(false);
+      };
       const handleWindowBlur = () => finishResize(false);
       // Unmount cleanup only removes listeners; pointercancel/blur also
       // restores the pre-drag width so a cancelled gesture is not persisted.
       resizeCleanupRef.current = () => finishResize(false, false);
-      window.addEventListener("pointermove", handlePointerMove);
-      window.addEventListener("pointerup", handlePointerUp, { once: true });
-      window.addEventListener("pointercancel", handlePointerCancel);
+      window.addEventListener("pointermove", handlePointerMove, true);
+      window.addEventListener("pointerup", handlePointerUp, true);
+      window.addEventListener("pointercancel", handlePointerCancel, true);
       window.addEventListener("blur", handleWindowBlur);
     },
-    [onColumnWidthChange],
+    [localTaskNameWidthFixed, onColumnWidthChange, renderedTaskNameWidth],
   );
 
   const renderResizableHeader = useCallback(
@@ -1430,10 +1470,30 @@ export function TaskListView({
           role="separator"
           aria-orientation="vertical"
           aria-label={`${label}列幅を変更`}
+          aria-valuemin={TASK_LIST_COLUMN_MIN_WIDTHS[column]}
+          aria-valuemax={Math.max(TASK_LIST_COLUMN_MAX_WIDTHS[column], column === "taskName" ? renderedTaskNameWidth : localColumnWidths[column])}
+          aria-valuenow={column === "taskName" ? renderedTaskNameWidth : localColumnWidths[column]}
+          tabIndex={0}
+          onKeyDown={(event) => {
+            if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+            event.preventDefault();
+            event.stopPropagation();
+            const currentWidth = column === "taskName" ? renderedTaskNameWidth : localColumnWidths[column];
+            const width = Math.min(TASK_LIST_COLUMN_MAX_WIDTHS[column], Math.max(
+              TASK_LIST_COLUMN_MIN_WIDTHS[column],
+              currentWidth + (event.key === "ArrowRight" ? 16 : -16),
+            ));
+            if (width === currentWidth) return;
+            setLocalTaskNameWidthFixed(true);
+            const widths = { ...localColumnWidthsRef.current, taskName: renderedTaskNameWidth, [column]: width };
+            setLocalColumnWidths(widths);
+            localColumnWidthsRef.current = widths;
+            onColumnWidthChange(column, width, column !== "taskName" && !localTaskNameWidthFixed ? renderedTaskNameWidth : undefined);
+          }}
           data-column-resizer={column}
           onPointerDown={(event) => beginColumnResize(column, event)}
           className={cn(
-            "absolute inset-y-0 right-0 z-20 w-2 cursor-col-resize touch-none select-none",
+            "absolute inset-y-0 right-0 z-20 w-3 cursor-col-resize touch-none select-none focus-visible:outline-2 focus-visible:outline-primary",
             "after:absolute after:inset-y-1.5 after:left-1/2 after:w-px after:-translate-x-1/2 after:bg-border/70",
             "hover:bg-primary/15 hover:after:bg-primary dark:after:bg-border",
             resizingColumn === column && "bg-primary/20 after:bg-primary",
@@ -1441,7 +1501,7 @@ export function TaskListView({
         />
       </th>
     ),
-    [beginColumnResize, resizingColumn],
+    [beginColumnResize, localColumnWidths, localTaskNameWidthFixed, onColumnWidthChange, renderedTaskNameWidth, resizingColumn],
   );
 
   const invalidateRowStatusFocusSessions = useCallback(() => {
@@ -1740,12 +1800,17 @@ export function TaskListView({
     }
 
     if (search.trim()) {
-      const q = search.toLowerCase();
+      const q = search.trim().toLowerCase();
+      const matchingChildParentIds = new Set<string>();
+      for (const child of tasks) {
+        if (!child.parent_task_id) continue;
+        if (!showClosed && getTaskDisplayStatus(child) === "closed") continue;
+        if (taskMatchesSearch(child, q)) {
+          matchingChildParentIds.add(child.parent_task_id);
+        }
+      }
       result = result.filter(
-        (t) =>
-          t.title.toLowerCase().includes(q) ||
-          t.description?.toLowerCase().includes(q) ||
-          t.tags.some((tag) => tag.name.toLowerCase().includes(q)),
+        (t) => taskMatchesSearch(t, q) || matchingChildParentIds.has(t.id),
       );
     }
 
@@ -1865,6 +1930,34 @@ export function TaskListView({
     proposalState.status === "uncertain" ||
     Boolean(proposalState.uncertainNotice);
 
+  const searchQuery = search.trim();
+  const displayedSubtaskMap = useMemo(() => {
+    const map = new Map<string, Task[]>();
+    const q = searchQuery.toLowerCase();
+    for (const [parentId, children] of subtaskMap) {
+      let list = showClosed
+        ? children
+        : children.filter(
+            (subtask) => getTaskDisplayStatus(subtask) !== "closed",
+          );
+      if (q) {
+        list = list.filter((subtask) => taskMatchesSearch(subtask, q));
+      }
+      map.set(parentId, list);
+    }
+    return map;
+  }, [searchQuery, showClosed, subtaskMap]);
+  const displayExpandedTaskIds = useMemo(() => {
+    if (!searchQuery) return expandedTasks;
+    const next = new Set(expandedTasks);
+    for (const task of filteredTasks) {
+      if ((displayedSubtaskMap.get(task.id) ?? []).length > 0) {
+        next.add(task.id);
+      }
+    }
+    return next;
+  }, [displayedSubtaskMap, expandedTasks, filteredTasks, searchQuery]);
+
   // キーボード移動は、展開された親の直後に表示されるサブタスクも
   // 1 行ずつ辿れるよう、デスクトップの表示順と同じフラットな配列を使う。
   // フィルタ済みの親だけを起点にするため、非表示の親配下のサブタスクや
@@ -1873,19 +1966,13 @@ export function TaskListView({
     const rows: Task[] = [];
     for (const task of filteredTasks) {
       rows.push(task);
-      if (!expandedTasks.has(task.id)) continue;
-      const subtasks = subtaskMap.get(task.id) || [];
-      rows.push(
-        ...(showClosed
-          ? subtasks
-          : subtasks.filter(
-              (subtask) => getTaskDisplayStatus(subtask) !== "closed",
-            )),
-      );
+      if (!displayExpandedTaskIds.has(task.id)) continue;
+      rows.push(...(displayedSubtaskMap.get(task.id) || []));
     }
     return rows;
-  }, [expandedTasks, filteredTasks, showClosed, subtaskMap]);
+  }, [displayExpandedTaskIds, displayedSubtaskMap, filteredTasks]);
 
+  const { data: taskExecution } = useTaskExecutionMap(keyboardTasks.filter((task) => task.source !== "remote").map((task) => task.id));
   filteredTasksRef.current = filteredTasks;
   const writableFilteredTasks = useMemo(
     () => filteredTasks.filter((task) => !isTaskReadOnly(task)),
@@ -1904,10 +1991,10 @@ export function TaskListView({
       }
       return {
         hasSubtasks: (subtaskMap.get(taskId)?.length ?? 0) > 0,
-        expanded: expandedTasks.has(taskId),
+        expanded: displayExpandedTaskIds.has(taskId),
       };
     },
-    [expandedTasks, subtaskMap, tasks],
+    [displayExpandedTaskIds, subtaskMap, tasks],
   );
   const handleKeyboardRangeSelection = useCallback(
     (taskIds: string[]) => {
@@ -2254,7 +2341,7 @@ export function TaskListView({
           <>
             <div className="space-y-1.5 p-3 pb-20 md:hidden">
               {filteredTasks.map((task, taskIndex) => {
-                const subtasks = subtaskMap.get(task.id) || [];
+                const subtasks = displayedSubtaskMap.get(task.id) || [];
                 const taskReadOnly = isTaskReadOnly(task);
                 const wbsMetadata =
                   task.metadata && typeof task.metadata.wbs === "object"
@@ -2445,12 +2532,9 @@ export function TaskListView({
                     const subtasks = subtaskMap.get(task.id) || [];
                     const taskReadOnly = isTaskReadOnly(task);
                     const hasSubtasks = subtasks.length > 0;
-                    const visibleSubtasks = showClosed
-                      ? subtasks
-                      : subtasks.filter(
-                          (s) => getTaskDisplayStatus(s) !== "closed",
-                        );
-                    const isExpanded = expandedTasks.has(task.id);
+                    const visibleSubtasks =
+                      displayedSubtaskMap.get(task.id) || [];
+                    const isExpanded = displayExpandedTaskIds.has(task.id);
                     const pendingSubtasks =
                       pendingSubtasksByParentTaskId.get(task.id) ?? [];
                     const hiddenPendingSubtasks = pendingSubtasks.filter(
@@ -2660,6 +2744,7 @@ export function TaskListView({
                               >
                                 {task.title}
                               </span>
+                              <TaskExecutionBadge execution={taskExecution?.[task.id]} />
                               <TaskProposalIndicators
                                 count={proposalCountByTaskId.get(task.id) ?? 0}
                                 childCount={
@@ -3050,6 +3135,7 @@ export function TaskListView({
                         {isExpanded &&
                           visibleSubtasks.map((sub) => (
                             <SubtaskRow
+                              execution={taskExecution?.[sub.id]}
                               key={sub.id}
                               sub={sub}
                               parentTask={task}

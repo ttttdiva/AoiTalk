@@ -12,13 +12,14 @@ import { browserPreparationApi, browserPreparationDeviceReady } from "@/lib/medi
 import { bridgeConnectionApi, bridgeConnectionLabelsValid, bridgeConnectionPreviewMatches, bridgeConnectionRefValid, bridgeConnectionSaveMatches, type BridgeConnectionPreview, type BridgeConnectionPreviewRequest } from "@/lib/media-bridge-connection-api";
 import { accountInScope, type PersonaWorkspaceScope } from "@/lib/persona-workspace-model";
 import type { PlatformAccount } from "@/lib/media-operations-setup-api";
+import { describeSettingsSaveError } from "@/components/settings/settings-connection";
 
 type Props = { scope: PersonaWorkspaceScope; accounts: PlatformAccount[]; onSaved: () => unknown | Promise<unknown> };
 const options = { shouldRetryOnError: false, revalidateOnFocus: false };
 const message = (error: unknown) => error instanceof Error
   ? error.message.includes("bridge_connection_identity_unverified")
     ? "現在のタブで本人の接続先を確認できません。接続は未確認です。対象アカウントの可視表示とBridge接続を確認してください。"
-    : error.message
+    : describeSettingsSaveError(error, "接続を確認できません。現在の接続先を更新してください。")
   : "接続を確認できません。現在の接続先を更新してください。";
 
 /** Connects one existing persona-owned slot. Preview evidence never grants API publication. */

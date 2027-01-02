@@ -148,6 +148,9 @@ async function installLongHistoryFixture(page: Page): Promise<LongHistoryFixture
   await page.route("**/api/conversations", (route) =>
     route.fulfill({ json: { conversations: sessions, total: sessions.length } }),
   );
+  await page.route("**/api/conversations?*", (route) =>
+    route.fulfill({ json: { conversations: sessions, total: sessions.length } }),
+  );
   await page.route("**/api/conversations/*/related-tasks", (route) =>
     route.fulfill({ json: { tasks: [] } }),
   );
@@ -172,7 +175,10 @@ async function installLongHistoryFixture(page: Page): Promise<LongHistoryFixture
     const since = url.searchParams.get("since");
     if (sessionId !== SESSION_A) {
       requests.push({ query, status: 200 });
-      return route.fulfill({ json: { messages: [], server_time: null, has_more: false, next_cursor: null } });
+      return route.fulfill({ json: { messages: [
+        { id: "short-user", session_id: SESSION_B, role: "user", content: "B user", metadata: {}, branch_index: 0, is_active_branch: true, created_at: "2026-01-01T00:00:00Z" },
+        { id: "short-assistant", session_id: SESSION_B, role: "assistant", content: "B assistant", metadata: {}, branch_index: 0, is_active_branch: true, created_at: "2026-01-01T00:00:01Z" },
+      ], server_time: "2026-01-01T00:00:01Z", has_more: false, next_cursor: null } });
     }
     const current = activeBranch === 0 ? primary : alternate;
     if (since) {
@@ -241,7 +247,11 @@ async function installLongHistoryFixture(page: Page): Promise<LongHistoryFixture
     staleCursor = true;
     await route.fulfill({ json: { success: true } });
   });
-  await page.routeWebSocket(/\/ws(?:\?|$)/, (socket) => sockets.push(socket));
+  await page.routeWebSocket(/\/ws(?:\?|$)/, (socket) => {
+    sockets.push(socket);
+    socket.send(JSON.stringify({ type: "stream_resume", session_id: new URL(socket.url()).searchParams.get("session_id"),
+      stream_epoch: "long-history", session_seq: 0, status: "fresh", replayed: 0 }));
+  });
 
   return {
     requests,
@@ -279,7 +289,7 @@ test.describe("長い会話のページングと仮想化", () => {
     await page.goto(`/chat?s=${SESSION_A}`);
 
     const feed = page.getByTestId("chat-message-list");
-    await expect(page.getByText("fixture message 319", { exact: true })).toBeVisible();
+    await expect(page.getByText("fixture message 319:", { exact: false })).toBeVisible();
     expect(fixture.requests.filter((request) => !new URLSearchParams(request.query).has("before") && !new URLSearchParams(request.query).has("since"))).toHaveLength(1);
     expect(new URLSearchParams(fixture.requests[0]?.query ?? "").get("limit")).toBe("10");
     await expect(feed).toHaveAttribute("role", "feed");
@@ -329,6 +339,8 @@ test.describe("長い会話のページングと仮想化", () => {
     console.log("chat-long-history virtualized metrics", JSON.stringify(domMetrics));
     expect(domMetrics.rows).toBeLessThanOrEqual(40);
     expect(new Set(domMetrics.articles).size).toBe(domMetrics.articles.length);
+    // The older page can be outside the virtualized viewport after prepending.
+    await feed.evaluate((element) => { element.scrollTop = 0; element.dispatchEvent(new Event("scroll")); });
     await expect(page.getByText("fixture message 270", { exact: true })).toBeVisible();
 
     // The persisted event requests only a since delta while the reader is away
@@ -343,6 +355,9 @@ test.describe("長い会話のページングと仮想化", () => {
       role: "assistant",
       message_id: DELTA_MESSAGE_ID,
       event_id: "long-history-delta-1",
+      created_at: new Date(START_TIME + BASE_COUNT * 60_000).toISOString(),
+      stream_epoch: "long-history",
+      session_seq: 1,
     }));
     await expect.poll(() => fixture.requests.some((request) => new URLSearchParams(request.query).has("since"))).toBe(true);
     await page.waitForTimeout(100);

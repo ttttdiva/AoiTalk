@@ -1,5 +1,6 @@
 import { expect, test, type Page, type Response, type WebSocketRoute } from "@playwright/test";
 import { mkdir, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 
 import { addAuthCookie, E2E_USER_ID, mockAuthenticatedApis } from "./support/auth";
@@ -15,7 +16,7 @@ const B_BODY = "会話Bの初期本文";
 const B_RECOVERED_BODY = "会話Bの再接続後に復旧した本文";
 const CACHE_BODY = "再訪時に誤って残るキャッシュ本文";
 
-const QA_DIR = resolve(process.cwd(), "../.local/portal-qa");
+const QA_DIR = resolve(process.env.CHAT_E2E_EVIDENCE_DIR ?? tmpdir(), "portal-qa");
 const QA_HARNESS_CONSOLE_ERRORS = new Set([
   "A bad HTTP response code (404) was received when fetching the script.",
 ]);
@@ -53,6 +54,7 @@ type FixtureMessage = {
   metadata: Record<string, unknown>;
   branch_index: number;
   is_active_branch: boolean;
+  created_at: string;
 };
 
 type NetworkEvent = {
@@ -105,6 +107,7 @@ function message(
     metadata: {},
     branch_index: 0,
     is_active_branch: true,
+    created_at: "2026-10-18T00:00:00.000Z",
   };
 }
 
@@ -160,7 +163,7 @@ async function seedChatSnapshot(
       dbName: QA_CACHE_DB_NAME,
       storeName: QA_CACHE_STORE,
       key: `chat/messages/${sessionId}`,
-      value: snapshot,
+      value: { ...snapshot, version: 2 },
     },
   );
 }
@@ -325,7 +328,7 @@ async function installFixture(page: Page): Promise<Fixture> {
     }),
   );
 
-  await page.route("**/api/conversations", async (route) => {
+  await page.route(/\/api\/conversations(?:\?.*)?$/, async (route) => {
     if (route.request().method() === "GET") {
       await route.fulfill({
         json: { conversations: [sessions[SESSION_A], sessions[SESSION_B]], total: 2 },
@@ -416,6 +419,11 @@ async function installFixture(page: Page): Promise<Fixture> {
   await page.routeWebSocket(/\/ws(?:\?|$)/, (socket) => {
     socketUrls.push(socket.url());
     sockets.push(socket);
+    const id = new URL(socket.url()).searchParams.get("session_id");
+    if (id) socket.send(JSON.stringify({
+      type: "stream_resume", session_id: id, stream_epoch: "fixture-epoch",
+      session_seq: 0, status: id === SESSION_B && reconnectRecoveryArmed ? "reset" : "fresh", replayed: 0,
+    }));
   });
 
   return {
@@ -452,6 +460,8 @@ test.describe("Portal会話取得の実ブラウザQA", () => {
         session_id: SESSION_A,
         title: A_UPDATED_TITLE,
         event_id: "portal-title-update-1",
+        stream_epoch: "fixture-epoch",
+        session_seq: 1,
       }),
     );
     await expect(sessionItem(page, SESSION_A)).toContainText(A_UPDATED_TITLE, {

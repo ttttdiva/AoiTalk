@@ -1,0 +1,9 @@
+.tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--border); padding-bottom: 8px; }
+.tabs [aria-pressed="true"] { color: var(--accent-foreground); background: var(--accent); }
+.pending { display: grid; gap: 8px; padding: 12px; background: var(--muted); border-radius: var(--radius); }
+.jobs { list-style: none; margin: 0; padding: 0; }
+.jobs li { display: grid; gap: 8px; padding-block: 12px; border-bottom: 1px solid var(--border); }
+.jobs time, .jobs small { color: var(--muted-foreground); font-size: var(--text-support); }
+.result { justify-self: start; color: var(--primary); text-align: left; }
+.badge { margin-left: 6px; border-radius: 999px; padding: 1px 7px; background: var(--primary); color: var(--primary-foreground); font-size: var(--text-label); font-variant-numeric: tabular-nums; }
+dialog.wide { width: min(52rem, 94vw); }

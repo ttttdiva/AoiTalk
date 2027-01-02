@@ -202,6 +202,28 @@ def merge_project_metadata(
     return normalize_project_metadata(merged)
 
 
+async def update_project_repository_metadata(session, owner_id, existing, updates):
+    """Merge metadata and resolve a selected repository under the project owner."""
+    from .app_repository_service import RepositoryRegistry, RepositoryError
+
+    result = merge_project_metadata(existing, updates)
+    changes = updates or {}
+    if 'repository_id' in changes or ('repo_path' in changes and result.get('repository_id')):
+        repository_id = result.get('repository_id')
+        if not repository_id:
+            result['repository_id'] = None
+            result['repo_path'] = None
+        else:
+            try:
+                rid = UUID(str(repository_id))
+            except (ValueError, TypeError, AttributeError) as exc:
+                raise RepositoryError('リポジトリ ID が不正です') from exc
+            path = await RepositoryRegistry(session, UUID(str(owner_id))).resolve(rid)
+            result['repository_id'] = str(rid)
+            result['repo_path'] = str(path)
+    return result
+
+
 def get_runtime_project_context() -> Optional[dict[str, Any]]:
     """Return the project context for the current request, if any."""
     value = _runtime_project_context.get()
@@ -298,7 +320,7 @@ def build_project_context(project: Any) -> Optional[dict[str, Any]]:
     context["request_files"] = normalized_metadata["management"].get("request_files", [])
     context["task_rules"] = normalized_metadata["management"]["task_rules"]
     context["workspace_tools_enabled"] = normalized_metadata["workspace_tools_enabled"]
-    # Agent Team activation consumes these existing Project signals through a
+    # Job activation consumes these existing Project signals through a
     # generic context resolver.  Keep them as a projection only; no new state
     # or persistence table is introduced.
     if normalized_metadata.get("app_context") is not None:

@@ -1,10 +1,8 @@
-"""Review queue API for Project-scoped Docs candidates.
+"""Read API for Project-scoped Docs candidates.
 
-The review queue is deliberately separate from the generic memory decision
-routes.  A candidate is a Project resource: readers may list it, while only a
-Project ``manage_settings`` actor can apply or reject it.  The service owns
-the canonical Docs write and optimistic lifecycle transition; this module is
-only the authenticated HTTP boundary.
+Nobody approves a Docs candidate: the Project Steward applies or declines its
+own proposals.  This module only lets Project readers see what was proposed
+and what became of it.
 """
 
 from __future__ import annotations
@@ -12,7 +10,9 @@ from __future__ import annotations
 from typing import Any, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from src.api.operations import Operations, Depends, Query
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
 from pydantic import BaseModel, Field
 
 from ..services import docs_candidate_service as service
@@ -57,20 +57,6 @@ class DocsCandidateListResponse(BaseModel):
     total: int | None = None
 
 
-class DocsCandidateApproveRequest(BaseModel):
-    """Optimistic approval request."""
-
-    version: int = Field(..., gt=0)
-    target_node_id: UUID | None = None
-
-
-class DocsCandidateRejectRequest(BaseModel):
-    """Optimistic rejection request."""
-
-    version: int = Field(..., gt=0)
-    reason: str | None = Field(default=None, max_length=1000)
-
-
 def _compact_candidate(item: dict[str, Any]) -> dict[str, Any]:
     """Project the service result to the public, non-transcript DTO."""
 
@@ -113,7 +99,7 @@ def create_project_docs_candidate_router(
     get_db_manager,
     get_user_from_request,
     require_auth_dependency,
-) -> APIRouter:
+) -> Operations:
     """Create the authenticated Project Docs candidate router.
 
     ``get_db_manager`` is accepted for parity with the Project router and for
@@ -126,7 +112,7 @@ def create_project_docs_candidate_router(
     # other Project routers.  The service's shared session factory is what
     # preserves approval + canonical Docs mutation in one transaction.
     _ = get_db_manager
-    router = APIRouter(prefix="/api/projects", tags=["project-docs-candidates"])
+    router = Operations(prefix="/api/projects", tags=["project-docs-candidates"])
 
     async def _actor(request: Request) -> dict[str, Any]:
         user_info = await get_user_from_request(request)
@@ -162,65 +148,11 @@ def create_project_docs_candidate_router(
         except Exception as exc:
             _raise_http_error(exc)
 
-    @router.post(
-        "/{project_id}/docs-candidates/{candidate_id}/approve",
-        response_model=DocsCandidateDTO,
-    )
-    async def approve_project_docs_candidate(
-        project_id: UUID,
-        candidate_id: UUID,
-        payload: DocsCandidateApproveRequest,
-        request: Request,
-        _: None = Depends(require_auth_dependency),
-    ) -> dict[str, Any]:
-        actor = await _actor(request)
-        try:
-            result = await service.approve_candidate(
-                candidate_id,
-                actor_user_id=actor["id"],
-                expected_version=payload.version,
-                target_node_id=payload.target_node_id,
-                expected_project_id=project_id,
-            )
-            return _compact_candidate(result)
-        except HTTPException:
-            raise
-        except Exception as exc:
-            _raise_http_error(exc)
-
-    @router.post(
-        "/{project_id}/docs-candidates/{candidate_id}/reject",
-        response_model=DocsCandidateDTO,
-    )
-    async def reject_project_docs_candidate(
-        project_id: UUID,
-        candidate_id: UUID,
-        payload: DocsCandidateRejectRequest,
-        request: Request,
-        _: None = Depends(require_auth_dependency),
-    ) -> dict[str, Any]:
-        actor = await _actor(request)
-        try:
-            result = await service.reject_candidate(
-                candidate_id,
-                actor_user_id=actor["id"],
-                expected_version=payload.version,
-                reason=payload.reason,
-                expected_project_id=project_id,
-            )
-            return _compact_candidate(result)
-        except HTTPException:
-            raise
-        except Exception as exc:
-            _raise_http_error(exc)
-
     return router
 
 
 __all__ = [
-    "DocsCandidateApproveRequest",
     "DocsCandidateDTO",
     "DocsCandidateListResponse",
-    "DocsCandidateRejectRequest",
     "create_project_docs_candidate_router",
 ]

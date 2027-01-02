@@ -2,7 +2,7 @@
 
 This module never stops a process, sends a signal, calls ``os._exit``,
 restarts anything, or touches the filesystem, environment, network, WSL,
-Muse, or a broker.  ``request_exit`` is supplied by the caller and must only
+a remote worker, or a broker.  ``request_exit`` is supplied by the caller and must only
 schedule a normal exit on the application's main loop; this helper is
 intended to invoke it from a background task after an HTTP response has
 already been sent.
@@ -119,6 +119,15 @@ class GracefulShutdownGate:
             )
             self._receipt = receipt
             return receipt
+
+    def release_if_unsent(self, operation_id: str) -> bool:
+        """Drop only a reservation whose response failed before dispatch."""
+        with self._lock:
+            current = self._receipt
+            if current is None or current.operation_id != operation_id or current.state != "prepared":
+                return False
+            self._receipt = None
+            return True
 
     def dispatch(self, operation_id: str) -> bool:
         """Invoke the prepared exit callback at most once.

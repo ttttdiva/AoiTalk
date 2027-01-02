@@ -36,6 +36,8 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PrivateKey,
 )
 
+from src.runtime_paths import HOME_ROOT
+
 try:  # SQLAlchemy is present in the server runtime, but keep unit imports light.
     from sqlalchemy import text
     from sqlalchemy.engine import make_url
@@ -93,40 +95,46 @@ def _harden_identity_file_acl(path: Path) -> None:
             ) from exc
         return
 
+    # Both utilities emit localized console output, possibly in an OEM code
+    # page even when the application runs with PYTHONUTF8=1. Only the ASCII
+    # token SID and icacls exit status carry authority.
+    system = Path(os.environ.get("SystemRoot", "")) / "System32"
+    if not system.is_absolute():
+        raise MobileServerIdentityUnavailable("Windows system utilities are unavailable")
     try:
-        owner = subprocess.run(
-            ["whoami"],
+        row = subprocess.run(
+            [str(system / "whoami.exe"), "/user", "/fo", "csv", "/nh"],
             check=True,
             capture_output=True,
-            text=True,
-        ).stdout.strip()
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        ).stdout
     except (OSError, subprocess.SubprocessError) as exc:
         raise MobileServerIdentityUnavailable(
             "identity storage owner is unavailable"
         ) from exc
-    if not owner or len(owner) > 256 or any(ord(char) < 32 for char in owner):
+    sid = re.fullmatch(rb'"[^"\r\n]+","(S-1-\d{1,15}(?:-\d{1,10}){1,15})"', row.strip())
+    if sid is None:
         raise MobileServerIdentityUnavailable("identity storage owner is invalid")
+    owner = sid[1].decode("ascii")
     try:
-        result = subprocess.run(
+        subprocess.run(
             [
-                "icacls",
+                str(system / "icacls.exe"),
                 os.fspath(path),
                 "/inheritance:r",
                 "/grant:r",
-                f"{owner}:F",
-                "BUILTIN\\Administrators:F",
-                "NT AUTHORITY\\SYSTEM:F",
+                f"*{owner}:F",
+                "*S-1-5-32-544:F",  # BUILTIN\Administrators
+                "*S-1-5-18:F",      # NT AUTHORITY\SYSTEM
             ],
-            check=False,
+            check=True,
             capture_output=True,
-            text=True,
+            creationflags=subprocess.CREATE_NO_WINDOW,
         )
-    except OSError as exc:
+    except (OSError, subprocess.SubprocessError) as exc:
         raise MobileServerIdentityUnavailable(
             "identity storage ACL is unavailable"
         ) from exc
-    if result.returncode != 0:
-        raise MobileServerIdentityUnavailable("identity storage ACL is unavailable")
 
 
 def _b64encode(value: bytes) -> str:
@@ -275,7 +283,7 @@ class MobileServerIdentityService:
         self._gateway_services_config_path = (
             Path(configured_gateway_path).expanduser().resolve()
             if configured_gateway_path
-            else Path(__file__).resolve().parents[3]
+            else HOME_ROOT.parent
             / "85_CaddyGateway"
             / "config"
             / "services.json"
@@ -478,7 +486,13 @@ class MobileServerIdentityService:
         """Sign ``nonce`` only for an operator-approved target namespace."""
 
         normalized_nonce = normalize_nonce(nonce)
-        approved = self.approved_target_namespaces(request)
+        if (getattr(request, "scope", {}) or {}).get("aoitalk.gateway_entry") == "direct":
+            from .remote_consumer_auth import DIRECT_ORIGIN
+            if os.environ.get("AOITALK_WAN_DIRECT_ENABLED") != "1" or target_namespace != DIRECT_ORIGIN + "/at":
+                raise MobileServerIdentityAliasNotApproved("identity target namespace is not approved")
+            approved = {DIRECT_ORIGIN + "/at"}
+        else:
+            approved = self.approved_target_namespaces(request)
         if target_namespace is None:
             if len(approved) != 1:
                 raise MobileServerIdentityAliasNotApproved(
@@ -678,7 +692,7 @@ class MobileServerIdentityService:
         if root_value:
             root = Path(root_value).expanduser().resolve()
         else:
-            root = Path(__file__).resolve().parents[2] / "data"
+            root = HOME_ROOT / "data"
         digest = hashlib.sha256(storage_scope.encode("ascii")).hexdigest()[:32]
         return root / f"{DEFAULT_IDENTITY_FILENAME}-{digest}.json"
 

@@ -177,8 +177,8 @@ set_defaults() {
     # Optional target-only npm cache.  The directory is never part of the
     # handoff source/archive and is mounted read-only only for offline builds.
     export AOITALK_NPM_CACHE_DIR="${AOITALK_NPM_CACHE_DIR:-}"
-    # Complete restricted-network inputs are supplied by a source-bound
-    # companion and kept outside the managed release/data/config roots.
+    # Complete restricted-network inputs are supplied by the dependency
+    # ZIP (companion) and kept outside the managed release/data/config roots.
     export AOITALK_OFFLINE_INPUTS_DIR="${AOITALK_OFFLINE_INPUTS_DIR:-}"
     export AOITALK_OFFLINE_INPUTS_ARCHIVE="${AOITALK_OFFLINE_INPUTS_ARCHIVE:-}"
     export AOITALK_TRANSPORT="${AOITALK_TRANSPORT:-https}"
@@ -348,6 +348,20 @@ else:
 PY
     )" || die "active Enterprise handoff manifest cannot be parsed"
     [[ "$state" == enabled ]]
+}
+
+# The dependency ZIP carries only the images of the backends chosen when the
+# release was made. Fail before Docker rather than falling back to the network.
+require_offline_backend() {
+    local backend="$1" manifest="$HANDOFF_ROOT/bundle-manifest.json"
+    offline_build_enabled || return 0
+    python3 - "$manifest" "$backend" <<'PY' || die "the dependency ZIP of this release does not carry the images for backend $backend"
+import json, pathlib, sys
+offline = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")).get("offline_build") or {}
+selected = offline.get("backends")
+# A release made before backend selection carried every backend image.
+raise SystemExit(0 if selected is None or (isinstance(selected, list) and sys.argv[2] in selected) else 1)
+PY
 }
 
 offline_inputs_root() {
@@ -2195,6 +2209,7 @@ build_images() {
     select_docker
     apply_manifest_image_defaults
     if [[ -n "$(offline_inputs_root)" ]]; then
+        require_offline_backend "$backend"
         load_offline_images "$(offline_inputs_root)"
     fi
     build_app_image "$backend"
@@ -2370,6 +2385,7 @@ preflight() {
     select_docker
     if [[ -n "$(offline_inputs_root)" ]]; then
         verify_offline_inputs "$(offline_inputs_root)"
+        require_offline_backend "$backend"
         load_offline_images "$(offline_inputs_root)"
     fi
     assert_single_inference_backend "$backend"

@@ -1,0 +1,55 @@
+.trigger { display: inline-flex; align-items: center; gap: 6px; }
+.trigger > span:first-child:not(:only-child) { width: 20px; height: 20px; }
+.trigger > span:last-child { overflow: hidden; text-overflow: ellipsis; }
+.panel {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  width: min(20rem, calc(100vw - 16px));
+  max-height: min(31rem, 65dvh);
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 8px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  color: var(--foreground);
+  background: var(--background);
+  box-shadow: 0 8px 28px rgb(0 0 0 / 22%);
+  z-index: 50;
+  font-size: var(--text-item);
+}
+.panel .disclosure {
+  display: flex;
+  align-items: center;
+  justify-content: start;
+  gap: 8px;
+  width: 100%;
+  margin-top: 6px;
+  padding: 6px 8px;
+  color: var(--muted-foreground);
+}
+.disclosure svg { width: 16px; height: 16px; }
+.disclosure svg:last-child { margin-left: auto; }
+.disclosure[aria-expanded=true] svg:last-child { transform: rotate(180deg); }
+.panel .disclosure[aria-expanded=true] { color: var(--foreground); }
+.panel input[type=search] { width: 100%; padding: 4px 8px; }
+.panel .line, .panel .candidates button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  justify-content: space-between;
+  text-align: start;
+}
+.panel .line { background: var(--muted); padding: 4px 6px; margin-block: 4px; border-radius: var(--radius); }
+.line > :first-child, .candidates button > :first-child { min-width: 0; overflow-wrap: anywhere; }
+.line > :last-child, .candidates button > :last-child { flex: none; }
+.panel small { display: block; color: var(--muted-foreground); font-size: var(--text-support); overflow-wrap: anywhere; }
+.candidates { max-height: 12rem; overflow-y: auto; margin-block: 4px; }
+.candidates > span { display: block; padding: 6px 8px; }
+.candidates button:enabled > :last-child { color: var(--primary); }
+.candidates button:focus-visible { outline-offset: -2px; }
+.panel .external summary { font-size: var(--text-support); padding: 6px 8px; cursor: pointer; }
+.external fieldset { display: grid; gap: 6px; padding: 6px 0; margin: 0; border: 0; min-width: 0; }
+.external label { display: grid; grid-template-columns: 7rem 1fr; align-items: center; }
+.external label input { width: 100%; padding: 4px 8px; }

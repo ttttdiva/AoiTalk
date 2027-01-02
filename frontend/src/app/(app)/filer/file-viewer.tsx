@@ -30,6 +30,7 @@ export function FileViewer({
   onNavigate: (file: ExplorerFile) => void;
   returnFocusRef?: React.RefObject<HTMLElement | null>;
 }) {
+  const [metadataOpen, setMetadataOpen] = useState(false);
   const videoRef = useRef<HTMLVideoElement>(null);
   const mediaSurfaceRef = useRef<HTMLDivElement>(null);
   const initialFocusRef = useRef<HTMLButtonElement>(null);
@@ -270,7 +271,7 @@ export function FileViewer({
         finalFocus={returnFocusRef}
         aria-modal="true"
         data-shell-region="files-viewer"
-        className="fixed inset-0 z-[100] flex h-dvh w-screen max-w-none translate-x-0 translate-y-0 gap-0 rounded-none border-0 bg-black p-0 text-foreground shadow-none sm:max-w-none"
+        className="fixed inset-0 z-[100] flex h-dvh max-h-none w-screen max-w-none translate-x-0 translate-y-0 gap-0 rounded-none border-0 bg-black p-0 text-foreground shadow-none sm:max-w-none"
         onClick={handleOverlayClick}
         onTouchStart={handleTouchStart}
         onTouchEnd={handleTouchEnd}
@@ -280,22 +281,23 @@ export function FileViewer({
         data-files-viewer-media-surface="true"
         className="relative flex min-w-0 flex-1 flex-col overflow-hidden bg-black"
       >
-        <div className="pointer-events-none absolute inset-x-0 top-0 z-20 flex items-start justify-between p-4">
-          <div className="pointer-events-auto flex min-w-0 items-center gap-3 rounded-md border border-border bg-card/90 px-4 py-2 backdrop-blur">
-            <DialogTitle className="min-w-0 truncate text-[16px] font-medium">{file.name}</DialogTitle>
+        <header className="z-20 flex min-h-11 shrink-0 items-center justify-between gap-2 border-b border-border bg-card px-3 py-1.5">
+          <div className="flex min-w-0 flex-1 items-center gap-2">
+            <DialogTitle className="min-w-0 truncate text-sm font-medium" title={file.name}>{file.name}</DialogTitle>
             <span className="shrink-0 rounded border border-border bg-muted px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">{extLabel}</span>
             {viewableFiles.length > 1 && <span className="shrink-0 text-xs text-muted-foreground">{currentIndex + 1} / {viewableFiles.length}</span>}
           </div>
-          <Button ref={initialFocusRef} variant="ghost" size="icon" className="pointer-events-auto text-muted-foreground hover:bg-muted hover:text-foreground" onClick={handleClose} aria-label="閉じる">
-            <X className="size-5" />
-          </Button>
-        </div>
+          <div className="flex shrink-0 items-center gap-1">
+            <Button variant={metadataOpen ? "secondary" : "ghost"} size="icon-sm" aria-pressed={metadataOpen} aria-controls="files-viewer-metadata" title="ファイル情報" aria-label="ファイル情報" onClick={() => setMetadataOpen(value => !value)}><Info className="size-4" /></Button>
+            <Button ref={initialFocusRef} variant="ghost" size="icon-sm" onClick={handleClose} aria-label="閉じる" title="閉じる"><X className="size-5" /></Button>
+          </div>
+        </header>
 
         <div className="group relative flex min-h-0 flex-1 items-center justify-center">
           <Button
             variant="ghost"
             size="icon"
-            className="absolute left-4 z-20 rounded-full border border-border bg-card/80 text-foreground opacity-0 transition-opacity hover:bg-muted group-hover:opacity-100"
+            className="absolute left-4 z-20 rounded-full border border-border bg-card text-foreground opacity-80 transition-opacity hover:opacity-100 focus-visible:opacity-100"
             onClick={(event) => { event.stopPropagation(); void goPrev(); }}
             aria-label="前のファイル"
           >
@@ -344,7 +346,7 @@ export function FileViewer({
           <Button
             variant="ghost"
             size="icon"
-            className="absolute right-4 z-20 rounded-full border border-border bg-card/80 text-foreground opacity-0 transition-opacity hover:bg-muted group-hover:opacity-100"
+            className="absolute right-4 z-20 rounded-full border border-border bg-card text-foreground opacity-80 transition-opacity hover:opacity-100 focus-visible:opacity-100"
             onClick={(event) => { event.stopPropagation(); void goNext(); }}
             aria-label="次のファイル"
           >
@@ -352,14 +354,14 @@ export function FileViewer({
           </Button>
         </div>
 
-        <div className="absolute inset-x-0 bottom-4 z-20 flex flex-col items-center gap-3 px-4">
+        <div className="z-20 flex shrink-0 flex-col items-center border-t border-border bg-card px-2">
           {viewableFiles.length > 1 && (
-            <div className="flex max-w-full items-center gap-3 overflow-x-auto rounded-xl border border-border bg-card/90 px-4 py-3 backdrop-blur">
+            <div className="flex max-w-full items-center gap-1.5 overflow-x-auto px-2 py-2">
               {viewableFiles.map((item) => {
                 const active = item.path === file.path;
                 const itemIsImage = isImage(item.type || "");
                 return (
-                  <button key={item.path} type="button" className={cn("relative size-16 shrink-0 overflow-hidden rounded-md border border-border bg-muted/40 opacity-60 transition-opacity hover:opacity-100", active && "border-2 border-primary opacity-100 ring-2 ring-primary/20")} onClick={() => navigateTo(item)} title={item.name}>
+                  <button key={item.path} type="button" className={cn("relative size-12 shrink-0 overflow-hidden rounded border border-border bg-muted/40 opacity-75 transition-opacity hover:opacity-100 focus-visible:opacity-100", active && "border-2 border-primary opacity-100 ring-2 ring-primary/20")} onClick={() => navigateTo(item)} title={item.name} aria-label={item.name} aria-current={active ? "true" : undefined}>
                     {itemIsImage ? <img src={getImageThumbnailUrl(item.path, 128)} alt="" className="size-full object-cover" loading="lazy" /> : <span className="flex size-full items-center justify-center text-muted-foreground">{isVideo(item.type || "") ? <Play className="size-5" /> : <FileIcon className="size-5" />}</span>}
                   </button>
                 );
@@ -369,12 +371,12 @@ export function FileViewer({
         </div>
       </div>
 
-      <aside className="hidden w-[300px] shrink-0 flex-col border-l border-border bg-card md:flex">
-        <div className="flex h-14 items-center justify-between border-b border-border px-4">
-          <div className="flex items-center gap-2"><Info className="size-4 text-muted-foreground" /><span className="text-[16px] font-semibold">File Properties</span></div>
-          <Button variant="ghost" size="icon-xs" className="text-muted-foreground hover:bg-muted hover:text-foreground" onClick={handleClose} aria-label="閉じる"><X className="size-4" /></Button>
+      {metadataOpen && <aside id="files-viewer-metadata" aria-label="ファイル情報" className="absolute inset-y-0 right-0 z-30 flex w-[min(320px,90vw)] shrink-0 flex-col border-l border-border bg-card shadow-lg md:relative md:shadow-none">
+        <div className="flex min-h-11 shrink-0 items-center justify-between border-b border-border px-3">
+          <div className="flex items-center gap-2"><Info className="size-4 text-muted-foreground" /><span className="text-sm font-semibold">ファイル情報</span></div>
+          <Button variant="ghost" size="icon-xs" className="text-muted-foreground hover:bg-muted hover:text-foreground" onClick={() => setMetadataOpen(false)} aria-label="ファイル情報を閉じる"><X className="size-4" /></Button>
         </div>
-        <div className="flex-1 space-y-6 overflow-auto p-4">
+        <div className="min-h-0 flex-1 space-y-4 overflow-auto p-3">
           <section className="space-y-3">
             <h3 className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">General</h3>
             <div className="space-y-3 text-[13px]">
@@ -389,7 +391,7 @@ export function FileViewer({
             </div>
           </section>
         </div>
-      </aside>
+      </aside>}
       </DialogContent>
     </Dialog>
   );

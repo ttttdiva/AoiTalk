@@ -1,7 +1,7 @@
+import { workspacePalette } from "../../../components/workspace-palette";
 import React, {
   useCallback,
   useEffect,
-  useMemo,
   useRef,
   useState,
 } from "react";
@@ -12,7 +12,8 @@ import {
   View,
 } from "react-native";
 import { Button, Text } from "react-native-paper";
-import { useLocalSearchParams, useRouter } from "expo-router";
+import { useLocalSearchParams, useNavigation, useRouter } from "expo-router";
+import { usePreventRemove } from "@react-navigation/native";
 import { ThemedTextInput } from "../../../components/themed-text-input";
 import { ScreenHeader } from "../../../components/screen-header";
 import { useAuth } from "../../../contexts/AuthContext";
@@ -26,28 +27,22 @@ import {
 } from "../../../lib/files-api";
 import { goBackOrReplace } from "../../../lib/navigation";
 import { getProjectCapabilities } from "../../../lib/project-api";
-import {
-  isServerKnownUnreachable,
-  useNetworkStore,
-} from "../../../stores/network";
+import { useNetworkStore } from "../../../stores/network";
+
+const OFFLINE_READ_ERROR = "オフラインのためファイルを読み込めません。";
 
 export default function FilesTextEditorScreen() {
   const router = useRouter();
+  const navigation = useNavigation();
   const { isAuthenticated, user } = useAuth();
   const { projects } = useProject();
   const networkConnected = useNetworkStore(
     (state) => state.connected !== false,
   );
-  const networkServerReachable = useNetworkStore(
-    (state) => state.serverReachable,
-  );
-  const networkCheckedAt = useNetworkStore((state) => state.serverCheckedAt);
-  const isOffline = useMemo(
-    () => isServerKnownUnreachable() || !networkConnected,
-    // Internet reachability is not the same as AoiTalk reachability.  A LAN
-    // server must remain usable while Android reports online=false.
-    [networkCheckedAt, networkConnected, networkServerReachable],
-  );
+  // A failed background probe is not a verdict on this explicit save.
+  // Mobile/Gateway routing can recover before the next probe.
+  const networkConnectedRef = useRef(networkConnected);
+  networkConnectedRef.current = networkConnected;
   const rawParams = useLocalSearchParams<{
     source?: string;
     path?: string;
@@ -72,7 +67,7 @@ export default function FilesTextEditorScreen() {
   const canUseServerSave =
     identity?.source !== "server" ||
     (isAuthenticated &&
-      !isOffline &&
+      networkConnected &&
       (!usesProjectNamespace || projectCanWrite));
 
   const [sessionKey, setSessionKey] = useState(0);
@@ -81,12 +76,15 @@ export default function FilesTextEditorScreen() {
   const [readError, setReadError] = useState<string | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [dirty, setDirty] = useState(false);
   const [reloadNonce, setReloadNonce] = useState(0);
   const savingRef = useRef(false);
   const saveGenerationRef = useRef(0);
   const contentRef = useRef("");
+  const savedContentRef = useRef("");
   const mountedRef = useRef(true);
   const navigationRequestedRef = useRef(false);
+  const nativeReplayRef = useRef(false);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -95,7 +93,7 @@ export default function FilesTextEditorScreen() {
     };
   }, []);
 
-  const handleBack = useCallback(() => {
+  const leaveEditor = useCallback(() => {
     // Native-stack transitions can leave this screen mounted briefly.  Make
     // back idempotent and invalidate an in-flight save so it cannot request a
     // second transition after a manual back.
@@ -107,6 +105,7 @@ export default function FilesTextEditorScreen() {
 
   useEffect(() => {
     navigationRequestedRef.current = false;
+    nativeReplayRef.current = false;
     // Invalidate any in-flight save before handling a new set of route
     // parameters, including an invalid route.  Otherwise a save started for
     // the previous file could resolve after the route changes and navigate
@@ -124,22 +123,25 @@ export default function FilesTextEditorScreen() {
 
     // Do not start a server request without a physical network path.  Local
     // files remain available regardless of NetInfo state.
-    if (source === "server" && !networkConnected) {
+    savingRef.current = false;
+    setSaving(false);
+    setDirty(false);
+    setReadError(null);
+    setSaveError(null);
+    setInitialContent("");
+    contentRef.current = "";
+    savedContentRef.current = "";
+    setSessionKey((key) => key + 1);
+
+    if (source === "server" && !networkConnectedRef.current) {
       setLoading(false);
-      setReadError("オフラインのためファイルを読み込めません。");
+      setReadError(OFFLINE_READ_ERROR);
       return () => {
         cancelled = true;
       };
     }
 
-    savingRef.current = false;
-    setSaving(false);
     setLoading(true);
-    setReadError(null);
-    setSaveError(null);
-    setInitialContent("");
-    contentRef.current = "";
-    setSessionKey((key) => key + 1);
 
     void filesApi
       .readText(source, path)
@@ -147,6 +149,7 @@ export default function FilesTextEditorScreen() {
         if (cancelled || !mountedRef.current) return;
         setInitialContent(text);
         contentRef.current = text;
+        savedContentRef.current = text;
       })
       .catch((error) => {
         if (cancelled || !mountedRef.current) return;
@@ -163,9 +166,17 @@ export default function FilesTextEditorScreen() {
     return () => {
       cancelled = true;
     };
-  }, [identity?.source, identity?.path, networkConnected, reloadNonce]);
+  }, [identity?.source, identity?.path, reloadNonce]);
 
-  const handleSave = useCallback(async () => {
+  // Reconnect can retry an editor that never loaded. Do not remount a loaded
+  // editor or discard its dirty text on cellular network state changes.
+  useEffect(() => {
+    if (networkConnected && readError === OFFLINE_READ_ERROR) {
+      setReloadNonce((n) => n + 1);
+    }
+  }, [networkConnected, readError]);
+
+  const handleSave = useCallback(async (onSaved: () => void = leaveEditor) => {
     if (
       !identity ||
       loading ||
@@ -178,7 +189,7 @@ export default function FilesTextEditorScreen() {
 
     const saveGeneration = saveGenerationRef.current;
     const { source, path } = identity;
-    const content = contentRef.current;
+    let content = contentRef.current;
 
     savingRef.current = true;
     setSaving(true);
@@ -186,6 +197,21 @@ export default function FilesTextEditorScreen() {
     let saveSucceeded = false;
     try {
       await filesApi.saveText(source, path, content);
+      // A final native input event can arrive after the back/save press.
+      // Never close the local editor with newer, unpersisted text.
+      while (
+        source === "local" &&
+        mountedRef.current &&
+        saveGenerationRef.current === saveGeneration &&
+        contentRef.current !== content
+      ) {
+        content = contentRef.current;
+        await filesApi.saveText(source, path, content);
+      }
+      if (mountedRef.current && saveGenerationRef.current === saveGeneration) {
+        savedContentRef.current = content;
+        setDirty(contentRef.current !== content);
+      }
       saveSucceeded = true;
     } catch (error) {
       if (
@@ -214,9 +240,38 @@ export default function FilesTextEditorScreen() {
       mountedRef.current &&
       saveGenerationRef.current === saveGeneration
     ) {
-      handleBack();
+      onSaved();
     }
-  }, [canUseServerSave, handleBack, identity, loading, readError]);
+  }, [canUseServerSave, leaveEditor, identity, loading, readError]);
+
+  const handleBack = useCallback(() => {
+    if (navigationRequestedRef.current) return;
+    if (identity?.source === "local") {
+      if (savingRef.current) return;
+      if (contentRef.current !== savedContentRef.current) {
+        void handleSave();
+        return;
+      }
+    }
+    leaveEditor();
+  }, [handleSave, identity?.source, leaveEditor]);
+
+  // Arm before the first keystroke: Android's system Back or a native-stack
+  // gesture can bypass the header and arrive in the same batch as input.
+  usePreventRemove(identity?.source === "local" && !loading && !readError, ({ data }) => {
+    if (savingRef.current || nativeReplayRef.current) return;
+    const replay = () => {
+      nativeReplayRef.current = true;
+      navigationRequestedRef.current = true;
+      saveGenerationRef.current += 1;
+      navigation.dispatch(data.action);
+    };
+    if (contentRef.current !== savedContentRef.current) {
+      void handleSave(replay);
+    } else {
+      replay();
+    }
+  });
 
   const handleRetryRead = useCallback(() => {
     if (!identity) return;
@@ -263,7 +318,7 @@ export default function FilesTextEditorScreen() {
           {identity ? (
             <Button
               mode="outlined"
-              textColor="#cdd6f4"
+              textColor={workspacePalette.text}
               onPress={handleRetryRead}
               style={styles.retryButton}
             >
@@ -274,7 +329,20 @@ export default function FilesTextEditorScreen() {
       ) : (
         <View style={styles.editorArea}>
           {saveError ? (
-            <Text style={styles.saveErrorText}>{saveError}</Text>
+            <Text accessibilityRole="alert" style={styles.saveErrorText}>{saveError}</Text>
+          ) : null}
+          {(dirty || saving) ? (
+            <Text style={styles.saveStatusText} accessibilityLiveRegion="polite">
+              {saving
+                ? identity?.source === "local"
+                  ? "端末に保存・確認中…"
+                  : "サーバーに保存・確認中…"
+                : identity?.source === "local"
+                  ? "未保存の変更があります。戻ると端末に保存します。"
+                  : !networkConnected
+                    ? "未保存（オフライン）。接続後に保存してください。"
+                    : "未保存の変更があります"}
+            </Text>
           ) : null}
           <ThemedTextInput
             key={`editor-${sessionKey}`}
@@ -284,13 +352,14 @@ export default function FilesTextEditorScreen() {
             cursorColor="#ffffff"
             onChangeText={(text) => {
               contentRef.current = text;
+              setDirty(text !== savedContentRef.current);
             }}
             editable={!saving}
             style={styles.editorInput}
             contentStyle={styles.editorInputContent}
             underlineColor="transparent"
             activeUnderlineColor="transparent"
-            textColor="#cdd6f4"
+            textColor={workspacePalette.text}
             autoCorrect={false}
             autoCapitalize="none"
             textAlignVertical={Platform.OS === "android" ? "top" : undefined}
@@ -304,7 +373,7 @@ export default function FilesTextEditorScreen() {
 const styles = StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: "#11111b",
+    backgroundColor: workspacePalette.background,
   },
   centered: {
     flex: 1,
@@ -329,8 +398,9 @@ const styles = StyleSheet.create({
     marginBottom: 8,
     lineHeight: 20,
   },
+  saveStatusText: { color: workspacePalette.text, fontSize: 13, marginBottom: 8 },
   retryButton: {
-    borderColor: "#45475a",
+    borderColor: workspacePalette.border,
   },
   headerButtonContent: {
     minHeight: 44,
@@ -338,7 +408,7 @@ const styles = StyleSheet.create({
   },
   editorInput: {
     flex: 1,
-    backgroundColor: "#1e1e2e",
+    backgroundColor: workspacePalette.surface,
     fontSize: 16,
     lineHeight: 24,
   },

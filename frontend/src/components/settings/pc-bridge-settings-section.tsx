@@ -6,13 +6,12 @@ import Image from "next/image";
 import { Monitor } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { AppSelect } from "@/components/ui/app-select";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { HelpPopover } from "@/components/ui/help-popover";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { withBasePath } from "@/lib/base-path";
 import { buildPcBridgeServerUrl } from "@/lib/websocket-url";
-import { SettingsDisclosure } from "./settings-disclosure";
+import { SettingsInlineNotice, describeSettingsSaveError } from "./settings-connection";
+import { SettingsDisclosure, SettingsSwitch, SettingsSwitchRow } from "./settings-disclosure";
 
 type SettingsPayload = { settings?: { pc_bridge?: { remote_enabled?: unknown } } };
 type Device = { id: string; name: string; online: boolean; edge_connected: boolean; capabilities: string[] };
@@ -57,7 +56,7 @@ export function PcBridgeSettingsSection({ isAdmin = true }: { isAdmin?: boolean 
       });
       await mutate(enabled, { revalidate: false });
     } catch (error) {
-      setSaveError(error instanceof Error ? error.message : "設定を保存できませんでした");
+      setSaveError(describeSettingsSaveError(error, "設定を保存できませんでした。"));
     } finally {
       setSaving(false);
     }
@@ -65,49 +64,39 @@ export function PcBridgeSettingsSection({ isAdmin = true }: { isAdmin?: boolean 
 
   return (
     <>
-      <Card size="sm" className="rounded-xl border-border bg-card py-0" data-settings-surface="pc-bridge-remote">
-        <CardHeader className="border-b border-border/70 px-3 py-3">
-          <div className="flex items-start justify-between gap-3">
-            <div className="min-w-0 space-y-1">
-              <CardTitle className="flex items-center gap-2 text-sm">
-                <Monitor className="size-4" />
-                他の PC の制御
-                <HelpPopover label="他の PC の制御">
-                  <p>有効にすると、Bridge exeを起動した別のPCを登録して操作先にできます。</p>
-                  <p>無効にすると、接続中のBridgeを切断します。登録情報は保持されます。</p>
-                </HelpPopover>
-              </CardTitle>
-              <p className="text-xs leading-5 text-muted-foreground">
-                別のPC上のBridgeを操作先として使う設定です。既定ではオフです。
-              </p>
-            </div>
-            <label className="inline-flex shrink-0 cursor-pointer items-center" aria-label="他の PC の制御">
-              <input
-                type="checkbox"
-                role="switch"
-                aria-label="他の PC の制御"
-                className="peer sr-only"
-                checked={remoteEnabled === true}
-                disabled={saving || remoteEnabled === undefined || !isAdmin || Boolean(loadError)}
-                onChange={(event) => void updateRemoteEnabled(event.currentTarget.checked)}
-              />
-              <span aria-hidden="true" className="relative h-5 w-9 rounded-full border border-input bg-muted transition-colors after:absolute after:left-0.5 after:top-0.5 after:size-3.5 after:rounded-full after:bg-background after:shadow after:transition-transform peer-checked:border-primary peer-checked:bg-primary peer-checked:after:translate-x-4 peer-focus-visible:ring-2 peer-focus-visible:ring-ring peer-disabled:cursor-not-allowed peer-disabled:opacity-50" />
-            </label>
-          </div>
-        </CardHeader>
-        {(remoteEnabled !== true || loadError || saveError) && (
-          <CardContent className="space-y-2 px-3 py-3">
-            {loadError ? <p role="alert" className="text-sm text-destructive">「他の PC の制御」の設定を取得できませんでした。</p> : null}
-            {saveError ? <p role="alert" className="break-words text-sm text-destructive">{saveError}</p> : null}
-            {remoteEnabled === undefined && !loadError ? <p role="status" className="text-sm text-muted-foreground">設定を読み込み中です。</p> : null}
-            {remoteEnabled === false && !loadError ? (
-              <p role="status" className="text-sm text-muted-foreground">
-                PC接続はオフです。別のPCを登録するには、この設定をオンにしてください。
-              </p>
-            ) : null}
-          </CardContent>
+      <SettingsSwitchRow
+        title="他の PC の制御"
+        icon={<Monitor className="size-4" />}
+        help={(
+          <>
+            <p>別のPC上のBridgeを操作先として使う設定です。既定ではオフです。</p>
+            <p>有効にすると、Bridge exeを起動した別のPCを登録して操作先にできます。</p>
+            <p>無効にすると、接続中のBridgeを切断します。登録情報は保持されます。</p>
+          </>
         )}
-      </Card>
+        control={(
+          <SettingsSwitch
+            label="他の PC の制御"
+            checked={remoteEnabled === true}
+            disabled={saving || remoteEnabled === undefined || !isAdmin || Boolean(loadError)}
+            onCheckedChange={(checked) => void updateRemoteEnabled(checked)}
+          />
+        )}
+      >
+        {loadError || saveError ? (
+          <div className="space-y-1">
+            {loadError ? (
+              <SettingsInlineNotice
+                tone="error"
+                action={{ label: "再読み込み", onClick: () => void mutate() }}
+              >
+                「他の PC の制御」の設定を取得できませんでした。
+              </SettingsInlineNotice>
+            ) : null}
+            {saveError ? <SettingsInlineNotice tone="error">{saveError}</SettingsInlineNotice> : null}
+          </div>
+        ) : null}
+      </SettingsSwitchRow>
       {remoteEnabled === true ? <PcBridgeConnectionSettings /> : null}
     </>
   );
@@ -137,7 +126,7 @@ function PcBridgeConnectionSettings() {
 
   async function run(work: () => Promise<void>) {
     setBusy(true); setMessage("");
-    try { await work(); } catch (error) { setMessage(error instanceof Error ? error.message : "操作に失敗しました"); }
+    try { await work(); } catch (error) { setMessage(describeSettingsSaveError(error, "操作に失敗しました")); }
     finally { setBusy(false); }
   }
   function saveConfig() {

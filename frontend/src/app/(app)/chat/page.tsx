@@ -8,6 +8,7 @@ import {
   useMemo,
   useRef,
   useReducer,
+  useSyncExternalStore,
 } from "react";
 import { useSearchParams, useRouter } from "next/navigation";
 import { chatApi } from "@/lib/chat-api";
@@ -19,15 +20,15 @@ import { PendingLlmHandoffError } from "@/lib/chat-session-route-handoff";
 import {
   safeLocalStorageGetItem,
   safeLocalStorageSetItem,
-  safeSessionStorage,
 } from "@/lib/safe-storage";
 import { useContextRailVisibility } from "@/hooks/use-context-rail-visibility";
+import { useChatDisplayMode } from "@/hooks/use-chat-display-mode";
+import { usePendingChatAgent } from "@/hooks/use-pending-chat-agent";
 import {
   hasPersistedChatComposerDraft,
   NEW_CHAT_COMPOSER_DRAFT_KEY,
 } from "@/lib/chat-composer-draft-store";
 import type {
-  ChatToolResultMetadata,
   ConversationMessage,
   ConversationSession,
 } from "@/lib/chat-api";
@@ -42,14 +43,21 @@ import {
 } from "@/components/chat/chat-composer";
 import type { ChatAppContextSelection } from "@/components/chat/app-context-picker";
 import { ConversationSearchDialog } from "@/components/chat/conversation-search-dialog";
-import { ChatAgentSelector } from "@/components/chat/chat-agent-selector";
-import { ConversationDelegationMap } from "@/components/chat/conversation-delegation-map";
+import { ChatMessagesLoadingBoundary } from "@/components/chat/chat-messages-loading-boundary";
+import { JobList, WorkSessionPanel } from "@/components/jobs/job-views";
+import { hasOriginJobDelivery, jobWorkSessionOf } from "@/lib/job-work-session";
+import { jobQuestionReplyPayload, type JobQuestionReplyTarget } from "@/lib/job-question-reply";
+import { useClosedJobQuestionKeys } from "@/hooks/use-closed-job-question-keys";
 import { useProject } from "@/contexts/project-context";
 import {
   useChatSessions,
 } from "@/contexts/chat-session-context";
 import { useOptionalRuntimeContext } from "@/contexts/runtime-context";
 import { GroupChatDialog } from "@/components/chat/group-chat-dialog";
+import { GroupInviteDialog } from "@/components/chat/group-invite-dialog";
+import { useGroupChatParticipants } from "@/hooks/use-group-chat-participants";
+import { groupChatHeaderLabel, isJoinedParticipant } from "@/lib/group-chat-label";
+import { ConversationNotificationMuteToggle } from "@/components/chat/conversation-notification-mute-toggle";
 import { SteeringPanel } from "@/components/chat/steering-panel";
 import { TaskDetailModal } from "@/components/tasks/task-detail-modal";
 import { useSidebar } from "@/components/ui/sidebar";
@@ -64,10 +72,7 @@ import { useResponseModelOptions } from "@/hooks/use-response-model-options";
 import { useChatAttachedFiles } from "@/hooks/use-chat-attached-files";
 import { useContextSnapshot } from "@/hooks/use-context-snapshot";
 import { useActiveChatSession } from "@/hooks/use-active-chat-session";
-import {
-  chatTimelineReducer,
-  initialChatTimelineState,
-} from "@/lib/chat-state";
+import { activeRun, createTimelineStore } from "@/lib/chat-timeline";
 import {
   chatGenerationReducer,
   initialChatGenerationState,
@@ -75,6 +80,7 @@ import {
   selectGenerationActivityMessage,
   selectGenerationAgentRunId,
   selectGenerationEpochKey,
+  selectGenerationHistoryStatus,
   selectGenerationIsBusy,
   selectGenerationIsStreaming,
   selectGenerationShowsActivity,
@@ -92,6 +98,9 @@ import { useConversationSearch } from "@/hooks/use-conversation-search";
 import { useRelatedTasksPanel } from "@/hooks/use-related-tasks-panel";
 import { ChatSidebar } from "@/components/layout/sidebar/chat-sidebar";
 import { ChatContextRail } from "@/components/chat/chat-context-rail";
+import { AoiDotsChatModeSwitch } from "@/components/aoidots/aoidots-chat-mode-switch";
+import { ChatRelatedPopover } from "@/components/chat/chat-related-popover";
+import { useOptionalAoiDots } from "@/components/aoidots/aoidots-context";
 import { ChatWaveBackground } from "@/components/chat/chat-wave-background";
 import { useChatBackgroundPreference } from "@/lib/chat-background-preference";
 import { useTheme } from "@/contexts/theme-context";
@@ -132,18 +141,17 @@ import {
 
 const PROJECT_CONTEXT_KEY = "aoitalk-chat-project-context";
 const DEEP_RESEARCH_KEY = "aoitalk-chat-deep-research";
-const PENDING_AGENT_KEY = "aoitalk-chat-pending-agent";
 const TEMPORARY_FILE_DRAFT_SESSION_KEY = "__new_chat__";
 
 function ChatPageInner() {
   const { isMobile } = useSidebar();
+  const aoidotsWorkspace = useOptionalAoiDots()?.workspaceActive ?? false;
   const { resolvedTheme } = useTheme();
   const chatBackgroundPreference = useChatBackgroundPreference();
   const chatViewportRef = useRef<HTMLDivElement>(null);
   const searchParams = useSearchParams();
   const router = useRouter();
   const currentUserId = useCurrentUserId();
-  const [delegationMapOpen, setDelegationMapOpen] = useState(false);
   const {
     visible: contextRailVisible,
     hydrated: contextRailVisibilityHydrated,
@@ -153,9 +161,13 @@ function ChatPageInner() {
     NEW_CHAT_COMPOSER_DRAFT_KEY,
     currentUserId,
   );
-  const [memoryMode, setMemoryMode] = useState(searchParams.get("view") === "memory");
+  const { memoryMode, selectMode: selectChatDisplayMode } = useChatDisplayMode({
+    userId: currentUserId,
+    searchParams,
+  });
   const [memoryRailOpen, setMemoryRailOpen] = useState(false);
-  useEffect(() => { if (!memoryMode) setMemoryRailOpen(false); }, [memoryMode]);
+  // 通常表示へ戻ったら一時的な記憶レール開閉を閉じた状態へ戻す。
+  if (!memoryMode && memoryRailOpen) setMemoryRailOpen(false);
   const contextRailToggleOpen = contextRailVisible;
   const handleContextRailToggle = useCallback(() => {
     toggleContextRailVisibility();
@@ -164,17 +176,8 @@ function ChatPageInner() {
     ? { open: memoryRailOpen, onOpenChange: setMemoryRailOpen } : undefined,
   [memoryMode, memoryRailOpen, isMobile]);
   const memoryView = searchParams.get("memory_view") === "process" ? "process" : "graph";
-  const memoryPreferenceKey = currentUserId ? `aoitalk.chat.display.${currentUserId}` : null;
-  useEffect(() => {
-    if (!memoryPreferenceKey) return;
-    const routeView = searchParams.get("view");
-    const selected = routeView === "memory" || (routeView !== "normal" && safeLocalStorageGetItem(memoryPreferenceKey) === "memory");
-    setMemoryMode(selected);
-    if (routeView === "memory" || routeView === "normal") safeLocalStorageSetItem(memoryPreferenceKey, routeView);
-  }, [memoryPreferenceKey, searchParams]);
   const changeChatDisplay = (mode: "normal" | "memory", view?: "graph" | "process") => {
-    setMemoryMode(mode === "memory");
-    if (memoryPreferenceKey) safeLocalStorageSetItem(memoryPreferenceKey, mode);
+    selectChatDisplayMode(mode);
     const query = new URLSearchParams(searchParams.toString());
     query.set("view", mode);
     if (view) query.set("memory_view", view);
@@ -192,9 +195,9 @@ function ChatPageInner() {
     addSession,
     markSessionRead,
     upsertSession,
-    updateSession,
     updateSessionTitle: updateSidebarTitle,
     bumpSession,
+    reflectGenerationHistoryStatus,
     sessions,
     requestedSessionId,
     clearRequestedSession,
@@ -237,7 +240,10 @@ function ChatPageInner() {
   });
   // Keep the server and first client render identical.  The per-tab pending
   // intent is hydrated after mount; an explicit URL Agent always wins.
-  const [pendingAgentId, setPendingAgentId] = useState<string | null>(agentQueryId);
+  const { pendingAgentId, setPendingAgentId } = usePendingChatAgent({
+    activeSessionId,
+    agentQueryId,
+  });
   const {
     llmMode,
     llmModeOptions,
@@ -249,21 +255,6 @@ function ChatPageInner() {
     setLlmModeLabels,
     handleLlmModeChange,
   } = useChatLlmMode();
-
-  useEffect(() => {
-    if (activeSessionId) {
-      // Existing-session navigation (including an AoiDots worker detail)
-      // must not discard the Agent selected on the originating blank Chat.
-      // Creation is the only authoritative consumer and clears it through
-      // onSessionAgentConsumed after the server binding is confirmed.
-      return;
-    }
-    const nextAgentId =
-      agentQueryId || safeSessionStorage.getItem(PENDING_AGENT_KEY)?.trim() || null;
-    setPendingAgentId((current) =>
-      current === nextAgentId ? current : nextAgentId,
-    );
-  }, [activeSessionId, agentQueryId]);
 
   useEffect(() => {
     safeLocalStorageSetItem(
@@ -279,24 +270,38 @@ function ChatPageInner() {
     );
   }, [deepResearchEnabled]);
 
-  // A selector on the blank Chat route is session-scoped input for the next
-  // server-created session. Keep it across a reload in this tab only, but
-  // clear it as soon as that exact binding is persisted by canonical create.
-  useEffect(() => {
-    if (pendingAgentId) {
-      safeSessionStorage.setItem(PENDING_AGENT_KEY, pendingAgentId);
-    } else {
-      safeSessionStorage.removeItem(PENDING_AGENT_KEY);
-    }
-  }, [pendingAgentId]);
-
   // ─── 状態 ───
-  const [chatTimeline, dispatchChatTimeline] = useReducer(
-    chatTimelineReducer,
-    initialChatTimelineState,
-  );
-  const messages = chatTimeline.messages;
-  const messagesRef = useRef<ConversationMessage[]>(messages);
+  const [pendingSocketSessionId, setPendingSocketSessionId] = useState<string | null>(null);
+  const [pendingTimelineSessionId, setPendingTimelineSessionId] = useState<string | null>(null);
+  const setPendingSessionId = useCallback((sessionId: string | null, options?: { connect?: boolean }) => {
+    setPendingTimelineSessionId(sessionId);
+    // A client-generated id is not a server session until createSession
+    // returns; connecting with it is rejected (403) and retried.
+    setPendingSocketSessionId(options?.connect === false ? null : sessionId);
+  }, []);
+  useEffect(() => {
+    if (!activeSessionId) return;
+    let cancelled = false;
+    queueMicrotask(() => {
+      if (!cancelled) setPendingSessionId(null);
+    });
+    return () => { cancelled = true; };
+  }, [activeSessionId, setPendingSessionId]);
+  const [timelineStore] = useState(createTimelineStore);
+  useEffect(() => {
+    if (activeSessionId) timelineStore.dispatch({ type: "switchSession", sessionId: activeSessionId });
+  }, [activeSessionId, timelineStore]);
+  const chatTimeline = useSyncExternalStore(timelineStore.subscribe, timelineStore.getState, timelineStore.getState);
+  const messages = useMemo(() => chatTimeline.rows
+    .filter((row) => row.message.session_id === (activeSessionId ?? pendingTimelineSessionId))
+    .map((row) => ({
+      ...row.message,
+      timelineKey: row.key,
+      metadata: row.sendStatus ? {
+        ...row.message.metadata,
+        delivery_state: row.sendStatus === "sending" ? "pending" : row.sendStatus === "rejected" ? "failed" : row.sendStatus,
+      } : row.message.metadata,
+    })), [chatTimeline.rows, activeSessionId, pendingTimelineSessionId]);
   const [generationState, dispatchGeneration] = useReducer(
     chatGenerationReducer,
     initialChatGenerationState,
@@ -316,10 +321,6 @@ function ChatPageInner() {
       shared: runtime != null,
     });
   useEffect(() => {
-    messagesRef.current = messages;
-  }, [messages]);
-
-  useEffect(() => {
     generationStateRef.current = generationState;
   }, [generationState]);
 
@@ -338,6 +339,7 @@ function ChatPageInner() {
 
   // グループチャット
   const [groupDialogOpen, setGroupDialogOpen] = useState(false);
+  const [inviteSessionId, setInviteSessionId] = useState<string | null>(null);
   const [activeSessionSnapshot, setActiveSessionSnapshot] = useState<{
     ownerKey: string | null | undefined;
     session: ConversationSession;
@@ -368,35 +370,62 @@ function ChatPageInner() {
     },
     [activeSessionId, activeSessionSnapshot, currentUserId, sessions],
   );
+  // A delegated Job's own conversation: interventions go through its Job panel.
+  const workSession = useMemo(() => jobWorkSessionOf(currentSession), [currentSession]);
+  // 「この質問に回答」の返信モード。会話ごとに持ち、別の会話では無効にする。
+  // 返信指定のない発言は、質問の直後でも通常の相談として扱われる。
+  const [jobQuestionReplyState, setJobQuestionReplyState] = useState<
+    { sessionId: string; target: JobQuestionReplyTarget } | null
+  >(null);
+  const jobQuestionReply =
+    jobQuestionReplyState && jobQuestionReplyState.sessionId === activeSessionId && !workSession
+      ? jobQuestionReplyState.target
+      : null;
+  const handleReplyToJobQuestion = useCallback(
+    (target: JobQuestionReplyTarget) => {
+      if (!activeSessionId) return;
+      setJobQuestionReplyState({ sessionId: activeSessionId, target });
+      if (typeof document !== "undefined") {
+        const input = document.querySelector<HTMLElement>('[data-chat-composer="true"] textarea');
+        input?.focus();
+      }
+    },
+    [activeSessionId],
+  );
+  // The snapshot follows the session list while the active session is listed,
+  // and is dropped as soon as there is no user/session to own it. Both are
+  // derived from props, so they are adjusted during render instead of an effect.
+  const listedActiveSession =
+    currentUserId && activeSessionId
+      ? sessions.find(
+          (session) =>
+            session.id === activeSessionId &&
+            session.user_id === currentUserId,
+        )
+      : undefined;
+  if (!currentUserId || !activeSessionId) {
+    if (activeSessionSnapshot !== null) setActiveSessionSnapshot(null);
+  } else if (
+    listedActiveSession &&
+    (activeSessionSnapshot?.ownerKey !== currentUserId ||
+      activeSessionSnapshot.session !== listedActiveSession)
+  ) {
+    setActiveSessionSnapshot({
+      ownerKey: currentUserId,
+      session: listedActiveSession,
+    });
+  }
   useEffect(() => {
     if (!currentUserId || !activeSessionId) {
       activeSessionHydrationRef.current = {
         sessionId: null,
         requestId: activeSessionHydrationRef.current.requestId + 1,
       };
-      setActiveSessionSnapshot(null);
       return;
     }
 
-    const listed = currentUserId
-      ? sessions.find(
-          (session) =>
-            session.id === activeSessionId &&
-            session.user_id === currentUserId,
-        )
-      : null;
-    if (listed) {
+    if (listedActiveSession) {
       activeSessionHydrationRef.current.sessionId = activeSessionId;
-      setActiveSessionSnapshot((previous) => {
-        if (
-          previous?.ownerKey === currentUserId &&
-          previous.session.id === listed.id &&
-          previous.session === listed
-        ) {
-          return previous;
-        }
-        return { ownerKey: currentUserId, session: listed };
-      });
       return;
     }
     if (
@@ -406,7 +435,12 @@ function ChatPageInner() {
     if (activeSessionHydrationRef.current.sessionId === activeSessionId) return;
 
     const requestId = activeSessionHydrationRef.current.requestId + 1;
-    activeSessionHydrationRef.current = { sessionId: activeSessionId, requestId };
+    // Do not mark the session as hydrated before the resume settles: in
+    // StrictMode (and when the session list refreshes) the effect cleanup
+    // cancels the in-flight request, and marking it early would make the
+    // sessionId guard above block the retry forever, leaving the snapshot
+    // null for members whose session is not listed under their own user_id.
+    activeSessionHydrationRef.current = { sessionId: null, requestId };
     const requestedSessionId = activeSessionId;
     const requestedOwnerKey = currentUserId;
     let cancelled = false;
@@ -421,6 +455,7 @@ function ChatPageInner() {
         ) {
           return;
         }
+        activeSessionHydrationRef.current.sessionId = requestedSessionId;
         setActiveSessionSnapshot({ ownerKey: requestedOwnerKey, session });
         upsertSession(session);
       })
@@ -431,24 +466,58 @@ function ChatPageInner() {
           currentUserId === requestedOwnerKey &&
           activeSessionHydrationRef.current.requestId === requestId
         ) {
+          activeSessionHydrationRef.current.sessionId = requestedSessionId;
           setActiveSessionSnapshot(null);
         }
       });
     return () => {
       cancelled = true;
     };
-  }, [activeSessionId, activeSessionIdRef, activeSessionSnapshot, currentUserId, sessions, upsertSession]);
+  }, [activeSessionId, activeSessionIdRef, activeSessionSnapshot, currentUserId, listedActiveSession, upsertSession]);
   const [appContext, setAppContext] = useState<ChatAppContextSelection | null>(
     null,
   );
   const [appContextSessionId, setAppContextSessionId] = useState<string | null>(
     null,
   );
-  const [appQueryContextStatus, setAppQueryContextStatus] = useState<
-    "idle" | "loading" | "ready" | "error"
-  >(() => (appQueryId ? "loading" : "idle"));
-  const [appQueryContextError, setAppQueryContextError] = useState<string | null>(null);
   const [appQueryContextAttempt, setAppQueryContextAttempt] = useState(0);
+  // The URL App context is loaded for a blank Chat only. Every distinct request
+  // (URL App/Project/Target, retry) has its own key; the load status is derived
+  // from the result recorded for the current key, so a result that belongs to a
+  // previous request can never be read as the current one.
+  const appQueryRequestKey =
+    appQueryId && !activeSessionId
+      ? [
+          appQueryId,
+          appQueryProjectId ?? "",
+          appQueryTargetId ?? "",
+          appQueryContextAttempt,
+        ].join("\u0000")
+      : null;
+  const [appQuerySyncedKey, setAppQuerySyncedKey] = useState(appQueryRequestKey);
+  const [appQueryResult, setAppQueryResult] = useState<{
+    key: string;
+    status: "ready" | "error";
+    error: string | null;
+  } | null>(null);
+  if (appQuerySyncedKey !== appQueryRequestKey) {
+    // A new (or no) request starts: forget the previous result and, when a
+    // request starts, drop the App selection that belonged to the old one.
+    setAppQuerySyncedKey(appQueryRequestKey);
+    setAppQueryResult(null);
+    if (appQueryRequestKey) {
+      setAppContext(null);
+      setAppContextSessionId(null);
+    }
+  }
+  const appQueryContextStatus: "idle" | "loading" | "ready" | "error" =
+    !appQueryRequestKey
+      ? "idle"
+      : appQueryResult?.key === appQueryRequestKey
+        ? appQueryResult.status
+        : "loading";
+  const appQueryContextError =
+    appQueryContextStatus === "error" ? appQueryResult?.error ?? null : null;
   // A global App chat must not inherit the currently selected Project by
   // accident.  The Project scope is only the one explicitly present in the
   // session or URL; otherwise this is an App-only conversation.
@@ -459,18 +528,8 @@ function ChatPageInner() {
       : selectedProjectId ?? undefined;
 
   useEffect(() => {
-    if (!appQueryId || activeSessionId) {
-      if (!appQueryId) {
-        setAppQueryContextStatus("idle");
-        setAppQueryContextError(null);
-      }
-      return;
-    }
+    if (!appQueryRequestKey || !appQueryId) return;
     let cancelled = false;
-    setAppQueryContextStatus("loading");
-    setAppQueryContextError(null);
-    setAppContext(null);
-    setAppContextSessionId(null);
     void (async () => {
       try {
         const [context, targets] = await Promise.all([
@@ -483,8 +542,11 @@ function ChatPageInner() {
           targets.targets.find((item) => item.target_key === context.target_key) ||
           targets.targets[0];
         if (!target) {
-          setAppQueryContextStatus("error");
-          setAppQueryContextError("App Targetを取得できませんでした");
+          setAppQueryResult({
+            key: appQueryRequestKey,
+            status: "error",
+            error: "App Targetを取得できませんでした",
+          });
           return;
         }
         setAppContext({
@@ -495,19 +557,18 @@ function ChatPageInner() {
           targetDisplayName: target.display_name,
         });
         setAppContextSessionId(null);
-        setAppQueryContextStatus("ready");
+        setAppQueryResult({ key: appQueryRequestKey, status: "ready", error: null });
       } catch (error) {
         if (!cancelled) {
           const message = error instanceof Error ? error.message : "App contextを読み込めませんでした";
-          setAppQueryContextStatus("error");
-          setAppQueryContextError(message);
+          setAppQueryResult({ key: appQueryRequestKey, status: "error", error: message });
         }
       }
     })();
     return () => {
       cancelled = true;
     };
-  }, [activeSessionId, appQueryContextAttempt, appQueryId, appQueryProjectId, appQueryTargetId]);
+  }, [appQueryRequestKey, appQueryId, appQueryProjectId, appQueryTargetId]);
 
   useEffect(() => {
     if (!activeSessionId || currentSession?.id !== activeSessionId) {
@@ -616,6 +677,14 @@ function ChatPageInner() {
       : null;
 
   const isGroupChat = currentSession?.is_group_chat ?? false;
+  // 会話一覧・再開APIは参加者を返さないため、グループの参加者は別に読む。
+  const {
+    participants: fetchedGroupParticipants,
+    refresh: refreshGroupParticipants,
+  } = useGroupChatParticipants(isGroupChat ? currentSession?.id ?? null : null);
+  const groupParticipants = fetchedGroupParticipants.length
+    ? fetchedGroupParticipants
+    : currentSession?.participants ?? [];
 
   // ステアリングパネル
   const [steeringVisible, setSteeringVisible] = useState(false);
@@ -643,16 +712,12 @@ function ChatPageInner() {
     ? allProjects.find((project) => project.id === displayedProjectId)
     : undefined;
   const displayedProjectName = displayedProject?.name;
-  // Existing sessions own their canonical project scope, including explicit
-  // null. Only a blank/new Chat may inherit the global project selection for
-  // Agent catalog discovery.
-  const agentCatalogProjectId = activeSessionId
-    ? currentSession?.id === activeSessionId
-      ? currentSession.project_id ?? null
-      : null
-    : effectiveProjectId ?? null;
+  const sessionAgentImplicit = Boolean(
+    currentSession?.agent_id &&
+    currentSession.context?.implicit_default_chat_agent_id === currentSession.agent_id,
+  );
   const composerAgentId = activeSessionId
-    ? currentSession?.agent_id ?? null
+    ? sessionAgentImplicit ? null : currentSession?.agent_id ?? null
     : pendingAgentId;
   const pendingNewSessionAgentId = activeSessionId ? null : pendingAgentId;
   const projectAssociationLabel = currentSession
@@ -678,12 +743,9 @@ function ChatPageInner() {
     if (inFlightRequest) return inFlightRequest;
 
     const request = (async () => {
-      const generationReadyMain = getGenerationReadyNewChatMainRoute();
-      if (!hasExplicitSessionRoute(generationReadyMain)) {
-        throw new PendingLlmHandoffError(
-          "Provider / Model の authoritative route を確定できないため、音声セッションを開始しませんでした。",
-        );
-      }
+      // A model picked for the new chat; none is おまかせ (created without a route).
+      const pickedMain = getGenerationReadyNewChatMainRoute();
+      const generationReadyMain = hasExplicitSessionRoute(pickedMain) ? pickedMain : null;
       const characterName = await chatApi.getCurrentCharacterName();
       const appContext = effectiveAppContext
         ? {
@@ -723,11 +785,13 @@ function ChatPageInner() {
       ) {
         setPendingAgentId(null);
       }
-      const applied = await applyPendingNewChatLlmSettingsToSession(
-        sessionId,
-        currentUserId,
-        generationReadyMain,
-      );
+      const applied = generationReadyMain
+        ? await applyPendingNewChatLlmSettingsToSession(
+            sessionId,
+            currentUserId,
+            generationReadyMain,
+          )
+        : true;
       if (!applied) {
         throw new PendingLlmHandoffError(
           "表示中の Provider / Model をセッションへ確定できませんでした。",
@@ -757,6 +821,7 @@ function ChatPageInner() {
     router,
     activeSessionIdRef,
     pendingNewSessionAgentId,
+    setPendingAgentId,
   ]);
 
   // WebSocket
@@ -766,9 +831,15 @@ function ChatPageInner() {
   );
   const {
     isConnected,
+    resumeReady,
+    lastEventAt,
+    resyncRevision,
+    completeResync,
+    requestResync,
     lastMessage,
+    pendingMessages,
+    acknowledgeMessages,
     connectionGeneration,
-    streamBuffer,
     sendMessage,
     sendPermissionResponse,
     sendExternalModelPromptResponse,
@@ -776,9 +847,11 @@ function ChatPageInner() {
     stopGeneration,
     sendSteering,
   } = useWebSocket(
-    activeSessionId,
+    activeSessionId ?? pendingSocketSessionId,
     activeAgentRunIdForSocket,
     currentSession?.agent_id ?? null,
+    undefined,
+    true,
   );
   const isStreaming = selectGenerationIsStreaming(generationState, activeSessionId);
   const activeTool = selectGenerationActiveTool(generationState, activeSessionId);
@@ -823,46 +896,32 @@ function ChatPageInner() {
   })();
   const relatedAgentRunId = displayAgentRunId ?? latestAssistantAgentRunId;
   const chatBusy = selectGenerationIsBusy(generationState, activeSessionId);
-  const generationInputBlocked =
-    chatBusy ||
-    Boolean(
-      activeSessionId &&
-        generationState.lifecycle.sessionId !== activeSessionId,
-    ) ||
-    generationState.lifecycle.phase === "hydrating" ||
-    generationState.lifecycle.phase === "unknown";
+  // F-C is正: AI busy は入力の真のblockではない。composer が
+  // busySubmitBehavior（共有=即時送信／個人=queue）で処理するため、
+  // disabled から chatBusy を外す。hydrating/unknown も現セッションの
+  // AI状態だけを示す一時的phaseで、human投稿の停止条件にしない。
+  // 人間投稿はoutboxへ即時耐久化して送信する。真のblockはsession不一致
+  // （別会話のAI状態）だけで、認証/参加権限/保存失敗は別経路
+  // （appQueryContextPending等）で扱う。
+  const generationInputBlocked = Boolean(
+    activeSessionId &&
+      generationState.lifecycle.sessionId !== activeSessionId,
+  );
 
-  // サイドバーの進行中アイコンをauthoritative lifecycleから即時反映する。
-  // 会話履歴の定期取得は15秒間隔なので、それを待つと開始・終了の反応が遅れる。
+  // サイドバーの進行中アイコン（サーバー投影の history_status）を、本文の
+  // 「生成中」と同じ authoritative lifecycle から即時反映する。会話履歴の定期
+  // 取得は15秒間隔なので、それを待つと開始・終了の反応が遅れる。
+  // 値が変わったときだけ反映し、終端後にサーバーが返す新しい投影は上書きしない。
+  // lifecycle が何も示さない会話（null）へ切り替わったときも伝え、前の会話の
+  // 「生成中」扱いを解除する。
+  const generationHistoryStatus = selectGenerationHistoryStatus(
+    generationState,
+    activeSessionId,
+  );
   useEffect(() => {
     if (!activeSessionId) return;
-    updateSession(activeSessionId, (session) => {
-      if (chatBusy) {
-        if (
-          session.development_status === "working" &&
-          session.message_count > 0
-        ) {
-          return session;
-        }
-        return {
-          ...session,
-          development_status: "working",
-          // 初回送信直後は message_count が 0 のままなので進行中判定に届かない。
-          message_count: Math.max(session.message_count ?? 0, 1),
-        };
-      }
-      if (
-        !["completed", "cancelled", "failed"].includes(
-          generationState.lifecycle.phase,
-        ) ||
-        generationState.lastTerminal?.sessionId !== activeSessionId ||
-        session.development_status !== "working"
-      ) {
-        return session;
-      }
-      return { ...session, development_status: "waiting_for_user" };
-    });
-  }, [activeSessionId, chatBusy, generationState, updateSession]);
+    reflectGenerationHistoryStatus(activeSessionId, generationHistoryStatus);
+  }, [activeSessionId, generationHistoryStatus, reflectGenerationHistoryStatus]);
 
   const {
     attachedFiles,
@@ -872,6 +931,10 @@ function ChatPageInner() {
     handleChatFileDrop,
   } = useChatAttachedFiles({ temporaryFileSessionKey, chatBusy });
 
+  // 作業セッション・Job パネルなど別の画面で回答済みの質問は、返信先にしない。
+  const originJobSessionId = !workSession && currentSession?.id === activeSessionId &&
+    hasOriginJobDelivery(messages, activeSessionId) ? activeSessionId : null;
+  const closedJobQuestionKeys = useClosedJobQuestionKeys(originJobSessionId, lastMessage);
   // タスク作成・更新やAgent Run完了はチャット右レールへ即時反映する。
   useEffect(() => {
     const type = lastMessage?.type ?? "";
@@ -903,35 +966,19 @@ function ChatPageInner() {
   const [planApprovalFeedbackDraft, setPlanApprovalFeedbackDraft] = useState("");
 
   // ストリーミング内容を反映するための状態
-  const [streamingContent, setStreamingContent] = useState("");
-  const [liveToolResults, setLiveToolResults] = useState<
-    ChatToolResultMetadata[]
-  >([]);
-  const liveToolResultsRef = useRef<ChatToolResultMetadata[]>([]);
+  const streamingRun = activeRun(chatTimeline, activeSessionId);
+  const streamingContent = streamingRun?.content ?? "";
+  const liveToolResults = streamingRun?.toolResults ?? [];
   const [, setSteeringInstructions] = useState<
     SubmittedSteeringInstruction[]
   >([]);
-  const streamingIntervalRef = useRef<ReturnType<typeof setInterval> | null>(
-    null,
-  );
   const responsePollGenerationRef = useRef(0);
-  const clearStreamingInterval = useCallback(() => {
-    if (streamingIntervalRef.current) {
-      clearInterval(streamingIntervalRef.current);
-      streamingIntervalRef.current = null;
-    }
-  }, []);
   useChatSessionTransientCleanup({
     activeSessionId,
     responsePollGenerationRef,
-    clearStreamingInterval,
-    streamBuffer,
-    liveToolResultsRef,
     processedEventIdsRef,
     processedLegacyMessageRef,
     pendingMessageRef,
-    setStreamingContent,
-    setLiveToolResults,
     setSteeringInstructions,
     setToolPermissionRequest,
     setExternalModelPromptRequest,
@@ -1012,20 +1059,26 @@ function ChatPageInner() {
     deepResearchEnabled,
     sessionLoadAttempt,
     messages,
-    messagesRef,
+    timelineStore,
     currentSession,
     isSending,
     isConnected,
+    resumeReady,
+    lastEventAt,
+    resyncRevision,
+    completeResync,
+    requestResync,
+    onPendingSessionId: setPendingSessionId,
+    onPendingSessionDisconnected: () => setPendingSocketSessionId(null),
     isStreaming,
     displayIsWaitingResponse,
-    responsePollGenerationRef,
     pendingMessageRef,
     addSession,
     upsertSession,
     bumpSession,
     updateSidebarTitle,
     sendMessage,
-    dispatchChatTimeline,
+    stopGeneration,
     dispatchGeneration,
     markWaitingResponse,
     setSteeringInstructions,
@@ -1034,6 +1087,7 @@ function ChatPageInner() {
     newSessionAgentId: pendingNewSessionAgentId,
     onSessionAgentConsumed: () => setPendingAgentId(null),
   });
+
 
   const handleSendMessageFromComposer = useCallback(
     (...args: Parameters<typeof handleSendMessage>) => {
@@ -1045,9 +1099,18 @@ function ChatPageInner() {
         }
         return false;
       }
+      const reply = jobQuestionReplyPayload(jobQuestionReply);
+      if (reply) {
+        // The reference is frozen into this send (and its outbox record), so
+        // leaving reply mode now cannot change what a retry answers.
+        const replyArgs = [...args] as Parameters<typeof handleSendMessage>;
+        replyArgs[7] = { ...(replyArgs[7] ?? {}), jobQuestionReply: reply };
+        setJobQuestionReplyState(null);
+        return handleSendMessage(...replyArgs);
+      }
       return handleSendMessage(...args);
     },
-    [appQueryContextError, appQueryContextPending, appQueryContextStatus, handleSendMessage],
+    [appQueryContextError, appQueryContextPending, appQueryContextStatus, handleSendMessage, jobQuestionReply],
   );
 
   const {
@@ -1063,9 +1126,6 @@ function ChatPageInner() {
     externalModelPromptRequest,
     externalModelPromptDraft,
     responsePollGenerationRef,
-    streamBuffer,
-    liveToolResultsRef,
-    streamingIntervalRef,
     sendPermissionResponse,
     sendExternalModelPromptResponse,
     stopGeneration,
@@ -1074,10 +1134,8 @@ function ChatPageInner() {
     generationStateRef,
     dispatchGeneration,
     refreshPersistedMessages,
-    dispatchChatTimeline,
+    timelineStore,
     setSteeringInstructions,
-    setStreamingContent,
-    setLiveToolResults,
     setToolPermissionRequest,
     setExternalModelPromptRequest,
     setExternalModelPromptDraft,
@@ -1090,17 +1148,16 @@ function ChatPageInner() {
 
   useChatWebSocketEvents({
     lastMessage,
+    pendingMessages,
+    acknowledgeMessages,
     onMemorySelectionEvent: memorySelection.onEvent,
-    activeSessionId,
+    activeSessionId: activeSessionId ?? pendingSocketSessionId,
     connectionGeneration,
-    streamBuffer,
     currentSession,
     processedEventIdsRef,
     processedLegacyMessageRef,
-    liveToolResultsRef,
-    streamingIntervalRef,
     responsePollGenerationRef,
-    dispatchChatTimeline,
+    timelineStore,
     refreshPersistedMessages,
     bumpSessionForAssistant,
     maybeGenerateLoadedSessionTitle,
@@ -1118,8 +1175,6 @@ function ChatPageInner() {
     setPlanApprovalRequest,
     setPlanApprovalFeedbackDraft,
     setSteeringInstructions,
-    setStreamingContent,
-    setLiveToolResults,
     generationState,
     dispatchGeneration,
     play,
@@ -1227,9 +1282,8 @@ function ChatPageInner() {
   useEffect(() => {
     return () => {
       responsePollGenerationRef.current += 1;
-      clearStreamingInterval();
     };
-  }, [clearStreamingInterval]);
+  }, []);
 
   const handleForkMessage = useCallback(
     async (message: ConversationMessage) => {
@@ -1280,6 +1334,7 @@ function ChatPageInner() {
   const chatContextRail = useMemo(
     () => (
       <ChatContextRail
+        active={contextRailVisible}
         sessionId={activeSessionId}
         agentRunId={relatedAgentRunId}
         generationKey={activeGenerationKey}
@@ -1287,7 +1342,6 @@ function ChatPageInner() {
         activityMessage={activityMessage}
         generationLive={isStreaming || chatBusy}
         onTaskClick={setSelectedRelatedTaskId}
-        onTasksChange={handleRelatedTasksChange}
         messages={messages}
         currentSession={currentSession}
         projectName={displayedProjectName}
@@ -1298,12 +1352,12 @@ function ChatPageInner() {
       />
     ),
     [
+      contextRailVisible,
       activeGenerationKey,
       activeSessionId,
       activityMessage,
       chatBusy,
       generationStartedAt,
-      handleRelatedTasksChange,
       isStreaming,
       messages,
       currentSession,
@@ -1327,13 +1381,8 @@ function ChatPageInner() {
   });
 
   const chatMessageContent = (
-    isLoadingMessages ? (
-          <div className="flex flex-1 items-center justify-center bg-background">
-            <div className="rounded-md border border-border-subtle bg-surface-container-low px-5 py-4 text-sm text-text-secondary">
-              メッセージを読み込み中...
-            </div>
-          </div>
-        ) : sessionLoadError ? (
+    <ChatMessagesLoadingBoundary sessionId={activeSessionId ?? pendingTimelineSessionId} messages={messages} loading={isLoadingMessages}>
+        {sessionLoadError ? (
           <div className="flex flex-1 items-center justify-center bg-background px-4">
             <div className="flex max-w-md flex-col items-center gap-3 rounded-md border border-border-subtle bg-surface-container-low px-6 py-5 text-center">
               <AlertCircle className="size-8 text-destructive" />
@@ -1355,6 +1404,7 @@ function ChatPageInner() {
         ) : (
           <MessageList
             messages={messages}
+            currentUserId={currentUserId}
             emptyMessage={
               activeSessionId
                 ? "この会話にはまだメッセージがありません。"
@@ -1373,6 +1423,9 @@ function ChatPageInner() {
             onTaskClick={setSelectedRelatedTaskId}
             onEditMessage={handleEditMessage}
             onForkMessage={handleForkMessage}
+            onReplyToJobQuestion={workSession ? undefined : handleReplyToJobQuestion}
+            activeJobQuestionReplyMessageId={jobQuestionReply?.message_id ?? null}
+            closedJobQuestionKeys={closedJobQuestionKeys}
             onRerunMessage={handleRerunMessage}
             onRetryMessage={handleRetryMessage}
             onRetryMessagePersistence={retryDeepResearchAssistantPersistence}
@@ -1386,7 +1439,8 @@ function ChatPageInner() {
             responseModelOptions={responseModelOptions}
             responseModelOptionsLoading={responseModelOptionsLoading}
           />
-        )
+        )}
+    </ChatMessagesLoadingBoundary>
   );
 
   return (
@@ -1409,6 +1463,7 @@ function ChatPageInner() {
           className="flex min-h-12 shrink-0 items-center gap-2 border-b border-border-subtle bg-background px-4 py-2 min-[768px]:flex-wrap min-[768px]:gap-1 min-[768px]:px-2 min-[900px]:gap-2 min-[900px]:px-4"
           data-chat-toolbar="true"
         >
+          <AoiDotsChatModeSwitch />
           <DropdownMenu>
             <DropdownMenuTrigger
               className="inline-flex size-7 items-center justify-center rounded text-text-secondary transition-colors hover:bg-surface-slate hover:text-primary focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-primary"
@@ -1422,29 +1477,22 @@ function ChatPageInner() {
                 <Users className="size-4" />
                 グループチャットを作成
               </DropdownMenuItem>
+              {isGroupChat && activeSessionId && (
+                <DropdownMenuItem onClick={() => setInviteSessionId(activeSessionId)}>
+                  <Users className="size-4" />
+                  ユーザーを招待
+                </DropdownMenuItem>
+              )}
             </DropdownMenuContent>
           </DropdownMenu>
-          <div
-            className="min-w-0 min-[768px]:min-w-[12rem] min-[768px]:max-w-full min-[768px]:shrink-0 min-[768px]:overflow-hidden"
-            data-testid="chat-agent-toolbar-slot"
-          >
-            <ChatAgentSelector
-              sessionId={activeSessionId}
-              sessionAgentId={currentSession?.agent_id ?? null}
-              pendingAgentId={pendingNewSessionAgentId}
-              projectId={agentCatalogProjectId}
-              disabled={appQueryContextPending}
-              busy={chatBusy || isStreaming}
-              isGroupChat={isGroupChat}
-              onPendingAgentChange={setPendingAgentId}
-              onSessionUpdated={upsertSession}
-            />
-          </div>
-          <Button type="button" variant="ghost" size="sm" aria-expanded={delegationMapOpen} onClick={() => setDelegationMapOpen((value) => !value)}>委任の流れ</Button>
+          {isGroupChat && activeSessionId ? (
+            <ConversationNotificationMuteToggle sessionId={activeSessionId} />
+          ) : null}
           <div className="ml-auto flex gap-1" role="group" aria-label="チャットの表示">
             <Button variant={memoryMode ? "ghost" : "secondary"} size="sm" aria-pressed={!memoryMode} onClick={() => changeChatDisplay("normal")}>通常</Button>
             <Button variant={memoryMode ? "secondary" : "ghost"} size="sm" aria-pressed={memoryMode} onClick={() => changeChatDisplay("memory", "graph")}>記憶可視化</Button>
           </div>
+          <ChatRelatedPopover sessionId={activeSessionId} session={currentSession} projectName={displayedProjectName} messages={messages} agentRunId={relatedAgentRunId} live={chatBusy || isStreaming} active={!aoidotsWorkspace} onTaskClick={setSelectedRelatedTaskId} onTasksChange={handleRelatedTasksChange} />
           {isMobile ? (
             <Button
               type="button"
@@ -1504,13 +1552,9 @@ function ChatPageInner() {
           )}
           {isGroupChat && (
             <span className="ml-auto truncate text-[11px] text-text-secondary">
-              グループチャット (
-              {currentSession?.participants
-                ?.map((p) => p.display_name || p.participant_id)
-                .join(", ") ||
-                currentSession?.group_character_names?.join(", ") ||
-                ""}
-              )
+              {currentSession
+                ? groupChatHeaderLabel(currentSession, groupParticipants)
+                : "グループチャット"}
             </span>
           )}
         </div>
@@ -1560,13 +1604,39 @@ function ChatPageInner() {
             )}
           </div>
         )}
+        {/* Job パネルは会話列の中（履歴の下・composer の上）に置く。横並びの
+            chat-viewport-root の兄弟にすると会話列が幅 0 に押しつぶされる。 */}
+        {currentSession?.id === activeSessionId && activeSessionId && (workSession
+          ? <div className="max-h-[40vh] shrink-0 overflow-y-auto border-t border-border-subtle px-4 py-2" data-testid="chat-job-panel"><WorkSessionPanel jobId={workSession.jobId} event={lastMessage} /></div>
+          : originJobSessionId ? <div className="max-h-[min(16rem,30vh)] shrink-0 overflow-y-auto px-4" data-testid="chat-job-panel"><JobList originRef={originJobSessionId} event={lastMessage} source="origin" /></div> : null)}
+        {workSession ? (
+          <p className="px-4 pb-3 text-xs text-muted-foreground" data-testid="work-session-composer-notice">
+            この作業セッションへの回答・修正指示・停止・再開は、下の作業パネルから行います（相談元のチャットにも反映されます）。
+          </p>
+        ) : (
         <div className={memoryMode ? "memory-host-composer" : undefined}>
+        {jobQuestionReply && (
+          <div
+            className="mx-4 mb-1 flex min-w-0 items-center gap-2 rounded border border-primary/40 bg-primary/5 px-3 py-1.5 text-xs"
+            data-testid="job-question-reply-banner"
+            role="status"
+          >
+            <span className="shrink-0 font-medium text-primary">質問に回答</span>
+            <span className="min-w-0 flex-1 truncate text-muted-foreground">
+              {jobQuestionReply.preview || "委任した作業からの質問"}
+            </span>
+            <Button type="button" variant="ghost" size="sm" onClick={() => setJobQuestionReplyState(null)}>
+              解除
+            </Button>
+          </div>
+        )}
         <ChatComposer
           onSend={handleSendMessageFromComposer}
           onSteer={handleSteerGeneration}
           onStop={handleStopGeneration}
           disabled={generationInputBlocked || appQueryContextPending}
           busy={chatBusy}
+          busySubmitBehavior={isGroupChat ? "send" : "queue"}
           generationTerminalKey={generationTerminalKey}
           attachedFiles={attachedFiles}
           onAttachedFilesChange={setAttachedFiles}
@@ -1585,18 +1655,16 @@ function ChatPageInner() {
           projectScopeReady={initialLoadComplete ?? true}
           sessionId={activeSessionId}
           agentId={composerAgentId}
-          contextSnapshot={contextSnapshot}
-          contextSnapshotStatus={contextSnapshotStatus}
           appContext={effectiveAppContext}
           onAppContextChange={handleAppContextChange}
           ensureLiveVoiceConversationSession={ensureLiveVoiceConversationSession}
           voiceAssistantMessage={latestVoiceAssistantMessage}
         />
         </div>
+        )}
         </div>
       </div>
 
-      <ConversationDelegationMap sessionId={currentSession?.id === activeSessionId ? activeSessionId : null} ownerId={currentUserId} serverIdentity={typeof window === "undefined" ? "" : window.location.origin + window.location.pathname} open={delegationMapOpen} onClose={() => setDelegationMapOpen(false)} />
 
       {isMobile && (
         <Sheet
@@ -1624,7 +1692,6 @@ function ChatPageInner() {
                   activityMessage={activityMessage}
                   generationLive={isStreaming || chatBusy}
                   onTaskClick={setSelectedRelatedTaskId}
-                  onTasksChange={handleRelatedTasksChange}
                   onClose={() => setMobileRailOpen(false)}
                   messages={messages}
                   currentSession={currentSession}
@@ -1703,6 +1770,26 @@ function ChatPageInner() {
         onCreateGroup={handleCreateGroupChat}
         projectId={effectiveProjectId}
       />
+      {inviteSessionId && currentSession?.id === inviteSessionId && (
+        <GroupInviteDialog
+          key={inviteSessionId}
+          sessionId={inviteSessionId}
+          projectId={currentSession.project_id ?? null}
+          participantIds={groupParticipants
+            .filter((participant) => participant.participant_type === "user" && isJoinedParticipant(participant))
+            .map((participant) => participant.participant_id)}
+          onClose={() => setInviteSessionId(null)}
+          onInvited={() => {
+            refreshGroupParticipants();
+            void chatApi.resumeSession(inviteSessionId, false).then(({ session }) => {
+              upsertSession(session);
+              if (activeSessionIdRef.current === inviteSessionId) {
+                setActiveSessionSnapshot({ ownerKey: currentUserId, session });
+              }
+            }).catch(() => {});
+          }}
+        />
+      )}
       <ConversationSearchDialog
         open={conversationSearchOpen}
         onOpenChange={setConversationSearchOpen}

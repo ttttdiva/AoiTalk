@@ -45,7 +45,8 @@ import { cn } from "@/lib/utils";
 import { formatTimerClock } from "@/lib/task-time";
 import { TaskDatePicker } from "@/components/tasks/task-date-picker";
 import { formatTaskDateLabel } from "@/lib/task-date-label";
-import { AssigneeSelector } from "@/components/tasks/task-detail/assignee-selector";
+import { TaskAssigneeSelector } from "@/components/tasks/task-detail/task-assignee-selector";
+import { readTaskAgentAssignees } from "@/lib/task-agent-assignees";
 
 import { PropertyRow } from "@/components/tasks/task-detail/property-row";
 import { TagSelector } from "@/components/tasks/task-detail/tag-selector";
@@ -206,7 +207,7 @@ export function TaskDetailPropertyGrid({
 
   return (
     <div
-      className="grid grid-cols-1 divide-y border-y md:grid-cols-2 md:gap-x-6 md:divide-y-0 md:[&>div:nth-child(even)]:border-l md:[&>div:nth-child(even)]:pl-6 md:[&>div:nth-child(n+3)]:border-t [&>div]:min-h-10 [&>div]:py-2"
+      className="grid grid-cols-1 divide-y divide-border rounded-md border border-border bg-card px-3 md:grid-cols-2 md:gap-x-3 md:divide-y-0 md:[&>div:nth-child(even)]:border-l md:[&>div:nth-child(even)]:pl-3 md:[&>div:nth-child(n+3)]:border-t [&>div]:min-h-10"
       data-task-detail-property-grid="true"
     >
       {/* Status */}
@@ -268,33 +269,20 @@ export function TaskDetailPropertyGrid({
         </div>
       </PropertyRow>
 
-      {/* Assignees */}
+      {/* Keep the collapsed property compact; both kinds are edited inside. */}
       <PropertyRow icon={<Users2 className="size-3.5" />} label="担当者">
-        {readOnly ? (
-          task.assignees && task.assignees.length > 0 ? (
-            <div className="flex flex-wrap gap-1">
-              {task.assignees.map((assignee) => (
-                <span key={assignee.id} className="text-xs">
-                  {assignee.display_name ||
-                    assignee.username ||
-                    assignee.user_id}
-                </span>
-              ))}
-            </div>
-          ) : (
-            <span className="text-xs text-muted-foreground">Empty</span>
-          )
-        ) : (
-          <AssigneeSelector
+          <TaskAssigneeSelector
             key={assigneeSelectorKey}
             projectId={task.project_id}
+            taskId={effectiveTaskId || task.id}
+            taskRevision={task.updated_at}
             assignees={task.assignees || []}
+            agentAssignees={readTaskAgentAssignees(task.metadata)}
             disabled={!effectiveTaskId}
-            onChange={(assigneeIds) =>
-              immediateUpdate({ assignee_ids: assigneeIds })
-            }
+            readOnly={readOnly}
+            onHumanChange={(assigneeIds) => immediateUpdate({ assignee_ids: assigneeIds })}
+            onAgentChange={(agents) => immediateUpdate({ metadata: { agent_assignees: agents } })}
           />
-        )}
       </PropertyRow>
 
       {/* Dates */}

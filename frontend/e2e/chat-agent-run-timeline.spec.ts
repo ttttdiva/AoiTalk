@@ -17,6 +17,7 @@ const fillerMessages = Array.from({ length: 28 }, (_, index) => ({
 }));
 
 const timelineMessages = [
+  ...fillerMessages,
   {
     id: "msg-user",
     session_id: SESSION_ID,
@@ -37,7 +38,6 @@ const timelineMessages = [
     branch_index: 0,
     is_active_branch: true,
   },
-  ...fillerMessages,
   {
     id: "msg-failed-assistant",
     session_id: SESSION_ID,
@@ -56,10 +56,15 @@ async function mockTimelineApis(
 ) {
   let liveRunFetchCount = 0;
   const messages = options.liveTransition
-    ? timelineMessages.slice(0, 1)
+    ? timelineMessages.filter((message) => message.id === "msg-user")
     : timelineMessages;
   await page.route("**/api/**", async (route) => {
     const url = new URL(route.request().url());
+
+    if (/^\/api\/python-proxy\/characters\/manage\/[^/]+\/rig$/.test(url.pathname)) {
+      await route.fulfill({ json: { builds: [], has_source: false, has_model: false, active_revision: null } });
+      return;
+    }
 
     if (url.pathname === "/api/auth/status") {
       await route.fulfill({
@@ -399,6 +404,7 @@ test("Context Railは音声を最上段に置き、実行履歴をタブで開�
     "ASR whisper / small",
   );
   await expect(rail.getByRole("tab", { name: "コンテキスト" })).toBeVisible();
+  await expect(rail.getByRole("tab")).toHaveCount(4);
   const executionTab = rail.getByRole("tab", { name: /実行/ });
   await expect(executionTab).not.toContainText("●");
   await executionTab.click();
@@ -498,26 +504,22 @@ test("timeline expansion follows only when the message list is pinned to the bot
   await expect(page.getByText("Agent finished")).toBeVisible();
   await expect(messageList).toBeVisible();
 
+  // Dispatch the scroll and expansion together, before virtualization removes
+  // the off-screen row, to exercise the unpinned-scroll transition.
   await messageList.evaluate((element) => {
     element.scrollTop = 0;
     element.dispatchEvent(new Event("scroll", { bubbles: true }));
-  });
-  const scrollTopBefore = await messageList.evaluate(
-    (element) => element.scrollTop,
-  );
-
-  await page.evaluate(() => {
     const button = Array.from(document.querySelectorAll("button")).find(
       (item) => item.textContent?.includes("実行済み"),
     );
-    button?.click();
+    if (!button) throw new Error("Timeline toggle was not mounted");
+    button.click();
   });
-  await expect(
-    page.getByText("AoiTalk 使い方", { exact: true }),
-  ).toBeAttached();
   await expect
     .poll(() => messageList.evaluate((element) => element.scrollTop))
-    .toBe(scrollTopBefore);
+    .toBe(0);
+  await messageList.evaluate((element) => { element.scrollTop = element.scrollHeight; });
+  await expect(page.getByText("AoiTalk 使い方", { exact: true })).toBeVisible();
 
   await page.reload();
   await expect(page.getByText("Agent finished")).toBeVisible();

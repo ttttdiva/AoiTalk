@@ -10,13 +10,9 @@ import {
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { 
-  Card, 
-  CardContent, 
-  CardFooter, 
-  CardHeader, 
-  CardTitle 
-} from "@/components/ui/card";
+import { CardFooter } from "@/components/ui/card";
+import { SettingsInlineNotice } from "@/components/settings/settings-connection";
+import { SettingsDisclosure, SettingsToggleField } from "@/components/settings/settings-disclosure";
 import { HelpPopover } from "@/components/ui/help-popover";
 import { Badge } from "@/components/ui/badge";
 import { 
@@ -29,8 +25,6 @@ import {
   FileJson,
   Star,
   ExternalLink,
-  ChevronDown,
-  ChevronUp
 } from "lucide-react";
 import { toast } from "sonner";
 import { 
@@ -42,7 +36,6 @@ import {
   TableRow 
 } from "@/components/ui/table";
 import { format } from "date-fns";
-import { Checkbox } from "@/components/ui/checkbox";
 import { useConfirm } from "@/hooks/use-confirm";
 
 type ComfyUIConfigResult = ComfyUIConfig & { success: boolean };
@@ -50,11 +43,13 @@ type ComfyUIConfigResult = ComfyUIConfig & { success: boolean };
 interface ComfyUIData {
   config: ComfyUIConfigResult | null;
   workflows: ComfyUIWorkflow[];
+  /** ワークフロー一覧の取得が権限不足（403）で拒否された。 */
+  workflowsForbidden: boolean;
 }
 
-const EMPTY_COMFYUI_DATA: ComfyUIData = { config: null, workflows: [] };
+const EMPTY_COMFYUI_DATA: ComfyUIData = { config: null, workflows: [], workflowsForbidden: false };
 
-export function ComfyUISection() {
+export function ComfyUISection({ isAdmin = true }: { isAdmin?: boolean } = {}) {
   const confirm = useConfirm();
   const [expanded, setExpanded] = useState(false);
   // config / workflows（サーバー状態）は SWR で管理。取得タイミングは従来どおり
@@ -67,12 +62,23 @@ export function ComfyUISection() {
       try {
         const [configRes, workflowsRes] = await Promise.all([
           comfyuiApi.getConfig(),
-          comfyuiApi.listWorkflows(),
+          isAdmin
+            ? comfyuiApi.listWorkflows().catch((error: unknown) => {
+                if ((error as { status?: number } | null)?.status === 403) return "forbidden" as const;
+                throw error;
+              })
+            : Promise.resolve("forbidden" as const),
         ]);
         const prev = comfyRef.current;
+        const forbidden = workflowsRes === "forbidden";
         return {
           config: configRes.success ? configRes : prev.config,
-          workflows: workflowsRes.success ? workflowsRes.workflows : prev.workflows,
+          workflows: forbidden
+            ? []
+            : workflowsRes.success
+              ? workflowsRes.workflows
+              : prev.workflows,
+          workflowsForbidden: forbidden,
         };
       } catch (error) {
         console.error("Failed to fetch ComfyUI data:", error);
@@ -92,6 +98,7 @@ export function ComfyUISection() {
   comfyRef.current = comfyData;
   const config = comfyData.config;
   const workflows = comfyData.workflows;
+  const workflowsForbidden = comfyData.workflowsForbidden;
   const [isAvailable, setIsAvailable] = useState<boolean | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
@@ -106,12 +113,14 @@ export function ComfyUISection() {
         setTempUrl(nextConfig.url);
       }
       if (checkStatus && nextConfig?.enabled) {
-        const statusRes = await comfyuiApi.getStatus();
-        if (statusRes.success) {
-          setIsAvailable(statusRes.is_available);
+        try {
+          const statusRes = await comfyuiApi.getStatus();
+          if (statusRes.success) {
+            setIsAvailable(statusRes.is_available);
+          }
+        } catch {
+          // 取得できなかった時は状態を出さない。
         }
-      } else {
-        setIsAvailable(false);
       }
     } finally {
       setIsLoading(false);
@@ -119,12 +128,8 @@ export function ComfyUISection() {
   }, [mutateComfy]);
 
   useEffect(() => {
-    if (expanded && !config) fetchData(false);
+    if (expanded && !config) fetchData(true);
   }, [expanded, config, fetchData]);
-
-  const handleToggleExpanded = () => {
-    setExpanded((v) => !v);
-  };
 
   const handleEnabledChange = async (enabled: boolean) => {
     try {
@@ -215,73 +220,45 @@ export function ComfyUISection() {
   };
 
   return (
-      <Card size="sm" className="rounded-md border-border dark:border-[#333335] bg-card dark:bg-[#1a1a1b] py-0" data-settings-surface="comfyui">
-      <CardHeader className="flex flex-row items-center gap-2 border-b border-border dark:border-[#333335] p-0 !px-0">
-        <div
-          className="flex min-w-0 flex-1 cursor-pointer select-none px-3 py-3 transition-colors hover:bg-muted dark:bg-[#242426]"
-          role="button"
-          tabIndex={0}
-          aria-expanded={expanded}
-          data-settings-target-activation="comfyui"
-          onClick={handleToggleExpanded}
-          onKeyDown={(event) => {
-            if (event.key === "Enter" || event.key === " ") {
-              event.preventDefault();
-              handleToggleExpanded();
-            }
-          }}
-        >
-          <div className="flex items-center justify-between gap-3">
-            <CardTitle className="flex items-center gap-2 text-sm">
-              <Settings2 className="size-4" />
-              ComfyUI 連携設定
-            </CardTitle>
-            <div className="flex shrink-0 items-center gap-2">
-              {config?.enabled === false ? (
-                <Badge variant="secondary">OFF</Badge>
-              ) : isAvailable === true ? (
-                <Badge variant="outline" className="bg-emerald-500/10 text-emerald-500 hover:bg-emerald-500/10 border-emerald-500/20 gap-1">
-                  <CheckCircle2 className="h-3 w-3" />
-                  オンライン
-                </Badge>
-              ) : isAvailable === false ? (
-                <Badge variant="destructive" className="gap-1">
-                  <XCircle className="h-3 w-3" />
-                  オフライン
-                </Badge>
-              ) : isLoading ? (
-                <Badge variant="secondary">確認中</Badge>
-              ) : (
-                <Badge variant="secondary">要確認</Badge>
-              )}
-              {expanded ? <ChevronUp className="size-4" /> : <ChevronDown className="size-4" />}
-            </div>
-          </div>
-        </div>
-        <HelpPopover label="ComfyUI 連携設定" className="mr-3">
-          ローカル画像生成連携と画像生成ワークフローを管理します。
-        </HelpPopover>
-      </CardHeader>
-      {expanded && (
-        <CardContent className="space-y-4 px-3 py-3">
+    <SettingsDisclosure
+      id="comfyui"
+      targetId="comfyui"
+      title="ComfyUI 連携設定"
+      icon={<Settings2 className="size-4" />}
+      summary={
+        config?.enabled === false ? (
+          <Badge variant="secondary">OFF</Badge>
+        ) : isAvailable === true ? (
+          <Badge variant="outline" className="bg-emerald-500/10 text-emerald-500 hover:bg-emerald-500/10 border-emerald-500/20 gap-1">
+            <CheckCircle2 className="h-3 w-3" />
+            オンライン
+          </Badge>
+        ) : isAvailable === false ? (
+          <Badge variant="destructive" className="gap-1">
+            <XCircle className="h-3 w-3" />
+            オフライン
+          </Badge>
+        ) : null
+      }
+      help="ローカル画像生成連携と画像生成ワークフローを管理します。"
+      open={expanded}
+      onOpenChange={setExpanded}
+      contentClassName="space-y-4"
+    >
           {isLoading && !config ? (
             <p className="text-sm text-muted-foreground">読み込み中...</p>
           ) : (
             <>
-          <div className="flex items-center justify-between rounded-md border p-3">
-            <div>
-              <p className="inline-flex items-center gap-1 text-sm font-medium">
-                ComfyUI連携
-                <HelpPopover label="ComfyUI連携">
-                  OFFの間は設定画面でも生成処理でもComfyUIへ接続しません。
-                </HelpPopover>
-              </p>
-            </div>
-            <Checkbox
-              checked={config?.enabled !== false}
-              onCheckedChange={(checked) => handleEnabledChange(!!checked)}
-            />
-          </div>
+          <SettingsToggleField
+            label="ComfyUI連携"
+            help="OFFの間は設定画面でも生成処理でもComfyUIへ接続しません。"
+            checked={config?.enabled !== false}
+            disabled={!isAdmin}
+            onCheckedChange={(checked) => void handleEnabledChange(checked)}
+          />
+          {!isAdmin ? (
+            <p className="text-xs text-muted-foreground">変更は管理者のみできます</p>
+          ) : null}
           <div className="grid gap-2">
             <div className="inline-flex items-center gap-1">
               <Label htmlFor="comfyui-url">ComfyUI サーバー URL</Label>
@@ -295,10 +272,12 @@ export function ComfyUISection() {
                 value={tempUrl} 
                 onChange={(e) => setTempUrl(e.target.value)}
                 placeholder="http://127.0.0.1:8188"
+                disabled={!isAdmin}
               />
-              <Button onClick={handleUpdateConfig}>保存</Button>
+              <Button onClick={handleUpdateConfig} disabled={!isAdmin}>保存</Button>
             </div>
           </div>
+          {isAdmin ? (
           <div className="rounded-md border">
           <div className="flex items-center justify-between">
             <div>
@@ -327,6 +306,11 @@ export function ComfyUISection() {
             </div>
           </div>
           <div className="p-3">
+            {workflowsForbidden ? (
+              <SettingsInlineNotice tone="neutral">
+                ワークフローの一覧は管理者だけが見られます。
+              </SettingsInlineNotice>
+            ) : (
             <Table>
               <TableHeader>
                 <TableRow>
@@ -386,6 +370,7 @@ export function ComfyUISection() {
                 )}
               </TableBody>
             </Table>
+            )}
           </div>
         <CardFooter className="flex justify-between items-center text-xs text-muted-foreground border-t bg-muted/30 p-4">
           <div className="flex items-center gap-1">
@@ -398,11 +383,12 @@ export function ComfyUISection() {
             rel="noopener noreferrer"
             className="flex items-center gap-1 hover:text-foreground transition-colors"
           >
-            ComfyUI documentation
+            ComfyUI のドキュメント
             <ExternalLink className="h-3 w-3" />
           </a>
         </CardFooter>
           </div>
+          ) : null}
           <div className="flex justify-end">
             <Button
               variant="outline"
@@ -416,8 +402,6 @@ export function ComfyUISection() {
           </div>
           </>
           )}
-        </CardContent>
-      )}
-    </Card>
+    </SettingsDisclosure>
   );
 }

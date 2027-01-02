@@ -3,6 +3,7 @@
 server.py から移設。ロジックは一切変更していない。
 """
 
+import asyncio
 import inspect
 
 from ..server_shared import *  # noqa: F401,F403
@@ -681,14 +682,62 @@ class AuthMixin:
         allow_password_reset: bool = False,
         raise_on_db_error: bool = False,
     ) -> bool:
-        """Verify a FastAPI cookie against current DB user state.
+        """Verify a signed cookie against the current DB user state."""
+        return self._signed_claims_allow_access(
+            self._signed_session_data(session_id),
+            allow_password_reset=allow_password_reset,
+            raise_on_db_error=raise_on_db_error,
+        )
 
-        New cookies carry the stable local ``users.id`` subject alongside the
-        historical username claim.  Legacy cookies remain username-based, and
-        every form checks the reset/active/session state against the current DB
-        row.
+    def _signed_read_user_id(self, request: Request) -> Optional[UUID]:
+        """Resolve a single current browser cookie in a sync read dependency.
+
+        None means the caller must run its usual guard and principal resolver.
+        This shortcut is deliberately opt-in. It neither caches an actor nor
+        changes subsequent authorization checks on the request.
         """
-        session_data = self._signed_session_data(session_id)
+        from ...security.handoff.interactive import NON_BROWSER_HEADERS
+
+        if (
+            self.auth_enabled is not True
+            or request.scope.get("type") != "http"
+            or request.method != "GET"
+            or any(name in request.headers for name in NON_BROWSER_HEADERS)
+            or self.cookie_name in (self.legacy_cookie_name, self.next_cookie_name)
+        ):
+            return None
+        header = self._get_cookie_header(request.headers)
+        if not header or ";" in header:
+            return None
+        token = self._get_cookie_from_header(header, self.cookie_name)
+        if token:
+            claims = self._signed_session_data(token)
+            if not claims or not claims.get("i") or "v" not in claims:
+                return None
+            if not self._signed_claims_allow_access(claims):
+                raise HTTPException(status_code=401, detail="Unauthorized")
+            return UUID(str(claims["i"]))
+
+        # The Web listener issues a different signed session. Its cookie
+        # name may also hold a legacy serializer value. Keep that precedence.
+        token = self._get_cookie_from_header(header, self.next_cookie_name)
+        if not token or self._signed_session_data(token) is not None:
+            return None
+        payload = self._decode_next_session_cookie(token)
+        if not payload or "session_version" not in payload:
+            return None
+        if not self._next_payload_allows_access(payload):
+            raise HTTPException(status_code=401, detail="Unauthorized")
+        return UUID(str(payload["sub"]))
+
+    def _signed_claims_allow_access(
+        self,
+        session_data: Optional[Dict[str, Any]],
+        *,
+        allow_password_reset: bool = False,
+        raise_on_db_error: bool = False,
+    ) -> bool:
+        """Check already verified claims against the current user on every call."""
         username = session_data.get("u") if session_data else None
         user_id = session_data.get("i") if session_data else None
         if not username and not user_id:
@@ -813,16 +862,22 @@ class AuthMixin:
         """Decode the Next.js JWT session cookie used by the Web UI."""
         if not token:
             return None
-        nextauth_secret = os.getenv("NEXTAUTH_SECRET")
+        nextauth_secret = os.getenv("NEXTAUTH_SECRET", "").strip()
         if not nextauth_secret:
             logger.error("NEXTAUTH_SECRET is required to verify Next.js session cookies")
             return None
         try:
-            return jwt.decode(
+            claims = jwt.decode(
                 token,
                 nextauth_secret,
                 algorithms=["HS256"],
+                options={"require": ["exp", "sub"]},
             )
+            # Purpose-bound credentials (e.g. a reset link) cannot establish
+            # a browser session, even when issued by the same authority.
+            if "purpose" in claims:
+                return None
+            return claims
         except Exception:
             return None
 
@@ -931,7 +986,11 @@ class AuthMixin:
             return True
         # Next.js内部プロキシからのリクエストを許可
         internal_key = request.headers.get("x-internal-auth")
-        if internal_key and internal_key == os.environ.get("INTERNAL_API_KEY", ""):
+        if (
+            "authorization" not in request.headers
+            and internal_key
+            and internal_key == os.environ.get("INTERNAL_API_KEY", "")
+        ):
             return bool(internal_key)  # 空文字の場合はFalse
         # Bearer token認証（モバイルアプリ / サーバー間アクセス）
         bearer_supplied, token = self._get_bearer_token_from_request(request)
@@ -1072,7 +1131,11 @@ class AuthMixin:
 
         # Next.js内部プロキシからのx-forwarded-userヘッダー（internal-auth検証済みの場合のみ信頼）
         internal_key = request.headers.get("x-internal-auth")
-        if internal_key and internal_key == os.environ.get("INTERNAL_API_KEY", ""):
+        if (
+            "authorization" not in request.headers
+            and internal_key
+            and internal_key == os.environ.get("INTERNAL_API_KEY", "")
+        ):
             forwarded_user = request.headers.get("x-forwarded-user")
             if forwarded_user:
                 return forwarded_user
@@ -1180,25 +1243,8 @@ class AuthMixin:
         Returns:
             True if user is admin, False otherwise
         """
-        username = self._get_username_from_request(request)
-        if not username:
-            return False
-
-        if not USER_REPOSITORY_AVAILABLE or self._db_manager is None:
-            return False
-
-        try:
-            session = await self._db_manager.get_session()
-            try:
-                user = await UserRepository.get_by_username(session, username)
-                if user and user.role == "admin":
-                    return True
-                return False
-            finally:
-                await session.close()
-        except Exception as e:
-            logger.error(f"Failed to check admin status: {e}")
-            return False
+        info = await self._get_user_info_from_request(request)
+        return bool(info and info.get("role") == "admin")
 
     async def _get_user_info_from_request(
         self,
@@ -1246,23 +1292,20 @@ class AuthMixin:
             next_user_id = None
             username = bearer_username
         else:
-            # Keep principal resolution in the same order as
-            # ``_verify_cookie_auth``.  A valid FastAPI cookie must not be
-            # shadowed by a different Next.js cookie sent on the same request;
-            # otherwise authentication and authorization could refer to
-            # different users.
-            username = self._get_username_from_request(
-                request,
-                allow_password_reset=allow_password_reset,
-                raise_on_db_error=raise_on_db_error,
-            )
-            next_user_id = None
-            if not username:
-                next_user_id = self._get_next_user_id_from_request(
-                    request,
+            # Both cookie resolvers can open synchronous database sessions.
+            # Revalidate on every call (including after the route guard) without
+            # serializing unrelated HTTP work behind the synchronous driver.
+            def resolve_browser():
+                options = dict(
                     allow_password_reset=allow_password_reset,
                     raise_on_db_error=raise_on_db_error,
                 )
+                name = self._get_username_from_request(request, **options)
+                if name:
+                    return name, None
+                return name, self._get_next_user_id_from_request(request, **options)
+
+            username, next_user_id = await asyncio.to_thread(resolve_browser)
         if not username and not next_user_id:
             return None
 

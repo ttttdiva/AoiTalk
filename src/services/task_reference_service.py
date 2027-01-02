@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Awaitable, Callable
 from pathlib import PurePosixPath
 from typing import Any
+from urllib.parse import quote
 from uuid import UUID
 
 from sqlalchemy import select
@@ -12,10 +14,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..memory.models import (
     AgentRun,
-    AgentRunEdge,
     ConversationParticipant,
     ConversationSession,
     TaskReference,
+    TaskRelation,
 )
 from ..memory.project_repository import ProjectRepository
 
@@ -125,14 +127,6 @@ async def resolve_agent_run_origin(
         next_run_id = run.parent_run_id
         if next_run_id is None and run.root_run_id and run.root_run_id != run.id:
             next_run_id = run.root_run_id
-        if next_run_id is None:
-            edge_result = await session.execute(
-                select(AgentRunEdge.parent_run_id)
-                .where(AgentRunEdge.child_run_id == run.id)
-                .order_by(AgentRunEdge.created_at.desc())
-                .limit(1)
-            )
-            next_run_id = edge_result.scalar_one_or_none()
         if next_run_id is None:
             break
         run = await session.get(AgentRun, next_run_id)
@@ -250,3 +244,251 @@ async def attach_agent_run_source_reference(
     session.add(reference)
     await session.flush()
     return reference
+
+
+async def _workspace_file_exists(project_id: UUID, file_path: str) -> bool:
+    from ..tools.file_explorer import get_root_dir, is_safe_workspace_path
+
+    workspace = get_root_dir()
+    root = workspace / await ProjectRepository.get_storage_path(project_id)
+    path = PurePosixPath(file_path.replace("\\", "/").strip("/"))
+    if ".." in path.parts:
+        return False
+    candidate = root.joinpath(*path.parts)
+    try:
+        return (
+            is_safe_workspace_path(workspace, root)
+            and is_safe_workspace_path(root, candidate)
+            and candidate.is_file()
+        )
+    except (OSError, ValueError):
+        return False
+
+
+async def serialize_task_reference(
+    session,
+    reference: TaskReference,
+    *,
+    user_id: UUID,
+    can_remove: bool,
+    allowed_project_ids: set[UUID] | None = None,
+    workspace_file_exists: Callable[[UUID, str], Awaitable[bool]] | None = None,
+    redact_missing: bool = False,
+) -> dict[str, Any]:
+    from ..memory.models import ConversationMessage, DocsLibrary, KnowledgeNode
+    from .docs_acl import can_read_node
+
+    data = reference.to_dict()
+    data.update(
+        {
+            "subtitle": None,
+            "can_remove": can_remove,
+            "exists": True,
+            "open": {
+                "id": reference.target_id,
+                "path": reference.target_path,
+                "url": reference.target_url,
+            },
+        }
+    )
+    def mark_missing(display_name: str | None = None) -> None:
+        data.update(
+            {
+                "display_name": display_name or "参照先が見つかりません",
+                "subtitle": "参照先が見つかりません",
+                "exists": False,
+            }
+        )
+        if redact_missing or allowed_project_ids is not None:
+            # Explicit browse responses must not carry an identifier/path
+            # for a reference that failed its in-scope ACL check.
+            data.update(
+                {
+                    "target_id": None,
+                    "target_path": None,
+                    "target_url": None,
+                    "metadata": {},
+                    "open": {"id": None, "path": None, "url": None},
+                    **({"display_name": "参照先が見つかりません"} if redact_missing else {}),
+                }
+            )
+    if allowed_project_ids is not None and reference.project_id not in allowed_project_ids:
+        mark_missing()
+        return data
+    if reference.reference_type in {"conversation_session", "conversation_message"}:
+        conversation = None
+        try:
+            conversation_id = UUID(str(reference.target_id)) if reference.target_id else None
+        except (TypeError, ValueError):
+            conversation_id = None
+        if conversation_id:
+            result = await session.execute(
+                select(ConversationSession).where(
+                    ConversationSession.id == conversation_id,
+                    ConversationSession.deleted_at.is_(None),
+                )
+            )
+            candidate = result.scalar_one_or_none()
+            if await conversation_reference_visible(
+                session,
+                candidate,
+                user_id=user_id,
+                project_id=reference.project_id,
+            ):
+                conversation = candidate
+        if conversation is None:
+            mark_missing(reference.display_name)
+        else:
+            metadata = reference.reference_metadata or {}
+            message_id = metadata.get("message_id") or metadata.get("trigger_message_id")
+            if reference.reference_type == "conversation_message" and message_id:
+                try:
+                    message_uuid = UUID(str(message_id))
+                except (TypeError, ValueError):
+                    message_uuid = None
+                message = (
+                    await session.get(ConversationMessage, message_uuid)
+                    if message_uuid
+                    else None
+                )
+                if (
+                    message is None
+                    or message.session_id != conversation.id
+                    or message.deleted_at is not None
+                ):
+                    mark_missing(reference.display_name)
+                else:
+                    data["subtitle"] = "発生元メッセージ"
+                    data["open"] = {
+                        "id": conversation.id,
+                        "path": f"/chat?s={conversation.id}&message={quote(str(message.id))}",
+                        "url": None,
+                    }
+            else:
+                data["subtitle"] = "チャットセッション"
+            data["display_name"] = conversation.title or reference.display_name or "無題の会話"
+    elif reference.reference_type == "docs_node":
+        node = None
+        try:
+            node_id = UUID(str(reference.target_id)) if reference.target_id else None
+        except (TypeError, ValueError):
+            node_id = None
+        if node_id:
+            result = await session.execute(
+                select(KnowledgeNode, DocsLibrary.owner_user_id)
+                .join(DocsLibrary, KnowledgeNode.docs_library_id == DocsLibrary.id)
+                .where(
+                    KnowledgeNode.id == node_id,
+                    KnowledgeNode.archived_at.is_(None),
+                )
+            )
+            row = result.first()
+            if row:
+                candidate, owner_id = row
+                if (
+                    (allowed_project_ids is None
+                     or getattr(candidate, "project_id", None) in allowed_project_ids)
+                    and await can_read_node(session, candidate, user_id)
+                ):
+                    node = candidate
+        if node is None:
+            mark_missing(reference.display_name)
+        else:
+            data["display_name"] = node.title or reference.display_name or "Docsノード"
+            data["subtitle"] = "Docs"
+            data["open"] = {"id": node.id, "path": f"/docs/{node.id}", "url": None}
+    elif reference.reference_type == "workspace_file":
+        if not reference.target_path:
+            mark_missing(reference.display_name)
+        else:
+            check_exists = workspace_file_exists or _workspace_file_exists
+            exists = await check_exists(reference.project_id, reference.target_path)
+            data["exists"] = exists
+            if exists:
+                data["subtitle"] = "library"
+            else:
+                mark_missing(reference.display_name)
+    elif reference.reference_type == "url":
+        data["subtitle"] = "URL"
+        data["exists"] = bool(reference.target_url)
+    return data
+
+async def serialize_task_relation(
+    session,
+    relation: TaskRelation,
+    *,
+    current_task_id: UUID,
+    user_id: UUID,
+    can_remove: bool,
+    service,
+    allowed_project_ids: set[UUID] | None = None,
+) -> dict:
+    from sqlalchemy.orm import load_only
+
+    from ..memory.models import Project, Task
+    from .task_management._shared import TaskManagementError
+
+    target_id = (
+        relation.task_b_id
+        if relation.task_a_id == current_task_id
+        else relation.task_a_id
+        if relation.task_b_id == current_task_id
+        else None
+    )
+    data = {
+        "id": f"task-relation:{relation.id}",
+        "reference_type": "task",
+        "relation_type": relation.relation_type,
+        "display_name": "参照先が見つかりません",
+        "subtitle": "参照先が見つかりません",
+        "target_id": None,
+        "target_path": None,
+        "target_url": None,
+        "metadata": {},
+        "created_by": str(relation.created_by) if relation.created_by else None,
+        "created_at": relation.created_at.isoformat() if relation.created_at else None,
+        "can_remove": can_remove,
+        "exists": False,
+        "open": {
+            "id": None,
+            "path": None,
+            "url": None,
+        },
+    }
+    if target_id is None:
+        return data
+    result = await session.execute(
+        select(Task, Project.name)
+        .options(load_only(Task.id, Task.project_id, Task.title, Task.status))
+        .join(Project, Task.project_id == Project.id)
+        .where(Task.id == target_id, Task.deleted_at.is_(None))
+    )
+    row = result.first()
+    if row is None:
+        return data
+    target_task, project_name = row
+    if allowed_project_ids is not None and target_task.project_id not in allowed_project_ids:
+        return data
+    try:
+        await service.require_project_permission(
+            session,
+            project_id=target_task.project_id,
+            user_id=user_id,
+            permission="read",
+        )
+    except TaskManagementError:
+        return data
+    data.update(
+        {
+            "display_name": target_task.title,
+            "subtitle": f"{project_name} · {target_task.status}",
+            "target_id": str(target_task.id),
+            "exists": True,
+            "open": {
+                "id": str(target_task.id),
+                "path": f"/tasks?detail={target_task.id}",
+                "url": None,
+            },
+        }
+    )
+    return data

@@ -21,6 +21,7 @@ import {
   ensureProjectWritable,
   listDocsState,
   normalizeFieldValueInput,
+  ensureFieldOptionValues,
   normalizeJsonObject,
   serializeAttachment,
   serializeEdge,
@@ -37,7 +38,7 @@ import {
   serializeView,
   serializeWorkspace,
   getDocsNodeAccess,
-  requireDocsNode,
+  getWritableDocsParent,
   syncKnowledgeNodeReferenceEdges,
   upsertKnowledgeSearchIndex,
 } from "@/lib/server/knowledge-docs-utils";
@@ -234,7 +235,7 @@ export async function POST(request: NextRequest) {
       { status: 400 },
     );
   }
-  let workspace: Awaited<ReturnType<typeof ensureDocsWorkspace>> | null = null;
+  let workspace: { id: string } | null = null;
   let projectAccess: Awaited<ReturnType<typeof ensureProjectWritable>> = null;
   let projectNode: typeof knowledgeNodes.$inferSelect | null = null;
   const requestedId = cleanOptionalString(body.id, 80);
@@ -277,7 +278,7 @@ export async function POST(request: NextRequest) {
   }
   let parent: typeof knowledgeNodes.$inferSelect | null = null;
   if (parentId) {
-    const parentAccess = await requireDocsNode(parentId, user, "write");
+    const parentAccess = await getWritableDocsParent(parentId, user);
     if (!parentAccess) {
       return NextResponse.json({ detail: "親nodeへの書き込み権限がありません" }, { status: 403 });
     }
@@ -303,7 +304,7 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ detail: "アーカイブ済みnodeの下には作成できません" }, { status: 409 });
     }
     if (String(parentRow.systemKey ?? "").trim() === "project_information_root" && !projectId) {
-      return NextResponse.json({ detail: "案件情報hub直下にはProject経由でのみ作成できます" }, { status: 409 });
+      return NextResponse.json({ detail: "プロジェクトルート直下にはProject経由でのみ作成できます" }, { status: 409 });
     }
     parent = parentRow;
     try {
@@ -550,6 +551,13 @@ export async function POST(request: NextRequest) {
               )
           : [];
       const fieldsById = new Map(fields.map((field) => [field.id, field]));
+      for (const item of requestedFieldValues) {
+        if (!item || typeof item !== "object") continue;
+        const record = item as Record<string, unknown>;
+        const fieldId = typeof record.field_id === "string" ? record.field_id : "";
+        const field = fieldsById.get(fieldId);
+        if (field) await ensureFieldOptionValues(tx, field, record.value);
+      }
       const values = requestedFieldValues.flatMap((item: unknown) => {
         if (!item || typeof item !== "object") return [];
         const record = item as Record<string, unknown>;

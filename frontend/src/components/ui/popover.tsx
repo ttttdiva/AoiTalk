@@ -22,6 +22,8 @@ function PopoverContent({
   sideOffset = 4,
   anchor,
   collisionPadding,
+  collisionAvoidance,
+  collisionBoundary,
   ...props
 }: PopoverPrimitive.Popup.Props & {
   positionerClassName?: string
@@ -34,6 +36,8 @@ function PopoverContent({
     | "sideOffset"
     | "anchor"
     | "collisionPadding"
+    | "collisionAvoidance"
+    | "collisionBoundary"
   >) {
   return (
     <PopoverPrimitive.Portal>
@@ -44,6 +48,8 @@ function PopoverContent({
         sideOffset={sideOffset}
         anchor={anchor}
         collisionPadding={collisionPadding}
+        collisionAvoidance={collisionAvoidance}
+        collisionBoundary={collisionBoundary}
         className={cn("isolate z-50", positionerClassName)}
       >
         <PopoverPrimitive.Popup

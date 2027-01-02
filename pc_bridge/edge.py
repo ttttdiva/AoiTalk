@@ -64,6 +64,12 @@ class EdgeBrowserBridge:
 
     @staticmethod
     def available() -> bool:
-        # Windows exposes named pipes through the filesystem namespace. This
-        # nonblocking probe does not launch Edge or a native host.
-        return os.name == "nt" and os.path.exists(pipe_address())
+        # Looked up in the list of pipes, which starts nothing. Asking for the pipe itself (os.path.exists)
+        # connects to it, and while the host deals with that the next question is told that there is none.
+        if os.name != "nt":
+            return False
+        folder, name = pipe_address().rsplit("\\", 1)
+        try:
+            return name in os.listdir(folder + "\\")
+        except OSError:
+            return False

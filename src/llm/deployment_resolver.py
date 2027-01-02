@@ -20,6 +20,13 @@ from dataclasses import dataclass
 from typing import Any, Dict, Iterable, Optional, Sequence, Tuple
 from urllib.parse import urlsplit, urlunsplit
 
+from .provider_extensions import (
+    PROVIDER_IDS as EXTENSION_PROVIDER_IDS,
+    PROVIDERS as EXTENSION_PROVIDERS,
+    default_model,
+    resolved_base_url as extension_base_url,
+)
+
 
 class DeploymentConfigurationError(RuntimeError):
     """The deployment environment contains an unknown or unsafe backend."""
@@ -40,7 +47,13 @@ KNOWN_PROVIDER_IDS: Tuple[str, ...] = (
     "openrouter",
     "deepseek",
     "deepinfra",
+    # edition:personal begin free-team
+    "hiapi",
+    # edition:personal end free-team
+    "opencode-go",
+    "mistral",
     "kimi",
+    "anthropic",
     "ollama",
     "sglang",
     "openai_compatible_local",
@@ -49,7 +62,9 @@ KNOWN_PROVIDER_IDS: Tuple[str, ...] = (
     "claude-cli",
     "antigravity-cli",
     "grok-cli",
-)
+    "mistral-vibe-cli",
+    "opencode-free-cli",
+) + EXTENSION_PROVIDER_IDS
 
 EXTERNAL_PROVIDER_IDS: Tuple[str, ...] = (
     "openai",
@@ -57,13 +72,21 @@ EXTERNAL_PROVIDER_IDS: Tuple[str, ...] = (
     "openrouter",
     "deepseek",
     "deepinfra",
+    # edition:personal begin free-team
+    "hiapi",
+    # edition:personal end free-team
+    "opencode-go",
+    "mistral",
     "kimi",
+    "anthropic",
     "openai_compatible_local",
     "codex-cli",
     "claude-cli",
     "antigravity-cli",
     "grok-cli",
-)
+    "mistral-vibe-cli",
+    "opencode-free-cli",
+) + EXTENSION_PROVIDER_IDS
 
 # These providers use their SDK's official API endpoint when no override is
 # configured.  OpenAI-compatible/custom endpoints remain explicit so a
@@ -75,10 +98,12 @@ _BASE_URL_OPTIONAL_PROVIDER_IDS: Tuple[str, ...] = (
     "claude-cli",
     "antigravity-cli",
     "grok-cli",
+    "mistral-vibe-cli",
+    "opencode-free-cli",
 )
 
 # Provider defaults are kept here so callers that need to construct a direct
-# request (group chat, Agent Team, deployment overlays) do not each invent a
+# request (group chat, Job Step, deployment overlays) do not each invent a
 # different fallback.  These are only used when neither the selected main
 # model nor the provider-specific setting is present.  In particular, the
 # retired OpenAI mini model must never be an implicit value.
@@ -86,15 +111,33 @@ CANONICAL_PROVIDER_MODELS: Dict[str, str] = {
     "openai": "gpt-5.6-luna",
     "openrouter": "openai/gpt-5.5",
     "gemini": "gemini-3-flash-preview",
-    "deepseek": "deepseek-v4-flash",
+    "deepseek": "deepseek-flash",
     "deepinfra": "deepseek-ai/DeepSeek-V4-Flash",
+    # edition:personal begin free-team
+    "hiapi": "deepseek-v4.1-flash",
+    # edition:personal end free-team
+    "opencode-go": "glm-5.3",
+    "mistral": "zai-glm-5-3-flash",
+    "mistral-vibe-cli": "mistral-large-4-0",
+    "opencode-free-cli": "opencode/deepseek-v4.1-flash-free",
     "kimi": "kimi-k3",
+    "anthropic": "claude-sonnet-5-6",
     "ollama": "gemma4:e4b",
+    # edition:personal begin free-team
+    **{pid: default_model(pid) for pid in EXTENSION_PROVIDER_IDS},
+    # edition:personal end free-team
 }
 
 
+def is_withdrawn(value: Any) -> bool:
+    """Models the owner took out for good. Saved settings that name one count as unset."""
+    leaf = _normalise_model(value).casefold().rsplit("/", 1)[-1].split(":", 1)[0]
+    return leaf == "fable" or any(leaf == name or leaf.startswith((name + "-", name + "."))
+                                  for name in ("gpt-6.2-sol", "gpt-6.2-astra", "claude-fable-5"))
+
+
 def is_retired_model(value: Any) -> bool:
-    """Return whether *value* is the retired OpenAI mini model.
+    """Check whether this model has been removed from active deployments.
 
     Keep the retired identifier assembled from components so runtime modules
     cannot accidentally reintroduce it as a request/default literal.  This
@@ -105,7 +148,7 @@ def is_retired_model(value: Any) -> bool:
     normalized = _normalise_model(value).casefold()
     retired = "-".join(("gpt", "4o", "mini"))
     leaf = normalized.rsplit("/", 1)[-1].split(":", 1)[0]
-    return leaf == retired or leaf.startswith(f"{retired}-")
+    return leaf == retired or leaf.startswith(f"{retired}-") or is_withdrawn(leaf)
 
 
 def _runtime_model(value: Any) -> str:
@@ -353,11 +396,24 @@ def _provider_model(config: Any, provider: str) -> str:
         "openrouter": ("openrouter.model", "openrouter_model"),
         "deepseek": ("deepseek.model", "deepseek_model"),
         "deepinfra": ("deepinfra.model", "deepinfra_model"),
+        # edition:personal begin free-team
+        "hiapi": ("hiapi.model", "hiapi_model"),
+        # edition:personal end free-team
+        "opencode-go": ("opencode-go.model",),
+        "mistral": ("mistral.model",),
         "kimi": ("kimi.model", "kimi_model"),
+        "anthropic": ("anthropic.model",),
+        # ollama_engine honours the persisted ollama.model/ollama_model at
+        # request time; the resolver must agree so detached routing classes
+        # keep the model the runtime would actually use.
+        "ollama": ("ollama.model", "ollama_model"),
         "openai_compatible_local": (
             "openai_compatible_local.model",
             "openai_compatible_local_model",
         ),
+        # edition:personal begin free-team
+        **{pid: (EXTENSION_PROVIDERS[pid].model_config,) for pid in EXTENSION_PROVIDER_IDS},
+        # edition:personal end free-team
     }.get(provider, ()):
         value = _normalise_model(_config_get(config, key, ""))
         if value:
@@ -411,7 +467,11 @@ def _provider_base_url(config: Any, provider: str) -> str:
         "openrouter": ("openrouter.base_url", "openrouter_base_url"),
         "deepseek": ("deepseek.base_url", "deepseek_base_url"),
         "deepinfra": ("deepinfra.base_url", "deepinfra_base_url"),
+        # edition:personal begin free-team
+        "hiapi": ("hiapi.base_url", "hiapi_base_url"),
+        # edition:personal end free-team
         "kimi": ("kimi.base_url", "kimi_base_url"),
+        "anthropic": ("anthropic.base_url",),
         "openai_compatible_local": (
             "openai_compatible_local.base_url",
             "openai_compatible_local_base_url",
@@ -429,8 +489,19 @@ def _provider_base_url(config: Any, provider: str) -> str:
         "openrouter": "https://openrouter.ai/api/v1",
         "deepseek": "https://api.deepseek.com/v1",
         "deepinfra": "https://api.deepinfra.com/v1/openai",
+        # edition:personal begin free-team
+        "hiapi": "https://api.hiapi.ai/v1",
+        # edition:personal end free-team
+        "opencode-go": "https://opencode.ai/inference/go/openai/v1",
+        "mistral": "https://api.mistral.ai/v1",
         "kimi": "https://api.moonshot.ai/v1",
+        # Claude API through Anthropic's OpenAI-compatible endpoint.
+        "anthropic": "https://api.anthropic.com/v1",
     }
+    # edition:personal begin free-team
+    if provider in EXTENSION_PROVIDER_IDS:
+        return extension_base_url(config, provider)
+    # edition:personal end free-team
     return defaults.get(provider, "")
 
 
@@ -488,13 +559,7 @@ def _deployment_model(config: Any, backend: str, provider: str) -> str:
         or _runtime_model(_config_get(config, "external.model", ""))
         or _runtime_model(_config_get(config, "llm_external_model", ""))
         or canonical_model_for_provider(config, provider)
-        or {
-            "openai": "gpt-5.6-luna",
-            "gemini": "gemini-3-flash-preview",
-            "deepseek": "deepseek-v4-flash",
-            "deepinfra": "deepseek-ai/DeepSeek-V4-Flash",
-            "kimi": "kimi-k3",
-        }.get(provider, "local-model")
+        or "local-model"
     )
 
 

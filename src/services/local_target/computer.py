@@ -123,6 +123,10 @@ class LocalComputerBridge:
         """Shut down the worker; mainly useful to orderly application teardown."""
         self._executor.shutdown(wait=True, cancel_futures=True)
 
+    async def wait_idle(self) -> None:
+        """A cancelled await may leave the last action on the COM thread."""
+        await asyncio.get_running_loop().run_in_executor(self._executor, lambda: None)
+
 
 _bridge: LocalComputerBridge | None = None
 _bridge_lock = threading.Lock()

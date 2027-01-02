@@ -67,24 +67,20 @@ async function openAgentChat(page: Page, onBind: (body: Record<string, unknown>)
     await route.fulfill({ json: { success: true, session, binding: { session_id: SESSION_ID, agent_id: AGENT_ID, agent_revision_id: "revision-1" } } });
   });
   await page.goto(`/chat?s=${SESSION_ID}`);
-  await expect(page.getByTestId("chat-agent-selector")).toBeVisible();
+  await expect(page.getByTestId("chat-agent-toolbar-slot")).toHaveCount(0);
+  await page.getByTestId("chat-model-picker-chip").click();
+  await expect(page.getByTestId("chat-model-picker-panel")).toBeVisible();
 }
 
-test("Agent selection is session-scoped, sends CAS, and survives reload", async ({ page }) => {
+test("既存Agent付き会話でもピッカーにAgent選択はなく、既存の関連付けは維持する", async ({ page }) => {
   const bindBodies: Record<string, unknown>[] = [];
-  await openAgentChat(page, async (body) => {
-    bindBodies.push(body);
-    session.agent_id = typeof body.agent_id === "string" ? body.agent_id : null;
-  });
-
-  const selector = page.getByRole("combobox", { name: "このChatのOperations Agent" });
-  await expect(selector).toContainText("調査Agent");
-  await selector.click();
-  await page.getByRole("option", { name: "Character-only（Agentなし）" }).click();
-  await expect.poll(() => bindBodies.length).toBe(1);
-  expect(bindBodies[0]).toMatchObject({ agent_id: null, expected_agent_id: AGENT_ID });
-
+  await openAgentChat(page, async (body) => { bindBodies.push(body); });
+  await expect(page.locator('[data-picker-col="agent"]')).toHaveCount(0);
+  await expect(page.getByRole("textbox", { name: "Agentを検索" })).toHaveCount(0);
   await page.reload();
-  await expect(page.getByTestId("chat-agent-selector")).toBeVisible();
-  await expect(page.getByRole("combobox", { name: "このChatのOperations Agent" })).toContainText("Character-only");
+  await page.getByTestId("chat-model-picker-chip").click();
+  await expect(page.getByTestId("chat-model-picker-panel")).toBeVisible();
+  await expect(page.locator('[data-picker-col="agent"]')).toHaveCount(0);
+  expect(bindBodies).toHaveLength(0);
+  expect(session.agent_id).toBe(AGENT_ID);
 });

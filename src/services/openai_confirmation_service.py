@@ -28,7 +28,9 @@ class ConfirmationError(Exception):
 
 
 def managed(config: Any) -> bool:
+    # edition:personal begin free-team
     from .free_team_service import config_get
+    # edition:personal end free-team
     receipt = config_get(config, "openai.complimentary_verification", {})
     return isinstance(receipt, dict) and receipt.get("schema") == SCHEMA
 
@@ -56,7 +58,9 @@ async def credential_identity(
     lock: bool = False,
     actual_identity: dict | None = None,
 ) -> dict:
+    # edition:personal begin free-team
     from .free_team_service import config_get
+    # edition:personal end free-team
     if reference not in REFERENCES:
         raise ConfirmationError("credential_reference_unsupported", 422)
     if actual_identity is not None:
@@ -95,7 +99,9 @@ def require_owner(receipt: dict, actor_id: str) -> None:
 async def binding_stop_reason(
     session, config: dict, *, actual_identity: dict | None = None
 ) -> str:
+    # edition:personal begin free-team
     from .free_team_service import config_get
+    # edition:personal end free-team
     receipt = config_get(config, "openai.complimentary_verification", {})
     if not isinstance(receipt, dict) or receipt.get("schema") != SCHEMA:
         return ""
@@ -149,7 +155,9 @@ async def authoritative_config(
 
 
 async def context(session, actor_id: str) -> dict:
+    # edition:personal begin free-team
     from .free_team_service import config_get, complimentary_stop_reason
+    # edition:personal end free-team
     _, _, current = await config_row(session)
     receipt = config_get(current, "openai.complimentary_verification", {})
     if not isinstance(receipt, dict):
@@ -181,7 +189,9 @@ async def context(session, actor_id: str) -> dict:
 
 
 async def save(session, actor_id: str, payload: dict) -> dict:
+    # edition:personal begin free-team
     from .free_team_service import config_get
+    # edition:personal end free-team
     row, stored, current = await config_row(session, lock=True)
     previous = config_get(current, "openai.complimentary_verification", {})
     if not isinstance(previous, dict):
@@ -233,7 +243,9 @@ async def revoke(session, actor_id: str, expected_record_id: str | None) -> dict
 
 def invalidate_config_patch(before: dict, after: dict) -> bool:
     """Invalidate on a binding change under the existing global config lock."""
+    # edition:personal begin free-team
     from .free_team_service import config_get
+    # edition:personal end free-team
     paths = ("openai_api_key", "openai.base_url", "openai_base_url", "openai.billing_scope_id",
              "openai.usage_tier", "openai.data_sharing_incentive_enabled")
     if any(config_get(before, key) != config_get(after, key) for key in paths):

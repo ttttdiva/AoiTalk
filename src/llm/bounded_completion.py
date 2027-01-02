@@ -36,6 +36,19 @@ def _new_async_openai_transport(client: Any, **kwargs: Any) -> AsyncOpenAI:
         None,
     )
     http_client = factory() if callable(factory) else None
+    if http_client is None:
+        # The output-usage guard copies the SDK client via with_options().
+        # This retains its HTTP client but not attributes on the SDK wrapper.
+        # Never run a callback discovered on an arbitrary nested transport.
+        import httpx
+
+        owner = getattr(client, "_client", None)
+        if type(owner) is httpx.Client:
+            endpoint = getattr(owner, "_aoitalk_local_inference_base", None)
+            if isinstance(endpoint, httpx.URL):
+                if owner.trust_env or owner.follow_redirects or endpoint != kwargs.get("base_url"):
+                    raise RuntimeError("Local inference endpoint changed")
+                http_client = httpx.AsyncClient(trust_env=False, follow_redirects=False)
     if http_client is not None:
         kwargs["http_client"] = http_client
     try:
@@ -107,7 +120,7 @@ def execute_interruptible_completion(
         api_key=client.api_key,
         organization=client.organization,
         project=client.project,
-        timeout=remaining,
+        timeout=remaining if remaining is not None else budget.transport_timeout,
         max_retries=0,
     )
     try:
@@ -189,7 +202,7 @@ class InterruptibleStream:
                 api_key=client.api_key,
                 organization=client.organization,
                 project=client.project,
-                timeout=remaining,
+                timeout=remaining if remaining is not None else budget.transport_timeout,
                 max_retries=0,
             )
             budget.checkpoint()

@@ -205,14 +205,6 @@ function packageFileError(file: File | null): Error | null {
   return null;
 }
 
-function errorStatus(error: unknown): number | null {
-  if (typeof error !== "object" || error === null || !("status" in error)) {
-    return null;
-  }
-  const value = Number((error as { status?: unknown }).status);
-  return Number.isFinite(value) ? value : null;
-}
-
 function AccountStatus({ account }: { account: PlatformAccount }) {
   return (
     <span className="rounded-full border border-border bg-muted/50 px-2 py-0.5 text-[11px] text-muted-foreground">
@@ -282,8 +274,8 @@ function AuditHistory({
           key={event.id}
           className="flex flex-wrap items-center justify-between gap-2 rounded border border-border/60 px-2 py-1.5 text-[11px]"
         >
-          <span className="font-medium">{event.event_type}</span>
-          <span className="text-muted-foreground">
+          <span className="min-w-0 break-all font-medium">{event.event_type}</span>
+          <span className="min-w-0 break-words text-muted-foreground">
             {auditStatus(event) ? statusLabel(auditStatus(event)) : "—"}
             {auditRevision(event) != null ? ` · rev ${auditRevision(event)}` : ""}
             {` · ${formatDate(event.created_at)}`}
@@ -341,14 +333,6 @@ export function PlatformAccountPanel({
           }));
         } catch (nextError) {
           if (requestId !== requestIdRef.current) return;
-          if (errorStatus(nextError) === 404) {
-            // A missing credential is a valid unconfigured state.
-            setCredentials((current) => ({
-              ...current,
-              [account.id]: { credential: null, loading: false },
-            }));
-            return;
-          }
           setCredentials((current) => ({
             ...current,
             [account.id]: { credential: null, loading: false, error: nextError },
@@ -792,7 +776,7 @@ export function PlatformAccountPanel({
                   <div className="flex flex-wrap items-start justify-between gap-2">
                     <div className="min-w-0">
                       <div className="flex flex-wrap items-center gap-2">
-                        <h3 className="truncate text-sm font-medium">{accountName(account)}</h3>
+                        <h3 className="max-w-full truncate text-sm font-medium" title={accountName(account)}>{accountName(account)}</h3>
                         <AccountStatus account={account} />
                         {credentialState?.loading ? (
                           <span className="text-[11px] text-muted-foreground">認証状態を確認中…</span>
@@ -800,7 +784,7 @@ export function PlatformAccountPanel({
                           <CredentialStatus credential={credential} error={credentialState?.error} />
                         )}
                       </div>
-                      <p className="mt-1 text-xs text-muted-foreground">
+                      <p className="mt-1 break-all text-xs text-muted-foreground">
                         {account.platform} · {account.account_ref}
                       </p>
                     </div>
@@ -812,7 +796,7 @@ export function PlatformAccountPanel({
                     ) : null}
                   </div>
 
-                  <div className="mt-3 grid gap-3 lg:grid-cols-[minmax(0,1fr)_auto]">
+                  <div className="mt-3 grid gap-3">
                     <CredentialCapabilities capabilities={capabilities} />
                     <div className="flex flex-wrap items-center gap-1.5">
                       <Button
@@ -1004,7 +988,7 @@ export function PlatformAccountPanel({
         </form>
 
         {error ? (
-          <div role="alert" className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+          <div role="alert" className="break-words rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
             {readableError(error)}
           </div>
         ) : null}

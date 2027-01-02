@@ -1,9 +1,9 @@
 """タスクの複雑度を評価するモジュール"""
 
 import re
-import json
 import logging
 from typing import List, Dict, Any, Optional
+from ..llm.text_records import log_dropped, read_records
 from .models import ComplexityScore
 from .prompts import COMPLEXITY_EVALUATION_PROMPT
 
@@ -237,15 +237,17 @@ class ComplexityEvaluator:
             # LLMに評価を依頼
             response = self.llm_client.generate(prompt)
             
-            # JSON形式の応答をパース
-            result = json.loads(response)
-            
-            return {
-                'multi_tool': result.get('multi_tool_score', 0),
-                'dependencies': result.get('dependency_score', 0),
-                'conditional': result.get('conditional_score', 0),
-                'data_transformation': result.get('transformation_score', 0)
-            }
+            scores = {}
+            rows = read_records(response, self.weights.keys(), job="reasoning.complexity")
+            for field, value in rows:
+                try:
+                    score = float(value.replace("．", "."))
+                except ValueError:
+                    continue
+                if 0 <= score <= 1:
+                    scores[field] = score
+            log_dropped("reasoning.complexity", len(rows) - len(scores))
+            return scores
         except Exception as e:
             logger.error(f"Failed to parse LLM evaluation: {e}")
             return {}
@@ -255,7 +257,7 @@ class ComplexityEvaluator:
         merged = {}
         for key in self.weights:
             h_score = heuristic.get(key, 0)
-            l_score = llm.get(key, 0)
+            l_score = llm.get(key, h_score)
             # ヒューリスティック60%、LLM40%の重み付け
             merged[key] = h_score * 0.6 + l_score * 0.4
         return merged

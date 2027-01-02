@@ -11,28 +11,21 @@ from __future__ import annotations
 import base64
 import binascii
 import inspect
-import hmac
 import json
 import re
 from collections.abc import Mapping
 from typing import Any, Callable, Literal
-from uuid import UUID
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, UploadFile
-from fastapi.responses import Response
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from src.api.operations import Operations, Depends, Query
+from starlette.datastructures import UploadFile
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import Response
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy.exc import IntegrityError
 
+from .. import feature_modules
 from ..services import operations_service as service
-from ..services.media_operations_package_service import build_action_package
-from ..services.operations_command_center import OperationsCommandCenterService
-from ..services.operations_execution_projection import read_execution
-from ..services.work_read_projection import WorkReadProjectionService
-from ..features import Features
-from .operations_execution_schemas import OperationsWorkExecutionResponse
-from .operations_command_center_schemas import OperationsCommandCenterResponse
-from .work_read_projection_schemas import WorkReadProjectionResponse
-from .media_operations_setup_routes import PlatformAccountDetailResponse
 
 
 # ---------------------------------------------------------------------------
@@ -52,47 +45,11 @@ class _OperationsResponseModel(BaseModel):
     model_config = ConfigDict(extra="allow", populate_by_name=True)
 
 
-class MediaActionPackageAsset(_OperationsModel):
-    ordinal: int
-    role: str
-    status: str
-    reference_type: str
-    reference_id: str | None = None
-    artifact_id: str | None = None
-    filename: str | None = None
-    archive_path: str | None = None
-    extension: str | None = None
-    mime_type: str | None = None
-    size_bytes: int | None = None
-    sha256: str | None = None
-    reason: str | None = None
-
-
-class MediaActionPackageManifest(_OperationsModel):
-    schema_version: Literal["mediaops.action-package.v1"]
-    action: dict[str, Any]
-    source: dict[str, Any]
-    payload: dict[str, Any]
-    assets: list[MediaActionPackageAsset]
-    status: Literal["verified", "partial"]
-    reasons: list[dict[str, Any]]
-    receipt: dict[str, Any]
-    limits: dict[str, int]
-
-
-class MediaActionPackagePreview(_OperationsModel):
-    manifest: MediaActionPackageManifest
-    manifest_sha256: str
-    filename: str
-
-
 class ConnectionCreateRequest(_OperationsModel):
     provider_key: str = Field(..., min_length=1, max_length=120)
     display_name: str = Field(..., min_length=1, max_length=255)
     remote_account_ref: str | None = Field(default=None, max_length=255)
-    auth_status: str = Field(default="unknown", max_length=32)
     project_id: str | None = None
-    metadata: dict[str, Any] = Field(default_factory=dict)
 
 
 class ConnectionUpdateRequest(_OperationsModel):
@@ -100,14 +57,6 @@ class ConnectionUpdateRequest(_OperationsModel):
     provider_key: str | None = Field(default=None, min_length=1, max_length=120)
     display_name: str | None = Field(default=None, min_length=1, max_length=255)
     remote_account_ref: str | None = Field(default=None, max_length=255)
-    auth_status: str | None = Field(default=None, min_length=1, max_length=32)
-    metadata: dict[str, Any] | None = None
-
-
-class ConnectionCollectionUpdateRequest(ConnectionUpdateRequest):
-    """Compatibility body for clients that PATCH the collection endpoint."""
-
-    connection_id: str
 
 
 class OpportunityCreateRequest(_OperationsModel):
@@ -120,18 +69,6 @@ class OpportunityCreateRequest(_OperationsModel):
     project_id: str | None = None
     status: str = Field(default="open", min_length=1, max_length=32)
     metadata: dict[str, Any] = Field(default_factory=dict)
-
-
-class DevelopmentRequirementsResolveRequest(_OperationsModel):
-    resolved: bool
-    note: str | None = Field(default=None, max_length=2000)
-
-
-class DevelopmentRetryRequest(_OperationsModel):
-    expected_work_item_id: UUID
-    expected_run_id: UUID
-    idempotency_key: str = Field(..., min_length=1, max_length=200)
-    note: str | None = Field(default=None, max_length=2000)
 
 
 class EvaluationCreateRequest(_OperationsModel):
@@ -200,91 +137,6 @@ class ActionCreateRequest(_OperationsModel):
     origin_work_item_id: str | None = None
 
 
-class MediaActionCreateRequest(_OperationsModel):
-    """Strict wire model for a typed MediaOps manual action proposal."""
-
-    action_type: str | None = Field(default=None, max_length=64)
-    # ``operation_key`` is the descriptive alias used by MediaOps clients;
-    # the service persists the canonical ``action_type`` value.
-    operation_key: str | None = Field(default=None, max_length=64)
-    platform: Literal["x", "pixiv", "dlsite", "patreon", "youtube", "instagram", "fanza", "tiktok"]
-    content_item_id: str
-    content_variant_id: str
-    content_variant_revision_id: str
-    persona_revision_id: str
-    connection_id: str
-    platform_account_id: str | None = None
-    platform_account_revision_id: str | None = None
-    project_id: str | None = None
-    content_item_hash: str | None = Field(default=None, max_length=64)
-    content_variant_hash: str | None = Field(default=None, max_length=64)
-    content_variant_revision_hash: str | None = Field(default=None, max_length=64)
-    variant_revision_hash: str | None = Field(default=None, max_length=64)
-    content_variant_revision_version: int | None = Field(default=None, ge=1)
-    variant_revision_version: int | None = Field(default=None, ge=1)
-    persona_revision_hash: str | None = Field(default=None, max_length=64)
-    platform_account_revision_hash: str | None = Field(default=None, max_length=64)
-    payload: dict[str, Any]
-    payload_hash: str | None = Field(default=None, max_length=64)
-    artifact_hashes: list[str] = Field(default_factory=list, max_length=100)
-    qa: dict[str, Any] = Field(default_factory=dict)
-    rights: dict[str, Any] = Field(default_factory=dict)
-    schedule: dict[str, Any] = Field(default_factory=dict)
-    adapter_target: dict[str, Any] = Field(default_factory=dict)
-    execution_mode: Literal["manual", "provider"] = "manual"
-    capability_snapshot_id: str | None = None
-    capability_snapshot_hash: str | None = Field(default=None, max_length=64)
-    adapter_key: str | None = Field(default=None, max_length=128)
-    adapter_version: str | None = Field(default=None, max_length=32)
-    credential_state_hash: str | None = Field(default=None, max_length=64)
-    execution_key: str | None = Field(default=None, max_length=255)
-    idempotency_key: str | None = Field(default=None, max_length=255)
-    origin_agent_id: str | None = None
-    origin_agent_run_id: str | None = None
-    origin_work_item_id: str | None = None
-
-    @model_validator(mode="after")
-    def require_action_type(self) -> "MediaActionCreateRequest":
-        value = self.action_type or self.operation_key
-        if not value:
-            raise ValueError("action_type or operation_key is required")
-        if self.action_type and self.operation_key and self.action_type != self.operation_key:
-            raise ValueError("action_type and operation_key must match")
-        self.action_type = value
-        return self
-
-
-class MediaActionRevisionRequest(_OperationsModel):
-    """Exact new ContentVariantRevision binding for a media action."""
-
-    expected_version: int = Field(..., ge=1)
-    content_variant_revision_id: str
-    persona_revision_id: str | None = None
-    platform_account_revision_id: str | None = None
-    content_item_hash: str | None = Field(default=None, max_length=64)
-    content_variant_hash: str | None = Field(default=None, max_length=64)
-    content_variant_revision_hash: str | None = Field(default=None, max_length=64)
-    variant_revision_hash: str | None = Field(default=None, max_length=64)
-    content_variant_revision_version: int | None = Field(default=None, ge=1)
-    variant_revision_version: int | None = Field(default=None, ge=1)
-    persona_revision_hash: str | None = Field(default=None, max_length=64)
-    platform_account_revision_hash: str | None = Field(default=None, max_length=64)
-    payload: dict[str, Any]
-    payload_hash: str | None = Field(default=None, max_length=64)
-    artifact_hashes: list[str] | None = Field(default=None, max_length=100)
-    qa: dict[str, Any] | None = None
-    rights: dict[str, Any] | None = None
-    schedule: dict[str, Any] | None = None
-    adapter_target: dict[str, Any] | None = None
-    execution_mode: Literal["manual", "provider"] | None = None
-    capability_snapshot_id: str | None = None
-    capability_snapshot_hash: str | None = Field(default=None, max_length=64)
-    adapter_key: str | None = Field(default=None, max_length=128)
-    adapter_version: str | None = Field(default=None, max_length=32)
-    credential_state_hash: str | None = Field(default=None, max_length=64)
-    execution_key: str | None = Field(default=None, max_length=255)
-
-
 class ActionReviseRequest(_OperationsModel):
     application_draft_id: str
     expected_version: int = Field(..., ge=1)
@@ -323,142 +175,6 @@ class AttemptCompleteRequest(_OperationsModel):
     result_summary: str | None = Field(default=None, max_length=4000)
 
 
-class MediaBrowserPreparationRequest(_OperationsModel):
-    expected_version: int = Field(..., ge=1)
-    action_version: int = Field(..., ge=1)
-    payload_hash: str = Field(..., pattern=r"^[a-f0-9]{64}$")
-    device_id: str = Field(..., pattern=r"^[A-Za-z0-9_-]{1,128}$")
-    tab_id: int = Field(..., ge=1)
-    idempotency_key: str = Field(..., min_length=1, max_length=255)
-
-
-class MediaBridgeConnectionPreviewRequest(_OperationsModel):
-    owner_user_id: UUID
-    project_id: UUID | None
-    persona_id: UUID
-    expected_account_revision_id: UUID
-    expected_account_revision_hash: str = Field(pattern=r"^[a-f0-9]{64}$")
-    account_ref: str = Field(min_length=2, max_length=32)
-    device_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,120}$")
-    tab_id: int = Field(ge=1, strict=True)
-    browser_context_label: str = Field(min_length=1, max_length=80)
-    google_account_label: str | None = Field(default=None, min_length=1, max_length=80)
-
-
-class MediaBridgeBrowserContext(_OperationsModel):
-    context_id: UUID
-    context_epoch: UUID
-
-
-class MediaBridgeConnectionPreviewResponse(_OperationsModel):
-    mode: Literal["bridge_manual"]
-    owner_user_id: str
-    project_id: str | None
-    persona_id: str
-    persona_display_name: str
-    platform_account_id: str
-    platform_account_revision_id: str
-    platform_account_revision_hash: str
-    platform: Literal["x", "youtube"]
-    account_display_name: str
-    account_ref: str
-    device_id: str
-    tab_id: int
-    browser_context: MediaBridgeBrowserContext
-    browser_context_label: str
-    google_account_label: str | None
-    checked_at: str
-    expires_at: str
-    preview_token: str
-    official_api_verified: Literal[False]
-    publication_confirmed: Literal[False]
-
-
-class MediaBridgeConnectionSaveRequest(_OperationsModel):
-    preview_token: str = Field(min_length=1, max_length=8192)
-    confirmed: Literal[True]
-    idempotency_key: str = Field(min_length=1, max_length=220)
-
-    @model_validator(mode="before")
-    @classmethod
-    def explicit_boolean_confirmation(cls, value: Any) -> Any:
-        if isinstance(value, dict) and value.get("confirmed") is not True:
-            raise ValueError("confirmed must be the explicit boolean true")
-        return value
-
-
-class MediaBridgeConnectionReceipt(_OperationsModel):
-    binding_revision_id: str
-    account_revision_hash: str
-    connection_id: str
-    connection_version: int
-    owner_user_id: str
-    project_id: str | None
-    persona_id: str
-    platform_account_id: str
-    platform: Literal["x", "youtube"]
-    account_ref: str
-    device_id: str
-    tab_id: int
-    browser_context: MediaBridgeBrowserContext
-    browser_context_label: str
-    google_account_label: str | None
-    saved_at: str
-
-
-class MediaBridgeConnectionSaveResponse(_OperationsModel):
-    mode: Literal["bridge_manual"]
-    account: PlatformAccountDetailResponse
-    binding_receipt: MediaBridgeConnectionReceipt
-    readback_binding_matches: bool
-    official_api_verified: Literal[False]
-    publication_confirmed: Literal[False]
-
-
-class MediaBrowserPreparationInspectRequest(_OperationsModel):
-    preparation_id: UUID
-    expected_version: int = Field(..., ge=1)
-
-
-class MediaBrowserPreparationResponse(_OperationsResponseModel):
-    id: str
-    action_id: str
-    owner_user_id: str
-    project_id: str | None
-    action_version: int
-    action_state_version: int
-    payload_hash: str
-    platform: str
-    platform_account_id: str
-    platform_account_revision_id: str
-    device_id: str
-    tab_id: int
-    content_sha256: str
-    text_sha256: str | None
-    metadata_sha256: str | None
-    status: Literal["preparing", "awaiting_final_confirmation", "uncertain", "blocked"]
-    phase: str
-    version: int
-    lease_expires_at: str | None
-    error_code: str | None
-    publication_confirmed: Literal[False]
-    automatic_retry_allowed: Literal[False]
-    current_action_matches: bool
-    current_approval_valid: bool
-    created_at: str
-    finished_at: str | None
-
-
-class MediaBrowserPreparationEnvelope(_OperationsResponseModel):
-    preparation: MediaBrowserPreparationResponse | None
-    publication_confirmed: Literal[False]
-
-
-class ProviderRecoveryRequest(_OperationsModel):
-    expected_version: int = Field(..., ge=1)
-    resume: bool = False
-
-
 class ReconcileRequest(_OperationsModel):
     expected_version: int = Field(..., ge=1)
     outcome: str | None = None
@@ -491,6 +207,11 @@ class ConnectionResponse(_OperationsResponseModel):
     updated_at: str | None = None
 
 
+class ConnectionDeleteResponse(_OperationsResponseModel):
+    id: str
+    deleted: bool
+
+
 class ArtifactResponse(_OperationsResponseModel):
     id: str
     owner_user_id: str | None = None
@@ -504,14 +225,6 @@ class ArtifactResponse(_OperationsResponseModel):
     created_at: str | None = None
 
 
-class DelegationArtifactAdoptionRequest(_OperationsModel):
-    order_id: UUID
-    work_artifact_id: UUID
-    review_artifact_id: UUID
-    source_snapshot_hash: str = Field(pattern=r"^[0-9a-fA-F]{64}$")
-    idempotency_key: str = Field(min_length=1, max_length=200)
-    expected_work_hash: str | None = Field(default=None, pattern=r"^[0-9a-fA-F]{64}$")
-    expected_review_hash: str | None = Field(default=None, pattern=r"^[0-9a-fA-F]{64}$")
 
 
 class OpportunityResponse(_OperationsResponseModel):
@@ -532,9 +245,41 @@ class OpportunityResponse(_OperationsResponseModel):
     updated_at: str | None = None
 
 
+class WorkItemResponse(_OperationsModel):
+    """案件1件の段階、報酬、締切、判定の理由。"""
+
+    id: str
+    title: str | None = None
+    group: Literal["confirm", "active", "reply", "new", "passed", "archived"]
+    state: str
+    reason: str | None = None
+    action_id: str | None = None
+    action_at: str | None = None
+    card_id: str | None = None
+    offered_price: float | None = None
+    currency: str | None = None
+    reward_text: str | None = None
+    reward_yen: float | None = None
+    reward_kind: str | None = None
+    reward_unit: str | None = None
+    delivery_text: str | None = None
+    deadline_at: str | None = None
+    deadline_passed: bool = False
+    created_at: str | None = None
+    updated_at: str | None = None
+
+
+class WorkListResponse(_OperationsModel):
+    items: list[WorkItemResponse]
+    more: bool = False
+    passed_count: int = 0
+    archived_count: int = 0
+
+
 class OpportunityDetailResponse(OpportunityResponse):
     """Authorized detail projection, including immutable analysis versions."""
 
+    work: WorkItemResponse | None = None
     evaluations: list[dict[str, Any]] = Field(default_factory=list)
     drafts: list[dict[str, Any]] = Field(default_factory=list)
     actions: list[dict[str, Any]] = Field(default_factory=list)
@@ -601,6 +346,9 @@ class AttemptResponse(_OperationsResponseModel):
 
 class ActionResponse(_OperationsResponseModel):
     id: str
+    title: str | None = None
+    deadline_at: str | None = None
+    deadline_passed: bool = False
     owner_user_id: str | None = None
     project_id: str | None = None
     opportunity_id: str | None = None
@@ -645,6 +393,9 @@ class ActionListItemResponse(_OperationsResponseModel):
     """Bounded collection projection; exact payload is detail-only."""
 
     id: str
+    title: str | None = None
+    deadline_at: str | None = None
+    deadline_passed: bool = False
     owner_user_id: str | None = None
     project_id: str | None = None
     opportunity_id: str | None = None
@@ -676,30 +427,12 @@ class ActionListItemResponse(_OperationsResponseModel):
     origin_work_item_id: str | None = None
 
 
-class MediaAdapterStatusResponse(_OperationsResponseModel):
-    schema_version: str
-    provider_calls: bool = False
-    platforms: dict[str, dict[str, Any]] = Field(default_factory=dict)
-
-
-class EventResponse(_OperationsResponseModel):
-    id: str
-    entity_type: str
-    entity_id: str
-    event_type: str
-    actor_id: str | None = None
-    actor_type: str | None = None
-    payload: dict[str, Any] = Field(default_factory=dict)
-    created_at: str | None = None
-
-
 # List response models are intentionally direct arrays on the wire.  The
 # frontend normalizer also accepts wrapped forms for compatibility with older
 # deployments.
 ConnectionListResponse = list[ConnectionResponse]
 OpportunityListResponse = list[OpportunityResponse]
 ActionListResponse = list[ActionListItemResponse]
-EventListResponse = list[EventResponse]
 
 
 # ---------------------------------------------------------------------------
@@ -892,15 +625,11 @@ def create_operations_router(
     get_db_manager: Callable[[], Any],
     get_user_from_request: Callable[..., Any],
     require_auth_dependency: Callable[..., Any],
-    *,
-    action_registry: Any = None,
-) -> APIRouter:
+) -> Operations:
     """Build the authenticated Operations API router."""
 
-    router = APIRouter(prefix="/api/operations", tags=["operations"])
+    router = Operations(prefix="/api/operations", tags=["operations"])
     operations = service.create_operations_service()
-    command_center = OperationsCommandCenterService(action_registry=action_registry)
-    work_projection = WorkReadProjectionService()
 
     async def current_actor(request: Request) -> Any:
         user = await _actor(get_user_from_request, request)
@@ -912,475 +641,10 @@ def create_operations_router(
         # generated contract.
         return endpoint
 
-    @router.get(
-        "/work-projection",
-        operation_id="operations_get_work_projection",
-        response_model=WorkReadProjectionResponse,
+    feature_modules.register_operations_routes(
+        router, get_db_manager=get_db_manager, require_auth_dependency=require_auth_dependency,
+        current_actor=current_actor, protected=protected, operations=operations,
     )
-    async def get_work_projection(
-        request: Request,
-        project_id: UUID | None = None,
-        space_id: UUID | None = None,
-        kind: Literal["task", "opportunity", "content_item"] | None = None,
-        limit: int = Query(default=50, ge=1, le=100),
-        cursor: str | None = Query(default=None, max_length=2048),
-        _: Any = Depends(require_auth_dependency),
-    ) -> Any:
-        actor = await current_actor(request)
-        return await _with_session(get_db_manager, lambda session: _invoke(
-            work_projection.snapshot, session, actor, project_id=project_id,
-            space_id=space_id, kind=kind, limit=limit, cursor=cursor,
-        ))
-
-    @router.get(
-        "/command-center",
-        operation_id="operations_get_command_center",
-        response_model=OperationsCommandCenterResponse,
-    )
-    @protected
-    async def get_command_center(
-        request: Request,
-        space_id: str | None = None,
-        project_id: str | None = None,
-        agent_id: str | None = None,
-        domain: str | None = Query(default=None, max_length=64),
-        state: str | None = Query(default=None, max_length=32),
-        from_: str | None = Query(default=None, alias="from"),
-        to_: str | None = Query(default=None, alias="to"),
-        limit: int = Query(default=100, ge=1, le=500),
-        work_cursor: str | None = Query(default=None, max_length=2048),
-        agents_cursor: str | None = Query(default=None, max_length=2048),
-        _: Any = Depends(require_auth_dependency),
-    ) -> Any:
-        for value, label in (
-            (space_id, "space_id"),
-            (project_id, "project_id"),
-            (agent_id, "agent_id"),
-        ):
-            if value:
-                try:
-                    UUID(str(value))
-                except (TypeError, ValueError):
-                    raise HTTPException(status_code=422, detail=f"{label} is invalid")
-        actor = await current_actor(request)
-        return await _with_session(
-            get_db_manager,
-            lambda session: _invoke(
-                command_center.snapshot,
-                session,
-                actor,
-                space_id=space_id,
-                project_id=project_id,
-                agent_id=agent_id,
-                domain=domain,
-                state=state,
-                from_at=from_,
-                to_at=to_,
-                limit=limit,
-                work_cursor=work_cursor,
-                agents_cursor=agents_cursor,
-            ),
-        )
-
-    @router.get(
-        "/work/{work_id}/execution",
-        operation_id="operations_get_work_execution",
-        response_model=OperationsWorkExecutionResponse,
-    )
-    async def get_work_execution(
-        work_id: UUID,
-        request: Request,
-        limit: int = Query(default=50, ge=1, le=100),
-        runs_cursor: str | None = Query(default=None, max_length=1024),
-        events_cursor: str | None = Query(default=None, max_length=1024),
-        tools_cursor: str | None = Query(default=None, max_length=1024),
-        _: Any = Depends(require_auth_dependency),
-    ) -> Any:
-        if not (Features.virtual_company() and Features.autonomous_agent_runtime()):
-            raise HTTPException(status_code=404, detail="execution is unavailable")
-        actor = await current_actor(request)
-
-        async def read(session: Any) -> Any:
-            projects = await command_center.project_scope(session, actor)
-            payload = await _invoke(
-                read_execution, session, work_id, projects, limit=limit,
-                runs_cursor=runs_cursor, events_cursor=events_cursor, tools_cursor=tools_cursor,
-            )
-            if payload is None:
-                raise HTTPException(status_code=404, detail="execution is unavailable")
-            return payload
-
-        return await _with_session(get_db_manager, read)
-
-    async def media_call(method_name: str, actor: Any, *args: Any, **kwargs: Any) -> Any:
-        """Invoke one MediaOps action method through the shared DB boundary."""
-
-        method = getattr(operations, method_name, None)
-        if not callable(method):
-            raise HTTPException(status_code=503, detail="MediaOps action service is unavailable")
-        return await _with_session(
-            get_db_manager,
-            lambda session: _invoke(method, session, actor, *args, **kwargs),
-        )
-
-    @router.get(
-        "/media/adapter-status",
-        response_model=MediaAdapterStatusResponse,
-        operation_id="media_operations_adapter_status",
-    )
-    @protected
-    async def media_adapter_status(
-        request: Request,
-        platform_account_id: UUID | None = Query(default=None),
-        device_id: str | None = Query(default=None, min_length=1, max_length=120),
-        tab_id: int | None = Query(default=None, ge=1),
-        _: Any = Depends(require_auth_dependency),
-    ) -> Any:
-        actor = await current_actor(request)
-        if platform_account_id is None and device_id is None and tab_id is None:
-            return await media_call("get_media_adapter_status", actor)
-        return await media_call("get_media_adapter_status", actor, platform_account_id=platform_account_id,
-            device_id=device_id, tab_id=tab_id)
-
-    # Compatibility path for clients that group adapter readiness under
-    # ``/adapters`` rather than the singular status resource.
-    @router.get(
-        "/media/adapters/status",
-        response_model=MediaAdapterStatusResponse,
-        operation_id="media_operations_adapters_status",
-        include_in_schema=False,
-    )
-    @protected
-    async def media_adapters_status(
-        request: Request,
-        platform_account_id: UUID | None = Query(default=None),
-        device_id: str | None = Query(default=None, min_length=1, max_length=120),
-        tab_id: int | None = Query(default=None, ge=1),
-        _: Any = Depends(require_auth_dependency),
-    ) -> Any:
-        actor = await current_actor(request)
-        if platform_account_id is None and device_id is None and tab_id is None:
-            return await media_call("get_media_adapter_status", actor)
-        return await media_call("get_media_adapter_status", actor, platform_account_id=platform_account_id,
-            device_id=device_id, tab_id=tab_id)
-
-    @router.get(
-        "/media/actions",
-        response_model=ActionListResponse,
-        operation_id="media_operations_list_actions",
-    )
-    @protected
-    async def list_media_actions(
-        request: Request,
-        project_id: str | None = None,
-        action_type: str | None = Query(default=None, max_length=64),
-        platform: str | None = Query(default=None, max_length=16),
-        status: str | None = Query(default=None, max_length=32),
-        limit: int = Query(default=100, ge=1, le=100),
-        offset: int = Query(default=0, ge=0),
-        _: Any = Depends(require_auth_dependency),
-    ) -> Any:
-        actor = await current_actor(request)
-        return await media_call(
-            "list_media_actions",
-            actor,
-            project_id=project_id,
-            action_type=action_type,
-            platform=platform,
-            status=status,
-            limit=limit,
-            offset=offset,
-        )
-
-    @router.post(
-        "/media/actions",
-        response_model=ActionResponse,
-        operation_id="media_operations_propose_action",
-    )
-    @protected
-    async def create_media_action(
-        payload: MediaActionCreateRequest,
-        request: Request,
-        _: Any = Depends(require_auth_dependency),
-    ) -> Any:
-        actor = await current_actor(request)
-        data = payload.model_dump(exclude_unset=True)
-        action_type = data.pop("action_type", None) or data.pop("operation_key", None)
-        idempotency_key = data.pop("idempotency_key", None) or request.headers.get("idempotency-key")
-        if not idempotency_key:
-            raise HTTPException(status_code=422, detail="idempotency_key is required")
-        return await media_call(
-            "create_media_action",
-            actor,
-            action_type=action_type,
-            idempotency_key=idempotency_key,
-            **data,
-        )
-
-    # ``proposals`` is retained as a non-schema alias for early MediaOps UI
-    # builds; both paths use the exact same idempotency/service contract.
-    @router.post(
-        "/media/proposals",
-        response_model=ActionResponse,
-        operation_id="media_operations_propose_action_alias",
-        include_in_schema=False,
-    )
-    @protected
-    async def create_media_action_alias(
-        payload: MediaActionCreateRequest,
-        request: Request,
-        _: Any = Depends(require_auth_dependency),
-    ) -> Any:
-        return await create_media_action(payload, request, _)
-
-    @router.get(
-        "/media/actions/{action_id}",
-        response_model=ActionResponse,
-        operation_id="media_operations_get_action",
-    )
-    @protected
-    async def get_media_action(
-        action_id: str,
-        request: Request,
-        _: Any = Depends(require_auth_dependency),
-    ) -> Any:
-        actor = await current_actor(request)
-        return await media_call("get_action", actor, action_id)
-
-    @router.post(
-        "/media/actions/{action_id}/revise",
-        response_model=ActionResponse,
-        operation_id="media_operations_revise_action",
-    )
-    @protected
-    async def revise_media_action(
-        action_id: str,
-        payload: MediaActionRevisionRequest,
-        request: Request,
-        _: Any = Depends(require_auth_dependency),
-    ) -> Any:
-        actor = await current_actor(request)
-        data = payload.model_dump(exclude_unset=True)
-        # A revision is itself optimistic/versioned; accepting an idempotency
-        # header is harmless for old clients but it is not used as authority.
-        data.pop("idempotency_key", None)
-        return await media_call("revise_media_action", actor, action_id, **data)
-
-    @router.post(
-        "/media/actions/{action_id}/approve",
-        response_model=ActionResponse,
-        operation_id="media_operations_approve_action",
-    )
-    @protected
-    async def approve_media_action(
-        action_id: str,
-        payload: ActionDecisionRequest,
-        request: Request,
-        _: Any = Depends(require_auth_dependency),
-    ) -> Any:
-        actor = await current_actor(request)
-        return await media_call(
-            "approve_action",
-            actor,
-            action_id,
-            expected_version=payload.expected_version,
-            action_version=payload.action_version,
-            payload_hash=payload.payload_hash,
-            artifact_hashes=payload.artifact_hashes,
-            reason=payload.reason,
-        )
-
-    @router.post(
-        "/media/actions/{action_id}/reject",
-        response_model=ActionResponse,
-        operation_id="media_operations_reject_action",
-    )
-    @protected
-    async def reject_media_action(
-        action_id: str,
-        payload: ActionDecisionRequest,
-        request: Request,
-        _: Any = Depends(require_auth_dependency),
-    ) -> Any:
-        actor = await current_actor(request)
-        return await media_call(
-            "reject_action",
-            actor,
-            action_id,
-            expected_version=payload.expected_version,
-            action_version=payload.action_version,
-            payload_hash=payload.payload_hash,
-            artifact_hashes=payload.artifact_hashes,
-            reason=payload.reason,
-        )
-
-    @router.post("/media/platform-accounts/{account_id}/bridge-connection/preview",
-        response_model=MediaBridgeConnectionPreviewResponse, operation_id="media_operations_preview_bridge_connection")
-    async def preview_media_bridge_connection(account_id: UUID, payload: MediaBridgeConnectionPreviewRequest,
-        request: Request, response: Response, _: Any = Depends(require_auth_dependency)) -> Any:
-        response.headers["Cache-Control"] = "no-store"
-        actor = await current_actor(request)
-        return await media_call("preview_media_bridge_connection", actor, account_id, **payload.model_dump(mode="json"))
-
-    @router.post("/media/platform-accounts/{account_id}/bridge-connection",
-        response_model=MediaBridgeConnectionSaveResponse, operation_id="media_operations_save_bridge_connection")
-    async def save_media_bridge_connection(account_id: UUID, payload: MediaBridgeConnectionSaveRequest,
-        request: Request, response: Response, _: Any = Depends(require_auth_dependency)) -> Any:
-        response.headers["Cache-Control"] = "no-store"
-        actor = await current_actor(request)
-        return await media_call("save_media_bridge_connection", actor, account_id, **payload.model_dump())
-
-    @router.post(
-        "/media/actions/{action_id}/browser-preparation",
-        response_model=MediaBrowserPreparationResponse,
-        operation_id="media_operations_prepare_browser_action",
-    )
-    async def prepare_media_browser_action(action_id: UUID, payload: MediaBrowserPreparationRequest,
-        request: Request, _: Any = Depends(require_auth_dependency)) -> Any:
-        actor = await current_actor(request)
-        return await media_call("prepare_media_browser_action", actor, action_id, **payload.model_dump())
-
-    @router.get(
-        "/media/actions/{action_id}/browser-preparation",
-        response_model=MediaBrowserPreparationEnvelope,
-        operation_id="media_operations_get_browser_preparation",
-    )
-    async def get_media_browser_preparation(action_id: UUID, request: Request,
-        _: Any = Depends(require_auth_dependency)) -> Any:
-        actor = await current_actor(request)
-        return await media_call("get_media_browser_preparation", actor, action_id)
-
-    @router.post(
-        "/media/actions/{action_id}/browser-preparation/inspect",
-        response_model=MediaBrowserPreparationResponse,
-        operation_id="media_operations_inspect_browser_preparation",
-    )
-    async def inspect_media_browser_preparation(action_id: UUID, payload: MediaBrowserPreparationInspectRequest,
-        request: Request, _: Any = Depends(require_auth_dependency)) -> Any:
-        actor = await current_actor(request)
-        return await media_call("inspect_media_browser_preparation", actor, action_id, **payload.model_dump())
-
-    @router.post(
-        "/media/actions/{action_id}/attempts",
-        response_model=AttemptResponse,
-        operation_id="media_operations_execute_action",
-    )
-    @protected
-    async def execute_media_action(
-        action_id: str,
-        payload: AttemptCreateRequest,
-        request: Request,
-        _: Any = Depends(require_auth_dependency),
-    ) -> Any:
-        actor = await current_actor(request)
-        return await media_call(
-            "create_attempt",
-            actor,
-            action_id,
-            expected_version=payload.expected_version,
-            provider_attempt_ref=payload.provider_attempt_ref,
-            executor_type=payload.executor_type,
-            execution_mode=payload.execution_mode,
-            execution_key=payload.execution_key,
-        )
-
-    @router.post(
-        "/media/actions/{action_id}/execute",
-        response_model=AttemptResponse,
-        operation_id="media_operations_execute_action_alias",
-        include_in_schema=False,
-    )
-    @protected
-    async def execute_media_action_alias(
-        action_id: str,
-        payload: AttemptCreateRequest,
-        request: Request,
-        _: Any = Depends(require_auth_dependency),
-    ) -> Any:
-        return await execute_media_action(action_id, payload, request, _)
-
-    @router.post(
-        "/media/actions/{action_id}/attempts/{attempt_id}/complete",
-        response_model=ActionResponse,
-        operation_id="media_operations_complete_attempt",
-    )
-    @protected
-    async def complete_media_attempt(
-        action_id: str,
-        attempt_id: str,
-        payload: AttemptCompleteRequest,
-        request: Request,
-        _: Any = Depends(require_auth_dependency),
-    ) -> Any:
-        actor = await current_actor(request)
-        status_value = payload.status or payload.outcome
-        if not status_value:
-            raise HTTPException(status_code=422, detail="status is required")
-        return await media_call(
-            "complete_attempt",
-            actor,
-            action_id,
-            attempt_id,
-            status=status_value,
-            expected_version=payload.expected_version,
-            evidence_artifact_ids=payload.evidence_artifact_ids,
-            provider_receipt_ref=payload.provider_receipt_ref,
-            result_summary=payload.result_summary,
-            remote_resource_id=payload.remote_resource_id,
-            remote_url=payload.remote_url,
-            remote_status=payload.remote_status,
-            provider_observed_at=payload.provider_observed_at,
-            evidence_note=payload.evidence_note,
-            confirmation_level=payload.confirmation_level,
-            error_message=payload.error_message,
-        )
-
-    @router.post(
-        "/media/actions/{action_id}/provider-recovery", response_model=ActionResponse,
-        operation_id="media_operations_recover_provider_action",
-    )
-    @protected
-    async def recover_media_provider_action(
-        action_id: str, payload: ProviderRecoveryRequest, request: Request,
-        _: Any = Depends(require_auth_dependency),
-    ) -> Any:
-        actor = await current_actor(request)
-        return await media_call("recover_provider_action", actor, action_id,
-                                expected_version=payload.expected_version, resume=payload.resume)
-
-    @router.post(
-        "/media/actions/{action_id}/reconcile",
-        response_model=ActionResponse,
-        operation_id="media_operations_reconcile_action",
-    )
-    @protected
-    async def reconcile_media_action(
-        action_id: str,
-        payload: ReconcileRequest,
-        request: Request,
-        _: Any = Depends(require_auth_dependency),
-    ) -> Any:
-        actor = await current_actor(request)
-        outcome = payload.outcome or payload.resolution
-        if not outcome:
-            raise HTTPException(status_code=422, detail="outcome is required")
-        return await media_call(
-            "reconcile_action",
-            actor,
-            action_id,
-            outcome=outcome,
-            expected_version=payload.expected_version,
-            evidence_artifact_ids=payload.evidence_artifact_ids,
-            provider_receipt_ref=payload.provider_receipt_ref,
-            result_summary=payload.result_summary,
-            remote_resource_id=payload.remote_resource_id,
-            remote_url=payload.remote_url,
-            remote_status=payload.remote_status,
-            provider_observed_at=payload.provider_observed_at,
-            evidence_note=payload.evidence_note,
-            confirmation_level=payload.confirmation_level,
-            reason=payload.reason,
-        )
 
     @router.get("/connections", response_model=ConnectionListResponse)
     @protected
@@ -1422,27 +686,6 @@ def create_operations_router(
             ),
         )
 
-    @router.patch("/connections", response_model=ConnectionResponse)
-    @protected
-    async def update_connection_collection(
-        payload: ConnectionCollectionUpdateRequest,
-        request: Request,
-        _: Any = Depends(require_auth_dependency),
-    ) -> Any:
-        actor = await current_actor(request)
-        data = payload.model_dump(exclude_unset=True)
-        connection_id = data.pop("connection_id")
-        return await _with_session(
-            get_db_manager,
-            lambda session: _invoke(
-                operations.update_connection,
-                session,
-                actor,
-                connection_id,
-                **data,
-            ),
-        )
-
     @router.patch("/connections/{connection_id}", response_model=ConnectionResponse)
     @protected
     async def update_connection(
@@ -1463,15 +706,18 @@ def create_operations_router(
             ),
         )
 
-    @router.post("/opportunities/{opportunity_id}/adopt-delegation-artifact", response_model=ArtifactResponse)
+    @router.delete("/connections/{connection_id}", response_model=ConnectionDeleteResponse)
     @protected
-    async def adopt_delegation_artifact(
-        opportunity_id: str, payload: DelegationArtifactAdoptionRequest, request: Request,
+    async def delete_connection(
+        connection_id: str,
+        request: Request,
         _: Any = Depends(require_auth_dependency),
     ) -> Any:
         actor = await current_actor(request)
-        return await _with_session(get_db_manager, lambda session: _invoke(
-            operations.adopt_delegation_artifact, session, actor, opportunity_id, **payload.model_dump()))
+        return await _with_session(
+            get_db_manager,
+            lambda session: _invoke(operations.delete_connection, session, actor, connection_id),
+        )
 
     @router.post(
         "/artifacts",
@@ -1607,6 +853,24 @@ def create_operations_router(
             },
         )
 
+    @router.get("/worklist", response_model=WorkListResponse)
+    @protected
+    async def list_work(
+        request: Request,
+        view: Literal["current", "passed", "archived"] = "current",
+        query: str | None = Query(default=None, max_length=200),
+        limit: int = Query(default=100, ge=1, le=100),
+        offset: int = Query(default=0, ge=0),
+        _: Any = Depends(require_auth_dependency),
+    ) -> Any:
+        actor = await current_actor(request)
+        return await _with_session(
+            get_db_manager,
+            lambda session: _invoke(
+                operations.list_work, session, actor, view=view, query=query, limit=limit, offset=offset,
+            ),
+        )
+
     @router.get("/opportunities", response_model=OpportunityListResponse)
     @protected
     async def list_opportunities(
@@ -1669,39 +933,21 @@ def create_operations_router(
             ),
         )
 
-    @router.post("/opportunities/{opportunity_id}/development-requirements", response_model=OpportunityResponse)
+    @router.post("/opportunities/{opportunity_id}/archive", response_model=OpportunityResponse)
     @protected
-    async def resolve_development_requirements(
-        opportunity_id: str,
-        payload: DevelopmentRequirementsResolveRequest,
-        request: Request,
-        _: Any = Depends(require_auth_dependency),
-    ) -> Any:
+    async def archive_opportunity(opportunity_id: str, request: Request,
+                                  _: Any = Depends(require_auth_dependency)) -> Any:
         actor = await current_actor(request)
-        return await _with_session(
-            get_db_manager,
-            lambda session: _invoke(
-                operations.resolve_development_requirements,
-                session,
-                actor,
-                opportunity_id,
-                resolved=payload.resolved,
-                note=payload.note,
-            ),
-        )
+        return await _with_session(get_db_manager, lambda session: _invoke(
+            operations.set_opportunity_archived, session, actor, opportunity_id, archived=True))
 
-    @router.post("/opportunities/{opportunity_id}/development-retry", response_model=OpportunityResponse)
+    @router.post("/opportunities/{opportunity_id}/restore", response_model=OpportunityResponse)
     @protected
-    async def retry_development(
-        opportunity_id: str, payload: DevelopmentRetryRequest, request: Request,
-        _: Any = Depends(require_auth_dependency),
-    ) -> Any:
+    async def restore_opportunity(opportunity_id: str, request: Request,
+                                  _: Any = Depends(require_auth_dependency)) -> Any:
         actor = await current_actor(request)
-        return await _with_session(
-            get_db_manager,
-            lambda session: _invoke(operations.retry_development, session, actor, opportunity_id,
-                                    **payload.model_dump()),
-        )
+        return await _with_session(get_db_manager, lambda session: _invoke(
+            operations.set_opportunity_archived, session, actor, opportunity_id, archived=False))
 
     @router.post("/opportunities/{opportunity_id}/evaluations", response_model=EvaluationResponse)
     @protected
@@ -1792,97 +1038,6 @@ def create_operations_router(
                 origin_agent_run_id=payload.origin_agent_run_id,
                 origin_work_item_id=payload.origin_work_item_id,
             ),
-        )
-
-    @router.get("/actions/{action_id}/events", response_model=EventListResponse)
-    @router.get("/actions/{action_id}/timeline", response_model=EventListResponse, include_in_schema=False)
-    @protected
-    async def list_action_events(
-        action_id: str,
-        request: Request,
-        limit: int = Query(default=200, ge=1, le=200),
-        offset: int = Query(default=0, ge=0),
-        _: Any = Depends(require_auth_dependency),
-    ) -> Any:
-        actor = await current_actor(request)
-        return await _with_session(
-            get_db_manager,
-            lambda session: _invoke(
-                operations.list_events,
-                session,
-                actor,
-                entity_type="action",
-                entity_id=action_id,
-                limit=limit,
-                offset=offset,
-            ),
-        )
-
-    async def action_package(session: Any, actor: Any, action_id: str, version: int, digest: str) -> Any:
-        return await build_action_package(
-            session, actor, action_id,
-            expected_action_version=version, expected_payload_hash=digest, operations=operations,
-        )
-
-    @router.get(
-        "/actions/{action_id}/package",
-        response_model=MediaActionPackagePreview,
-        response_model_exclude_unset=True,
-        operation_id="operations_preview_media_action_package",
-    )
-    @protected
-    async def preview_media_action_package(
-        action_id: str,
-        request: Request,
-        response: Response,
-        expected_action_version: int = Query(..., ge=1),
-        expected_payload_hash: str = Query(..., pattern="^[0-9a-f]{64}$"),
-        _: Any = Depends(require_auth_dependency),
-    ) -> Any:
-        actor = await current_actor(request)
-        manifest, _data = await _with_session(
-            get_db_manager,
-            lambda session: _invoke(action_package, session, actor, action_id, expected_action_version, expected_payload_hash),
-        )
-        response.headers["Cache-Control"] = "private, no-store"
-        return {
-            "manifest": manifest,
-            "manifest_sha256": service.sha256_json(manifest),
-            "filename": f"mediaops-{UUID(action_id)}-v{expected_action_version}.zip",
-        }
-
-    @router.get(
-        "/actions/{action_id}/package/content",
-        response_class=Response,
-        responses={200: {"content": {"application/zip": {"schema": {"type": "string", "format": "binary"}}}}},
-        operation_id="operations_download_media_action_package",
-    )
-    @protected
-    async def download_media_action_package(
-        action_id: str,
-        request: Request,
-        expected_action_version: int = Query(..., ge=1),
-        expected_payload_hash: str = Query(..., pattern="^[0-9a-f]{64}$"),
-        expected_manifest_sha256: str = Query(..., pattern="^[0-9a-f]{64}$"),
-        _: Any = Depends(require_auth_dependency),
-    ) -> Any:
-        actor = await current_actor(request)
-        manifest, data = await _with_session(
-            get_db_manager,
-            lambda session: _invoke(action_package, session, actor, action_id, expected_action_version, expected_payload_hash),
-        )
-        if not hmac.compare_digest(service.sha256_json(manifest), expected_manifest_sha256):
-            raise HTTPException(status_code=409, detail="package contents changed; reload the package preview")
-        return Response(
-            content=data,
-            media_type="application/zip",
-            headers={
-                "Content-Disposition": f'attachment; filename="mediaops-{UUID(action_id)}-v{expected_action_version}.zip"',
-                "X-Content-Type-Options": "nosniff",
-                "Content-Security-Policy": "sandbox; default-src 'none'",
-                "Cache-Control": "private, no-store",
-                "X-MediaOps-Manifest-SHA256": expected_manifest_sha256,
-            },
         )
 
     @router.get("/actions/{action_id}", response_model=ActionResponse)
@@ -2073,16 +1228,12 @@ __all__ = [
     "ActionDecisionRequest",
     "ActionResponse",
     "ActionReviseRequest",
-    "MediaActionCreateRequest",
-    "MediaActionRevisionRequest",
-    "MediaAdapterStatusResponse",
     "ArtifactCreateRequest",
     "ArtifactResponse",
     "AttemptCompleteRequest",
     "AttemptCreateRequest",
     "AttemptResponse",
     "ConnectionCreateRequest",
-    "ConnectionCollectionUpdateRequest",
     "ConnectionListResponse",
     "ConnectionResponse",
     "ConnectionUpdateRequest",
@@ -2090,8 +1241,6 @@ __all__ = [
     "DraftResponse",
     "EvaluationCreateRequest",
     "EvaluationResponse",
-    "EventListResponse",
-    "EventResponse",
     "OpportunityCreateRequest",
     "OpportunityDetailResponse",
     "OpportunityListResponse",

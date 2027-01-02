@@ -1,0 +1,47 @@
+[package]
+name = "aoitalk-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+# edition:personal begin character
+default = ["characters"]
+characters = []
+# edition:personal end character
+
+[dependencies]
+aoitalk-core.workspace = true
+serde.workspace = true
+schemars.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+axum.workspace = true
+axum-server.workspace = true
+futures-util.workspace = true
+matchit.workspace = true
+percent-encoding.workspace = true
+form_urlencoded.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+socket2.workspace = true
+base64.workspace = true
+tower.workspace = true
+tokio.workspace = true
+tower-http.workspace = true
+url = "2.5.9"
+uuid.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+browser-job = { path = "browser-job" }
+
+[dev-dependencies]
+reqwest.workspace = true
+tokio-tungstenite = "0.29"
+
+[lints]
+workspace = true

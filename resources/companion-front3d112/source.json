@@ -1,0 +1,9 @@
+{
+  "source": "112_Opus5.6_NormalMap3D（ノーマルマップ方式）",
+  "branch": "naruka-hime-3d-rig",
+  "commit": "df5d7388ddb6b48a96b8ce8a7648265c26300bf5",
+  "sha256": {
+    "engine.js": "5ad76f04b51b76e8f5453e2585d9b5f3de37265c06a47a39137a6ac6a1b16740",
+    "model.js": "b77313995c0528dfb8c365d870fe0e2cdeb11f29ab13986a5471940a0256ab4b"
+  }
+}

@@ -5,6 +5,7 @@ import { Loader2, RefreshCcw } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { pyFetch } from "./llm-model-section-types";
+import { formatJaDateTime, formatQuotaAmount } from "@/lib/model-role-billing";
 
 type Local = {
   configured_limit: number;
@@ -37,7 +38,7 @@ const failureLabels: Record<string, string> = {
   unsupported_endpoint: "公式OpenRouter以外の接続先のため実測できません（キーは送信していません）",
   redirect_rejected: "接続先がリダイレクトしたため中止しました",
   http_401: "APIキーが無効です（401）",
-  http_429: "Providerのレート制限です（429）",
+  http_429: "OpenRouter の回数制限に達しました（429）",
   timeout: "タイムアウトしました",
   network_error: "接続に失敗しました",
   invalid_response: "応答の形式が不正です",
@@ -56,10 +57,13 @@ export function effectiveStatus(observed: Observed | undefined, nowMs: number): 
   return crossedUtcDay || nowMs - at > STALE_AFTER_MS ? "stale" : "observed";
 }
 
-const fmt = (value: number) => new Intl.NumberFormat("ja-JP").format(value);
+/** Daily request counts, in the same format as the other quota amounts (809 回). */
+const fmt = (value: number) => formatQuotaAmount(value, "rpd");
 
 export function OpenRouterQuotaObservation() {
   const [view, setView] = useState<QuotaView | null>(null);
+  // A failed read is not "never fetched": it must not show 未確認（まだ取得していません）.
+  const [readFailed, setReadFailed] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
@@ -71,8 +75,8 @@ export function OpenRouterQuotaObservation() {
   useEffect(() => {
     let active = true;
     pyFetch<QuotaView>("/free-team/openrouter/quota")
-      .then((next) => active && setView(next))
-      .catch(() => undefined);
+      .then((next) => { if (active) { setView(next); setReadFailed(false); } })
+      .catch(() => { if (active) setReadFailed(true); });
     return () => {
       active = false;
     };
@@ -82,8 +86,9 @@ export function OpenRouterQuotaObservation() {
     setRefreshing(true);
     try {
       setView(await pyFetch<QuotaView>("/free-team/openrouter/quota/refresh", { method: "POST" }));
+      setReadFailed(false);
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "Provider実測の取得に失敗しました");
+      toast.error("OpenRouter 側の実測を取得できませんでした。しばらくしてからもう一度お試しください");
     } finally {
       setRefreshing(false);
     }
@@ -105,25 +110,25 @@ export function OpenRouterQuotaObservation() {
       </div>
       {local && (
         <div data-testid="openrouter-local-quota" className="grid gap-1 sm:grid-cols-5">
-          <div><span className="block text-[10px] text-muted-foreground">設定上限</span>{fmt(local.configured_limit)}</div>
-          <div><span className="block text-[10px] text-muted-foreground">安全量</span>{fmt(local.safety_margin)}</div>
-          <div><span className="block text-[10px] text-muted-foreground">実効cap</span>{fmt(local.effective_cap)}</div>
-          <div><span className="block text-[10px] text-muted-foreground">ローカル使用済み</span>{fmt(local.used)}</div>
-          <div><span className="block text-[10px] text-muted-foreground">ローカル予約中</span>{fmt(local.reserved)}</div>
+          <div><span className="block text-xs text-muted-foreground">設定上限</span>{fmt(local.configured_limit)}</div>
+          <div><span className="block text-xs text-muted-foreground">安全量</span>{fmt(local.safety_margin)}</div>
+          <div><span className="block text-xs text-muted-foreground">停止上限</span>{fmt(local.effective_cap)}</div>
+          <div><span className="block text-xs text-muted-foreground">ローカル使用済み</span>{fmt(local.used)}</div>
+          <div><span className="block text-xs text-muted-foreground">ローカル予約中</span>{fmt(local.reserved)}</div>
         </div>
       )}
       <div data-testid="openrouter-provider-observed" role="status" className="space-y-1">
-        <div>Provider実測: {statusLabels[status] ?? status}</div>
+        <div>OpenRouter 側の実測: {readFailed && !view ? "読み込めませんでした（「実測を取得」でもう一度試せます）" : statusLabels[status] ?? status}</div>
         {hasValues && (
           <div className="grid gap-1 sm:grid-cols-4">
-            <div><span className="block text-[10px] text-muted-foreground">Provider使用済み</span>{fmt(observed.used as number)}</div>
-            <div><span className="block text-[10px] text-muted-foreground">Provider上限</span>{fmt(observed.limit as number)}</div>
-            <div><span className="block text-[10px] text-muted-foreground">Provider残量</span>{fmt(observed.remaining as number)}</div>
-            <div><span className="block text-[10px] text-muted-foreground">観測時刻</span>{observed.observed_at}</div>
+            <div><span className="block text-xs text-muted-foreground">OpenRouter 側の使用済み</span>{fmt(observed.used as number)}</div>
+            <div><span className="block text-xs text-muted-foreground">OpenRouter 側の上限</span>{fmt(observed.limit as number)}</div>
+            <div><span className="block text-xs text-muted-foreground">OpenRouter 側</span>残 {fmt(observed.remaining as number)}</div>
+            <div><span className="block text-xs text-muted-foreground">観測時刻</span>{formatJaDateTime(observed.observed_at)}</div>
           </div>
         )}
         {status === "failed" && <div>{failureLabels[observed?.failure ?? ""] ?? observed?.failure}（数値は表示しません）</div>}
-        <p className="text-muted-foreground">実測値は表示専用で、上限・予算・ルーティングは変更しません。契約Tierや無料利用資格の確認ではありません。</p>
+        <p className="text-muted-foreground">実測値は表示だけに使い、上限・予算・振り分けは変えません。契約の区分や無料で使える資格を確かめるものではありません。</p>
       </div>
     </section>
   );

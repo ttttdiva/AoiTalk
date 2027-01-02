@@ -26,6 +26,7 @@ export type CreateScopedMemoryRequest = {
   sessionId?: string;
   memoryType?: string;
   title?: string;
+  structuredData?: Record<string, unknown>;
   sourceRef?: string;
   evidenceRefs?: Array<Record<string, unknown>>;
   evidenceSpan?: Record<string, unknown>;
@@ -100,6 +101,7 @@ function createBody(data: CreateScopedMemoryRequest): Record<string, unknown> {
     ...(data.sessionId !== undefined ? { session_id: data.sessionId } : {}),
     ...(data.memoryType !== undefined ? { memory_type: data.memoryType } : {}),
     ...(data.title !== undefined ? { title: data.title } : {}),
+    ...(data.structuredData !== undefined ? { structured_data: data.structuredData } : {}),
     ...(data.sourceRef !== undefined ? { source_ref: data.sourceRef } : {}),
     ...(data.evidenceRefs !== undefined ? { evidence_refs: data.evidenceRefs } : {}),
     ...(data.evidenceSpan !== undefined ? { evidence_span: data.evidenceSpan } : {}),
@@ -185,28 +187,6 @@ export const memoryApi = {
       { method: "DELETE" },
     );
     return response.forgotten ?? 0;
-  },
-
-  async approve(id: string, version: number, reason?: string): Promise<ScopedMemory> {
-    const response = await fetchApi<ScopedMemoryMutation>(
-      `/api/memories/${encodeURIComponent(id)}/approve`,
-      {
-        method: "POST",
-        body: JSON.stringify({ version, ...(reason ? { reason } : {}) }),
-      },
-    );
-    return unwrapMemory(response);
-  },
-
-  async reject(id: string, version: number, reason?: string): Promise<ScopedMemory> {
-    const response = await fetchApi<ScopedMemoryMutation>(
-      `/api/memories/${encodeURIComponent(id)}/reject`,
-      {
-        method: "POST",
-        body: JSON.stringify({ version, ...(reason ? { reason } : {}) }),
-      },
-    );
-    return unwrapMemory(response);
   },
 
   async moveScope(

@@ -248,18 +248,6 @@ class ParentGitPublicationController:
         """Resolve the actor without allowing a worker context to self-escalate."""
 
         explicit = str(actor or "").strip()
-        try:
-            # Import lazily to keep this service independent from the normal
-            # LLM routing import graph.  Agent Team workers bind this context
-            # while they run; a worker cannot override it by passing the
-            # parent actor string to a leaked controller object.
-            from ..llm.tool_policy import get_current_agent_team_role
-
-            worker_role = str(get_current_agent_team_role() or "").strip()
-        except Exception:
-            worker_role = ""
-        if worker_role:
-            return worker_role
         return explicit or self.parent_actor
 
     def evaluate(

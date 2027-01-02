@@ -1,3 +1,4 @@
+import { workspacePalette } from "../../../components/workspace-palette";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as DocumentPicker from "expo-document-picker";
 import * as FileSystem from "expo-file-system/legacy";
@@ -85,10 +86,10 @@ import {
   type RuntimeFileSelection,
 } from "../../../components/apps/declarative-app-renderer";
 
-const BACKGROUND = "#11111b";
-const SURFACE = "#1e1e2e";
-const TEXT = "#cdd6f4";
-const MUTED = "#a6adc8";
+const BACKGROUND = workspacePalette.background;
+const SURFACE = workspacePalette.surface;
+const TEXT = workspacePalette.text;
+const MUTED = workspacePalette.muted;
 
 type AppDetailData = {
   app: AppSummary | null;
@@ -1998,11 +1999,11 @@ const styles = StyleSheet.create({
   },
   headerAction: { width: 44, height: 44, flexShrink: 0, margin: 0 },
   identityCard: { flexDirection: "row", alignItems: "center", backgroundColor: SURFACE, padding: 16, borderRadius: 14, marginBottom: 10 },
-  identityIcon: { width: 52, height: 52, borderRadius: 26, backgroundColor: "#313244", justifyContent: "center", alignItems: "center", marginRight: 12 },
+  identityIcon: { width: 52, height: 52, borderRadius: 26, backgroundColor: workspacePalette.raised, justifyContent: "center", alignItems: "center", marginRight: 12 },
   identityCopy: { flex: 1 },
   identityTitle: { color: TEXT, fontSize: 20, fontWeight: "700" },
   identityMeta: { color: MUTED, marginTop: 3 },
-  identityDescription: { color: "#bac2de", marginTop: 8, lineHeight: 19 },
+  identityDescription: { color: workspacePalette.secondary, marginTop: 8, lineHeight: 19 },
   section: { backgroundColor: SURFACE, padding: 14, borderRadius: 14, marginBottom: 10 },
   sectionTitle: { color: TEXT, fontWeight: "700", fontSize: 16, marginBottom: 10 },
   bodyText: { color: TEXT, lineHeight: 20 },
@@ -2019,13 +2020,13 @@ const styles = StyleSheet.create({
   previewText: { color: TEXT, fontFamily: "monospace", fontSize: 12 },
   chipRow: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
   chip: { marginBottom: 4 },
-  jobRow: { flexDirection: "row", alignItems: "center", borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: "#313244", paddingVertical: 8 },
+  jobRow: { flexDirection: "row", alignItems: "center", borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: workspacePalette.raised, paddingVertical: 8 },
   jobCopy: { flex: 1 },
   jobActions: { flexDirection: "row" },
-  releaseRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: "#313244", paddingVertical: 6, gap: 8 },
+  releaseRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: workspacePalette.raised, paddingVertical: 6, gap: 8 },
   activeReleaseText: { color: "#a6e3a1", fontSize: 11 },
-  fileRow: { color: "#bac2de", fontSize: 13, paddingVertical: 3 },
-  bottomDivider: { marginVertical: 12, backgroundColor: "#313244" },
+  fileRow: { color: workspacePalette.secondary, fontSize: 13, paddingVertical: 3 },
+  bottomDivider: { marginVertical: 12, backgroundColor: workspacePalette.raised },
   error: { color: "#f38ba8", padding: 16 },
   logText: { color: TEXT, fontFamily: "monospace", maxHeight: 320 },
   runtimeLogSurface: { backgroundColor: "#0b0b12", padding: 10, borderRadius: 8, marginTop: 8 },

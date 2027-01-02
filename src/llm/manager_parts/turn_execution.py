@@ -12,6 +12,7 @@ from dataclasses import replace
 import inspect
 import json
 import logging
+import re
 import threading
 import time
 import uuid
@@ -24,6 +25,7 @@ from ..native_runtime import (
     NativeModelSettings as ModelSettings,
     begin_timing_id,
     emit_timing_event,
+    native_tool_description,
     reset_timing_id,
 )
 from ..conversation_context import (
@@ -35,8 +37,6 @@ from ..conversation_context import (
     stable_cache_key,
 )
 from ..generation_policy import GenerationProfile, get_client_generation_policy
-from ..generation_error import tool_execution_blocked_failure
-from ..graph_plan_receipt import accepted_graph_plan_receipt
 from ..provider_terminal import FAILED_TERMINAL_STATES, sanitize_terminal_evidence
 from ..agentic_completion import (
     AUTHORITATIVE_TASK_MUTATION_TOOLS,
@@ -106,21 +106,21 @@ from ...services.runtime_policy_utils import (
     reset_current_continuation_state,
     set_current_continuation_state,
 )
-from ...services.turn_context import get_turn_context
+from ...services.turn_context import get_turn_context, usage_ledger_suppressed
+from ...persona_slot import current as persona
 from ...services.outbound_privacy_service import (
     OutboundPrivacyGateway,
     reset_privacy_policy_context,
     set_privacy_policy_context,
 )
 from ..generation_cancellation import (
-    AgentDialogueInputPending,
     GenerationInterrupted,
     PlanningInteractionTerminated,
     reset_current_generation_mutation_gate,
     set_current_generation_mutation_gate,
 )
 from ..runtime_tool_registry import build_runtime_tool_registry
-from ...tools.core import safe_argument_rejection
+from ...tools.core import safe_argument_rejection, safe_authority_denial
 from ..unified_turn_runtime import (
     ToolNoProgressGuard,
     activate_tool_no_progress_guard,
@@ -160,9 +160,11 @@ _OWNER_PROGRESS_EVENTS = frozenset(
         "tool_start",
         "tool_end",
         "llm_timing",
+        "generation_phase",
     }
 )
 _OWNER_PROGRESS_EVENT_KEYS: dict[str, frozenset[str]] = {
+    "generation_phase": frozenset({"phase"}),
     "assistant_text": frozenset({"text", "round"}),
     "thinking": frozenset({"text", "kind", "round"}),
     "tool_start": frozenset(
@@ -222,6 +224,21 @@ _OWNER_PROGRESS_EVENT_KEYS: dict[str, frozenset[str]] = {
             "list_truncated",
             "catalog_complete",
             "proof_status",
+            "media_registered",
+            "media_runtime_available",
+            "media_advertised",
+            "media_prefilter_candidate",
+            "media_bound_aoi_tools",
+            "media_client_ids_permit",
+            "media_bound_ids_permit",
+            "media_revision_permits",
+            "media_scope_permits",
+            "media_strict_filter_active",
+            "media_strict_permits",
+            "media_planning_filter_active",
+            "media_native_enabled",
+            "media_context_suppressed",
+            "media_suppressed_scope_permits",
             "expected_controls_known",
             "actual_sender_entered",
             "sdk_call_boundary_reached",
@@ -255,8 +272,15 @@ _OWNER_TOOL_RESULT_KEYS = frozenset(
         "synthetic",
         "not_executed",
         "argument_rejection",
+        # Why a call failed or was refused.  Without these the durable
+        # AgentRun receipt records every refusal as ``tool_execution_failed``.
+        "authority_denial",
+        "error_code",
+        "outcome",
+        "system_failure",
     }
 )
+_OWNER_TOOL_RESULT_CODE_RE = re.compile(r"[a-z][a-z0-9_:.-]{1,95}")
 _OWNER_PROGRESS_TEXT_LIMIT = 12_000
 
 
@@ -297,6 +321,20 @@ def _owner_progress_payload(
                     if rejection:
                         projected_result[result_key] = rejection
                     continue
+                if result_key == "authority_denial":
+                    denial = safe_authority_denial(result_value)
+                    if denial:
+                        projected_result[result_key] = denial
+                    continue
+                if result_key in {"error_code", "outcome"}:
+                    # Fixed server codes only; free text never crosses here.
+                    if isinstance(result_value, str) and _OWNER_TOOL_RESULT_CODE_RE.fullmatch(result_value):
+                        projected_result[result_key] = result_value
+                    continue
+                if result_key == "system_failure":
+                    if isinstance(result_value, bool):
+                        projected_result[result_key] = result_value
+                    continue
                 if result_key in {"output", "error"} and result_value is not None:
                     projected_result[result_key] = str(result_value)[
                         :_OWNER_PROGRESS_TEXT_LIMIT
@@ -326,6 +364,12 @@ def _owner_progress_payload(
         elif isinstance(value, (bool, int, float)) or value is None:
             projected[key] = value
     return projected
+
+
+
+
+
+
 
 
 def _configure_turn_context_snapshot(client: Any, runner: Any) -> None:
@@ -680,6 +724,22 @@ def _turn_task_record_postcondition_verified(record: Any) -> bool:
                 return text.casefold()
         if key == "due_date":
             return text[:10].casefold()
+        if key == "status":
+            # The tool accepts spellings such as ``completed`` and stores the
+            # canonical status; compare what both sides mean, not how they are written.
+            try:
+                from ...services.task_management._shared import normalize_task_status
+
+                return normalize_task_status(text)
+            except Exception:
+                return text.casefold()
+        if key == "priority":
+            try:
+                from ...services.task_management._shared import normalize_priority
+
+                return normalize_priority(text)
+            except Exception:
+                return text.casefold()
         return text.casefold()
 
     # ``due_date`` is normalized by the task tool into a date-only start_at
@@ -738,11 +798,48 @@ def _turn_task_record_postcondition_verified(record: Any) -> bool:
             }:
                 return False
             continue
+        if (
+            argument_key in {"start_at", "end_at"}
+            and re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(expected).strip())
+        ):
+            # A date-only request moves the day and keeps the stored time of day.
+            if str(observed).strip()[:10] != str(expected).strip():
+                return False
+            continue
         if _normalized_expected_value(argument_key, observed) != (
             _normalized_expected_value(argument_key, expected)
         ):
             return False
     return True
+
+
+def _turn_requested_task_mutation_tools(user_input: Any) -> set[str]:
+    """The deterministic Task mutations the producer tracks for this request.
+
+    Only an explicit create request is tracked: for every other wording
+    (``<Task> を完了にして``, a reschedule, a delete) this is empty and the
+    published evidence carries no required tool.
+    """
+
+    request_text = str(user_input or "")
+    if request_text.strip() and not _simple_task_request_is_explicit(request_text):
+        return set()
+    try:
+        requested = requested_deterministic_task_mutation_tools(request_text)
+    except Exception:  # noqa: BLE001 - compatibility clients may omit policy
+        requested = set()
+    required = {
+        str(name).strip().casefold()
+        for name in requested
+        if str(name).strip().casefold() in DETERMINISTIC_TASK_MUTATION_TOOLS
+    }
+    # A primary create/update mutation carries its schedule fields;
+    # requiring a second schedule_task call would amplify a simple
+    # task request and is already excluded by the missing-mutation
+    # guard in agentic_completion.py.
+    if {"create_task", "update_task"}.intersection(required):
+        required.discard("schedule_task")
+    return required
 
 
 class TurnExecutionMixin:
@@ -1026,17 +1123,10 @@ class TurnExecutionMixin:
         generation_policy: Any | None = None,
         tool_free: bool = False,
     ) -> str:
-        # Snapshot this immutable policy before any await.  Do not read the
-        # shared client attribute again while the runner is active.
-        graph_context = copy.deepcopy(
-            getattr(self, "_agent_required_tool_graph_context", None)
-        ) if (
-            required_tool_name == "delegate_plan"
-            and getattr(self, "_agent_required_tool_name", None) == "delegate_plan"
-        ) else None
         turn = get_turn_context()
+        private_window = persona().private_window()
         suppress_automatic_context = bool(
-            getattr(turn, "suppress_automatic_context", False)
+            getattr(turn, "suppress_automatic_context", False) or private_window is not None
         )
         turn_snapshot = _native_turn_result_snapshot.get()
         usage_batch_id = uuid.uuid4().hex
@@ -1085,39 +1175,15 @@ class TurnExecutionMixin:
                 generation_policy=run_generation_policy,
             )
         )
-        if isinstance(graph_context, dict) and graph_context and not tool_free:
-            # The verified graph supplies its frozen roster. Project the existing
-            # graph branch locally so both the runner and cache see that contract.
-            projected_tools = []
-            for tool in agent.tools:
-                if tool.name != "delegate_plan":
-                    projected_tools.append(tool)
-                    continue
-                parameters = []
-                for param in tool.parameters:
-                    if param.name == "planning":
-                        schema = copy.deepcopy(param.schema["anyOf"][0])
-                        param = replace(
-                            param, required=True, schema=schema,
-                            description="Planning options; the fixed graph roster is supplied by the server.",
-                        )
-                    elif param.name == "work_role":
-                        param = replace(
-                            param, enum=["researcher", "writer", "data_worker", "general_worker"],
-                            description="Parent work role; child code_worker is selected by the fixed graph.",
-                        )
-                    parameters.append(param)
-                projected_tools.append(replace(tool, parameters=parameters))
-            agent = replace(agent, tools=projected_tools)
         # Cache fingerprints must describe the same effective schemas sent to
         # the provider, not the full registry held by ``agent.tools``.  The
-        # latter includes deferred Apps/Spotify/media definitions and can
+        # latter includes deferred Apps/media definitions and can
         # retain stale contextual entries when a fixed provider registry is
         # reused across turns.  Required-tool turns intentionally keep their
         # already narrow allowlist.
         cache_tools = (
             []
-            if tool_free or (suppress_automatic_context and not graph_context)
+            if tool_free or suppress_automatic_context
             else list(getattr(agent, "tools", []))
         )
         if (
@@ -1138,7 +1204,7 @@ class TurnExecutionMixin:
                 # with General/App activation.  Include that text in
                 # the cache fingerprint so a prior turn cannot reuse a stale
                 # Team roster prompt.
-                "description": str(getattr(tool, "description", "") or ""),
+                "description": native_tool_description(tool),
                 "parameters": tool.to_json_schema(),
             }
             for tool in cache_tools
@@ -1205,14 +1271,16 @@ class TurnExecutionMixin:
             privacy_gateway = getattr(self._turn_runner, "privacy_gateway", None)
             expected_session_id = effective_session_id
             expected_user_id = effective_user_id
+            # A speaker window is stateless but still subject to this user's
+            # ordinary project and session privacy policy.
             privacy_session_context = (
                 {}
-                if suppress_automatic_context
+                if suppress_automatic_context and private_window is None
                 else getattr(self, "_privacy_session_context", None)
             )
             privacy_project_metadata = (
                 {}
-                if suppress_automatic_context
+                if suppress_automatic_context and private_window is None
                 else getattr(self, "_privacy_project_metadata", None)
             )
             if not isinstance(privacy_gateway, OutboundPrivacyGateway) or (
@@ -1245,14 +1313,18 @@ class TurnExecutionMixin:
             state.fingerprint = state_fingerprint
             self._turn_runner.conversation_state_mode = state_mode_before
             self._turn_runner.provider_state = state
-            self._turn_runner.prompt_cache_key = prompt_cache_key
+            self._turn_runner.prompt_cache_key = None if private_window is not None else prompt_cache_key
             self._turn_runner.prompt_cache_retention = (
                 str(_config_get(self.config, "openai.prompt_cache_retention", "") or "").strip()
                 or None
             )
+            if private_window is not None:
+                self._turn_runner.prompt_cache_retention = None
             _configure_turn_context_snapshot(self, self._turn_runner)
             turn_snapshot = _native_turn_result_snapshot.get()
-            if turn_snapshot is not None and "model_transcript" in turn_snapshot:
+            if private_window is not None:
+                authoritative_source, active_source = [], []
+            elif turn_snapshot is not None and "model_transcript" in turn_snapshot:
                 # A continuation/review belongs to the same logical turn even
                 # when another task has already written the client's shared
                 # history fields.  Prefer the task-local checkpoint so the
@@ -1306,7 +1378,7 @@ class TurnExecutionMixin:
             # ``load_tool_pack`` mutates the client session while the native
             # runner is in its tool loop.  Resolve the effective registry on
             # every provider round so a newly loaded pack (for example the
-            # Agent Team delegate) is exposed as an actual function schema.
+            # child Job) is exposed as an actual function schema.
 
             def _native_tools_provider(_agent: Agent):
                 return self._get_effective_tools_for_current_session()
@@ -1343,19 +1415,6 @@ class TurnExecutionMixin:
                 )
             ):
                 run_kwargs["tool_free"] = True
-            if (
-                isinstance(graph_context, dict) and graph_context
-                and required_tool_name == "delegate_plan" and not tool_free
-                and "tool_result_completion_check" in runner_parameters
-            ):
-                def _graph_plan_completion_check(record):
-                    if accepted_graph_plan_receipt(
-                        record, source=graph_context.get("source"), graph=graph_context
-                    ):
-                        return "計画の作成を開始しました。"
-                    return None
-
-                run_kwargs["tool_result_completion_check"] = _graph_plan_completion_check
             # NativeRunResult can classify an empty final response without
             # raising. Reset the attempt-local marker before running so a
             # previous turn cannot leak its failure into this one.
@@ -1364,14 +1423,13 @@ class TurnExecutionMixin:
                 self._last_provider_terminal_evidence = None
                 self._last_provider_failure = None
             try:
+                if private_window is not None:
+                    await private_window.check_before_send(self)
                 result = await self._turn_runner.run(
                     agent,
                     context,
                     **run_kwargs,
                 )
-            except AgentDialogueInputPending as pending:
-                await self._persist_native_pending_usage(pending, agent)
-                raise
             finally:
                 if previous_max_tool_rounds is not None:
                     self._turn_runner.max_tool_rounds = previous_max_tool_rounds
@@ -1456,18 +1514,6 @@ class TurnExecutionMixin:
                 getattr(result, "stopped_reason", None)
             )
         result_tool_records = list(getattr(result, "tool_calls", None) or [])
-        graph_receipt_accepted = None
-        if isinstance(graph_context, dict) and graph_context:
-            graph_receipt_accepted = any(
-                accepted_graph_plan_receipt(
-                    record, source=graph_context.get("source"), graph=graph_context
-                )
-                for record in result_tool_records
-            )
-            if not graph_receipt_accepted and result_generation_failure is None:
-                result_generation_failure = tool_execution_blocked_failure(
-                    source="required_delegate_plan_receipt"
-                )
         result_provider_terminal = sanitize_terminal_evidence(
             getattr(result, "provider_terminal", None)
         )
@@ -1543,9 +1589,18 @@ class TurnExecutionMixin:
                     if isinstance(item, dict)
                 ],
                 failure=result_generation_failure,
+                provider_terminal=result_provider_terminal,
                 usage_batch_id=usage_batch_id,
             )
         await self._record_native_usage(result, agent)
+        if private_window is not None:
+            # Usage survives the request, private model input never becomes a
+            # shared transcript, a continuation or a summarization candidate.
+            if turn_snapshot is not None:
+                turn_snapshot.pop("result_model_transcript", None)
+                turn_snapshot.pop("context_snapshots", None)
+            self._last_generation_failure = result_generation_failure
+            return str(result.final_output or "")
         if (
             authoritative_before
             and active_before
@@ -1615,10 +1670,6 @@ class TurnExecutionMixin:
                     self.history_manager.set_model_messages(active_model_transcript)
         if result_tool_records:
             print(f"[AgentLLMClient] Tool messages found: {len(result_tool_records)}")
-        if graph_receipt_accepted is not None:
-            if result_generation_failure is not None:
-                return result_generation_failure.user_message
-            return "計画の作成を開始しました。"
         if required_tool_name and not any(
             record.tool == required_tool_name and record.successful
             for record in result_tool_records
@@ -1638,9 +1689,10 @@ class TurnExecutionMixin:
         # A direct low-level call without a turn snapshot may use the trusted
         # task-local value captured before the first write.
         ambient_agent_run_id = get_current_agent_run_id()
-        if bool(getattr(get_turn_context(), "suppress_automatic_context", False)):
+        if usage_ledger_suppressed():
             # Help is a read-only controller projection; its provider usage is
             # deliberately not attributed to the user's ordinary chat ledger.
+            # A Job turn is recorded.
             return
         records = list(getattr(result, "usage_records", None) or [])
         if not records:
@@ -1706,6 +1758,7 @@ class TurnExecutionMixin:
                 model=requested_model,
                 requested_model=requested_model,
                 resolved_model=usage.get("resolved_model"),
+                reported_total_tokens=usage.get("total_tokens"),
                 provider_reported_cost=usage.get("provider_reported_cost"),
                 provider_reported_cost_details=usage.get(
                     "provider_reported_cost_details"
@@ -1737,6 +1790,8 @@ class TurnExecutionMixin:
                 agent_run_id=agent_run_id,
                 agent_name=agent_name,
                 request_type="chat",
+                latency_ms=int(usage.get("duration_ms") or 0),
+                ttft_ms=usage.get("ttft_ms"),
                 quota_reservation_id=usage.get("quota_reservation_id"),
                 billing_scope_id=usage.get("billing_scope_id"),
             )
@@ -1827,63 +1882,6 @@ class TurnExecutionMixin:
             return list(turn_snapshot.get("tool_records") or [])
         return list(getattr(self, "_last_turn_tool_records", None) or [])
 
-    async def _persist_native_pending_usage(
-        self,
-        pending: AgentDialogueInputPending,
-        agent: Agent,
-    ) -> None:
-        """Publish and account provider receipts before a durable pause exits.
-
-        The native runner cannot return ``NativeRunResult`` after the durable
-        question transaction raises its control signal. Preserve the normal
-        run-keyed publication/accounting path here while keeping the signal
-        itself untouched. An absent receipt remains unknown and is therefore
-        intentionally left to the existing fail-closed budget guard.
-        """
-
-        records = [
-            dict(item)
-            for item in (getattr(pending, "_native_usage_records", None) or [])
-            if isinstance(item, dict)
-        ]
-        tool_records = [
-            dict(item)
-            for item in (getattr(pending, "_native_tool_records", None) or [])
-            if isinstance(item, dict)
-        ]
-        if not records and not tool_records:
-            return
-        turn_snapshot = _native_turn_result_snapshot.get()
-        try:
-            self._publish_native_agent_run_state(
-                get_current_agent_run_id(),
-                tool_records=tool_records,
-                usage_records=records,
-                usage_batch_id=(
-                    str((turn_snapshot or {}).get("native_usage_batch_id") or "")
-                    or None
-                ),
-            )
-        except Exception:
-            # Never replace the durable question control flow with an
-            # observability failure.
-            logger.warning(
-                "Failed to publish native usage for dialogue input pause",
-                exc_info=True,
-            )
-        if records:
-            try:
-                await self._record_native_usage(
-                    SimpleNamespace(usage_records=records),
-                    agent,
-                )
-            except Exception:
-                # The run-keyed snapshot still lets the terminal failure path carry
-                # the receipt to AgentRun/Dialogue accounting; preserve pause.
-                logger.warning(
-                    "Failed to persist native usage for dialogue input pause",
-                    exc_info=True,
-                )
 
     def _publish_native_agent_run_state(
         self,
@@ -1893,6 +1891,7 @@ class TurnExecutionMixin:
         usage_records: list[dict[str, Any]] | None = None,
         failure: Any = None,
         usage_batch_id: str | None = None,
+        provider_terminal: Any = None,
     ) -> None:
         """Publish attempt evidence under the owning AgentRun id.
 
@@ -1957,6 +1956,7 @@ class TurnExecutionMixin:
                         continue
                 if not normalized_record:
                     continue
+                normalized_record["_complete_provider_usage"] = item.get("_complete_provider_usage") is True
                 reasoning_flag = item.get("output_includes_reasoning")
                 if isinstance(reasoning_flag, bool):
                     normalized_record["output_includes_reasoning"] = reasoning_flag
@@ -1997,6 +1997,9 @@ class TurnExecutionMixin:
                 source = item.get("total_tokens_source")
                 if source in {"reported", "derived", "mixed"}:
                     total_sources.add(source)
+            for key in ("cached_tokens", "reasoning_tokens", "cost_micros"):
+                if any(key not in item for item in usage_receipts.values()):
+                    usage.pop(key, None)
             if len(reasoning_flags) == 1:
                 usage["output_includes_reasoning"] = next(iter(reasoning_flags))
             if len(total_sources) == 1:
@@ -2008,7 +2011,14 @@ class TurnExecutionMixin:
                 "tool_calls": list(tool_records or ()),
                 "usage": usage,
                 "_usage_receipts": usage_receipts,
+                "usage_receipt_count": len(usage_receipts),
+                "usage_complete": bool(usage_receipts) and all(
+                    item.get("_complete_provider_usage") is True for item in usage_receipts.values()
+                ),
             }
+            terminal = sanitize_terminal_evidence(provider_terminal)
+            if terminal is not None:
+                payload["provider_terminal"] = terminal
             if failure_text:
                 payload["failure"] = failure_text
             states[normalized_run_id] = payload
@@ -2037,7 +2047,13 @@ class TurnExecutionMixin:
             payload = {
                 "tool_calls": list(state.get("tool_calls") or ()),
                 "usage": dict(state.get("usage") or {}),
+                "usage_receipt_count": state.get("usage_receipt_count"),
+                "usage_complete": state.get("usage_complete") is True,
             }
+            terminal = sanitize_terminal_evidence(state.get("provider_terminal"))
+            if terminal is not None:
+                payload["provider_terminal"] = terminal
+                payload["provider_terminal_run_id"] = normalized_run_id
             if state.get("failure"):
                 payload["failure"] = str(state["failure"])
             return payload
@@ -2121,28 +2137,7 @@ class TurnExecutionMixin:
         duplicate_search_succeeded = False
 
         def _requested_task_mutation_tools() -> set[str]:
-            request_text = str(user_input or "")
-            if request_text.strip() and not _simple_task_request_is_explicit(
-                request_text
-            ):
-                return set()
-            try:
-                requested = requested_deterministic_task_mutation_tools(request_text)
-            except Exception:  # noqa: BLE001 - compatibility clients may omit policy
-                requested = set()
-            required = {
-                str(name).strip().casefold()
-                for name in requested
-                if str(name).strip().casefold()
-                in DETERMINISTIC_TASK_MUTATION_TOOLS
-            }
-            # A primary create/update mutation carries its schedule fields;
-            # requiring a second schedule_task call would amplify a simple
-            # task request and is already excluded by the missing-mutation
-            # guard in agentic_completion.py.
-            if {"create_task", "update_task"}.intersection(required):
-                required.discard("schedule_task")
-            return required
+            return _turn_requested_task_mutation_tools(user_input)
 
         def _successful_empty_search_record(record: Any) -> bool:
             if _turn_tool_record_name(record).casefold() not in {
@@ -2246,7 +2241,9 @@ class TurnExecutionMixin:
             if not semantic_records:
                 semantic_records = list(latest_attempt_tool_records)
             unexpected_successful_mutation = (
-                _simple_task_has_unexpected_successful_mutation(semantic_records)
+                _simple_task_has_unexpected_successful_mutation(
+                    semantic_records, expected=required_tools
+                )
             )
 
             # Only records from the current logical mutation chain that carry
@@ -2262,10 +2259,16 @@ class TurnExecutionMixin:
             ]
             ambiguous_create = len(successful_create_records) > 1
             for required_name in sorted(required_tools):
+                # Moving a Task's dates is the same operation through either tool.
+                accepted_names = (
+                    {"update_task", "schedule_task"}
+                    if required_name in {"update_task", "schedule_task"}
+                    else {required_name}
+                )
                 candidates = [
                     record
                     for record in reversed(semantic_records)
-                    if _turn_tool_record_name(record).casefold() == required_name
+                    if _turn_tool_record_name(record).casefold() in accepted_names
                     and _turn_task_record_postcondition_verified(record)
                 ]
                 if candidates:
@@ -2355,13 +2358,37 @@ class TurnExecutionMixin:
         )
         response_state: dict[str, str] = {"value": ""}
 
+        continuation_text_pending = False
+
         async def _forward_work_progress(
             event_type: str,
             payload: dict[str, Any],
         ) -> None:
-            """Forward audited work progress while hiding nested lifecycle text."""
+            """Forward work text and audited progress without nested terminal events."""
+            nonlocal continuation_text_pending
 
             if stream_callback is None:
+                return
+            if event_type == "stream_start" and payload.get("status") == "provider_continuation":
+                continuation_text_pending = False
+                result = stream_callback(event_type, payload)
+                if inspect.isawaitable(result):
+                    await result
+                return
+            if event_type == "stream_token":
+                content = payload.get("content") if isinstance(payload, dict) else None
+                if not isinstance(content, str) or not content:
+                    return
+                if continuation_text_pending:
+                    continuation_text_pending = False
+                    result = stream_callback(
+                        "stream_start", {"status": "agentic", "message": "応答を更新しています"}
+                    )
+                    if inspect.isawaitable(result):
+                        await result
+                result = stream_callback("stream_token", {"content": content})
+                if inspect.isawaitable(result):
+                    await result
                 return
             projected = _owner_progress_payload(event_type, payload)
             if projected is None:
@@ -2444,6 +2471,8 @@ class TurnExecutionMixin:
                     turn_snapshot.update(saved_turn_snapshot)
 
         async def _run_continuation_once(prompt: str) -> str:
+            nonlocal continuation_text_pending
+            continuation_text_pending = True
             missing_mutations = required_project_mutation_tools_missing(
                 user_input,
                 latest_work_tool_records,
@@ -2487,6 +2516,23 @@ class TurnExecutionMixin:
             capture_latest_work_tool_records()
             return response
 
+        try:
+            effective_tools = list(self._get_effective_tools_for_current_session())
+        except Exception:  # noqa: BLE001 - lightweight integration clients
+            agent_tools = getattr(agent, "tools", None)
+            effective_tools = list(agent_tools) if agent_tools is not None else None
+
+        def _write_tools_available() -> bool | None:
+            try:
+                current_tools = list(self._get_effective_tools_for_current_session())
+            except Exception:  # noqa: BLE001 - lightweight integration clients
+                current_tools = effective_tools
+            names = [str(getattr(tool, "name", "") or "") for tool in current_tools or ()]
+            available = tool_names_can_write_files(names)
+            if available is False and "load_tool_pack" in names:
+                return None
+            return available
+
         response = await run_agentic_completion_loop_async(
             # The outer review loop reads profile/config after awaits.  Pass a
             # turn-local immutable-shaped view so another concurrent turn
@@ -2495,12 +2541,10 @@ class TurnExecutionMixin:
             run_once=_run_once,
             run_review_once=_run_review_once,
             run_continuation_once=_run_continuation_once,
+            tools_available=(bool(effective_tools) if effective_tools is not None else None),
             # A turn without file-write tools is never sent back to retry a
             # write it cannot make (for example a general Chat answer).
-            write_tools_available=tool_names_can_write_files(
-                str(getattr(tool, "name", "") or "")
-                for tool in getattr(agent, "tools", ()) or ()
-            ),
+            write_tools_available=_write_tools_available,
             context=review_context,
             stream_callback=stream_callback,
             user_input=user_input,
@@ -2556,6 +2600,7 @@ class TurnExecutionMixin:
                     if turn_snapshot is not None
                     else None
                 ),
+                provider_terminal=(turn_snapshot or {}).get("provider_terminal"),
                 usage_batch_id=(
                     str((turn_snapshot or {}).get("native_usage_batch_id") or "")
                     or None
@@ -2608,7 +2653,7 @@ class TurnExecutionMixin:
         """Generate response asynchronously using character agent with tools"""
         self.current_assistant_message_id = None
         native_turn_snapshot_token = _native_turn_result_snapshot.set({})
-        # Agent Team delegates bind attempt-local ContextVars.  Establish a
+        # Job Step attempts bind attempt-local ContextVars.  Establish a
         # clean baseline here so the finally block can restore the parent
         # generation context even when a provider worker outlives cancellation.
         # The old worker keeps its copied gate object (which is blocked on an
@@ -2675,8 +2720,12 @@ class TurnExecutionMixin:
             suppress_automatic_context = bool(
                 getattr(get_turn_context(), "suppress_automatic_context", False)
             )
+            private_window = persona().private_window()
+            if private_window is not None:
+                private_window.verify(self)
             direct_social = (
-                not suppress_automatic_context
+                private_window is None
+                and not suppress_automatic_context
                 and is_direct_social_turn(user_input)
                 and not self._required_command_tool_name(user_input)
             )
@@ -2687,17 +2736,20 @@ class TurnExecutionMixin:
                 if suppress_automatic_context
                 else await self._resolve_project_context()
             )
-            project_token = set_runtime_project_context(project_context)
+            project_token = set_runtime_project_context(
+                None if private_window is not None else project_context
+            )
             # Project-scoped skills/tools are intentionally discovered per turn so
             # edits made during the previous turn are visible without a restart.
             previous_registry_project = getattr(self, "_runtime_registry_project_id", None)
             registry_project = (
                 previous_registry_project
-                if suppress_automatic_context
+                if suppress_automatic_context or private_window is not None
                 else str((project_context or {}).get("id") or "") or None
             )
             if (
-                not suppress_automatic_context
+                private_window is None
+                and not suppress_automatic_context
                 and not direct_social
                 and (project_context or previous_registry_project is not None)
             ):
@@ -2732,25 +2784,26 @@ class TurnExecutionMixin:
             self._runtime_registry_project_id = registry_project
             self._current_context_bundle = (
                 None
-                if suppress_automatic_context or direct_social
+                if private_window is not None or suppress_automatic_context or direct_social
                 else await self._build_context_bundle_for_prompt(
                     user_input, project_context, stream_callback
                 )
             )
 
             if (
-                not suppress_automatic_context
+                private_window is None
+                and not suppress_automatic_context
                 and self.memory_manager
                 and not self.memory_manager.is_initialized()
             ):
                 await self.memory_manager.initialize()
 
-            if not suppress_automatic_context:
+            if private_window is None and not suppress_automatic_context:
                 await self._sync_history_with_current_session()
 
             # Bind the effective policy before any reasoning/specialist/tool
             # child is spawned.  Contextvars make this inherited by nested
-            # Agent Team calls while keeping concurrent sessions isolated.
+            # Job Step calls while keeping concurrent sessions isolated.
             self._privacy_project_metadata = (
                 {}
                 if suppress_automatic_context
@@ -2782,6 +2835,22 @@ class TurnExecutionMixin:
                 session_context=privacy_session_context,
                 project_metadata=self._privacy_project_metadata,
             )
+
+            if private_window is not None:
+                external_persistence = True
+                self._current_prompt_dynamic_context = []
+                self._current_prompt_stable_context = []
+                self._current_tool_hint_context = ""
+                self._current_memory_recall_context = ""
+                self._current_project_cache_revision = ""
+                return await persona().respond_in_window(
+                    self,
+                    private_window,
+                    user_input,
+                    image_data=image_data,
+                    stream_callback=stream_callback,
+                    generation_policy=generation_policy,
+                )
 
             # Pre-routing is advisory only: the Host builds the currently
             # authorized pack set, Jev may select one ID, and the Host
@@ -2842,15 +2911,9 @@ class TurnExecutionMixin:
             # Keep role boundaries intact.  The legacy text rendering remains
             # available for diagnostics and compatibility callers, but is no
             # longer used as the model transcript.
-            memory_recall_started = time.perf_counter()
-            memory_recall = (
-                ""
-                if suppress_automatic_context
-                else await self._build_past_conversation_recall(user_input)
-            )
-            self._current_memory_recall_duration_ms = (
-                time.perf_counter() - memory_recall_started
-            ) * 1000
+            # Past-chat retrieval runs through the scoped search tool. An ordinary
+            # turn must not initiate an implicit query or reuse another turn's result.
+            self._current_memory_recall_duration_ms = 0.0
             tool_hint_started = time.perf_counter()
             tool_hint_context = (
                 ""
@@ -2863,7 +2926,6 @@ class TurnExecutionMixin:
             context = self._build_model_prompt_messages(
                 user_input,
                 tool_hint_context=tool_hint_context,
-                memory_recall=memory_recall,
                 project_context=project_context,
             )
             try:
@@ -2892,12 +2954,6 @@ class TurnExecutionMixin:
                 if suppress_automatic_context
                 else self._required_command_tool_name(user_input)
             )
-            internal_required_tool = getattr(self, "_agent_required_tool_name", None)
-            if (
-                internal_required_tool == "delegate_plan"
-                and getattr(self, "_agent_required_tool_graph_context", None)
-            ):
-                required_tool_name = internal_required_tool
             try:
                 available_tools = self._get_available_tools()
             except (AttributeError, TypeError):
@@ -3008,17 +3064,6 @@ class TurnExecutionMixin:
                     model_settings=self.agent.model_settings,
                 )
                 required_specialist_tool = None
-                if (
-                    required_tool_name == "delegate_plan"
-                    and internal_required_tool == "delegate_plan"
-                    and getattr(self, "_agent_required_tool_graph_context", None)
-                    and not any(self._tool_name(tool) == required_tool_name for tool in effective_agent.tools)
-                ):
-                    raise PlanningInteractionTerminated(
-                        reason="required_delegate_plan_unavailable",
-                        agent_run_status="failed",
-                        user_message="必須ツール `delegate_plan` を利用できません。",
-                    )
                 if required_tool_name:
                     effective_agent = self._agent_requiring_tool(
                         effective_agent,
@@ -3029,56 +3074,61 @@ class TurnExecutionMixin:
                         context, steering_callback, stream_callback
                     )
                 effective_user_input = get_current_user_input() or user_input
-                if required_tool_name:
-                    response = await self._run_once_with_agent(
-                        effective_agent,
-                        self._add_image_to_prompt_messages(context, image_data),
-                        stream_callback,
-                        required_tool_name=required_tool_name,
-                    )
-                elif required_specialist_tool:
-                    response = await self._run_once_with_agent(
-                        effective_agent,
-                        self._add_image_to_prompt_messages(context, image_data),
-                        stream_callback,
-                        required_tool_name=required_specialist_tool,
-                    )
-                else:
-                    response = await self._run_agentic_completion_loop(
+                async def _run_turn_generation() -> str:
+                    # edition:personal begin free-team
+                    if not required_tool_name:
+                        from ...services import aoidots_chat
+
+                        aoidots_route = aoidots_chat.chat_route(self, image=image_data)
+                        if aoidots_route is not None:
+                            answered = await aoidots_chat.run_chat_turn(
+                                self, aoidots_route, user_input, stream_callback=stream_callback,
+                                steering_callback=steering_callback,
+                            )
+                            if answered is not None:
+                                return answered
+                    # edition:personal end free-team
+                    if required_tool_name:
+                        return await self._run_once_with_agent(
+                            effective_agent,
+                            self._add_image_to_prompt_messages(context, image_data),
+                            stream_callback,
+                            required_tool_name=required_tool_name,
+                        )
+                    if required_specialist_tool:
+                        return await self._run_once_with_agent(
+                            effective_agent,
+                            self._add_image_to_prompt_messages(context, image_data),
+                            stream_callback,
+                            required_tool_name=required_specialist_tool,
+                        )
+                    return await self._run_agentic_completion_loop(
                         effective_agent,
                         self._add_image_to_prompt_messages(context, image_data),
                         stream_callback,
                         user_input=effective_user_input,
                     )
+
+                response = await _run_turn_generation()
             except Exception:
                 # The caller owns the terminal/user-visible error boundary.
                 # Logging here and re-raising duplicates the same traceback at
                 # outer boundaries such as HeartbeatRunner.
                 raise
 
-            image_event = None
-            scene_description = self._extract_scene_description(response or "")
             existing = getattr(self, "current_assistant_message_id", None)
             if not existing:
                 self.current_assistant_message_id = str(uuid.uuid4())
             assistant_message_id = self.current_assistant_message_id
-            if scene_description and not suppress_automatic_context:
-                visible_response = self._strip_scene_description_markers(response or "")
-                image_event = await self._generate_scene_image_async(
-                    scene_description,
+            if not suppress_automatic_context:
+                response = await persona().attach_response_media(
+                    self,
+                    response or "",
                     message_id=assistant_message_id,
+                    stream_callback=stream_callback,
+                    agent_run_id=get_current_agent_run_id(),
+                    user_text=effective_user_input or "",
                 )
-                response = visible_response or response
-                if image_event and image_event.get("tag"):
-                    response = f"{response}\n\n{image_event['tag']}".strip()
-                    if stream_callback:
-                        payload = {
-                            **image_event,
-                            "session_id": getattr(self, "current_session_id", None),
-                            "message_id": assistant_message_id,
-                            "agent_run_id": get_current_agent_run_id(),
-                        }
-                        await stream_callback("generated_image", payload)
 
             if (
                 not suppress_automatic_context
@@ -3140,7 +3190,7 @@ class TurnExecutionMixin:
             return response
         except GenerationInterrupted:
             # The bounded continuation snapshot is attached to the exception
-            # by the Agent Team delegate before the attempt-local state is
+            # by the child Job before the attempt-local state is
             # reset below.  Keep the exception on the original path while the
             # response handler builds the retry prompt from that snapshot.
             raise
@@ -3302,9 +3352,6 @@ class TurnExecutionMixin:
                         context,
                         stream_callback=callback,
                     )
-                except AgentDialogueInputPending as pending:
-                    await self._persist_native_pending_usage(pending, agent)
-                    raise
                 finally:
                     if previous_max_tool_rounds is not None:
                         self._turn_runner.max_tool_rounds = previous_max_tool_rounds
@@ -3355,6 +3402,7 @@ class TurnExecutionMixin:
                         if isinstance(item, dict)
                     ],
                     failure=getattr(result, "generation_failure", None),
+                    provider_terminal=result_provider_terminal,
                     usage_batch_id=(
                         str(
                             (turn_snapshot or {}).get("native_usage_batch_id")
@@ -3402,6 +3450,8 @@ class TurnExecutionMixin:
         )
 
         projected_route = session_generation_route_metadata_for(self)
+        if isinstance(projected_route, dict) and isinstance(projected_route.get("route_fallback"), dict):
+            metadata["route_fallback"] = projected_route["route_fallback"]
         current_route_source = metadata["route"]["route_source"]
         # Explicit response-model, Team, and other client-owned route stamps
         # remain authoritative.  The projection only fills the implicit Main
@@ -3450,11 +3500,21 @@ class TurnExecutionMixin:
             ),
         }
         if getattr(self, "_last_usage_records", None):
-            totals: Dict[str, float] = {}
+            totals: Dict[str, Any] = {}
             for record in self._last_usage_records:
                 for key, value in record.items():
-                    if isinstance(value, (int, float)):
-                        totals[key] = totals.get(key, 0) + value
+                    # bool is an int subclass; summing the reasoning flag
+                    # would store 1 instead of true and lose its meaning.
+                    if isinstance(value, bool) or not isinstance(value, (int, float)):
+                        continue
+                    totals[key] = totals.get(key, 0) + value
+            reasoning_flags = {
+                record.get("output_includes_reasoning")
+                for record in self._last_usage_records
+                if isinstance(record.get("output_includes_reasoning"), bool)
+            }
+            if len(reasoning_flags) == 1:
+                totals["output_includes_reasoning"] = next(iter(reasoning_flags))
             totals["requests"] = len(self._last_usage_records)
             metadata["cache_usage"] = totals
         return metadata

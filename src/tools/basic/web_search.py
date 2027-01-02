@@ -24,6 +24,7 @@ from ...services.quick_search_service import (
     SearchProviderConfigError,
     get_search_provider,
     local_web_search,
+    local_web_search_async,
 )
 from ...services.deep_research_service import (
     DeepResearchProviderError,
@@ -32,22 +33,15 @@ from ...services.deep_research_service import (
 from ...services.search_egress_policy import (
     SearchEgressPreconditionError,
     assert_openai_hosted_search_ready,
-    assert_public_search_egress_approved,
     is_enterprise_profile,
     search_egress_error_message,
 )
+from ... import feature_modules
 from ...services.outbound_privacy_service import (
     ExternalProviderBlocked,
     OutboundPrivacyGateway,
     PrivacyError,
     get_privacy_policy_context,
-)
-from .x_search import (
-    format_yahoo_x_results,
-    is_x_url,
-    looks_like_x_search_request,
-    search_yahoo_realtime_sync,
-    yahoo_result_has_results,
 )
 
 
@@ -465,7 +459,8 @@ def openai_web_search_impl(
     *,
     _privacy_gateway: OutboundPrivacyGateway | None = None,
     _resolved_model: str | None = None,
-) -> str:
+    structured: bool = False,
+) -> str | dict:
     """OpenAI APIのHosted Web Searchで検索します。
 
     Args:
@@ -646,6 +641,11 @@ def openai_web_search_impl(
                 if active_gateway is not None:
                     result = str(active_gateway.restore_aliases(result))
                 citations = _response_citation_urls(response)
+                if structured:
+                    return {"status": "results" if citations else "uncited", "sources": [
+                        {"title": "Web 検索", "excerpt": str(result or "").strip(), "url": url}
+                        for url in citations
+                    ]}
                 if citations:
                     result = "\n".join(
                         [str(result).strip(), "", "参照URL:", *citations]
@@ -653,6 +653,8 @@ def openai_web_search_impl(
                 print(f"[Tool] web_search 結果: {len(result)}文字")
                 return result
             elif response:
+                if structured:
+                    return {"status": "uncited", "sources": []}
                 result = str(response)
                 if active_gateway is not None:
                     result = str(active_gateway.restore_aliases(result))
@@ -662,7 +664,10 @@ def openai_web_search_impl(
                 return "検索結果を取得できませんでした。"
 
         except Exception as e:
-            error_msg = _sanitized_search_error(e, hosted=True)
+            from ...llm.openai_admission import permission_blocked as openai_permission_blocked
+            from ...llm.route_billing import paid_permission_guidance
+            error_msg = (paid_permission_guidance("Web 検索", "OpenAI API")
+                         if openai_permission_blocked(e, config) else _sanitized_search_error(e, hosted=True))
             print(f"[Tool] web_search エラー: {error_msg}")
             return error_msg
 
@@ -672,99 +677,18 @@ def openai_web_search_impl(
         return error_msg
 
 
-def local_web_search_impl(query: str, config=None) -> str:
-    """AoiTalk側の汎用Web検索で検索します。"""
+def local_web_search_impl(query: str, config=None, *, structured: bool = False) -> str | dict:
+    """AoiTalk側で設定された検索元を問い合わせます。"""
     print(f"[Tool] local web_search が呼び出されました: query_chars={len(str(query or ''))}")
     try:
-        return local_web_search(query, config=config)
+        options = {"structured": True} if structured else {}
+        return local_web_search(query, config=config, **options)
     except Exception as e:
         error_msg = _sanitized_search_error(e)
         print(f"[Tool] web_search エラー: {error_msg}")
+        if structured:
+            return {"status": "failed", "sources": [], "message": error_msg}
         return error_msg
-
-
-def _is_x_search_route(query: str) -> bool:
-    """Recognize only explicit X URL/search intent for normal chat routing.
-
-    The canonical Yahoo service owns the actual URL parser and intent
-    vocabulary.  Keeping this tiny predicate here makes the hard-route easy to
-    test and, importantly, avoids treating a bare ``X``/``DirectX`` mention as
-    a social-search request.
-    """
-
-    value = str(query or "").strip()
-    if not value:
-        return False
-    try:
-        return bool(is_x_url(value) or looks_like_x_search_request(value))
-    except Exception:
-        # An optional Yahoo service must never make ordinary web search
-        # unavailable.  Its absence simply disables the special route.
-        return False
-
-
-def _try_yahoo_x_search(
-    query: str,
-    *,
-    max_results: int = 8,
-    config=None,
-    usage_context=None,
-    privacy_gateway: OutboundPrivacyGateway | None = None,
-) -> str | None:
-    """Return a formatted Yahoo result, or ``None`` to activate fallback."""
-
-    try:
-        gateway = privacy_gateway
-        if gateway is None and config is not None:
-            gateway = (
-                _privacy_gateway_for_config(config, usage_context)
-                if usage_context is not None
-                else _privacy_gateway_for_config(config)
-            )
-        result = search_yahoo_realtime_sync(
-            query,
-            max_results=max_results,
-            timeout_seconds=45,
-            privacy_gateway=gateway,
-            config=config,
-        )
-    except Exception as exc:  # noqa: BLE001 - fallback is intentional
-        # Personal compatibility keeps the historical fallback.  Enterprise
-        # must not turn a Yahoo outage into an implicit second external
-        # provider call (especially an approved Hosted OpenAI route).
-        if _enterprise_profile():
-            print("[Tool] Yahoo X検索を停止しました（egress_unreachable）")
-            return "X検索（Yahooリアルタイム）に到達できませんでした（egress_unreachable）。承認済みネットワーク経路を確認してください。"
-        print("[Tool] Yahoo X検索をスキップしました（provider_unreachable）")
-        return None
-    status = str(
-        result.get("status", "")
-        if isinstance(result, Mapping)
-        else getattr(result, "status", "")
-    ).strip().lower()
-    if status in {"blocked", "privacy_blocked"}:
-        if _enterprise_profile():
-            return "X検索（Yahooリアルタイム）はプライバシーポリシーにより停止しました。"
-        return None
-    if status in {"timeout"}:
-        if _enterprise_profile():
-            return "X検索（Yahooリアルタイム）が制限時間を超えました（engine_timeout）。ネットワーク設定を確認してください。"
-        return None
-    if status in {
-        "egress_unreachable",
-        "network_error",
-        "http_error",
-        "redirect_rejected",
-        "invalid_endpoint",
-        "body_too_large",
-        "parse_error",
-    }:
-        if _enterprise_profile():
-            return "X検索（Yahooリアルタイム）に到達できませんでした（egress_unreachable）。承認済みネットワーク経路を確認してください。"
-        return None
-    if not yahoo_result_has_results(result):
-        return None
-    return format_yahoo_x_results(query, result, max_results=max_results)
 
 
 def web_search_impl(query: str, config=None, *, usage_context=None) -> str:
@@ -776,55 +700,61 @@ def web_search_impl(query: str, config=None, *, usage_context=None) -> str:
     )
 
 
-def web_search_with_config(query: str, config=None, *, usage_context=None) -> str:
+def web_search_with_config(query: str, config=None, *, usage_context=None, structured: bool = False) -> str | dict:
     """設定に応じてOpenAI Hosted Searchまたは汎用Web検索を実行します。"""
+    route, value = _prepare_web_search(query, config, usage_context, structured)
+    options = {"structured": True} if structured else {}
+    if route == "local":
+        return local_web_search_impl(query, value, **options)
+    if route == "hosted":
+        return _hosted_web_search(query, value, usage_context, **options)
+    return value
+
+
+async def web_search_with_config_async(query: str, config=None, *, usage_context=None, structured: bool = False) -> str | dict:
+    """Keep local search and page acquisition on the caller's event loop."""
+    route, value = await asyncio.to_thread(_prepare_web_search, query, config, usage_context, structured)
+    if route == "local":
+        try:
+            return await local_web_search_async(query, config=value, structured=structured)
+        except Exception as exc:
+            message = _sanitized_search_error(exc)
+            return {"status": "failed", "sources": [], "message": message} if structured else message
+    if route == "hosted":
+        return await asyncio.to_thread(_hosted_web_search, query, value, usage_context, structured=structured)
+    return value
+
+
+def _prepare_web_search(query, config, usage_context, structured):
     # Loading configuration is local-only; the Yahoo request itself remains
     # ahead of provider selection and any legacy permission UI.
     active_config = config if config is not None else _load_default_config()
     if active_config is None:
-        return "検索はプライバシー設定を解決できないため停止しました。"
+        return "result", "検索はプライバシー設定を解決できないため停止しました。"
+    options = {"structured": True} if structured else {}
 
     try:
         provider = get_search_provider(active_config)
     except SearchProviderConfigError:
-        return "検索の前提条件を満たせません（provider_invalid）。検索プロバイダ設定を確認してください。"
+        return "result", "検索の前提条件を満たせません（provider_invalid）。検索プロバイダ設定を確認してください。"
 
-    # Enterprise's explicit local provider is an operator-owned route.  Do
-    # not let the X/Yahoo convenience shortcut silently turn it into a public
-    # request; the local route must be resolved by the configured internal
-    # engine instead.
+    # Enterprise's explicit local provider follows its configured engine route.
     if provider == SEARCH_PROVIDER_LOCAL and _enterprise_profile():
-        return local_web_search_impl(query, active_config)
+        return "local", active_config
 
-    # Explicit X URLs and strong X-search wording are a hard route to the
-    # canonical Yahoo backend.  Enterprise must pass the shared egress gate
-    # before this route constructs a privacy gateway or starts Yahoo HTTP.
-    # Personal deployments retain the historical Yahoo-first behaviour.
-    if _is_x_search_route(query):
-        if _enterprise_profile():
-            try:
-                endpoint = _config_value(
-                    active_config,
-                    "deep_research.yahoo_realtime_url",
-                    _config_value(active_config, "search.yahoo_realtime_url", None),
-                )
-                assert_public_search_egress_approved(
-                    active_config,
-                    engine="yahoo_realtime",
-                    endpoint=endpoint,
-                )
-            except SearchEgressPreconditionError as exc:
-                return search_egress_error_message(exc)
-        yahoo_result = _try_yahoo_x_search(
-            query,
-            config=active_config,
-            usage_context=usage_context,
-        )
-        if yahoo_result:
-            return yahoo_result
+    # 個人版だけの特定サイト向けの経路は、汎用の検索より先に試す。
+    routed = feature_modules.web_search_preroute(query, active_config, usage_context, options)
+    if routed is not None:
+        return routed
 
     if provider == SEARCH_PROVIDER_LOCAL:
-        return local_web_search_impl(query, active_config)
+        return "local", active_config
+
+    return "hosted", active_config
+
+
+def _hosted_web_search(query, active_config, usage_context, *, structured=False):
+    options = {"structured": True} if structured else {}
 
     try:
         requested_model = get_openai_search_model(active_config)
@@ -919,6 +849,7 @@ def web_search_with_config(query: str, config=None, *, usage_context=None) -> st
         config=active_config,
         _privacy_gateway=active_gateway,
         _resolved_model=requested_model,
+        **options,
     )
 
 

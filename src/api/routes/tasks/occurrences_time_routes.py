@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Request
+from src.api.operations import Operations, Depends
+from starlette.requests import Request
 
 from ....services.task_management_service import TaskManagementError
 from ._shared import (
+    OccurrenceCancellation,
     OccurrenceUpdatePayload,
     TaskRouterContext,
     TimeLogPayload,
@@ -20,7 +22,7 @@ from ._shared import (
 from ...uuid_http import parse_uuid_or_400
 
 
-def register_occurrence_time_routes(router: APIRouter, ctx: TaskRouterContext) -> None:
+def register_occurrence_time_routes(router: Operations, ctx: TaskRouterContext) -> None:
     require_auth_dependency = ctx.require_auth_dependency
     get_db_manager = ctx.get_db_manager
     service = ctx.service
@@ -58,6 +60,34 @@ def register_occurrence_time_routes(router: APIRouter, ctx: TaskRouterContext) -
                 ),
                 end_to=_parse_datetime(request.query_params.get("end_to"), "end_to"),
                 **browse_kwargs,
+            )
+        except TaskManagementError as exc:
+            raise _translate_service_error(exc)
+        finally:
+            await session.close()
+
+    @router.post("/task-occurrences/{occurrence_id}/cancel")
+    async def cancel_occurrence(
+        occurrence_id: str,
+        payload: OccurrenceCancellation,
+        request: Request,
+        _auth=Depends(require_auth_dependency),
+    ):
+        user_id, _ = await _get_current_user(request)
+        session = await get_db_manager().get_session()
+        try:
+            return await service.cancel_occurrence(
+                session,
+                user_id=user_id,
+                task_id=parse_uuid_or_400(payload.task_id, "task_id"),
+                occurrence_id=parse_uuid_or_400(occurrence_id, "occurrence_id"),
+                mode=payload.mode,
+                original_start_at=_parse_wall_clock_datetime(
+                    payload.original_start_at, "original_start_at"
+                ),
+                expected_updated_at=_parse_wall_clock_datetime(
+                    payload.expected_updated_at, "expected_updated_at"
+                ),
             )
         except TaskManagementError as exc:
             raise _translate_service_error(exc)

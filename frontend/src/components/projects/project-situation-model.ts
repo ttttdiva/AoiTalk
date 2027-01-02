@@ -257,3 +257,147 @@ export function normalizeProjectOperations(
     workPage: workPage(root.work_page, root.current_work.length, work.length),
   };
 }
+
+const ACTIVE_PROJECT_WORK_STATES = new Set([
+  "pending",
+  "claimed",
+  "running",
+  "awaiting_approval",
+  "blocked",
+  "retry_wait",
+  "uncertain",
+  "failed",
+  "dead_letter",
+]);
+
+export type ProjectSituationTaskLike = {
+  id: string;
+  status: string;
+  effective_occurrence_status?: string | null;
+  updated_at?: string | null;
+  active_time_entry?: {
+    started_at?: string | null;
+    ended_at?: string | null;
+  } | null;
+};
+
+function parseTimestampMs(value: string | null | undefined): number | null {
+  if (!value) return null;
+  const parsed = Date.parse(value);
+  return Number.isNaN(parsed) ? null : parsed;
+}
+
+export function isActiveProjectWorkState(state: string): boolean {
+  return ACTIVE_PROJECT_WORK_STATES.has(state);
+}
+
+export function getProjectTaskEffectiveStatus(
+  task: Pick<ProjectSituationTaskLike, "status" | "effective_occurrence_status">,
+): string {
+  const effective = task.effective_occurrence_status;
+  if (typeof effective === "string" && effective.trim()) {
+    return effective.trim();
+  }
+  return task.status;
+}
+
+export function isProjectTaskTimerActive(
+  task: Pick<ProjectSituationTaskLike, "active_time_entry">,
+): boolean {
+  return Boolean(task.active_time_entry && !task.active_time_entry.ended_at);
+}
+
+export function getProjectTaskLatestActivityAt(
+  task: Pick<ProjectSituationTaskLike, "updated_at" | "active_time_entry">,
+  work?: ProjectWork,
+): string | null {
+  const candidates = [
+    work?.updatedAt ?? null,
+    task.active_time_entry?.started_at ?? null,
+    task.updated_at ?? null,
+  ];
+  let bestValue: string | null = null;
+  let bestMs = Number.NEGATIVE_INFINITY;
+  for (const candidate of candidates) {
+    const ms = parseTimestampMs(candidate);
+    if (ms !== null && ms > bestMs) {
+      bestMs = ms;
+      bestValue = candidate;
+    }
+  }
+  return bestValue ?? task.updated_at ?? null;
+}
+
+export function selectProjectWorkByTask(
+  workList: readonly ProjectWork[],
+  attentionList: readonly ProjectWork[],
+): Map<string, ProjectWork> {
+  const byTask = new Map<string, ProjectWork>();
+  for (const work of [...workList, ...attentionList]) {
+    if (!work.taskId) continue;
+    const existing = byTask.get(work.taskId);
+    if (!existing) {
+      byTask.set(work.taskId, work);
+      continue;
+    }
+    const existingActive = isActiveProjectWorkState(existing.state);
+    const candidateActive = isActiveProjectWorkState(work.state);
+    if (candidateActive !== existingActive) {
+      if (candidateActive) byTask.set(work.taskId, work);
+      continue;
+    }
+    const existingMs = parseTimestampMs(existing.updatedAt);
+    const candidateMs = parseTimestampMs(work.updatedAt);
+    if (
+      candidateMs !== null &&
+      (existingMs === null || candidateMs > existingMs)
+    ) {
+      byTask.set(work.taskId, work);
+    }
+  }
+  return byTask;
+}
+
+function projectTaskPriorityTier(
+  task: ProjectSituationTaskLike,
+  work?: ProjectWork,
+): number {
+  const status = getProjectTaskEffectiveStatus(task);
+  if (status === "closed") return 3;
+  if (
+    isProjectTaskTimerActive(task) ||
+    (work !== undefined && isActiveProjectWorkState(work.state))
+  ) {
+    return 0;
+  }
+  if (status === "in_progress" || status === "review" || status === "blocked") {
+    return 1;
+  }
+  return 2;
+}
+
+export function sortProjectSituationTasks<T extends ProjectSituationTaskLike>(
+  tasks: readonly T[],
+  workByTask: ReadonlyMap<string, ProjectWork>,
+): T[] {
+  return [...tasks].sort((left, right) => {
+    const leftWork = workByTask.get(left.id);
+    const rightWork = workByTask.get(right.id);
+    const tierDiff =
+      projectTaskPriorityTier(left, leftWork) -
+      projectTaskPriorityTier(right, rightWork);
+    if (tierDiff !== 0) return tierDiff;
+    const leftMs = parseTimestampMs(
+      getProjectTaskLatestActivityAt(left, leftWork),
+    );
+    const rightMs = parseTimestampMs(
+      getProjectTaskLatestActivityAt(right, rightWork),
+    );
+    if (leftMs !== rightMs) {
+      if (leftMs === null) return 1;
+      if (rightMs === null) return -1;
+      return rightMs - leftMs;
+    }
+    return 0;
+  });
+}

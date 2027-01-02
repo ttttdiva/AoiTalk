@@ -31,10 +31,11 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Iterable, Mapping, MutableMapping, Sequence
 
+from ..llm.text_records import bounded_lines, log_dropped, read_records, split_columns
+
 logger = logging.getLogger(__name__)
 
 SUPPORTED_XLSX_SUFFIXES = frozenset({".xlsx", ".xlsm", ".xltx", ".xltm"})
-DEFAULT_MAX_ATTACHMENT_BYTES = 50 * 1024 * 1024
 DEFAULT_MAX_CELLS = 50_000
 DEFAULT_MAX_TEXT_CHARS = 120_000
 DEFAULT_MAX_ADVISORY_CHARS = 32_000
@@ -267,8 +268,7 @@ class CloudProjectionIR:
         return {
             "schema": "aoitalk.document_projection.v1",
             "intent": self.intent,
-            "objective": self.objective[:2_000],
-            "sheets": list(self.sheets),
+            "objective": bounded_lines(self.objective.splitlines(), 2_000),
             "nodes": nodes,
             "node_count": len(self.nodes),
             "nodes_truncated": len(nodes) < len(self.nodes),
@@ -427,7 +427,8 @@ def _text_from_material(material: Any, *, max_chars: int = DEFAULT_MAX_TEXT_CHAR
         if material.suffix.casefold() in SUPPORTED_XLSX_SUFFIXES:
             return _workbook_text(material, max_chars=max_chars)
         try:
-            return material.read_text(encoding="utf-8", errors="replace")[:max_chars]
+            with material.open(encoding="utf-8", errors="replace") as stream:
+                return stream.read(max_chars)
         except OSError:
             return ""
     if isinstance(material, Mapping):
@@ -523,7 +524,6 @@ def resolve_input_attachment(
     attachment: Any,
     *,
     allowed_roots: Iterable[str | os.PathLike[str]] | None = None,
-    max_bytes: int = DEFAULT_MAX_ATTACHMENT_BYTES,
     suffixes: Iterable[str] = SUPPORTED_XLSX_SUFFIXES,
 ) -> Path:
     """Resolve one already-authorized local attachment with traversal guards."""
@@ -547,13 +547,6 @@ def resolve_input_attachment(
     allowed = {str(item).casefold() for item in suffixes}
     if resolved.suffix.casefold() not in allowed:
         raise UnsupportedDocumentFormat(f"unsupported document format: {resolved.suffix or '(none)'}")
-    if max_bytes > 0:
-        try:
-            size = resolved.stat().st_size
-        except OSError as exc:
-            raise AttachmentResolutionError("attachment metadata unavailable") from exc
-        if size > max_bytes:
-            raise AttachmentResolutionError("attachment exceeds bounded size")
     if allowed_roots is not None:
         roots: list[Path] = []
         for root in allowed_roots:
@@ -921,7 +914,7 @@ def build_cloud_projection(
         nodes=tuple(safe_nodes),
         sheets=tuple(safe_sheet_names.get(sheet, f"sheet_{_hash_text(sheet)[:8]}") for sheet in raw.sheets),
         intent=intent,
-        objective=safe_objective[:2_000],
+        objective=bounded_lines(safe_objective.splitlines(), 2_000),
         source_digest=digest,
         context_id=context_id,
     )
@@ -931,7 +924,6 @@ def load_document_ir(
     attachment: Any,
     *,
     allowed_roots: Iterable[str | os.PathLike[str]] | None = None,
-    max_bytes: int = DEFAULT_MAX_ATTACHMENT_BYTES,
     max_cells: int = DEFAULT_MAX_CELLS,
     context: Any | None = None,
 ) -> RawDocumentIR:
@@ -944,7 +936,6 @@ def load_document_ir(
     path = resolve_input_attachment(
         attachment,
         allowed_roots=allowed_roots,
-        max_bytes=max_bytes,
     )
     workbook, raw = _load_raw_document(path, context=context, max_cells=max_cells)
     workbook.close()
@@ -956,120 +947,70 @@ read_xlsx_document = load_document_ir
 build_raw_document_ir = load_document_ir
 
 
-_ALLOWED_PLAN_KEYS = frozenset({"schema", "intent", "operations", "replacements", "node_updates", "missing_facts", "validation_requirements", "checks", "notes", "advisory_status"})
-_ALLOWED_OPERATION_KEYS = frozenset({"op", "operation", "node_id", "value", "role", "reason"})
-_ALLOWED_OPERATIONS = frozenset({"replace", "set", "update"})
+def _document_replacement(
+    value: str, *, context: Any, current_values: Mapping[str, str], literals: tuple[str, ...],
+) -> str:
+    # Keep local material out of advice. Resolve only foundation-issued aliases.
+    if not value or "\x00" in value or _safe_text(value) != value or any(item in value for item in literals):
+        raise DocumentPlanValidationError("unsafe document operation value")
+    rebind = getattr(context, "rebind", None)
+    if value.startswith("wf_") and callable(rebind):
+        try:
+            rebound = rebind(value, operation="read")
+        except Exception as exc:
+            raise DocumentPlanValidationError("unknown local alias") from exc
+        if isinstance(rebound, (Mapping, list, tuple, set, bytes, bytearray)):
+            raise DocumentPlanValidationError("unsupported local alias")
+        value = str(rebound)
+    elif re.fullmatch(r"<slot:[a-z0-9_]+>", value):
+        key = value[6:-1]
+        if key not in current_values:
+            raise DocumentPlanValidationError("unknown local slot")
+        value = current_values[key]
+    if value.lstrip().startswith("=") or "\x00" in value or len(value) > 4_000:
+        raise DocumentPlanValidationError("unsafe document operation value")
+    return value
 
 
-def validate_document_plan(value: Any, *, allowed_node_ids: Iterable[str] | None = None, intent: str = "document") -> DocumentPlan:
-    """Validate untrusted Cloud JSON against a narrow allow-list."""
-
-    if isinstance(value, DocumentPlan):
-        plan = value
-    else:
-        payload: Any = value
-        if isinstance(value, str):
-            text = value.strip()
-            if not text:
-                payload = {}
-            else:
-                fenced = re.match(r"^```(?:json)?\s*(.*?)\s*```$", text, re.IGNORECASE | re.DOTALL)
-                if fenced:
-                    text = fenced.group(1).strip()
-                try:
-                    payload = json.loads(text)
-                except Exception as exc:
-                    # Plain advisory prose is informational, not an executable
-                    # plan.  Treating it as a no-op is safer than guessing.
-                    return DocumentPlan(intent=intent, advisory_text=text[:DEFAULT_MAX_ADVISORY_CHARS], advisory_status="text_only")
-        if not isinstance(payload, Mapping):
-            raise DocumentPlanValidationError("advisory plan must be a JSON object")
-        for wrapper_key in ("plan", "document_plan", "advisory_plan"):
-            nested = payload.get(wrapper_key)
-            if isinstance(nested, Mapping):
-                payload = nested
-                break
-        # Cloud responses commonly include harmless explanatory fields next to
-        # the executable plan.  Ignore those fields rather than allowing them
-        # to poison an otherwise valid plan; only the explicit allowlisted
-        # operation/metadata keys below can influence local mutation.
-        payload = {
-            key: item for key, item in payload.items() if key in _ALLOWED_PLAN_KEYS
-        }
-        operations_raw = payload.get("operations", payload.get("node_updates", payload.get("replacements", ())))
-        if isinstance(operations_raw, Mapping):
-            operations_raw = [dict({"node_id": key, "value": item, "op": "replace"}) for key, item in operations_raw.items()]
-        if not isinstance(operations_raw, Sequence) or isinstance(operations_raw, (str, bytes, bytearray)):
-            raise DocumentPlanValidationError("operations must be a list")
-        operations: list[Mapping[str, Any]] = []
-        allowed = set(str(item) for item in (allowed_node_ids or ()))
-        for raw_operation in operations_raw:
-            if not isinstance(raw_operation, Mapping):
-                raise DocumentPlanValidationError("operation must be an object")
-            if set(raw_operation) - _ALLOWED_OPERATION_KEYS:
-                raise DocumentPlanValidationError("operation contains unsupported fields")
-            node_id = str(raw_operation.get("node_id") or "").strip()
-            operation = str(raw_operation.get("op", raw_operation.get("operation", "replace")) or "replace").casefold()
-            if operation not in _ALLOWED_OPERATIONS or not node_id:
-                raise DocumentPlanValidationError("unsupported document operation")
-            if allowed and node_id not in allowed:
-                raise DocumentPlanValidationError("advisory references unknown document node")
-            if "value" not in raw_operation:
-                raise DocumentPlanValidationError("document operation is missing value")
-            value_for_update = raw_operation.get("value")
-            if isinstance(value_for_update, (bytes, bytearray, Mapping, list, tuple, set)):
-                raise DocumentPlanValidationError("document operation value must be scalar text")
-            # Cloud advice is never allowed to inject a new workbook formula
-            # or an executable expression.  Formulas already present in the
-            # source workbook remain untouched by the local preservation
-            # adapter.
-            if isinstance(value_for_update, str) and value_for_update.lstrip().startswith("="):
-                raise DocumentPlanValidationError("document operation cannot add formulas")
-            if isinstance(value_for_update, str) and _safe_text(value_for_update) != value_for_update:
-                raise DocumentPlanValidationError(
-                    "document operation contains protected local material"
-                )
-            if isinstance(value_for_update, str) and (
-                value_for_update.startswith("=") or "\x00" in value_for_update
-            ):
-                # Advisory text must never smuggle a formula or malformed
-                # control character into a locally executed workbook.
-                raise DocumentPlanValidationError("unsafe document operation value")
-            operations.append({
-                "op": "replace",
-                "node_id": node_id,
-                "value": str(value_for_update)[:4_000],
-                **({"role": str(raw_operation["role"])[:80]} if raw_operation.get("role") else {}),
-            })
-        missing = payload.get("missing_facts", ())
-        checks = payload.get("validation_requirements", payload.get("checks", ()))
-        if isinstance(missing, str):
-            missing = [missing]
-        if isinstance(checks, str):
-            checks = [checks]
-        if not isinstance(missing, Sequence) or isinstance(missing, (bytes, bytearray)) or not isinstance(checks, Sequence) or isinstance(checks, (bytes, bytearray)):
-            raise DocumentPlanValidationError("plan metadata must be lists")
-        schema = str(payload.get("schema") or "aoitalk.document_plan.v1")[:100]
-        if schema != "aoitalk.document_plan.v1":
-            raise DocumentPlanValidationError("unsupported advisory plan schema")
-        normalized_intent = str(payload.get("intent") or intent).casefold()
-        if normalized_intent not in {"document", "template"}:
-            raise DocumentPlanValidationError("unsupported advisory plan intent")
-        plan = DocumentPlan(
-            operations=tuple(operations),
-            missing_facts=tuple(str(item)[:500] for item in missing[:100]),
-            validation_requirements=tuple(str(item)[:500] for item in checks[:100]),
-            intent=normalized_intent,
-            schema=schema,
-            advisory_status=str(payload.get("advisory_status") or "validated")[:80],
-            advisory_text=str(payload.get("notes") or "")[:DEFAULT_MAX_ADVISORY_CHARS],
-        )
-    if allowed_node_ids is not None:
-        allowed = set(str(item) for item in allowed_node_ids)
-        for operation in plan.operations:
-            if str(operation.get("node_id")) not in allowed:
-                raise DocumentPlanValidationError("advisory references unknown document node")
-    return plan
+def validate_document_plan(
+    text: str, *, allowed_node_ids: Iterable[str], intent: str = "document", context: Any = None,
+    current_values: Mapping[str, str] | None = None, old_values: Iterable[str] = (),
+) -> DocumentPlan:
+    """Read independent suggestions and check each one against the local workbook."""
+    allowed = set(allowed_node_ids)
+    current = current_values or {}
+    literals = tuple(item for item in (*old_values, *current.values()) if isinstance(item, str) and len(item) >= 4)
+    operations = []
+    details: dict[str, list[str]] = {"unknown": [], "test": [], "info": []}
+    dropped = 0
+    for key, line in read_records(text, ("update", *details), job="document_plan"):
+        if key != "update":
+            if len(details[key]) >= 100 or (key != "info" and len(line) > 500):
+                dropped += 1
+                continue
+            details[key].append(line)
+            continue
+        node_id, value = split_columns(line, 2)
+        if node_id not in allowed:
+            dropped += 1
+            continue
+        try:
+            replacement = _document_replacement(value, context=context, current_values=current, literals=literals)
+        except DocumentPlanValidationError:
+            dropped += 1
+            continue
+        operations.append({"op": "replace", "node_id": node_id, "value": replacement})
+    log_dropped("document_plan", dropped)
+    if not operations and not any(details.values()):
+        raise DocumentPlanValidationError("no usable document advice")
+    return DocumentPlan(
+        operations=tuple(operations),
+        missing_facts=tuple(details["unknown"]),
+        validation_requirements=tuple(details["test"]),
+        intent=intent,
+        advisory_status="validated",
+        advisory_text="\n".join(details["info"]),
+    )
 
 
 # Descriptive aliases retained for embedding adapters and older callers.
@@ -1169,44 +1110,6 @@ def apply_document_plan(workbook: Any, raw: RawDocumentIR, plan: DocumentPlan, c
     return tuple(dict.fromkeys(changed))
 
 
-def _plan_contains_local_literal(plan: DocumentPlan, literals: Iterable[str]) -> bool:
-    sensitive = [item for item in literals if isinstance(item, str) and len(item) >= 4]
-    for operation in plan.operations:
-        value = str(operation.get("value") or "")
-        if any(literal in value for literal in sensitive):
-            return True
-    return False
-
-
-def _rebind_plan_aliases(plan: DocumentPlan, context: Any, current_values: Mapping[str, str]) -> DocumentPlan:
-    """Resolve only foundation-issued aliases in advisory operations."""
-
-    if context is None or not plan.operations:
-        return plan
-    rebind = getattr(context, "rebind", None)
-    if not callable(rebind):
-        return plan
-    operations: list[Mapping[str, Any]] = []
-    for operation in plan.operations:
-        item = dict(operation)
-        value = item.get("value")
-        if isinstance(value, str) and value.startswith("wf_"):
-            try:
-                rebound = rebind(value, operation="read")
-            except Exception as exc:
-                raise DocumentPlanValidationError("advisory references unknown local alias") from exc
-            if isinstance(rebound, (Mapping, list, tuple, set, bytes, bytearray)):
-                raise DocumentPlanValidationError("advisory alias resolved to unsupported value")
-            item["value"] = str(rebound)
-        elif isinstance(value, str) and re.fullmatch(r"<slot:[a-z0-9_]+>", value):
-            key = value[6:-1]
-            if key not in current_values:
-                raise DocumentPlanValidationError("advisory references unknown local slot")
-            item["value"] = current_values[key]
-        operations.append(item)
-    return replace(plan, operations=tuple(operations))
-
-
 def _artifact_digest(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
@@ -1224,12 +1127,10 @@ class DocumentWorkflow:
         *,
         coordinator: Any | None = None,
         cloud_advisor: Any | None = None,
-        max_attachment_bytes: int = DEFAULT_MAX_ATTACHMENT_BYTES,
         max_cells: int = DEFAULT_MAX_CELLS,
     ) -> None:
         self.config = config
         self.coordinator = coordinator or cloud_advisor
-        self.max_attachment_bytes = max(1, int(max_attachment_bytes))
         self.max_cells = max(100, int(max_cells))
 
     @staticmethod
@@ -1316,9 +1217,12 @@ class DocumentWorkflow:
             "intent": intent,
             # ``projection.objective`` is the already-scrubbed representation;
             # never put the caller's raw message back into the Cloud query.
-            "objective": projection.objective[:2_000],
+            "objective": bounded_lines(projection.objective.splitlines(), 2_000),
             "projection": projection.to_payload(),
-            "instructions": "Return JSON matching aoitalk.document_plan.v1; identify node_id/role operations only. Do not request raw values or tools.",
+            "instructions": (
+                "Return advisory lines for this document. Format:\n"
+                "update: node_id | text\nunknown: information\ntest: expected result\ninfo: analysis"
+            ),
         }, ensure_ascii=False, separators=(",", ":"))
         try:
             from .cloud_advisor_service import (
@@ -1391,7 +1295,7 @@ class DocumentWorkflow:
             advisory = result.get("advisory_text", result.get("text", ""))
         if status.casefold() not in {"ok", "success", "completed"}:
             return "", status[:80]
-        return str(advisory or "")[:DEFAULT_MAX_ADVISORY_CHARS], "ok"
+        return bounded_lines(str(advisory or "").splitlines(), DEFAULT_MAX_ADVISORY_CHARS), "ok"
 
     @staticmethod
     def _output_path(
@@ -1506,8 +1410,6 @@ class DocumentWorkflow:
                     break
         if inline_blob is not None:
             blob = inline_blob
-            if len(blob) > self.max_attachment_bytes:
-                raise AttachmentResolutionError("attachment exceeds bounded size")
             suffix = Path(str((source_attachment.get("name") or source_attachment.get("filename")) if isinstance(source_attachment, Mapping) else "document.xlsx")).suffix.casefold()
             if suffix not in SUPPORTED_XLSX_SUFFIXES:
                 raise UnsupportedDocumentFormat(f"unsupported document format: {suffix or '(none)'}")
@@ -1517,7 +1419,7 @@ class DocumentWorkflow:
             temporary_source.write_bytes(blob)
             source_path = temporary_source
         elif source_attachment is not None:
-            source_path = resolve_input_attachment(source_attachment, allowed_roots=allowed_roots, max_bytes=self.max_attachment_bytes)
+            source_path = resolve_input_attachment(source_attachment, allowed_roots=allowed_roots)
         elif active_intent == "document":
             # Creation from notes is supported with a new workbook.  Update
             # requests without a source fail closed rather than reading an
@@ -1565,8 +1467,6 @@ class DocumentWorkflow:
                         break
             if notes_blob is not None:
                 blob = notes_blob
-                if len(blob) > self.max_attachment_bytes:
-                    raise AttachmentResolutionError("notes attachment exceeds bounded size")
                 notes_text = blob[:DEFAULT_MAX_TEXT_CHARS].decode("utf-8", errors="replace")
             elif isinstance(current_notes, Mapping) and current_notes.get("path"):
                 notes_path = Path(str(current_notes["path"])).expanduser()
@@ -1578,8 +1478,6 @@ class DocumentWorkflow:
                     raise AttachmentResolutionError("notes attachment does not exist") from exc
                 if allowed_roots and not any(_is_relative_to(notes_path, Path(root).expanduser().resolve()) for root in allowed_roots):
                     raise AttachmentResolutionError("notes attachment is outside authorized roots")
-                if notes_path.stat().st_size > self.max_attachment_bytes:
-                    raise AttachmentResolutionError("notes attachment exceeds bounded size")
                 notes_text = _text_from_material(notes_path)
             elif isinstance(current_notes, (str, os.PathLike, Path)):
                 try:
@@ -1594,8 +1492,6 @@ class DocumentWorkflow:
                     notes_path = notes_candidate.expanduser().resolve(strict=True)
                     if allowed_roots and not any(_is_relative_to(notes_path, Path(root).expanduser().resolve()) for root in allowed_roots):
                         raise AttachmentResolutionError("notes attachment is outside authorized roots")
-                    if notes_path.stat().st_size > self.max_attachment_bytes:
-                        raise AttachmentResolutionError("notes attachment exceeds bounded size")
                     notes_text = _text_from_material(notes_path)
             else:
                 notes_text = _text_from_material(current_notes)
@@ -1630,15 +1526,15 @@ class DocumentWorkflow:
                 consent=bool(cloud_consent),
             )
             try:
-                plan = validate_document_plan(advisory_text, allowed_node_ids=raw.node_ids, intent=active_intent) if advisory_text else DocumentPlan(intent=active_intent, advisory_status="not_requested")
-                if _plan_contains_local_literal(plan, (*raw.current_values.values(), *new_values.values())):
-                    raise DocumentPlanValidationError("advisory operation contains local literal")
-                plan = _rebind_plan_aliases(plan, context, new_values)
+                plan = validate_document_plan(
+                    advisory_text, allowed_node_ids=raw.node_ids, intent=active_intent,
+                    context=context, current_values=new_values, old_values=raw.current_values.values(),
+                ) if advisory_text else DocumentPlan(intent=active_intent, advisory_status="not_requested")
             except DocumentPlanValidationError as exc:
                 logger.warning("document advisory rejected reason=%s", str(exc))
                 plan = DocumentPlan(intent=active_intent, advisory_status="invalid", advisory_text=advisory_text[:DEFAULT_MAX_ADVISORY_CHARS])
                 advisory_status = "invalid"
-            # If the advisor is unavailable or returns informational prose,
+            # If the advisor is unavailable or returns no usable advice,
             # local rebinding still proceeds using current notes.
             if plan.advisory_status == "not_requested" and advisory_status != "not_requested":
                 plan = DocumentPlan(intent=active_intent, advisory_status=advisory_status, advisory_text=advisory_text)

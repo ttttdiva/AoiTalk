@@ -1,7 +1,7 @@
 export function resolveChatToolsRequired(
   commandCapabilities: readonly unknown[] | undefined,
-  toolFreeMode: boolean,
+  _freeModelsOnly: boolean,
 ): boolean | undefined {
   if (commandCapabilities?.length) return true;
-  return toolFreeMode ? false : undefined;
+  return undefined;
 }

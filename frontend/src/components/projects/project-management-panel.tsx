@@ -118,7 +118,7 @@ function ManagementDocumentCard({
 
   return (
     <div
-      className={`rounded-md border p-4 transition-colors ${
+      className={`rounded-md border p-3 transition-colors ${
         dragging ? "border-primary bg-primary/5" : "border-border bg-card"
       }`}
       onDragOver={(event) => {
@@ -178,25 +178,23 @@ function ManagementDocumentCard({
       ) : (
         <button
           type="button"
-          className="mt-3 flex min-h-24 w-full flex-col items-center justify-center rounded-md border border-dashed bg-muted/20 px-3 py-4 text-center transition-colors hover:border-primary hover:bg-primary/5"
+          className="mt-2 flex min-h-10 w-full items-center gap-2 rounded border border-dashed border-border px-2 py-2 text-left transition-colors hover:border-primary hover:bg-primary/5"
           onClick={() => inputRef.current?.click()}
           disabled={uploading}
         >
           {uploading ? (
-            <Loader2 className="mb-2 size-5 animate-spin text-muted-foreground" />
+            <Loader2 className="size-4 shrink-0 motion-safe:animate-spin text-muted-foreground" />
           ) : (
-            <UploadCloud className="mb-2 size-5 text-muted-foreground" />
+            <UploadCloud className="size-4 shrink-0 text-muted-foreground" />
           )}
           <span className="text-sm font-medium">
             ファイルをドロップ、またはアップロード
           </span>
-          <span className="mt-1 text-xs text-muted-foreground">
-            ローカルパスは保存しません
-          </span>
+
         </button>
       )}
 
-      <div className="mt-3 flex flex-wrap gap-2">
+      <div className="mt-2 flex flex-wrap gap-1.5">
         <Button
           type="button"
           size="sm"
@@ -311,11 +309,9 @@ export function ProjectManagementPanel({
           </div>
         </div>
         <div className="space-y-4">
-          <div className="grid gap-3 xl:grid-cols-2">
-            <div className="rounded-md border border-border bg-card p-3 text-xs text-muted-foreground xl:col-span-2">
-              案件資料はProject
-              Filesで管理します。新規アップロードするか、既にProject
-              Filesにあるファイルを選択してください。ローカルPCの絶対パスは保存しません。
+          <div className="grid gap-2 xl:grid-cols-2">
+            <div className="flex items-center gap-2 text-sm font-medium xl:col-span-2">
+              登録資料 <HelpPopover label="登録資料">案件資料はProject Filesで管理します。新規アップロードまたは既存ファイルを選択してください。ローカルPCの絶対パスは保存しません。</HelpPopover>
             </div>
             <ManagementDocumentCard
               title="WBS"

@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { RelatedTaskSummary } from "@/components/chat/related-information-panel";
+import type { RelatedTaskSummary } from "@/components/chat/use-related-tasks";
 
 type UseRelatedTasksPanelArgs = {
   activeSessionId: string | null;
@@ -10,8 +10,8 @@ type UseRelatedTasksPanelArgs = {
 
 /**
  * Chat mobile drawer state and the task-count callback used by the single
- * mounted RelatedInformationPanel.  Task fetching/polling belongs to that
- * panel only; keeping it here would create a second request loop.
+ * mounted ChatContextRail. Task fetching/polling belongs to the rail's
+ * useRelatedTasks only; keeping it here would create a second request loop.
  */
 export function useRelatedTasksPanel({
   activeSessionId,

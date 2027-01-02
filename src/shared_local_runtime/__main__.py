@@ -12,12 +12,29 @@ from .windows_job import install_process_ownership
 from .server import Coordinator, Server
 
 
+MAINTENANCE_INTERVAL_SECONDS = 5
+
+
+def run_maintenance(coordinator, closing, *, interval=MAINTENANCE_INTERVAL_SECONDS):
+    """Reap dead clients until ``closing`` is set.
+
+    One failed pass (e.g. a MemoryError while psutil probes another process) must not end this
+    loop: without it no lease of a dead client would ever be reclaimed again."""
+    while not closing.wait(interval):
+        try:
+            coordinator.reap()
+        except Exception:
+            logging.exception("Shared runtime maintenance pass failed; it will be retried")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Shared local inference lifecycle coordinator")
     parser.add_argument("--serve", action="store_true", required=True)
     parser.add_argument("--direct-python", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
-    logging.basicConfig(level=logging.INFO)
+    # Timestamps matter here: the broker log is the only place that shows how long a start, a stop
+    # or a wait for the lifecycle lock took.
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s:%(name)s:%(message)s")
     # Node/console callers may enter through venv\Scripts\python.exe. That
     # redirector creates its own kill-on-close job, even after breakaway. Relaunch
     # once using CPython's base-interpreter contract before owning any workers.
@@ -36,10 +53,6 @@ def main(argv=None):
     server = Server(("127.0.0.1", 47641), coordinator)
     closing = threading.Event()
 
-    def maintenance():
-        while not closing.wait(5):
-            coordinator.reap()
-
     def stop(*_):
         with coordinator.lock:
             if coordinator.tickets or coordinator.pending:
@@ -50,7 +63,8 @@ def main(argv=None):
 
     signal.signal(signal.SIGINT, stop)
     signal.signal(signal.SIGTERM, stop)
-    threading.Thread(target=maintenance, daemon=True).start()
+    threading.Thread(target=run_maintenance, args=(coordinator, closing), name="shared-runtime-maintenance",
+                     daemon=True).start()
     try:
         server.serve_forever(poll_interval=0.2)
     finally:

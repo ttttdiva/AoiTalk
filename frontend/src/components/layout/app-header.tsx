@@ -8,6 +8,7 @@ import {
 import {
   useEffect,
   useState,
+  useSyncExternalStore,
   useCallback,
   useRef,
   type Dispatch,
@@ -32,6 +33,7 @@ import {
   Home,
   NotebookPen,
   Settings,
+  Workflow,
 } from "lucide-react";
 import { OPEN_DAILY_CAPTURE_EVENT } from "@/lib/daily-capture";
 import { withBasePath } from "@/lib/base-path";
@@ -63,7 +65,7 @@ import { NotificationBellPopover } from "@/components/layout/sidebar/notificatio
 import { useShellChrome } from "@/components/layout/shell-context";
 import { useRuntimeContext } from "@/contexts/runtime-context";
 import { ResourceColorDot } from "@/components/projects/resource-color-picker";
-import { AoiDotsToggleButton } from "@/components/aoidots/aoidots-panel";
+import { AoiDotsToggleButton } from "@/components/aoidots/aoidots-toggle-button";
 import {
   OPEN_HEADER_PROJECT_SELECTOR_EVENT,
   OPEN_HEADER_SPACE_SELECTOR_EVENT,
@@ -239,6 +241,7 @@ function getWorkspaceTitle(pathname: string | null): string {
   if (pathname.startsWith("/filer")) return "Files";
   if (pathname.startsWith("/reports")) return "レポート";
   if (pathname.startsWith("/operations")) return "Operations";
+  if (pathname.startsWith("/personal-agent")) return "個人Agent";
   if (pathname.startsWith("/personal-ledger")) return "個人台帳";
   if (pathname.startsWith("/personal-finance")) return "家計・レシート";
   if (pathname.startsWith("/personal-career")) return "キャリア";
@@ -248,7 +251,18 @@ function getWorkspaceTitle(pathname: string | null): string {
   return "Workspace";
 }
 
+const subscribeToPlatform = () => () => {};
+const getSearchShortcut = () =>
+  typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform)
+    ? "⌘K"
+    : "Ctrl+K";
+
 export function AppHeader() {
+  const searchShortcut = useSyncExternalStore(
+    subscribeToPlatform,
+    getSearchShortcut,
+    () => "Ctrl+K",
+  );
   const router = useRouter();
   const pathname = usePathname();
   const { resolvedTheme, setTheme } = useTheme();
@@ -562,12 +576,12 @@ export function AppHeader() {
         {/* Stack the current workspace and Space inside one flexible mobile slot. */}
         <div className="flex min-w-0 flex-1 flex-col gap-0.5 md:contents" data-shell-region="workspace-context">
           <div className="min-w-0 flex-1" data-shell-region="workspace-title">
-            <div className="flex min-w-0 items-center gap-1.5 text-xs">
-              <span className="hidden shrink-0 font-semibold text-foreground sm:inline">
+            <div className="flex min-w-0 items-baseline gap-1.5 text-xs">
+              <span className="hidden shrink-0 font-medium text-muted-foreground xl:inline">
                 AoiTalk
               </span>
-              <span className="hidden text-muted-foreground sm:inline">/</span>
-              <span className="truncate font-medium text-foreground">
+              <span className="hidden text-muted-foreground xl:inline">/</span>
+              <span className="truncate text-sm font-semibold text-foreground">
                 {getWorkspaceTitle(pathname)}
               </span>
             </div>
@@ -701,21 +715,21 @@ export function AppHeader() {
           type="button"
           variant="ghost"
           size="default"
-          className="ao-search-trigger h-8 w-8 justify-start overflow-hidden rounded border border-border bg-surface-charcoal px-2 text-muted-foreground hover:bg-surface-container hover:text-foreground md:w-64"
+          className="ao-search-trigger h-8 w-8 shrink-0 justify-center overflow-hidden rounded border border-border bg-surface-charcoal px-1.5 text-muted-foreground hover:bg-surface-container hover:text-foreground lg:w-44 lg:justify-start lg:px-2 xl:w-52"
           aria-label="検索・コマンドパレットを開く"
+          aria-keyshortcuts="Control+K Meta+K"
           title="検索・コマンド (Ctrl/Cmd+K)"
           onClick={() => window.dispatchEvent(new Event("global-command-palette"))}
         >
           <Search className="size-4" />
-          <span className="hidden min-w-0 flex-1 truncate text-left text-xs font-normal md:inline">
-            Search workspace…
+          <span className="hidden min-w-0 flex-1 truncate text-left text-xs font-normal lg:inline">
+            検索・コマンド
           </span>
-          <kbd className="hidden shrink-0 rounded border border-border bg-surface-container px-1 font-mono text-[10px] text-muted-foreground md:inline">
-            ⌘K
+          <kbd className="hidden shrink-0 rounded border border-border bg-surface-container px-1 font-mono text-[10px] text-muted-foreground lg:inline">
+            {searchShortcut}
           </kbd>
         </Button>
 
-        <AoiDotsToggleButton />
 
         <Button
           type="button"
@@ -729,6 +743,8 @@ export function AppHeader() {
         >
           <NotebookPen className="size-4" />
         </Button>
+
+        <AoiDotsToggleButton />
 
         {activeEntry && (
           <div
@@ -782,11 +798,6 @@ export function AppHeader() {
           <NotificationBellPopover
             mobileOnly
             triggerClassName="inline-flex size-8 shrink-0 items-center justify-center rounded-md text-muted-foreground outline-none transition-colors hover:bg-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
-            onOpenChange={(open) => {
-              if (open) {
-                window.dispatchEvent(new Event("global-close-workspace-navigation"));
-              }
-            }}
           />
         </div>
 
@@ -823,7 +834,7 @@ export function AppHeader() {
               <AvatarFallback className="text-xs">{avatarFallback}</AvatarFallback>
             </Avatar>
           </DropdownMenuTrigger>
-          <DropdownMenuContent align="end">
+          <DropdownMenuContent align="end" className="w-max max-w-(--available-width) whitespace-nowrap">
             <DropdownMenuItem
               className="md:hidden"
               onClick={() => window.dispatchEvent(new Event(OPEN_DAILY_CAPTURE_EVENT))}
@@ -872,6 +883,12 @@ export function AppHeader() {
               <Settings className="mr-2 size-4" />
               ユーザー設定
             </DropdownMenuItem>
+            {isAdmin && (
+              <DropdownMenuItem mnemonic="M" onClick={() => router.push("/settings/agent-composition?view=agents")}>
+                <Workflow className="mr-2 size-4" />
+                Agent Map
+              </DropdownMenuItem>
+            )}
             <DropdownMenuSeparator />
             {isAdmin && (
               <DropdownMenuItem mnemonic="R" onClick={handleRestart} disabled={restarting}>

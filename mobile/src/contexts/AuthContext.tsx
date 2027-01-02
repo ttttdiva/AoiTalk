@@ -62,6 +62,7 @@ export interface AuthContextValue {
   reauthIdentityUnknown: boolean;
   canUseApp: boolean;
   user: UserInfo | null;
+  authServerFingerprint?: string | null;
   /** Validate a login target without exposing the bound server fingerprint. */
   validateLoginEndpoint: (apiUrl: string) => void;
   continueAsGuest: () => Promise<void>;
@@ -621,6 +622,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         tokenPresent,
         canUseApp: true,
         user,
+        authServerFingerprint,
         validateLoginEndpoint,
         continueAsGuest,
         login,

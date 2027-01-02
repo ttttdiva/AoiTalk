@@ -6,6 +6,7 @@ from typing import Any
 
 from ...tools.core import tool
 from sqlalchemy import select
+from sqlalchemy.orm import selectinload
 
 from .common import (
     _json,
@@ -41,6 +42,7 @@ def build_diagram_tools() -> list:
             build_wbs_diagram,
             table_kind,
         )
+        from ...services.task_management.effective_state import effective_states
 
         async def _render():
             requested_scope = (scope or "auto").strip().casefold()
@@ -114,6 +116,7 @@ def build_diagram_tools() -> list:
 
                 tasks_result = await session.execute(
                     select(Task)
+                    .options(selectinload(Task.recurrence_rule))
                     .where(
                         Task.project_id == resolved_project_id,
                         Task.deleted_at.is_(None),
@@ -122,18 +125,20 @@ def build_diagram_tools() -> list:
                     .order_by(Task.sort_order, Task.created_at)
                     .limit(row_limit)
                 )
+                task_rows = list(tasks_result.scalars().all())
+                states = await effective_states(session, task_rows)
                 tasks = [
                     {
                         "id": str(task.id),
                         "title": task.title,
-                        "status": task.status,
+                        "status": states[task.id].status,
                         "parent_task_id": (
                             str(task.parent_task_id)
                             if task.parent_task_id
                             else None
                         ),
                     }
-                    for task in tasks_result.scalars().all()
+                    for task in task_rows
                 ]
 
                 docs_result = await session.execute(
@@ -208,6 +213,11 @@ def build_diagram_tools() -> list:
                             "構造化データから図を生成できなかった。"
                             "Docs本文を元に構成図を作成すること。"
                         )
+
+                if used_scope == "wbs" and any(
+                    task["status"] == "waiting_next_occurrence" for task in tasks
+                ):
+                    notes.append("繰り返し（次回待ち）は完了色で表示。")
 
                 return {
                     "project_id": str(resolved_project_id),

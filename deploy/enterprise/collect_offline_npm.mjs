@@ -72,10 +72,16 @@ export function installScriptSpecsFromLock(lock) {
   return [...specs].sort();
 }
 
-const RUNTIME_NAME = '@aoitalk/seethrough-rig-runtime';
-const RUNTIME_PATH = 'resources/seethrough-rig/runtime';
-const RUNTIME_LOCK_PATH = '../resources/seethrough-rig/runtime';
-const RUNTIME_SPEC = 'file:../resources/seethrough-rig/runtime';
+// The only local file: dependency the source tree may carry. An optional
+// module registers it here; without one, any local dependency is rejected.
+const LOCAL_RUNTIMES = [
+  // edition:personal begin character
+  ['@aoitalk/seethrough-rig-runtime', 'resources/seethrough-rig/runtime'],
+  // edition:personal end character
+];
+const [RUNTIME_NAME, RUNTIME_PATH] = LOCAL_RUNTIMES[0] ?? [];
+const RUNTIME_LOCK_PATH = `../${RUNTIME_PATH}`;
+const RUNTIME_SPEC = `file:../${RUNTIME_PATH}`;
 
 // Source bytes are authenticated by the handoff's source_tree/binding/proof,
 // not by a registry tarball. Keep this exception specific to the fixed runtime.
@@ -107,7 +113,7 @@ function validRuntimeVersion(value) {
 }
 
 function validatedLocalRuntime(lock, source) {
-  if (!source) return null;
+  if (!source || !RUNTIME_NAME) return null;
   const manifest = JSON.parse(sourceFile(source, 'frontend/package.json'));
   const root = lock.packages[''];
   if (manifest.dependencies?.[RUNTIME_NAME] !== RUNTIME_SPEC ||
@@ -213,7 +219,7 @@ export function stageNpmSource(source, scratch) {
   fs.mkdirSync(work);
   fs.writeFileSync(path.join(work, 'package.json'), sourceFile(source, 'frontend/package.json'));
   fs.writeFileSync(path.join(work, 'package-lock.json'), rawLock);
-  for (const file of local.files) {
+  for (const file of local?.files ?? []) {
     // Recheck immediately before copying, including every ancestor.
     plainPath(file, 'file');
     const target = path.join(scratch, RUNTIME_PATH, path.relative(local.runtime, file));

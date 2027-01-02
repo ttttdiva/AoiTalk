@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 from typing import Literal
-from uuid import UUID
 
-from fastapi import Depends, FastAPI, HTTPException, Request
+from ...security.handoff import interactive_owner
+from src.api.operations import Depends, Application
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 from ...memory.database import get_db_session
@@ -62,42 +64,10 @@ class OpenAIConfirmationResponse(BaseModel):
 
 
 async def require_confirmation_actor(server, request: Request) -> str:
-    # Internal forwarding markers are not proof of a human web session. Resolve
-    # the original signed cookie again through the existing auth implementation.
-    if "authorization" in request.headers or not request.headers.get("cookie"):
-        raise HTTPException(401, "確認記録には本人のWebセッションが必要です")
-    next_cookie = server._get_request_cookie(request, server.next_cookie_name)
-    if not next_cookie:
-        raise HTTPException(401, "確認記録には本人のNext Webセッションが必要です")
-    scope = dict(request.scope)
-    scope["headers"] = [(key, value) for key, value in request.scope.get("headers", [])
-        if key.lower() not in {b"x-internal-auth", b"cookie"} and not key.lower().startswith(b"x-forwarded-")]
-    scope["headers"].append((b"cookie", f"{server.next_cookie_name}={next_cookie}".encode("latin1")))
-    authenticated_request = Request(scope)
-    try:
-        next_subject = server._get_next_user_id_from_request(authenticated_request, raise_on_db_error=True)
-        if not next_subject:
-            raise HTTPException(401, "確認記録には本人のNext Webセッションが必要です")
-        user = await server._get_user_info_from_request(authenticated_request, raise_on_db_error=True)
-    except ValueError as exc:
-        raise HTTPException(401, "WebセッションのユーザーIDが不正です") from exc
-    if not user:
-        raise HTTPException(401, "確認記録には本人のWebセッションが必要です")
-    if (getattr(server, "auth_enabled", True) is False or user.get("role") != "admin"
-            or user.get("_authority_source") != "web_session" or user.get("is_agent")
-            or any(user.get(key) not in {None, "", "human", "user"}
-                   for key in ("actor_type", "principal_kind"))):
-        raise HTTPException(403, "確認記録は本人の管理者Webセッションから操作してください")
-    try:
-        actor_id = str(UUID(str(user["id"])))
-        if actor_id != str(UUID(str(next_subject))):
-            raise HTTPException(403, "Webセッションの確認主体が一致しません")
-        return actor_id
-    except (KeyError, ValueError, TypeError) as exc:
-        raise HTTPException(403, "確認記録には永続ユーザーIDが必要です") from exc
+    return await interactive_owner(server, request, admin=True)
 
 
-def register_openai_confirmation_routes(app: FastAPI, server) -> None:
+def register_openai_confirmation_routes(app: Application, server) -> None:
     async def actor(request: Request) -> str:
         return await require_confirmation_actor(server, request)
 

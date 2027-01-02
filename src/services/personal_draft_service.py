@@ -29,6 +29,7 @@ from .personal_ledger_service import (
 )
 
 MAX_SOURCE_TEXT = 16_384
+_INVENTORY_ACTIONS = {"opening_balance": "初期在庫", "purchase": "入庫", "consumption": "出庫"}
 
 
 def canonical(value) -> str:
@@ -49,7 +50,7 @@ def normalize_proposal(value) -> dict:
     if not isinstance(subject, str) or not _SLUG_RE.fullmatch(subject):
         raise LedgerValidationError("invalid neutral subject key")
     entry_type = "deadline_candidate" if kind == "deadline" else data.get("entry_type")
-    if kind == "inventory" and (not isinstance(entry_type, str) or entry_type not in {"opening_balance", "purchase", "consumption"}):
+    if kind == "inventory" and (not isinstance(entry_type, str) or entry_type not in _INVENTORY_ACTIONS):
         raise LedgerValidationError("unsupported inventory proposal")
     payload = {k: v for k, v in data.items() if k not in {"subject_key", "entry_type"}}
     if kind == "deadline" and "entry_type" in data:
@@ -96,6 +97,10 @@ def _manual_evidence(proposal: dict, source: str) -> dict:
         else:
             boundary = r"(?<![\w.-])" + re.escape(token) + r"(?![\w.-])"
         match = re.search(boundary, source)
+        # Keep the exact legacy token's span first so stored evidence still validates.
+        # The translated control label is accepted only as a standalone verbatim token.
+        if match is None and field == "entry_type" and token in _INVENTORY_ACTIONS:
+            match = re.search(r"(?<![\w.-])" + re.escape(_INVENTORY_ACTIONS[token]) + r"(?![\w.-])", source)
         if match is None:
             raise LedgerValidationError("evidence does not contain the explicit field value")
         spans[field] = {"start": match.start(), "end": match.end()}

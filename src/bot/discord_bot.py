@@ -50,6 +50,16 @@ class AoiTalkBot(commands.Bot):
         super().__init__(command_prefix='/', intents=intents)
         
         self.config = config
+        # Optional deployment scope. An invalid ID must not silently widen access.
+        self._target_guild_id = os.getenv("DISCORD_GUILD_ID", "").strip()
+        self._target_channel_id = os.getenv("DISCORD_CHANNEL_ID", "").strip()
+        for name, value in (("DISCORD_GUILD_ID", self._target_guild_id),
+                            ("DISCORD_CHANNEL_ID", self._target_channel_id)):
+            if value and not re.fullmatch(r"[1-9][0-9]{0,19}", value):
+                raise ValueError(f"{name} must be a Discord snowflake ID")
+        logger.info("Discord target scope: guild=%s channel=%s",
+                    self._target_guild_id or "*", self._target_channel_id or "*")
+        self.tree.interaction_check = self._check_target_interaction
         self.session_handler = SessionHandler(config)
         self.voice_handler = VoiceHandler(config)
         self.voice_handler._bot_instance = self  # Set bot instance reference
@@ -68,6 +78,20 @@ class AoiTalkBot(commands.Bot):
         self.default_character = config.get('default_character', 'ずんだもん')
         self.default_mode = self.session_handler.default_mode  # 'text' or 'voice'
         
+    def _allows_discord_target(self, guild_id: Any, channel_id: Any) -> bool:
+        return (
+            (not self._target_guild_id or str(guild_id) == self._target_guild_id)
+            and (not self._target_channel_id or str(channel_id) == self._target_channel_id)
+        )
+
+    async def _check_target_interaction(self, interaction: discord.Interaction) -> bool:
+        if self._allows_discord_target(interaction.guild_id, interaction.channel_id):
+            return True
+        await interaction.response.send_message(
+            "このサーバーまたはチャンネルでは利用できません。", ephemeral=True
+        )
+        return False
+
     async def setup_hook(self) -> None:
         """Bot起動時の初期設定"""
         # コマンドの登録
@@ -329,6 +353,10 @@ class AoiTalkBot(commands.Bot):
         channel_id = getattr(channel, "id", None)
         author_id = getattr(author, "id", None)
         bot_id = getattr(self.user, "id", None)
+        if not self._allows_discord_target(guild_id, channel_id):
+            return
+        if getattr(author, "bot", False):
+            return
         self._log_stage(
             "message_received",
             message=message,
@@ -703,6 +731,7 @@ class AoiTalkBot(commands.Bot):
             response
             and (guild_id is not None)
             and runtime_feature_manager.feature_enabled("discord_vc_output")
+            and runtime_feature_manager.feature_enabled("tts")
             and self.voice_handler.is_connected(guild_id)
         ):
             task = asyncio.create_task(
@@ -960,6 +989,8 @@ class AoiTalkBot(commands.Bot):
 
     async def _play_response_audio(self, guild_id: int, response: str, character: str) -> None:
         """Generate and play VC audio without extending Discord typing status."""
+        if not runtime_feature_manager.feature_enabled("tts"):
+            return
         try:
             logger.info("Generating VC TTS for response guild=%s chars=%s", guild_id, len(response or ""))
             audio_data = await self.voice_handler._generate_tts(response, character)
@@ -968,8 +999,9 @@ class AoiTalkBot(commands.Bot):
                 return
 
             logger.info("TTS audio generated successfully, size: %d bytes", len(audio_data))
-            await self.voice_handler.play_audio(guild_id, audio_data)
-            logger.info("TTS playback completed")
+            if runtime_feature_manager.feature_enabled("tts"):
+                await self.voice_handler.play_audio(guild_id, audio_data)
+                logger.info("TTS playback completed")
         except asyncio.CancelledError:
             logger.info("VC TTS playback task cancelled")
             raise
@@ -981,7 +1013,8 @@ async def run_bot(config: Config) -> None:
     """Botを実行"""
     # 環境変数を強制的に再読み込み
     from dotenv import load_dotenv
-    load_dotenv(override=True)
+    from src.runtime_paths import HOME_ROOT
+    load_dotenv(HOME_ROOT / ".env", override=True)
 
     log_path = setup_discord_logging()
     logger.info("Discord bot log file: %s", log_path)

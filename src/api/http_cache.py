@@ -18,8 +18,8 @@ import hashlib
 import json
 from typing import Any, Iterable, Optional
 
-from fastapi import Request
-from fastapi.responses import JSONResponse, Response
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
 
 # 200 応答・304 応答の双方に付与する共通キャッシュ制御ヘッダー。
 # private: 共有プロキシにキャッシュさせない（ユーザー固有データのため）。

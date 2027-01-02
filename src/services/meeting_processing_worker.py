@@ -373,7 +373,7 @@ class MeetingProcessingWorker:
             claim.stage = stage
             self._assert_claim_active(claim)
             if self.whisper is None: raise MeetingProcessingStageError("whisper.model_unavailable","Whisper unavailable",stage=stage,retryable=True)
-            value=await self._invoke(self.whisper,("transcribe","process"),audio_path,language=language); self._assert_claim_active(claim); checkpoint["transcript"]=self._as_dict(value); stage="generating_minutes"; await self._transition(claim,stage,checkpoint)
+            value=await self._invoke(self.whisper,("transcribe","process"),audio_path,language=language,resource_owner=claim.actor_user_id,meeting_job_id=claim.job_id,meeting_task_id=getattr(job,"task_id",None)); self._assert_claim_active(claim); checkpoint["transcript"]=self._as_dict(value); stage="generating_minutes"; await self._transition(claim,stage,checkpoint)
         elif stage=="transcribing" and "transcript" in checkpoint:
             stage="generating_minutes"; await self._transition(claim,stage,checkpoint)
         transcript=checkpoint.get("transcript",{})

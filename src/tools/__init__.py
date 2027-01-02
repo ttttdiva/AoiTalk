@@ -24,6 +24,7 @@ try:
 except ImportError:
     invoke_skill = None
 
+# edition:personal begin media
 if not Features.is_enterprise():
     from .image_generation import generate_image
     from .entertainment.spotify.auth import (
@@ -81,11 +82,14 @@ else:
     search_spotify_music = _enterprise_spotify_disabled
     show_queue = _enterprise_spotify_disabled
     skip_spotify_track = _enterprise_spotify_disabled
+# edition:personal end media
 
 _tools_to_register = [
+    # edition:personal begin media
     setup_spotify_auth,
     set_spotify_auth_code,
     generate_image,
+    # edition:personal end media
 ]
 
 for _tool_def in _tools_to_register:
@@ -104,6 +108,7 @@ __all__ = [
     "register_tool",
     "get_registry",
     "init_global_tools_registry",
+    # edition:personal begin media
     "search_spotify_music",
     "play_spotify_track",
     "pause_spotify",
@@ -126,12 +131,15 @@ __all__ = [
     "play_playlist",
     "remove_from_queue",
     "find_and_play_spotify_music",
+    # edition:personal end media
     "use_mcp_tool",
     "call_mcp_tool",
     "call_mcp_tool_async",
     "create_mcp_tool_wrapper",
     "set_mcp_plugin",
     "MCPPlugin",
+    # edition:personal begin media
     "generate_image",
+    # edition:personal end media
     "invoke_skill",
 ]

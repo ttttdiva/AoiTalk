@@ -1,0 +1,107 @@
+.trigger, .popup {
+  font-size: var(--text-item);
+  line-height: 1.45;
+  color: var(--foreground);
+  background: var(--background);
+}
+button.trigger {
+  justify-content: flex-start;
+  width: min(17rem, 100%);
+  min-width: 0;
+  gap: 8px;
+  padding: 5px 10px;
+  border: 1px solid var(--input);
+  border-radius: var(--radius);
+}
+.trigger svg, .search svg, .option svg { width: 16px; height: 16px; color: var(--muted-foreground); }
+.mark { display: inline-flex; flex: none; }
+.trigger .mark svg, .option .mark svg { color: inherit; }
+.trigger span:not(.mark), .option span:not(.mark), .option small {
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.trigger:is(:focus-visible,[aria-expanded=true]), .trigger:enabled:hover { border-color: var(--primary); }
+.trigger:is(:focus-visible,[aria-expanded=true]) { background: var(--control-focus); outline-offset: -2px; }
+.trigger:is(:focus-visible,[aria-expanded=true]) svg, .search:focus-within svg { color: var(--primary); }
+.trigger[aria-expanded=true] > svg:last-child { transform: rotate(180deg); }
+.popup {
+  position: fixed;
+  inset: auto;
+  z-index: 60;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--menu-radius);
+  box-shadow: var(--menu-shadow);
+  max-width: calc(100vw - 16px);
+  overflow: hidden;
+  flex-direction: column;
+  display: none;
+}
+.popup[data-open=yes] { display: flex; }
+.search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  padding: 3px 12px;
+  border-bottom: 1px solid var(--border);
+}
+.search:focus-within { background: var(--control-focus); border-color: var(--primary); }
+.popup .search input, .popup .search input:focus-visible {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  padding: 4px 0;
+  outline: none;
+}
+.results {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  min-height: 0;
+  padding: 4px;
+}
+.group, .results p { color: var(--muted-foreground); font-size: var(--text-support); padding: 8px 9px 4px; }
+.group { font-weight: 600; }
+.option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 9px;
+  min-height: 32px;
+  border-radius: var(--radius);
+  cursor: pointer;
+  scroll-margin: 4px;
+}
+.option small { display: block; font-size: var(--text-support); color: var(--muted-foreground); }
+.option:hover, .option[data-active] { background: var(--muted); }
+.option[aria-selected=true] { background: var(--accent); color: var(--accent-foreground); font-weight: 600; }
+.option[aria-selected=true] :is(svg,small) { color: inherit; }
+.option[data-active] { box-shadow: inset 3px 0 var(--primary); }
+@media (prefers-reduced-motion: no-preference) {
+  .trigger > svg:last-child { transition: transform var(--motion-quick) var(--ease-enter); }
+  .popup {
+    opacity: 0; translate: 0 calc(-1 * var(--motion-rise));
+    transition: opacity var(--motion-quick) var(--ease-exit), translate var(--motion-quick) var(--ease-exit),
+      display var(--motion-quick) allow-discrete, overlay var(--motion-quick) allow-discrete;
+  }
+  .popup[data-open=yes] {
+    opacity: 1; translate: none;
+    transition-duration: var(--motion-enter); transition-timing-function: var(--ease-enter);
+  }
+  @starting-style { .popup[data-open=yes] { opacity: 0; translate: 0 calc(-1 * var(--motion-rise)); } }
+}
+@media (forced-colors: active) {
+  .option[data-active] { outline: 2px solid Highlight; outline-offset: -2px; }
+  .search:focus-within { border-color: Highlight; }
+}
+
+.problem { padding:8px; overflow-wrap:anywhere; }
+.problem button { color:var(--primary); }

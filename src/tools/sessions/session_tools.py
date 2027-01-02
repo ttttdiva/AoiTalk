@@ -287,7 +287,7 @@ async def list_chat_sessions(
 
     Args:
         limit: 返すセッション数の上限（既定 30、最大 200）。
-        query: タイトルの部分一致フィルタ（大文字小文字を区別しない）。
+        query: タイトルの部分一致フィルタ（大文字小文字を区別しない）。最大5000件を走査。
         project_id: 案件でフィルタする場合の案件ID。"" を渡すと案件未紐付けのみ。
         include_inactive: 終了済みセッションも含めるか（既定 True）。
         user_id: 管理者のみ指定可。他ユーザーのセッションを対象にする。
@@ -303,33 +303,37 @@ async def list_chat_sessions(
 
     limit = _clamp(limit, 30, 1, MAX_SESSION_LIST_LIMIT)
     title_filter = str(query).strip().casefold() if query else ""
-    # タイトル絞り込みは Python 側で行うため、多めに取得してから切り詰める。
-    fetch_limit = min(max(limit * 5, 100), 500) if title_filter else limit
-
+    # Titles are encrypted at rest; scan bounded pages after decryption.
+    summaries = []
+    scan_limit = False
     try:
         repository = get_conversation_repository()
-        sessions = await repository.get_user_sessions(
-            target_user_id,
-            limit=fetch_limit,
-            include_inactive=bool(include_inactive),
-            project_id=project_id,
-        )
+        if title_filter:
+            for offset in range(0, 5000, 500):
+                sessions = await repository.get_user_sessions(
+                    target_user_id, limit=500, offset=offset,
+                    include_inactive=bool(include_inactive), project_id=project_id,
+                )
+                summaries.extend(
+                    summary for summary in (_session_summary(item) for item in sessions or [])
+                    if title_filter in str(summary.get("title") or "").casefold()
+                )
+                if len(sessions or []) < 500 or len(summaries) >= limit:
+                    break
+            else:
+                scan_limit = True
+        else:
+            sessions = await repository.get_user_sessions(
+                target_user_id, limit=limit,
+                include_inactive=bool(include_inactive), project_id=project_id,
+            )
+            summaries = [_session_summary(item) for item in sessions or []]
     except Exception as exc:
         return {
             "success": False,
             "error": f"チャットセッション一覧の取得に失敗しました: {exc}",
-            "sessions": [],
-            "count": 0,
-            "resolved_user_id": target_user_id,
+            "sessions": [], "count": 0, "resolved_user_id": target_user_id,
         }
-
-    summaries = [_session_summary(session) for session in sessions or []]
-    if title_filter:
-        summaries = [
-            summary
-            for summary in summaries
-            if title_filter in str(summary.get("title") or "").casefold()
-        ]
     summaries = summaries[:limit]
 
     total_session_count: Optional[int] = None
@@ -347,6 +351,7 @@ async def list_chat_sessions(
         "count": len(summaries),
         "resolved_user_id": target_user_id,
         "total_session_count": total_session_count,
+        **({"incomplete": True, "scan_limit": 5000} if scan_limit else {}),
     }
 
 
@@ -500,7 +505,7 @@ async def _search_chat_history_text(
             sessions = list(
                 await repository.get_user_sessions(
                     current_user_id,
-                    limit=max_sessions_scanned,
+                    limit=max_sessions_scanned + 1,
                     include_inactive=True,
                 )
                 or []
@@ -516,6 +521,8 @@ async def _search_chat_history_text(
     results: List[Dict[str, Any]] = []
     sessions_scanned = 0
     truncated = False
+    fetch_failed = 0
+    scan_limit = not session_id and len(sessions) > max_sessions_scanned
 
     for session in sessions[:max_sessions_scanned]:
         if truncated:
@@ -534,6 +541,7 @@ async def _search_chat_history_text(
                 await repository.get_active_branch_messages(current_session_id) or []
             )
         except Exception:
+            fetch_failed += 1
             continue
 
         sessions_scanned += 1
@@ -573,6 +581,7 @@ async def _search_chat_history_text(
         "count": len(results),
         "sessions_scanned": sessions_scanned,
         "truncated": truncated,
+        **({"incomplete": True, "fetch_failed": fetch_failed, "scan_limit": max_sessions_scanned if scan_limit else None} if fetch_failed or scan_limit else {}),
         "resolved_user_id": current_user_id,
     }
 
@@ -591,10 +600,11 @@ async def search_past_chats(
 
     mode 未指定はEmbeddingGemma2がONなら意味検索、OFFなら語句検索を選ぶ。
     mode="semantic" は意味検索で、関連する過去会話やメモリの断片を返す。
-    キーワードが一致しなくても話題・人物・決定事項から関連会話を拾えるので、
-    ユーザーの好み・名前・以前の作業内容など現在の会話に無い文脈が必要になったら
-    自分の判断でいつでも呼んでよい。毎ターン自動で添えられる抜粋で足りない場合の
-    深掘りにも使う。
+    キーワードが一致しなくても話題・人物・決定事項から関連会話を拾える。
+    過去のユーザー固有の事実、決定、好み、作業経緯が回答に必要で、現在の文脈に
+    足りない場合は、検索の明示依頼がなくても自分で呼び出すこと。
+    十分な文脈がある場合や一般知識には不要。何を知りたいかが単独で伝わるqueryを作り、
+    固有名詞や識別子を保つ。結果が不十分なら検索語・条件を変える。
     mode="text" は会話本文の語句全文検索で、空白区切りの全ての語を含む
     メッセージだけを返す（大文字小文字は区別しない）。「以前この単語を含む
     会話があったはず」と語句がはっきりしている時に使う。
@@ -609,7 +619,7 @@ async def search_past_chats(
         session_id: textモードのみ。指定したセッション内だけを検索する。
         days: textモードのみ。直近何日分に絞るか。未指定なら全期間。
         time_range: semanticモードのみ。"all"（既定）/"today"/"week"/"month" 等。
-        max_sessions_scanned: textモードのみ。走査するセッション数の上限（既定 50）。
+        max_sessions_scanned: textモードのみ。走査するセッション数の上限（既定 50、最大 200）。
     """
     if mode is None:
         # Providers do not have to materialize a JSON-schema default into the

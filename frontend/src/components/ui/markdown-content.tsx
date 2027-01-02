@@ -1,10 +1,14 @@
 "use client";
 
-import ReactMarkdown, { type Components } from "react-markdown";
+import ReactMarkdown, { defaultUrlTransform, type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 
+import { withBasePath } from "@/lib/base-path";
+import { isCanonicalUuid } from "@/lib/entity-id";
 import { withHardLineBreaks } from "@/lib/markdown-line-breaks";
 import { cn } from "@/lib/utils";
+
+const WORK_DETAIL_LINK_PREFIX = "/operations?tab=work&job_id=";
 
 const BASE_COMPONENTS: Components = {
   pre: ({ children }) => (
@@ -99,6 +103,16 @@ export function MarkdownContent({
     <ReactMarkdown
       remarkPlugins={[remarkGfm]}
       components={components ? { ...BASE_COMPONENTS, ...components } : BASE_COMPONENTS}
+      urlTransform={(url, key) => {
+        if (
+          key === "href" &&
+          url.startsWith(WORK_DETAIL_LINK_PREFIX) &&
+          isCanonicalUuid(url.slice(WORK_DETAIL_LINK_PREFIX.length))
+        ) {
+          return withBasePath(url);
+        }
+        return defaultUrlTransform(url);
+      }}
     >
       {breaks ? withHardLineBreaks(content) : content}
     </ReactMarkdown>

@@ -61,6 +61,7 @@ import { RecurringDateChangeDialog } from "@/components/tasks/task-detail/recurr
 import { SubtaskSection } from "@/components/tasks/task-detail/subtask-section";
 import { TaskAttachmentsSection } from "@/components/tasks/task-detail/task-attachments-section";
 import { TaskDetailHeader } from "@/components/tasks/task-detail/task-detail-header";
+import { TaskProgressRecords } from "@/components/tasks/task-detail/task-progress-records";
 import { TaskDetailTriageCard } from "@/components/tasks/task-detail/task-detail-triage-card";
 import { TaskDetailPropertyGrid } from "@/components/tasks/task-detail/task-detail-property-grid";
 import { TaskDetailComments } from "@/components/tasks/task-detail/task-detail-comments";
@@ -75,6 +76,7 @@ import { useTaskDocsNode } from "@/components/tasks/hooks/use-task-docs-node";
 import { useTaskDraftForm } from "@/components/tasks/hooks/use-task-draft-form";
 import { useTaskTimer } from "@/components/tasks/hooks/use-task-timer";
 import { useTaskProposals } from "@/components/tasks/hooks/use-task-proposals";
+import { withBasePath } from "@/lib/base-path";
 import {
   taskProposalChatPath,
   type TaskProposal,
@@ -626,7 +628,7 @@ export function TaskDetailModal({
           const url =
             attachment.url ||
             (attachment.task_id && attachment.id
-              ? `/api/tasks/${attachment.task_id}/attachments/${attachment.id}`
+              ? withBasePath(`/api/tasks/${attachment.task_id}/attachments/${attachment.id}`)
               : null);
           if (!url) return null;
           const alt = displayName
@@ -861,12 +863,16 @@ export function TaskDetailModal({
           occurrenceStatusOverrideRef.current ??
           occurrenceContext?.status ??
           null;
-        setTask(occurrenceStatus ? { ...t, status: occurrenceStatus } : t);
+        // Historical or partially projected Tasks can contain null text even
+        // though the current API type declares a title. Keep the editor's
+        // controlled values and downstream header/actions safe.
+        const displayTask = { ...t, title: typeof t.title === "string" ? t.title : "" };
+        setTask(occurrenceStatus ? { ...displayTask, status: occurrenceStatus } : displayTask);
         // 詳細の単体GETで得た正本を、呼び出し側の一覧キャッシュにも同期できるようにする。
         // occurrence表示用の上書きではなくDB上のタスク本体を渡す。
-        onTaskLoaded?.(t);
-        setEditTitle(t.title);
-        setEditDescription(t.description || "");
+        onTaskLoaded?.(displayTask);
+        setEditTitle(displayTask.title);
+        setEditDescription(typeof displayTask.description === "string" ? displayTask.description : "");
         setEditEstHours(
           t.estimated_hours != null ? String(t.estimated_hours) : "",
         );
@@ -1114,7 +1120,7 @@ export function TaskDetailModal({
     onTimerStatusFailed: handleTimerStatusFailed,
   });
 
-  const { openingChat, triagingAgent, handleOpenInChat, handleRunAgentTriage } =
+  const { openingChat, triagingAgent, handleOpenInChat, handleRunAgentTriage, dispatchingTask, handleDispatchTask } =
     useTaskAgentActions({
       task,
       editTitle,
@@ -1368,6 +1374,7 @@ export function TaskDetailModal({
     allProjects,
     editTitle,
     editDescription,
+    editEstHours,
     draftTagIds,
     setEditTitle,
     setEditingTitle,
@@ -1383,6 +1390,7 @@ export function TaskDetailModal({
     draftSuppressTitleBlurRef,
     draftSubmitIntentRef,
     draftLifecycleRef,
+    persistenceLifecycleRef,
     draftSlashUpdatesRef,
     draftSlashUpdatePromiseRef,
   });
@@ -1429,7 +1437,7 @@ export function TaskDetailModal({
       <Dialog open={open} onOpenChange={handleReadOnlyAwareDialogOpenChange}>
         <DialogContent
           className={cn(
-            "sm:max-w-6xl flex max-h-[85vh] min-w-0 flex-col overflow-hidden rounded border-border bg-background p-0",
+            "sm:max-w-6xl flex max-h-[88dvh] min-w-0 flex-col overflow-hidden rounded-md border-border bg-background p-0",
             fileDragActive && "ring-2 ring-primary",
           )}
           showCloseButton={false}
@@ -1464,7 +1472,7 @@ export function TaskDetailModal({
               タスクが見つかりません
             </div>
           ) : (
-            <div className="flex min-h-0 min-w-0 flex-col space-y-6 overflow-y-auto p-4">
+            <div className="flex min-h-0 min-w-0 flex-col gap-4 overflow-y-auto overscroll-contain p-4 md:px-5">
               {taskLoadFailed && (
                 <div role="alert" className="flex items-center gap-4">
                   <span>読み込みに失敗しました</span>
@@ -1493,11 +1501,15 @@ export function TaskDetailModal({
                 immediateUpdate={guardedImmediateUpdate}
                 handleOpenInChat={handleOpenInChat}
                 handleRunAgentTriage={handleRunAgentTriage}
+                dispatchingTask={dispatchingTask}
+                handleDispatchTask={handleDispatchTask}
                 handleDuplicate={handleDuplicate}
                 handleDelete={handleDelete}
                 handleDialogOpenChange={handleReadOnlyAwareDialogOpenChange}
                 readOnly={readOnly}
               />
+
+              <TaskProgressRecords key={"progress-" + (effectiveTaskId ?? "draft")} taskId={effectiveTaskId} readOnly={readOnly} />
 
               {shouldShowTriageCard ? (
                 <TaskDetailTriageCard
@@ -1517,73 +1529,76 @@ export function TaskDetailModal({
                 decisionDisabled={() => proposalDecisionDisabled}
               />
 
-              <TaskDetailPropertyGrid
-                task={task}
-                effectiveTaskId={effectiveTaskId}
-                assigneeSelectorKey={`${effectiveTaskId ?? "draft"}:${persistenceLifecycleRef.current}`}
-                tags={tags}
-                spaces={spaces}
-                currentSpaceId={currentSpaceId}
-                displayTaskTags={displayTaskTags}
-                displayStartAt={displayStartAt}
-                displayEndAt={displayEndAt}
-                activeOccurrenceContext={activeOccurrenceContext}
-                editEstHours={editEstHours}
-                setEditEstHours={setEditEstHours}
-                estHoursSaving={estHoursSaving}
-                handleEstHoursBlur={handleEstHoursBlur}
-                elapsedSeconds={elapsedSeconds}
-                timerLoading={timerLoading}
-                handleTimer={handleTimer}
-                docsNodeLoading={docsNodeLoading}
-                draftTagIds={draftTagIds}
-                setStatusSelectOpen={setStatusSelectOpen}
-                immediateUpdate={guardedImmediateUpdate}
-                applyLocalDraftUpdate={applyLocalDraftUpdate}
-                buildDateTaskUpdate={buildDateTaskUpdate}
-                moveOccurrenceDateRange={moveOccurrenceDateRange}
-                onRecurringDateRangeChange={requestRecurringDateRangeChange}
-                resolveTagUpdates={resolveTagUpdates}
-                handleRenameTag={handleRenameTag}
-                handleChangeTagColor={handleChangeTagColor}
-                handleDeleteTag={handleDeleteTag}
-                handleCopyTagToSpace={handleCopyTagToSpace}
-                handleOpenDocsNode={handleOpenDocsNode}
-                handleOpenMeetingNote={handleOpenMeetingNote}
-                recurrenceRule={recurrenceRule}
-                recFreq={recFreq}
-                recInterval={recInterval}
-                recByDay={recByDay}
-                recTriggerStatus={recTriggerStatus}
-                recCreateNew={recCreateNew}
-                recRecurForever={recRecurForever}
-                recResetStatusTo={recResetStatusTo}
-                recEndCount={recEndCount}
-                recEndDate={recEndDate}
-                recSkipWeekend={recSkipWeekend}
-                recSkipHoliday={recSkipHoliday}
-                recSkipMode={recSkipMode}
-                recurrenceSaving={recurrenceSaving}
-                handleFreqChange={handleFreqChange}
-                setRecInterval={setRecInterval}
-                toggleWeekday={toggleWeekday}
-                setRecTriggerStatus={setRecTriggerStatus}
-                setRecCreateNew={setRecCreateNew}
-                setRecRecurForever={setRecRecurForever}
-                setRecResetStatusTo={setRecResetStatusTo}
-                setRecEndCount={setRecEndCount}
-                setRecEndDate={setRecEndDate}
-                setRecSkipWeekend={setRecSkipWeekend}
-                setRecSkipHoliday={setRecSkipHoliday}
-                setRecSkipMode={setRecSkipMode}
-                handleSaveRecurrence={handleSaveRecurrence}
-                handleDeleteRecurrence={handleDeleteRecurrence}
-                readOnly={readOnly}
-              />
+              <section aria-label="基本情報" className="space-y-2">
+                <h2 className="text-sm font-semibold">基本情報</h2>
+                <TaskDetailPropertyGrid
+                  task={task}
+                  effectiveTaskId={effectiveTaskId}
+                  assigneeSelectorKey={`${effectiveTaskId ?? "draft"}:${persistenceLifecycleRef.current}`}
+                  tags={tags}
+                  spaces={spaces}
+                  currentSpaceId={currentSpaceId}
+                  displayTaskTags={displayTaskTags}
+                  displayStartAt={displayStartAt}
+                  displayEndAt={displayEndAt}
+                  activeOccurrenceContext={activeOccurrenceContext}
+                  editEstHours={editEstHours}
+                  setEditEstHours={setEditEstHours}
+                  estHoursSaving={estHoursSaving}
+                  handleEstHoursBlur={handleEstHoursBlur}
+                  elapsedSeconds={elapsedSeconds}
+                  timerLoading={timerLoading}
+                  handleTimer={handleTimer}
+                  docsNodeLoading={docsNodeLoading}
+                  draftTagIds={draftTagIds}
+                  setStatusSelectOpen={setStatusSelectOpen}
+                  immediateUpdate={guardedImmediateUpdate}
+                  applyLocalDraftUpdate={applyLocalDraftUpdate}
+                  buildDateTaskUpdate={buildDateTaskUpdate}
+                  moveOccurrenceDateRange={moveOccurrenceDateRange}
+                  onRecurringDateRangeChange={requestRecurringDateRangeChange}
+                  resolveTagUpdates={resolveTagUpdates}
+                  handleRenameTag={handleRenameTag}
+                  handleChangeTagColor={handleChangeTagColor}
+                  handleDeleteTag={handleDeleteTag}
+                  handleCopyTagToSpace={handleCopyTagToSpace}
+                  handleOpenDocsNode={handleOpenDocsNode}
+                  handleOpenMeetingNote={handleOpenMeetingNote}
+                  recurrenceRule={recurrenceRule}
+                  recFreq={recFreq}
+                  recInterval={recInterval}
+                  recByDay={recByDay}
+                  recTriggerStatus={recTriggerStatus}
+                  recCreateNew={recCreateNew}
+                  recRecurForever={recRecurForever}
+                  recResetStatusTo={recResetStatusTo}
+                  recEndCount={recEndCount}
+                  recEndDate={recEndDate}
+                  recSkipWeekend={recSkipWeekend}
+                  recSkipHoliday={recSkipHoliday}
+                  recSkipMode={recSkipMode}
+                  recurrenceSaving={recurrenceSaving}
+                  handleFreqChange={handleFreqChange}
+                  setRecInterval={setRecInterval}
+                  toggleWeekday={toggleWeekday}
+                  setRecTriggerStatus={setRecTriggerStatus}
+                  setRecCreateNew={setRecCreateNew}
+                  setRecRecurForever={setRecRecurForever}
+                  setRecResetStatusTo={setRecResetStatusTo}
+                  setRecEndCount={setRecEndCount}
+                  setRecEndDate={setRecEndDate}
+                  setRecSkipWeekend={setRecSkipWeekend}
+                  setRecSkipHoliday={setRecSkipHoliday}
+                  setRecSkipMode={setRecSkipMode}
+                  handleSaveRecurrence={handleSaveRecurrence}
+                  handleDeleteRecurrence={handleDeleteRecurrence}
+                  readOnly={readOnly}
+                />
+              </section>
 
               {/* 説明 */}
-              <div className="space-y-2">
-                <Label>説明</Label>
+              <section aria-label="説明" className="space-y-2">
+                <Label className="text-sm font-semibold">説明</Label>
                 <TaskDescriptionEditor
                   ref={descriptionEditorRef}
                   value={editDescription}
@@ -1606,7 +1621,7 @@ export function TaskDetailModal({
                   onImageInsert={handleDescriptionImageInsert}
                   readOnly={readOnly}
                 />
-              </div>
+              </section>
 
               <Separator />
 
@@ -1692,6 +1707,7 @@ export function TaskDetailModal({
                 onOpenTask={onOpenTask}
                 readOnly={readOnly}
               />
+
 
               {/* コメント */}
               <TaskDetailComments

@@ -23,16 +23,7 @@ import {
   createLocalMessage,
   createLocalUserMessage,
 } from "@/lib/chat-local-messages";
-import { getMessageClientId } from "@/lib/chat-state";
-import {
-  DOTS_DIALOGUE_CLIENT_MESSAGE_PREFIX,
-  DOTS_DIALOGUE_PROVIDER_ID,
-  DOTS_DIALOGUE_ROUTE_MODEL_ID,
-  awaitDotsDialogueRouteReady,
-  isDotsDialogueRoutePending,
-  isDotsDialogueRouteSelected,
-  rememberDotsDialogueRoute,
-} from "@/lib/dots-dialogue-chat-route";
+import { clientMessageId as getMessageClientId, dispatchIdentity } from "@/lib/chat-timeline";
 import {
   createChatSendOutboxRecord,
   deleteChatSendOutboxRecord,
@@ -51,7 +42,7 @@ import {
   CHAT_SESSION_NAVIGATION_EVENT,
   navigateChatSessionInPlace,
 } from "@/lib/chat-navigation";
-import type { chatTimelineReducer } from "@/lib/chat-state";
+import type { createTimelineStore } from "@/lib/chat-timeline";
 import type { ChatGenerationEvent } from "@/lib/chat-generation-state";
 import type {
   ChatComposerSendResult,
@@ -60,13 +51,10 @@ import type {
 } from "@/components/chat/chat-composer";
 import type { MentionItem } from "@/components/chat/mention-menu";
 import type { ChatAppContextSelection } from "@/components/chat/app-context-picker";
+import type { JobQuestionReply } from "@/lib/job-question-reply";
 import { useChatPersistence } from "@/hooks/use-chat-persistence";
-import {
-  OPTIMISTIC_NEW_CHAT_SESSION_PREFIX,
-  useDeepResearchMessage,
-} from "@/hooks/use-deep-research-message";
+import { useDeepResearchMessage } from "@/hooks/use-deep-research-message";
 import { useGroupChatCreate } from "@/hooks/use-group-chat-create";
-import { useDotsDialogueHistorySync } from "@/hooks/use-dots-dialogue-chat";
 import { resolveMessageProjectId } from "@/lib/project-message-routing";
 import {
   applyPendingNewChatLlmSettingsToSession,
@@ -80,204 +68,18 @@ import {
   resolveNewChatSendRoute,
 } from "@/lib/new-chat-send-route";
 import { awaitSessionLlmSettingsReady } from "@/lib/session-llm-settings-save-queue";
+import { sessionSettingsRejectionMessage } from "@/lib/chat-llm-settings";
 import { useCurrentUserId } from "@/components/providers/swr-global-provider";
-import { useUserSettings } from "@/contexts/user-settings-context";
 import { toast } from "sonner";
 import {
   DEFAULT_GENERATION_PROFILE,
-  GENERATION_PROFILE_STORAGE_KEY,
-  getSettingsGenerationProfile,
   normalizeGenerationProfile,
   type GenerationProfile,
 } from "@/lib/generation-profile";
-import { safeLocalStorage } from "@/lib/safe-storage";
-
-const DISPATCH_FAILURE_MESSAGE =
-  "応答生成を開始できませんでした。送信内容が保存されたかは確認できません。接続を確認し、会話を再読み込みしてからもう一度実行してください。";
 
 const LLM_HANDOFF_FAILURE_MESSAGE =
   "選択した Provider / Model 設定を会話へ適用できなかったため、応答生成を開始しませんでした。Chat settings を確認してからもう一度送信してください。";
 
-type DotsDialogueErrorStage = "availability" | "request";
-
-function safeDotsDiagnosticToken(
-  value: unknown,
-  fallback: string,
-  maxLength: number,
-): string {
-  if (typeof value !== "string") return fallback;
-  const token = value
-    .trim()
-    .replace(/[^A-Za-z0-9_.:-]/g, "_")
-    .slice(0, maxLength);
-  return token || fallback;
-}
-
-function dotsDialogueDiagnosticId(error: ChatApiError): string | null {
-  const errorRecord = error as unknown as Record<string, unknown>;
-  const envelope =
-    errorRecord.error &&
-    typeof errorRecord.error === "object" &&
-    !Array.isArray(errorRecord.error)
-      ? (errorRecord.error as Record<string, unknown>)
-      : null;
-  for (const candidate of [
-    errorRecord.requestId,
-    errorRecord.request_id,
-    errorRecord.correlationId,
-    errorRecord.correlation_id,
-    envelope?.request_id,
-    envelope?.correlation_id,
-  ]) {
-    if (typeof candidate !== "string" || !candidate.trim()) continue;
-    const token = safeDotsDiagnosticToken(candidate, "", 64);
-    if (token) return token;
-  }
-  return null;
-}
-
-function dotsDialogueHttpDiagnostic(error: ChatApiError): string | null {
-  const status = error.status;
-  const parts: string[] = [];
-  if (
-    typeof status === "number" &&
-    Number.isInteger(status) &&
-    status >= 400 &&
-    status < 600
-  ) {
-    parts.push(`HTTP ${status}`);
-  }
-  const code = safeDotsDiagnosticToken(error.code, "chat_api_error", 64);
-  parts.push(`code=${code}`);
-  const requestId = dotsDialogueDiagnosticId(error);
-  if (requestId) parts.push(`request/correlation ID=${requestId}`);
-  return parts.join(", ");
-}
-
-function dotsDialogueStageDiagnostic(
-  error: ChatApiError,
-  stage: DotsDialogueErrorStage,
-  bindingGeneration?: number | null,
-): string {
-  const label = stage === "availability" ? "availability GET" : "request POST";
-  const diagnostic = dotsDialogueHttpDiagnostic(error);
-  const generation =
-    stage === "request" &&
-    typeof bindingGeneration === "number" &&
-    Number.isFinite(bindingGeneration) &&
-    bindingGeneration > 0
-      ? `binding generation=${bindingGeneration} (availability GET snapshot)`
-      : null;
-  return [label, diagnostic, generation].filter(Boolean).join(", ");
-}
-
-function dotsDialogueUnknownErrorMessage(
-  error: unknown,
-  stage: DotsDialogueErrorStage,
-  bindingGeneration?: number | null,
-): string {
-  if (!(error instanceof ChatApiError)) {
-    return stage === "availability"
-      ? "GPT dotsのavailability GETを確認できませんでした。依頼POSTは送信していません。"
-      : "GPT dotsのrequest POST結果を確認できません。再試行時は同じ送信IDを使用します。";
-  }
-  const diagnostic = dotsDialogueStageDiagnostic(error, stage, bindingGeneration);
-  const status = error.status;
-  const is4xx =
-    typeof status === "number" &&
-    Number.isInteger(status) &&
-    status >= 400 &&
-    status < 500;
-  if (stage === "availability") {
-    if (is4xx) {
-      return `GPT dotsのavailability GETが${diagnostic}で拒否されました。依頼POSTは送信していません。`;
-    }
-    return `GPT dotsのavailability GETを確認できませんでした（${diagnostic}）。依頼POSTは送信していません。`;
-  }
-  if (is4xx) {
-    return `GPT dotsのrequest POSTが${diagnostic}で拒否されました。`;
-  }
-  return `GPT dotsのrequest POST結果を確認できません（${diagnostic}）。再試行時は同じ送信IDを使用します。`;
-}
-
-function appendDotsDialogueDiagnostic(
-  message: string,
-  error: ChatApiError,
-  stage?: DotsDialogueErrorStage,
-  bindingGeneration?: number | null,
-): string {
-  if (!stage) return message;
-  const postNotice =
-    stage === "availability" && !message.includes("送信していません")
-      ? "。依頼POSTは送信していません"
-      : "";
-  return `${message}（${dotsDialogueStageDiagnostic(
-    error,
-    stage,
-    bindingGeneration,
-  )}${postNotice}）`;
-}
-
-function dotsDialogueErrorMessage(
-  error: unknown,
-  stage?: DotsDialogueErrorStage,
-  bindingGeneration?: number | null,
-): string {
-  if (error instanceof ChatApiError) {
-    let knownMessage: string | null = null;
-    switch (error.code) {
-      case "active_subscription_required":
-      case "subscription_unavailable":
-        knownMessage =
-          "GPT dotsのホスト購読が有効ではありません。接続状態を確認してください。";
-        break;
-      case "binding_unavailable":
-      case "conversation_unavailable":
-        knownMessage = "GPT dotsの承認済みChatを確認できません。送信していません。";
-        break;
-      case "dots_dialogue_not_selected":
-        knownMessage =
-          "このChatではGPT dotsが選択されていないため、依頼は送信していません。GPT dotsを選択してから再試行してください。";
-        break;
-      case "idempotency_conflict":
-        knownMessage =
-          "この送信IDには別の内容が登録済みです。同じ内容を確認してください。";
-        break;
-      case "invalid_message":
-        knownMessage = "GPT dotsへ送るメッセージを確認してください。";
-        break;
-      default:
-        return stage
-          ? dotsDialogueUnknownErrorMessage(error, stage, bindingGeneration)
-          : error.status != null && error.status >= 400 && error.status < 500
-            ? "GPT dotsへ送信できませんでした。接続状態を確認してください。"
-            : "送信結果を確認できません。再試行時は同じ送信IDを使用します。";
-    }
-    if (knownMessage === null) {
-      return "送信結果を確認できません。再試行時は同じ送信IDを使用します。";
-    }
-    return appendDotsDialogueDiagnostic(knownMessage, error, stage, bindingGeneration);
-  }
-  if (stage) return dotsDialogueUnknownErrorMessage(error, stage, bindingGeneration);
-  return "送信結果を確認できません。再試行時は同じ送信IDを使用します。";
-}
-
-function dotsAvailabilityErrorMessage(state: string): string {
-  switch (state) {
-    case "subscription_missing":
-    case "subscription_expired":
-    case "subscription_revoked":
-      return "GPT dotsのホスト購読が有効ではありません。依頼は送信していません。";
-    case "conversation_unavailable":
-    case "binding_unavailable":
-    case "connection_unavailable":
-      return "GPT dotsの承認済みChatを確認できません。依頼は送信していません。";
-    default:
-      return "GPT dots接続を確認できません。依頼は送信していません。";
-  }
-}
-
-const UUID_VALUE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 /**
  * Surface the server's sanitized 4xx envelope when an explicit runtime was
@@ -289,7 +91,38 @@ function notifyRuntimeRejection(err: unknown) {
   if (err.status == null || err.status < 400 || err.status >= 500) return;
   toast.error(err.message || "送信を開始できませんでした");
 }
-type ChatTimelineAction = Parameters<typeof chatTimelineReducer>[1];
+
+function isNonRetryableClientError(error: unknown): boolean {
+  return (
+    error instanceof ChatApiError &&
+    error.status != null &&
+    error.status >= 400 &&
+    error.status < 500 &&
+    error.status !== 408 &&
+    error.status !== 429
+  );
+}
+
+function isRetryableBeforeCreateError(error: unknown): boolean {
+  if (isNonRetryableClientError(error)) return false;
+  if (error instanceof TypeError) return true;
+  const name = error instanceof Error ? error.name : "";
+  if (name === "AbortError" || name === "TimeoutError") return true;
+  return error instanceof ChatApiError;
+}
+
+function classifyCharacterLookupError(error: unknown): unknown {
+  if (error instanceof ChatApiError) return error;
+  if (error instanceof TypeError) return error;
+  const name = error instanceof Error ? error.name : "";
+  if (name === "AbortError" || name === "TimeoutError") return error;
+  const message =
+    describeSettingsSaveError(error, "キャラクター名を取得できませんでした。");
+  return new ChatApiError(message, 400);
+}
+
+import { DispatchCancelledError, retryDispatch } from "@/lib/chat-send-retry";
+import { describeSettingsSaveError } from "@/components/settings/settings-connection";
 
 type SendFlight = {
   token: symbol;
@@ -313,6 +146,9 @@ export type PendingMessage = {
   appContext?: ChatAppContextSelection | null;
   commandCapabilities?: ChatCommandCapability[];
   toolsRequired?: boolean;
+  freeModelsOnly?: boolean;
+  /** Explicit reply to a delegated Job's question ("この質問に回答"). */
+  jobQuestionReply?: JobQuestionReply;
   /** Runtime chosen when this request was first submitted. */
   /** WebSocket 再接続後の最終 dispatch 結果を composer へ通知する。 */
   settle?: (result: ChatComposerSendResult) => void;
@@ -339,6 +175,7 @@ function createSendFingerprint(input: {
   generationProfile?: string;
   commandCapabilities?: ChatCommandCapability[];
   toolsRequired?: boolean;
+  freeModelsOnly?: boolean;
   generationProfileChangedByUser?: boolean;
   appContext?: ChatAppContextSelection | null;
   effectiveProjectId?: string;
@@ -357,6 +194,7 @@ function createSendFingerprint(input: {
     generationProfileChangedByUser: input.generationProfileChangedByUser ?? false,
     commandCapabilities: input.commandCapabilities ?? [],
     toolsRequired: input.toolsRequired ?? null,
+    freeModelsOnly: input.freeModelsOnly === true,
     appContext: input.appContext ?? null,
     effectiveProjectId: input.effectiveProjectId ?? null,
     includeProjectContext: input.includeProjectContext,
@@ -366,44 +204,9 @@ function createSendFingerprint(input: {
 const UUID_MESSAGE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
 
 function createClientSessionId(clientMessageId: string): string {
-  const isDotsMessage = clientMessageId.startsWith(
-    DOTS_DIALOGUE_CLIENT_MESSAGE_PREFIX,
-  );
-  if (!isDotsMessage) {
-    if (UUID_MESSAGE_ID.test(clientMessageId)) return clientMessageId;
-    if (typeof crypto !== "undefined" && "randomUUID" in crypto) {
-      return crypto.randomUUID();
-    }
-    return (
-      "00000000-0000-4000-8000-" +
-      Math.random().toString(16).slice(2, 14).padEnd(12, "0")
-    );
-  }
-  const dotsMessageId = clientMessageId.slice(
-    DOTS_DIALOGUE_CLIENT_MESSAGE_PREFIX.length,
-  );
-  if (UUID_MESSAGE_ID.test(dotsMessageId)) return dotsMessageId;
-
-  // The client-session key is sent before the first server response.  It must
-  // still be identical when create succeeds but its response is lost and an
-  // outbox retry replays the same DOTS request.  Keep the fallback synchronous
-  // and deterministic so no second random key can create another Chat.
-  const seeds = [
-    0x811c9dc5,
-    0x9e3779b9,
-    0x85ebca6b,
-    0xc2b2ae35,
-  ];
-  const hashes = seeds.map((seed) => {
-    let hash = seed;
-    for (let index = 0; index < dotsMessageId.length; index += 1) {
-      hash ^= dotsMessageId.charCodeAt(index);
-      hash = Math.imul(hash, 0x01000193);
-    }
-    return (hash >>> 0).toString(16).padStart(8, "0");
-  });
-  const hex = hashes.join("");
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20)}`;
+  if (UUID_MESSAGE_ID.test(clientMessageId)) return clientMessageId;
+  if (typeof crypto !== "undefined" && "randomUUID" in crypto) return crypto.randomUUID();
+  return "00000000-0000-4000-8000-" + Math.random().toString(16).slice(2, 14).padEnd(12, "0");
 }
 
 /**
@@ -501,15 +304,18 @@ type UseChatMessagingArgs = {
 
   // 観測値
   messages: ConversationMessage[];
-  messagesRef: RefObject<ConversationMessage[]>;
   currentSession: ConversationSession | null;
   isSending: boolean;
   isConnected: boolean;
+  resumeReady: boolean;
+  lastEventAt: number | null;
+  resyncRevision: number;
+  completeResync: (revision: number) => void;
+  requestResync: () => void;
   isStreaming: boolean;
   displayIsWaitingResponse: boolean;
 
   // refs
-  responsePollGenerationRef: RefObject<number>;
   pendingMessageRef: RefObject<PendingMessage | null>;
 
   // Chat セッション context
@@ -523,8 +329,10 @@ type UseChatMessagingArgs = {
     typeof import("@/hooks/use-websocket").useWebSocket
   >["sendMessage"];
 
+  stopGeneration?: (sessionId: string, runId?: string | null, clientMessageId?: string | null) => boolean;
+
   // dispatch / setters
-  dispatchChatTimeline: Dispatch<ChatTimelineAction>;
+  timelineStore: ReturnType<typeof createTimelineStore>;
   dispatchGeneration: Dispatch<ChatGenerationEvent>;
   markWaitingResponse: (
     sessionId: string | null,
@@ -538,6 +346,20 @@ type UseChatMessagingArgs = {
   /** Pending session-scoped Agent selected on the blank Chat route. */
   newSessionAgentId?: string | null;
   onSessionAgentConsumed?: () => void;
+  /**
+   * Timeline/socket id of a new chat.  ``connect: false`` shows the optimistic
+   * rows under the client id without opening a WebSocket for a session the
+   * server has not created yet (it would be rejected with 403).
+   */
+  onPendingSessionId?: (sessionId: string | null, options?: { connect?: boolean }) => void;
+  onPendingSessionDisconnected?: () => void;
+  /**
+   * 会話タブ（/chat の URL）が表示中の会話を持つか。既定は true。
+   * false（AoiDots のパネルなど、ページの外に埋め込んだ会話）のときは、新しい
+   * 会話を作っても URL を移さず、会話タブの移動・ブラウザの戻るで下書きの所有を
+   * 失わず、会話タブの「最後に開いた会話」も書き換えない。
+   */
+  routeOwned?: boolean;
 };
 
 /**
@@ -558,20 +380,24 @@ export function useChatMessaging({
   deepResearchEnabled,
   sessionLoadAttempt,
   messages,
-  messagesRef,
   currentSession,
   isSending,
   isConnected,
+  resumeReady,
+  lastEventAt,
+  resyncRevision,
+  completeResync,
+  requestResync,
   isStreaming,
   displayIsWaitingResponse,
-  responsePollGenerationRef,
   pendingMessageRef,
   addSession,
   upsertSession,
   bumpSession,
   updateSidebarTitle,
   sendMessage,
-  dispatchChatTimeline,
+  stopGeneration,
+  timelineStore,
   dispatchGeneration,
   markWaitingResponse,
   setSteeringInstructions,
@@ -579,21 +405,14 @@ export function useChatMessaging({
   setSessionLoadError,
   newSessionAgentId = null,
   onSessionAgentConsumed,
+  onPendingSessionId,
+  onPendingSessionDisconnected,
+  routeOwned = true,
 }: UseChatMessagingArgs) {
   const draftUserId = useCurrentUserId();
-  const { settings: userSettings } = useUserSettings();
-  const [storedGenerationProfile] = useState<GenerationProfile | null>(() =>
-    normalizeGenerationProfile(
-      safeLocalStorage.getItem(GENERATION_PROFILE_STORAGE_KEY),
-    ),
-  );
-  const inheritedGenerationProfile =
-    getSettingsGenerationProfile(userSettings) ??
-    storedGenerationProfile ??
-    DEFAULT_GENERATION_PROFILE;
   const normalizedNewSessionAgentId = newSessionAgentId?.trim() || null;
   const draftUserIdRef = useRef(draftUserId);
-  draftUserIdRef.current = draftUserId;
+  useLayoutEffect(() => { draftUserIdRef.current = draftUserId; }, [draftUserId]);
   // React state (`isSending`) may still be stale for two same-tick composer
   // events. Keep ownership by draft/user/session scope so an old draft that
   // is still waiting for defaults cannot block a newly visible chat.
@@ -603,12 +422,32 @@ export function useChatMessaging({
   // retry reuse it even while a previous async attempt is settling.
   const outboxRecordsRef = useRef<Map<string, ChatSendOutboxRecord>>(new Map());
   const reconciledClientMessageIdsRef = useRef<Set<string>>(new Set());
+  const dispatchInFlightRef = useRef<Set<string>>(new Set());
+  const creatingInitialMessageRef = useRef(new Set<string>());
   const ackDeadlineTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const mountedRef = useRef(true);
+  const wsRetryRef = useRef(new Map<string, () => Promise<boolean>>());
+  const sendWithReplay = useCallback(async (...args: Parameters<typeof sendMessage>) => {
+    const clientId = args[10];
+    if (clientId) {
+      const sessionId = args[9];
+      if (sessionId) timelineStore.dispatch({ type: "trackDispatch", sessionId, clientMessageId: clientId });
+      const retryArgs: Parameters<typeof sendMessage> = [...args];
+      retryArgs[14] = undefined;
+      wsRetryRef.current.set(clientId, () => sendMessage(...retryArgs));
+    }
+    return sendMessage(...args);
+  }, [sendMessage, timelineStore]);
   // A session id alone cannot distinguish draft -> B -> a new draft, or
   // navigating away and Back. Every committed view lifecycle owns its work.
   const draftViewRef = useRef<symbol | null>(null);
   useLayoutEffect(() => {
     draftViewRef.current = Symbol("chat-draft-view");
+    if (!routeOwned) {
+      return () => {
+        draftViewRef.current = null;
+      };
+    }
     const invalidateDraftView = () => {
       draftViewRef.current = Symbol("chat-navigation");
     };
@@ -619,11 +458,10 @@ export function useChatMessaging({
       window.removeEventListener(CHAT_SESSION_NAVIGATION_EVENT, invalidateDraftView);
       window.removeEventListener("popstate", invalidateDraftView);
     };
-  }, [activeSessionId, draftUserId, normalizedNewSessionAgentId]);
+  }, [activeSessionId, draftUserId, normalizedNewSessionAgentId, routeOwned]);
   const {
     maybeGenerateLoadedSessionTitle,
     refreshPersistedMessages,
-    waitForPersistedAssistantResponse,
     bumpSessionForAssistant,
     loadOlderMessages,
     hasMoreMessages,
@@ -636,30 +474,23 @@ export function useChatMessaging({
     activeSessionId,
     activeSessionIdRef,
     sessionLoadAttempt,
-    messagesRef,
     currentSession,
     isConnected,
-    responsePollGenerationRef,
+    resumeReady,
+    lastEventAt,
+    resyncRevision,
+    completeResync,
+    requestResync,
+    generationRunning: isSending || isStreaming || displayIsWaitingResponse,
     updateSidebarTitle,
-    dispatchChatTimeline,
+    timelineStore,
     dispatchGeneration,
     upsertSession,
     bumpSession,
     setSteeringInstructions,
     setIsLoadingMessages,
     setSessionLoadError,
-  });
-  const watchDotsDialogueRequest = useDotsDialogueHistorySync({
-    sessionId: activeSessionId,
-    messages,
-    onPersistedHistory: (sessionId, persistedMessages) => {
-      dispatchChatTimeline({
-        type: "hydrate_persisted",
-        sessionId,
-        messages: persistedMessages,
-      });
-      bumpSession(sessionId);
-    },
+    rememberLastSession: routeOwned,
   });
   const branchSwitchInFlightRef = useRef<string | null>(null);
 
@@ -671,15 +502,15 @@ export function useChatMessaging({
       error?: string,
       attachmentsReselectRequired = false,
     ) => {
-      dispatchChatTimeline({
-        type: "update_by_client_message_id",
-        sessionId,
-        clientMessageId,
-        update: (message) => ({
-          ...message,
+      const row = timelineStore.getState().rows.find((item) => item.message.session_id === sessionId && getMessageClientId(item.message) === clientMessageId);
+      timelineStore.dispatch({ type: state === "accepted" ? "sendAccepted" : state === "failed" ? "sendRejected" : state === "uncertain" ? "sendUncertain" : "sendRetry", sessionId, clientMessageId });
+      if (row) timelineStore.dispatch({
+        type: "edit", key: row.key,
+        message: {
+          ...row.message,
           client_message_id: clientMessageId,
           metadata: {
-            ...message.metadata,
+            ...row.message.metadata,
             client_message_id: clientMessageId,
             delivery_state: state,
             ...(error ? { delivery_error: error } : {}),
@@ -687,10 +518,10 @@ export function useChatMessaging({
               ? { attachments_reselect_required: true }
               : {}),
           },
-        }),
+        },
       });
     },
-    [dispatchChatTimeline],
+    [timelineStore],
   );
 
   const saveOutboxForSubmission = useCallback(
@@ -707,11 +538,13 @@ export function useChatMessaging({
       appContext?: ChatAppContextSelection | null,
       toolsRequired?: boolean,
       generationProfileChangedByUser?: boolean,
-      dotsDialogue?: boolean,
+      jobQuestionReply?: JobQuestionReply,
+      freeModelsOnly?: boolean,
     ) => {
       const userId = draftUserIdRef.current;
       if (!userId) return;
-      const record = createChatSendOutboxRecord({
+      const record = {
+        ...createChatSendOutboxRecord({
         userId,
         clientMessageId,
         sessionId,
@@ -721,12 +554,20 @@ export function useChatMessaging({
         commandCapabilities,
         generationProfile,
         generationProfileChangedByUser,
-        dotsDialogue,
         projectId,
         includeProjectContext,
         appContext,
         toolsRequired,
-      });
+        jobQuestionReply,
+        freeModelsOnly,
+        }),
+        ...(outboxRecordsRef.current.get(clientMessageId)?.persistedUserMessageId
+          ? { persistedUserMessageId: outboxRecordsRef.current.get(clientMessageId)!.persistedUserMessageId }
+          : {}),
+        ...(outboxRecordsRef.current.get(clientMessageId)?.awaitingInitialDispatch
+          ? { awaitingInitialDispatch: true }
+          : {}),
+      };
       outboxRecordsRef.current.set(clientMessageId, record);
       // Persist without delaying the optimistic append or route lookup.
       void saveChatSendOutboxRecord(record);
@@ -757,6 +598,7 @@ export function useChatMessaging({
         return;
       }
       if (state === "accepted") {
+        wsRetryRef.current.delete(clientMessageId);
         const ownerUserId =
           outboxRecordsRef.current.get(clientMessageId)?.userId ??
           draftUserIdRef.current;
@@ -789,39 +631,79 @@ export function useChatMessaging({
         error,
         attachmentsReselectRequired,
       );
+      if ((state === "accepted" || state === "failed") && !dispatchInFlightRef.current.has(clientMessageId)) {
+        timelineStore.dispatch({ type: "clearDispatch", sessionId, clientMessageId });
+      }
     },
-    [updateClientDeliveryState],
+    [timelineStore, updateClientDeliveryState],
   );
 
   const scheduleAckDeadline = useCallback(
     (
       sessionId: string,
       clientMessageId: string,
-      delayMs = PENDING_ACK_TIMEOUT_MS,
+      delayMs = 5_000,
     ) => {
+      timelineStore.dispatch({ type: "trackDispatch", sessionId, clientMessageId });
       const previous = ackDeadlineTimersRef.current.get(clientMessageId);
       if (previous) clearTimeout(previous);
-      const timer = setTimeout(() => {
+      const deadline = Date.now() + 90_000;
+      const tick = async () => {
         ackDeadlineTimersRef.current.delete(clientMessageId);
-        if (reconciledClientMessageIdsRef.current.has(clientMessageId)) return;
+        // A definitive rejection or an explicit cancellation must not be
+        // overwritten by an older acknowledgement timer.
+        if (outboxRecordsRef.current.get(clientMessageId)?.status === "failed") return;
+        const state = timelineStore.getState();
+        if (reconciledClientMessageIdsRef.current.has(clientMessageId) ||
+            state.acceptedDispatches[dispatchIdentity(sessionId, clientMessageId)] ||
+            state.rows.some((row) => row.message.session_id === sessionId &&
+              getMessageClientId(row.message) === clientMessageId && row.confirmed)) {
+          settleOutbox(sessionId, clientMessageId, "accepted");
+          if (!dispatchInFlightRef.current.has(clientMessageId)) {
+            timelineStore.dispatch({ type: "clearDispatch", sessionId, clientMessageId });
+          }
+          return;
+        }
+        const resend = wsRetryRef.current.get(clientMessageId);
+        if (Date.now() >= deadline) {
+          wsRetryRef.current.delete(clientMessageId);
+          settleOutbox(sessionId, clientMessageId, "failed", "送信できませんでした。");
+          dispatchGeneration({ type: "failed", sessionId, clientMessageId,
+            statusMessage: "送信できませんでした。", eventId: `dispatch:${sessionId}:${clientMessageId}:failed` });
+          return;
+        }
         settleOutbox(
           sessionId,
           clientMessageId,
           "uncertain",
-          "送信結果を確認できませんでした。会話を再読み込みするか、同じ内容で再試行してください。",
+          "送信結果を確認中です。",
         );
-      }, Math.max(1, delayMs));
+        if (resend) {
+          try { await resend(); } catch { /* Reconnect or try again within the budget. */ }
+        }
+        if (!mountedRef.current) return;
+        const timer = setTimeout(() => { void tick(); }, Math.min(5_000, Math.max(1, deadline - Date.now())));
+        ackDeadlineTimersRef.current.set(clientMessageId, timer);
+      };
+      const timer = setTimeout(() => { void tick(); }, Math.max(1, delayMs));
       ackDeadlineTimersRef.current.set(clientMessageId, timer);
     },
-    [settleOutbox],
+    [dispatchGeneration, settleOutbox, timelineStore],
   );
 
   useEffect(
-    () => () => {
-      for (const timer of ackDeadlineTimersRef.current.values()) {
-        clearTimeout(timer);
-      }
-      ackDeadlineTimersRef.current.clear();
+    () => {
+      mountedRef.current = true;
+      const timers = ackDeadlineTimersRef.current;
+      const retries = wsRetryRef.current;
+      return () => {
+        mountedRef.current = false;
+        for (const timer of timers.values()) {
+          clearTimeout(timer);
+        }
+        timers.clear();
+        retries.clear();
+      };
     },
     [],
   );
@@ -833,7 +715,10 @@ export function useChatMessaging({
     let cancelled = false;
     void listChatSendOutboxRecords(draftUserId).then((records) => {
       if (cancelled) return;
-      for (const record of records) {
+      for (const storedRecord of records) {
+        // The asynchronous read can finish after a send has already been
+        // rejected. Keep the more recent in-memory result authoritative.
+        const record = outboxRecordsRef.current.get(storedRecord.clientMessageId) ?? storedRecord;
         const agedPending =
           record.status === "pending" &&
           Date.now() - record.updatedAt >= PENDING_ACK_TIMEOUT_MS;
@@ -850,16 +735,14 @@ export function useChatMessaging({
           outboxRecordsRef.current.set(effectiveRecord.clientMessageId, effectiveRecord);
           void saveChatSendOutboxRecord(effectiveRecord);
         }
-        const matching = messagesRef.current.find(
+        const matching = timelineStore.getState().rows.map((row) => row.message).find(
           (message) => getMessageClientId(message) === effectiveRecord.clientMessageId,
         );
-        if (matching && !matching.id.startsWith("temp-")) {
+        if (matching && !matching.id.startsWith("temp-") && !effectiveRecord.awaitingInitialDispatch) {
           void deleteChatSendOutboxRecord(draftUserId, effectiveRecord.clientMessageId);
           continue;
         }
-        const provisional = effectiveRecord.sessionId.startsWith(
-          OPTIMISTIC_NEW_CHAT_SESSION_PREFIX,
-        );
+        const provisional = effectiveRecord.sessionId === effectiveRecord.clientMessageId;
         const visible = activeSessionId
           ? effectiveRecord.sessionId === activeSessionId
           : provisional;
@@ -893,7 +776,12 @@ export function useChatMessaging({
               : {}),
           },
         );
-        dispatchChatTimeline({ type: "append", message });
+        timelineStore.dispatch({ type: "localSend", message });
+        if (effectiveRecord.awaitingInitialDispatch) {
+          timelineStore.dispatch({ type: "dispatchPending", sessionId: effectiveRecord.sessionId, clientMessageId: effectiveRecord.clientMessageId });
+          if (effectiveRecord.status === "failed") timelineStore.dispatch({ type: "sendRejected", sessionId: effectiveRecord.sessionId, clientMessageId: effectiveRecord.clientMessageId });
+          if (effectiveRecord.status === "uncertain") timelineStore.dispatch({ type: "sendUncertain", sessionId: effectiveRecord.sessionId, clientMessageId: effectiveRecord.clientMessageId });
+        }
       }
     });
     return () => {
@@ -901,10 +789,9 @@ export function useChatMessaging({
     };
   }, [
     activeSessionId,
-    dispatchChatTimeline,
+    timelineStore,
     draftUserId,
-    messagesRef,
-    scheduleAckDeadline,
+      scheduleAckDeadline,
   ]);
 
   // A WebSocket send returning true only means that a frame was handed to the
@@ -918,6 +805,9 @@ export function useChatMessaging({
       if (!clientMessageId || reconciledClientMessageIdsRef.current.has(clientMessageId)) {
         continue;
       }
+      if (creatingInitialMessageRef.current.has(clientMessageId)) continue;
+      if (outboxRecordsRef.current.get(clientMessageId)?.awaitingInitialDispatch &&
+          !timelineStore.getState().acceptedDispatches[dispatchIdentity(message.session_id, clientMessageId)]) continue;
       const deliveryState = message.metadata?.delivery_state;
       const isKnownUnresolvedSend =
         outboxRecordsRef.current.has(clientMessageId) ||
@@ -939,8 +829,11 @@ export function useChatMessaging({
       if (deliveryState !== "accepted") {
         updateClientDeliveryState(message.session_id, clientMessageId, "accepted");
       }
+      if (!dispatchInFlightRef.current.has(clientMessageId)) {
+        timelineStore.dispatch({ type: "clearDispatch", sessionId: message.session_id, clientMessageId });
+      }
     }
-  }, [messages, updateClientDeliveryState]);
+  }, [messages, timelineStore, updateClientDeliveryState]);
 
   const {
     handleDeepResearchMessage,
@@ -954,11 +847,13 @@ export function useChatMessaging({
     addSession,
     bumpSession,
     updateSidebarTitle,
-    dispatchChatTimeline,
+    timelineStore,
     dispatchGeneration,
     upsertSession,
     newSessionAgentId: normalizedNewSessionAgentId,
     onSessionAgentConsumed,
+    onPendingSessionId,
+    onPendingSessionDisconnected,
   });
 
   const dispatchMessageWithoutWebSocket = useCallback(
@@ -978,9 +873,10 @@ export function useChatMessaging({
       appContext?: ChatAppContextSelection | null,
       mentions?: MentionItem[],
       includeProjectContextOverride?: boolean,
+      jobQuestionReply?: JobQuestionReply,
     ) => {
       const helpSubmission = commandCapabilities?.includes("aoitalk_help") === true;
-      const result = await chatApi.dispatchMessage(sessionId, {
+      const payload: Parameters<typeof chatApi.dispatchMessage>[1] = {
         message: content,
         project_id: projectId,
         app_id: helpSubmission ? null : appContext?.appId ?? null,
@@ -999,18 +895,70 @@ export function useChatMessaging({
         skip_user_persistence: persistence?.skipUserPersistence,
         persisted_user_message_id: persistence?.persistedUserMessageId,
         mentions,
+        ...(jobQuestionReply ? { job_question_reply: jobQuestionReply } : {}),
         ...(currentSession?.agent_id || normalizedNewSessionAgentId
           ? { expected_agent_id: currentSession?.agent_id ?? normalizedNewSessionAgentId }
           : {}),
-      });
+      };
+      // A row created by createSession predates dispatch and cannot prove
+      // generation was accepted; other persisted events can stop retries.
+      if (clientMessageId) {
+        dispatchInFlightRef.current.add(clientMessageId);
+        timelineStore.dispatch({ type: "trackDispatch", sessionId, clientMessageId });
+      }
+      const result: Awaited<ReturnType<typeof chatApi.dispatchMessage>> = await retryDispatch(
+        () => chatApi.dispatchMessage(sessionId, payload),
+        () => Boolean(clientMessageId && (
+          timelineStore.getState().acceptedDispatches[dispatchIdentity(sessionId, clientMessageId)] ||
+          (!persistence?.skipUserPersistence && (reconciledClientMessageIdsRef.current.has(clientMessageId) ||
+            timelineStore.getState().rows.some((row) => row.message.session_id === sessionId &&
+              getMessageClientId(row.message) === clientMessageId && row.confirmed))))),
+        () => { if (clientMessageId) settleOutbox(sessionId, clientMessageId, "uncertain", "送信結果を確認中です。"); },
+        Boolean(clientMessageId),
+        clientMessageId ? { sessionId, clientMessageId } : undefined,
+        (result) => {
+          if (clientMessageId) {
+            reconciledClientMessageIdsRef.current.add(clientMessageId);
+            timelineStore.dispatch({ type: "dispatchAccepted", sessionId, clientMessageId });
+            settleOutbox(sessionId, clientMessageId, "accepted");
+            // The user stopped before the POST returned, so the stop may have
+            // reached the server before this run existed. Stop it now; the
+            // REST endpoint covers a closed WebSocket.
+            const stoppedRunId = result.agent_run_id;
+            if (stoppedRunId) {
+              // Bind the run to the stopped generation and fence its live
+              // stream, so late events neither show it as running nor as a
+              // different participant's run.
+              timelineStore.dispatch({ type: "clearRun", sessionId, runId: stoppedRunId });
+              dispatchGeneration({
+                type: "cancelled",
+                sessionId,
+                clientMessageId,
+                agentRunId: stoppedRunId,
+                eventId: `dispatch:${sessionId}:${clientMessageId}:cancelled`,
+              });
+              if (!stopGeneration?.(sessionId, stoppedRunId, clientMessageId)) {
+                void Promise.resolve().then(() => chatApi.stopGeneration(sessionId)).catch((error: unknown) => {
+                  console.warn("取り消した送信の生成停止に失敗:", error);
+                });
+              }
+            }
+          }
+        },
+      ).finally(() => {
+        if (clientMessageId) {
+          dispatchInFlightRef.current.delete(clientMessageId);
+          timelineStore.dispatch({ type: "clearDispatch", sessionId, clientMessageId });
+        }
+      }) ?? { success: true, queued: true, session_id: sessionId };
       if (clientMessageId && result.user_message_id) {
-        dispatchChatTimeline({
-          type: "promote_client_message",
-          sessionId,
-          clientMessageId,
-          serverMessageId: result.user_message_id,
-        });
+        const row = timelineStore.getState().rows.find((item) => item.message.session_id === sessionId && getMessageClientId(item.message) === clientMessageId);
+        if (row) timelineStore.dispatch({ type: "edit", key: row.key, message: { ...row.message, id: result.user_message_id } });
+      }
+      if (clientMessageId) {
+        timelineStore.dispatch({ type: "dispatchAccepted", sessionId, clientMessageId });
         settleOutbox(sessionId, clientMessageId, "accepted");
+        timelineStore.dispatch({ type: "clearDispatch", sessionId, clientMessageId });
       }
       if (result.agent_run_id) {
         dispatchGeneration({
@@ -1035,13 +983,6 @@ export function useChatMessaging({
     ],
   );
 
-  const createDispatchFailureMessage = useCallback(
-    (sessionId: string) =>
-      createLocalMessage(sessionId, "assistant", DISPATCH_FAILURE_MESSAGE),
-    [],
-  );
-
-
   const [pendingVersion, setPendingVersion] = useState(0);
   const connectionRevisionRef = useRef(0);
   useLayoutEffect(() => { connectionRevisionRef.current += 1; }, [activeSessionId, isConnected]);
@@ -1057,16 +998,17 @@ export function useChatMessaging({
     pending.setWaiting?.(false);
     void (async () => {
       try {
-        const accepted = await sendMessage(
+        const accepted = await sendWithReplay(
           pending.content,
           pending.projectId === null ? undefined : pending.projectId ?? effectiveProjectId,
           pending.files, pending.mentions, pending.generationProfile,
           loadStoredPlanningPolicy(typeof window !== "undefined" ? window.localStorage : null),
-          pending.includeProjectContext, undefined, undefined,
+          pending.includeProjectContext, undefined, pending.freeModelsOnly ? { provider: "routing-profile", model: "free-models-only" } : undefined,
           pending.sessionId, pending.clientMessageId, pending.commandCapabilities,
           pending.toolsRequired,
           pending.appContext ? { appId: pending.appContext.appId, targetId: pending.appContext.targetId } : null,
           pending.signal,
+          pending.jobQuestionReply,
         );
         if (!accepted || pending.signal?.aborted || pendingMessageRef.current !== pending) return;
         pendingMessageRef.current = null;
@@ -1083,7 +1025,7 @@ export function useChatMessaging({
       }
     })();
   }, [activeSessionId, effectiveProjectId, isConnected, markWaitingResponse,
-    pendingMessageRef, pendingVersion, sendMessage]);
+    pendingMessageRef, pendingVersion, sendWithReplay]);
 
   useEffect(() => () => {
     pendingMessageRef.current?.settle?.("failed");
@@ -1094,7 +1036,7 @@ export function useChatMessaging({
     activateSession,
     addSession,
     upsertSession,
-    dispatchChatTimeline,
+    timelineStore,
   });
 
   const queuePendingMessage = useCallback(
@@ -1104,13 +1046,14 @@ export function useChatMessaging({
         const controller = new AbortController();
         const deadline = Date.now() + PENDING_DISPATCH_TIMEOUT_MS + PENDING_UPLOAD_TIMEOUT_MS;
         let settled = false;
+        let timedOut = false;
         let timeout: ReturnType<typeof setTimeout>;
         const pending: PendingMessage = {
           ...message,
           signal: controller.signal,
           setWaiting: (waiting) => {
             clearTimeout(timeout);
-            timeout = setTimeout(() => pending.settle?.("failed"),
+            timeout = setTimeout(() => { timedOut = true; pending.settle?.("failed"); },
               Math.min(waiting ? PENDING_DISPATCH_TIMEOUT_MS : PENDING_UPLOAD_TIMEOUT_MS,
                 Math.max(0, deadline - Date.now())));
           },
@@ -1124,12 +1067,16 @@ export function useChatMessaging({
               settleOutbox(
                 pending.sessionId,
                 pending.clientMessageId,
-                "uncertain",
-                "送信結果を確認できませんでした。会話を再読み込みするか、同じ内容で再試行してください。",
+                timedOut ? "failed" : "uncertain",
+                timedOut ? "送信できませんでした。" : "送信結果を確認中です。",
               );
-              dispatchGeneration({ type: "failed", sessionId: pending.sessionId,
-                clientMessageId: pending.clientMessageId, statusMessage: DISPATCH_FAILURE_MESSAGE,
-                eventId: `dispatch:${pending.sessionId}:${pending.clientMessageId}:failed` });
+              if (timedOut) {
+                wsRetryRef.current.delete(pending.clientMessageId);
+                dispatchGeneration({ type: "failed", sessionId: pending.sessionId, clientMessageId: pending.clientMessageId,
+                  statusMessage: "送信できませんでした。", eventId: `dispatch:${pending.sessionId}:${pending.clientMessageId}:failed` });
+              } else {
+                scheduleAckDeadline(pending.sessionId, pending.clientMessageId);
+              }
               resolve("retained");
               return;
             }
@@ -1162,25 +1109,6 @@ export function useChatMessaging({
       const sendUserId = draftUserIdRef.current ?? null;
       const sendSessionId = activeSessionIdRef.current;
       const sendAgentId = normalizedNewSessionAgentId;
-      if (sendSessionId) {
-        const routeReadiness = await awaitDotsDialogueRouteReady(
-          sendUserId,
-          sendSessionId,
-        );
-        if (routeReadiness !== "ready") {
-          toast.error(
-            "ChatのProvider設定を確認できないため、送信していません。Chat settingsを再読み込みしてから再試行してください。",
-          );
-          return "retained" as ChatComposerSendResult;
-        }
-        if (
-          activeSessionIdRef.current !== sendSessionId ||
-          draftUserIdRef.current !== sendUserId
-        ) {
-          toast.error("送信先Chatが切り替わったため、送信していません。");
-          return "retained" as ChatComposerSendResult;
-        }
-      }
       const submittedPendingSnapshot: PendingNewChatLlmSettingsSnapshot | null =
         sendSessionId
           ? null
@@ -1188,27 +1116,7 @@ export function useChatMessaging({
               hydratePendingNewChatLlmSettings(sendUserId);
               return getPendingNewChatLlmSettingsSnapshot(sendUserId);
             })();
-      const pendingNewChatRoute = submittedPendingSnapshot?.settings.main_route;
-      const pendingNewChatDotsRoute = Boolean(
-        !sendSessionId &&
-          pendingNewChatRoute?.provider?.trim().toLowerCase() ===
-            DOTS_DIALOGUE_PROVIDER_ID &&
-          pendingNewChatRoute?.model?.trim().toLowerCase() ===
-            DOTS_DIALOGUE_ROUTE_MODEL_ID,
-      );
-      const dotsRouteSelected = isDotsDialogueRouteSelected(
-        sendUserId,
-        sendSessionId,
-        currentSession?.context,
-      ) || pendingNewChatDotsRoute;
-      const dotsRoutePending = isDotsDialogueRoutePending(
-        sendUserId,
-        sendSessionId,
-      );
-      if (dotsRoutePending) {
-        toast.error("GPT dotsのProvider設定を反映中です。完了してから送信してください。");
-        return "retained" as ChatComposerSendResult;
-      }
+      let freeModelsOnly = options?.freeModelsOnly === true;
       const fingerprint = createSendFingerprint({
         content,
         files,
@@ -1216,6 +1124,7 @@ export function useChatMessaging({
         generationProfile,
         commandCapabilities,
         toolsRequired,
+        freeModelsOnly,
         appContext,
         generationProfileChangedByUser:
           options?.generationProfileChangedByUser === true,
@@ -1251,30 +1160,7 @@ export function useChatMessaging({
       const requestedClientMessageId =
         options?.clientMessageId?.trim() || createClientMessageId();
       const requestedOutboxRecord = outboxRecordsRef.current.get(requestedClientMessageId);
-      const requestedIdIsDots = requestedClientMessageId.startsWith(
-        DOTS_DIALOGUE_CLIENT_MESSAGE_PREFIX,
-      );
-      const currentDotsSelection = sendSessionId
-        ? dotsRouteSelected
-        : pendingNewChatDotsRoute;
-      if (requestedIdIsDots && !currentDotsSelection) {
-        toast.error(
-          "このGPT dots送信は現在のProvider選択と一致しません。GPT dotsを選択してから再試行してください。",
-        );
-        return "retained" as ChatComposerSendResult;
-      }
-      if (dotsRouteSelected && requestedOutboxRecord && !requestedIdIsDots) {
-        toast.error(
-          "この保留メッセージは別の送信経路で作成されています。元のProviderに戻してから再試行してください。",
-        );
-        return "retained" as ChatComposerSendResult;
-      }
-      const dotsDialogueSubmission =
-        requestedIdIsDots || (dotsRouteSelected && !requestedOutboxRecord);
-      const clientMessageId =
-        dotsDialogueSubmission && !requestedIdIsDots
-          ? `${DOTS_DIALOGUE_CLIENT_MESSAGE_PREFIX}${requestedClientMessageId}`
-          : requestedClientMessageId;
+      const clientMessageId = requestedClientMessageId;
       // A composer restore after an IndexedDB/File recovery path retains only
       // the stable client id and asks the user to reselect File bytes. Recover
       // the original immutable send options from the outbox before rebuilding
@@ -1282,50 +1168,46 @@ export function useChatMessaging({
       // meaning of a retry.
       const restoredOutboxRecord =
         outboxRecordsRef.current.get(clientMessageId) ?? requestedOutboxRecord;
-      const restoredDotsOutboxProof = Boolean(
-        restoredOutboxRecord?.userId === sendUserId &&
-          (restoredOutboxRecord.dotsDialogue === true
-            ? !sendSessionId || restoredOutboxRecord.sessionId === sendSessionId
-            : restoredOutboxRecord.dotsDialogue === undefined &&
-              sendSessionId !== null &&
-              restoredOutboxRecord.sessionId === sendSessionId &&
-              dotsRouteSelected),
-      );
-      if (requestedIdIsDots && !restoredDotsOutboxProof) {
-        toast.error(
-          "このGPT dots送信記録を現在の所有者・Chatで確認できないため、Providerを再選択して再試行してください。",
-        );
-        return "retained" as ChatComposerSendResult;
-      }
       // The runtime is frozen at the first submit: a retry replays the stored
       // value and never reads the composer's current selection.
       let generationProfileChangedByUser =
         options?.generationProfileChangedByUser === true;
+      // The question this send answers is frozen with the submission: a retry
+      // replays the stored reference, never the composer's current mode.
+      let jobQuestionReply = options?.jobQuestionReply;
       if (restoredOutboxRecord) {
+        jobQuestionReply = restoredOutboxRecord.jobQuestionReply;
         content = restoredOutboxRecord.content;
         files = files?.length ? files : restoredOutboxRecord.files;
         mentions = restoredOutboxRecord.mentions;
         generationProfile = restoredOutboxRecord.generationProfile;
         commandCapabilities = restoredOutboxRecord.commandCapabilities;
         toolsRequired = restoredOutboxRecord.toolsRequired;
+        freeModelsOnly = restoredOutboxRecord.freeModelsOnly === true;
         appContext = restoredOutboxRecord.appContext;
         generationProfileChangedByUser =
           restoredOutboxRecord.generationProfileChangedByUser === true;
       }
-      const clientSessionId = createClientSessionId(clientMessageId);
+      const responseModel: ChatResponseModelSelection | undefined = freeModelsOnly
+        ? { provider: "routing-profile", model: "free-models-only" }
+        : undefined;
+      const clientSessionId = restoredOutboxRecord?.sessionId &&
+        UUID_MESSAGE_ID.test(restoredOutboxRecord.sessionId)
+        ? restoredOutboxRecord.sessionId
+        : createClientSessionId(clientMessageId);
       const hasCommandCapabilities = Boolean(commandCapabilities?.length);
       const isHelpSubmission = commandCapabilities?.includes("aoitalk_help") === true;
       // Deep Research returns before creating a regular-send outbox record.
       // Composer retries also carry their persisted mode; an outbox record is
       // authoritative for Chat even if a stale composer option says otherwise.
       const isDeepResearchSubmission =
-        !dotsDialogueSubmission &&
+        !freeModelsOnly &&
         !restoredOutboxRecord &&
         !hasCommandCapabilities &&
         (options?.dispatchMode
           ? options.dispatchMode === "deep_research"
           : deepResearchEnabled);
-      if (activeSessionId && !isDeepResearchSubmission && !dotsDialogueSubmission) {
+      if (activeSessionId && !isDeepResearchSubmission) {
         dispatchGeneration({
           type: "dispatch_started",
           sessionId: activeSessionId,
@@ -1355,8 +1237,8 @@ export function useChatMessaging({
       if (isDeepResearchSubmission) {
         if (files?.length) {
           if (activeSessionId) {
-            dispatchChatTimeline({
-              type: "append",
+            timelineStore.dispatch({
+              type: "localMessage",
               message: createLocalMessage(
                 activeSessionId,
                 "assistant",
@@ -1392,54 +1274,23 @@ export function useChatMessaging({
       const submittedHref = window.location.href;
       const submittedUserId = sendUserId;
       const submittedAgentId = sendAgentId;
-      const submittedAsNewChat = sendSessionId === null;
       const ownsSubmittedDraftView = () =>
         submittedDraftView !== null &&
         draftViewRef.current === submittedDraftView &&
         draftUserIdRef.current === submittedUserId &&
         activeSessionIdRef.current === null &&
-        window.location.href === submittedHref;
+        (!routeOwned || window.location.href === submittedHref);
       const ownsSubmittedUserScope = () =>
         (draftUserIdRef.current ?? null) === submittedUserId;
-      const ownsSubmittedNewChatDotsSelection = () => {
-        if (!submittedAsNewChat || !submittedPendingSnapshot) return false;
-        const route = submittedPendingSnapshot.settings.main_route;
-        return (
-          ownsSubmittedNewChatRouteRevision() &&
-          route?.provider?.trim().toLowerCase() === DOTS_DIALOGUE_PROVIDER_ID &&
-          route?.model?.trim().toLowerCase() === DOTS_DIALOGUE_ROUTE_MODEL_ID
-        );
-      };
-      const ownsSubmittedNewChatRouteRevision = () => {
-        if (!submittedAsNewChat || !submittedPendingSnapshot) return false;
-        return (
-          getPendingNewChatLlmSettingsSnapshot(submittedUserId).revision ===
-          submittedPendingSnapshot.revision
-        );
-      };
       let generationReadyMain = null as {
         provider?: string;
         model?: string;
         effort?: string;
+        billing?: "paid";
       } | null;
-      const provisionalSessionId = `${OPTIMISTIC_NEW_CHAT_SESSION_PREFIX}${clientMessageId}`;
+      const provisionalSessionId = clientSessionId;
       let optimisticSessionId = sessionId ?? provisionalSessionId;
-      if (dotsDialogueSubmission && !sessionId) {
-        if (!pendingNewChatDotsRoute) {
-          const message =
-            "GPT dotsの新規Chat選択を確認できないため、Chatは作成していません。Provider設定を選択してから再試行してください。";
-          toast.error(message);
-          settleOutbox(optimisticSessionId, clientMessageId, "failed", message);
-          return "retained" as ChatComposerSendResult;
-        }
-        if (restoredOutboxRecord && !restoredDotsOutboxProof) {
-          const message =
-            "このGPT dots送信記録を所有者確認できないため、Chatは作成していません。";
-          toast.error(message);
-          settleOutbox(optimisticSessionId, clientMessageId, "failed", message);
-          return "retained" as ChatComposerSendResult;
-        }
-      }
+      if (!sessionId) onPendingSessionId?.(clientSessionId, { connect: false });
       const optimisticGenerationProfile = normalizeGenerationProfile(
         generationProfile,
       );
@@ -1460,16 +1311,16 @@ export function useChatMessaging({
         messageAppContext,
         toolsRequired,
         generationProfileChangedByUser,
-        dotsDialogueSubmission,
+        jobQuestionReply,
+        freeModelsOnly || undefined,
       );
 
       // 送信処理が REST / WebSocket / 設定保存のいずれを選ぶ場合でも、
       // 最初の server await より前にこの submission 専用の user bubble を
-      // 1 件だけ追加する。新規チャットはまだ session が存在しないため、
-      // provisional id で描画し、create 成功後に reducer で session id を
-      // rebinding する（provisional id を active にすることはない）。
-      dispatchChatTimeline({
-        type: "append",
+      // 1 件だけ追加する。新規チャットは createSession にも同じ
+      // クライアント生成 session id を渡す。
+      timelineStore.dispatch({
+        type: "localSend",
         message: createLocalUserMessage(
           optimisticSessionId,
           content,
@@ -1482,89 +1333,32 @@ export function useChatMessaging({
         ),
       });
 
-      const normalizedDotsGenerationProfile =
-        normalizeGenerationProfile(generationProfile);
-      const dotsGenerationProfileExplicit =
-        generationProfileChangedByUser ||
-        (Boolean(generationProfile?.trim()) &&
-          (normalizedDotsGenerationProfile === null ||
-            (normalizedDotsGenerationProfile !== DEFAULT_GENERATION_PROFILE &&
-              normalizedDotsGenerationProfile !== inheritedGenerationProfile)));
-      if (
-        dotsDialogueSubmission &&
-        !sessionId &&
-        (isGroupChat ||
-          currentSession?.is_group_chat === true ||
-          currentSession?.agent_id ||
-          sendAgentId ||
-          dotsGenerationProfileExplicit &&
-            normalizedDotsGenerationProfile !== DEFAULT_GENERATION_PROFILE ||
-          files?.length ||
-          mentions?.length ||
-          hasCommandCapabilities ||
-          toolsRequired ||
-          messageAppContext)
-      ) {
-        const message =
-          "GPT dotsの新規Chatは通常テキスト送信のみ対応します。指定した添付・メンション・Agent・実行プロファイル設定は送信していません。";
-        settleOutbox(optimisticSessionId, clientMessageId, "failed", message);
-        toast.error(message);
-        return "retained" as ChatComposerSendResult;
-      }
+      // Character lookup and route resolution are independent. Keep their
+      // errors in the promise result so an abandoned draft cannot produce an
+      // unhandled rejection while route resolution is still pending.
+      const characterNameResult = !sessionId
+        ? chatApi.getCurrentCharacterName().then(
+            (value) => ({ value }),
+            (error: unknown) => ({ error }),
+          )
+        : null;
 
       if (!sessionId && !sendAgentId) {
         try {
-          // Resolve from the captured user/draft scope after the local bubble
-          // and composer clear boundary. This request may be slow, but it can
-          // no longer hide the submitted turn from the user.
-          if (dotsDialogueSubmission) {
-            // Use the exact owner-selected route captured before Composer
-            // clears the draft; do not synthesize or re-resolve it later.
-            generationReadyMain = pendingNewChatRoute
-              ? { ...pendingNewChatRoute }
-              : null;
-          } else {
-            generationReadyMain = (
-              await resolveNewChatSendRoute(
-                submittedUserId,
-                undefined,
-                submittedPendingSnapshot ?? undefined,
-              )
-            ).route;
-          }
-          if (
-            submittedAsNewChat &&
-            !ownsSubmittedNewChatRouteRevision()
-          ) {
-            settleOutbox(
-              optimisticSessionId,
-              clientMessageId,
-              "failed",
-              "Provider設定が送信中に変更されたため、Chatは作成していません。設定を確認してから再試行してください。",
-            );
-            return "retained" as ChatComposerSendResult;
-          }
-          if (
-            !dotsDialogueSubmission &&
-            generationReadyMain?.provider?.trim().toLowerCase() ===
-              DOTS_DIALOGUE_PROVIDER_ID
-          ) {
-            const message =
-              "GPT dotsはこの新規Chatで選択されていないため、Chatは作成していません。Provider設定を選択してから再試行してください。";
-            toast.error(message);
-            settleOutbox(optimisticSessionId, clientMessageId, "failed", message);
-            return "retained" as ChatComposerSendResult;
-          }
-          if (!ownsSubmittedDraftView()) {
-            settleOutbox(
-              optimisticSessionId,
-              clientMessageId,
-              "uncertain",
-              "送信中に表示が切り替わったため、送信結果を確認してください。",
-            );
-            return "retained" as ChatComposerSendResult;
-          }
+          // Resolve from the captured user/draft scope: composer clear may bump
+          // the pending revision; creation still uses this snapshot. No pick
+          // in the draft is おまかせ: the conversation is created without a
+          // route and the agent's route answers.
+          generationReadyMain = resolveNewChatSendRoute(
+            submittedUserId,
+            submittedPendingSnapshot ?? undefined,
+          ).route;
         } catch (error) {
+          if (!ownsSubmittedDraftView()) {
+            settleOutbox(optimisticSessionId, clientMessageId, "failed", describeSettingsSaveError(error, "Provider / Model を確定できませんでした。"));
+            return "retained" as ChatComposerSendResult;
+          }
+          if (ownsSubmittedDraftView()) onPendingSessionDisconnected?.();
           if (error instanceof NewChatSendRouteError) {
             toast.error(error.message);
           } else {
@@ -1572,36 +1366,60 @@ export function useChatMessaging({
               "Provider / Model を確定できなかったため送信できませんでした。設定を確認してから再試行してください。",
             );
           }
-          settleOutbox(
-            optimisticSessionId,
-            clientMessageId,
-            "failed",
-            error instanceof Error ? error.message : "Provider / Model を確定できませんでした。",
-          );
-          return "retained" as ChatComposerSendResult;
+          // No create or dispatch was attempted, so restore the user's draft
+          // instead of retaining a failed bubble with a second retry path.
+          const row = timelineStore.getState().rows.find((item) => item.message.session_id === optimisticSessionId && getMessageClientId(item.message) === clientMessageId);
+          if (row) timelineStore.dispatch({ type: "delete", keys: [row.key] });
+          outboxRecordsRef.current.delete(clientMessageId);
+          void deleteChatSendOutboxRecord(submittedUserId, clientMessageId);
+          if (ownsSubmittedDraftView()) onPendingSessionId?.(null);
+          return "failed" as ChatComposerSendResult;
         }
       }
 
       if (!sessionId) {
+        let attemptedSessionCreate = false;
         try {
           const canPersistInitialMessage =
-            !dotsDialogueSubmission &&
-            !files?.length &&
+                !files?.length &&
             !mentions?.length &&
             !hasCommandCapabilities;
-          const createCharacterName = await chatApi.getCurrentCharacterName();
-          // The route was resolved before this server await. Check the draft
-          // ownership again after character lookup so a late result can never
-          // create or activate a session in a different view.
-          if (
-            (!submittedAgentId && !generationReadyMain) ||
-            !ownsSubmittedDraftView() ||
-            (submittedAsNewChat && !ownsSubmittedNewChatRouteRevision()) ||
-            (dotsDialogueSubmission && !ownsSubmittedNewChatDotsSelection())
-          ) {
-            throw new PendingLlmHandoffError(
-              "送信中に新規チャットの表示が切り替わったため、送信を取り消しました。",
+          const firstCharacterName = await characterNameResult;
+          let createCharacterName: string | null =
+            firstCharacterName && "value" in firstCharacterName
+              ? firstCharacterName.value
+              : null;
+          if (!createCharacterName) {
+            const firstError = classifyCharacterLookupError(
+              firstCharacterName && "error" in firstCharacterName
+                ? firstCharacterName.error
+                : new Error("キャラクター名を取得できませんでした。"),
             );
+            if (isNonRetryableClientError(firstError)) throw firstError;
+            createCharacterName = await retryDispatch(
+              async () => {
+                try {
+                  return await chatApi.getCurrentCharacterName();
+                } catch (error) {
+                  throw classifyCharacterLookupError(error);
+                }
+              },
+              () => false,
+              () =>
+                settleOutbox(
+                  optimisticSessionId,
+                  clientMessageId,
+                  "uncertain",
+                  "新規会話の作成結果を確認中です。",
+                ),
+              true,
+              { sessionId: optimisticSessionId, clientMessageId },
+            );
+            if (!createCharacterName) {
+              throw firstError instanceof Error
+                ? firstError
+                : new Error("キャラクター名を取得できませんでした。");
+            }
           }
           const createInitialMessage = canPersistInitialMessage
             ? { content, client_message_id: clientMessageId }
@@ -1615,35 +1433,34 @@ export function useChatMessaging({
           // replay the same canonical session aggregate as well as the same
           // initial message id.
           const createClientSessionIdForRequest = clientSessionId;
-          const data = canPersistInitialMessage
-            ? await chatApi.createSession(
-                createCharacterName,
-                messageProjectId,
-                createInitialMessage,
-                createAppContext,
-                generationReadyMain,
-                submittedAgentId ?? undefined,
-                createClientSessionIdForRequest,
-              )
-            : submittedAgentId
-              ? await chatApi.createSession(
-                  createCharacterName,
-                  messageProjectId,
-                  createInitialMessage,
-                  createAppContext,
-                  generationReadyMain,
-                  submittedAgentId,
-                  createClientSessionIdForRequest,
-                )
-              : await chatApi.createSession(
-                  createCharacterName,
-                  messageProjectId,
-                  createInitialMessage,
-                  createAppContext,
-                  generationReadyMain,
-                  undefined,
-                  createClientSessionIdForRequest,
-                );
+          if (createInitialMessage) {
+            creatingInitialMessageRef.current.add(clientMessageId);
+            timelineStore.dispatch({ type: "trackDispatch", sessionId: optimisticSessionId, clientMessageId });
+            timelineStore.dispatch({ type: "dispatchPending", sessionId: optimisticSessionId, clientMessageId });
+            const record = outboxRecordsRef.current.get(clientMessageId);
+            if (record) {
+              const updated = { ...record, awaitingInitialDispatch: true };
+              outboxRecordsRef.current.set(clientMessageId, updated);
+              void saveChatSendOutboxRecord(updated);
+            }
+          }
+          attemptedSessionCreate = true;
+          const data = await retryDispatch(
+            () => chatApi.createSession(
+              createCharacterName,
+              messageProjectId,
+              createInitialMessage,
+              createAppContext,
+              generationReadyMain,
+              submittedAgentId ?? undefined,
+              createClientSessionIdForRequest,
+            ),
+            () => false,
+            () => settleOutbox(optimisticSessionId, clientMessageId, "uncertain", "会話の作成結果を確認中です。"),
+            true,
+            { sessionId: optimisticSessionId, clientMessageId },
+          );
+          if (!data) throw new Error("会話の作成結果を確認できませんでした。");
           if (
             submittedAgentId &&
             data.session.agent_id !== submittedAgentId
@@ -1660,30 +1477,6 @@ export function useChatMessaging({
               "表示中の利用者が変わったため、送信結果を確認してください。",
             );
             return "retained" as ChatComposerSendResult;
-          }
-          if (
-            dotsDialogueSubmission &&
-            (!data.session.user_id?.trim() ||
-              data.session.user_id.trim() !== submittedUserId ||
-              data.initial_message ||
-              !ownsSubmittedDraftView())
-          ) {
-            throw new Error(
-              "新規GPT dots Chatの所有者または初期メッセージを確認できないため、送信を開始しませんでした。",
-            );
-          }
-          if (
-            dotsDialogueSubmission &&
-            !sendSessionId &&
-            restoredOutboxRecord?.dotsDialogue === true &&
-            !restoredOutboxRecord.sessionId.startsWith(
-              OPTIMISTIC_NEW_CHAT_SESSION_PREFIX,
-            ) &&
-            restoredOutboxRecord.sessionId !== data.session.id
-          ) {
-            throw new Error(
-              "GPT dots送信記録のChat IDを同じowner session createで確認できないため、送信を開始しませんでした。",
-            );
           }
           sessionId = data.session.id;
           const outboxRecord = outboxRecordsRef.current.get(clientMessageId);
@@ -1702,22 +1495,25 @@ export function useChatMessaging({
           if (submittedAgentId && data.session.agent_id === submittedAgentId && ownsSubmittedDraftView()) {
             onSessionAgentConsumed?.();
           }
-          // 新規 session はまだ active にせず、先に optimistic bubble を
-          // 実 session へ rebinding する。これにより hydration / navigation
-          // が provisional id を観測する race を防ぐ。
-          dispatchChatTimeline({
-            type: "rebind_client_message_session",
-            fromSessionId: provisionalSessionId,
-            toSessionId: sessionId,
-            clientMessageId,
-          });
+          // The session exists now: connect its WebSocket before dispatch.
+          if (ownsSubmittedDraftView()) onPendingSessionId?.(sessionId);
+          if (sessionId !== provisionalSessionId) {
+            timelineStore.dispatch({ type: "rebindSession", fromSessionId: provisionalSessionId, toSessionId: sessionId });
+          }
           optimisticSessionId = sessionId;
-          const initialMessagePersisted = Boolean(data.initial_message);
+          if (data.initial_message) {
+            const record = outboxRecordsRef.current.get(clientMessageId);
+            if (record) {
+              const updated = { ...record, persistedUserMessageId: data.initial_message.id };
+              outboxRecordsRef.current.set(clientMessageId, updated);
+              void saveChatSendOutboxRecord(updated);
+            }
+          }
+          creatingInitialMessageRef.current.delete(clientMessageId);
           if (!submittedAgentId) {
             await awaitSessionLlmSettingsReady(sessionId);
             if (
-              !ownsSubmittedUserScope() ||
-              (submittedAsNewChat && !ownsSubmittedNewChatRouteRevision())
+              !ownsSubmittedUserScope()
             ) {
               settleOutbox(
                 optimisticSessionId,
@@ -1728,38 +1524,19 @@ export function useChatMessaging({
               return "retained" as ChatComposerSendResult;
             }
             try {
-              const applied = await applyPendingNewChatLlmSettingsToSession(
-                sessionId,
-                submittedUserId,
-                generationReadyMain,
-                submittedPendingSnapshot ?? undefined,
-              );
+              // おまかせ (no pick) has nothing to hand over: the conversation stays without a route.
+              const applied = generationReadyMain
+                ? await applyPendingNewChatLlmSettingsToSession(
+                    sessionId,
+                    submittedUserId,
+                    generationReadyMain,
+                    submittedPendingSnapshot ?? undefined,
+                  )
+                : true;
               if (!applied) {
                 throw new PendingLlmHandoffError(
                   "表示中の Provider / Model をセッションへ確定できませんでした。",
                 );
-              }
-              if (
-                submittedAsNewChat &&
-                !ownsSubmittedNewChatRouteRevision()
-              ) {
-                throw new PendingLlmHandoffError(
-                  "送信中にProvider設定が変更されたため、会話への保存結果を再確認してください。",
-                );
-              }
-              if (
-                dotsDialogueSubmission &&
-                (applied.settings.main_route?.provider?.trim().toLowerCase() !==
-                  DOTS_DIALOGUE_PROVIDER_ID ||
-                  applied.settings.main_route?.model?.trim().toLowerCase() !==
-                    DOTS_DIALOGUE_ROUTE_MODEL_ID)
-              ) {
-                throw new PendingLlmHandoffError(
-                  "GPT dotsのProvider / Model設定を会話へ確定できませんでした。",
-                );
-              }
-              if (dotsDialogueSubmission) {
-                rememberDotsDialogueRoute(submittedUserId, sessionId, true);
               }
             } catch (error) {
               console.error("Failed to apply pending new-chat LLM settings:", error);
@@ -1769,43 +1546,29 @@ export function useChatMessaging({
                 "uncertain",
                 error instanceof Error ? error.message : LLM_HANDOFF_FAILURE_MESSAGE,
               );
-              if (dotsDialogueSubmission) {
-                toast.error(
-                  error instanceof Error
-                    ? error.message
-                    : "GPT dotsのProvider / Model設定を会話へ確定できませんでした。",
-                );
-                return "retained" as ChatComposerSendResult;
-              }
               if (!ownsSubmittedUserScope() || !ownsSubmittedDraftView()) {
                 return "retained" as ChatComposerSendResult;
               }
               options?.onSessionPromoted?.(sessionId);
               activateSession(sessionId);
+              onPendingSessionId?.(null);
               const href = `/chat?s=${encodeURIComponent(sessionId)}`;
-              if (!navigateChatSessionInPlace(href)) {
+              if (routeOwned && !navigateChatSessionInPlace(href)) {
                 router.push(href);
               }
-              const failureMessage = createLocalMessage(
-                sessionId,
-                "assistant",
-                error instanceof PendingLlmHandoffError
-                  ? `${LLM_HANDOFF_FAILURE_MESSAGE} (${error.message})`
-                  : LLM_HANDOFF_FAILURE_MESSAGE,
-              );
-              dispatchChatTimeline({ type: "append", message: failureMessage });
               dispatchGeneration({
                 type: "failed",
                 sessionId,
                 clientMessageId,
-                statusMessage: LLM_HANDOFF_FAILURE_MESSAGE,
+                // The server's own reason (e.g. 従量課金が許可されていない) is shown as is.
+                statusMessage:
+                  sessionSettingsRejectionMessage(error) ?? LLM_HANDOFF_FAILURE_MESSAGE,
                 eventId: `dispatch:${sessionId}:${clientMessageId}:handoff-failed`,
               });
               return "retained" as ChatComposerSendResult;
             }
             if (
-              !ownsSubmittedUserScope() ||
-              (dotsDialogueSubmission && !ownsSubmittedDraftView())
+              !ownsSubmittedUserScope()
             ) {
               settleOutbox(
                 optimisticSessionId,
@@ -1816,18 +1579,12 @@ export function useChatMessaging({
               return "retained" as ChatComposerSendResult;
             }
           }
-          if (!dotsDialogueSubmission) {
           if (data.initial_message) {
             // createSession が初回メッセージを同時保存した場合は、既存の
             // optimistic bubble を server id へ昇格させるだけで再 append
             // しない。REST dispatch の skipUserPersistence とも対応する。
-            dispatchChatTimeline({
-              type: "promote_client_message",
-              sessionId,
-              clientMessageId,
-              serverMessageId: data.initial_message.id,
-            });
-            settleOutbox(sessionId, clientMessageId, "accepted");
+            timelineStore.dispatch({ type: "dispatchPending", sessionId, clientMessageId });
+            timelineStore.dispatch({ type: "applyEvent", message: data.initial_message });
           }
           const activateCreatedSession = ownsSubmittedDraftView();
           if (activateCreatedSession) {
@@ -1839,13 +1596,12 @@ export function useChatMessaging({
             });
             options?.onSessionPromoted?.(sessionId);
             activateSession(sessionId);
+            onPendingSessionId?.(null);
             const href = `/chat?s=${encodeURIComponent(sessionId)}`;
-            if (!navigateChatSessionInPlace(href)) {
+            if (routeOwned && !navigateChatSessionInPlace(href)) {
               router.push(href);
             }
           }
-
-          const knownAssistantIds = new Set<string>();
           // 添付は WebSocket 側でアップロード処理が必要なためキューへ保持する。
           // メンションだけなら REST dispatch でも同じ構造化 payload を送れるので、
           // 新規セッション直後や WS 未接続でも ID の意味を失わない。
@@ -1854,7 +1610,7 @@ export function useChatMessaging({
               // The current view may already own a different pending send.
               // A live socket can target the created session explicitly, but
               // never enqueue this stale submission in the new view's slot.
-              const accepted = await sendMessage(
+              const accepted = await sendWithReplay(
                 content,
                 messageProjectId,
                 files,
@@ -1863,7 +1619,7 @@ export function useChatMessaging({
                 loadStoredPlanningPolicy(window.localStorage),
                 messageIncludeProjectContext,
                 undefined,
-                undefined,
+                responseModel,
                 sessionId,
                 clientMessageId,
                 commandCapabilities,
@@ -1898,7 +1654,9 @@ export function useChatMessaging({
               includeProjectContext: messageIncludeProjectContext,
               commandCapabilities,
               toolsRequired,
+              freeModelsOnly: freeModelsOnly || undefined,
               appContext: messageAppContext,
+              jobQuestionReply,
             });
           } else {
             try {
@@ -1907,7 +1665,7 @@ export function useChatMessaging({
                 content,
                 messageProjectId,
                 generationProfile,
-                undefined,
+                responseModel,
                 clientMessageId,
                 commandCapabilities,
                 data.initial_message
@@ -1920,66 +1678,53 @@ export function useChatMessaging({
                 messageAppContext,
                 mentions,
                 messageIncludeProjectContext,
+                jobQuestionReply,
               );
               markWaitingResponse(sessionId, clientMessageId);
             } catch (err) {
+              if (err instanceof DispatchCancelledError) { settleOutbox(optimisticSessionId, clientMessageId, "failed", "送信できませんでした。"); return "retained" as ChatComposerSendResult; }
               console.error("新規セッションのREST送信失敗:", err);
               notifyRuntimeRejection(err);
-              // createSession already committed the user row. A later
-              // generation-dispatch failure must not downgrade that row to an
-              // uncertain/retryable send after its outbox key was deleted.
-              if (!initialMessagePersisted) {
-                settleOutbox(
-                  optimisticSessionId,
-                  clientMessageId,
-                  "uncertain",
-                  DISPATCH_FAILURE_MESSAGE,
-                );
-              } else {
-                updateClientDeliveryState(
-                  optimisticSessionId,
-                  clientMessageId,
-                  "accepted",
-                );
-              }
-              if (activeSessionIdRef.current === sessionId) {
-                const failureMessage = createDispatchFailureMessage(sessionId);
-                dispatchChatTimeline({ type: "append", message: failureMessage });
-              }
+              settleOutbox(optimisticSessionId, clientMessageId, "failed", "送信できませんでした。");
               dispatchGeneration({
                 type: "failed",
                 sessionId,
                 clientMessageId,
-                statusMessage: DISPATCH_FAILURE_MESSAGE,
+                statusMessage: "送信できませんでした。",
                 eventId: `dispatch:${sessionId}:${clientMessageId}:failed`,
               });
               return "retained" as ChatComposerSendResult;
-            }
-            if (draftViewRef.current && activeSessionIdRef.current === sessionId) {
-              void waitForPersistedAssistantResponse(
-                sessionId,
-                knownAssistantIds,
-                data.session,
-              );
             }
           }
 
           return files?.length
             ? ("pending" as ChatComposerSendResult)
             : ("accepted" as ChatComposerSendResult);
-          }
         } catch (err) {
+          creatingInitialMessageRef.current.delete(clientMessageId);
+          if (err instanceof DispatchCancelledError) { settleOutbox(optimisticSessionId, clientMessageId, "failed", "送信できませんでした。"); return "retained" as ChatComposerSendResult; }
           console.error("セッション自動作成失敗:", err);
+          const retryableBeforeCreate =
+            !attemptedSessionCreate && isRetryableBeforeCreateError(err);
+          if (ownsSubmittedDraftView()) onPendingSessionDisconnected?.();
           settleOutbox(
             optimisticSessionId,
             clientMessageId,
-            "uncertain",
-            "新規会話の作成結果を確認できませんでした。",
+            retryableBeforeCreate ? "uncertain" : "failed",
+            retryableBeforeCreate
+              ? "新規会話の作成結果を確認中です。"
+              : attemptedSessionCreate
+                ? "送信できませんでした。"
+                : "新規会話を開始できませんでした。入力内容は下書きに保持しています。",
           );
+          if (sessionId && files?.length && wsRetryRef.current.has(clientMessageId)) {
+            scheduleAckDeadline(sessionId, clientMessageId);
+          }
           if (
             !sessionId &&
             ownsSubmittedUserScope() &&
-            ownsSubmittedDraftView()
+            ownsSubmittedDraftView() &&
+            !retryableBeforeCreate
           ) {
             toast.error(
               "新規会話を開始できませんでした。入力内容は下書きに保持しています。",
@@ -2004,254 +1749,19 @@ export function useChatMessaging({
         settleOutbox(
           optimisticSessionId,
           clientMessageId,
-          "uncertain",
-          DISPATCH_FAILURE_MESSAGE,
+          "failed",
+          "送信できませんでした。",
         );
         dispatchGeneration({
           type: "failed",
           sessionId,
           clientMessageId,
-          statusMessage: DISPATCH_FAILURE_MESSAGE,
+          statusMessage: "送信できませんでした。",
           eventId: `dispatch:${sessionId}:${clientMessageId}:settings-failed`,
         });
         return "retained" as ChatComposerSendResult;
       }
 
-      // The route snapshot above can race a selector change while the queued
-      // session-settings PUT drains. Re-read the explicit keyed selection
-      // before any generic Muse/CLI dispatch so a late GPT dots selection can
-      // never be silently downgraded to the normal transport.
-      if (
-        !dotsDialogueSubmission &&
-        (isDotsDialogueRoutePending(sendUserId, sessionId) ||
-          isDotsDialogueRouteSelected(
-            sendUserId,
-            sessionId,
-            currentSession?.context,
-          ))
-      ) {
-        const message =
-          "Provider設定が送信中にGPT dotsへ切り替わったため、通常経路へは送信していません。Providerを再確認して再試行してください。";
-        settleOutbox(sessionId, clientMessageId, "failed", message);
-        toast.error(message);
-        return "retained" as ChatComposerSendResult;
-      }
-
-      if (dotsDialogueSubmission) {
-        const failWithoutSending = (message: string) => {
-          settleOutbox(sessionId, clientMessageId, "failed", message);
-          toast.error(message);
-          return "retained" as ChatComposerSendResult;
-        };
-        const isNewDotsSession = sendSessionId === null;
-        const normalizedGenerationProfile =
-          normalizeGenerationProfile(generationProfile);
-        // ChatComposer always forwards its generic generation profile. For a
-        // DOTS request this is ambient composer state, not part of the request:
-        // accept the user setting / stored default and the neutral "chat"
-        // profile, while rejecting a different explicit profile selection.
-        const hasExplicitGenerationProfileIntent =
-          generationProfileChangedByUser ||
-          (Boolean(generationProfile?.trim()) &&
-            normalizedGenerationProfile !== DEFAULT_GENERATION_PROFILE &&
-            normalizedGenerationProfile !== inheritedGenerationProfile);
-        const hasUnsupportedGenerationProfile =
-          Boolean(generationProfile?.trim()) &&
-          normalizedGenerationProfile !== DEFAULT_GENERATION_PROFILE &&
-          hasExplicitGenerationProfileIntent;
-        if (
-          !sendUserId ||
-          !sessionId ||
-          (isNewDotsSession
-            ? !ownsSubmittedDraftView() || activeSessionIdRef.current !== null
-            : !activeSessionId ||
-              sessionId !== sendSessionId ||
-              activeSessionIdRef.current !== sessionId)
-        ) {
-          return failWithoutSending(
-            "送信先Chatが切り替わったため、GPT dotsへは送信していません。",
-          );
-        }
-        if (
-          isGroupChat ||
-          currentSession?.is_group_chat === true ||
-          currentSession?.agent_id ||
-          sendAgentId ||
-          hasUnsupportedGenerationProfile ||
-          files?.length ||
-          mentions?.length ||
-          hasCommandCapabilities ||
-          toolsRequired ||
-          messageAppContext
-        ) {
-          return failWithoutSending(
-            "GPT dotsは承認済みChatの通常テキスト送信のみ対応します。添付・メンション・Agent・実行プロファイル設定は送信していません。",
-          );
-        }
-
-        if (
-          !ownsSubmittedUserScope() ||
-          (isNewDotsSession
-            ? !ownsSubmittedDraftView() || activeSessionIdRef.current !== null
-            : activeSessionIdRef.current !== sessionId)
-        ) {
-          settleOutbox(
-            sessionId,
-            clientMessageId,
-            "uncertain",
-            "送信中にChat表示が切り替わりました。再試行時は同じ送信IDを使います。",
-          );
-          return "retained" as ChatComposerSendResult;
-        }
-
-        if (isNewDotsSession && !ownsSubmittedNewChatRouteRevision()) {
-          return failWithoutSending(
-            "GPT dotsのProvider設定が送信中に変わったため、依頼は送信していません。Providerを再選択して再試行してください。",
-          );
-        }
-
-        // A normal provider selection may have raced this send while the
-        // settings queue was draining. Re-read the keyed explicit selection
-        // before the official DOTS request so it cannot fall back to stale
-        // provider state.
-        if (
-          !isDotsDialogueRouteSelected(
-            sendUserId,
-            sessionId,
-            currentSession?.context,
-          )
-        ) {
-          return failWithoutSending(
-            "GPT dotsのProvider選択が解除されたため、依頼は送信していません。",
-          );
-        }
-
-        let availability;
-        try {
-          availability = await chatApi.getDotsDialogueChatAvailability(sessionId);
-        } catch (error) {
-          return failWithoutSending(dotsDialogueErrorMessage(error, "availability"));
-        }
-        const recoverableExpiredReplay = Boolean(
-          restoredOutboxRecord?.status === "uncertain" &&
-            restoredOutboxRecord.userId === sendUserId &&
-            restoredOutboxRecord.sessionId === sessionId &&
-            availability.state === "subscription_expired",
-        );
-        const availabilityConversationId =
-          availability.target_chat_id ?? availability.conversation_id;
-        const availabilityBindingId = availability.binding_id;
-        const availabilityOwnerId = availability.owner_user_id;
-        if (
-          typeof availabilityConversationId !== "string" ||
-          availabilityConversationId !== sessionId ||
-          typeof availabilityBindingId !== "string" ||
-          !availabilityBindingId.trim() ||
-          (isNewDotsSession && availabilityOwnerId !== sendUserId) ||
-          (typeof availabilityOwnerId === "string" &&
-            availabilityOwnerId.trim() !== sendUserId) ||
-          typeof availability.generation !== "number" ||
-          !Number.isFinite(availability.generation) ||
-          availability.generation <= 0 ||
-          (availability.selectable !== true && !recoverableExpiredReplay)
-        ) {
-          return failWithoutSending(dotsAvailabilityErrorMessage(availability.state));
-        }
-        const trustedAvailabilityGeneration = availability.generation;
-        if (
-          !ownsSubmittedUserScope() ||
-          (isNewDotsSession
-            ? !ownsSubmittedDraftView() || activeSessionIdRef.current !== null
-            : activeSessionIdRef.current !== sessionId)
-        ) {
-          settleOutbox(
-            sessionId,
-            clientMessageId,
-            "failed",
-            "送信先Chatが切り替わったため、依頼は送信していません。",
-          );
-          return "retained" as ChatComposerSendResult;
-        }
-
-        if (isNewDotsSession && !ownsSubmittedNewChatDotsSelection()) {
-          return failWithoutSending(
-            "GPT dotsのProvider設定が送信中に変わったため、依頼は送信していません。Providerを再選択して再試行してください。",
-          );
-        }
-
-        let receipt;
-        try {
-          receipt = await chatApi.createDotsDialogueRequest({
-            binding_id: availabilityBindingId,
-            conversation_id: availabilityConversationId,
-            idempotency_key: clientMessageId,
-            message: content,
-          });
-        } catch (error) {
-          const message = dotsDialogueErrorMessage(
-            error,
-            "request",
-            trustedAvailabilityGeneration,
-          );
-          const status = error instanceof ChatApiError ? error.status : null;
-          settleOutbox(
-            sessionId,
-            clientMessageId,
-            status != null && status >= 400 && status < 500 ? "failed" : "uncertain",
-            message,
-          );
-          toast.error(message);
-          return "retained" as ChatComposerSendResult;
-        }
-
-        if (
-          receipt.conversation_id !== availabilityConversationId ||
-          receipt.conversation_id !== sessionId ||
-          !UUID_VALUE.test(receipt.request_id) ||
-          !UUID_VALUE.test(receipt.user_message_id)
-        ) {
-          settleOutbox(
-            sessionId,
-            clientMessageId,
-            "uncertain",
-            "GPT dotsの受付結果を確認できません。再試行時は同じ送信IDを使います。",
-          );
-          toast.error("GPT dotsの受付結果を確認できません。再試行時は同じ送信IDを使います。");
-          return "retained" as ChatComposerSendResult;
-        }
-
-        dispatchChatTimeline({
-          type: "promote_client_message",
-          sessionId,
-          clientMessageId,
-          serverMessageId: receipt.user_message_id,
-        });
-        settleOutbox(sessionId, clientMessageId, "accepted");
-        bumpSession(sessionId);
-        if (isNewDotsSession && ownsSubmittedDraftView()) {
-          dispatchGeneration({ type: "reset", sessionId });
-          options?.onSessionPromoted?.(sessionId);
-          activateSession(sessionId);
-          const href = `/chat?s=${encodeURIComponent(sessionId)}`;
-          if (!navigateChatSessionInPlace(href)) {
-            router.push(href);
-          }
-        }
-        if (activeSessionIdRef.current === sessionId) {
-          watchDotsDialogueRequest(receipt.request_id);
-        }
-        toast.info("GPT dotsへの依頼を受け付けました。返信は保存後にこのChatの履歴へ表示されます。");
-        return "accepted" as ChatComposerSendResult;
-      }
-
-      const knownAssistantIds = new Set(
-        messages
-          .filter(
-            (message) =>
-              message.session_id === sessionId && message.role === "assistant",
-          )
-          .map((message) => message.id),
-      );
 
       // WebSocket未接続の場合は保留して待機
       if (!isConnected) {
@@ -2268,7 +1778,9 @@ export function useChatMessaging({
             includeProjectContext: messageIncludeProjectContext,
             commandCapabilities,
             toolsRequired,
+            freeModelsOnly: freeModelsOnly || undefined,
             appContext: messageAppContext,
+            jobQuestionReply,
           });
         } else {
           try {
@@ -2277,37 +1789,34 @@ export function useChatMessaging({
               content,
               messageProjectId,
               generationProfile,
-              undefined,
+              responseModel,
               clientMessageId,
               commandCapabilities,
-              undefined,
+              restoredOutboxRecord?.persistedUserMessageId
+                ? { skipUserPersistence: true, persistedUserMessageId: restoredOutboxRecord.persistedUserMessageId }
+                : undefined,
               toolsRequired,
               messageAppContext,
               mentions,
               messageIncludeProjectContext,
+              jobQuestionReply,
             );
             markWaitingResponse(sessionId, clientMessageId);
-            void waitForPersistedAssistantResponse(
-              sessionId,
-              knownAssistantIds,
-              currentSession,
-            );
           } catch (err) {
+            if (err instanceof DispatchCancelledError) { settleOutbox(optimisticSessionId, clientMessageId, "failed", "送信できませんでした。"); return "retained" as ChatComposerSendResult; }
             console.error("WebSocket未接続時のREST送信失敗:", err);
             notifyRuntimeRejection(err);
             settleOutbox(
               optimisticSessionId,
               clientMessageId,
-              "uncertain",
-              DISPATCH_FAILURE_MESSAGE,
+              "failed",
+              "送信できませんでした。",
             );
-            const failureMessage = createDispatchFailureMessage(sessionId);
-            dispatchChatTimeline({ type: "append", message: failureMessage });
             dispatchGeneration({
               type: "failed",
               sessionId,
               clientMessageId,
-              statusMessage: DISPATCH_FAILURE_MESSAGE,
+              statusMessage: "送信できませんでした。",
               eventId: `dispatch:${sessionId}:${clientMessageId}:failed`,
             });
             return "retained" as ChatComposerSendResult;
@@ -2322,7 +1831,7 @@ export function useChatMessaging({
       if (isGroupChat && sessionId) {
         let accepted: boolean;
         try {
-          accepted = await sendMessage(
+          accepted = await sendWithReplay(
             content,
             messageProjectId,
             files,
@@ -2333,7 +1842,7 @@ export function useChatMessaging({
             ),
             messageIncludeProjectContext,
             undefined,
-            undefined,
+            responseModel,
             sessionId,
             clientMessageId,
             commandCapabilities,
@@ -2342,29 +1851,20 @@ export function useChatMessaging({
               ? { appId: messageAppContext.appId, targetId: messageAppContext.targetId }
               : null,
             undefined,
+            jobQuestionReply,
           );
         } catch (err) {
           console.error("グループチャットのWebSocket送信失敗:", err);
           settleOutbox(
             optimisticSessionId,
             clientMessageId,
-            files?.length ? "failed" : "uncertain",
+            "uncertain",
             files?.length
               ? "添付を送信できませんでした。ファイルを確認して再試行してください。"
               : "送信結果を確認できませんでした。",
             Boolean(files?.length),
           );
-          dispatchChatTimeline({
-            type: "append",
-            message: createDispatchFailureMessage(sessionId),
-          });
-          dispatchGeneration({
-            type: "failed",
-            sessionId,
-            clientMessageId,
-            statusMessage: DISPATCH_FAILURE_MESSAGE,
-            eventId: `dispatch:${sessionId}:${clientMessageId}:failed`,
-          });
+          scheduleAckDeadline(sessionId, clientMessageId);
           return "retained" as ChatComposerSendResult;
         }
         if (!accepted) {
@@ -2379,7 +1879,9 @@ export function useChatMessaging({
             includeProjectContext: messageIncludeProjectContext,
             commandCapabilities,
             toolsRequired,
+            freeModelsOnly: freeModelsOnly || undefined,
             appContext: messageAppContext,
+            jobQuestionReply,
           });
         } else {
           bumpSession(sessionId);
@@ -2399,7 +1901,7 @@ export function useChatMessaging({
       if (files?.length || mentions?.length) {
         let accepted: boolean;
         try {
-          accepted = await sendMessage(
+          accepted = await sendWithReplay(
             content,
             messageProjectId,
             files,
@@ -2410,7 +1912,7 @@ export function useChatMessaging({
             ),
             messageIncludeProjectContext,
             undefined,
-            undefined,
+            responseModel,
             sessionId,
             clientMessageId,
             commandCapabilities,
@@ -2419,27 +1921,18 @@ export function useChatMessaging({
               ? { appId: messageAppContext.appId, targetId: messageAppContext.targetId }
               : null,
             undefined,
+            jobQuestionReply,
           );
         } catch (err) {
           console.error("添付/メンションのWebSocket送信失敗:", err);
           settleOutbox(
             optimisticSessionId,
             clientMessageId,
-            "failed",
+            "uncertain",
             "添付を送信できませんでした。ファイルを確認して再試行してください。",
             Boolean(files?.length),
           );
-          dispatchChatTimeline({
-            type: "append",
-            message: createDispatchFailureMessage(sessionId),
-          });
-          dispatchGeneration({
-            type: "failed",
-            sessionId,
-            clientMessageId,
-            statusMessage: DISPATCH_FAILURE_MESSAGE,
-            eventId: `dispatch:${sessionId}:${clientMessageId}:failed`,
-          });
+          scheduleAckDeadline(sessionId, clientMessageId);
           return "retained" as ChatComposerSendResult;
         }
         if (!accepted) {
@@ -2454,17 +1947,14 @@ export function useChatMessaging({
             includeProjectContext: messageIncludeProjectContext,
             commandCapabilities,
             toolsRequired,
+            freeModelsOnly: freeModelsOnly || undefined,
             appContext: messageAppContext,
+            jobQuestionReply,
           });
         } else {
           bumpSession(sessionId);
           scheduleAckDeadline(sessionId, clientMessageId);
           markWaitingResponse(sessionId, clientMessageId);
-          void waitForPersistedAssistantResponse(
-            sessionId,
-            knownAssistantIds,
-            currentSession,
-          );
         }
         return "accepted" as ChatComposerSendResult;
       } else {
@@ -2474,38 +1964,35 @@ export function useChatMessaging({
             content,
             messageProjectId,
             generationProfile,
-            undefined,
+            responseModel,
             clientMessageId,
             commandCapabilities,
-            undefined,
+            restoredOutboxRecord?.persistedUserMessageId
+              ? { skipUserPersistence: true, persistedUserMessageId: restoredOutboxRecord.persistedUserMessageId }
+              : undefined,
             toolsRequired,
             messageAppContext,
             mentions,
             messageIncludeProjectContext,
+            jobQuestionReply,
           );
           markWaitingResponse(sessionId, clientMessageId);
-          void waitForPersistedAssistantResponse(
-            sessionId,
-            knownAssistantIds,
-            currentSession,
-          );
           return "accepted" as ChatComposerSendResult;
         } catch (err) {
+          if (err instanceof DispatchCancelledError) { settleOutbox(optimisticSessionId, clientMessageId, "failed", "送信できませんでした。"); return "retained" as ChatComposerSendResult; }
           console.error("メッセージ送信失敗:", err);
           notifyRuntimeRejection(err);
           settleOutbox(
             optimisticSessionId,
             clientMessageId,
-            "uncertain",
-            DISPATCH_FAILURE_MESSAGE,
+            "failed",
+            "送信できませんでした。",
           );
-          const failureMessage = createDispatchFailureMessage(sessionId);
-          dispatchChatTimeline({ type: "append", message: failureMessage });
           dispatchGeneration({
             type: "failed",
             sessionId,
             clientMessageId,
-            statusMessage: DISPATCH_FAILURE_MESSAGE,
+            statusMessage: "送信できませんでした。",
             eventId: `dispatch:${sessionId}:${clientMessageId}:failed`,
           });
           return "retained" as ChatComposerSendResult;
@@ -2521,12 +2008,12 @@ export function useChatMessaging({
       activeSessionId,
       activeSessionIdRef,
       isConnected,
-      sendMessage,
+      sendWithReplay,
       router,
+      routeOwned,
       effectiveProjectId,
       allProjects,
       includeProjectContext,
-      messages,
       activateSession,
       addSession,
       bumpSession,
@@ -2535,21 +2022,122 @@ export function useChatMessaging({
       handleDeepResearchMessage,
       isGroupChat,
       dispatchMessageWithoutWebSocket,
-      createDispatchFailureMessage,
       currentSession,
-      dispatchChatTimeline,
+      timelineStore,
       dispatchGeneration,
       markWaitingResponse,
       queuePendingMessage,
-      waitForPersistedAssistantResponse,
       saveOutboxForSubmission,
       scheduleAckDeadline,
       settleOutbox,
-      updateClientDeliveryState,
       normalizedNewSessionAgentId,
       onSessionAgentConsumed,
-      watchDotsDialogueRequest,
-      inheritedGenerationProfile,
+      onPendingSessionId,
+      onPendingSessionDisconnected,
+    ],
+  );
+
+  const dispatchBranchMessage = useCallback(
+    async (
+      sourceMessage: ConversationMessage,
+      content: string,
+      responseModel?: ChatResponseModelSelection,
+      retryPayload?: Parameters<typeof chatApi.dispatchMessage>[1],
+    ) => {
+      if (
+        !activeSessionId ||
+        isSending ||
+        displayIsWaitingResponse ||
+        isStreaming
+      ) {
+        return;
+      }
+      const commandCapabilities = commandCapabilitiesFromMessageMetadata(
+        sourceMessage.metadata,
+      );
+      const isHelpBranch = commandCapabilities.includes("aoitalk_help");
+      const generationProfile = resolveBranchGenerationProfile(
+        sourceMessage,
+        currentSession,
+      );
+      // 添付付きメッセージの再実行では元の添付を引き継ぐ。バイナリは保存されて
+      // いないため、バックエンドがプロジェクト内パスから実体を読み直す。
+      const attachments = attachmentsFromMessageMetadata(sourceMessage.metadata);
+      const branchClientMessageId = retryPayload?.client_message_id ?? `branch:${sourceMessage.id}:${Date.now()}`;
+      if (retryPayload) timelineStore.dispatch({ type: "sendRetry", sessionId: activeSessionId, clientMessageId: branchClientMessageId });
+      timelineStore.dispatch({ type: "trackDispatch", sessionId: activeSessionId, clientMessageId: branchClientMessageId });
+      dispatchGeneration({
+        type: "dispatch_started",
+        sessionId: activeSessionId,
+        clientMessageId: branchClientMessageId,
+      });
+      const payload: Parameters<typeof chatApi.dispatchMessage>[1] = retryPayload ?? {
+          message: content,
+          client_message_id: branchClientMessageId,
+          project_id: isHelpBranch ? undefined : effectiveProjectId,
+          generation_profile: generationProfile,
+          include_project_context: isHelpBranch ? false : includeProjectContext,
+          edit_message_id: sourceMessage.id,
+          response_model: responseModel,
+          command_capabilities:
+            commandCapabilities.length > 0 ? commandCapabilities : undefined,
+          attachments: attachments.length > 0 ? attachments : undefined,
+          ...(currentSession?.agent_id
+            ? { expected_agent_id: currentSession.agent_id }
+            : {}),
+        };
+      try {
+        const result = await retryDispatch(
+          () => chatApi.dispatchMessage(activeSessionId, payload),
+          () => Boolean(timelineStore.getState().acceptedDispatches[dispatchIdentity(activeSessionId, branchClientMessageId)]),
+          () => dispatchGeneration({ type: "status_updated", status: "queued", sessionId: activeSessionId,
+            clientMessageId: branchClientMessageId, statusMessage: "送信結果を確認中です。" }),
+          true,
+          { sessionId: activeSessionId, clientMessageId: branchClientMessageId },
+        );
+        if (result?.agent_run_id) {
+          dispatchGeneration({
+            type: "dispatch_accepted",
+            sessionId: activeSessionId,
+            clientMessageId: branchClientMessageId,
+            agentRunId: result.agent_run_id,
+            statusMessage: "応答をキューに追加しました",
+          });
+        }
+        if (retryPayload) timelineStore.dispatch({ type: "sendAccepted", sessionId: activeSessionId, clientMessageId: branchClientMessageId });
+        markWaitingResponse(activeSessionId, branchClientMessageId);
+        bumpSession(activeSessionId);
+      } catch (err) {
+        if (err instanceof DispatchCancelledError) { timelineStore.dispatch({ type: "sendRejected", sessionId: activeSessionId, clientMessageId: branchClientMessageId }); return; }
+        // 失敗を黙って捨てると「再実行を押しても何も起きない」ように見える。
+        console.error("分岐メッセージ送信失敗:", err);
+        if (!retryPayload) {
+          timelineStore.dispatch({ type: "localSend", message: createLocalUserMessage(activeSessionId, content, branchClientMessageId, undefined, undefined, { branch_dispatch_payload: payload }) });
+        }
+        timelineStore.dispatch({ type: "sendRejected", sessionId: activeSessionId, clientMessageId: branchClientMessageId });
+        dispatchGeneration({
+          type: "failed",
+          sessionId: activeSessionId,
+          clientMessageId: branchClientMessageId,
+          statusMessage: "送信できませんでした。",
+          eventId: `dispatch:${activeSessionId}:${branchClientMessageId}:failed`,
+        });
+      } finally {
+        timelineStore.dispatch({ type: "clearDispatch", sessionId: activeSessionId, clientMessageId: branchClientMessageId });
+      }
+    },
+    [
+      activeSessionId,
+      bumpSession,
+      dispatchGeneration,
+      effectiveProjectId,
+      includeProjectContext,
+      isSending,
+      isStreaming,
+      displayIsWaitingResponse,
+      markWaitingResponse,
+      currentSession,
+      timelineStore,
     ],
   );
 
@@ -2557,6 +2145,22 @@ export function useChatMessaging({
     async (message: ConversationMessage) => {
       const clientMessageId = getMessageClientId(message);
       if (!clientMessageId) return;
+      const branchPayload = message.metadata?.branch_dispatch_payload;
+      if (branchPayload && typeof branchPayload === "object") {
+        const payload = branchPayload as Parameters<typeof chatApi.dispatchMessage>[1];
+        const source = messages.find((item) => item.id === payload.edit_message_id) ?? { ...message, id: payload.edit_message_id ?? message.id };
+        await dispatchBranchMessage(source, message.content, undefined, payload);
+        return;
+      }
+      if (message.metadata?.deep_research === true) {
+        timelineStore.dispatch({ type: "sendRetry", sessionId: message.session_id, clientMessageId });
+        await handleDeepResearchMessage(
+          message.content,
+          typeof message.metadata.project_id === "string" ? message.metadata.project_id : undefined,
+          clientMessageId,
+        );
+        return;
+      }
       const record =
         outboxRecordsRef.current.get(clientMessageId) ??
         (await getChatSendOutboxRecord(draftUserIdRef.current, clientMessageId));
@@ -2585,6 +2189,7 @@ export function useChatMessaging({
         return;
       }
 
+      timelineStore.dispatch({ type: "sendRetry", sessionId: record.sessionId, clientMessageId });
       const result = await handleSendMessage(
         record.content,
         files,
@@ -2596,6 +2201,7 @@ export function useChatMessaging({
         {
           clientMessageId: record.clientMessageId,
           dispatchMode: "chat",
+          freeModelsOnly: record.freeModelsOnly,
         },
       );
       if (result === "failed") {
@@ -2605,114 +2211,12 @@ export function useChatMessaging({
         settleOutbox(
           record.sessionId,
           record.clientMessageId,
-          "uncertain",
-          "送信結果を確認できませんでした。",
+          "failed",
+          "送信できませんでした。",
         );
       }
     },
-    [handleSendMessage, settleOutbox],
-  );
-
-  const dispatchBranchMessage = useCallback(
-    async (
-      sourceMessage: ConversationMessage,
-      content: string,
-      responseModel?: ChatResponseModelSelection,
-    ) => {
-      if (
-        !activeSessionId ||
-        isSending ||
-        displayIsWaitingResponse ||
-        isStreaming
-      ) {
-        return;
-      }
-      const knownAssistantIds = new Set(
-        messages
-          .filter((message) => message.role === "assistant")
-          .map((message) => message.id),
-      );
-      const commandCapabilities = commandCapabilitiesFromMessageMetadata(
-        sourceMessage.metadata,
-      );
-      const isHelpBranch = commandCapabilities.includes("aoitalk_help");
-      const generationProfile = resolveBranchGenerationProfile(
-        sourceMessage,
-        currentSession,
-      );
-      // 添付付きメッセージの再実行では元の添付を引き継ぐ。バイナリは保存されて
-      // いないため、バックエンドがプロジェクト内パスから実体を読み直す。
-      const attachments = attachmentsFromMessageMetadata(sourceMessage.metadata);
-      const branchClientMessageId = `branch:${sourceMessage.id}:${Date.now()}`;
-      dispatchGeneration({
-        type: "dispatch_started",
-        sessionId: activeSessionId,
-        clientMessageId: branchClientMessageId,
-      });
-      try {
-        const result = await chatApi.dispatchMessage(activeSessionId, {
-          message: content,
-          client_message_id: branchClientMessageId,
-          project_id: isHelpBranch ? undefined : effectiveProjectId,
-          generation_profile: generationProfile,
-          include_project_context: isHelpBranch ? false : includeProjectContext,
-          edit_message_id: sourceMessage.id,
-          response_model: responseModel,
-          command_capabilities:
-            commandCapabilities.length > 0 ? commandCapabilities : undefined,
-          attachments: attachments.length > 0 ? attachments : undefined,
-          ...(currentSession?.agent_id
-            ? { expected_agent_id: currentSession.agent_id }
-            : {}),
-        });
-        if (result.agent_run_id) {
-          dispatchGeneration({
-            type: "dispatch_accepted",
-            sessionId: activeSessionId,
-            clientMessageId: branchClientMessageId,
-            agentRunId: result.agent_run_id,
-            statusMessage: "応答をキューに追加しました",
-          });
-        }
-        markWaitingResponse(activeSessionId, branchClientMessageId);
-        bumpSession(activeSessionId);
-        void waitForPersistedAssistantResponse(
-          activeSessionId,
-          knownAssistantIds,
-          currentSession,
-        );
-      } catch (err) {
-        // 失敗を黙って捨てると「再実行を押しても何も起きない」ように見える。
-        console.error("分岐メッセージ送信失敗:", err);
-        dispatchChatTimeline({
-          type: "append",
-          message: createDispatchFailureMessage(activeSessionId),
-        });
-        dispatchGeneration({
-          type: "failed",
-          sessionId: activeSessionId,
-          clientMessageId: branchClientMessageId,
-          statusMessage: DISPATCH_FAILURE_MESSAGE,
-          eventId: `dispatch:${activeSessionId}:${branchClientMessageId}:failed`,
-        });
-      }
-    },
-    [
-      activeSessionId,
-      bumpSession,
-      createDispatchFailureMessage,
-      dispatchChatTimeline,
-      dispatchGeneration,
-      effectiveProjectId,
-      includeProjectContext,
-      isSending,
-      isStreaming,
-      displayIsWaitingResponse,
-      markWaitingResponse,
-      messages,
-      currentSession,
-      waitForPersistedAssistantResponse,
-    ],
+    [dispatchBranchMessage, handleDeepResearchMessage, handleSendMessage, messages, settleOutbox, timelineStore],
   );
 
   const handleEditMessage = useCallback(

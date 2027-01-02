@@ -20,6 +20,8 @@ MAX_AMOUNT_MINOR = 9_007_199_254_740_991
 
 _NUMBER = r"\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?"
 _AMOUNT_RE = re.compile(rf"(?P<pre>[¥￥$＄€])?\s?(?P<num>{_NUMBER})(?P<post>\s?円)?")
+_CONTINUES_NUMBER_RE = re.compile(r"^[ \t]*,[ \t]*\d|^\d")
+_PRECEDED_BY_NUMBER_RE = re.compile(r"(?:\d[ \t]*,[ \t]*|\d)$")
 _TOTAL_LABEL_RE = re.compile(r"合\s*計|お買上げ?計|お支払い?金額|TOTAL|Total|total", re.IGNORECASE)
 _EXCLUDED_LABEL_RE = re.compile(r"小\s*計|税|お預り|お釣|釣銭|sub\s*total|tax|change", re.IGNORECASE)
 _DATE_RE = re.compile(r"(?<!\d)(?P<y>\d{4})\s?[-/.年]\s?(?P<m>\d{1,2})\s?[-/.月]\s?(?P<d>\d{1,2})\s?日?(?!\d)")
@@ -63,6 +65,11 @@ def _extract_total(text: str, reasons: list[str]) -> dict | None:
         if label is None or _EXCLUDED_LABEL_RE.search(line):
             continue
         for match in _AMOUNT_RE.finditer(line, label.end()):
+            if _PRECEDED_BY_NUMBER_RE.search(line[:match.start("num")]):
+                continue
+            if _CONTINUES_NUMBER_RE.search(line[match.end("num"):]):
+                reasons.append("total_amount_unparseable")
+                continue
             currency = _currency_of(match)
             if currency is None:
                 # A bare number has no currency evidence; JPY is not assumed.

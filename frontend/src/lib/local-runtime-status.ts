@@ -4,6 +4,20 @@ export type LocalRuntimeStartupProgress = {
 };
 
 /**
+ * What the shared-runtime broker is doing for the selected model right now
+ * (source verification, process start, weight loading, or waiting behind
+ * another model operation). Absent when the broker has nothing in flight.
+ */
+export type LocalRuntimeAcquisition = {
+  phase?: string | null;
+  label?: string | null;
+  queued?: boolean;
+  message?: string | null;
+  elapsed_s?: number | null;
+  phase_elapsed_s?: number | null;
+};
+
+/**
  * Read-only projection returned by `/llm/local-runtime/status`.
  *
  * The endpoint intentionally keeps runtime-specific details behind a small
@@ -37,6 +51,7 @@ export type LocalRuntimeStatusSnapshot = {
     running?: boolean;
     auto_start_on_send?: boolean;
     startup_progress?: LocalRuntimeStartupProgress | null;
+    acquisition?: LocalRuntimeAcquisition | null;
   } | null;
 };
 
@@ -95,6 +110,24 @@ function validStartupProgress(
   return { phase, elapsed_s: elapsed };
 }
 
+/** Chip text for an in-flight acquisition, e.g. "ソース検証 42秒". */
+function acquisitionDetail(
+  value: LocalRuntimeAcquisition | null | undefined,
+): { label: string; detail: string } | null {
+  if (!value || typeof value !== "object") return null;
+  const label = typeof value.label === "string" ? value.label.trim() : "";
+  if (!label || label.length > 40) return null;
+  const seconds = value.phase_elapsed_s;
+  const elapsed =
+    typeof seconds === "number" && Number.isFinite(seconds) && seconds >= 1
+      ? ` ${Math.floor(seconds)}秒`
+      : "";
+  return {
+    label: value.queued === true ? "待機中" : "準備中",
+    detail: `${label}${elapsed}`,
+  };
+}
+
 function isManagedSnapshot(snapshot: LocalRuntimeStatusSnapshot): boolean {
   if (snapshot.managed === false) return false;
   const runtime = normalized(snapshot.runtime);
@@ -136,6 +169,13 @@ export function localRuntimeReadinessView(
   const server = snapshot.server;
   if (server?.ready === true) {
     return { state: "ready", label: "準備完了", detail: "選択したモデルが応答可能です" };
+  }
+
+  // The broker is preparing this model (or the request waits behind another
+  // model operation). Say so instead of the idle "loads when you send" state.
+  const acquisition = acquisitionDetail(server?.acquisition);
+  if (acquisition) {
+    return { state: "loading", label: acquisition.label, detail: acquisition.detail };
   }
 
   const progress = validStartupProgress(server?.startup_progress);

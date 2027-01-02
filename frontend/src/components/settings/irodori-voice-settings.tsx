@@ -28,7 +28,9 @@ import { AppSelect } from "@/components/ui/app-select";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
+import { IrodoriTagTextarea } from "@/lib/irodori-tags/IrodoriTagTextarea.jsx";
 import { HelpPopover } from "@/components/ui/help-popover";
+import { describeSettingsSaveError } from "@/components/settings/settings-connection";
 
 const API_PREFIX = "/api/python-proxy";
 const DEFAULT_MAX_DURATION_SECONDS = 120;
@@ -53,6 +55,8 @@ export type IrodoriVoiceParameters = Record<string, unknown>;
 export const IRODORI_MODEL_DEFAULT = "v4.1-small" as const;
 export const IRODORI_MODEL_OPTIONS = [
   { value: IRODORI_MODEL_DEFAULT, label: "Irodori-TTS v4.1 Small" },
+  { value: "v5-small", label: "Irodori-TTS v5 Small" },
+  { value: "v5-small-mf", label: "Irodori-TTS v5 Small MF（高速）" },
   { value: "v4-large", label: "Irodori-TTS v4 Large" },
   { value: "v4.1-anime", label: "Irodori-TTS v4.1 Anime" },
   { value: "v3-voice-design", label: "Irodori-TTS v3 VoiceDesign" },
@@ -109,6 +113,25 @@ function asNumber(value: unknown): number | undefined {
     if (Number.isFinite(parsed)) return parsed;
   }
   return undefined;
+}
+
+/**
+ * Python API の JSON エラー本文（`{"detail": ...}`）から、画面に出せる文言を取り出す。
+ * 取り出せない本文は、そのまま返す。
+ */
+function messageFromErrorBody(body: string): string {
+  try {
+    const parsed = asRecord(JSON.parse(body));
+    const detail = parsed.detail;
+    return (
+      asString(detail) ||
+      asString(asRecord(detail).message) ||
+      asString(parsed.message) ||
+      body
+    );
+  } catch {
+    return body;
+  }
 }
 
 function normalizeAsset(value: unknown, index: number): VoiceAsset | null {
@@ -199,7 +222,7 @@ async function requestJson<T = unknown>(
     error.status = response.status;
     try {
       const detail = (await response.text()).trim();
-      if (detail) error.message = detail;
+      if (detail) error.message = messageFromErrorBody(detail);
     } catch {
       // Keep the status-based message when the response has no readable body.
     }
@@ -230,7 +253,7 @@ async function requestBlob(path: string, init?: RequestInit): Promise<Blob> {
     error.status = response.status;
     try {
       const detail = (await response.text()).trim();
-      if (detail) error.message = detail;
+      if (detail) error.message = messageFromErrorBody(detail);
     } catch {
       // Keep the status-based message when the response has no readable body.
     }
@@ -286,6 +309,9 @@ export function IrodoriVoiceSettings({
   const [dragActive, setDragActive] = useState(false);
   const [devices, setDevices] = useState<CaptureDevice[]>([]);
   const [devicesLoading, setDevicesLoading] = useState(false);
+  // PCスピーカー録音を使えない理由（非Windows・依存未導入・出力デバイス0件など）。
+  // null のときだけ録音を開始できる。サーバー障害ではないので error 欄には出さない。
+  const [devicesNotice, setDevicesNotice] = useState<string | null>(null);
   const [selectedDeviceId, setSelectedDeviceId] = useState("");
   const [captureId, setCaptureId] = useState<string | null>(null);
   const [captureStatus, setCaptureStatus] = useState("");
@@ -313,7 +339,11 @@ export function IrodoriVoiceSettings({
   const selectedModelLabel =
     IRODORI_MODEL_OPTIONS.find((option) => option.value === selectedModel)?.label ??
     IRODORI_MODEL_OPTIONS[0].label;
+  const isMF = selectedModel === "v5-small-mf";
+  const isV5 = selectedModel === "v5-small" || isMF;
+  const voiceCaption = typeof voiceParameters.voice_caption === "string" ? voiceParameters.voice_caption : "";
   const caption = typeof voiceParameters.caption === "string" ? voiceParameters.caption : "";
+  const styleCaption = typeof voiceParameters.style_caption === "string" ? voiceParameters.style_caption : caption;
   const referenceAssetRecords = useMemo(
     () =>
       Array.isArray(voiceParameters.irodori_reference_assets)
@@ -359,7 +389,7 @@ export function IrodoriVoiceSettings({
       setAssetsLoaded(true);
       setError(null);
     } catch (loadError) {
-      setError(loadError instanceof Error ? loadError.message : "参照音声の取得に失敗しました");
+      setError(describeSettingsSaveError(loadError, "参照音声の取得に失敗しました"));
     } finally {
       setAssetsLoading(false);
     }
@@ -369,18 +399,29 @@ export function IrodoriVoiceSettings({
     if (!hasCharacter) return;
     setDevicesLoading(true);
     try {
-      const payload = await requestJson<{ devices?: unknown[] }>(
-        assetPath(characterId, "voice-assets/devices"),
-      );
+      const payload = await requestJson<{
+        devices?: unknown[];
+        available?: boolean;
+        reason_code?: string;
+        reason_message?: string;
+      }>(assetPath(characterId, "voice-assets/devices"));
       const normalized = (payload.devices || [])
         .map((device, index) => normalizeDevice(device, index))
         .filter((device): device is CaptureDevice => device !== null);
       setDevices(normalized);
+      setDevicesNotice(
+        normalized.length > 0
+          ? null
+          : asString(payload.reason_message) ||
+              (payload.available === false
+                ? "PCスピーカー録音を利用できません"
+                : "録音できるPCスピーカー出力が見つかりません"),
+      );
       setSelectedDeviceId((current) =>
         current && !normalized.some((device) => device.id === current) ? "" : current,
       );
     } catch (loadError) {
-      setError(loadError instanceof Error ? loadError.message : "スピーカー一覧の取得に失敗しました");
+      setError(describeSettingsSaveError(loadError, "スピーカー一覧の取得に失敗しました"));
     } finally {
       setDevicesLoading(false);
     }
@@ -393,6 +434,7 @@ export function IrodoriVoiceSettings({
     setAssetsLoaded(false);
     setError(null);
     setNotice(null);
+    setDevicesNotice(null);
     if (hasCharacter) {
       void loadAssets();
       void loadDevices();
@@ -475,7 +517,7 @@ export function IrodoriVoiceSettings({
         }
         setCaptureId(null);
         setStoppingCapture(false);
-        setError(pollError instanceof Error ? pollError.message : "録音状態の取得に失敗しました");
+        setError(describeSettingsSaveError(pollError, "録音状態の取得に失敗しました"));
       }
     };
 
@@ -549,7 +591,7 @@ export function IrodoriVoiceSettings({
         setPlaybackAssetId(asset.id);
       } catch (playbackError) {
         setError(
-          playbackError instanceof Error ? playbackError.message : "参照音声を再生できませんでした",
+          describeSettingsSaveError(playbackError, "参照音声を再生できませんでした"),
         );
       } finally {
         setPlaybackLoadingId(null);
@@ -588,9 +630,7 @@ export function IrodoriVoiceSettings({
           );
           uploadedCount += 1;
         } catch (uploadError) {
-          const detail = uploadError instanceof Error
-            ? uploadError.message
-            : "参照音声の追加に失敗しました";
+          const detail = describeSettingsSaveError(uploadError, "参照音声の追加に失敗しました");
           failures.push(`${file.name}: ${detail}`);
         }
       }
@@ -647,7 +687,7 @@ export function IrodoriVoiceSettings({
         );
         await loadAssets();
       } catch (deleteError) {
-        setError(deleteError instanceof Error ? deleteError.message : "参照音声の削除に失敗しました");
+        setError(describeSettingsSaveError(deleteError, "参照音声の削除に失敗しました"));
       } finally {
         setDeletingAssetId(null);
       }
@@ -680,7 +720,7 @@ export function IrodoriVoiceSettings({
           },
         );
       } catch (orderError) {
-        setError(orderError instanceof Error ? orderError.message : "参照音声の順序変更に失敗しました");
+        setError(describeSettingsSaveError(orderError, "参照音声の順序変更に失敗しました"));
         await loadAssets();
       } finally {
         setOrdering(false);
@@ -708,7 +748,7 @@ export function IrodoriVoiceSettings({
       setCaptureStatus(String(raw.status || raw.state || capture.status || capture.state || "recording"));
       setCaptureId(nextCaptureId);
     } catch (captureError) {
-      setError(captureError instanceof Error ? captureError.message : "PCスピーカー録音を開始できませんでした");
+      setError(describeSettingsSaveError(captureError, "PCスピーカー録音を開始できませんでした"));
     }
   }, [captureId, characterId, hasCharacter, selectedDeviceId]);
 
@@ -723,7 +763,7 @@ export function IrodoriVoiceSettings({
       );
     } catch (captureError) {
       setStoppingCapture(false);
-      setError(captureError instanceof Error ? captureError.message : "PCスピーカー録音を停止できませんでした");
+      setError(describeSettingsSaveError(captureError, "PCスピーカー録音を停止できませんでした"));
     }
   }, [captureId, characterId]);
 
@@ -744,7 +784,10 @@ export function IrodoriVoiceSettings({
         text: string;
         caption: string;
         irodori_model?: IrodoriModel;
+        voice_caption?: string;
+        style_caption?: string;
       } = { text, caption: caption.trim() };
+      if (isV5) { previewBody.voice_caption = isMF ? "" : voiceCaption.trim(); previewBody.style_caption = styleCaption.trim(); }
       if (previewModel) previewBody.irodori_model = previewModel;
       const blob = await requestBlob(assetPath(characterId, "voice-assets/preview"), {
         method: "POST",
@@ -758,11 +801,11 @@ export function IrodoriVoiceSettings({
       previewUrlRef.current = url;
       setPreviewUrl(url);
     } catch (previewError) {
-      setError(previewError instanceof Error ? previewError.message : "試聴音声の生成に失敗しました");
+      setError(describeSettingsSaveError(previewError, "試聴音声の生成に失敗しました"));
     } finally {
       setPreviewLoading(false);
     }
-  }, [caption, characterId, hasCharacter, previewModel, previewText]);
+  }, [caption, characterId, hasCharacter, isV5, isMF, previewModel, previewText, voiceCaption, styleCaption]);
 
   const remainingSeconds = Math.max(0, maxDuration - totalDuration);
   const progressPercent = Math.min(100, (totalDuration / maxDuration) * 100);
@@ -806,20 +849,39 @@ export function IrodoriVoiceSettings({
         </div>
       )}
 
+      {isMF && <p className="text-xs text-muted-foreground">標準4ステップ。声質は参照音声で指定します。保存済みの声質指示・CFGは適用されません。</p>}
+      {isV5 && !isMF && <div className="space-y-1.5">
+        <Label htmlFor="irodori-voice-caption" className="text-xs">声質（Voice Caption）</Label>
+        <Textarea id="irodori-voice-caption" value={voiceCaption} onChange={(event) => setVoiceParameter("voice_caption", event.target.value)} placeholder="明るく透明感のある声（参照音声を使う場合は空欄）" className="min-h-16 text-xs" />
+        <p className="text-[10px] text-muted-foreground">参照音声と声質指定は同時に使用できません。演技指示は併用できます。</p>
+      </div>}
       <div className="space-y-1.5">
-        <Label htmlFor="irodori-caption" className="text-xs">読み上げ方（caption）</Label>
+        <Label htmlFor="irodori-caption" className="text-xs">{isV5 ? "演技・話し方（Style Caption）" : "読み上げ方（caption）"}</Label>
         <Textarea
           id="irodori-caption"
-          value={caption}
-          onChange={(event) => setVoiceParameter("caption", event.target.value)}
+          value={isV5 ? styleCaption : caption}
+          onChange={(event) => setVoiceParameter(isV5 ? "style_caption" : "caption", event.target.value)}
           placeholder="明るく親しみやすく、少し嬉しそうに話す"
           className="min-h-20 text-xs"
         />
         <p className="text-[10px] text-muted-foreground">
-          参照音声と矛盾する指定（例：子どもの声に低い男性声）は品質が不安定になることがあります。
+          {isV5 ? "試聴テキストに [calm, measured narration] や <whisper>…</whisper> を記述できます。" : "参照音声と矛盾する指定（例：子どもの声に低い男性声）は品質が不安定になることがあります。"}
         </p>
       </div>
 
+      {isV5 && <div className="space-y-2 rounded-md border bg-background/50 p-2.5">
+        <p className="text-xs font-medium">v5 演技制御</p>
+        {!isMF && <div className="grid grid-cols-2 gap-2">
+          <label className="text-xs">Style CFG<Input type="number" min={0} max={12} step={0.1} value={String(voiceParameters.cfg_scale_style ?? 5)} onChange={e => setVoiceParameter("cfg_scale_style", Math.min(12, Math.max(0, Number(e.target.value))))} /></label>
+          <label className="text-xs">Tag CFG<Input type="number" min={0} max={12} step={0.1} value={String(voiceParameters.cfg_scale_tag ?? 5)} onChange={e => setVoiceParameter("cfg_scale_tag", Math.min(12, Math.max(0, Number(e.target.value))))} /></label>
+        </div>}
+        <label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={voiceParameters.v5_auto_tags === true} onChange={e=>setVoiceParameter("v5_auto_tags",e.target.checked)} />会話の読み上げにLLMが演技タグを自動付与する</label>
+        {voiceParameters.v5_auto_tags === true && <>
+          <label className="text-xs">OpenAI互換API URL<Input value={String(voiceParameters.v5_tag_llm_url ?? "http://127.0.0.1:8080/v1")} onChange={e=>setVoiceParameter("v5_tag_llm_url",e.target.value)} placeholder="http://127.0.0.1:8080/v1"/></label>
+          <label className="text-xs">LLMモデルID<Input value={String(voiceParameters.v5_tag_llm_model ?? "")} onChange={e=>setVoiceParameter("v5_tag_llm_model",e.target.value)} placeholder="起動中のLLMのモデルID"/></label>
+          <p className="text-[10px] text-muted-foreground">読み上げ文だけを指定先に送信します。ローカルAPIまたはサーバーで明示設定したHTTPS APIが対象です。失敗時や既存タグがある場合は元の台詞で生成します。チャット本文は変更しません。</p>
+        </>}
+      </div>}
       <div className="space-y-2 rounded-md border bg-background/50 p-2.5">
         <div className="flex items-center justify-between gap-2">
           <div>
@@ -958,7 +1020,7 @@ export function IrodoriVoiceSettings({
             aria-label="録音するPCスピーカー出力"
             value={selectedDeviceId}
             onChange={(event) => setSelectedDeviceId(event.target.value)}
-            disabled={!hasCharacter || devicesLoading || Boolean(captureId)}
+            disabled={!hasCharacter || devicesLoading || Boolean(captureId) || devicesNotice !== null}
             className="h-7 min-w-0 flex-1 text-xs"
           >
             <option value="">既定のスピーカー出力</option>
@@ -974,11 +1036,16 @@ export function IrodoriVoiceSettings({
               {stoppingCapture ? "停止中..." : "録音停止"}
             </Button>
           ) : (
-            <Button type="button" variant="outline" size="sm" onClick={() => void startCapture()} disabled={!hasCharacter}>
+            <Button type="button" variant="outline" size="sm" onClick={() => void startCapture()} disabled={!hasCharacter || devicesNotice !== null}>
               <MonitorSpeaker className="size-3" /> 録音開始
             </Button>
           )}
         </div>
+        {devicesNotice !== null && !captureId && (
+          <p role="status" data-testid="irodori-capture-unavailable" className="text-[10px] text-muted-foreground">
+            {devicesNotice}
+          </p>
+        )}
         {captureId && <p role="status" className="text-[10px] text-primary">録音状態: {captureStatus || "準備中"}</p>}
       </div>
 
@@ -989,13 +1056,20 @@ export function IrodoriVoiceSettings({
             <HelpPopover label="Irodori試聴">現在の参照音声とcaptionで音声を生成します。</HelpPopover>
           </p>
         </div>
-        <Input
+        {isV5 ? <IrodoriTagTextarea enabled
+          aria-label="Irodori試聴テキスト"
+          className="min-h-20 w-full rounded-md border bg-background px-3 py-2 text-xs"
+          value={previewText}
+          onValueChange={setPreviewText}
+          placeholder="試聴する文章を入力（[ または < でタグ候補）"
+          disabled={!hasCharacter || previewLoading}
+        /> : <Input
           aria-label="Irodori試聴テキスト"
           value={previewText}
           onChange={(event) => setPreviewText(event.target.value)}
           placeholder="試聴する文章を入力"
           disabled={!hasCharacter || previewLoading}
-        />
+        />}
         <div className="flex items-center gap-2">
           <Button type="button" size="sm" onClick={() => void generatePreview()} disabled={!hasCharacter || previewLoading}>
             {previewLoading && <Loader2 className="size-3 animate-spin" />}

@@ -13,11 +13,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
+from src.runtime_paths import HOME_ROOT
 from .browser_scope import (
     BrowserLane,
     BrowserLaneViolation,
     BrowserRunScope,
-    _agent_team_role_bound,
 )
 from ..utils.subprocess_env import build_aoitalk_subprocess_env
 
@@ -49,12 +49,10 @@ async def launch_scoped_playwright_browser(
     request_gate: RequestGate | None = None,
 ) -> PlaywrightBrowserLease:
     """Install network guards before the first externally reachable page."""
-    if _agent_team_role_bound():
-        raise BrowserLaneViolation("raw browser launch is parent-owned")
     if scope.lane is not BrowserLane.QA:
         raise BrowserLaneViolation("QA launcher requires the QA lane")
     scope._ensure_active()
-    repo_root = Path(__file__).resolve().parents[2]
+    repo_root = HOME_ROOT
     temp_root = Path(tempfile.gettempdir()).resolve()
     if temp_root == repo_root or repo_root in temp_root.parents:
         raise BrowserLaneViolation("browser profile temp is inside the repository")

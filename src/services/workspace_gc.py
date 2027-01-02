@@ -19,6 +19,7 @@ from typing import Iterable
 from uuid import UUID, uuid4
 
 from .app_storage import get_workspaces_root
+from .workspace_private_storage import private_directory
 
 
 _NAMESPACE_ID = re.compile(r"^(?P<kind>project|user)_(?P<id>[0-9a-fA-F-]{36})$")
@@ -37,6 +38,8 @@ class WorkspaceGcReport:
     project_orphans: tuple[Path, ...] = ()
     user_orphans: tuple[Path, ...] = ()
     empty_dirs: tuple[Path, ...] = ()
+    external_media_root: Path | None = None
+    external_media_unreferenced: tuple[Path, ...] = ()
 
     @property
     def orphan_count(self) -> int:
@@ -51,6 +54,8 @@ class WorkspaceGcReport:
             "user_orphans": [str(path) for path in self.user_orphans],
             "empty_dirs": [str(path) for path in self.empty_dirs],
             "orphan_count": self.orphan_count,
+            "external_media_root": str(self.external_media_root) if self.external_media_root else None,
+            "external_media_unreferenced_audit_only": [str(path) for path in self.external_media_unreferenced],
         }
 
 
@@ -92,6 +97,8 @@ def audit_workspace(
     attachment_references: Iterable[str | os.PathLike[str]] = (),
     project_ids: Iterable[str | UUID] = (),
     user_ids: Iterable[str | UUID] = (),
+    external_media_root: Path | None = None,
+    album_assets: Iterable[tuple[object, str]] = (),
 ) -> WorkspaceGcReport:
     """Find files/directories which have no current DB owner.
 
@@ -108,6 +115,7 @@ def audit_workspace(
     project_root = root / "_projects"
     user_root = root / "_users"
 
+    attachment_references = tuple(attachment_references)
     referenced = _normalize_doc_references(
         root,
         docs_root,
@@ -140,7 +148,55 @@ def audit_workspace(
         project_orphans=tuple(sorted(project_orphans, key=lambda path: str(path).casefold())),
         user_orphans=tuple(sorted(user_orphans, key=lambda path: str(path).casefold())),
         empty_dirs=empty_dirs,
+        external_media_root=external_media_root,
+        external_media_unreferenced=(
+            audit_external_media(external_media_root, attachment_references, album_assets)
+            if external_media_root is not None else ()
+        ),
     )
+
+
+def audit_external_media(
+    root: Path,
+    attachment_references: Iterable[str | os.PathLike[str]],
+    album_assets: Iterable[tuple[object, str]],
+) -> tuple[Path, ...]:
+    """List unreferenced files in managed prefixes; never authorize their removal.
+
+    Unknown attachment MIME and incomplete upload state cannot be inferred from
+    a filename, so this inventory is deliberately excluded from apply.
+    """
+    root = Path(root)
+    if not root.is_absolute() or not root.is_dir() or _is_link(root):
+        raise ValueError("external media root is unavailable")
+    references = _normalize_doc_references(root, root / "_docs" / "attachments", attachment_references)
+    for library, digest in album_assets:
+        try:
+            library_id = UUID(str(library)).hex
+        except (ValueError, TypeError, AttributeError) as exc:
+            raise ValueError("invalid album library reference") from exc
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise ValueError("invalid album asset digest")
+        base = root / ".aoitalk" / "docs" / "albums" / library_id / digest
+        references.update(_resolved(base / variant) for variant in ("original", "thumb", "preview"))
+    found = []
+    for prefix in (root / "_docs" / "attachments", root / ".aoitalk" / "docs" / "albums"):
+        if _has_link_component(prefix, root):
+            raise ValueError("external media namespace contains a link")
+        if not prefix.exists():
+            continue
+        if not prefix.is_dir():
+            raise ValueError("external media namespace is not a directory")
+        def raise_walk_error(error):
+            raise error
+        for current, directories, filenames in os.walk(prefix, followlinks=False, onerror=raise_walk_error):
+            current_path = Path(current)
+            directories[:] = [name for name in directories if not _is_link(current_path / name)]
+            for name in filenames:
+                path = current_path / name
+                if not _is_link(path) and path.is_file() and _resolved(path) not in references:
+                    found.append(path)
+    return tuple(sorted(found, key=lambda path: str(path).casefold()))
 
 
 def apply_workspace_gc(report: WorkspaceGcReport) -> dict[str, int | str]:
@@ -178,7 +234,7 @@ def apply_workspace_gc(report: WorkspaceGcReport) -> dict[str, int | str]:
         }
 
     batch_id = str(uuid4())
-    recycle_parent = root / _RECYCLE_BIN
+    recycle_parent = private_directory(root, "recycle_bin", create=True)
     batches_root = recycle_parent / _GC_BATCHES
     for directory in (recycle_parent, batches_root):
         if _is_link(directory):
@@ -259,9 +315,9 @@ def restore_workspace_gc(
         raise ValueError("batch_id must be a canonical UUID")
 
     root = Path(workspace_root).expanduser().resolve()
-    recycle_parent = root / _RECYCLE_BIN
-    batches_root = recycle_parent / _GC_BATCHES
-    batch_root = batches_root / str(parsed_batch_id)
+    batch_root = private_directory(root, "recycle_bin") / _GC_BATCHES / str(parsed_batch_id)
+    if not batch_root.exists() and not _has_link_component(batch_root, root):
+        batch_root = root / _RECYCLE_BIN / _GC_BATCHES / str(parsed_batch_id)
     if _has_link_component(batch_root, root):
         raise ValueError("recycle batch path contains a link")
     manifest_path = batch_root / "manifest.json"

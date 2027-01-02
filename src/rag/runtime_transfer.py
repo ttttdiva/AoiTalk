@@ -26,6 +26,7 @@ import portalocker
 from qdrant_client import models
 from qdrant_client.local.persistence import CollectionPersistence
 
+from src.runtime_paths import HOME_ROOT
 from .embedding_identity import (
     DIMENSION, EMBEDDING_FINGERPRINT, EMBEDDING_IDENTITY, MODEL_ID,
     embedding_collection_name,
@@ -557,10 +558,7 @@ def transfer(source, client, *, target_endpoint, receipt_path, canonical_proof,
     _require(options.get("url") and endpoint_identity(options["url"]) == endpoint,
              "Client target differs from the explicit server endpoint")
     receipt_path = Path(receipt_path).absolute()
-    from src.runtime_release_contract import persistent_path
-
-    source_root = Path(__file__).resolve().parents[2]
-    locks = persistent_path("data/search/transfer-locks", source_root)
+    locks = HOME_ROOT / "data/search/transfer-locks"
     receipt_outputs = [receipt_path] + [Path(str(receipt_path) + suffix)
                                         for suffix in (".lock", "-journal", "-wal", "-shm")]
     validate_output_paths(source, receipt_outputs + [locks, locks / (digest(endpoint) + ".lock")], evidence_paths)

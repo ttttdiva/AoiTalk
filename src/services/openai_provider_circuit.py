@@ -22,10 +22,14 @@ MIN_PROBE_INTERVAL_MINUTES = 5
 PROBE_TIMEOUT = timedelta(minutes=10)
 OPENAI_QUOTA_429_CODES = frozenset(
     {
+        "api_key_spend_limit_exceeded",
         "billing_hard_limit_reached",
+        "billing_not_active",
+        "credit_balance_exhausted",
         "insufficient_quota",
         "organization_quota_exceeded",
         "organization_spend_limit_exceeded",
+        "organization_usage_limit_exceeded",
         "project_spend_limit_exceeded",
         "quota_exceeded",
         "spend_limit_exceeded",
@@ -339,8 +343,11 @@ def trip_openai_provider_circuit(
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Persist and publish one bounded quota/billing circuit trip."""
+    # Response-body quota errors follow a successful HTTP handshake but carry
+    # the same bounded machine codes as quota 429s.
+    status = evidence.get("http_status")
     safe = quota_429_evidence_from_fields(
-        status_code=evidence.get("http_status"),
+        status_code=429 if status == 200 else status,
         code=evidence.get("code"),
         error_type=evidence.get("type"),
     )

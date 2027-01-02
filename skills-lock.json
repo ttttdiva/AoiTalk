@@ -1,0 +1,117 @@
+{
+  "version": 2,
+  "skills": {
+    "impeccable": {
+      "source": "pbakaus/impeccable",
+      "commit": "2fc5e1459efbbf06d92c7306517c286bf12490cf",
+      "sourceType": "github",
+      "skillPath": ".agents/skills/impeccable/SKILL.md",
+      "installMode": "copy",
+      "computedHash": "319dda14559cfa5f50eada2fe9200a78245bca07b85ff5f7dd2577bea93a8f2d",
+      "hashAlgorithm": "sha256-path-length-content-v1",
+      "vendorPath": "tools/vendor/ui-skills/impeccable",
+      "adapterPaths": [
+        ".agents/skills/impeccable/SKILL.md",
+        ".claude/skills/impeccable/SKILL.md"
+      ]
+    },
+    "frontend-design": {
+      "source": "anthropics/skills",
+      "commit": "e4bb5d960d87126ff3b3a8af1a104b7db67560ba",
+      "sourceType": "github",
+      "skillPath": "skills/frontend-design/SKILL.md",
+      "computedHash": "83485963700bcf11d5bf78118facb301676b69d918fee2e45a95e7f1a2840f6c",
+      "installMode": "copy",
+      "hashAlgorithm": "sha256-path-length-content-v1",
+      "vendorPath": "tools/vendor/ui-skills/frontend-design",
+      "adapterPaths": [
+        ".agents/skills/frontend-design/SKILL.md",
+        ".claude/skills/frontend-design/SKILL.md"
+      ]
+    },
+    "emil-design-eng": {
+      "source": "emilkowalski/skills",
+      "commit": "64eb3deb9a5fbfa041faf783e0bc3fd635872e9c",
+      "sourceType": "github",
+      "skillPath": "skills/emil-design-eng/SKILL.md",
+      "installMode": "copy",
+      "computedHash": "42ce157c5e15a8bdfbaa8baecc91c838f2a719162d695704c5143135cf1c56fd",
+      "hashAlgorithm": "sha256-path-length-content-v1",
+      "vendorPath": "tools/vendor/ui-skills/emil-design-eng",
+      "adapterPaths": [
+        ".agents/skills/emil-design-eng/SKILL.md",
+        ".claude/skills/emil-design-eng/SKILL.md"
+      ]
+    },
+    "shadcn": {
+      "source": "shadcn-ui/ui",
+      "commit": "0e5b2e621a9ee4cf6a604bbe6c5c0d5b70561eb4",
+      "sourceType": "github",
+      "skillPath": "skills/shadcn/SKILL.md",
+      "installMode": "copy",
+      "computedHash": "876e8165c93122103a10e7698a6eef639110786311d280772c88cc0089eab8c1",
+      "hashAlgorithm": "sha256-path-length-content-v1",
+      "vendorPath": "tools/vendor/ui-skills/shadcn",
+      "adapterPaths": [
+        ".agents/skills/shadcn/SKILL.md",
+        ".claude/skills/shadcn/SKILL.md"
+      ]
+    },
+    "web-design-guidelines": {
+      "source": "vercel-labs/web-interface-guidelines",
+      "commit": "434b7f91364665f2f733b310ec54809bf8f37937",
+      "sourceType": "github",
+      "skillPath": "command.md",
+      "installMode": "local-adapter",
+      "computedHash": "e2033f636b8499343b811f32da86d37595f6b4159cfeca0ecc0557721d3881b6",
+      "hashAlgorithm": "sha256-path-length-content-v1",
+      "vendorPath": "tools/vendor/ui-skills/web-design-guidelines",
+      "adapterPaths": [
+        ".agents/skills/web-design-guidelines/SKILL.md",
+        ".claude/skills/web-design-guidelines/SKILL.md"
+      ]
+    },
+    "animate-expo": {
+      "source": "emilkowalski/skills",
+      "commit": "64eb3deb9a5fbfa041faf783e0bc3fd635872e9c",
+      "sourceType": "github",
+      "skillPath": "skills/animate-expo/SKILL.md",
+      "installMode": "copy",
+      "computedHash": "914cd8c12ce60d481ab16508ba78a188aa6d2d1de852191c7434f94be347fc70",
+      "hashAlgorithm": "sha256-path-length-content-v1",
+      "vendorPath": "tools/vendor/ui-skills/animate-expo",
+      "adapterPaths": [
+        ".agents/skills/animate-expo/SKILL.md",
+        ".claude/skills/animate-expo/SKILL.md"
+      ]
+    },
+    "animation-performance": {
+      "source": "emilkowalski/skills",
+      "commit": "64eb3deb9a5fbfa041faf783e0bc3fd635872e9c",
+      "sourceType": "github",
+      "skillPath": "skills/animation-performance/SKILL.md",
+      "installMode": "copy",
+      "computedHash": "51ca66409eff2024488c404a98d4f2e5921c397ce562d4860e2ac14acaee727c",
+      "hashAlgorithm": "sha256-path-length-content-v1",
+      "vendorPath": "tools/vendor/ui-skills/animation-performance",
+      "adapterPaths": [
+        ".agents/skills/animation-performance/SKILL.md",
+        ".claude/skills/animation-performance/SKILL.md"
+      ]
+    },
+    "web-artifacts-builder": {
+      "source": "anthropics/skills",
+      "commit": "e4bb5d960d87126ff3b3a8af1a104b7db67560ba",
+      "sourceType": "github",
+      "skillPath": "skills/web-artifacts-builder/SKILL.md",
+      "computedHash": "7a081b86fd5068d3ca2c4d9c059956634feff65ccbf1c39c3d34a6e5d0971139",
+      "installMode": "copy",
+      "hashAlgorithm": "sha256-path-length-content-v1",
+      "vendorPath": "tools/vendor/ui-skills/web-artifacts-builder",
+      "adapterPaths": [
+        ".agents/skills/web-artifacts-builder/SKILL.md",
+        ".claude/skills/web-artifacts-builder/SKILL.md"
+      ]
+    }
+  }
+}

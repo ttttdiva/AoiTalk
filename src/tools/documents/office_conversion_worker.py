@@ -13,7 +13,7 @@ def _failure() -> dict[str, Any]:
     return {"success": False, "error": "ファイル変換に失敗しました"}
 
 
-def _read_request() -> tuple[bytes, str]:
+def _read_request() -> tuple[bytes, str, bool]:
     header_line = sys.stdin.buffer.readline(64 * 1024)
     if not header_line or not header_line.endswith(b"\n"):
         raise ValueError("invalid conversion request")
@@ -29,7 +29,7 @@ def _read_request() -> tuple[bytes, str]:
     content = sys.stdin.buffer.read(size)
     if len(content) != size:
         raise ValueError("truncated conversion request")
-    return content, filename
+    return content, filename, header.get("offline") is True
 
 
 @contextlib.contextmanager
@@ -78,7 +78,7 @@ def _write_result(result: object) -> None:
 
 def main() -> int:
     try:
-        content, filename = _read_request()
+        content, filename, offline = _read_request()
         # Third-party Office readers occasionally write diagnostics to either
         # stream.  Suppress those streams while importing and parsing so the
         # stdout IPC channel remains one bounded JSON document.
@@ -88,7 +88,7 @@ def main() -> int:
             except ImportError:
                 from office_reader import _convert_office_in_process
 
-            result = _convert_office_in_process(content, filename)
+            result = _convert_office_in_process(content, filename, offline=offline)
     except ImportError:
         result = {"success": False, "error": "markitdown がインストールされていません"}
     except BaseException:

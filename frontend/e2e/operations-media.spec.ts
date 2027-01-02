@@ -106,7 +106,7 @@ test.describe("Operations Media Persona", () => {
     await expect(
       operationsNavigation.getByRole(
         "link",
-        { name: /Connections/u },
+        { name: /外部連携/u },
       ),
     ).toHaveAttribute(
       "href",
@@ -116,7 +116,7 @@ test.describe("Operations Media Persona", () => {
     await expect(
       operationsNavigation.getByRole(
         "link",
-        { name: /Opportunities/u },
+        { name: /外部案件/u },
       ),
     ).toHaveAttribute(
       "href",

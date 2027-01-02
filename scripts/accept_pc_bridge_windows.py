@@ -2,7 +2,7 @@
 
 This is a source-API acceptance runner, not an exe/GUI/WSS end-to-end test.
 No browser launcher, direct CDP, downloads, settings writes, or action retries.
-See docs/pc_bridge_windows_acceptance.md before using --live on Windows.
+See engineering/pc_bridge_windows_acceptance.md before using --live on Windows.
 """
 from __future__ import annotations
 

@@ -13,6 +13,7 @@ from uuid import UUID, uuid4
 from sqlalchemy import select, delete, update, and_, or_, func
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
+from sqlalchemy.orm.attributes import flag_modified
 
 from .models import (
     Project, ProjectMember, ProjectJoinRequest, User, Space, Tag, TaskTag,
@@ -63,6 +64,26 @@ def user_inbox_space_slug(user_id: UUID) -> str:
 def legacy_user_default_space_slug(user_id: UUID) -> str:
     """過去の FastAPI 実装が作成していた legacy Default スペース slug."""
     return f"default-{user_id}"
+
+
+def _inbox_metadata(stored: dict[str, Any] | None) -> dict[str, Any]:
+    """Apply the same defaults when checking readiness and repairing a legacy row."""
+    metadata = dict(stored or {})
+    aliases = metadata.get("aliases")
+    if not isinstance(aliases, list):
+        aliases = []
+    metadata["aliases"] = sorted({*aliases, "inbox"})
+    metadata.setdefault("color", INBOX_COLOR)
+    metadata["isInboxDefault"] = True
+    return metadata
+
+
+def _owner_grants_ready(permissions: Any) -> bool:
+    # JSON numbers compare equal to booleans in Python. Only explicit
+    # booleans constitute grants in the shared membership policy.
+    return isinstance(permissions, dict) and (
+        normalize_project_member_permissions(permissions) == OWNER_MEMBER_PERMISSIONS
+    )
 
 
 def is_foreign_default_inbox_project(project: Project, user_id: UUID) -> bool:
@@ -167,6 +188,66 @@ class ProjectRepository:
         await session.delete(legacy_space)
 
     @staticmethod
+    async def _inbox_ready(session: AsyncSession, user_id: UUID) -> bool:
+        """One indexed probe, independent of the number of projects and spaces."""
+        first_space = (
+            select(Space.id)
+            .where(Space.owner_id == user_id, Space.slug == user_inbox_space_slug(user_id))
+            .order_by(Space.created_at, Space.id)
+            .limit(1)
+            .scalar_subquery()
+        )
+        legacy = (
+            select(Space.id)
+            .where(Space.owner_id == user_id, Space.slug == legacy_user_default_space_slug(user_id))
+            .exists()
+        )
+        result = await session.execute(
+            select(Project.project_metadata, ProjectMember.permissions)
+            .join(ProjectMember, ProjectMember.project_id == Project.id)
+            .where(
+                Project.slug == user_inbox_project_slug(user_id),
+                Project.owner_id == user_id,
+                Project.deleted_at.is_(None),
+                Project.name == INBOX_NAME,
+                Project.description != "",
+                Project.space_id == first_space,
+                ProjectMember.user_id == user_id,
+                ProjectMember.role == "owner",
+                ~legacy,
+            )
+        )
+        row = result.one_or_none()
+        if row is None:
+            return False
+        metadata, permissions = row
+        return (
+            isinstance(metadata, dict)
+            and metadata.get("isInboxDefault") is True
+            and metadata == _inbox_metadata(metadata)
+            and _owner_grants_ready(permissions)
+        )
+
+    @staticmethod
+    async def prepare_inbox_for_listing(session: AsyncSession, user_id: UUID) -> None:
+        """Bootstrap only on first use or drift, before the listing query.
+
+        Call only with a new request session. Account creation initializes
+        Personal Docs but does not guarantee an Inbox for existing sessions.
+        The two first reads can race. Serialize only the missing/repair path
+        and recheck after the other transaction commits.
+        """
+        if await ProjectRepository._inbox_ready(session, user_id):
+            return
+        owner = await session.execute(select(User.id).where(User.id == user_id).with_for_update())
+        owner.scalar_one()
+        if await ProjectRepository._inbox_ready(session, user_id):
+            await session.rollback()  # release the row lock before listing
+            return
+        await ProjectRepository.ensure_user_inbox_setup(session, user_id)
+        await session.commit()
+
+    @staticmethod
     async def ensure_user_inbox_setup(
         session: AsyncSession, user_id: UUID
     ) -> tuple[Space, Project]:
@@ -225,6 +306,7 @@ class ProjectRepository:
             # harmless slug collision into an ownership takeover.
             raise RuntimeError("Reserved Inbox project slug is owned by another user")
 
+        restored_deleted_at: datetime | None = None
         if inbox_project is None:
             inbox_project = Project(
                 name=INBOX_NAME,
@@ -232,11 +314,7 @@ class ProjectRepository:
                 description=INBOX_DESCRIPTION,
                 owner_id=user_id,
                 space_id=inbox_space.id,
-                project_metadata={
-                    "aliases": ["inbox"],
-                    "color": INBOX_COLOR,
-                    "isInboxDefault": True,
-                },
+                project_metadata=_inbox_metadata(None),
             )
             session.add(inbox_project)
             await session.flush()
@@ -245,15 +323,13 @@ class ProjectRepository:
             inbox_project.description = inbox_project.description or INBOX_DESCRIPTION
             inbox_project.owner_id = user_id
             inbox_project.space_id = inbox_space.id
+            restored_deleted_at = inbox_project.deleted_at
             inbox_project.deleted_at = None
-            metadata = dict(inbox_project.project_metadata or {})
-            aliases = metadata.get("aliases")
-            if not isinstance(aliases, list):
-                aliases = []
-            metadata["aliases"] = sorted({*aliases, "inbox"})
-            metadata.setdefault("color", INBOX_COLOR)
-            metadata["isInboxDefault"] = True
-            inbox_project.project_metadata = metadata
+            stored = inbox_project.project_metadata
+            metadata = _inbox_metadata(stored)
+            if metadata != stored or stored.get("isInboxDefault") is not True:
+                inbox_project.project_metadata = metadata
+                flag_modified(inbox_project, "project_metadata")
 
         member_result = await session.execute(
             select(ProjectMember).where(
@@ -276,7 +352,18 @@ class ProjectRepository:
             # FastAPI/Next 実装が作った admin・権限なし membership も、
             # ログイン時の冪等なセットアップで安全な所有者権限へ修復する。
             owner_member.role = "owner"
-            owner_member.permissions = dict(OWNER_MEMBER_PERMISSIONS)
+            if not _owner_grants_ready(owner_member.permissions):
+                owner_member.permissions = dict(OWNER_MEMBER_PERMISSIONS)
+                flag_modified(owner_member, "permissions")
+
+        if restored_deleted_at is not None:
+            # 削除時と同じ時刻にアーカイブされたノードだけを戻す。
+            from ..services.docs_graph_service import DocsGraphService
+
+            await DocsGraphService(session).restore_project_nodes(
+                project_id=inbox_project.id,
+                archived_at=restored_deleted_at,
+            )
 
         await session.flush()
         return inbox_space, inbox_project
@@ -287,8 +374,7 @@ class ProjectRepository:
     ) -> Optional[UUID]:
         """ユーザー専用 Inbox プロジェクトの ID を返す（無ければ None）。
 
-        Inbox プロジェクトの作成はフロントエンド(/api/spaces GET)が担当する。
-        バックエンドは初回ログイン後に存在する前提で参照のみ行う。
+        一覧の初回セットアップやTask作成と異なり、この問い合わせでは作成・修復しない。
         """
         slug = user_inbox_project_slug(user_id)
         result = await session.execute(
@@ -828,7 +914,9 @@ class ProjectRepository:
         task_ids = [row[0] for row in task_ids_result.all()]
         if task_ids:
             await session.execute(delete(TaskRecurrenceRule).where(TaskRecurrenceRule.task_id.in_(task_ids)))
-            await session.execute(delete(TaskDependency).where(TaskDependency.task_id.in_(task_ids)))
+            await session.execute(delete(TaskDependency).where(or_(
+                TaskDependency.task_id.in_(task_ids), TaskDependency.depends_on_task_id.in_(task_ids),
+            )))
             await session.execute(delete(TaskActivity).where(TaskActivity.task_id.in_(task_ids)))
             await session.execute(delete(TaskComment).where(TaskComment.task_id.in_(task_ids)))
             await session.execute(delete(TaskAssignee).where(TaskAssignee.task_id.in_(task_ids)))
@@ -890,6 +978,16 @@ class ProjectRepository:
             update(ConversationSession)
             .where(ConversationSession.project_id == project_id)
             .values(project_id=None)
+        )
+
+        # Docs のノードも同じトランザクションでアーカイブする。archived_at を
+        # project.deleted_at と同じ値にして、復元（ensure_user_inbox_setup）で
+        # この削除がアーカイブしたノードだけを戻せるようにする。
+        from ..services.docs_graph_service import DocsGraphService
+
+        await DocsGraphService(session).archive_project_nodes(
+            project_id=project_id,
+            archived_at=now,
         )
 
         project.deleted_at = now

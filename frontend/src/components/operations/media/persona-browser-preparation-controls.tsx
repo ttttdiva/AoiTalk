@@ -17,11 +17,12 @@ import { readSubmissionMarker, writeSubmissionMarker, submissionStorageKey, with
 import { mediaAssetsApi, assetInScope, assetPin, publicationAssetRefs } from "@/lib/media-assets-api";
 import { SavedVariantPreview } from "./content-variant-panel";
 import { PersonaAssetPreview } from "./persona-asset-preview";
+import { describeSettingsSaveError } from "@/components/settings/settings-connection";
 
 type Marker = PublicationSubmissionMarker & { deviceId?: string; tabId?: number; preparationId?: string };
 const options = { shouldRetryOnError: false, revalidateOnFocus: false };
 const fail = (error: unknown) => {
-  const message = error instanceof Error ? error.message : "Bridge準備の保存状態を照合できません。";
+  const message = describeSettingsSaveError(error, "Bridge準備の保存状態を照合できません。");
   const code = ["browser_preparation_new_document_required", "browser_preparation_legacy_revision_unverified"].find(code => message.includes(code));
   return code ? browserPreparationReadinessMessage([code]) : message;
 };

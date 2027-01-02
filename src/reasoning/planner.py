@@ -5,11 +5,13 @@ import logging
 import re
 from typing import List, Dict, Any, Optional, Set, Tuple
 from collections import defaultdict
+from ..llm.text_records import bounded_lines, log_dropped, read_records, split_columns
 from .models import TaskStep, ExecutionPlan
 from .prompts import TASK_DECOMPOSITION_PROMPT
 
 logger = logging.getLogger(__name__)
 
+# edition:personal begin media
 _SPOTIFY_TOOL_NAMES = frozenset(
     {
         "setup_spotify_auth",
@@ -39,8 +41,10 @@ _SPOTIFY_TOOL_NAMES = frozenset(
         "play_playlist",
     }
 )
+# edition:personal end media
 
 
+# edition:personal begin media
 def _spotify_enabled(config: Any) -> bool:
     if not config:
         return False
@@ -56,6 +60,7 @@ def _spotify_enabled(config: Any) -> bool:
         value = getter("integrations.spotify.enabled", None)
         return bool(value) if value is not None else False
     return False
+# edition:personal end media
 
 
 class ReasoningPlanner:
@@ -75,7 +80,13 @@ class ReasoningPlanner:
         self.step_patterns = {
             'search': {
                 'keywords': ['検索', '調べ', '探す', '確認', '取得'],
-                'tools': ['web_search', 'grok_x_search', 'search_past_chats']
+                'tools': [
+                    'web_search',
+                    # edition:personal begin sns
+                    'x_search',
+                    # edition:personal end sns
+                    'search_past_chats',
+                ]
             },
             'create': {
                 'keywords': ['作成', '登録', '追加', '生成', '保存'],
@@ -228,17 +239,15 @@ class ReasoningPlanner:
             available_tools_with_descriptions=tools_with_desc
         )
         
-        try:
-            response = self.llm_client.generate(prompt)
-            result = json.loads(response)
-            selected_tools = result.get('selected_tools', [])
-            
-            # 利用可能なツールのみを返す
-            return [tool for tool in selected_tools if tool in available_tools]
-        except Exception as e:
-            logger.error(f"Failed to parse LLM tool selection: {e}")
-            raise
-    
+        response = self.llm_client.generate(prompt)
+        rows = read_records(response, ("Tool",), job="reasoning.tools")
+        names = [name.strip().strip("`") for _, value in rows for name in re.split("[,，、]", value)]
+        selected = list(dict.fromkeys(name for name in names if name in available_tools))
+        log_dropped("reasoning.tools", len(names) - len(selected))
+        if not selected:
+            raise ValueError("No available tool selected")
+        return selected
+
     def _get_tools_with_descriptions(self, available_tools: List[str]) -> str:
         """ツールの説明を含む文字列を生成"""
         # 実際の実装では各ツールの説明を動的に取得
@@ -246,20 +255,26 @@ class ReasoningPlanner:
             'search_past_chats': '過去の会話履歴や記憶を検索',
             'WebSearch': 'インターネットから最新情報を検索',
             'web_search': 'General web search for fresh information',
-            'grok_x_search': 'Fresh X/Twitter search via Grok',
+            # edition:personal begin sns
+            'x_search': 'X/Twitter search via the selected provider',
+            # edition:personal end sns
             'list_project_information': 'Read project/case information Docs, Q&A, and tables',
             'create_task': 'Create a project task',
             'patch_project_information_doc': 'Create or update the canonical project information Docs page',
             'organize_project_information_from_folder': 'Read project files and organize canonical project information Docs',
             'sync_wbs_tasks': 'Synchronize WBS tasks',
+            # edition:personal begin media
             'search_spotify_music': 'Spotify search (when the Spotify integration is enabled)',
+            # edition:personal end media
             'read_file': 'Read a file by workspace-relative or absolute path',
             'search_files': 'Search local files by name or content',
             'edit_file': 'Edit a local file by string replacement',
             'get_current_time': 'Current local time lookup',
             'get_weather_info': 'Current weather lookup for a location',
             'calculate': 'Deterministic arithmetic and expression calculation',
+            # edition:personal begin media
             'media_assistant': 'Image generation and YouTube/NicoNico playback',
+            # edition:personal end media
             'invoke_skill': 'Invoke installed skills for domain-specific tasks',
             'execute_file_operation': 'ローカルファイルの編集・参照（OS操作ツール）',
             'get_weather': '天気予報と気象情報の取得',
@@ -267,8 +282,10 @@ class ReasoningPlanner:
         
         descriptions = []
         for tool in available_tools:
+            # edition:personal begin media
             if tool in _SPOTIFY_TOOL_NAMES and not _spotify_enabled(self.config):
                 continue
+            # edition:personal end media
             desc = tool_descriptions.get(tool, f'{tool}: 詳細な説明は利用不可')
             descriptions.append(f"- {tool}: {desc}")
         
@@ -283,8 +300,10 @@ class ReasoningPlanner:
         
         # 推奨ツールから利用可能なものを選択
         for tool in available_tools:
+            # edition:personal begin media
             if tool in _SPOTIFY_TOOL_NAMES and not _spotify_enabled(self.config):
                 continue
+            # edition:personal end media
             for rec_tool in recommended:
                 if rec_tool.lower() in tool.lower() or tool.lower() in rec_tool.lower():
                     if tool not in required_tools:
@@ -350,31 +369,42 @@ class ReasoningPlanner:
             return []
         
         try:
-            # プロンプトの構築
+            tools = context.get("available_tools", [])
+            history = context.get("conversation_history") or []
+            recent = bounded_lines(
+                (json.dumps(item, ensure_ascii=False, default=str) for item in reversed(history)),
+                6000,
+            )
             prompt = TASK_DECOMPOSITION_PROMPT.format(
                 user_input=user_input,
-                available_tools=', '.join(context.get('available_tools', [])),
-                context=json.dumps(context, ensure_ascii=False, indent=2)
+                available_tools=", ".join(tools),
+                context=bounded_lines((
+                    f"Recent messages (newest first):\n{recent}",
+                    str(context.get("project_context") or ""),
+                    str(context.get("runtime_context") or ""),
+                ), 12000),
             )
-            
-            # LLMに分解を依頼
             response = self.llm_client.generate(prompt)
-            
-            # JSON形式の応答をパース
-            result = json.loads(response)
-            
-            # TaskStepオブジェクトに変換
             steps = []
-            for step_data in result.get('steps', []):
-                step = TaskStep(
-                    id=step_data['id'],
-                    description=step_data['description'],
-                    tool_requirements=step_data.get('tool_requirements', []),
-                    dependencies=step_data.get('dependencies', []),
-                    expected_output_type=step_data.get('expected_output', 'text')
-                )
-                steps.append(step)
-            
+            seen = set()
+            dropped = 0
+            rows = read_records(response, ("Step",), job="reasoning.plan")
+            for _, value in rows:
+                ident, description, required, dependencies, output = split_columns(value, 5)
+                if not ident or not description or ident in seen:
+                    continue
+                names = [name.strip() for name in re.split("[,，、]", required) if name.strip()]
+                deps = [dep.strip() for dep in re.split("[,，、]", dependencies) if dep.strip()]
+                dropped += sum(name not in tools for name in names) + sum(dep not in seen for dep in deps)
+                steps.append(TaskStep(
+                    id=ident,
+                    description=description,
+                    tool_requirements=[name for name in names if name in tools],
+                    dependencies=[dep for dep in deps if dep in seen],
+                    expected_output_type=output or "text",
+                ))
+                seen.add(ident)
+            log_dropped("reasoning.plan", dropped + len(rows) - len(steps))
             return steps
         except Exception as e:
             logger.error(f"Failed to parse LLM decomposition: {e}")

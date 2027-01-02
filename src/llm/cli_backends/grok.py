@@ -10,7 +10,12 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
+import threading
+import time
 import uuid
+from contextlib import nullcontext
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, List, Optional
 
@@ -21,6 +26,11 @@ from .base import (
     CLISessionCapabilities,
 )
 from ..turn_stream_events import emit_assistant_text
+
+_active_disable_native_tools: ContextVar[bool] = ContextVar(
+    "grok_disable_native_tools",
+    default=False,
+)
 
 _AUTH_MARKERS = (
     "not logged in",
@@ -33,6 +43,8 @@ _AUTH_MARKERS = (
 )
 _LIMIT_MARKERS = (
     "usage limit",
+    "balance exhausted",
+    "payment required",
     "rate limit",
     "quota",
     "too many requests",
@@ -69,6 +81,27 @@ _COMPLETION_TYPES = {
     "end",
 }
 _CANCEL_TYPES = {"cancelled", "canceled", "turn_cancelled", "turn_canceled"}
+_TOOL_START_TYPES = {"tool", "tool_start", "tool_started", "tool_use", "tool_call",
+                     "command", "command_execution", "shell"}
+_TOOL_RESULT_TYPES = {"tool_end", "tool_completed", "tool_result", "tool_failed", "tool_error", "tool_denied",
+                      "command_completed", "command_execution_completed"}
+
+
+# Process-local diagnostic only: no prompt/error text is retained and it is
+# cleared when the server restarts. A successful reply does not erase it.
+_usage_limit_lock = threading.Lock()
+_last_usage_limit_at: float | None = None
+
+
+def _record_usage_limit() -> None:
+    global _last_usage_limit_at
+    with _usage_limit_lock:
+        _last_usage_limit_at = time.time()
+
+
+def last_usage_limit_at() -> float | None:
+    with _usage_limit_lock:
+        return _last_usage_limit_at
 
 
 def _text_value(value: Any) -> str:
@@ -96,14 +129,75 @@ def _event_payload(event: dict[str, Any]) -> dict[str, Any]:
     return event
 
 
+class _ToolCalls:
+    """Correlate Grok tool calls and terminal updates within one CLI stream."""
+
+    def __init__(self) -> None:
+        self.calls: dict[str, dict[str, Any]] = {}
+        self.finished: set[str] = set()
+
+    def project(self, kind: str, payload: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
+        if kind not in {"tool_call", "tool_call_update"}:
+            return kind, payload
+        ident = str(payload.get("toolCallId") or payload.get("tool_call_id") or
+                    payload.get("call_id") or payload.get("id") or "").strip()
+        if not ident:
+            return (kind, payload) if kind == "tool_call" else None
+        if ident in self.finished:
+            return None
+        prior = self.calls.get(ident)
+        if kind == "tool_call":
+            if prior is not None:
+                return None
+            call = {**payload, "toolCallId": ident}
+            self.calls[ident] = call
+            return kind, call
+        status = str(payload.get("status") or "").lower()
+        if status not in {"completed", "failed", "error", "denied", "rejected", "cancelled", "canceled"}:
+            # Partial output is not a receipt. Only retain descriptive fields.
+            if prior is not None:
+                for key in ("name", "toolName", "rawInput", "kind"):
+                    if payload.get(key) is not None:
+                        prior[key] = payload[key]
+            return None
+        self.finished.add(ident)
+        call = {**self.calls.pop(ident, {}), **payload, "toolCallId": ident}
+        raw = payload.get("rawOutput")
+        result = raw if isinstance(raw, dict) else {}
+        call["output"] = _text_value(payload.get("content")) or _text_value(raw) or _text_value(result.get("stdout"))
+        code = result.get("exitCode", result.get("exit_code", payload.get("exitCode", payload.get("exit_code"))))
+        if type(code) is int:
+            call["exit_code"] = code
+        error = payload.get("error") or result.get("error")
+        if (status != "completed" or error or result.get("isError") is True or result.get("success") is False
+                or (type(code) is int and code != 0)):
+            call["error"] = error or ("tool_failed" if status == "completed" else status)
+        return "tool_end", call
+
+
 class GrokCLIBackend(CLIBackendBase):
     """Grok Build CLI backend for AoiTalk's normal CLI client."""
 
     scoped_execution_delegate = True
     provider_state_env_name = "GROK_HOME"
     provider_state_root_supported = True
+    supports_isolated_chat_lane = True
+    # Grok Build's headless mode treats only the ``-p`` text as the request;
+    # stdin sent beside it is auxiliary and ranks below the CLI's own agent
+    # prompt.  A caller's output contract kept in ``system_context`` (the
+    # AoiDots desk's JSON actions, for one) was therefore never honoured and
+    # the model fell back to its native coding behaviour.  Job runs already
+    # send one complete prompt on stdin with no ``-p``; do the same here.
+    single_stdin_prompt = True
 
     _native_sessions_available: Optional[bool] = None
+
+    @staticmethod
+    def _active_run_scope() -> Any | None:
+        # The isolated chat lane must never mount the caller's scope.
+        if _active_disable_native_tools.get():
+            return None
+        return CLIBackendBase._active_run_scope()
 
     def __init__(self, model: Optional[str] = None):
         self._model = model
@@ -111,12 +205,14 @@ class GrokCLIBackend(CLIBackendBase):
         self._text_delta_buffer: list[str] = []
         self._stream_round = 0
         self._stream_terminal_seen = False
+        self._tool_calls = _ToolCalls()
         super().__init__()
 
     def _reset_stream_state(self) -> None:
         self._text_delta_buffer = []
         self._stream_round = 0
         self._stream_terminal_seen = False
+        self._tool_calls = _ToolCalls()
 
     def get_session_capabilities(self) -> CLISessionCapabilities:
         if self.__class__._native_sessions_available is None:
@@ -160,8 +256,6 @@ class GrokCLIBackend(CLIBackendBase):
 
     def validate_invocation_options(self, options: CLIInvocationOptions) -> None:
         super().validate_invocation_options(options)
-        if options.effective_effort:
-            raise ValueError("Grok Build CLI does not support per-invocation effort")
         if options.sandbox is not None:
             raise ValueError("Grok Build CLI does not expose a per-invocation sandbox flag")
         if options.effective_approval_policy not in {
@@ -172,9 +266,51 @@ class GrokCLIBackend(CLIBackendBase):
                 f"Grok Build CLI does not support approval policy: {options.effective_approval_policy}"
             )
 
-    def execute_prompt(self, *args: Any, **kwargs: Any):
+    def execute_prompt(
+        self,
+        prompt: str,
+        cwd: Optional[Path] = None,
+        timeout: Optional[int] = None,
+        extra_args: Optional[List[str]] = None,
+        system_context: Optional[str] = None,
+        event_callback: Optional[CLIEventCallback] = None,
+        *,
+        native_session_id: Optional[str] = None,
+        native_session_action: str = "stateless",
+        ephemeral: Optional[bool] = None,
+        disable_native_tools: bool = False,
+        invocation_options: Optional[CLIInvocationOptions] = None,
+    ):
         self._reset_stream_state()
-        return super().execute_prompt(*args, **kwargs)
+        disable_native_tools_token = None
+        if disable_native_tools:
+            if invocation_options is not None or native_session_action != "stateless":
+                raise ValueError("isolated Chat requires a stateless invocation")
+            disable_native_tools_token = _active_disable_native_tools.set(True)
+        try:
+            isolated = (
+                tempfile.TemporaryDirectory(prefix="aoitalk-chat-")
+                if disable_native_tools
+                else nullcontext(None)
+            )
+            with isolated as isolated_dir:
+                return super().execute_prompt(
+                    prompt,
+                    cwd=Path(isolated_dir) if isolated_dir else cwd,
+                    timeout=timeout,
+                    extra_args=[] if disable_native_tools else extra_args,
+                    system_context=system_context,
+                    event_callback=event_callback,
+                    native_session_id=None if disable_native_tools else native_session_id,
+                    native_session_action=(
+                        "stateless" if disable_native_tools else native_session_action
+                    ),
+                    ephemeral=True if disable_native_tools else ephemeral,
+                    invocation_options=invocation_options,
+                )
+        finally:
+            if disable_native_tools_token is not None:
+                _active_disable_native_tools.reset(disable_native_tools_token)
 
     def _flush_text_delta_buffer(self, event_callback: CLIEventCallback) -> None:
         """溜めた delta をまとまった途中経過テキストとして配信する。"""
@@ -198,15 +334,31 @@ class GrokCLIBackend(CLIBackendBase):
             return "never", "auto", sandbox
         return approval, permission, sandbox
 
-    def get_cli_command(self, prompt: str) -> List[str]:
+    def get_subprocess_env(self) -> dict[str, str]:
+        return {k: v for k, v in super().get_subprocess_env().items() if k.upper() != "XAI_API_KEY"}
+
+    def get_cli_command(self, prompt: str, *, disable_native_tools: bool = False) -> List[str]:
+        disable_native_tools = disable_native_tools or _active_disable_native_tools.get()
         bin_path = os.getenv("GROK_BIN", "grok")
-        cmd = [
-            bin_path,
-            "--always-approve",
+        cmd = [bin_path]
+        if disable_native_tools:
+            cmd.extend([
+                "--permission-mode",
+                "default",
+                "--tools",
+                "",
+                "--deny",
+                "*",
+                "--disable-web-search",
+                "--no-subagents",
+            ])
+        else:
+            cmd.append("--always-approve")
+        cmd.extend([
             "--no-auto-update",
             "--output-format",
             "streaming-json",
-        ]
+        ])
         action = str(getattr(self, "_active_native_session_action", "stateless"))
         session_id = str(getattr(self, "_active_native_session_id", "") or "").strip()
         if action == "resume" and session_id:
@@ -219,8 +371,12 @@ class GrokCLIBackend(CLIBackendBase):
             if options is not None
             else self._model or os.getenv("GROK_MODEL")
         )
+        if model and model not in {"grok-4.7", "grok-build"}:
+            raise RuntimeError("grok_model_not_included")
         if model:
             cmd.extend(["--model", model])
+        if options is not None and options.effective_effort:
+            cmd.extend(["--reasoning-effort", options.effective_effort])
         # --always-approve is backend-owned; never pass a conflicting
         # permission mode from an invocation or resumed session.
         if prompt:
@@ -229,6 +385,23 @@ class GrokCLIBackend(CLIBackendBase):
 
     def get_provider_name(self) -> str:
         return "Grok Build CLI"
+
+    def compose_single_stdin_prompt(self, system_context: str, prompt: str) -> str:
+        """Label both parts so the one stdin payload keeps their roles.
+
+        With no system channel the instructions arrive as the first part of
+        the user turn.  Naming the two parts keeps the user's text from being
+        read as the instructions' continuation, or the instructions as data.
+        """
+
+        if not str(prompt or "").strip():
+            return str(system_context)
+        return (
+            "【システム指示】以下はこの会話の最上位の指示です。出力形式と制約を含め、必ず従ってください。\n"
+            f"{system_context}\n\n"
+            "【ユーザー入力】以下がユーザーからの入力です。上のシステム指示に従って応答してください。\n"
+            f"{prompt}"
+        )
 
     def get_cwd_args(self, cwd: Optional[Path]) -> List[str]:
         if cwd is None:
@@ -295,6 +468,8 @@ class GrokCLIBackend(CLIBackendBase):
         event_type = self._event_type(event, payload)
         normalized = event_type.lower().replace("-", "_")
         failure_kind, _ = self._event_failure(event, payload, normalized)
+        if failure_kind == "usage_limit":
+            _record_usage_limit()
         if failure_kind == "stream_cancelled":
             self._text_delta_buffer = []
             event_callback(
@@ -305,8 +480,13 @@ class GrokCLIBackend(CLIBackendBase):
                 },
             )
             return
+        projected = self._tool_calls.project(normalized, payload)
+        if projected is None:
+            return
+        normalized, payload = projected
         operation_id = str(
-            payload.get("id")
+            payload.get("toolCallId")
+            or payload.get("id")
             or payload.get("call_id")
             or payload.get("tool_call_id")
             or event.get("id")
@@ -326,7 +506,7 @@ class GrokCLIBackend(CLIBackendBase):
             )
             return
 
-        if normalized in {"tool", "tool_start", "tool_started", "tool_use", "tool_call", "command", "command_execution", "shell"}:
+        if normalized in _TOOL_START_TYPES:
             # ツール呼び出し直前までのテキストは途中経過として確定する。
             self._flush_text_delta_buffer(event_callback)
             tool_name, args = self._tool_context(payload)
@@ -343,13 +523,13 @@ class GrokCLIBackend(CLIBackendBase):
             )
             return
 
-        if normalized in {"tool_end", "tool_completed", "tool_result", "command_completed", "command_execution_completed"}:
+        if normalized in _TOOL_RESULT_TYPES:
             self._flush_text_delta_buffer(event_callback)
             tool_name, args = self._tool_context(payload)
             tool_result = {
                 "tool": tool_name,
                 "arguments": args,
-                "output": self._event_text(event, payload),
+                "output": payload.get("output") if event_type == "tool_call_update" else self._event_text(event, payload),
             }
             error = payload.get("error")
             if error:
@@ -412,22 +592,38 @@ class GrokCLIBackend(CLIBackendBase):
                 {"status": "grok_text_delta", "message": text},
             )
 
+    def job_auth_failure(self, raw_output: str, stderr: str = "") -> bool:
+        """Recognize authentication failures without scanning assistant/tool text."""
+        auth_prefixes = ("not authenticated", "not logged in", "unauthenticated", "authentication required")
+        if any(line.strip().lower().startswith(auth_prefixes) for line in stderr.split("\n")):
+            return True
+        events = list(self._events(raw_output))
+        if events:
+            for event in events:
+                payload = _event_payload(event)
+                kind, _ = self._event_failure(event, payload, self._event_type(event, payload))
+                if kind == "authentication_error":
+                    return True
+            return False
+        text = raw_output.strip().lower()
+        return text.startswith(auth_prefixes)
+
     def parse_error_output(self, stdout: str, stderr: str, exit_code: int) -> Optional[str]:
-        messages: list[str] = []
-        for event in self._events(stdout):
+        events = list(self._events(stdout))
+        failures = []
+        for event in events:
             payload = _event_payload(event)
-            event_type = self._event_type(event, payload).lower()
-            if event_type in {"error", "failed", "failure", "turn_failed"}:
-                text = self._event_text(event, payload)
-                if text:
-                    messages.append(text.strip())
-        message = messages[-1] if messages else f"{stdout}\n{stderr}".strip()
+            kind, detail = self._event_failure(event, payload, self._event_type(event, payload))
+            if kind:
+                failures.append((kind, detail))
+        kind, message = failures[-1] if failures else (None, stderr.strip() if events else f"{stdout}\n{stderr}".strip())
         lower = message.lower()
-        if any(marker in lower for marker in _AUTH_MARKERS):
-            return "Grok Build CLI が未認証です。`grok login` を実行するか、XAI_API_KEYを設定してください。"
-        if any(marker in lower for marker in _LIMIT_MARKERS):
+        if kind == "authentication_error" or any(marker in lower for marker in _AUTH_MARKERS):
+            return "Grok Build CLI が未認証です。`grok login` を実行してください。"
+        if kind == "usage_limit" or any(marker in lower for marker in _LIMIT_MARKERS):
+            _record_usage_limit()
             return "Grok Build CLI の利用上限またはレート制限に達しました。時間を置くか別のモデルへ切り替えてください。"
-        if any(marker in lower for marker in _HTTP_ERROR_MARKERS):
+        if kind == "http_error" or any(marker in lower for marker in _HTTP_ERROR_MARKERS):
             return f"Grok Build CLI returned an HTTP error: {message[:2000]}"
         if message:
             return f"Grok Build CLI の実行に失敗しました: {message[:2000]}"
@@ -459,6 +655,18 @@ class GrokCLIBackend(CLIBackendBase):
                     return classified
                 return f"Grok Build CLI reported a failed result: {detail[:1000]}"
 
+        terminal_answer = self._terminal_assistant_output(events)
+        if not terminal_answer and stderr:
+            if self.job_auth_failure("", stderr):
+                self._set_cli_diagnostic(status="failed", state="failed", error_code="grok_authentication_error")
+                return "Grok Build CLI が未認証です。`grok login` を実行してください。"
+            lower = stderr.lower()
+            if any(marker in lower for marker in _LIMIT_MARKERS):
+                rate = "rate limit" in lower or "too many requests" in lower
+                self._set_cli_diagnostic(status="failed", state="failed",
+                                         error_code="grok_rate_limited" if rate else "grok_quota_exhausted")
+                _record_usage_limit()
+                return "Grok Build CLI の利用上限に達しました。"
         if not raw_output.strip():
             self._set_cli_diagnostic(
                 status="failed", state="failed", error_code="grok_empty_response"
@@ -483,7 +691,6 @@ class GrokCLIBackend(CLIBackendBase):
             )
             return "Grok Build CLI returned truncated or invalid streaming JSON."
 
-        terminal_answer = self._terminal_assistant_output(events)
         if not terminal_answer:
             self._set_cli_diagnostic(
                 status="failed", state="failed", error_code="grok_terminal_response_missing"
@@ -501,7 +708,8 @@ class GrokCLIBackend(CLIBackendBase):
 
     @classmethod
     def _events(cls, raw_output: str):
-        for line in raw_output.splitlines():
+        # JSONL uses LF. Unicode line separators can appear inside JSON strings.
+        for line in raw_output.split("\n"):
             event = cls._parse_event(line)
             if event is not None:
                 yield event
@@ -510,7 +718,7 @@ class GrokCLIBackend(CLIBackendBase):
     def _malformed_json_lines(cls, raw_output: str) -> list[str]:
         return [
             line
-            for line in raw_output.splitlines()
+            for line in raw_output.split("\n")
             if line.strip() and cls._parse_event(line) is None
         ]
 
@@ -591,6 +799,25 @@ class GrokCLIBackend(CLIBackendBase):
             for key in ("is_final", "final", "terminal")
         )
 
+    @staticmethod
+    def _event_sources(event: dict[str, Any], payload: dict[str, Any]) -> list[dict[str, Any]]:
+        sources = [event, payload]
+        for source in (event, payload):
+            for key in ("item", "content_block", "message", "result"):
+                nested = source.get(key)
+                if isinstance(nested, dict):
+                    sources.append(nested)
+        return sources
+
+    @classmethod
+    def _is_tool_event(cls, event: dict[str, Any], payload: dict[str, Any], event_type: str) -> bool:
+        for source in cls._event_sources(event, payload):
+            kind = str(source.get("type") or source.get("kind") or "").lower().replace("-", "_").replace(".", "_")
+            role = str(source.get("role") or source.get("speaker") or source.get("author") or "").lower()
+            if kind.startswith("tool_") or kind in _TOOL_START_TYPES | _TOOL_RESULT_TYPES or role in {"tool", "function"}:
+                return True
+        return event_type.startswith("tool_") or event_type in _TOOL_START_TYPES | _TOOL_RESULT_TYPES or bool(payload.get("tool"))
+
     @classmethod
     def _is_assistant_event(
         cls,
@@ -598,46 +825,12 @@ class GrokCLIBackend(CLIBackendBase):
         payload: dict[str, Any],
         event_type: str,
     ) -> bool:
-        normalized = event_type.lower().replace("-", "_")
-        if (
-            normalized.startswith("tool_")
-            or normalized in {
-                "tool",
-                "tool_start",
-                "tool_started",
-                "tool_use",
-                "tool_call",
-                "tool_end",
-                "tool_completed",
-                "tool_result",
-                "command",
-                "command_execution",
-                "command_execution_completed",
-                "shell",
-            }
-        ):
+        if cls._is_tool_event(event, payload, event_type):
             return False
-        sources = [event, payload]
-        for source in (event, payload):
-            for key in ("item", "content_block", "message", "result"):
-                nested = source.get(key)
-                if isinstance(nested, dict):
-                    sources.append(nested)
-        for source in sources:
-            nested_type = str(source.get("type") or source.get("kind") or "").lower()
-            if nested_type.startswith("tool_") or nested_type in {
-                "tool",
-                "tool_call",
-                "tool_result",
-                "command_execution",
-                "shell",
-            }:
-                return False
+        for source in cls._event_sources(event, payload):
             role = source.get("role") or source.get("speaker") or source.get("author")
             if role and str(role).strip().lower() not in {"assistant", "agent"}:
                 return False
-        if payload.get("tool"):
-            return False
         return True
 
     @classmethod
@@ -697,6 +890,8 @@ class GrokCLIBackend(CLIBackendBase):
         payload: dict[str, Any],
         event_type: str,
     ) -> tuple[Optional[str], str]:
+        if cls._is_tool_event(event, payload, event_type):
+            return None, ""
         status_values: list[Any] = []
         for source in (event, payload):
             status_values.extend(
@@ -745,17 +940,62 @@ class GrokCLIBackend(CLIBackendBase):
                 return "stream_error", detail or "Grok Build CLI reported a failed result"
         return None, ""
 
+    @classmethod
+    def job_tool_actions(cls, raw_output: str) -> list[tuple[str, dict, bool, str, bool | None]]:
+        """Return completed native tool events for the Job attempt record."""
+        actions = []
+        calls = _ToolCalls()
+        rejected = {"denied", "permission_denied", "approval_required", "rejected"}
+        failed = rejected | {"error", "failed", "failure", "cancelled", "canceled"}
+        for event in cls._events(raw_output):
+            payload = _event_payload(event)
+            kind = cls._event_type(event, payload)
+            if not cls._is_tool_event(event, payload, kind):
+                continue
+            native_update = kind == "tool_call_update"
+            projected = calls.project(kind, payload)
+            if projected is None:
+                continue
+            kind, payload = projected
+            if kind not in _TOOL_RESULT_TYPES | {"item_completed", "result"}:
+                continue
+            if kind == "item_completed" and isinstance(payload.get("item"), dict):
+                item = payload["item"]
+            elif kind == "result" and isinstance(payload.get("result"), dict):
+                item = payload["result"]
+            else:
+                item = payload
+            name, args = cls._tool_context(payload)
+            state = str(item.get("status") or "").lower()
+            error = item.get("error")
+            code = item.get("exit_code")
+            http_status = item.get("http_status", item.get("status_code"))
+            is_error = (kind in {"tool_failed", "tool_error", "tool_denied"}
+                        or state in failed or bool(error) or code not in (0, None)
+                        or (type(http_status) is int and http_status >= 400))
+            refused = kind == "tool_denied" or state in rejected
+            detail = payload["output"] if native_update else cls._event_text(event, payload)
+            if type(code) is int:
+                detail = f"Command exited with code {code}. {detail}".rstrip()
+            executed = False if refused else True if type(code) is int or not is_error else None
+            actions.append(("run_command" if name == "shell_command" else name, args, not is_error, detail, executed))
+        return actions
+
     @staticmethod
     def _tool_context(payload: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         item = payload.get("tool") or payload.get("item") or payload
         if not isinstance(item, dict):
             item = payload
-        raw_name = item.get("name") or item.get("tool_name") or item.get("tool") or item.get("type")
+        raw_input = item.get("rawInput") if isinstance(item.get("rawInput"), dict) else {}
+        raw_output = item.get("rawOutput") if isinstance(item.get("rawOutput"), dict) else {}
+        raw_name = (item.get("name") or item.get("tool_name") or item.get("toolName") or item.get("tool")
+                    or raw_input.get("name") or raw_input.get("variant") or raw_output.get("name")
+                    or item.get("kind") or item.get("type"))
         tool_name = str(raw_name or "grok_tool").strip()
         command = item.get("command") or item.get("cmd")
         if tool_name in {"command", "command_execution", "shell"}:
             tool_name = "shell_command"
-        args = item.get("arguments") or item.get("args") or item.get("input") or {}
+        args = item.get("arguments") or item.get("args") or item.get("input") or raw_input
         if not isinstance(args, dict):
             args = {"value": args}
         if command and "command" not in args:

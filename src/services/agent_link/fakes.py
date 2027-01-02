@@ -64,17 +64,9 @@ class FakeAgentLink:
         phase = Phase(step)
         code = None
         if phase is Phase.UNCERTAIN:
-            code = (
-                LinkErrorCode.MUSE_SEND_UNCERTAIN
-                if self.channel is Channel.MUSE
-                else LinkErrorCode.GROK_SEND_UNCERTAIN
-            )
+            code = LinkErrorCode.GROK_SEND_UNCERTAIN
         elif phase is Phase.REJECTED:
-            code = (
-                LinkErrorCode.MUSE_SEND_REJECTED
-                if self.channel is Channel.MUSE
-                else LinkErrorCode.GROK_SEND_REJECTED
-            )
+            code = LinkErrorCode.GROK_SEND_REJECTED
         return SendReceipt(
             turn=prepared.turn,
             phase=phase,

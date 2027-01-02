@@ -1,12 +1,25 @@
 "use client";
 
+import { describeSettingsSaveError } from "./settings-connection";
+import { CharacterSharedLink } from "@/components/settings/character-shared-link";
+import {
+  appliedSharedSnapshot,
+  CharacterSharedRpFields,
+  type SharedProfileSnapshot,
+} from "@/components/settings/character-shared-rp-fields";
+import { openSettingsTarget } from "@/components/settings/settings-target-navigation";
 import { AppSelect } from "@/components/ui/app-select";
+import { isChatUsableModel } from "@/lib/model-purpose";
+import { SearchableSelect, groupSearchableOptions } from "@/components/ui/searchable-select";
+import { useProviderBilling } from "@/hooks/use-provider-billing";
+import { useFreeTeamBillingContext } from "@/hooks/use-free-team-billing-context";
+import type { BillingContext, ProviderBilling } from "@/lib/model-role-billing";
+import { pickerGroups, providerPickerModels, type PickerModel } from "@/lib/model-picker";
 
 import { useEffect, useMemo, useState, useCallback } from "react";
 import useSWR from "swr";
 import { useRouter } from "next/navigation";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { HelpPopover } from "@/components/ui/help-popover";
+import { SettingsDisclosure } from "./settings-disclosure";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -21,8 +34,6 @@ import {
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import {
   Users,
-  ChevronDown,
-  ChevronUp,
   Plus,
   Pencil,
   Trash2,
@@ -37,6 +48,7 @@ import { useConfirm } from "@/hooks/use-confirm";
 import { getLlmModelCatalog } from "@/lib/chat-api";
 import { IrodoriVoiceSettings } from "@/components/settings/irodori-voice-settings";
 import { GeminiVoiceSettings } from "@/components/settings/gemini-voice-settings";
+import { Drama3VoiceSettings } from "@/components/settings/drama3-voice-settings";
 import { CharacterAnimationSettings } from "@/components/settings/character-animation-settings";
 import type {
   LlmCatalogModelOption,
@@ -44,6 +56,9 @@ import type {
 } from "@/lib/chat-api";
 
 interface Character {
+  shared_character_id?: string | null;
+  shared_profile_snapshot?: SharedProfileSnapshot | null;
+  shared_link?: { has_update?: boolean | null; managed_by_other_user?: boolean | null } | null;
   id: string;
   name: string;
   slug: string;
@@ -88,13 +103,17 @@ interface Character {
 type CharacterModelOption = {
   value: string;
   label: string;
+  group: string;
+  /** A catalog model: shown under 「提供元 · 区分」 as a bare model name. */
+  picker?: PickerModel;
 };
 
 function buildCharacterModelOptions(
   providers: LlmCatalogProvider[],
   currentValue: string,
+  pickerOptions: { permissions: ProviderBilling | null; context: BillingContext | null },
 ): CharacterModelOption[] {
-  const options: CharacterModelOption[] = [{ value: "", label: "デフォルト" }];
+  const options: CharacterModelOption[] = [{ value: "", label: "デフォルト", group: "既定" }];
   const seen = new Set([""]);
 
   const add = (
@@ -108,6 +127,8 @@ function buildCharacterModelOptions(
     options.push({
       value,
       label: `${provider.label || provider.id} / ${model?.label || value}`,
+      group: provider.label || provider.id,
+      picker: providerPickerModels(provider, [{ id: value, label: model?.label }], pickerOptions)[0],
     });
   };
 
@@ -122,13 +143,14 @@ function buildCharacterModelOptions(
       );
     }
     for (const model of provider.models) {
+      if (!isChatUsableModel(model)) continue;
       add(provider, model.id, model);
     }
   }
 
   const current = currentValue.trim();
   if (current && !seen.has(current)) {
-    options.push({ value: current, label: current });
+    options.push({ value: current, label: current, group: "現在の設定" });
   }
 
   return options;
@@ -195,6 +217,7 @@ const VOICE_ENGINE_OPTIONS = [
   { value: "miotts", label: "MioTTS" },
   { value: "irodori_tts", label: "Irodori-TTS" },
   { value: "gemini_tts", label: "Gemini TTS" },
+  { value: "drama3_tts", label: "Drama3-Japanese" },
 ];
 
 const DEFAULT_VOICE_PARAMETER_FIELDS = [
@@ -349,9 +372,16 @@ export function CharactersSection() {
     );
 
   const enabledCount = characters.filter((c) => c.is_enabled).length;
+  // リンクの有無と適用版は、編集中のformではなく最新の一覧から読む。
+  // 編集画面でリンク・解除・版適用をした直後も、RP設定タブが実際の状態に追従する。
+  const sharedCharacter = isNew ? null : characters.find((c) => c.id === form.id) ?? form;
+  const sharedSnapshot = appliedSharedSnapshot(sharedCharacter);
+  const sharedManagedByOther = sharedCharacter?.shared_link?.managed_by_other_user === true;
+  const { permissions: providerPermissions } = useProviderBilling();
+  const billingContext = useFreeTeamBillingContext();
   const modelOptions = useMemo(
-    () => buildCharacterModelOptions(modelProviders, form.model),
-    [form.model, modelProviders],
+    () => buildCharacterModelOptions(modelProviders, form.model, { permissions: providerPermissions, context: billingContext }),
+    [billingContext, form.model, modelProviders, providerPermissions],
   );
 
   useEffect(() => {
@@ -367,20 +397,13 @@ export function CharactersSection() {
     }
   }, [mutateCharacters]);
 
-  useEffect(() => {
-    const handleTargetOpen = (event: Event) => {
-      if ((event as CustomEvent<string>).detail !== "characters") return;
-      setExpanded(true);
-      if (characters.length === 0) void fetchCharacters();
-    };
-    window.addEventListener("settings:open-target", handleTargetOpen);
-    return () => window.removeEventListener("settings:open-target", handleTargetOpen);
-  }, [characters.length, fetchCharacters]);
-
-  const handleToggle = useCallback(() => {
-    if (!expanded && characters.length === 0) fetchCharacters();
-    setExpanded((v) => !v);
-  }, [expanded, characters.length, fetchCharacters]);
+  const handleOpenChange = useCallback(
+    (next: boolean) => {
+      if (next && characters.length === 0) void fetchCharacters();
+      setExpanded(next);
+    },
+    [characters.length, fetchCharacters],
+  );
 
   const openEditor = useCallback((char: Character | null) => {
     if (char) {
@@ -409,6 +432,15 @@ export function CharactersSection() {
     try {
       const body = {
         ...form,
+        // リンク中の説明・性格・会話例は適用中の共有版が正本。編集画面を開いた後に
+        // 版を適用した場合でも、古いformの値を送らず最新の適用版を送る。
+        ...(sharedSnapshot?.profile
+          ? {
+              description: sharedSnapshot.profile.description ?? "",
+              personality_summary: sharedSnapshot.profile.personality_summary ?? "",
+              example_messages: sharedSnapshot.profile.example_messages ?? "",
+            }
+          : {}),
         // Persist the shared Spotify capability name, not the retired
         // spotify_assistant specialist value.
         allowed_tools: normalizeAllowedTools(form.allowed_tools),
@@ -430,11 +462,11 @@ export function CharactersSection() {
       setEditChar(null);
       await fetchCharacters();
     } catch (err) {
-      alert(err instanceof Error ? err.message : "保存に失敗しました");
+      alert(describeSettingsSaveError(err, "保存に失敗しました"));
     } finally {
       setSaving(false);
     }
-  }, [form, isNew, editChar, fetchCharacters]);
+  }, [form, isNew, editChar, fetchCharacters, sharedSnapshot]);
 
   const handleDelete = useCallback(
     async (char: Character) => {
@@ -495,7 +527,7 @@ export function CharactersSection() {
           router.push(`/chat?s=${data.session.id}`);
         }
       } catch (err) {
-        alert(err instanceof Error ? err.message : "ロールプレイ開始に失敗しました");
+        alert(describeSettingsSaveError(err, "ロールプレイ開始に失敗しました"));
       }
     },
     [router],
@@ -564,7 +596,7 @@ export function CharactersSection() {
       a.click();
       URL.revokeObjectURL(url);
     } catch (err) {
-      alert(err instanceof Error ? err.message : "エクスポートに失敗しました");
+      alert(describeSettingsSaveError(err, "エクスポートに失敗しました"));
     }
   }, []);
 
@@ -584,7 +616,7 @@ export function CharactersSection() {
       URL.revokeObjectURL(url);
     } catch (err) {
       alert(
-        err instanceof Error ? err.message : "PNGエクスポートに失敗しました",
+        describeSettingsSaveError(err, "PNGエクスポートに失敗しました"),
       );
     }
   }, []);
@@ -605,7 +637,7 @@ export function CharactersSection() {
         await fetchCharacters();
         setImportDialogOpen(false);
       } catch (err) {
-        alert(err instanceof Error ? err.message : "インポートに失敗しました");
+        alert(describeSettingsSaveError(err, "インポートに失敗しました"));
       } finally {
         setImporting(false);
       }
@@ -618,50 +650,23 @@ export function CharactersSection() {
 
   return (
     <>
-      <Card
-        size="sm"
-        data-settings-disclosure="true"
-        data-settings-target="characters"
-        className="rounded-md border-border dark:border-[#333335] bg-card dark:bg-[#1a1a1b] py-0"
+      <SettingsDisclosure
+        title="キャラクター"
+        icon={<Users className="size-4" />}
+        id="characters"
+        targetId="characters"
+        help="会話Characterの外見・音声・応答設定を管理します。発信活動のPersonaはOperationsで管理します。"
+        summary={
+          characters.length > 0 ? (
+            <Badge variant="secondary" className="text-[10px]">
+              {enabledCount}/{characters.length}件 有効
+            </Badge>
+          ) : undefined
+        }
+        open={expanded}
+        onOpenChange={handleOpenChange}
+        contentClassName="space-y-3"
       >
-        <CardHeader className="flex flex-row items-center gap-1 p-0 !px-0">
-          <div
-            className="flex min-w-0 flex-1 cursor-pointer select-none px-3 py-2"
-            role="button"
-            tabIndex={0}
-            aria-expanded={expanded}
-            aria-controls="characters-content"
-            onClick={handleToggle}
-            onKeyDown={(event) => {
-              if (event.key === "Enter" || event.key === " ") {
-                event.preventDefault();
-                handleToggle();
-              }
-            }}
-          >
-            <CardTitle className="flex items-center justify-between text-sm">
-              <span className="flex items-center gap-2">
-                <Users className="size-4" />
-                キャラクター
-                {characters.length > 0 && (
-                  <Badge variant="secondary" className="text-[10px]">
-                    {enabledCount}/{characters.length}件 有効
-                  </Badge>
-                )}
-              </span>
-              {expanded ? (
-                <ChevronUp className="size-4" />
-              ) : (
-                <ChevronDown className="size-4" />
-              )}
-            </CardTitle>
-          </div>
-          <HelpPopover label="キャラクター" className="mr-2">
-            会話Characterの外見・音声・応答設定を管理します。発信活動のPersonaはOperationsで管理します。
-          </HelpPopover>
-        </CardHeader>
-        {expanded && (
-          <CardContent id="characters-content" className="space-y-3">
             <div className="flex items-center justify-between">
               <div className="flex gap-1.5">
                 <Button variant="outline" size="sm" onClick={fetchCharacters}>
@@ -710,6 +715,7 @@ export function CharactersSection() {
                             (o) => o.value === char.character_type,
                           )?.label || char.character_type}
                         </Badge>
+                        {char.shared_character_id && <Badge variant="secondary">{char.shared_profile_snapshot?.profile?.kind === "u1" ? "独自版_U1" : "一般版"}{char.shared_link?.has_update && "・更新あり"}</Badge>}
                         {char.voice_engine && (
                           <Badge variant="outline" className="text-[10px]">
                             {VOICE_ENGINE_OPTIONS.find(
@@ -777,12 +783,14 @@ export function CharactersSection() {
                       <Button
                         variant="ghost"
                         size="sm"
+                        aria-label={`${char.name}を編集`}
                         onClick={() => openEditor(char)}
                       >
                         <Pencil className="size-3" />
                       </Button>
                       <Button
                         variant="ghost"
+                        aria-label={`${char.name}を削除`}
                         size="sm"
                         onClick={() => handleDelete(char)}
                         disabled={deleting === char.id}
@@ -798,9 +806,7 @@ export function CharactersSection() {
                 ))}
               </div>
             )}
-          </CardContent>
-        )}
-      </Card>
+      </SettingsDisclosure>
 
       {/* インポートダイアログ */}
       <Dialog open={importDialogOpen} onOpenChange={setImportDialogOpen}>
@@ -904,6 +910,8 @@ export function CharactersSection() {
 
             {/* ── 基本情報 ── */}
             <TabsContent value="basic" className="space-y-3 mt-3">
+              {sharedSnapshot && <p>説明・性格・口調・会話例は共有キャラクターの適用版が会話で使われます。内容はRP設定タブで確認できます。</p>}
+              {!isNew && <CharacterSharedLink key={form.id} characterId={form.id} characterName={form.name} initial={form} linked={!!form.shared_character_id} onChange={() => { void fetchCharacters(); }} />}
               <div className="grid grid-cols-2 gap-3">
                 <div className="space-y-1">
                   <Label className="text-xs">表示名</Label>
@@ -942,17 +950,13 @@ export function CharactersSection() {
                 </div>
                 <div className="space-y-1">
                   <Label className="text-xs">モデル</Label>
-                  <AppSelect
+                  <SearchableSelect
+                    aria-label="キャラクターのモデル"
                     value={form.model}
-                    onChange={(e) => updateForm("model", e.target.value)}
-                    className={selectClass}
-                  >
-                    {modelOptions.map((opt) => (
-                      <option key={opt.value} value={opt.value}>
-                        {opt.label}
-                      </option>
-                    ))}
-                  </AppSelect>
+                    onValueChange={(value) => updateForm("model", value)}
+                    className="w-full"
+                    groups={[...groupSearchableOptions(modelOptions.filter((opt) => !opt.picker && opt.group === "既定"), (opt) => opt.group, (opt) => ({ value: opt.value, label: opt.label })), ...pickerGroups(modelOptions.flatMap((opt) => (opt.picker ? [opt.picker] : []))), ...groupSearchableOptions(modelOptions.filter((opt) => !opt.picker && opt.group !== "既定"), (opt) => opt.group, (opt) => ({ value: opt.value, label: opt.label }))]}
+                  />
                 </div>
               </div>
               <div className="space-y-1">
@@ -990,29 +994,42 @@ export function CharactersSection() {
 
             {/* ── RP設定 ── */}
             <TabsContent value="roleplay" className="space-y-3 mt-3">
-              <div className="space-y-1">
-                <Label className="text-xs">キャラクター設定</Label>
-                <LongTextEditor
-                  value={form.description}
-                  onChange={(value) => updateForm("description", value)}
-                  minHeight={140}
-                  maxHeight={320}
-                  placeholder="キャラクターの性格、外見、バックストーリーなど..."
-                  fontFamily="monospace"
-                  fontSize={12}
+              {sharedSnapshot ? (
+                <CharacterSharedRpFields
+                  snapshot={sharedSnapshot}
+                  managedByOtherUser={sharedManagedByOther}
+                  onOpenSharedCharacters={() => {
+                    setEditChar(null);
+                    openSettingsTarget("shared-characters");
+                  }}
                 />
-              </div>
-              <div className="space-y-1">
-                <Label className="text-xs">性格要約</Label>
-                <LongTextEditor
-                  value={form.personality_summary}
-                  onChange={(value) => updateForm("personality_summary", value)}
-                  minHeight={96}
-                  maxHeight={220}
-                  placeholder="明るく元気、ツンデレ、冷静沈着..."
-                  fontSize={12}
-                />
-              </div>
+              ) : (
+                <>
+                  <div className="space-y-1">
+                    <Label className="text-xs">キャラクター設定</Label>
+                    <LongTextEditor
+                      value={form.description}
+                      onChange={(value) => updateForm("description", value)}
+                      minHeight={140}
+                      maxHeight={320}
+                      placeholder="キャラクターの性格、外見、バックストーリーなど..."
+                      fontFamily="monospace"
+                      fontSize={12}
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <Label className="text-xs">性格要約</Label>
+                    <LongTextEditor
+                      value={form.personality_summary}
+                      onChange={(value) => updateForm("personality_summary", value)}
+                      minHeight={96}
+                      maxHeight={220}
+                      placeholder="明るく元気、ツンデレ、冷静沈着..."
+                      fontSize={12}
+                    />
+                  </div>
+                </>
+              )}
               <div className="space-y-1">
                 <Label className="text-xs">シナリオ</Label>
                 <LongTextEditor
@@ -1074,20 +1091,22 @@ export function CharactersSection() {
                   </Button>
                 </div>
               </div>
-              <div className="space-y-1">
-                <Label className="text-xs">会話例</Label>
-                <LongTextEditor
-                  value={form.example_messages}
-                  onChange={(value) => updateForm("example_messages", value)}
-                  minHeight={220}
-                  maxHeight={440}
-                  placeholder={
-                    "{{char}}: こんにちは！今日はいい天気ですね。\n{{user}}: そうだね、散歩でも行こうか。\n{{char}}: いいですね！*嬉しそうに微笑む*"
-                  }
-                  fontFamily="monospace"
-                  fontSize={12}
-                />
-              </div>
+              {!sharedSnapshot && (
+                <div className="space-y-1">
+                  <Label className="text-xs">会話例</Label>
+                  <LongTextEditor
+                    value={form.example_messages}
+                    onChange={(value) => updateForm("example_messages", value)}
+                    minHeight={220}
+                    maxHeight={440}
+                    placeholder={
+                      "{{char}}: こんにちは！今日はいい天気ですね。\n{{user}}: そうだね、散歩でも行こうか。\n{{char}}: いいですね！*嬉しそうに微笑む*"
+                    }
+                    fontFamily="monospace"
+                    fontSize={12}
+                  />
+                </div>
+              )}
 
               {/* RP画像自動生成設定 */}
               <div className="space-y-2 rounded-md border p-2.5">
@@ -1152,7 +1171,7 @@ export function CharactersSection() {
 
             {/* ── 音声 ── */}
             <TabsContent value="voice" className="space-y-3 mt-3">
-              <div className="grid grid-cols-2 gap-3">
+              <div className={`grid gap-3 ${form.voice_engine === "drama3_tts" ? "grid-cols-1" : "grid-cols-2"}`}>
                 <div className="space-y-1">
                   <Label className="text-xs">音声エンジン</Label>
                   <AppSelect
@@ -1167,16 +1186,16 @@ export function CharactersSection() {
                     ))}
                   </AppSelect>
                 </div>
-                <div className="space-y-1">
+                {form.voice_engine !== "drama3_tts" && <div className="space-y-1">
                   <Label className="text-xs">ボイス名</Label>
                   <Input
                     value={form.voice_name}
                     onChange={(e) => updateForm("voice_name", e.target.value)}
                     placeholder="Kotonoha Aoi"
                   />
-                </div>
+                </div>}
               </div>
-              {form.voice_engine !== "gemini_tts" && (
+              {form.voice_engine !== "gemini_tts" && form.voice_engine !== "drama3_tts" && (
                 <div className="grid grid-cols-2 gap-3">
                   <div className="space-y-1">
                     <Label className="text-xs">
@@ -1217,6 +1236,13 @@ export function CharactersSection() {
                 />
               ) : form.voice_engine === "irodori_tts" ? (
                 <IrodoriVoiceSettings
+                  characterId={isNew ? "" : form.id}
+                  voiceParameters={form.voice_parameters}
+                  onChange={(value) => updateForm("voice_parameters", value)}
+                />
+              ) : form.voice_engine === "drama3_tts" ? (
+                <Drama3VoiceSettings
+                  key={isNew ? "new-character" : form.id}
                   characterId={isNew ? "" : form.id}
                   voiceParameters={form.voice_parameters}
                   onChange={(value) => updateForm("voice_parameters", value)}

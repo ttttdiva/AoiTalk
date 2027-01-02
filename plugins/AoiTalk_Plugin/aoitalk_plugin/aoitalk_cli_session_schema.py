@@ -41,6 +41,7 @@ class BusinessReply(TypedDict, total=False):
 
 
 class Session(TypedDict, total=False):
+    card_id: str | None
     session_id: str | None
     owner_id: str | None
     agent_id: str | None
@@ -137,6 +138,7 @@ class MuseToolLoopDiagnostics(TypedDict, total=False):
 
 
 class SessionReply(BusinessReply, total=False):
+    card_id: str | None
     session_id: str | None
     session: Session | None
     owner_id: str | None
@@ -176,6 +178,7 @@ class SessionReply(BusinessReply, total=False):
 
 
 class Event(TypedDict, total=False):
+    card_id: str | None
     event_id: str
     source: str
     run_id: str | None
@@ -195,12 +198,21 @@ class Event(TypedDict, total=False):
     role_context_sha256: str | None
 
 
+class MuseAgentCandidate(TypedDict):
+    agent_id: str
+    agent_revision_id: str
+    display_name: str
+
+
 class SessionListReply(BusinessReply, total=False):
+    muse_agents: list[MuseAgentCandidate] | None
     sessions: Annotated[list[Session], Field(max_length=200)]
     limit: int
 
 
 class SessionEventsReply(BusinessReply, total=False):
+    live_output: str | None
+    card_id: str | None
     session_id: str | None
     status: str
     events: Annotated[list[Event], Field(max_length=500)]
@@ -208,12 +220,13 @@ class SessionEventsReply(BusinessReply, total=False):
     next_cursor: str | None
     event_count: int
     truncated: bool
-    cursor_advance_blocked: bool
     has_more: bool
 
 
 class SessionEventPage(TypedDict, total=False):
     """Nested collect page; ``ok`` is only required on the outer reply."""
+
+    card_id: str | None
 
     session_id: str | None
     status: str | None
@@ -256,10 +269,10 @@ _REMOTE_CREATE_PROVIDER = "muse-remote"
 _REMOTE_CREATE_ALLOWED_FIELDS = (
     "agent_id",
     "provider",
+    "working_directory",
     "idempotency_key",
     "agent_revision_id",
     "title",
-    "execution_profile_id",
     "role_context_mode",
 )
 _CREATE_SCHEMA_MARKER = "__aoitalk_provider_discriminated_create__"

@@ -14,7 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date
 from typing import Any
@@ -28,12 +28,22 @@ MAX_AMOUNT_MINOR = 9_007_199_254_740_991
 MAX_SOURCE_BYTE_SIZE = 10_485_760
 MAX_CATEGORY_LENGTH = 80
 MAX_ACCOUNT_ALIAS_LENGTH = 64
+MAX_DESCRIPTION_LENGTH = 200
+MAX_MEMO_LENGTH = 200
 MAX_MIME_TYPE_LENGTH = 128
 MAX_IDEMPOTENCY_KEY_LENGTH = 128
 MAX_SOURCE_SHA256_LENGTH = 64
+MAX_MATCH_REASONS = 12
+MAX_DECISION_REASON_LENGTH = 200
 
 SUPPORTED_ENTRY_KINDS = frozenset({"income", "expense"})
 UNSUPPORTED_ENTRY_KINDS = frozenset({"balance", "transfer", "adjustment"})
+
+#: 確定行の出所。``personal_finance_entries.origin_kind`` と同じ値。
+ORIGIN_MANUAL = "manual"
+ORIGIN_STATEMENT = "statement_import"
+ORIGIN_RECEIPT = "receipt"
+ORIGIN_KINDS = (ORIGIN_MANUAL, ORIGIN_STATEMENT, ORIGIN_RECEIPT)
 
 _ROW_FIELDS = (
     "row_ref",
@@ -43,13 +53,19 @@ _ROW_FIELDS = (
     "currency",
     "account_alias",
     "category",
+    "description",
+    "memo",
 )
+_OPTIONAL_ROW_FIELDS = frozenset({"category", "description", "memo"})
 _SOURCE_FIELDS = (
     "source_ref",
     "source_sha256",
     "mime_type",
     "byte_size",
+    "locator",
+    "match_reasons",
 )
+_OPTIONAL_SOURCE_FIELDS = frozenset({"locator", "match_reasons"})
 _FORBIDDEN_ROW_FIELDS = frozenset(
     {
         "actor",
@@ -89,6 +105,8 @@ _FORBIDDEN_SOURCE_FIELDS = frozenset(
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_REASON_RE = re.compile(r"^[a-z0-9_]{1,40}$")
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]+")
 
 
 class FinanceContractError(ValueError):
@@ -113,6 +131,18 @@ class FinanceDuplicateRowRef(FinanceContractError):
 
 class FinanceIdempotencyRace(FinanceContractError):
     """Concurrent insert collided on the owner + idempotency key unique index."""
+
+
+class FinanceNotFound(FinanceContractError):
+    """The owner-scoped finance record does not exist."""
+
+
+class FinanceInputError(FinanceContractError):
+    """The statement or import request cannot be used."""
+
+
+class FinanceStateConflict(FinanceConflict):
+    """Stored finance state rejects this operation."""
 
 
 _ISSUER_SENTINEL = object()
@@ -255,6 +285,21 @@ def _parse_category(value: object) -> str | None:
     return category
 
 
+def _parse_optional_text(value: object, label: str, limit: int) -> str | None:
+    """制御文字を空白にして前後を落とす。空なら ``None``。"""
+
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise FinanceContractError(f"{label} must be a string or null")
+    text = _CONTROL_RE.sub(" ", value).strip()
+    if not text:
+        return None
+    if len(text) > limit:
+        raise FinanceContractError(f"{label} must be at most {limit} characters")
+    return text
+
+
 @dataclass(frozen=True)
 class FinanceRow:
     """Normalized finance ENTRY row (private content, integer fixtures only)."""
@@ -266,6 +311,8 @@ class FinanceRow:
     currency: str
     account_alias: str
     category: str | None = None
+    description: str | None = None
+    memo: str | None = None
 
     @classmethod
     def from_mapping(cls, row: Mapping[str, Any]) -> "FinanceRow":
@@ -276,7 +323,7 @@ class FinanceRow:
             forbidden=_FORBIDDEN_ROW_FIELDS,
             label="row",
         )
-        required = [name for name in _ROW_FIELDS if name != "category"]
+        required = [name for name in _ROW_FIELDS if name not in _OPTIONAL_ROW_FIELDS]
         missing = [name for name in required if name not in mapping]
         if missing:
             raise FinanceContractError(
@@ -300,10 +347,20 @@ class FinanceRow:
             currency=_parse_currency(mapping["currency"]),
             account_alias=_parse_alias(mapping["account_alias"]),
             category=_parse_category(mapping.get("category")),
+            description=_parse_optional_text(
+                mapping.get("description"), "description", MAX_DESCRIPTION_LENGTH
+            ),
+            memo=_parse_optional_text(mapping.get("memo"), "memo", MAX_MEMO_LENGTH),
         )
 
     def to_canonical(self) -> dict[str, Any]:
-        return {
+        """正規化した行。``description`` / ``memo`` は値がある行だけに含める。
+
+        既存の行の確認ダイジェストは、この2項目を持たない形で計算済みのため、
+        空のときは出力しないことで同じダイジェストを保つ。
+        """
+
+        canonical = {
             "row_ref": str(self.row_ref),
             "occurred_on": self.occurred_on.isoformat(),
             "kind": self.kind,
@@ -312,16 +369,58 @@ class FinanceRow:
             "account_alias": self.account_alias,
             "category": self.category,
         }
+        if self.description is not None:
+            canonical["description"] = self.description
+        if self.memo is not None:
+            canonical["memo"] = self.memo
+        return canonical
+
+
+def _parse_locator(value: object) -> dict[str, Any] | None:
+    """出典の中の位置。明細 CSV は行番号と元 bytes の範囲。"""
+
+    if value is None:
+        return None
+    mapping = _require_mapping(value, "locator")
+    if mapping.get("kind") != "csv_line" or set(mapping) != {"kind", "line", "byte_start", "byte_end"}:
+        raise FinanceContractError("locator must be a csv_line position")
+    values = {}
+    for name, minimum in (("line", 1), ("byte_start", 0), ("byte_end", 1)):
+        item = mapping[name]
+        if type(item) is not int or item < minimum or item > MAX_SOURCE_BYTE_SIZE:
+            raise FinanceContractError(f"locator {name} is out of range")
+        values[name] = item
+    if values["byte_end"] <= values["byte_start"]:
+        raise FinanceContractError("locator range is empty")
+    return {"kind": "csv_line", **values}
+
+
+def _parse_match_reasons(value: object) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if isinstance(value, (str, bytes)) or not isinstance(value, (list, tuple)):
+        raise FinanceContractError("match_reasons must be a list")
+    if len(value) > MAX_MATCH_REASONS or any(
+        not isinstance(item, str) or not _REASON_RE.match(item) for item in value
+    ):
+        raise FinanceContractError("match_reasons are invalid")
+    return tuple(dict.fromkeys(value))
 
 
 @dataclass(frozen=True)
 class FinanceSource:
-    """Optional private source descriptor; no paths, URLs, or content bytes."""
+    """Private source descriptor; no paths, URLs, or content bytes.
+
+    ``locator`` は出典の中の位置（明細 CSV の行番号と bytes 範囲）、
+    ``match_reasons`` は本人が重複の疑いを確認して登録したときの照合理由コード。
+    """
 
     source_ref: UUID
     source_sha256: str
     mime_type: str
     byte_size: int
+    locator: Mapping[str, Any] | None = None
+    match_reasons: tuple[str, ...] = ()
 
     @classmethod
     def from_mapping(cls, source: Mapping[str, Any]) -> "FinanceSource":
@@ -332,7 +431,8 @@ class FinanceSource:
             forbidden=_FORBIDDEN_SOURCE_FIELDS,
             label="source",
         )
-        missing = [name for name in _SOURCE_FIELDS if name not in mapping]
+        required = [name for name in _SOURCE_FIELDS if name not in _OPTIONAL_SOURCE_FIELDS]
+        missing = [name for name in required if name not in mapping]
         if missing:
             raise FinanceContractError(
                 "source is missing required field(s): " + ", ".join(sorted(missing))
@@ -366,15 +466,24 @@ class FinanceSource:
             source_sha256=sha256,
             mime_type=normalized_mime,
             byte_size=byte_size,
+            locator=_parse_locator(mapping.get("locator")),
+            match_reasons=_parse_match_reasons(mapping.get("match_reasons")),
         )
 
     def to_canonical(self) -> dict[str, Any]:
-        return {
+        """``locator`` / ``match_reasons`` は値があるときだけ含める（既存の出典は不変）。"""
+
+        canonical: dict[str, Any] = {
             "source_ref": str(self.source_ref),
             "source_sha256": self.source_sha256,
             "mime_type": self.mime_type,
             "byte_size": self.byte_size,
         }
+        if self.locator is not None:
+            canonical["locator"] = dict(self.locator)
+        if self.match_reasons:
+            canonical["match_reasons"] = list(self.match_reasons)
+        return canonical
 
 
 @dataclass(frozen=True)
@@ -394,10 +503,29 @@ class FinanceEntryView:
     idempotency_key: str
     confirmed_by_kind: str
     replayed: bool = False
+    description: str | None = None
+    memo: str | None = None
+    origin_kind: str = ORIGIN_MANUAL
+    additional_sources: tuple[dict[str, Any], ...] = ()
 
 
 def _canonical_json(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
+def sha256_json(value: Any) -> str:
+    """正規化した JSON の SHA-256。取込の確認値など、行以外の確認に使う。"""
+
+    return hashlib.sha256(_canonical_json(value).encode("utf-8")).hexdigest()
+
+
+def parse_decision_reason(value: object) -> str:
+    """本人が行を除外する理由。空は拒否する。"""
+
+    reason = _parse_optional_text(value, "reason", MAX_DECISION_REASON_LENGTH)
+    if reason is None:
+        raise FinanceInputError("decision_reason_required")
+    return reason
 
 
 def compute_confirmed_digest(
@@ -405,8 +533,12 @@ def compute_confirmed_digest(
     owner_user_id: UUID,
     row: FinanceRow,
     source: FinanceSource | None = None,
+    additional_sources: Sequence[FinanceSource] | None = None,
 ) -> str:
-    """SHA256 binding actor owner UUID + normalized row/source content."""
+    """SHA256 binding actor owner UUID + normalized row/source content.
+
+    ``additional_sources`` が空のときは鍵を足さない。既存の確認値は変わらない。
+    """
 
     if not isinstance(owner_user_id, UUID):
         raise FinanceContractError("digest owner_user_id must be a UUID")
@@ -414,10 +546,15 @@ def compute_confirmed_digest(
         raise FinanceContractError("digest row must be a FinanceRow")
     if source is not None and not isinstance(source, FinanceSource):
         raise FinanceContractError("digest source must be a FinanceSource or None")
+    extras = tuple(additional_sources or ())
+    if any(not isinstance(item, FinanceSource) for item in extras):
+        raise FinanceContractError("digest additional source must be a FinanceSource")
     payload = {
         "version": 1,
         "actor_owner_user_id": str(owner_user_id),
         "row": row.to_canonical(),
         "source": None if source is None else source.to_canonical(),
     }
+    if extras:
+        payload["additional_sources"] = [item.to_canonical() for item in extras]
     return hashlib.sha256(_canonical_json(payload).encode("utf-8")).hexdigest()

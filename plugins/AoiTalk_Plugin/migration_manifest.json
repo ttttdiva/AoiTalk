@@ -17,16 +17,6 @@
       "source_sha256": "b83c3c3efc6435d5df8784153f2b841d19403d93e22ff7a4fc1d980db3802b47",
       "migrated_sha256": "b83c3c3efc6435d5df8784153f2b841d19403d93e22ff7a4fc1d980db3802b47"
     },
-    "aoitalk_tasks.py": {
-      "source_commit": "e130d4744623f4518cad6785fe200b09e288c317",
-      "source_sha256": "16c36dd9a753a4247da24adcd4954637ba6983f1216b8b5b457b35ef3feb4189",
-      "migrated_sha256": "6348fb4813f4fa15dcb5e451358292d7e07d0a9b006ff3bc68120ad3d53a3f67"
-    },
-    "aoitalk_agent_tasks.py": {
-      "source_commit": "e130d4744623f4518cad6785fe200b09e288c317",
-      "source_sha256": "5fcb0ec9e6e726309374f408080979fb8737a52bf8b96072ce43cbeb83a1a061",
-      "migrated_sha256": "5fcb0ec9e6e726309374f408080979fb8737a52bf8b96072ce43cbeb83a1a061"
-    },
     "aoitalk_cli_sessions.py": {
       "source_commit": "4c1ba420301140b799ee0c30e440f250230743b5",
       "source_sha256": "01410ee77969642dd42e8b1087958b7c2949cc026468bf97a3c400ed3d9fb827",
@@ -41,16 +31,6 @@
       "source_commit": "494617135b8f422ecb93dff9c9ac9873cae7dbd1",
       "source_sha256": "f3054846f516890d6b770235c3b9d1c6d1a8ca61ddbd14619da88f4627c213f2",
       "migrated_sha256": "f3054846f516890d6b770235c3b9d1c6d1a8ca61ddbd14619da88f4627c213f2"
-    },
-    "aoitalk_task_schema.py": {
-      "source_commit": "e130d4744623f4518cad6785fe200b09e288c317",
-      "source_sha256": "99d46413ff434ade5f325a8e84cd5243d5dda0096eb978f0bda755a25bccf2ac",
-      "migrated_sha256": "99d46413ff434ade5f325a8e84cd5243d5dda0096eb978f0bda755a25bccf2ac"
-    },
-    "aoitalk_agent_task_schema.py": {
-      "source_commit": "e130d4744623f4518cad6785fe200b09e288c317",
-      "source_sha256": "eed2350663fc8a07163afc3bc6ae93a559af4cfb029e622f210d842d647e2d6b",
-      "migrated_sha256": "eed2350663fc8a07163afc3bc6ae93a559af4cfb029e622f210d842d647e2d6b"
     },
     "aoitalk_cli_session_schema.py": {
       "source_commit": "4c1ba420301140b799ee0c30e440f250230743b5",

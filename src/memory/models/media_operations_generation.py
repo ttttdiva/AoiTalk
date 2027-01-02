@@ -363,13 +363,6 @@ class CreativeRecipeRevision(Base):
     storyboard_json = Column(JSON, nullable=True)
     candidate_count = Column(Integer, nullable=False, default=1, server_default="1")
     cost_policy = Column(JSON, nullable=False, default=dict, server_default="{}")
-    provenance_retention_policy = Column(
-        JSON,
-        nullable=False,
-        default=dict,
-        server_default="{}",
-    )
-    human_review_policy = Column(JSON, nullable=False, default=dict, server_default="{}")
     content_hash = Column(String(64), nullable=False, index=True)
     idempotency_key = Column(String(255), nullable=True)
     created_by = Column(
@@ -458,8 +451,6 @@ class CreativeRecipeRevision(Base):
             "storyboard": self.storyboard_json,
             "candidate_count": int(self.candidate_count),
             "cost_policy": self.cost_policy or {},
-            "provenance_retention_policy": self.provenance_retention_policy or {},
-            "human_review_policy": self.human_review_policy or {},
             "content_hash": self.content_hash,
             "created_by": _uuid(self.created_by),
             "created_at": _dt(self.created_at),

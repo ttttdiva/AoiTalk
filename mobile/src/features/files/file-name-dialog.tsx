@@ -8,6 +8,8 @@ export type FileNameDialogProps = {
   title: string;
   label: string;
   helperText?: string;
+  error?: string | null;
+  inputTestID?: string;
   initialValue?: string;
   submitLabel: string;
   onDismiss: () => void;
@@ -19,6 +21,8 @@ export function FileNameDialog({
   title,
   label,
   helperText,
+  error,
+  inputTestID = "file-name-input",
   initialValue = "",
   submitLabel,
   onDismiss,
@@ -78,11 +82,14 @@ export function FileNameDialog({
           defaultValue={initialValue}
           cursorColor="#ffffff"
           onChangeText={handleChangeText}
-          testID="file-name-input"
+          testID={inputTestID}
           style={styles.dialogInput}
           autoCorrect={false}
           autoCapitalize="none"
         />
+        {error ? (
+          <Text accessibilityRole="alert" style={styles.error}>{error}</Text>
+        ) : null}
       </Dialog.Content>
       <Dialog.Actions>
         <Button onPress={onDismiss} textColor="#a6adc8" disabled={submitting}>
@@ -92,6 +99,7 @@ export function FileNameDialog({
           onPress={() => void submit()}
           textColor="#7c3aed"
           disabled={!trimmedDraft || submitting}
+          loading={submitting}
         >
           {submitLabel}
         </Button>
@@ -105,4 +113,5 @@ const styles = StyleSheet.create({
   dialogTitle: { color: "#cdd6f4" },
   dialogLabel: { color: "#a6adc8", fontSize: 12, marginBottom: 12 },
   dialogInput: { backgroundColor: "#1e1e2e" },
+  error: { color: "#f38ba8", marginTop: 8 },
 });

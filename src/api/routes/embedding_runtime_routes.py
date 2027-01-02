@@ -5,7 +5,10 @@ from __future__ import annotations
 import sys
 from typing import TYPE_CHECKING, Any, Literal
 
-from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from src.api.operations import Depends, Application
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import Response
 from pydantic import BaseModel
 
 from ..router_helpers import (
@@ -56,7 +59,7 @@ def _peek_runtime():
     return module.peek_embedding_runtime() if module is not None else None
 
 
-def register_embedding_runtime_routes(app: FastAPI, server: "WebChatServer") -> None:
+def register_embedding_runtime_routes(app: Application, server: "WebChatServer") -> None:
     require_auth = cookie_auth_dependency(server._enforce_cookie_auth)
 
     async def require_admin(request: Request, _: None = Depends(require_auth)) -> None:

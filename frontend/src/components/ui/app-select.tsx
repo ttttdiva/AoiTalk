@@ -6,7 +6,9 @@ import type { SelectRootChangeEventDetails } from "@base-ui/react/select";
 import {
   Select,
   SelectContent,
+  SelectGroup,
   SelectItem,
+  SelectLabel,
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
@@ -70,30 +72,28 @@ function optionValue(value: unknown, label: React.ReactNode) {
   return "";
 }
 
-function collectOptions(children: React.ReactNode): SelectOption[] {
-  const options: SelectOption[] = [];
+type SelectEntry = SelectOption | { group: string; options: SelectOption[] };
 
-  const visit = (nodes: React.ReactNode) => {
+function collectEntries(children: React.ReactNode): SelectEntry[] {
+  const entries: SelectEntry[] = [];
+  const visit = (nodes: React.ReactNode, target: SelectEntry[] = entries) => {
     React.Children.forEach(nodes, (child) => {
       if (!React.isValidElement(child)) return;
-
-      if (child.type === React.Fragment || child.type === "optgroup") {
-        visit((child.props as { children?: React.ReactNode }).children);
-        return;
+      if (child.type === React.Fragment) {
+        visit((child.props as { children?: React.ReactNode }).children, target);
+      } else if (child.type === "optgroup") {
+        const props = child.props as React.OptgroupHTMLAttributes<HTMLOptGroupElement>;
+        const options: SelectEntry[] = [];
+        visit(props.children, options);
+        target.push({ group: props.label ?? "", options: options.filter((item): item is SelectOption => "value" in item).map(item => ({ ...item, disabled: item.disabled || props.disabled === true })) });
+      } else if (child.type === "option") {
+        const props = child.props as React.OptionHTMLAttributes<HTMLOptionElement>;
+        target.push({ value: optionValue(props.value, props.children), label: props.children, disabled: props.disabled === true });
       }
-
-      if (child.type !== "option") return;
-      const props = child.props as React.OptionHTMLAttributes<HTMLOptionElement>;
-      options.push({
-        value: optionValue(props.value, props.children),
-        label: props.children,
-        disabled: props.disabled === true,
-      });
     });
   };
-
   visit(children);
-  return options;
+  return entries;
 }
 
 function internalValue(value: string | null | undefined) {
@@ -218,7 +218,33 @@ export function AppSelect({
   ...triggerProps
 }: AppSelectProps) {
   const contentRef = React.useRef<HTMLDivElement>(null);
-  const options = React.useMemo(() => collectOptions(children), [children]);
+  const entries = React.useMemo(() => collectEntries(children), [children]);
+  const options = React.useMemo(() => entries.flatMap(entry => "group" in entry ? entry.options : [entry]), [entries]);
+  const keyboardOpen = React.useRef(false);
+  const triggerRef = React.useRef<HTMLButtonElement>(null);
+  // 開閉は常にここで持つ。Esc が親のキー処理に飲まれても、確実に閉じてトリガーへフォーカスを戻すため。
+  const [innerOpen, setInnerOpen] = React.useState(false);
+  const openState = open ?? innerOpen;
+  const openRef = React.useRef(openState);
+  React.useEffect(() => {
+    openRef.current = openState;
+  }, [openState]);
+  // While open, Esc closes it wherever focus is (focus can stay outside the popup, e.g. on the
+  // trigger, where the popup's own key handler never sees the key).
+  React.useEffect(() => {
+    if (!openState) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      window.setTimeout(() => {
+        if (!openRef.current) return;
+        setInnerOpen(false);
+        onOpenChange?.(false);
+        triggerRef.current?.focus({ preventScroll: true });
+      }, 0);
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [openState, onOpenChange]);
   const items = React.useMemo(
     () =>
       options.map((option) => ({
@@ -251,20 +277,24 @@ export function AppSelect({
       items={items}
       itemToStringValue={(itemValue) => externalValue(itemValue)}
       name={name}
-      onOpenChange={(nextOpen, details) => onOpenChange?.(nextOpen, details)}
+      onOpenChange={(nextOpen, details) => {
+        setInnerOpen(nextOpen);
+        if (nextOpen) keyboardOpen.current = details.event?.type === "keydown";
+        onOpenChange?.(nextOpen, details);
+      }}
       onOpenChangeComplete={(nextOpen) => {
-        if (nextOpen) {
+        if (nextOpen && keyboardOpen.current) {
           queueMicrotask(() => focusCurrentSelectOption(contentRef.current));
         }
         onOpenChangeComplete?.(nextOpen);
       }}
       onValueChange={handleValueChange}
-      open={open}
+      open={openState}
       readOnly={readOnly}
       required={required}
       value={controlledValue}
     >
-      <SelectTrigger id={id} size={size} {...triggerProps}>
+      <SelectTrigger ref={triggerRef} id={id} size={size} {...triggerProps}>
         {triggerContent !== undefined ? (
           <SelectValue>{triggerContent}</SelectValue>
         ) : (
@@ -277,21 +307,34 @@ export function AppSelect({
         className={contentClassName}
         onKeyDownCapture={(event) => {
           onContentKeyDownCapture?.(event);
+          if (event.key === "Escape") {
+            // Base UI が Esc で閉じるのが通常の経路（reason も渡る）。親のキー処理に飲まれて閉じなかった場合だけ、
+            // 次のタスクで強制的に閉じてトリガーへフォーカスを戻す。
+            window.setTimeout(() => {
+              if (!openRef.current) return;
+              setInnerOpen(false);
+              onOpenChange?.(false);
+              triggerRef.current?.focus({ preventScroll: true });
+            }, 0);
+          }
           handleSelectKeyboardNavigation(contentRef.current, event);
         }}
         positionerClassName={positionerClassName}
         container={container}
       >
-        {options.map((option, index) => (
-          <SelectItem
-            key={`${option.value}:${index}`}
-            value={internalValue(option.value)}
-            disabled={option.disabled}
-            showIndicator={showSelectedIndicator}
-          >
-            {option.label}
-          </SelectItem>
-        ))}
+        {entries.map((entry, index) => {
+          const renderOption = (option: SelectOption, key: string) => (
+            <SelectItem key={key} value={internalValue(option.value)} disabled={option.disabled} showIndicator={showSelectedIndicator}>
+              {option.label}
+            </SelectItem>
+          );
+          return "group" in entry ? (
+            <SelectGroup key={`group:${index}`}>
+              <SelectLabel>{entry.group}</SelectLabel>
+              {entry.options.map((option, optionIndex) => renderOption(option, `${option.value}:${optionIndex}`))}
+            </SelectGroup>
+          ) : renderOption(entry, `${entry.value}:${index}`);
+        })}
       </SelectContent>
     </Select>
   );

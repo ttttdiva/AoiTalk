@@ -156,6 +156,44 @@ export async function canWriteProjectWithExecutor(
   );
 }
 
+/** Revalidate a Project read ACL on a caller-supplied transaction executor. */
+export async function canReadProjectWithExecutor(
+  executor: typeof db,
+  projectId: string,
+  user: ConversationScopeUser,
+): Promise<boolean> {
+  let normalizedProjectId: string;
+  try {
+    normalizedProjectId = normalizeUuid(projectId, "project_id");
+  } catch (error) {
+    if (error instanceof ConversationScopeError) return false;
+    throw error;
+  }
+  const [project] = await executor
+    .select({ ownerId: projects.ownerId })
+    .from(projects)
+    .where(and(eq(projects.id, normalizedProjectId), isNull(projects.deletedAt)))
+    .limit(1)
+    .for("update");
+  if (!project) return false;
+  if (user.role === "admin" || project.ownerId === user.id) return true;
+
+  const [membership] = await executor
+    .select({ permissions: projectMembers.permissions })
+    .from(projectMembers)
+    .where(
+      and(
+        eq(projectMembers.projectId, normalizedProjectId),
+        eq(projectMembers.userId, user.id),
+      ),
+    )
+    .limit(1)
+    .for("update");
+  return Boolean(
+    membership && hasProjectPermission(membership.permissions, "read"),
+  );
+}
+
 export async function validateAppConversationScope(options: {
   appId: string | null | undefined;
   appTargetId?: string | null;
@@ -453,18 +491,38 @@ export async function canManageConversationSession(
   return participantRole === "owner" || participantRole === "admin";
 }
 
+/**
+ * Whether a user may open and read a conversation: the session owner or any
+ * joined participant (owner / admin / member). Project read is already
+ * enforced by getLiveConversationSession. Unlike canManage*, this does not
+ * grant managing the session, only reading it and marking it read.
+ */
+export async function canReadConversationSession(
+  id: string,
+  user: ConversationScopeUser,
+): Promise<boolean> {
+  const session = await getLiveConversationSession(id, user.id);
+  if (!session) return false;
+  if (session.userId === user.id) return true;
+
+  const participantRole = await getJoinedParticipantRole(id, user.id);
+  return ["owner", "admin", "member"].includes(participantRole ?? "");
+}
+
+/**
+ * Whether a user may post a human message to a conversation: the session
+ * owner or any joined participant (owner / admin / member). Project read
+ * is already enforced by getLiveConversationSession. Project write is
+ * deliberately not required here: posting to a shared conversation you
+ * were invited to is conversation participation, not a project-resource
+ * mutation (project files and settings keep their own write gates).
+ */
 export async function canWriteConversationSession(
   id: string,
   user: ConversationScopeUser,
 ): Promise<boolean> {
   const session = await getLiveConversationSession(id, user.id);
   if (!session) return false;
-  if (
-    session.projectId &&
-    !(await canWriteProject(String(session.projectId), user))
-  ) {
-    return false;
-  }
   if (session.userId === user.id) return true;
 
   const participantRole = await getJoinedParticipantRole(id, user.id);
@@ -489,9 +547,12 @@ export async function canWriteLockedConversationSession(
 ): Promise<boolean> {
   if (!session || session.deletedAt) return false;
 
+  // Same participation rule as canWriteConversationSession: revalidate
+  // project *read* (not write) after the session row lock, so a project
+  // membership revoked between the preflight and INSERT still blocks.
   if (session.projectId) {
     if (
-      !(await canWriteProjectWithExecutor(
+      !(await canReadProjectWithExecutor(
         executor,
         String(session.projectId),
         user,
@@ -567,23 +628,32 @@ export async function resumeConversationSession(
   const accessible = await getConversationSessionForUser(id, user.id, true);
   if (!accessible) return null;
 
+  // Opening a conversation is conversation participation, not a project
+  // mutation: getConversationSessionForUser already confirmed that the
+  // caller is the session owner or a joined participant with project read.
+  // An invited participant (role member) may therefore open it; project
+  // write is not required. Non-participants are still denied above.
+  const participantRole =
+    existing.userId === user.id
+      ? null
+      : await getJoinedParticipantRole(id, user.id);
   if (
-    existing.projectId &&
-    !(await canWriteProject(String(existing.projectId), {
-      id: user.id,
-      role: user.role,
-    }))
+    existing.userId !== user.id &&
+    !["owner", "admin", "member"].includes(participantRole ?? "")
   ) {
     return null;
   }
-  if (existing.userId !== user.id) {
-    const participantRole = await getJoinedParticipantRole(id, user.id);
-    if (participantRole !== "owner" && participantRole !== "admin") {
-      return null;
-    }
-  }
 
   if (existing.deletedAt) {
+    // Restoring a deleted conversation stays with the owner and admin
+    // participants. A plain member may only open a live conversation.
+    if (
+      existing.userId !== user.id &&
+      participantRole !== "owner" &&
+      participantRole !== "admin"
+    ) {
+      return null;
+    }
     const shouldRepair = await hasMessagesAfterDeletion(id, existing.deletedAt);
     if (!shouldRepair) return null;
   }

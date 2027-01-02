@@ -51,16 +51,21 @@ def build_docs_search_telemetry(
     latency_ms: float,
     index: Optional[DocsIndexSearchTelemetry],
     docs_rag_enabled: bool,
+    semantic_skipped_exact: bool = False,
 ) -> DocsSearchTelemetry:
     lexical_attempted = True
-    semantic_attempted = bool(str(query or "").strip()) and docs_rag_enabled
+    semantic_attempted = (
+        bool(str(query or "").strip())
+        and docs_rag_enabled
+        and not semantic_skipped_exact
+    )
     if lexical_attempted and semantic_attempted:
         retrieval_mode = "hybrid_execution"
     elif semantic_attempted:
         retrieval_mode = "semantic_execution"
     else:
         retrieval_mode = "lexical_execution"
-    fallback_reason = None
+    fallback_reason = "exact_match_skip" if semantic_skipped_exact else None
     if semantic_attempted and semantic_count == 0 and index is not None:
         fallback_reason = index.fallback_reason
     return DocsSearchTelemetry(

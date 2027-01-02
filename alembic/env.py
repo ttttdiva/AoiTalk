@@ -13,12 +13,16 @@ from dotenv import load_dotenv
 from sqlalchemy import engine_from_config, pool
 
 from src.memory.config import postgres_search_path, validate_isolated_schema_heads
-from src.memory.migration_guard import refuse_shared_database_from_worktree
+from src.memory.migration_guard import (
+    refuse_shared_database_from_worktree,
+)
 from src.memory.models import Base
+from src.runtime_paths import home_for
 
-# .env から POSTGRES_* を読み込み、alembic.ini の sqlalchemy.url を上書きする。
-# これにより Windows と Linux/WSL2 で別の DB 接続先を .env だけで切り替え可能。
-load_dotenv()
+# Migration code belongs to the selected commit. Credentials and the worktree
+# database boundary belong to the checkout that started it.
+_HOME_ROOT = home_for(Path(__file__).resolve().parents[1])
+load_dotenv(_HOME_ROOT / ".env")
 
 config = context.config
 
@@ -28,8 +32,8 @@ if config.config_file_name is not None and not any(
 ):
     # Keep application loggers active when tests/runtime invoke Alembic in
     # process.  The default ``disable_existing_loggers=True`` silences
-    # ``src.bot.discord_bot`` after the first migration and makes subsequent
-    # Discord ingress diagnostics (including reply failures) disappear.
+    # already-created application loggers after the first migration and makes
+    # their later diagnostics (including reply failures) disappear.
     fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 _pg_host = os.getenv("POSTGRES_HOST")
@@ -37,7 +41,7 @@ _pg_port = os.getenv("POSTGRES_PORT")
 _pg_user = os.getenv("POSTGRES_USER")
 _pg_password = os.getenv("POSTGRES_PASSWORD")
 _pg_db = os.getenv("POSTGRES_DB")
-if all([_pg_host, _pg_port, _pg_user, _pg_password, _pg_db]):
+if not config.attributes.get("bound_database_url") and all([_pg_host, _pg_port, _pg_user, _pg_password, _pg_db]):
     _safe_user = quote_plus(str(_pg_user))
     _safe_password = quote_plus(str(_pg_password))
     config.set_main_option(
@@ -142,7 +146,7 @@ def run_migrations_online() -> None:
 
 # CLI and application startup both reach the database through this file.
 refuse_shared_database_from_worktree(
-    Path(__file__).resolve().parents[1],
+    _HOME_ROOT,
     config.get_main_option("sqlalchemy.url"),
     _configured_postgres_schema(),
 )

@@ -43,3 +43,6 @@ class LocalControlBridge:
 
     async def computer(self, action: str, **params: Any) -> Any:
         return await self._desktop.computer(action, **params)
+
+    async def wait_desktop_idle(self) -> None:
+        await self._desktop.wait_idle()

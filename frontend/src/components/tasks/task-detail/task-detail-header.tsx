@@ -8,17 +8,11 @@ import {
   Plus,
   MoreHorizontal,
   CircleDot,
+  Pencil,
 } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
-import {
-  Select,
-  SelectContent,
-  SelectGroup,
-  SelectItem,
-  SelectLabel,
-  SelectTrigger,
-} from "@/components/ui/select";
+import { TaskProjectPicker, type TaskProjectOption } from "@/components/tasks/task-detail/task-project-picker";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -42,25 +36,11 @@ import {
   formatDuration,
   formatTimeRange,
 } from "@/components/tasks/task-detail/task-detail-utils";
-import { toast } from "sonner";
+
 
 type SlashCandidate = ReturnType<
   typeof import("@/components/tasks/task-form-utils").buildTaskCommandCandidates
 >;
-
-type ProjectOption = {
-  id: string;
-  name: string;
-  space_id?: string | null;
-  source?: string;
-  can_write?: boolean;
-};
-
-function isWritableProject(project: ProjectOption | undefined): boolean {
-  return Boolean(
-    project && project.source !== "remote" && project.can_write !== false,
-  );
-}
 
 export function TaskDetailHeader({
   task,
@@ -83,6 +63,8 @@ export function TaskDetailHeader({
   immediateUpdate,
   handleOpenInChat,
   handleRunAgentTriage,
+  dispatchingTask = false,
+  handleDispatchTask,
   handleDuplicate,
   handleDelete,
   handleDialogOpenChange,
@@ -96,7 +78,7 @@ export function TaskDetailHeader({
   titleInputRef: RefObject<HTMLInputElement | null>;
   slashCandidates: SlashCandidate;
   entryFocus?: TimeEntry | null;
-  allProjects: ProjectOption[];
+  allProjects: TaskProjectOption[];
   spaces: { id: string; name: string }[];
   openingChat: boolean;
   triagingAgent: boolean;
@@ -113,13 +95,15 @@ export function TaskDetailHeader({
   ) => Promise<Task | null> | void;
   handleOpenInChat: () => void;
   handleRunAgentTriage: () => void;
+  dispatchingTask?: boolean;
+  handleDispatchTask?: () => void;
   handleDuplicate: () => void;
   handleDelete: () => void;
   handleDialogOpenChange: (open: boolean) => void;
   readOnly?: boolean;
 }) {
   return (
-    <div className="min-w-0 border-b border-border pb-4 pt-1">
+    <div className="min-w-0 border-b border-border pb-3">
       {editingTitle && !readOnly ? (
         <SlashCommandInput
           inputRef={titleInputRef}
@@ -132,28 +116,31 @@ export function TaskDetailHeader({
           onSubmitIntent={onTitleSubmitIntent}
           submitOnEnter={!effectiveTaskId}
           onParseSlashCommands={onParseSlashCommands}
-          className="h-auto border-none py-0 pl-0 pr-8 text-2xl font-semibold tracking-tight shadow-none focus-visible:ring-0 md:text-2xl"
+          className="h-auto border-none py-1 pl-0 pr-8 text-2xl font-semibold tracking-tight shadow-none focus-visible:ring-2 focus-visible:ring-ring/50 md:text-2xl"
           autoFocus
           onNavigateDown={focusDescriptionEditor}
         />
       ) : (
-        <h1
-          className={
-            readOnly
-              ? "min-w-0 whitespace-normal pr-8 text-2xl font-semibold leading-snug tracking-tight [overflow-wrap:anywhere]"
-              : "min-w-0 cursor-pointer whitespace-normal pr-8 text-2xl font-semibold leading-snug tracking-tight transition-colors [overflow-wrap:anywhere] hover:text-primary/80"
-          }
-          onClick={readOnly ? undefined : () => setEditingTitle(true)}
-        >
-          {editTitle || task.title}
+        <h1 className="min-w-0 pr-8 text-2xl font-semibold leading-snug tracking-tight [overflow-wrap:anywhere]">
+          {readOnly ? (editTitle || task.title) : (
+            <button
+              type="button"
+              title="タスク名を編集"
+              className="group flex w-full max-w-full items-start gap-2 rounded text-left transition-colors hover:text-primary focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-2"
+              onClick={() => setEditingTitle(true)}
+            >
+              <span className="min-w-0 [overflow-wrap:anywhere]">{editTitle || task.title}</span>
+              <Pencil className="mt-1 size-3.5 shrink-0 text-muted-foreground opacity-70 group-hover:opacity-100 group-focus-visible:opacity-100" aria-hidden="true" />
+            </button>
+          )}
         </h1>
       )}
       {entryFocus && (
-        <div className="mt-3 rounded-xl border border-border/60 bg-muted/30 p-4">
+        <div className="mt-2 rounded-md border border-border bg-muted/30 p-3">
           <div className="flex items-start justify-between gap-3">
             <div className="min-w-0">
-              <p className="text-[11px] font-medium uppercase tracking-[0.18em] text-muted-foreground">
-                Time Entry
+              <p className="text-xs font-medium text-muted-foreground">
+                作業時間の記録
               </p>
               <p className="mt-1 truncate text-sm text-muted-foreground">
                 {entryFocus.project_name || "プロジェクト未設定"}
@@ -173,70 +160,19 @@ export function TaskDetailHeader({
           </div>
         </div>
       )}
-      <div className="mt-3 flex flex-wrap items-center gap-2">
+      <div className="mt-2 flex flex-wrap items-center gap-2">
         {/* プロジェクト表示 */}
-        {task.project_id && allProjects.length > 1 && (
-          <div className="flex min-w-0 items-center gap-2">
-            <span className="text-xs text-muted-foreground">📁</span>
-            <Select
-              value={task.project_id}
-              disabled={readOnly}
-              onValueChange={(v) => {
-                if (!v || v === task.project_id || readOnly) return;
-                const targetProject = allProjects.find(
-                  (project) => project.id === v,
-                );
-                if (!isWritableProject(targetProject)) {
-                  toast.error("読み取り専用プロジェクトへは移動できません");
-                  return;
-                }
-                void immediateUpdate({ project_id: v });
-              }}
-            >
-              <SelectTrigger className="h-6 w-auto max-w-full border-none px-1 text-xs text-muted-foreground shadow-none hover:text-foreground">
-                <span className="truncate">
-                  {allProjects.find((p) => p.id === task.project_id)?.name ||
-                    "不明"}
-                </span>
-              </SelectTrigger>
-              <SelectContent>
-                {spaces.map((s) => {
-                  const group = allProjects.filter((p) => p.space_id === s.id);
-                  if (group.length === 0) return null;
-                  return (
-                    <SelectGroup key={s.id}>
-                      <SelectLabel>{s.name}</SelectLabel>
-                      {group.map((p) => (
-                        <SelectItem
-                          key={p.id}
-                          value={p.id}
-                          disabled={!isWritableProject(p)}
-                        >
-                          {p.name}
-                        </SelectItem>
-                      ))}
-                    </SelectGroup>
-                  );
-                })}
-                {allProjects.some((p) => !p.space_id) && (
-                  <SelectGroup>
-                    <SelectLabel>(スペースなし)</SelectLabel>
-                    {allProjects
-                      .filter((p) => !p.space_id)
-                      .map((p) => (
-                        <SelectItem
-                          key={p.id}
-                          value={p.id}
-                          disabled={!isWritableProject(p)}
-                        >
-                          {p.name}
-                        </SelectItem>
-                      ))}
-                  </SelectGroup>
-                )}
-              </SelectContent>
-            </Select>
-          </div>
+        {task.project_id && (
+          <TaskProjectPicker
+            projectId={task.project_id}
+            projects={allProjects}
+            spaces={spaces}
+            readOnly={readOnly}
+            onMove={async (id) => {
+              const result = await immediateUpdate({ project_id: id, project_move_tree: true, parent_task_id: null });
+              return !effectiveTaskId || Boolean(result && result.project_id === id);
+            }}
+          />
         )}
 
         <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
@@ -256,15 +192,21 @@ export function TaskDetailHeader({
             </Button>
           )}
           <DropdownMenu>
-            <DropdownMenuTrigger className="inline-flex size-8 items-center justify-center rounded border border-border bg-transparent text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground">
+            <DropdownMenuTrigger aria-label="タスクのその他の操作" title="タスクのその他の操作" className="inline-flex size-8 items-center justify-center rounded border border-border bg-transparent text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-2 focus-visible:outline-ring">
               <MoreHorizontal className="size-4" />
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end" className="w-56 min-w-56">
-              <DropdownMenuLabel>Task</DropdownMenuLabel>
+              <DropdownMenuLabel>タスクの操作</DropdownMenuLabel>
               {effectiveTaskId ? (
                 <>
                   {!readOnly && (
                     <>
+                      {handleDispatchTask && !["closed", "done", "completed", "cancelled"].includes(task.status) && (
+                        <DropdownMenuItem disabled={dispatchingTask} onClick={() => void handleDispatchTask()}>
+                          <CircleDot className="size-4" />
+                          {dispatchingTask ? "着手を依頼中…" : "AoiDotsに着手させる"}
+                        </DropdownMenuItem>
+                      )}
                       <DropdownMenuItem
                         mnemonic="A"
                         disabled={triagingAgent}

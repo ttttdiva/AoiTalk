@@ -5,6 +5,7 @@ import useSWR from "swr";
 import { Button } from "@/components/ui/button";
 import { HelpPopover } from "@/components/ui/help-popover";
 import { mediaBrandPortfolioApi, portfolioReadOptions } from "@/lib/media-brand-portfolio-api";
+import { describeSettingsSaveError } from "@/components/settings/settings-connection";
 
 export function PersonaPortfolioPanel({ onSaved, setupBlockedReason }: { onSaved: () => Promise<unknown>; setupBlockedReason?: string }) {
   const options = portfolioReadOptions;
@@ -59,22 +60,24 @@ export function PersonaPortfolioPanel({ onSaved, setupBlockedReason }: { onSaved
         if (readback.owner_user_id !== owner || readback.source.sha256 !== sha || readback.status !== "ready") throw new Error("登録後の読戻しでowner・原文SHA・登録状態が一致しません。構成を再取得して確認してください。");
         await portfolio.mutate(readback, { revalidate: false }); await onSaved();
       });
-    } catch (cause) { try { setUncertain(Boolean(localStorage.getItem(storageKey))); } catch { setUncertain(true); } setError(cause instanceof Error ? cause.message : "初期構成の保存結果を確認できません。構成を再取得してください。"); }
+    } catch (cause) { try { setUncertain(Boolean(localStorage.getItem(storageKey))); } catch { setUncertain(true); } setError(describeSettingsSaveError(cause, "初期構成の保存結果を確認できません。構成を再取得してください。")); }
     finally { lock.current = false; setBusy(false); }
   };
 
-  return <div className="relative rounded-xl border bg-card p-4">
+  const registeredCount = current?.brands.filter(brand => brand.persona && brand.project_id).length ?? 0;
+  return <div className="relative rounded-md border border-border bg-card p-3">
     <details open={Boolean(error || portfolio.error || definition.error) || current?.status !== "ready"} aria-label="SNS v6の人格構成">
       <summary className="cursor-pointer pr-7 text-sm font-semibold">SNS v6 · 8人格のProject構成{current?.status === "ready" ? "（登録済み）" : ""}</summary>
       <div className="mt-3 space-y-3">
       {(error || portfolio.error || definition.error || (current && source && !matching)) && <p role="alert" className="text-sm text-destructive">{error || (current && source && !matching ? "構成と原文のSHAが一致しません。構成を再取得してください。" : "SNS v6の構成を取得できませんでした。構成を再取得してください。")}</p>}
       {portfolio.isValidating || definition.isValidating ? <p role="status" className="text-sm">SNS v6の構成を確認中…</p> : null}
-      {source && <ul className="grid gap-2 text-sm sm:grid-cols-2 xl:grid-cols-4">{source.brands.map(brand => {
-        const configured = current?.brands.find(b => b.definition.brand_key === brand.brand_key);
-        return <li key={brand.brand_key} className="min-w-0 rounded-lg border p-3"><span className="block break-words font-medium">{brand.display_name}</span><span className="mt-1 block text-xs text-muted-foreground">{portfolio.error || !current ? "登録状態を確認中" : configured?.persona && configured.project_id ? "人格・Project登録済み" : "このログインでは未登録"}</span><span className="mt-1 block break-words text-xs text-muted-foreground">{brand.channels.map(c => c.platform).join(" / ")} · 媒体候補</span></li>;
-      })}</ul>}
+      {source && matching && !portfolio.error && <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground"><span>登録数 {registeredCount} / {source.brands.length} 人格</span>{current.status !== "ready" && registeredCount === 0 && <span>このログインでは未登録</span>}</div>}
       <div className="flex flex-wrap gap-2"><Button variant="outline" size="sm" disabled={busy} onClick={() => { setError(""); void Promise.all([reload(), definition.mutate()]); }}>構成を再取得</Button>
         {current?.status !== "ready" && <Button size="sm" disabled={busy || Boolean(setupBlockedReason) || !matching || Boolean(portfolio.error || definition.error)} onClick={() => void setup(uncertain)}>{busy ? "保存・照合中…" : uncertain ? "同じ登録操作を照合して再開" : "この8人格の初期構成を用意"}</Button>}</div>
+      {source && <ul className="grid gap-2 text-sm sm:grid-cols-2 xl:grid-cols-4">{source.brands.map(brand => {
+        const configured = current?.brands.find(b => b.definition.brand_key === brand.brand_key);
+        return <li key={brand.brand_key} className="min-w-0 rounded-md border border-border p-2.5"><span className="block break-words font-medium">{brand.display_name}</span>{registeredCount > 0 && registeredCount < source.brands.length && <span className="mt-1 block text-xs text-muted-foreground">{configured?.persona && configured.project_id ? "登録済み" : "未登録"}</span>}<span className="mt-1 block break-words text-xs text-muted-foreground">{brand.channels.map(c => c.platform).join(" / ")} · 媒体候補</span></li>;
+      })}</ul>}
       {setupBlockedReason && current?.status !== "ready" && <p role="status" className="text-sm">{setupBlockedReason}</p>}
       {uncertain && current?.status !== "ready" && <p role="status" className="text-sm">保存結果は未確認です。本人の再開操作では保存状態を確認し、未登録の場合だけ同じbody・冪等キーで登録を照合します。</p>}
       {source && <details className="text-xs text-muted-foreground"><summary className="cursor-pointer">確認済み原文</summary><p className="mt-1 break-words">{source.source.filename}</p><p className="break-all">SHA-256: {source.source.sha256}</p></details>}

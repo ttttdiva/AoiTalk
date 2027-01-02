@@ -1,0 +1,14 @@
+.files { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px; margin: 4px 0 6px; padding: 0; list-style: none; }
+.files li { position: relative; display: flex; max-width: 100%; }
+.files .tile { display: flex; align-items: center; gap: 6px; max-width: 100%; min-height: 36px; padding: 4px 30px 4px 10px; border: 1px solid var(--border);
+  border-radius: 9px; background: var(--muted); color: inherit; font-size: var(--text-support); font-weight: 500; text-decoration: none; }
+.files .tile:last-child { padding-right: 10px; }
+.files .tile span { max-width: 16em; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.files .tile small { flex: none; color: var(--muted-foreground); }
+.files .tile:has(img) { padding: 0; overflow: hidden; }
+.files .tile img { display: block; width: auto; height: 96px; min-width: 56px; max-width: min(220px, 60vw); object-fit: cover; }
+.files .off { position: absolute; top: 3px; right: 3px; width: 24px; height: 24px; min-height: 24px; padding: 0; border-radius: 50%; justify-content: center;
+  background: var(--background); border: 1px solid var(--border); }
+.files .off :is(svg, img) { width: 14px; height: 14px; }
+.files .picture { display: block; padding: 0; border: 0; border-radius: 9px; overflow: hidden; background: var(--muted); cursor: zoom-in; }
+.files .picture img { display: block; min-width: 64px; min-height: 64px; max-width: min(420px, 70vw); max-height: 320px; object-fit: contain; }

@@ -1,0 +1,36 @@
+.archive, .dialog footer, .choices { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
+.archive { font-size:var(--text-item); min-width:0; }
+.archive button svg { width:16px; height:16px; }
+.scope { color:var(--muted-foreground); font-size:var(--text-support); overflow-wrap:anywhere; }
+.scope { flex:1 1 13rem; min-width:0; display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical; overflow:hidden; }
+.archive > p { flex-basis:100%; }
+.dialog {
+  width:min(38rem,calc(100vw - 24px));
+  max-height:calc(100dvh - 24px);
+  border:1px solid var(--border);
+  border-radius:var(--menu-radius);
+  background:var(--background);
+  color:var(--foreground);
+  box-shadow:var(--menu-shadow);
+  padding:0;
+  overflow-wrap:anywhere;
+  font-size:var(--text-body);
+}
+.dialog[open] { display:flex; flex-direction:column; }
+.dialog h2 { flex:none; padding:16px 20px 12px; font-size:var(--text-heading); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.dialog h2 span { color:var(--muted-foreground); font-weight:500; }
+.body { display:grid; gap:12px; padding:4px 20px 16px; overflow:auto; overscroll-behavior:contain; }
+.dialog fieldset { min-width:0; margin:0; padding:0; border:0; }
+.dialog legend { padding:0; margin-bottom:6px; font-weight:600; }
+.dialog .body label { display:flex; gap:8px; align-items:center; min-height:32px; cursor:pointer; }
+.dialog input { margin:0; width:16px; height:16px; flex:none; }
+.choices label { border-radius:var(--radius); padding:6px 10px; border:1px solid var(--input); }
+.choices label:has(:checked) { border-color:var(--primary); color:var(--accent-foreground); background:var(--accent); }
+.filters { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,14rem),1fr)); column-gap:8px; }
+.dialog footer { flex:none; justify-content:flex-end; padding:12px 20px; border-top:1px solid var(--border); }
+.files { border-radius:var(--radius); border:1px solid var(--border); padding:4px; max-height:32dvh; overflow:auto; font-size:var(--text-item); }
+.entry { display:grid; grid-template-columns:32px minmax(0,1fr); align-items:center; }
+.entry button { padding:4px; }
+.entry button[aria-expanded=false] svg { transform:rotate(-90deg); }
+.entry:hover { background:var(--muted); }
+.nested { margin-inline-start:16px; border-inline-start:1px solid var(--border); }

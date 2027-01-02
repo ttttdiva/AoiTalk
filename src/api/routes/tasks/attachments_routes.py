@@ -10,8 +10,12 @@ from datetime import datetime
 from urllib.parse import quote
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, Response
+from src.api.operations import Operations, Depends
+from ...uploads import upload_source
+from ....services.upload_staging import workspace_upload_directory
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import FileResponse, Response
 from pydantic import BaseModel
 from sqlalchemy import select
 
@@ -33,7 +37,7 @@ class TaskAttachmentLookupResponse(BaseModel):
     url: str
 
 
-def register_attachment_routes(router: APIRouter, ctx: TaskRouterContext) -> None:
+def register_attachment_routes(router: Operations, ctx: TaskRouterContext) -> None:
     require_auth_dependency = ctx.require_auth_dependency
     get_db_manager = ctx.get_db_manager
     service = ctx.service
@@ -47,7 +51,6 @@ def register_attachment_routes(router: APIRouter, ctx: TaskRouterContext) -> Non
     _resolve_attachment_file = ctx.resolve_attachment_file
     _is_safe_storage_path = ctx.is_safe_workspace_path
     _unique_target_path = ctx.unique_target_path
-    _write_unique_target_file = ctx.write_unique_target_file
     _attachment_kind = ctx.attachment_kind
 
     @router.get(
@@ -250,7 +253,6 @@ def register_attachment_routes(router: APIRouter, ctx: TaskRouterContext) -> Non
     async def upload_task_attachment(
         task_id: str,
         request: Request,
-        file: UploadFile = File(...),
         _auth=Depends(require_auth_dependency),
     ):
         user_id, _ = await _get_current_user(request)
@@ -261,59 +263,54 @@ def register_attachment_routes(router: APIRouter, ctx: TaskRouterContext) -> Non
             task = await _load_task_for_attachment(
                 session, user_id=user_id, task_id=task_id, permission="write"
             )
-            file_name = _sanitize_file_name(file.filename or "uploaded-file")
-
-            content = await file.read(50 * 1024 * 1024 + 1)
-            if len(content) > 50 * 1024 * 1024:
-                raise HTTPException(
-                    status_code=413,
-                    detail="ファイルサイズは 50 MB までです",
+            directory = workspace_upload_directory(ctx.workspace_root)
+            async with upload_source(request, user_id, directory=directory) as source:
+                file_name = _sanitize_file_name(source.name)
+                # Every project storage writer uses this row lock.  Re-check the
+                # permission after waiting for the lock so a membership revoke or
+                # role downgrade cannot race an upload already admitted above.
+                project = await ProjectRepository.get_by_id_for_update(
+                    session, task.project_id
+                )
+                if project is None:
+                    raise HTTPException(status_code=404, detail="Project not found")
+                await service.require_project_permission(
+                    session,
+                    project_id=task.project_id,
+                    user_id=user_id,
+                    permission="write",
                 )
 
-            # Every project storage writer uses this row lock.  Re-check the
-            # permission after waiting for the lock so a membership revoke or
-            # role downgrade cannot race an upload already admitted above.
-            project = await ProjectRepository.get_by_id_for_update(
-                session, task.project_id
-            )
-            if project is None:
-                raise HTTPException(status_code=404, detail="Project not found")
-            await service.require_project_permission(
-                session,
-                project_id=task.project_id,
-                user_id=user_id,
-                permission="write",
-            )
+                _, root_path = await _project_storage_root(task.project_id)
+                target_dir = root_path / "attachments" / "tasks" / str(task.id)
+                if not _is_safe_storage_path(root_path, target_dir):
+                    raise HTTPException(status_code=400, detail="Invalid attachment path")
+                target_dir.mkdir(parents=True, exist_ok=True)
+                usage = await asyncio.to_thread(
+                    calculate_storage_usage,
+                    root_path,
+                    strict=True,
+                )
+                quota_mb = 1000 if project.storage_quota_mb is None else project.storage_quota_mb
+                quota_bytes = max(0, int(quota_mb)) * 1024 * 1024
+                if usage["total_bytes"] + source.size > quota_bytes:
+                    raise HTTPException(status_code=413, detail="Project storage quota exceeded")
 
-            _, root_path = await _project_storage_root(task.project_id)
-            target_dir = root_path / "attachments" / "tasks" / str(task.id)
-            if not _is_safe_storage_path(root_path, target_dir):
-                raise HTTPException(status_code=400, detail="Invalid attachment path")
-            target_dir.mkdir(parents=True, exist_ok=True)
-            usage = await asyncio.to_thread(
-                calculate_storage_usage,
-                root_path,
-                strict=True,
-            )
-            quota_mb = 1000 if project.storage_quota_mb is None else project.storage_quota_mb
-            quota_bytes = max(0, int(quota_mb)) * 1024 * 1024
-            if usage["total_bytes"] + len(content) > quota_bytes:
-                raise HTTPException(status_code=413, detail="Project storage quota exceeded")
-
-            target_path = _write_unique_target_file(target_dir, file_name, content)
-            created_path = target_path
-            if not _is_safe_storage_path(root_path, target_path):
-                raise HTTPException(status_code=400, detail="Invalid attachment path")
+                target_path = _unique_target_path(target_dir, file_name)
+                source.path.replace(target_path)
+                created_path = target_path
+                if not _is_safe_storage_path(root_path, target_path):
+                    raise HTTPException(status_code=400, detail="Invalid attachment path")
 
             relative_path = target_path.relative_to(root_path).as_posix()
-            mime_type = file.content_type or mimetypes.guess_type(file_name)[0]
+            mime_type = source.content_type or mimetypes.guess_type(file_name)[0]
             attachment = TaskAttachment(
                 task_id=task.id,
                 project_id=task.project_id,
                 file_path=relative_path,
                 display_name=target_path.name,
                 mime_type=mime_type,
-                size_bytes=len(content),
+                size_bytes=source.size,
                 kind=_attachment_kind(mime_type, file_name),
                 created_by=user_id,
                 attachment_metadata={},
@@ -366,7 +363,7 @@ def register_attachment_routes(router: APIRouter, ctx: TaskRouterContext) -> Non
                     operation="task_attachment_upload",
                     task_id=task_id,
                     error=exc,
-                    input_summary={"task_id": task_id, "filename": file.filename},
+                    input_summary={"task_id": task_id},
                 )
             except Exception:
                 logger.debug("Failed to record task attachment upload failure", exc_info=True)

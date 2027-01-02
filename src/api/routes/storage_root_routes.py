@@ -1,18 +1,26 @@
 """Explicit mounted storage API. Legacy explorer namespaces stay unchanged."""
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable
 from uuid import UUID
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from src.api.operations import Depends, Application, Query
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr
 
 from ...services import storage_files as files
 from ...services.storage_io import StorageError, StorageUnavailable, storage_io
 from ...services.storage_roots import StorageRoot, read_registry, save_root
+from ...services.upload_staging import cleanup_uploads
 from ..router_helpers import cookie_auth_dependency
+from ..uploads import upload_source
 from .storage_stream import storage_download_response
+
+logger = logging.getLogger(__name__)
 
 
 class RootConfiguration(BaseModel):
@@ -84,55 +92,98 @@ async def run_storage_operation(root: StorageRoot, operation: Callable, *, write
         raise storage_http_error(exc) from exc
 
 
-def register_storage_root_routes(app: FastAPI, server: Any) -> None:
+async def storage_principal(server: Any, request: Request) -> Principal:
+    if getattr(server, "auth_enabled", None) is False:
+        return Principal("development", True)
+    user = await server._get_user_info_from_request(request)
+    try:
+        uid = str(UUID(str((user or {}).get("id"))))
+    except (TypeError, ValueError, AttributeError) as exc:
+        raise HTTPException(401, "Not authenticated") from exc
+    return Principal(uid, bool(await server._is_admin_user(request)))
+
+
+async def storage_root_permitted(
+    server: Any, root: StorageRoot, actor: Principal, *, write: bool = False
+) -> bool:
+    if actor.admin or root.shared or actor.id in root.user_ids:
+        return True
+    if not root.project_ids:
+        return False
+    manager = getattr(server, "_db_manager", None)
+    if manager is None:
+        raise HTTPException(503, "Project permission service is unavailable")
+    from ...memory.project_repository import ProjectRepository
+    session = await manager.get_session()
+    try:
+        for project_id in root.project_ids:
+            if await ProjectRepository.has_permission(
+                session, project_id=UUID(project_id), user_id=UUID(actor.id),
+                permission="write" if write else "read",
+            ):
+                return True
+    finally:
+        await session.close()
+    return False
+
+
+async def load_storage_root(
+    server: Any, root_id: str, request: Request, *, write: bool = False
+) -> tuple[StorageRoot, Principal]:
+    """Authorize one configured root without touching its filesystem."""
+    actor = await storage_principal(server, request)
+    try:
+        root = read_registry().get(root_id)
+        if not await storage_root_permitted(server, root, actor, write=write):
+            raise StorageError("storage_not_found", "ストレージが見つかりません", 404)
+        # Do not touch the remote filesystem on the event loop.
+        if not root.enabled:
+            raise StorageUnavailable("ストレージは無効化されています")
+        if write and root.read_only:
+            raise StorageError("storage_read_only", "このストレージは読み取り専用です", 403)
+        return root, actor
+    except StorageError as exc:
+        raise storage_http_error(exc) from exc
+
+
+async def storage_upload_directory(server: Any, request: Request, root_id: str) -> tuple[Path, str]:
+    root, actor = await load_storage_root(server, root_id, request, write=True)
+    directory = await run_storage_operation(root, lambda: files.upload_directory(root), write=True)
+    return directory, actor.id
+
+
+async def cleanup_storage_uploads() -> None:
+    """An offline mount must not prevent cleanup on other roots."""
+    try:
+        roots = read_registry().roots
+    except StorageError as exc:
+        logger.warning("Storage upload cleanup skipped (%s)", exc.code)
+        return
+    for root in roots:
+        if not root.enabled or root.read_only:
+            continue
+        try:
+            await run_storage_operation(
+                root,
+                lambda root=root: cleanup_uploads(files.upload_directory(root, create=False)),
+                write=True,
+            )
+        except HTTPException as exc:
+            logger.info("Storage upload cleanup skipped for %s (HTTP %s)", root.id, exc.status_code)
+
+
+def register_storage_root_routes(app: Application, server: Any) -> None:
     """Register independent additional roots; no DB volume or global-root mutation."""
     require_auth = cookie_auth_dependency(server._enforce_cookie_auth)
 
     async def principal(request: Request) -> Principal:
-        if getattr(server, "auth_enabled", None) is False:
-            return Principal("development", True)
-        user = await server._get_user_info_from_request(request)
-        try:
-            uid = str(UUID(str((user or {}).get("id"))))
-        except (TypeError, ValueError, AttributeError) as exc:
-            raise HTTPException(401, "Not authenticated") from exc
-        return Principal(uid, bool(await server._is_admin_user(request)))
+        return await storage_principal(server, request)
 
     async def permitted(root: StorageRoot, actor: Principal, *, write: bool = False) -> bool:
-        if actor.admin or root.shared or actor.id in root.user_ids:
-            return True
-        if not root.project_ids:
-            return False
-        manager = getattr(server, "_db_manager", None)
-        if manager is None:
-            raise HTTPException(503, "Project permission service is unavailable")
-        from ...memory.project_repository import ProjectRepository
-        session = await manager.get_session()
-        try:
-            for project_id in root.project_ids:
-                if await ProjectRepository.has_permission(
-                    session, project_id=UUID(project_id), user_id=UUID(actor.id),
-                    permission="write" if write else "read",
-                ):
-                    return True
-        finally:
-            await session.close()
-        return False
+        return await storage_root_permitted(server, root, actor, write=write)
 
     async def load_root(root_id: str, request: Request, *, write: bool = False):
-        actor = await principal(request)
-        try:
-            root = read_registry().get(root_id)
-            if not await permitted(root, actor, write=write):
-                raise StorageError("storage_not_found", "ストレージが見つかりません", 404)
-            # Do not touch the remote filesystem on the event loop.
-            if not root.enabled:
-                raise StorageUnavailable("ストレージは無効化されています")
-            if write and root.read_only:
-                raise StorageError("storage_read_only", "このストレージは読み取り専用です", 403)
-            return root, actor
-        except StorageError as exc:
-            raise storage_http_error(exc) from exc
+        return await load_storage_root(server, root_id, request, write=write)
 
     @app.get("/api/storage/roots", tags=["storage-roots"])
     async def roots(request: Request, _: None = Depends(require_auth)):
@@ -237,6 +288,16 @@ def register_storage_root_routes(app: FastAPI, server: Any) -> None:
     async def restore(root_id: str, trash_id: str, request: Request, _: None = Depends(require_auth)):
         root, actor = await load_root(root_id, request, write=True)
         return await run_storage_operation(root, lambda: files.restore(root, trash_id, actor.id, actor.admin), write=True)
+
+    @app.post("/api/storage/roots/{root_id}/upload", tags=["storage-roots"])
+    async def upload(root_id: str, request: Request, path: str = "", _: None = Depends(require_auth)):
+        directory, owner = await storage_upload_directory(server, request, root_id)
+        async with upload_source(request, owner, directory=directory) as source:
+            # Membership or the configured mount can change during a multipart transfer.
+            root, _actor = await load_root(root_id, request, write=True)
+            return await run_storage_operation(
+                root, lambda: files.publish_upload(root, path, source.name, source.path), write=True,
+            )
 
     @app.post("/api/storage/roots/{root_id}/uploads", tags=["storage-roots"])
     async def upload_start(root_id: str, body: UploadRequest, request: Request, _: None = Depends(require_auth)):

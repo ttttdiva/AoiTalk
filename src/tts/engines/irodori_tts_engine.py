@@ -10,13 +10,53 @@ caches the loaded runtime for later requests.
 import asyncio
 import io
 import os
-from contextlib import nullcontext
+import sys
+import threading
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any, Optional
 
-from src.runtime_release_contract import is_runtime_release_active
+from src.runtime_paths import HOME_ROOT
 
-from ..irodori_config import IRODORI_TTS_CHECKPOINT, resolve_irodori_checkpoint
+from ..irodori_config import IRODORI_TTS_CHECKPOINT, cached_v5_checkpoint, resolve_irodori_checkpoint, shared_v5_checkpoint
+from ..irodori_v5 import is_v5_checkpoint, v5_conditions
+
+_RUNTIME_GENERATION_LOCK = threading.RLock()
+_ACTIVE_GENERATION = None
+
+
+@contextmanager
+def _generation_scope(v5: bool):
+    """Never retain two generations of GPU weights or unload during another synthesis."""
+    global _ACTIVE_GENERATION
+    with _RUNTIME_GENERATION_LOCK:
+        if _ACTIVE_GENERATION is not None and _ACTIVE_GENERATION != v5:
+            if _ACTIVE_GENERATION:
+                from src.vendor.irodori_tts_v5.inference_runtime import clear_cached_runtime
+            else:
+                from src.vendor.irodori_tts.inference_runtime import clear_cached_runtime
+            clear_cached_runtime()
+        _ACTIVE_GENERATION = v5
+        yield
+
+
+@contextmanager
+def _ahead_of_other_work():
+    """Raise this thread while it speaks. It hands the GPU many small steps; on a busy CPU each one waited its turn,
+    and a short line took three times as long."""
+    if sys.platform != "win32":
+        yield
+        return
+    import ctypes
+
+    kernel = ctypes.WinDLL("kernel32")
+    kernel.GetCurrentThread.restype = ctypes.c_void_p
+    thread = ctypes.c_void_p(kernel.GetCurrentThread())
+    kernel.SetThreadPriority(thread, 15)  # THREAD_PRIORITY_TIME_CRITICAL
+    try:
+        yield
+    finally:
+        kernel.SetThreadPriority(thread, 0)
 
 
 class IrodoriTTSEngine:
@@ -25,6 +65,8 @@ class IrodoriTTSEngine:
     DEFAULT_CHECKPOINT = IRODORI_TTS_CHECKPOINT
     DEFAULT_CODEC_REPO = "Aratako/Semantic-DACVAE-Japanese-32dim"
     DEFAULT_NUM_STEPS = 40
+    #: What v5 needs. The app-wide defaults are the ones of v4.
+    V5_NUM_STEPS = 24
 
     def __init__(
         self,
@@ -50,7 +92,7 @@ class IrodoriTTSEngine:
         irodori_model: Optional[str] = None,
         config: Optional[Any] = None,
     ):
-        root = Path(__file__).resolve().parents[3]
+        root = HOME_ROOT
         self.repo_root = root
         # Keep explicit local/Hugging Face checkpoints intact.  In particular,
         # callers may still select the v3 VoiceDesign checkpoint while the
@@ -63,12 +105,9 @@ class IrodoriTTSEngine:
                 "irodori_model": irodori_model,
             }
         )
+        self._v5 = is_v5_checkpoint(self.hf_checkpoint)
         self.codec_repo = str(codec_repo or self.DEFAULT_CODEC_REPO).strip()
-        runtime_refs = (
-            os.environ.get("AOITALK_IRODORI_REFS_DIR", "")
-            if is_runtime_release_active(self.repo_root)
-            else ""
-        )
+        runtime_refs = os.environ.get("AOITALK_IRODORI_REFS_DIR", "")
         self.refs_dir = self._resolve_path(
             refs_dir or runtime_refs or "config/irodori_refs"
         )
@@ -77,6 +116,9 @@ class IrodoriTTSEngine:
         self.codec_device = self._normalize_device(codec_device)
         self.model_precision = self._normalize_precision(model_precision, self.model_device)
         self.codec_precision = self._normalize_precision(codec_precision, self.codec_device)
+        # v5 sounds the same in bf16 and takes half the memory. fp32 is only the app-wide default.
+        if self._v5 and self.model_device.startswith("cuda") and self.model_precision == "fp32":
+            self.model_precision = "bf16"
         self.num_steps = int(num_steps)
         self.t_schedule_mode = str(t_schedule_mode)
         self.sway_coeff = float(sway_coeff)
@@ -145,8 +187,8 @@ class IrodoriTTSEngine:
         ):
             return None
         if requested is None:
-            return int(self.num_steps)
-        return requested
+            requested = int(self.num_steps)
+        return self.V5_NUM_STEPS if self._v5 and requested == self.DEFAULT_NUM_STEPS else requested
 
     async def initialize(self) -> bool:
         """Prepare imports and directories without loading model weights."""
@@ -164,14 +206,12 @@ class IrodoriTTSEngine:
             if self._runtime_symbols is not None:
                 return self._runtime_symbols
 
-            from huggingface_hub import hf_hub_download
-            from src.vendor.irodori_tts.inference_runtime import (
-                RuntimeKey,
-                SamplingRequest,
-                acquire_cached_runtime,
-                get_cached_runtime,
-                download_hf_checkpoint,
-            )
+            hf_hub_download, runtime_module = await asyncio.to_thread(self._import_runtime)
+            RuntimeKey = runtime_module.RuntimeKey
+            SamplingRequest = runtime_module.SamplingRequest
+            acquire_cached_runtime = getattr(runtime_module, "acquire_cached_runtime", None)
+            get_cached_runtime = runtime_module.get_cached_runtime
+            download_hf_checkpoint = runtime_module.download_hf_checkpoint
 
             self._runtime_symbols = {
                 "hf_hub_download": hf_hub_download,
@@ -180,8 +220,17 @@ class IrodoriTTSEngine:
                 "acquire_cached_runtime": acquire_cached_runtime,
                 "get_cached_runtime": get_cached_runtime,
                 "download_hf_checkpoint": download_hf_checkpoint,
+                "clear_cached_runtime": runtime_module.clear_cached_runtime,
             }
             return self._runtime_symbols
+
+    def _import_runtime(self) -> tuple[Any, Any]:
+        from huggingface_hub import hf_hub_download
+        if self._v5:
+            from src.vendor.irodori_tts_v5 import inference_runtime as runtime_module
+        else:
+            from src.vendor.irodori_tts import inference_runtime as runtime_module
+        return hf_hub_download, runtime_module
 
     def _resolve_checkpoint(self, checkpoint: str) -> str:
         checkpoint_key = str(checkpoint).strip()
@@ -195,6 +244,9 @@ class IrodoriTTSEngine:
                 path = candidate
         if path.exists() and path.is_file():
             resolved = str(path)
+        # The cache is on the fast disk. The shared copy is on one that image generation keeps busy.
+        elif local := cached_v5_checkpoint(checkpoint_key) or shared_v5_checkpoint(checkpoint_key, self.repo_root):
+            resolved = str(local)
         else:
             symbols = self._runtime_symbols
             if symbols is None:
@@ -284,6 +336,8 @@ class IrodoriTTSEngine:
         ref_latent: Optional[str] = None,
         ref_latents: Optional[list[str]] = None,
         caption: Optional[str] = None,
+        voice_caption: Optional[str] = None,
+        style_caption: Optional[str] = None,
         no_ref: Optional[bool] = None,
         **kwargs,
     ) -> Optional[bytes]:
@@ -295,6 +349,18 @@ class IrodoriTTSEngine:
         if symbols is None:
             return None
 
+        # Checkpoint reads and inference are synchronous, including the first
+        # GPU load. Keep the whole runtime lease on the same worker thread.
+        return await asyncio.to_thread(
+            self._synthesize_sync, symbols, text, voice_name, character_name,
+            ref_wav, ref_wavs, ref_latent, ref_latents, caption, voice_caption,
+            style_caption, no_ref, kwargs,
+        )
+
+    def _synthesize_sync(
+        self, symbols, text, voice_name, character_name, ref_wav, ref_wavs,
+        ref_latent, ref_latents, caption, voice_caption, style_caption, no_ref, kwargs,
+    ) -> bytes:
         checkpoint_path = self._resolve_checkpoint(self.hf_checkpoint)
         runtime_key = self._build_runtime_key(checkpoint_path)
 
@@ -319,7 +385,7 @@ class IrodoriTTSEngine:
         if not bool(no_ref):
             if requested_ref_wavs:
                 resolved_ref_wavs = [str(self._resolve_path(path)) for path in requested_ref_wavs]
-            elif ref_wav or (not ref_latent and not requested_ref_latents):
+            elif ref_wav or (not ref_latent and not requested_ref_latents and not (self._v5 and voice_caption)):
                 # Preserve the v2/v3 compatibility path: when callers provide
                 # only a voice/character name, discover ``<name>.wav`` under
                 # refs_dir even though ref_wav itself is omitted.  An explicit
@@ -359,74 +425,89 @@ class IrodoriTTSEngine:
         # that keeps model switching/unload serialized with inference.  Keep a
         # compatibility fallback for test doubles and older vendored adapters.
         acquire = symbols.get("acquire_cached_runtime")
-        if callable(acquire):
-            runtime_scope = acquire(runtime_key)
-        else:
-            runtime, reloaded = symbols["get_cached_runtime"](runtime_key)
-            runtime_scope = nullcontext((runtime, reloaded))
-
-        with runtime_scope as runtime_info:
+        with _generation_scope(self._v5), self._runtime_scope(symbols, runtime_key, acquire) as runtime_info:
             runtime, reloaded = runtime_info
             if reloaded:
                 print("[Irodori-TTS] Loaded runtime")
-            result = runtime.synthesize(
-                SamplingRequest(
-                    text=str(text),
-                    caption=None if caption is None else str(caption),
-                    ref_wav=resolved_ref_wav,
-                    ref_wavs=resolved_ref_wavs,
-                    ref_latent=resolved_ref_latent,
-                    ref_latents=resolved_ref_latents,
-                    no_ref=should_use_no_ref,
-                    num_steps=self._resolve_sampling_num_steps(runtime, kwargs),
-                    t_schedule_mode=str(
-                        kwargs.get("t_schedule_mode", self.t_schedule_mode)
-                    ),
-                    sway_coeff=float(kwargs.get("sway_coeff", self.sway_coeff)),
-                    seconds=(
-                        None if requested_seconds is None else float(requested_seconds)
-                    ),
-                    duration_scale=float(requested_duration_scale),
-                    max_ref_seconds=kwargs.get("max_ref_seconds", self.max_ref_seconds),
-                    ref_normalize_db=kwargs.get(
-                        "ref_normalize_db", self.ref_normalize_db
-                    ),
-                    ref_ensure_max=bool(kwargs.get("ref_ensure_max", self.ref_ensure_max)),
-                    cfg_scale_text=float(kwargs.get("cfg_scale_text", self.cfg_scale_text)),
-                    cfg_scale_caption=float(
-                        kwargs.get("cfg_scale_caption", self.cfg_scale_caption)
-                    ),
-                    cfg_scale_speaker=float(
-                        kwargs.get("cfg_scale_speaker", self.cfg_scale_speaker)
-                    ),
-                    min_seconds=float(kwargs.get("min_seconds", 0.5)),
-                    max_seconds=float(
-                        30.0
-                        if kwargs.get("max_seconds") is None
-                        else kwargs.get("max_seconds", 30.0)
-                    ),
-                    num_candidates=int(kwargs.get("num_candidates", 1)),
-                    decode_mode=str(kwargs.get("decode_mode", "sequential")),
-                    cfg_guidance_mode=str(kwargs.get("cfg_guidance_mode", "independent")),
-                    cfg_scale=kwargs.get("cfg_scale"),
-                    max_text_len=kwargs.get("max_text_len"),
-                    max_caption_len=kwargs.get("max_caption_len"),
-                    seed=kwargs.get("seed"),
-                ),
-                log_fn=None,
+            # A stored RF Voice Caption must not break MF when switching a character's model.
+            meanflow = self._is_meanflow_runtime(runtime)
+            if self._v5 and meanflow and voice_caption:
+                print('[Irodori-TTS] MeanFlow does not support Voice Caption; use reference audio or RF v5')
+            conditions = (
+                v5_conditions(caption=caption, voice_caption=None if meanflow else voice_caption, style_caption=style_caption,
+                              has_reference=not should_use_no_ref)
+                if self._v5 else {"caption": caption, "no_ref": should_use_no_ref}
             )
+            if self._v5:
+                conditions.update(
+                    cfg_scale_voice=float(kwargs.get("cfg_scale_voice", self.cfg_scale_caption)),
+                    cfg_scale_style=float(kwargs.get("cfg_scale_style", 5.0)),
+                    **({"cfg_scale_tag": float(kwargs["cfg_scale_tag"])} if kwargs.get("cfg_scale_tag") is not None else {}),
+                )
+            else:
+                conditions.update(cfg_scale_caption=float(kwargs.get("cfg_scale_caption", self.cfg_scale_caption)),
+                                  cfg_scale=kwargs.get("cfg_scale"), max_caption_len=kwargs.get("max_caption_len"))
+            request = SamplingRequest(
+                text=str(text),
+                **conditions,
+                ref_wav=resolved_ref_wav,
+                ref_wavs=resolved_ref_wavs,
+                ref_latent=resolved_ref_latent,
+                ref_latents=resolved_ref_latents,
+                num_steps=self._resolve_sampling_num_steps(runtime, kwargs),
+                t_schedule_mode=str(
+                    kwargs.get("t_schedule_mode", self.t_schedule_mode)
+                ),
+                sway_coeff=float(kwargs.get("sway_coeff", self.sway_coeff)),
+                seconds=(
+                    None if requested_seconds is None else float(requested_seconds)
+                ),
+                duration_scale=float(requested_duration_scale),
+                max_ref_seconds=kwargs.get("max_ref_seconds", self.max_ref_seconds),
+                ref_normalize_db=kwargs.get(
+                    "ref_normalize_db", self.ref_normalize_db
+                ),
+                ref_ensure_max=bool(kwargs.get("ref_ensure_max", self.ref_ensure_max)),
+                cfg_scale_text=float(kwargs.get("cfg_scale_text", self.cfg_scale_text)),
+                cfg_scale_speaker=float(
+                    kwargs.get("cfg_scale_speaker", self.cfg_scale_speaker)
+                ),
+                min_seconds=float(kwargs.get("min_seconds", 0.5)),
+                max_seconds=float(
+                    (60.0 if self._v5 else 30.0)
+                    if kwargs.get("max_seconds") is None
+                    else kwargs["max_seconds"]
+                ),
+                num_candidates=int(kwargs.get("num_candidates", 1)),
+                decode_mode=str(kwargs.get("decode_mode", "sequential")),
+                cfg_guidance_mode=str(kwargs.get("cfg_guidance_mode", "independent")),
+                max_text_len=kwargs.get("max_text_len"),
+                seed=kwargs.get("seed"),
+            )
+            with _ahead_of_other_work():
+                result = runtime.synthesize(request, log_fn=None)
             wav_bytes = self._result_to_wav_bytes(result.audio, result.sample_rate)
         print(
             f"[Irodori-TTS] Generated {len(wav_bytes)} bytes at {result.sample_rate}Hz"
         )
         return wav_bytes
 
+    @staticmethod
+    def _runtime_scope(symbols, runtime_key, acquire):
+        if callable(acquire):
+            return acquire(runtime_key)
+        return nullcontext(symbols["get_cached_runtime"](runtime_key))
+
     async def cleanup(self):
+        await asyncio.to_thread(self._cleanup_sync)
+
+    def _cleanup_sync(self):
         try:
             if self._runtime_symbols is not None:
-                from src.vendor.irodori_tts.inference_runtime import clear_cached_runtime
-
-                clear_cached_runtime()
+                with _RUNTIME_GENERATION_LOCK:
+                    clear = self._runtime_symbols.get("clear_cached_runtime")
+                    if callable(clear):
+                        clear()
             self._checkpoint_paths.clear()
             print("[Irodori-TTS] Cleanup complete")
         except Exception as exc:

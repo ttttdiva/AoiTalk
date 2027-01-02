@@ -27,13 +27,15 @@ async function assertDownloadCurrent(
   assertNotAborted();
 }
 
-async function deleteSafDestinationQuietly(uri: string): Promise<void> {
+async function deleteSafDestinationQuietly(uri: string): Promise<boolean> {
   try {
     await FileSystem.StorageAccessFramework.deleteAsync(uri, {
       idempotent: true,
     });
+    return true;
   } catch {
     // Preserve the abort/copy error if SAF cleanup also fails.
+    return false;
   }
 }
 
@@ -93,6 +95,8 @@ export async function downloadFileToDevice(
   assertCurrent?: AssertCurrent,
   reportExternalProgress?: ReportProgress,
   signal?: AbortSignal,
+  onExternalOperationStarted?: () => void,
+  onExternalCleanup?: (deleted: boolean) => void,
 ): Promise<FilesDownloadResult> {
   if (entry.type !== "file") {
     throw new Error("フォルダーはダウンロードできません");
@@ -136,6 +140,7 @@ export async function downloadFileToDevice(
     await assertDownloadCurrent(signal, assertCurrent);
     let createdDestinationUri: string | null = null;
     try {
+      onExternalOperationStarted?.();
       const destinationUri =
         await FileSystem.StorageAccessFramework.createFileAsync(
           permission.directoryUri,
@@ -156,6 +161,7 @@ export async function downloadFileToDevice(
         state: "started",
       });
       await assertDownloadCurrent(signal, assertCurrent);
+      onExternalOperationStarted?.();
       await FileExporter.copyFileToContentUri(sourceUri, destinationUri);
       reportProgress(reportExternalProgress, {
         operation: "copy",
@@ -165,7 +171,8 @@ export async function downloadFileToDevice(
       return { status: "saved", uri: destinationUri };
     } catch (error) {
       if (createdDestinationUri) {
-        await deleteSafDestinationQuietly(createdDestinationUri);
+        const deleted = await deleteSafDestinationQuietly(createdDestinationUri);
+        onExternalCleanup?.(deleted);
       }
       throw error;
     }
@@ -183,6 +190,7 @@ export async function downloadFileToDevice(
     state: "started",
   });
   await assertDownloadCurrent(signal, assertCurrent);
+  onExternalOperationStarted?.();
   await Sharing.shareAsync(sourceUri, {
     dialogTitle: `${entry.name} を保存`,
     mimeType,

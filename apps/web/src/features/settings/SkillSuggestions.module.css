@@ -1,0 +1,14 @@
+.card {
+  display: grid; gap: 10px; min-width: 0; margin-block: 8px; padding: 12px;
+  border: 1px solid var(--border); border-radius: var(--radius); background: var(--background);
+}
+.card header { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 4px 12px; }
+.card h5 { margin: 0; font-size: 14px; }
+.card label { display: grid; gap: 4px; }
+.card textarea { field-sizing: content; min-height: 9rem; max-height: 24rem; }
+.call { display: flex; align-items: center; gap: 4px; max-width: 20rem; }
+.card ul { display: grid; gap: 4px; margin-top: 6px; padding-left: 1.25rem; list-style: disc; font-size: 12px; }
+.card summary, .closed summary { cursor: pointer; }
+.card pre { margin: 8px 0 0; padding: 10px; border-radius: var(--radius); background: var(--muted); font-size: 12px; }
+.closed { margin-top: 14px; }
+.closed p { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; padding-block: 6px; border-top: 1px solid var(--border); }

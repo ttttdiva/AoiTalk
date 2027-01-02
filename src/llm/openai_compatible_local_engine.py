@@ -25,7 +25,6 @@ import threading
 import time
 import traceback
 import urllib.request
-from datetime import datetime
 from collections import OrderedDict
 from collections.abc import Iterator, Mapping
 from urllib.parse import urlsplit
@@ -44,11 +43,13 @@ from ..services.project_context import (
     set_runtime_project_context,
 )
 from ..services.context_builder import ContextBuilder, ContextBundle
-from .manager_parts.context_building import strip_project_context_bundle
+from .manager_parts.context_building import current_datetime_context, strip_project_context_bundle
 from ..services.turn_context import (
     AOITALK_HELP_ISOLATED_SYSTEM_PROMPT,
+    plain_generation_requires_help_prompt,
     bind_context_to_iterator,
     get_turn_context,
+    usage_ledger_suppressed,
 )
 from ..services.user_settings_service import get_user_custom_instructions_sync
 from ..services.outbound_privacy_service import (
@@ -65,9 +66,12 @@ from .generation_policy import (
     reset_current_generation_policy,
     set_current_generation_policy,
 )
-from .generation_budget import constrain_model_request_extra_body, current_generation_budget
+from .generation_budget import (
+    GenerationBudget,
+    constrain_model_request_extra_body,
+    current_generation_budget,
+)
 from .generation_cancellation import (
-    AgentDialogueInputPending,
     GenerationCancelled,
     GenerationInterrupted,
     PlanningInteractionTerminated,
@@ -93,6 +97,7 @@ from .provider_terminal import (
     sanitize_terminal_evidence,
 )
 from .agentic_completion import (
+    WORK_GENERATION_PROFILES,
     agentic_max_rounds,
     format_tool_execution_evidence,
     get_current_compatible_generation_failure,
@@ -107,7 +112,6 @@ from .agent_runtime import (
     DIRECT_PROJECT_TOOL_HINT_NAMES,
     build_tool_hint_context_sync,
     compose_tool_hint_user_message,
-    dialogue_provider_wire_max_output_tokens,
     guard_tool_execution_claims,
     project_context_required_read_tool_names,
     run_openai_tool_call_loop,
@@ -136,6 +140,7 @@ from .openai_compatible_local_profiles import (
     STRATA_DEEPSEEK_MODEL_ID,
     llama_cpp_model_profile,
     llama_cpp_profile_capabilities,
+    local_api_key_for_url,
     managed_local_runtime_for_model,
     strata_model_profile,
     llama_cpp_thinking_mode,
@@ -194,6 +199,7 @@ from .tool_exposure import (
     filtered_registry_for_client,
     get_strict_tool_allowlist,
 )
+from .local_runtime_progress import local_runtime_progress_reporting
 from .turn_stream_events import (
     SyncStreamEmitter,
     _has_incomplete_call_suffix,
@@ -203,11 +209,6 @@ from .turn_stream_events import (
     make_sync_stream_emitter,
     strip_leading_think_markup as _strip_leading_think_markup,
     thinking_text_from_message,
-)
-from .tool_call_identity_bridge import (
-    bind_tool_identity_owner_loop,
-    build_durable_tool_call_identity_check,
-    reset_tool_identity_owner_loop,
 )
 from .tool_policy import (
     PROJECT_COMMAND_CAPABILITIES,
@@ -316,16 +317,6 @@ _LOCAL_PROVIDER_TURN_ACTIVE: contextvars.ContextVar[bool] = contextvars.ContextV
 )
 
 
-_CATALOG_CAPTURE_ROOT_CONTROL_NAMES: tuple[str, ...] = (
-    "delegate",
-    "delegate_agent_work",
-    "get_agent_work_status",
-    "send_agent_work_message",
-    "answer_agent_work_question",
-)
-_CATALOG_CAPTURE_WORKER_CONTROL_NAMES: tuple[str, ...] = (
-    "ask_user_question",
-)
 _CATALOG_CAPTURE_MAX_NAMES = 128
 _CATALOG_CAPTURE_MAX_NAME_CHARS = 128
 _CATALOG_CAPTURE_NULLABLE_TIMING_KEYS = frozenset(
@@ -352,18 +343,6 @@ CONSTRAINED_NATIVE_TOOL_SCHEMA_CHAR_BUDGET = 9000
 # 狭コンテキストでスキーマを削る時も、ローカルDocs・過去会話の意味検索は
 # registry順で後方に並んでいても先に残す。
 CONSTRAINED_PRIORITY_NATIVE_TOOL_NAMES: tuple[str, ...] = ("media_search", "media_read")
-# Root AgentDialogue turns need the finite relay/status surface to continue a
-# trusted child handoff.  Keep this explicit and separate from the worker
-# question tool so ordinary Agent/Chat schemas never inherit it.  The saved
-# Human answer reaches the Worker only through ``answer_agent_work_question``,
-# so the constrained local schema must keep it for the Root continuation turn.
-ROOT_DIALOGUE_NATIVE_TOOL_NAMES: tuple[str, ...] = (
-    "send_agent_work_message",
-    "get_agent_work_status",
-    "delegate",
-    "delegate_agent_work",
-    "answer_agent_work_question",
-)
 # Native tool schemas are sent outside the message budget.  Above the
 # constrained window they may still use at most this share of the input
 # tokens; descriptions are shortened first and only then are the
@@ -450,6 +429,18 @@ def _emit_local_timing(
     except Exception:
         # Timing is diagnostic-only and must never change the generation result.
         logger.debug("local timing event emission failed", exc_info=True)
+
+
+def _emit_local_generation_phase(phase: str, *, callback: Any = None) -> None:
+    """Publish a verified generation phase from local model execution."""
+
+    emitter = callback if callback is not None else _LOCAL_TIMING_CALLBACK.get()
+    if emitter is None or phase not in {"loading_model", "reading", "writing"}:
+        return
+    try:
+        emitter("generation_phase", {"phase": phase})
+    except Exception:
+        logger.debug("local generation_phase emission failed", exc_info=True)
 
 
 def _canonical_catalog_names(values: Any) -> list[str] | None:
@@ -554,11 +545,49 @@ STRATA_THINKING_RESPONSE_TOKENS_LIMIT = 8192
 # cap was supplied.  ContextBudget still applies its 35%-of-context safety
 # ceiling: the current profile ctx=16384 leaves the 4096-token reserve intact;
 # an explicitly selected ctx=8192 is capped at 2867 tokens instead.
-ALWAYS_THINKING_DEFAULT_OUTPUT_TOKENS = 4096
 STRATA_MODE_SELECTION_FAILURE_RESPONSE = (
     "Strataのresponse modeを取得できないため、生成を開始できませんでした。"
     "fast または thinking を選択してから再試行してください。"
 )
+
+
+def _local_generation_stop_requested() -> bool:
+    """Whether the person asked to stop the generation running on this task."""
+
+    handle = get_current_generation_cancellation()
+    return handle is not None and handle.cancel_requested.is_set()
+
+
+def _cancellable_request_budget(client: Any) -> GenerationBudget | None:
+    """A request-local budget that lets a Run stop end one provider request.
+
+    The synchronous SDK blocks its worker thread inside ``recv`` until the
+    server sends something.  llama.cpp sends nothing during a long prefill
+    batch (minutes on a CPU-bound or oversubscribed GPU), so the worker could
+    not leave and the Run's generation lease stayed in the broker long after
+    the person pressed stop.  The interruptible transport owns the HTTP
+    connection on a private loop, checks the Run's cancellation handle every
+    50 ms and closes the connection itself.
+
+    Only a request that can actually be stopped gets one: there must be a Run
+    handle, and the caller must not be an event-loop thread (the transport
+    drives its own loop, which a running loop forbids).  The SDK timeout of
+    the client being replaced is kept so a hung server still times out as before.
+    """
+
+    if get_current_generation_cancellation() is None:
+        return None
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        pass
+    else:
+        return None
+    return GenerationBudget(
+        timeout_seconds=None,
+        interruptible_transport=True,
+        transport_timeout=getattr(client, "timeout", None),
+    )
 
 
 def _stream_generation_checkpoint() -> None:
@@ -616,25 +645,6 @@ class LocalToolSelectionError(RuntimeError):
     """A local request cannot preserve its explicit native tool selection."""
 
 
-class LocalProviderNotStartedError(ConnectionError):
-    """Local readiness failed before this turn entered the SDK sender."""
-
-    code = "agent_dialogue_provider_not_started"
-
-    def __init__(self, *, request_type: str, run_id: str):
-        super().__init__("local provider readiness failed before SDK sender")
-        safe_request_type = (
-            request_type
-            if request_type in {"chat", "stream", "retry", "tool"}
-            else "chat"
-        )
-        from ..services.agent_run_service import PreproviderFailureProof
-
-        self.preprovider_proof = PreproviderFailureProof(
-            run_id=str(run_id),
-            proof_id=uuid4().hex,
-            request_type=safe_request_type,
-        )
 
 
 LOCAL_MODEL_EMPTY_RESPONSE = (
@@ -660,6 +670,11 @@ REASONING_OUTPUT_FIELDS = (
 _HELP_STREAM_PROVIDER_STATE_FIELDS = (
     "_last_model_transcript",
     "_last_usage",
+    "_last_usage_records",
+    "_agent_run_usage",
+    "_request_usage_records",
+    "_request_usage_unknown",
+    "_request_usage_sequence",
     "_last_generation_metrics",
     "_last_context_snapshots",
     "_last_memory_selection_observation",
@@ -667,6 +682,7 @@ _HELP_STREAM_PROVIDER_STATE_FIELDS = (
     "_last_agentic_events",
     "_last_tool_loop_messages",
     "_last_tool_loop_completion_confirmed",
+    "_local_work_finalized",
     "_last_audit_tool_calls",
     "_current_turn_system_content",
     "_current_context_budget",
@@ -834,17 +850,6 @@ class _LifecycleStream(Iterator[str]):
             pass
 
 
-def _current_date_context() -> str:
-    now = datetime.now().astimezone()
-    timezone_name = now.tzname() or "local time"
-    return (
-        "Current date context:\n"
-        f"- Today is {now.date().isoformat()} ({now.strftime('%A')}, {timezone_name}).\n"
-        "- Resolve relative dates such as today, tomorrow, this week, and 今週 against this date.\n"
-        "- Treat this week as Monday through Sunday unless the user specifies another range."
-    )
-
-
 def _deep_merge_dict(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
     merged = dict(base)
     for key, value in override.items():
@@ -997,6 +1002,7 @@ _OPTIONAL_WIRE_KEYS = frozenset(
 )
 _UNSUPPORTED_WIRE_MARKERS = (
     "unsupported parameter",
+    "is unsupported",
     "unsupported field",
     "unsupported argument",
     "unknown parameter",
@@ -1065,7 +1071,24 @@ def _is_unsupported_optional_parameter_error(
     wire_field_markers = set(optional_keys)
     if "extra_body" in optional_keys:
         wire_field_markers.update(_OPTIONAL_WIRE_FIELD_MARKERS)
-    if not any(marker in text for marker in wire_field_markers):
+        extra_body = payload.get("extra_body")
+        if isinstance(extra_body, Mapping):
+            wire_field_markers.update(str(key).casefold() for key in extra_body if key)
+    body = getattr(exc, "body", None)
+    error = body.get("error") if isinstance(body, Mapping) else None
+    structured_field = next(
+        (str(source[key]).casefold() for source in (error, body)
+         if isinstance(source, Mapping) for key in ("param", "parameter", "field")
+         if source.get(key)),
+        None,
+    )
+    if structured_field is not None:
+        if structured_field not in wire_field_markers:
+            return False
+    elif not any(
+        re.search(r"(?<![\w])" + re.escape(marker) + r"(?![\w])", text)
+        for marker in wire_field_markers
+    ):
         return False
     status = getattr(exc, "status_code", None)
     response = getattr(exc, "response", None)
@@ -1146,6 +1169,7 @@ _SAFE_LOCAL_REQUEST_TYPES = frozenset(
         "chat",
         "tool",
         "retry",
+        "finalize",
         "title",
         "plain",
         "stream",
@@ -1703,13 +1727,22 @@ WORK_LOOP_NATIVE_TOOL_ORDER: tuple[str, ...] = (
     "list_directory",
     "execute_command",
 )
+# 予算削減で先に残す中核ツール。browser packは常時ロード済みで公開対象だが、
+# registry後方・大きなschemaのため優先付けが無いと32k予算で落ち、モデルは
+# ブラウザ操作もファイル作成/削除もできないまま委譲へ逃げる（2026-12-19実測）。
+# 狭コンテキストのmandatory（WORK_LOOP）には含めず、優先順位だけを上げる。
+CORE_NATIVE_TOOL_PRIORITY: tuple[str, ...] = (
+    *WORK_LOOP_NATIVE_TOOL_ORDER,
+    "delete_file",
+    "browser_agent",
+)
 
 
 def _ordered_scope_priority(hinted: set[str], scope_names: set[str]) -> List[str]:
     """Priority list: hinted tools, then the work-loop tools the scope allows."""
     names = hinted | scope_names
     first = sorted(hinted)
-    work = [name for name in WORK_LOOP_NATIVE_TOOL_ORDER if name in scope_names]
+    work = [name for name in CORE_NATIVE_TOOL_PRIORITY if name in scope_names]
     rest = sorted(names - set(first) - set(work))
     return list(dict.fromkeys([*first, *work, *rest]))
 
@@ -1881,6 +1914,95 @@ def _safe_call_summary(raw_arguments: Any) -> str:
         else:
             parts.append(f"{key}=...")
     return ", ".join(parts)[:TOOL_LOOP_STUB_ARGUMENT_CHARS]
+
+
+class _LocalWorkHistory:
+    """Fold only successful tool groups appended by this loop, by position.
+
+    The model window protects a single request. Even well below it, replaying
+    every small result on every step can exhaust the cumulative Run allowance.
+    Keep a working tail of about 4k estimated tokens, reclaiming in batches
+    so the outgoing prefix stays stable between passes. No ledger writes.
+    """
+
+    _TRIGGER = 4096
+    _HEADER = "[ツール実行成功・結果省略。変更は再送せず必要に応じて照合。]"
+
+    def __init__(self, preserve_recent: int) -> None:
+        self.recent = max(TOOL_LOOP_KEEP_RECENT_RESULTS, preserve_recent)
+        self.pending: dict[int, tuple[int, int]] = {}
+        self.latest: dict[str, int] = {}
+        self.folded: dict[int, tuple[int, str, int]] = {}
+        self.tokens = 0
+
+    def observe(self, messages: list[dict[str, Any]], count: int) -> None:
+        end = len(messages)
+        start = end - count - 1
+        assistant = messages[start]
+        calls = assistant.get("tool_calls") or []
+        if (assistant.get("role") != "assistant" or assistant.get("refusal")
+                or not isinstance(assistant.get("content"), str) or len(calls) != count):
+            return
+        for call, reply in zip(calls, messages[start + 1:]):
+            if (not isinstance(call.get("function"), dict) or not call["function"].get("name")
+                    or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", str(call.get("id") or ""))
+                    or call["id"] != reply.get("tool_call_id")):
+                return
+        for call in calls:
+            self.latest[call["function"]["name"]] = start
+        size = estimate_prompt_tokens(_compact_json(messages[start:]))
+        self.pending[start] = (end, size)
+        self.tokens += size
+        if self.tokens <= self._TRIGGER:
+            return
+        protected = set(self.latest.values())
+        for index in list(self.pending)[:-self.recent]:
+            if index in protected:
+                continue
+            stop, size = self.pending.pop(index)
+            self.tokens -= size
+            # Summarize only the already observable call projection.
+            prior = messages[index]
+            lines = []
+            for call in prior["tool_calls"]:
+                function = call["function"]
+                summary = _safe_call_summary(function.get("arguments"))
+                lines.append(f'{call["id"]} {function["name"]}({summary})')
+            note = "\n".join(lines)
+            if estimate_prompt_tokens(self._HEADER + "\n" + note) < size:
+                self.folded[index] = (stop, note, size)
+            if self.tokens <= self._TRIGGER // 2:
+                break
+
+    def project(self, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if not self.folded:
+            return messages
+        outgoing = []
+        index = 0
+        while index < len(messages):
+            if index not in self.folded:
+                outgoing.append(messages[index])
+                index += 1
+                continue
+            # Keep a real call and all of its paired replies. The digest is
+            # tool data, never a sample answer or a higher-priority prompt.
+            start = index
+            end = self.folded[start][0]
+            lines = [self._HEADER]
+            original_tokens = 0
+            while index in self.folded:
+                index, line, size = self.folded[index]
+                original_tokens += size
+                lines.append(line)
+            group = [messages[start]]
+            for pos in range(start + 1, end):
+                content = "\n".join(lines) if pos == start + 1 else self._HEADER
+                group.append({**messages[pos], "content": content})
+            if estimate_prompt_tokens(_compact_json(group)) < original_tokens:
+                outgoing.extend(group)
+            else:
+                outgoing.extend(messages[start:index])
+        return outgoing
 
 
 def _collapse_oldest_tool_loop_groups(
@@ -2704,6 +2826,26 @@ class OpenAICompatibleLocalClient:
                 str(payload.get("model")) if payload.get("model") else None
             ),
         )
+        from .agent_run_budget import get_agent_run_budget, invalid_provider_output_usage
+
+        run_budget = get_agent_run_budget(self, config=getattr(self, "config", None))
+        require_wire_proof = run_budget is not None and run_budget.output_token_limit is not None
+        if invalid_provider_output_usage(usage) or invalid_provider_output_usage(
+            getattr(response, "usage", None), require_wire_proof=require_wire_proof
+        ):
+            normalized_usage["output_usage_invalid"] = True
+        explicit_reasoning = usage.get("output_includes_reasoning")
+        if isinstance(explicit_reasoning, bool):
+            normalized_usage["output_includes_reasoning"] = explicit_reasoning
+        elif usage.get("completion_tokens_details") is not None:
+            normalized_usage["output_includes_reasoning"] = True
+        if normalized_usage.get("total_tokens_source") == "derived":
+            normalized_usage["total_tokens"] = (
+                (normalized_usage.get("input_tokens") or 0)
+                + (normalized_usage.get("output_tokens") or 0)
+                + (0 if normalized_usage.get("output_includes_reasoning") is True
+                   else (normalized_usage.get("reasoning_tokens") or 0))
+            )
         from .image_budget import current_image_price, normalize_openai_image_response
 
         image_price = current_image_price()
@@ -2717,6 +2859,16 @@ class OpenAICompatibleLocalClient:
         captured_usage = {
             key: value for key, value in normalized_usage.items() if value is not None
         }
+        _prompt_ms = _as_finite_float(timings.get("prompt_ms"))
+        if _prompt_ms and _prompt_ms > 0:
+            captured_usage["ttft_ms"] = _prompt_ms
+        _predicted_tps = _as_finite_float(_first_present(
+            timings.get("predicted_per_second"),
+            timings.get("completion_per_second"),
+            timings.get("eval_per_second"),
+        ))
+        if _predicted_tps and _predicted_tps > 0:
+            captured_usage["tokens_per_second"] = _predicted_tps
         if bool(getattr(get_turn_context(), "suppress_automatic_context", False)):
             # Keep ordinary diagnostics isolated while returning this response's
             # confirmed usage to the trusted Run-budget ledger.
@@ -2791,6 +2943,7 @@ class OpenAICompatibleLocalClient:
         self._request_usage_records = []
         self._request_usage_unknown = False
         self._request_usage_sequence = 0
+        self._agent_run_usage = {}
 
     def _mark_request_usage_unknown(self) -> None:
         if bool(getattr(get_turn_context(), "suppress_automatic_context", False)):
@@ -2826,10 +2979,10 @@ class OpenAICompatibleLocalClient:
         """Expose the current local request ledger to terminal Agent events."""
 
         self._ensure_request_usage_ledger()
+        self._agent_run_usage = {}
         if self._request_usage_unknown or not self._request_usage_records:
             # An absent projection is intentional: AgentRun accounting then
             # records unknown rather than charging an inferred zero.
-            self._agent_dialogue_usage = {}
             self._last_usage_records = []
             return
         totals: dict[str, Any] = {}
@@ -2849,11 +3002,9 @@ class OpenAICompatibleLocalClient:
                     totals[key] = totals.get(key, 0) + max(0, int(value))
                 except (TypeError, ValueError, OverflowError):
                     self._request_usage_unknown = True
-                    self._agent_dialogue_usage = {}
                     self._last_usage_records = []
                     return
         if not totals:
-            self._agent_dialogue_usage = {}
             self._last_usage_records = []
             return
         reasoning_flags = {
@@ -2871,7 +3022,7 @@ class OpenAICompatibleLocalClient:
         if len(total_sources) == 1:
             totals["total_tokens_source"] = next(iter(total_sources))
         totals["usage_state"] = "known"
-        self._agent_dialogue_usage = totals
+        self._agent_run_usage = totals
         self._last_usage_records = [
             dict(record) for record in self._request_usage_records
         ]
@@ -2894,9 +3045,29 @@ class OpenAICompatibleLocalClient:
 
         run_budget = get_agent_run_budget(self, config=getattr(self, "config", None))
         if run_budget is not None:
-            run_budget.record_provider_response(usage or None)
+            work_request = (
+                run_budget.progress_window and not suppress_automatic_context
+                and request_type in {"chat", "tool", "continuation", "retry"}
+                and _LOCAL_PROVIDER_TERMINAL_TRACKING.get()
+                and get_client_generation_policy(self).profile in WORK_GENERATION_PROFILES
+            )
+            run_budget.record_provider_response(
+                usage or None, local_work_rounds=agentic_max_rounds(self) if work_request else 0,
+            )
         if suppress_automatic_context:
             self._last_suppressed_stream_usage = {}
+            if usage and not usage_ledger_suppressed():
+                # A Job turn suppresses automatic context but is still a
+                # token_usage ledger entry; nothing else changes for it.
+                persist_usage_sync(
+                    self,
+                    provider="openai_compatible_local",
+                    model=self.model_name,
+                    usage=usage,
+                    request_type=request_type,
+                    latency_ms=latency_ms,
+                    is_streaming=is_streaming,
+                )
             return {}
 
         self._record_request_usage(usage)
@@ -2968,7 +3139,7 @@ class OpenAICompatibleLocalClient:
             logger.warning(
                 "[OpenAICompatibleLocalClient] Falling back to basic prompt: %s", exc
             )
-            return f"あなたは{self.character_name}です。"
+            return f"あなたは{self.character_name}です。" if str(self.character_name or "").strip() else "あなたは親切なAIアシスタントです。"
 
     def _build_effective_system_prompt(self) -> str:
         if self._is_help_isolated_turn():
@@ -3199,11 +3370,7 @@ class OpenAICompatibleLocalClient:
         config = getattr(self, "config", None)
         getter = getattr(config, "get", None)
         if not callable(getter):
-            return (
-                ALWAYS_THINKING_DEFAULT_OUTPUT_TOKENS
-                if getattr(self, "_profile_thinking_mode", None) == "always"
-                else None
-            )
+            return None
         try:
             raw = getter("runtime.target_max_output_tokens", None)
             value = int(raw) if raw not in (None, "") else None
@@ -3211,11 +3378,7 @@ class OpenAICompatibleLocalClient:
             value = None
         if value is not None and value > 0:
             return value
-        return (
-            ALWAYS_THINKING_DEFAULT_OUTPUT_TOKENS
-            if getattr(self, "_profile_thinking_mode", None) == "always"
-            else None
-        )
+        return None
 
     def _context_budget(
         self,
@@ -3463,6 +3626,8 @@ class OpenAICompatibleLocalClient:
         )
         stable_context: list[tuple[str, str]] = []
         dynamic_context: list[tuple[str, str]] = []
+        if not suppress_automatic_context:
+            dynamic_context.append(("Current date and time", current_datetime_context()))
         if stable_block:
             stable_context.append(("Stable Project Context", stable_block))
         if dynamic_block:
@@ -3476,12 +3641,7 @@ class OpenAICompatibleLocalClient:
         )
         # Keep the stable system prefix independent from the current date and
         # current-turn retrieval/tool hints.
-        isolated_override = str(
-            getattr(self, "_isolated_system_prompt_override", "") or ""
-        ).strip()
         system_content = self._system_prompt_for_budget(context_budget)
-        if not isolated_override:
-            system_content = f"{system_content}\n\n{_current_date_context()}"
         prompt_kwargs = dict(
             summary=("" if suppress_automatic_context else self.history_manager.summary),
             current_user_input=clip_text_preserve_tail(
@@ -3732,6 +3892,10 @@ class OpenAICompatibleLocalClient:
     def _can_attempt_managed_llama_cpp_recovery(self) -> bool:
         if not self.config:
             return False
+        if getattr(self, "_managed_local_runtime", None) == "basalt":
+            from .deployment_resolver import resolve_llm_deployment
+            deployment = resolve_llm_deployment(self.config)
+            return not (deployment and deployment.backend == "external")
         if managed_local_runtime_for_model(self.config, self.model_name) == "strata":
             from src.services.strata_runtime import strata_settings
 
@@ -4272,6 +4436,9 @@ class OpenAICompatibleLocalClient:
         top_p_value = finite_number(raw.get("top_p"))
         if top_p_value is not None and 0.0 <= top_p_value <= 1.0:
             result["top_p"] = top_p_value
+        min_p_value = finite_number(raw.get("min_p"))
+        if min_p_value is not None and 0.0 <= min_p_value <= 1.0:
+            result["min_p"] = min_p_value
         top_k = raw.get("top_k")
         if isinstance(top_k, int) and not isinstance(top_k, bool) and top_k > 0:
             result["top_k"] = top_k
@@ -4368,6 +4535,22 @@ class OpenAICompatibleLocalClient:
             else:
                 retry_kwargs.pop("extra_body", None)
             return retry_kwargs
+        metadata = self._reasoning_effort_metadata() or {}
+        wire = metadata.get("wire") or {}
+        if wire.get("paired_enable_thinking") is True:
+            template = extra_body.get("chat_template_kwargs") or {}
+            effort = template.get("reasoning_effort") if isinstance(template, dict) else None
+            if not enabled:
+                effort = "off"
+            elif effort not in metadata["options"] or effort == "off":
+                effort = metadata["default"]
+            mode = llama_cpp_reasoning_effort_request_extra_body(self.model_name, effort)
+            if mode is None:
+                raise ValueError("Managed local profile has invalid reasoning effort wire metadata")
+            retry_kwargs["extra_body"] = _deep_merge_dict(extra_body, mode)
+            retry_kwargs["extra_body"].pop("reasoning_effort", None)
+            retry_kwargs["extra_body"].pop("enable_thinking", None)
+            return retry_kwargs
         retry_kwargs["extra_body"] = _deep_merge_dict(
             extra_body,
             {"chat_template_kwargs": {"enable_thinking": enabled}},
@@ -4393,12 +4576,11 @@ class OpenAICompatibleLocalClient:
         override, allow up to the generic bounded allowance that still fits
         the actual messages + tool schemas in the context window.
 
-        A legacy ``response_reserve_tokens`` stays a hard cap (it may be an
-        intentional operator limit).  Only the explicit opt-in
+        ``response_reserve_tokens`` (shipped default 1024) is a planning
+        reserve, never a wire cap.  The explicit opt-in
         ``context_budget.tool_generation_max_tokens`` (positive int, default
-        null) lets uncapped tool requests use the bounded allowance despite a
-        legacy reserve; it is also the ceiling of that allowance.  A scoped
-        curator override still wins.
+        null) is the ceiling of the allowance when set.  A scoped curator
+        override still wins.
         """
 
         current = int(api_kwargs.get("max_tokens") or budget.response_tokens)
@@ -4407,14 +4589,9 @@ class OpenAICompatibleLocalClient:
         if self._scoped_response_tokens_override() is not None:
             return current
         optin = None
-        reserve = None
         if callable(getter):
             optin = getter(
                 "openai_compatible_local.context_budget.tool_generation_max_tokens",
-                None,
-            )
-            reserve = getter(
-                "openai_compatible_local.context_budget.response_reserve_tokens",
                 None,
             )
         try:
@@ -4423,8 +4600,9 @@ class OpenAICompatibleLocalClient:
             optin = None
         if optin is not None and optin <= 0:
             optin = None
-        if optin is None and reserve not in (None, ""):
-            return current
+        # response_reserve_tokens is a planning reserve (the shipped default
+        # is 1024); treating it as a hard wire cap truncated ordinary chat
+        # answers that had hundreds of thousands of tokens of window left.
         allowance = completion_allowance_tokens(
             budget,
             self._payload_prompt_tokens(api_kwargs),
@@ -4476,29 +4654,8 @@ class OpenAICompatibleLocalClient:
         required_tool_name: Optional[str] = None,
         native_tool_user_input: Optional[str] = None,
     ) -> Dict[str, Any]:
-        if native_tool_user_input is not None:
-            budget_user_input = native_tool_user_input
-        else:
-            budget_user_input = next(
-                (
-                    str(message.get("content") or "")
-                    for message in reversed(messages)
-                    if isinstance(message, dict)
-                    and str(message.get("role") or "") == "user"
-                ),
-                "",
-            )
         if max_tokens in (None, ""):
             max_tokens = self._configured_output_limit()
-        projected_max_tokens = dialogue_provider_wire_max_output_tokens(
-            self,
-            user_input=budget_user_input,
-            requested=max_tokens,
-        )
-        if projected_max_tokens is not None:
-            if projected_max_tokens <= 0:
-                raise ValueError("AgentDialogue provider budget is exhausted")
-            max_tokens = projected_max_tokens
         uncapped_request = max_tokens in (None, "")
         budget = context_budget or self._context_budget(max_tokens)
         response_tokens = (
@@ -4607,12 +4764,16 @@ class OpenAICompatibleLocalClient:
             # extra_body settings must not leak into the request projection.
             template_kwargs = extra_body.get("chat_template_kwargs")
             if isinstance(template_kwargs, dict):
-                template_kwargs.pop("enable_thinking", None)
+                if "enable_thinking" not in mode_extra_body.get("chat_template_kwargs", {}):
+                    template_kwargs.pop("enable_thinking", None)
                 effort = str(self._current_llm_mode or "").strip().lower()
                 metadata = self._reasoning_effort_metadata() or {}
                 if effort not in metadata.get("options", []):
                     effort = str(metadata.get("default") or "xhigh")
                 template_kwargs["reasoning_effort"] = effort
+                # Reapply any paired switch declared by the trusted profile;
+                # stale user extras must not override the selected mode.
+                template_kwargs.update(mode_extra_body.get("chat_template_kwargs", {}))
             extra_body.pop("reasoning_effort", None)
             extra_body.pop("enable_thinking", None)
         elif self._profile_disables_thinking():
@@ -4627,6 +4788,13 @@ class OpenAICompatibleLocalClient:
             template_kwargs["enable_thinking"] = False
             extra_body.pop("reasoning_effort", None)
             extra_body.pop("enable_thinking", None)
+        # The managed llama.cpp server supports request-local prefix reuse.
+        # Its automatic KV handling remains untouched for the off policy.
+        from ..aoidots.cache_policy import current_cache_scope
+        cache_scope = current_cache_scope()
+        if (cache_scope is not None and cache_scope.policy.cache_reuse == "auto"
+                and getattr(self, "_managed_local_runtime", None) == "llama_cpp"):
+            extra_body["cache_prompt"] = True
         if extra_body:
             api_kwargs["extra_body"] = extra_body
         self._required_llama_cpp_tool_request(api_kwargs)
@@ -4659,19 +4827,6 @@ class OpenAICompatibleLocalClient:
         if uncapped_request and api_kwargs.get("tools"):
             api_kwargs["max_tokens"] = self._tool_generation_max_tokens(
                 api_kwargs, budget
-            )
-        payload_cap = dialogue_provider_wire_max_output_tokens(
-            self,
-            user_input=budget_user_input,
-            requested=int(api_kwargs.get("max_tokens") or 0),
-            payload=api_kwargs,
-        )
-        if payload_cap is not None:
-            if payload_cap <= 0:
-                raise ValueError("AgentDialogue provider budget is exhausted")
-            api_kwargs["max_tokens"] = min(
-                int(api_kwargs.get("max_tokens") or payload_cap),
-                payload_cap,
             )
         # Final bound against the request-local budget (never raises max_tokens,
         # so the post-fit follow-up cap above is not expanded).
@@ -4708,17 +4863,6 @@ class OpenAICompatibleLocalClient:
         hinted_names: set[str] = set()
         if constrained:
             allowed_names = self._constrained_native_tool_names(user_input)
-            # A verified worker Dialogue may ask the Human even when another
-            # trusted capability narrowed this request to a specialist pack.
-            # Keep this additive only inside the canonical worker marker; an
-            # ordinary/root local turn never receives the question schema here.
-            if allowed_names and self._is_bound_worker_dialogue_turn():
-                allowed_names.add("ask_user_question")
-            if allowed_names and (
-                self._is_bound_root_dialogue_turn()
-                or self._is_bound_aoidots_root_turn()
-            ):
-                allowed_names.update(ROOT_DIALOGUE_NATIVE_TOOL_NAMES)
             if allowed_names:
                 # 狭コンテキストで名指しした deferred ツールは、対応する pack を
                 # 先にロードしてから実効集合を作る。ロード手段自体を失わないよう
@@ -4738,7 +4882,6 @@ class OpenAICompatibleLocalClient:
             # provider schemas to what the ceiling can allow.  Dialogue and
             # pack-loading controls keep their own execution gates.
             exempt = {
-                *ROOT_DIALOGUE_NATIVE_TOOL_NAMES,
                 "ask_user_question",
                 LOAD_TOOL_PACK_TOOL_NAME,
             }
@@ -4919,17 +5062,10 @@ class OpenAICompatibleLocalClient:
         if len(tools) <= 1:
             return tools
         required_name = str(required_tool_name or "").strip()
-        if self._is_bound_root_dialogue_turn() or self._is_bound_aoidots_root_turn():
-            dialogue_priority = ROOT_DIALOGUE_NATIVE_TOOL_NAMES
-        elif self._is_bound_worker_dialogue_turn():
-            dialogue_priority = ("ask_user_question",)
-        else:
-            dialogue_priority = ()
         priority = [
             name
             for name in (
                 required_name,
-                *dialogue_priority,
                 *(priority_tool_names or []),
                 *CONSTRAINED_PRIORITY_NATIVE_TOOL_NAMES,
             )
@@ -4947,7 +5083,6 @@ class OpenAICompatibleLocalClient:
             name
             for name in (
                 required_name,
-                *dialogue_priority,
                 *(mandatory_tool_names or ()),
             )
             if name
@@ -5022,142 +5157,8 @@ class OpenAICompatibleLocalClient:
     def _native_tool_schema_token_budget(self, context_budget: ContextBudget) -> int:
         return max(1, int(context_budget.input_tokens * NATIVE_TOOL_SCHEMA_INPUT_TOKEN_SHARE))
 
-    def _is_bound_root_dialogue_turn(self) -> bool:
-        """Return whether this request has the exact Root Dialogue marker."""
 
-        turn = get_turn_context()
-        if (
-            str(getattr(turn, "agent_dialogue_role", "") or "").strip().casefold()
-            != "root"
-            or not str(getattr(turn, "agent_dialogue_id", "") or "").strip()
-            or not str(getattr(turn, "session_id", "") or "").strip()
-            or not str(getattr(turn, "agent_id", "") or "").strip()
-            or not str(getattr(turn, "agent_revision_id", "") or "").strip()
-        ):
-            return False
-        binding = getattr(turn, "agent_execution_binding", None)
-        if binding is None:
-            return False
 
-        def binding_value(name: str) -> Any:
-            if isinstance(binding, Mapping):
-                return binding.get(name)
-            return getattr(binding, name, None)
-
-        if any(
-            str(binding_value(field) or "").strip()
-            != str(getattr(turn, context_field, "") or "").strip()
-            for field, context_field in (
-                ("session_id", "session_id"),
-                ("agent_id", "agent_id"),
-                ("agent_revision_id", "agent_revision_id"),
-            )
-        ):
-            return False
-        marker = getattr(turn, "agent_execution_config", None)
-        if not isinstance(marker, Mapping):
-            marker = (
-                binding.get("_root_scope_marker")
-                if isinstance(binding, Mapping)
-                else getattr(binding, "_root_scope_marker", None)
-            )
-        if not isinstance(marker, Mapping):
-            return False
-        kind = str(
-            marker.get("scope_kind")
-            or marker.get("conversation_kind")
-            or marker.get("dialogue_kind")
-            or ""
-        ).strip().casefold()
-        role = str(
-            marker.get("dialogue_role") or marker.get("role") or ""
-        ).strip().casefold()
-        if kind != "agent_dialogue" or role != "root":
-            return False
-        if str(
-            marker.get("agent_dialogue_id") or marker.get("dialogue_id") or ""
-        ).strip() != str(turn.agent_dialogue_id).strip():
-            return False
-        marker_identity = (
-            ("root_session_id", "dialogue_session_id", "session_id"),
-            ("root_agent_id", "dialogue_agent_id", "agent_id"),
-            (
-                "root_agent_revision_id",
-                "dialogue_agent_revision_id",
-                "agent_revision_id",
-            ),
-        )
-        for *marker_fields, context_field in marker_identity:
-            marker_value = str(
-                next((marker.get(field) for field in marker_fields if marker.get(field)), "")
-            ).strip()
-            if not marker_value or marker_value != str(
-                getattr(turn, context_field, "") or ""
-            ).strip():
-                return False
-        return True
-
-    def _is_bound_aoidots_root_turn(self) -> bool:
-        """Return whether this is the server-bound initial AoiDots Root turn."""
-
-        from ..services.chat_execution_adapter import is_bound_initial_aoidots_root_turn
-
-        return is_bound_initial_aoidots_root_turn(
-            get_turn_context(), getattr(self, "_agent_execution_binding", None)
-        )
-
-    def _is_bound_worker_dialogue_turn(self) -> bool:
-        """Return whether this request has the server-bound worker marker.
-
-        A model-visible role string is insufficient to expose the question
-        schema. Require the immutable Dialogue marker plus the current
-        session/Agent identity so ordinary local turns and forged worker-like
-        config values retain the historical tool priority.
-        """
-
-        turn = get_turn_context()
-        if (
-            str(getattr(turn, "agent_dialogue_role", "") or "").strip().casefold()
-            != "worker"
-            or not str(getattr(turn, "agent_dialogue_id", "") or "").strip()
-            or not str(getattr(turn, "user_id", "") or "").strip()
-            or not str(getattr(turn, "session_id", "") or "").strip()
-            or not str(getattr(turn, "agent_id", "") or "").strip()
-            or not str(getattr(turn, "agent_revision_id", "") or "").strip()
-            or getattr(turn, "agent_execution_binding", None) is None
-        ):
-            return False
-        marker = getattr(turn, "agent_execution_config", None)
-        if not isinstance(marker, Mapping):
-            binding = getattr(turn, "agent_execution_binding", None)
-            marker = getattr(binding, "_root_scope_marker", None)
-        if not isinstance(marker, Mapping):
-            return False
-        kind = str(
-            marker.get("scope_kind")
-            or marker.get("conversation_kind")
-            or marker.get("dialogue_kind")
-            or ""
-        ).strip().casefold()
-        role = str(
-            marker.get("dialogue_role") or marker.get("role") or ""
-        ).strip().casefold()
-        marker_dialogue_id = str(
-            marker.get("agent_dialogue_id") or marker.get("dialogue_id") or ""
-        ).strip()
-        if kind != "agent_dialogue" or role != "worker":
-            return False
-        if marker_dialogue_id != str(turn.agent_dialogue_id).strip():
-            return False
-        for marker_key, context_value in (
-            ("worker_session_id", turn.session_id),
-            ("worker_agent_id", turn.agent_id),
-            ("worker_agent_revision_id", turn.agent_revision_id),
-        ):
-            marker_value = str(marker.get(marker_key) or "").strip()
-            if marker_value and marker_value != str(context_value).strip():
-                return False
-        return True
 
     def _native_tool_priority_names(self, required_tool_name: Optional[str]) -> list[str]:
         """Tools kept first when the schema budget forces leaving some out."""
@@ -5165,21 +5166,11 @@ class OpenAICompatibleLocalClient:
             r"`([A-Za-z_][A-Za-z0-9_]*)`",
             str(getattr(self, "_current_tool_hint_context", "") or ""),
         )
-        dialogue_priority = (
-            ROOT_DIALOGUE_NATIVE_TOOL_NAMES
-            if (
-                self._is_bound_root_dialogue_turn()
-                or self._is_bound_aoidots_root_turn()
-            )
-            else ("ask_user_question",)
-            if self._is_bound_worker_dialogue_turn()
-            else ()
-        )
         names = (
             str(required_tool_name or "").strip(),
             *hinted,
-            *dialogue_priority,
             LOAD_TOOL_PACK_TOOL_NAME,
+            *CORE_NATIVE_TOOL_PRIORITY,
             *CONSTRAINED_PRIORITY_NATIVE_TOOL_NAMES,
         )
         return list(dict.fromkeys(name for name in names if name))
@@ -5219,11 +5210,17 @@ class OpenAICompatibleLocalClient:
                 kept.add(index)
                 used += size
         selected = [tool_def for index, tool_def in enumerate(tools) if index in kept]
+        omitted = [
+            str(getattr(tool_def, "name", "") or "")
+            for index, tool_def in enumerate(tools)
+            if index not in kept
+        ]
         logger.warning(
-            "[OpenAICompatibleLocalClient] Left out native tool schemas over the %s-token schema budget: %s -> %s",
+            "[OpenAICompatibleLocalClient] Left out native tool schemas over the %s-token schema budget: %s -> %s (omitted: %s)",
             budget_tokens,
             len(tools),
             len(selected),
+            ", ".join(omitted),
         )
         return selected
 
@@ -5461,6 +5458,7 @@ class OpenAICompatibleLocalClient:
                 "llama_cpp",
                 "freetoken",
                 "strata",
+                "basalt",
             }:
                 return
             try:
@@ -5563,6 +5561,9 @@ class OpenAICompatibleLocalClient:
         try:
             from src.service_manager import ensure_openai_compatible_local_server
 
+            if not self._expected_local_model_is_served():
+                _emit_local_generation_phase("loading_model")
+
             acquired: list[Any] = []
             try:
                 ensure_openai_compatible_local_server(
@@ -5602,6 +5603,17 @@ class OpenAICompatibleLocalClient:
         except Exception as exc:
             if ticket is not None:
                 ticket.release()
+            if _local_generation_stop_requested():
+                # The person pressed stop while this request waited for the
+                # runtime.  That is not a runtime fault: do not report it as a
+                # failure and do not mark the runtime unavailable.
+                self._last_local_server_ensure_error = None
+                logger.info(
+                    "[OpenAICompatibleLocalClient] Managed local server ensure "
+                    "stopped by the user: %s",
+                    exc,
+                )
+                return False
             self._last_local_server_ensure_error = str(exc)
             logger.warning(
                 "[OpenAICompatibleLocalClient] Managed local server ensure failed: %s",
@@ -5620,7 +5632,7 @@ class OpenAICompatibleLocalClient:
         return False
 
     @staticmethod
-    def _current_agent_run_id_for_preprovider_proof() -> str | None:
+    def _current_agent_run_id_for_catalog() -> str | None:
         try:
             from ..services.agent_run_service import get_current_agent_run_id
 
@@ -5632,44 +5644,36 @@ class OpenAICompatibleLocalClient:
         normalized = str(value).strip()
         return normalized or None
 
-    def _wrap_preprovider_readiness_failure(
-        self,
-        error: BaseException,
-        *,
-        request_type: str,
-    ) -> BaseException:
-        """Classify only a budgeted, zero-sender readiness failure."""
-
-        if not isinstance(error, ConnectionError):
-            return error
-        if _LOCAL_PROVIDER_SENDER_ATTEMPTS.get() != 0:
-            return error
-        if not isinstance(getattr(self, "_agent_dialogue_budget", None), Mapping):
-            return error
-        run_id = self._current_agent_run_id_for_preprovider_proof()
-        if not run_id:
-            return error
-        return LocalProviderNotStartedError(
-            request_type=request_type,
-            run_id=run_id,
-        )
 
     def _prepare_managed_local_server_for_request(self) -> Any:
         if self._can_attempt_managed_llama_cpp_recovery():
             tickets: list[Any] = []
-            try:
-                ready = self._ensure_managed_local_server_ready(
-                    acquire_generation_lease=True,
-                    lease_tickets=tickets,
-                )
-            except TypeError as exc:
-                # Lightweight adapters may still expose the pre-lease helper
-                # signature; production implementations use the ticket args.
-                if "acquire_generation_lease" not in str(exc):
-                    raise
-                ready = self._ensure_managed_local_server_ready()
+            # A cold start or a queue behind another model operation can take
+            # minutes. While the shared runtime blocks, say what it waits for
+            # as ordinary status_update events (nothing is emitted when the
+            # model is already warm: the first report comes after ~2 seconds).
+            with local_runtime_progress_reporting(_LOCAL_TIMING_CALLBACK.get()) as progress:
+                try:
+                    ready = self._ensure_managed_local_server_ready(
+                        acquire_generation_lease=True,
+                        lease_tickets=tickets,
+                    )
+                except TypeError as exc:
+                    # Lightweight adapters may still expose the pre-lease helper
+                    # signature; production implementations use the ticket args.
+                    if "acquire_generation_lease" not in str(exc):
+                        raise
+                    ready = self._ensure_managed_local_server_ready()
+                if ready and progress is not None:
+                    progress.finish()
             if ready:
                 return tickets[0] if tickets else None
+            if _local_generation_stop_requested():
+                # A user stop during the wait is typed control flow, never a
+                # generation failure with fallback text.
+                raise GenerationCancelled(
+                    "local runtime preparation stopped by the user"
+                )
             reason = str(self._last_local_server_ensure_error or "").strip()
             if not reason:
                 reason = "llama-server の準備に失敗しました。"
@@ -5693,20 +5697,7 @@ class OpenAICompatibleLocalClient:
     def _catalog_capture_role_and_controls(
         self,
     ) -> tuple[str, list[str] | None, bool]:
-        turn = get_turn_context()
-        role = str(getattr(turn, "agent_dialogue_role", "") or "").strip().casefold()
-        if role == "root":
-            return role, list(_CATALOG_CAPTURE_ROOT_CONTROL_NAMES), True
-        if role == "worker":
-            return role, list(_CATALOG_CAPTURE_WORKER_CONTROL_NAMES), True
-        try:
-            if self._is_bound_root_dialogue_turn() or self._is_bound_aoidots_root_turn():
-                return "root", list(_CATALOG_CAPTURE_ROOT_CONTROL_NAMES), True
-            if self._is_bound_worker_dialogue_turn():
-                return "worker", list(_CATALOG_CAPTURE_WORKER_CONTROL_NAMES), True
-        except Exception:
-            pass
-        return role or "unknown", None, False
+        return "unknown", None, False
 
     def _catalog_capture_hint_is_proven(self, payload: Mapping[str, Any]) -> bool:
         hint = str(getattr(self, "_current_tool_hint_context", "") or "")
@@ -5749,7 +5740,7 @@ class OpenAICompatibleLocalClient:
             role, expected_controls, expected_controls_known = (
                 self._catalog_capture_role_and_controls()
             )
-            run_id = self._current_agent_run_id_for_preprovider_proof()
+            run_id = self._current_agent_run_id_for_catalog()
             # The integer cap actually on the wire (no prompt/secret content).
             wire_max_tokens = None
             for cap_key in ("max_tokens", "max_completion_tokens"):
@@ -5962,7 +5953,7 @@ class OpenAICompatibleLocalClient:
         from .provider_rate_governor import (
             GOVERNOR, budget_exhausted_after_429, governor_key, is_loopback_endpoint, should_retry_429,
         )
-        from ..services.free_team_service import openai_credential_identity
+        from .openai_admission import credential_identity as openai_credential_identity
 
         governor_endpoint = str(self.base_url or "")
         governed = not is_loopback_endpoint(governor_endpoint)
@@ -6007,19 +5998,33 @@ class OpenAICompatibleLocalClient:
             nonlocal provider_send_started, provider_request_reserved, first_frozen_request
             if not isinstance(final_payload, dict):
                 raise PrivacyError("OpenAI-compatible outbound payload is malformed")
+            if request_type == "finalize":
+                for body in (final_payload, final_payload.get("extra_body")):
+                    if isinstance(body, dict) and (
+                        any(key in body for key in ("tools", "functions", "function_call", "parallel_tool_calls"))
+                        or body.get("tool_choice") not in (None, "none")
+                    ):
+                        raise PrivacyError("Unexpected tool selection in a final-answer request")
             self._validate_required_tool_contract(final_payload, required_tool_schema)
             self._last_privacy_payload = dict(final_payload)
             budget = current_generation_budget.get()
+            if budget is None:
+                # An ordinary chat Run has no generation budget, but its stop
+                # button must still end a request that is waiting for the
+                # server (llama.cpp can spend minutes on one prefill batch).
+                budget = _cancellable_request_budget(self.client)
             from .agent_run_budget import AgentRunBudgetStop, get_agent_run_budget
 
             run_budget = get_agent_run_budget(self, config=getattr(self, "config", None))
-            if run_budget is not None and not run_budget.begin_provider_request():
+            if run_budget is not None and not run_budget.begin_provider_request(final_payload):
                 run_failure = run_budget.failure
                 if run_failure is not None:
                     raise AgentRunBudgetStop(run_failure)
             provider_send_started = False
             provider_request_reserved = run_budget is not None
             client = self.client
+            if request_type == "finalize":
+                client = client.with_options(max_retries=0)
             if frozen_attempt is not None:
                 first_frozen_request = frozen_attempt.requests == 0
                 frozen_attempt.requests += 1
@@ -6047,6 +6052,8 @@ class OpenAICompatibleLocalClient:
                             sender_attempt_ordinal=sender_attempt_ordinal,
                         )
 
+                    from .agent_run_budget import output_usage_client
+                    client = output_usage_client(client, run_budget)
                     try:
                         response = execute(
                             client,
@@ -6094,6 +6101,8 @@ class OpenAICompatibleLocalClient:
                 # SDK retries would multiply the governor's 3-attempt bound and
                 # skip the privacy/budget boundary; retries stay explicit.
                 client = client.with_options(max_retries=0)
+            from .agent_run_budget import output_usage_client
+            client = output_usage_client(client, run_budget)
             provider_send_started = True
             try:
                 response = client.chat.completions.create(**final_payload)
@@ -6170,14 +6179,15 @@ class OpenAICompatibleLocalClient:
                 if frozen_attempt is not None:
                     failure = classify_frozen_transport_failure(
                         error, first_request=first_frozen_request and provider_send_started,
-                        proven_single_transport=False,
+                        proven_single_transport=False, chat=frozen_attempt.chat,
+                        replay_safe=not frozen_attempt.side_effect_started,
                     )
                     if failure is not None:
                         raise failure from error
                     raise
                 if budget_exhausted_after_429(error, prior_429):
                     raise prior_429 from None
-                retry = governed and should_retry_429(
+                retry = request_type != "finalize" and governed and should_retry_429(
                     error, physical, governor_id, checkpoint
                 )
                 if not retry:
@@ -6572,9 +6582,9 @@ class OpenAICompatibleLocalClient:
         if depth == 0 and not _LOCAL_PROVIDER_TURN_ACTIVE.get():
             sender_token = _LOCAL_PROVIDER_SENDER_ATTEMPTS.set(0)
         validate_terminal = depth == 0 and request_type in {
-            "chat", "tool", "retry", "continuation", "review",
+            "chat", "tool", "retry", "continuation", "review", "finalize",
         }
-        observe_terminal = validate_terminal and _LOCAL_PROVIDER_TERMINAL_TRACKING.get() and request_type != "review"
+        track_terminal = validate_terminal and _LOCAL_PROVIDER_TERMINAL_TRACKING.get() and request_type != "review"
         budget = current_generation_budget.get()
         if budget is not None and budget.interruptible_transport and _has_tool_result_messages(api_kwargs.get("messages")):
             # A connection loss after actual tool effects is an uncertain
@@ -6588,9 +6598,21 @@ class OpenAICompatibleLocalClient:
                 allow_connection_retry=allow_connection_retry,
                 required_tool_schema=required_tool_schema,
             )
+            if depth == 0:
+                from .call_observation import observe_terminal, response_model_sink
+
+                if response_model_sink.get() is not None:
+                    payload = _as_plain_dict(response)
+                    usage = normalize_usage(_as_plain_dict(payload.get("usage")), provider="openai_compatible_local")
+                    if getattr(self, "_managed_local_runtime", None) == "llama_cpp" and usage.get("cache_read_tokens") is None:
+                        cached = _as_non_negative_int(_as_plain_dict(payload.get("timings")).get("cache_n"))
+                        if cached is not None:
+                            usage["cache_read_tokens"] = cached
+                    terminal = normalize_chat_terminal(response)
+                    observe_terminal(finish_reason=terminal.get("finish_reason"), usage=usage, model=payload.get("model"))
             if validate_terminal:
                 self._observe_provider_terminal(
-                    response, record=observe_terminal,
+                    response, record=track_terminal,
                     request_type="review" if not _LOCAL_PROVIDER_TERMINAL_TRACKING.get() or request_type == "review" else request_type,
                 )
             return response
@@ -6600,7 +6622,7 @@ class OpenAICompatibleLocalClient:
                 or classify_generation_error(exc).kind in {GenerationErrorKind.CONNECTION, GenerationErrorKind.TIMEOUT}
             ):
                 evidence = interrupted_terminal("chat.completions")
-                if observe_terminal:
+                if track_terminal:
                     self._last_provider_terminal_evidence = evidence
                 else:
                     failure = ModelOutputIncompleteError(
@@ -6664,12 +6686,6 @@ class OpenAICompatibleLocalClient:
         try:
             lease_ticket = self._prepare_managed_local_server_for_request()
         except Exception as exc:
-            wrapped = self._wrap_preprovider_readiness_failure(
-                exc,
-                request_type=request_type,
-            )
-            if wrapped is not exc:
-                raise wrapped from exc
             if budget is not None:
                 budget.checkpoint()
             raise
@@ -6737,7 +6753,7 @@ class OpenAICompatibleLocalClient:
                 )
                 if budget is not None:
                     budget.checkpoint()
-                if isinstance(exc, LocalToolSelectionError):
+                if request_type == "finalize" or isinstance(exc, LocalToolSelectionError):
                     raise
                 from .frozen_candidate_transport import current_frozen_transport
                 from ..services.agent_route_fallback_policy import RoutePreflightFailure
@@ -7087,9 +7103,11 @@ class OpenAICompatibleLocalClient:
             retry_kwargs = dict(api_kwargs)
             retry_extra = retry_kwargs.get("extra_body")
             retry_extra = retry_extra if isinstance(retry_extra, dict) else {}
-            retry_extra = _deep_merge_dict(retry_extra, self._mode_extra_body())
+            mode_extra = self._mode_extra_body()
+            retry_extra = _deep_merge_dict(retry_extra, mode_extra)
             retry_template = retry_extra.get("chat_template_kwargs")
-            if isinstance(retry_template, dict):
+            if (isinstance(retry_template, dict)
+                    and "enable_thinking" not in mode_extra.get("chat_template_kwargs", {})):
                 retry_template.pop("enable_thinking", None)
             retry_extra.pop("reasoning_effort", None)
             retry_extra.pop("enable_thinking", None)
@@ -7109,12 +7127,69 @@ class OpenAICompatibleLocalClient:
         set_current_compatible_generation_failure(self._last_generation_failure)
         return LOCAL_MODEL_EMPTY_RESPONSE
 
+    def new_work_history(self, preserve_recent: int) -> _LocalWorkHistory | None:
+        if get_client_generation_policy(self).profile in WORK_GENERATION_PROFILES:
+            return _LocalWorkHistory(preserve_recent)
+        return None
+
+    def _is_local_work_turn(self) -> bool:
+        if get_client_generation_policy(self).profile not in WORK_GENERATION_PROFILES:
+            return False
+        from ..services.outbound_privacy_service import provider_classification
+
+        endpoint = str(getattr(self, "base_url", "") or "")
+        return bool(endpoint) and provider_classification("openai_compatible_local", base_url=endpoint) == "local"
+
+    def is_local_work_echo(self, content: str) -> bool:
+        if not content or not self._is_local_work_turn():
+            return False
+        text = content.strip()
+        if text.startswith(_LocalWorkHistory._HEADER):
+            return True
+        names = self._tool_registry_names()
+        if looks_like_tool_call_echo(text, names):
+            return True
+        # A standalone serialized call can also retain its wire envelope.
+        if text.startswith("<tool_call>") and text.endswith("</tool_call>"):
+            text = text[len("<tool_call>"):-len("</tool_call>")].strip()
+            if looks_like_tool_call_echo(text, names):
+                return True
+        tagged = re.fullmatch(r"<function=([\w.-]+)>.*</function>", text, re.DOTALL)
+        if tagged:
+            return tagged[1] in names
+        if not text.startswith("{"):
+            return False
+        try:
+            envelope = json.loads(text)
+        except ValueError:
+            return False
+        function = envelope.get("function") or envelope.get("function_call")
+        return (isinstance(function, dict) and isinstance(function.get("name"), str)
+                and function["name"] in names and "arguments" in function
+                and set(envelope) <= {"id", "type", "function", "function_call"})
+
     def _tool_loop_completion(self, api_kwargs: Dict[str, Any]) -> Any:
         api_kwargs = dict(self._fit_tool_loop_messages_to_budget(api_kwargs))
         extra_body = api_kwargs.get("extra_body")
         if isinstance(extra_body, dict):
             api_kwargs["extra_body"] = dict(extra_body)
+        finalizing = (
+            not api_kwargs.get("tools") and api_kwargs.get("tool_choice") == "none"
+            and self._is_local_work_turn()
+        )
+        if finalizing:
+            api_kwargs.pop("tool_choice")
         self._enforce_strata_final_answer_contract(api_kwargs)
+        if finalizing:
+            self._local_work_finalized = True
+            _stream_generation_checkpoint()
+            self._bound_wire_max_tokens_to_window(api_kwargs)
+            response = self._create_completion_with_fallback(
+                api_kwargs, request_type="finalize", allow_connection_retry=False,
+            )
+            _stream_generation_checkpoint()
+            self._capture_generation_metrics(response)
+            return response
         response = self._create_completion_retrying_empty_reasoning(
             api_kwargs,
             reason="tool follow-up",
@@ -7181,7 +7256,6 @@ class OpenAICompatibleLocalClient:
             else (
                 "You are a helpful assistant. Answer the user's latest "
                 "message directly in Japanese when the user writes Japanese."
-                f"\n\n{_current_date_context()}"
             )
         )
         messages = [
@@ -7192,7 +7266,8 @@ class OpenAICompatibleLocalClient:
             {
                 "role": "user",
                 "content": clip_text_preserve_tail(
-                    retry_input,
+                    (f"[Current date and time]\n{current_datetime_context()}\n\n{retry_input}"
+                     if not suppress_automatic_context else retry_input),
                     max(1000, budget.message_budget_chars - 1200),
                 ),
             },
@@ -7362,6 +7437,8 @@ class OpenAICompatibleLocalClient:
             required_tool_name=required_tool_name,
             native_tool_user_input=native_tool_user_input,
         )
+        if request_type == "review":
+            api_kwargs.pop("response_format", None)
         # The provider receipt below belongs to this chat request. The
         # cumulative request ledger remains separate for terminal accounting.
         self._last_usage_records = []
@@ -7372,7 +7449,52 @@ class OpenAICompatibleLocalClient:
         )
         self._capture_generation_metrics(response)
         choice = response.choices[0]
-        if getattr(choice.message, "tool_calls", None):
+        if (
+            required_tool_name == "list_project_information"
+            and not getattr(choice.message, "tool_calls", None)
+            and not self._is_help_isolated_turn()
+            and not project_progress_review_active(fallback_user_input or "")
+            and api_kwargs.get("tool_choice") in (
+                "required", {"type": "function", "function": {"name": required_tool_name}},
+            )
+        ):
+            # One correction before dispatch. Never replay the ungrounded answer
+            # or construct arguments on the model's behalf.
+            read_tools = [
+                spec for spec in api_kwargs.get("tools", [])
+                if spec.get("function", {}).get("name") == required_tool_name
+            ]
+            if read_tools and required_tool_name in filtered_registry_for_client(
+                self, self._tool_registry
+            ):
+                correction = {
+                    "role": "user",
+                    "content": (
+                        "回答の前に list_project_information をツールとして1回呼び出してください。"
+                        "呼び出しを本文に書かず、結果を待ってください。"
+                    ),
+                }
+                retry = dict(api_kwargs, tools=read_tools, messages=[*messages, correction])
+                self._bound_wire_max_tokens_to_window(retry)
+                response = self._create_completion_with_fallback(
+                    retry,
+                    request_type="retry",
+                    required_tool_schema=self._snapshot_required_tool_schema(retry),
+                )
+                self._capture_generation_metrics(response)
+                choice = response.choices[0]
+                calls = getattr(choice.message, "tool_calls", None)
+                if calls and (
+                    len(calls) != 1
+                    or getattr(getattr(calls[0], "function", None), "name", None)
+                    != required_tool_name
+                ):
+                    return "ツール実行の検証に失敗しました: 必須ツールの呼び出しが不正です。"
+        if getattr(choice.message, "tool_calls", None) or (
+            request_type in {"chat", "continuation"} and not required_tool_name
+            and not self._is_help_isolated_turn()
+            and self.is_local_work_echo(self._message_content(choice.message))
+        ):
             result = self._handle_tool_calls(
                 messages,
                 choice.message,
@@ -7560,12 +7682,6 @@ class OpenAICompatibleLocalClient:
             try:
                 lease_ticket = self._prepare_managed_local_server_for_request()
             except Exception as exc:
-                wrapped = self._wrap_preprovider_readiness_failure(
-                    exc,
-                    request_type="stream",
-                )
-                if wrapped is not exc:
-                    raise wrapped from exc
                 raise
             _stream_generation_checkpoint()
             stream = self._execute_completion_request(
@@ -7725,7 +7841,8 @@ class OpenAICompatibleLocalClient:
                     else 0.0
                 )
             terminal = getattr(self, "_last_provider_terminal_evidence", None)
-            if terminal and terminal["state"] in {"incomplete", "interrupted"}:
+            length_limited = bool(terminal and terminal.get("finish_reason") == "length")
+            if terminal and terminal["state"] in {"incomplete", "interrupted"} and not length_limited:
                 raise ModelOutputIncompleteError(
                     terminal["finish_reason"], transport="chat.completions.stream",
                 )
@@ -7778,7 +7895,7 @@ class OpenAICompatibleLocalClient:
                 else:
                     yield content
             _stream_generation_checkpoint()
-            if thinking_emitted and not final_emitted and not pending_echo_probe:
+            if thinking_emitted and not final_emitted and not pending_echo_probe and not length_limited:
                 # Reasoning alone is not a response: surface the same bounded
                 # empty-response failure the non-stream path reports.
                 yield LOCAL_MODEL_EMPTY_RESPONSE
@@ -7800,6 +7917,10 @@ class OpenAICompatibleLocalClient:
             )
             if pending_echo_probe and not pending_is_tool_call:
                 yield pending_echo_probe
+            if length_limited:
+                raise ModelOutputIncompleteError(
+                    terminal["finish_reason"], transport="chat.completions.stream",
+                )
         except (httpx.TransportError, APIError):
             self._last_provider_terminal_evidence = interrupted_terminal("chat.completions.stream")
             raise
@@ -7840,15 +7961,19 @@ class OpenAICompatibleLocalClient:
         max_tokens: Optional[int],
         fallback_user_input: Optional[str] = None,
         required_tool_name: Optional[str] = None,
-        max_rounds: int = 5,
+        max_rounds: int | None = None,
         event_callback: Optional[SyncStreamEmitter] = None,
     ) -> str:
         if bool(getattr(get_turn_context(), "suppress_automatic_context", False)):
             raise RuntimeError("AoiTalk Help turns expose no provider tools")
         effective_max_rounds = max(
-            max_rounds,
+            5 if max_rounds is None else max_rounds,
             agentic_max_rounds(self, fallback_user_input),
         )
+        if max_rounds is None and get_client_generation_policy(self).profile == GenerationProfile.CHAT:
+            from .agent_run_budget import local_work_rounds
+
+            effective_max_rounds = local_work_rounds(self, effective_max_rounds)
 
         # llama.cpp requires the initial grounding tool to be selected with a
         # native ``tool_choice=required`` request.  Its initial schema is
@@ -7934,22 +8059,7 @@ class OpenAICompatibleLocalClient:
                 skip_final_response_check_on_empty=True,
                 event_callback=loop_event_callback,
                 restore_tool_arguments=self._privacy_gateway.restore_tool_arguments,
-                tool_call_identity_check=build_durable_tool_call_identity_check(
-                    filtered_registry_for_client(self, self._tool_registry)
-                ),
             )
-        except AgentDialogueInputPending as pending:
-            # The shared loop has already projected its request-local usage
-            # ledger. Preserve prior tool names/statuses for the terminal
-            # AgentRun audit without carrying arguments or provider output.
-            self._project_request_usage_to_agent_run()
-            safe_records = getattr(pending, "_native_tool_records", None)
-            if isinstance(safe_records, list):
-                self._last_tool_calls.extend(dict(item) for item in safe_records)
-                self._last_audit_tool_calls.extend(
-                    dict(item) for item in safe_records
-                )
-            raise
         except PlanningInteractionTerminated:
             # Plan approval/timeout/cancel is typed control flow as well. Keep
             # the request usage projection, but never turn it into fallback
@@ -7967,12 +8077,19 @@ class OpenAICompatibleLocalClient:
         ]
         execution_records = list(getattr(result, "audit_tool_calls", None) or [])
         self._last_audit_tool_calls.extend(execution_records)
-        self._last_tool_loop_completion_confirmed = tool_loop_completion_confirmed(
-            execution_records,
-            result.final_output,
-            stopped_reason=getattr(result, "stopped_reason", None),
-        )
+        if getattr(result, "generation_failure", None) is not None:
+            self._last_tool_loop_completion_confirmed = False
+            return result.final_output or result.generation_failure.user_message
+        if required_tool_name == "list_project_information" and not any(
+            record.tool == required_tool_name and record.successful
+            and record.executed is not False and not record.synthetic
+            for record in execution_records
+        ):
+            return "ツール実行の検証に失敗しました: 案件情報の取得を確認できませんでした。"
         final_output = result.final_output
+        if self.is_local_work_echo(final_output or ""):
+            self._last_tool_loop_completion_confirmed = False
+            return self._empty_response_fallback()
         if final_output and looks_like_tool_call_echo(
             final_output, self._tool_registry_names()
         ):
@@ -7982,6 +8099,11 @@ class OpenAICompatibleLocalClient:
                 "[OpenAICompatibleLocalClient] tool call loop returned a tool invocation echo instead of an answer"
             )
             final_output = ""
+        self._last_tool_loop_completion_confirmed = tool_loop_completion_confirmed(
+            execution_records,
+            final_output,
+            stopped_reason=getattr(result, "stopped_reason", None),
+        )
         if final_output:
             return self._privacy_gateway.restore(
                 guard_tool_execution_claims(final_output, result.tool_calls)
@@ -8022,10 +8144,7 @@ class OpenAICompatibleLocalClient:
         review_messages = [
             {
                 "role": "system",
-                "content": (
-                    "You are a careful AoiTalk completion verifier. "
-                    "Return exactly one JSON review object and do not call tools."
-                ),
+                "content": "You are a careful AoiTalk completion verifier.",
             },
             {"role": "user", "content": prompt},
         ]
@@ -8068,14 +8187,10 @@ class OpenAICompatibleLocalClient:
                 "content": (
                     system_content
                     or self._current_turn_system_content
-                    or (
-                        self._system_prompt_for_budget(context_budget)
-                        + "\n\n"
-                        + _current_date_context()
-                    )
+                    or self._system_prompt_for_budget(context_budget)
                 ),
             },
-            {"role": "user", "content": prompt},
+            {"role": "user", "content": f"[Current date and time]\n{current_datetime_context()}\n\n{prompt}"},
         ]
         required_tool_name = self._required_tool_name(user_input)
         return self.chat(
@@ -8102,15 +8217,6 @@ class OpenAICompatibleLocalClient:
     ) -> Union[str, Generator[str, None, None]]:
         if max_tokens in (None, ""):
             max_tokens = self._configured_output_limit()
-        projected_max_tokens = dialogue_provider_wire_max_output_tokens(
-            self,
-            user_input=user_input,
-            requested=max_tokens,
-        )
-        if projected_max_tokens is not None:
-            if projected_max_tokens <= 0:
-                raise ValueError("AgentDialogue provider budget is exhausted")
-            max_tokens = projected_max_tokens
         suppress_automatic_context = bool(
             getattr(get_turn_context(), "suppress_automatic_context", False)
         )
@@ -8146,11 +8252,11 @@ class OpenAICompatibleLocalClient:
         self._last_usage = {}
         # Usage/accounting is request-local. Never let a previous Dialogue
         # Run satisfy a later terminal event after a typed pause or retry.
-        self._agent_dialogue_usage = {}
         self._last_usage_records = []
         self._reset_request_usage_ledger()
         self._last_tool_loop_messages = []
         self._last_tool_loop_completion_confirmed = False
+        self._local_work_finalized = False
         self._last_audit_tool_calls = []
         self._current_turn_system_content = ""
         project_token = None
@@ -8391,6 +8497,7 @@ class OpenAICompatibleLocalClient:
 
             if (
                 not suppress_automatic_context
+                and not self._local_work_finalized
                 and get_current_compatible_generation_failure() is None
                 and self._should_run_agentic_completion_review()
             ):
@@ -8424,6 +8531,10 @@ class OpenAICompatibleLocalClient:
                     context=render_messages_for_review(messages),
                     user_input=user_input,
                     initial_response=response_text,
+                    tools_available=(
+                        bool(self.enable_tools)
+                        and bool(filtered_registry_for_client(self, self._tool_registry))
+                    ),
                     event_callback=_agentic_event_callback,
                     tool_evidence_provider=self._format_last_tool_calls_evidence,
                     completion_confirmed_provider=lambda: self._last_tool_loop_completion_confirmed,
@@ -8435,14 +8546,6 @@ class OpenAICompatibleLocalClient:
                 self.history_manager.add_message("assistant", response_text)
             self._project_request_usage_to_agent_run()
             return response_text
-        except LocalProviderNotStartedError:
-            self._project_request_usage_to_agent_run()
-            raise
-        except AgentDialogueInputPending:
-            # A worker question has already been durably persisted and must
-            # reach TerminalMode's typed pause boundary unchanged.
-            self._project_request_usage_to_agent_run()
-            raise
         except PlanningInteractionTerminated:
             self._project_request_usage_to_agent_run()
             raise
@@ -8593,9 +8696,7 @@ class OpenAICompatibleLocalClient:
     ) -> str:
         """Generate text without normal chat context, tools, or history."""
         self._last_generation_metrics = None
-        config = getattr(self, "config", None)
-        output_limit = config.get("runtime.target_max_output_tokens", 1024) if config else 1024
-        output_limit = min(4096, max(1, int(output_limit or 1024)))
+        output_limit = self._configured_output_limit()
         context_budget = self._context_budget(output_limit)
         messages = [
             {
@@ -8621,6 +8722,29 @@ class OpenAICompatibleLocalClient:
         self._capture_generation_metrics(response)
         return self._message_content(response.choices[0].message)
 
+    async def generate_control_text_async(
+        self,
+        messages: list[dict],
+        *,
+        max_tokens: int | None = None,
+    ) -> str:
+        """Complete an explicit management transcript without tool execution."""
+        def generate() -> str:
+            budget = self._context_budget(max_tokens)
+            fitted = self._fit_messages_to_context_budget(messages, budget)
+            kwargs = self._build_api_kwargs(
+                fitted, 0.2, max_tokens, context_budget=budget, tools_enabled=False,
+            )
+            kwargs.pop("response_format", None)
+            response = self._create_completion_retrying_empty_reasoning(
+                kwargs, reason="AoiDots management", request_type="control",
+            )
+            self._observe_provider_terminal(response, record=False, request_type="review")
+            self._capture_generation_metrics(response)
+            return self._privacy_gateway.restore(self._message_content(response.choices[0].message))
+
+        return await _run_owned_local_worker(generate)
+
     async def generate_plain_text_async(
         self,
         prompt: str,
@@ -8628,7 +8752,7 @@ class OpenAICompatibleLocalClient:
         system_prompt: Optional[str] = None,
     ) -> str:
         """Generate text without mutating normal conversation history."""
-        if bool(getattr(get_turn_context(), "suppress_automatic_context", False)):
+        if plain_generation_requires_help_prompt():
             system_prompt = AOITALK_HELP_ISOLATED_SYSTEM_PROMPT
         # Cancellation of to_thread only stops the awaiter. Keep request-owned
         # leases until the synchronous request's finally has actually run.
@@ -8776,11 +8900,17 @@ class OpenAICompatibleLocalClient:
             system_prompt=system_prompt,
         )
 
+    def _stream_usage_terminal_proved(self, stream_completed: bool) -> bool:
+        evidence = self._last_provider_terminal_evidence or {}
+        return (stream_completed and evidence.get("finish_reason_known") is True
+                and evidence.get("state") not in {"interrupted", "protocol_error"})
+
     def _settle_stream_usage(
         self,
         stream_usage: Dict[str, Any],
         *,
         suppress_automatic_context: bool,
+        usage_incomplete: bool = False,
     ) -> None:
         """Record and persist one plain stream request exactly once."""
 
@@ -8793,9 +8923,9 @@ class OpenAICompatibleLocalClient:
 
         run_budget = get_agent_run_budget(self, config=getattr(self, "config", None))
         if run_budget is not None:
-            run_budget.record_provider_response(stream_usage or None)
+            run_budget.record_provider_response(stream_usage or None, usage_incomplete=usage_incomplete)
         try:
-            if stream_usage and not suppress_automatic_context:
+            if stream_usage and not usage_ledger_suppressed(suppressed=suppress_automatic_context):
                 persist_usage_sync(
                     self,
                     provider="openai_compatible_local",
@@ -8854,6 +8984,7 @@ class OpenAICompatibleLocalClient:
         self._last_stream_tool_call_echo_suppressed = False
         stream_usage: Dict[str, Any] = {}
         stream_usage_settled = False
+        stream_completed = False
         tool_loop_fallback = False
         self._last_provider_terminal_evidence = normalize_chat_terminal(
             None, transport="chat.completions.stream",
@@ -8873,6 +9004,7 @@ class OpenAICompatibleLocalClient:
                 full_response += content
                 if not protect_stream_claims:
                     yield content
+            stream_completed = True
             if not full_response.strip() and bool(
                 getattr(self, "_last_stream_tool_call_echo_suppressed", False)
             ):
@@ -8888,6 +9020,7 @@ class OpenAICompatibleLocalClient:
                 self._settle_stream_usage(
                     stream_usage,
                     suppress_automatic_context=suppress_automatic_context,
+                    usage_incomplete=not self._stream_usage_terminal_proved(stream_completed),
                 )
                 stream_usage_settled = True
                 if self._stream_tool_call_fallback_allowed(
@@ -8914,14 +9047,6 @@ class OpenAICompatibleLocalClient:
                     full_response = self._empty_response_fallback()
                 if full_response:
                     yield full_response
-        except LocalProviderNotStartedError:
-            self._project_request_usage_to_agent_run()
-            raise
-        except AgentDialogueInputPending:
-            # Streaming callers must observe the same durable worker pause as
-            # non-streaming callers; do not convert it to fallback text.
-            self._project_request_usage_to_agent_run()
-            raise
         except PlanningInteractionTerminated:
             self._project_request_usage_to_agent_run()
             raise
@@ -8933,7 +9058,15 @@ class OpenAICompatibleLocalClient:
         except GenerationInterrupted:
             raise
         except Exception as exc:
-            self._mark_request_usage_unknown()
+            # The stream iterator reports a known length/content-filter finish
+            # as a generation error after consuming the provider terminal.
+            evidence = self._last_provider_terminal_evidence or {}
+            if (isinstance(exc, ModelOutputIncompleteError)
+                    and evidence.get("state") == "incomplete"
+                    and evidence.get("finish_reason_known") is True):
+                stream_completed = True
+            else:
+                self._mark_request_usage_unknown()
             if (
                 isinstance(exc, (httpx.TransportError, APIError))
                 or classify_generation_error(exc).kind in {GenerationErrorKind.CONNECTION, GenerationErrorKind.TIMEOUT}
@@ -8944,6 +9077,20 @@ class OpenAICompatibleLocalClient:
                 # safe, Guide-unavailable response instead of a generic local
                 # model fallback.
                 raise
+            if (isinstance(exc, ModelOutputIncompleteError)
+                    and evidence.get("state") == "incomplete"
+                    and evidence.get("finish_reason") == "length"):
+                notice = "出力上限に達したため、応答は途中で終了しました。"
+                if protect_stream_claims:
+                    full_response = guard_tool_execution_claims(full_response, [])
+                    full_response = f"{full_response}\n\n{notice}" if full_response else notice
+                    yield full_response
+                else:
+                    suffix = f"\n\n{notice}" if full_response else notice
+                    full_response += suffix
+                    yield suffix
+                logger.warning("[OpenAICompatibleLocalClient] streaming reached output limit")
+                return
             self._record_generation_failure(exc)
             full_response = self._get_error_response(exc)
             if _is_local_model_loading_error(exc):
@@ -8986,6 +9133,7 @@ class OpenAICompatibleLocalClient:
                 self._settle_stream_usage(
                     stream_usage,
                     suppress_automatic_context=suppress_automatic_context,
+                    usage_incomplete=not self._stream_usage_terminal_proved(stream_completed),
                 )
             self._last_suppressed_stream_usage = {}
             if not suppress_automatic_context:
@@ -9179,19 +9327,7 @@ class OpenAICompatibleLocalClient:
         # silently buffer the whole LFM response until the final answer.
         bound_stream_callback = bind_stream_callback_loop(stream_callback)
         stream_requested = bound_stream_callback is not None
-        owner_loop = asyncio.get_running_loop()
-
         def generate() -> str:
-            # Worker-context only (to_thread copies the context): the owner
-            # loop is never stored on the shared client, so concurrent turns
-            # cannot observe each other's loop.
-            owner_token = bind_tool_identity_owner_loop(owner_loop)
-            try:
-                return _generate_in_worker()
-            finally:
-                reset_tool_identity_owner_loop(owner_token)
-
-        def _generate_in_worker() -> str:
             emitter = make_sync_stream_emitter(bound_stream_callback)
 
             def terminal_payload(content: str) -> dict[str, Any]:
@@ -9228,6 +9364,7 @@ class OpenAICompatibleLocalClient:
                 return content
 
             chunks: list[str] = []
+            writing_phase_emitted = False
             try:
                 for chunk in result:
                     _stream_generation_checkpoint()
@@ -9236,6 +9373,9 @@ class OpenAICompatibleLocalClient:
                         continue
                     chunks.append(content)
                     if emitter is not None:
+                        if not writing_phase_emitted:
+                            writing_phase_emitted = True
+                            _emit_local_generation_phase("writing", callback=emitter)
                         emitter("stream_token", {"content": content})
                     _stream_generation_checkpoint()
                 full_response = "".join(chunks)
@@ -9304,23 +9444,36 @@ def create_openai_compatible_local_client(config: Config) -> OpenAICompatibleLoc
         or _config_get(config, "openai_compatible_local.model")
         or DEFAULT_LOCAL_MODEL
     )
-    base_url = _config_get(
-        config,
-        "runtime.target_base_url",
-    ) or openai_compatible_local_base_url(config, model=model)
-    api_key = (
-        _config_get(config, "runtime.target_api_key")
-        or os.getenv("OPENAI_COMPATIBLE_LOCAL_API_KEY")
-        or _config_get(config, "openai_compatible_local.api_key")
-        or DEFAULT_LOCAL_API_KEY
+    from .deployment_resolver import resolve_llm_deployment
+
+    deployment = resolve_llm_deployment(config)
+    target_url = _config_get(config, "runtime.target_base_url")
+    if (deployment and deployment.backend == "external") or managed_local_runtime_for_model(config, model) == "basalt":
+        target_url = None
+    base_url = target_url or openai_compatible_local_base_url(config, model=model)
+    api_key = local_api_key_for_url(config, base_url) or DEFAULT_LOCAL_API_KEY
+
+    # Managed local models (Basalt / llama.cpp profiles) declare their tool
+    # capability in the profile; a stale provider-wide opt-in flag must not
+    # silently strip every tool from the normal chat.  An explicit
+    # per-target provider_options.enable_tools still wins, and profiles that
+    # declare tools=False stay disabled inside the client constructor.
+    explicit_enable_tools = _config_get(
+        config, "runtime.target_enable_tools", None
     )
+    if explicit_enable_tools is not None:
+        enable_tools = bool(explicit_enable_tools)
+    elif managed_local_runtime_for_model(config, model) is not None:
+        enable_tools = True
+    else:
+        enable_tools = bool(local_config.get("enable_tools", False))
 
     return OpenAICompatibleLocalClient(
         base_url=base_url,
         model=model,
         api_key=api_key,
         config=config,
-        enable_tools=bool(local_config.get("enable_tools", False)),
+        enable_tools=enable_tools,
         enable_response_format=bool(
             local_config.get("enable_response_format", False)
         ),

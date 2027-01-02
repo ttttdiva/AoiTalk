@@ -1,5 +1,6 @@
 "use client";
 
+import { describeSettingsSaveError } from "./settings-connection";
 import { useEffect, useState } from "react";
 import { Loader2 } from "lucide-react";
 import { HelpPopover } from "@/components/ui/help-popover";
@@ -21,7 +22,7 @@ function providerVisibilityLabel(provider: LlmProviderCatalog): string {
   return (
     provider.models.find((model) => model.id === configuredModel)?.label?.trim() ||
     provider.models[0]?.label?.trim() ||
-    "無料Team"
+    "Free Team"
   );
 }
 
@@ -116,9 +117,7 @@ export function LlmProviderVisibilitySettings({
     } catch (error) {
       setHiddenProviderIds(previousIds);
       toast.error(
-        error instanceof Error
-          ? error.message
-          : "プロバイダー表示設定を保存できませんでした",
+        describeSettingsSaveError(error, "プロバイダー表示設定を保存できませんでした"),
       );
     } finally {
       setSaving(false);
@@ -129,7 +128,7 @@ export function LlmProviderVisibilitySettings({
     <div className="flex items-start rounded-md border">
       <details className="min-w-0 flex-1">
         <summary className="flex cursor-pointer items-center justify-between gap-2 rounded-l-md p-3 text-xs font-medium">
-          <span className="min-w-0 truncate">ヘッダーのLLMプロバイダー表示</span>
+          <span className="min-w-0 truncate">画面上部のプロバイダー表示</span>
           {saving && (
             <span className="inline-flex shrink-0 items-center gap-1 text-[10px] text-muted-foreground">
               <Loader2 className="size-3 animate-spin" />
@@ -169,7 +168,7 @@ export function LlmProviderVisibilitySettings({
                   <span className="block truncate font-medium">{label}</span>
                   <span className="block truncate text-[10px] text-muted-foreground">
                     {provider.id === "routing-profile"
-                      ? "routing-profile（仮想ルーティング）"
+                      ? "複数のモデルを自動で切り替える経路"
                       : provider.id}
                   </span>
                 </span>
@@ -180,7 +179,7 @@ export function LlmProviderVisibilitySettings({
         </div>
       </details>
       <span className="shrink-0 self-start p-2.5">
-        <HelpPopover label="ヘッダーのLLMプロバイダー表示">
+        <HelpPopover label="画面上部のプロバイダー表示">
           <p>管理者が全ユーザー共通の表示を管理します。</p>
           <p>チェックを外したプロバイダーは通常のチャット選択肢から非表示になります。</p>
           <p>接続設定、APIキー、現在のモデル設定、API利用権限は変更されません。</p>

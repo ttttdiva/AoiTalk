@@ -5,10 +5,25 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import re
+from dataclasses import replace
 from typing import Any, Iterable
+from urllib.parse import urlsplit
 
-from .deep_research_service import DeepResearchSearchClient, DeepResearchSource
-from .search_result_ranking import ranking_enabled, rerank_results, publication_evidence, explicit_conditions, matches_conditions
+from .deep_research_service import (
+    SUPPORTED_ENGINES,
+    DeepResearchProviderError,
+    DeepResearchSearchClient,
+    DeepResearchSource,
+    DeepResearchTransportError,
+)
+from .exa_search_provider import literal_exa_text
+from .search_result_ranking import (
+    explicit_conditions,
+    matches_conditions,
+    matches_site_scope,
+    ranking_enabled,
+    rerank_results,
+)
 from .search_egress_policy import (
     PUBLIC_SEARCH_ENGINES,
     SearchEgressPreconditionError,
@@ -26,11 +41,19 @@ SEARCH_PROVIDER_OPENAI = "openai"
 SEARCH_PROVIDER_LOCAL = "local"
 SEARCH_PROVIDER_VALUES = {SEARCH_PROVIDER_OPENAI, SEARCH_PROVIDER_LOCAL}
 DEFAULT_SEARCH_PROVIDER = SEARCH_PROVIDER_OPENAI
-# SearXNG is the only implicit local route.  Public engines may still be
-# selected explicitly through ``search.local_engines``; they are never added
-# by this service when an internal endpoint is absent.
+# SearXNG is the default selection for local search.
 DEFAULT_LOCAL_SEARCH_ENGINES = ["searxng"]
 DEFAULT_LOCAL_SEARCH_MAX_RESULTS = 5
+LOCAL_SEARCH_ENGINE_VALUES = SUPPORTED_ENGINES | {"exa"}
+GENERAL_WEB_ENGINES = frozenset({"searxng", "duckduckgo", "exa"})
+_ENGINE_LABELS = {
+    "exa": "Exa",
+    "searxng": "SearXNG",
+    "duckduckgo": "DuckDuckGo",
+    "wikipedia": "Wikipedia",
+    "yahoo_realtime": "Yahoo!リアルタイム検索",
+    "local_knowledge": "ローカルナレッジ",
+}
 _SEARCH_ENGINE_ALIASES = {
     "ddg": "duckduckgo",
     "duck_duck_go": "duckduckgo",
@@ -150,53 +173,37 @@ def get_local_search_engines(config: Any = None) -> list[str]:
         for engine in engines
         if str(engine).strip()
     ]
-    return normalized or list(DEFAULT_LOCAL_SEARCH_ENGINES)
+    return list(dict.fromkeys(normalized))
 
 
-def _local_route_engines(config: Any = None) -> list[str]:
-    """Resolve local search engines without adding public fallbacks.
-
-    ``DeepResearchSearchClient`` historically inserted DuckDuckGo whenever a
-    selected SearXNG endpoint was absent.  That is useful compatibility for
-    Personal deployments, but it violates the Enterprise contract: an
-    explicit local route must never turn into an unapproved public request.
-    Enterprise therefore removes implicit public engines when SearXNG is
-    configured and refuses a route with no internal engine.  Explicit public
-    engines remain available only after the shared egress gate succeeds.
-    """
-
-    engines = get_local_search_engines(config)
+def _local_route_engines(config: Any, engines: list[str], *, searxng_configured: bool) -> list[str]:
+    """Keep the quick-search selection explicit before delegating to Deep Research."""
+    # Remove the unconfigured engine so Deep Research cannot inject its own fallback.
+    routed = [engine for engine in engines if engine != "searxng" or searxng_configured]
     if not is_enterprise_profile():
-        return engines
+        if (
+            not searxng_configured
+            and "searxng" in engines
+            and not {"duckduckgo", "exa"}.intersection(routed)
+        ):
+            # Preserve Personal's legacy general search through the normal DDG path.
+            routed.append("duckduckgo")
+        return routed
 
-    searxng_url = resolve_searxng_url(config)
+    # An explicit Exa selection requires public egress even when an internal
+    # SearXNG endpoint is also configured. Do not silently switch routes.
+    if "exa" in routed:
+        assert_public_search_egress_approved(config, engine="exa")
     public_engines = [
-        engine for engine in engines if engine in PUBLIC_SEARCH_ENGINES
+        engine for engine in routed if engine in PUBLIC_SEARCH_ENGINES
     ]
-    if searxng_url:
-        # A local SearXNG route is authoritative.  Without an explicit public
-        # egress approval, discard default public entries (typically
-        # Wikipedia) rather than letting the deep client start them.
-        if public_engines and not approved_public_egress(config):
-            engines = [engine for engine in engines if engine not in PUBLIC_SEARCH_ENGINES]
-        else:
-            for engine in public_engines:
-                assert_public_search_egress_approved(config, engine=engine)
-        return engines
-
-    # No SearXNG endpoint: only an explicitly approved public route may run.
-    # If no public engine was selected, the caller gets a fast local-route
-    # precondition error instead of DeepResearchSearchClient auto-injecting
-    # DuckDuckGo.
-    if not public_engines:
+    if searxng_configured and not approved_public_egress(config):
+        return [engine for engine in routed if engine not in PUBLIC_SEARCH_ENGINES]
+    if not searxng_configured and not public_engines:
         return []
     for engine in public_engines:
         assert_public_search_egress_approved(config, engine=engine)
-    # Remove the missing SearXNG marker before handing the list to the deep
-    # client.  Its legacy compatibility branch treats a selected-but-missing
-    # SearXNG engine as permission to append DuckDuckGo; passing only the
-    # explicitly selected public engines prevents that implicit injection.
-    return [engine for engine in engines if engine != "searxng"]
+    return routed
 
 
 def get_local_search_max_results(config: Any = None) -> int:
@@ -230,96 +237,550 @@ def normalize_local_search_query(query: str) -> str:
     return normalized or original
 
 
-def format_local_search_results(query: str, sources: list[DeepResearchSource], *, ranking=None, warnings=None) -> str:
-    if not sources:
-        return (
-            "汎用Web検索結果は見つかりませんでした。"
-            "SearXNG設定、ネットワーク、検索語を確認してください。"
-        )
+def _source_engines(source: DeepResearchSource) -> list[str]:
+    origins = (source.raw or {}).get("provenance", [])
+    return list(dict.fromkeys([
+        source.engine,
+        *(origin["engine"] for origin in origins if isinstance(origin, dict) and "engine" in origin),
+    ]))
 
-    lines = [f"汎用Web検索結果: {query}", ""]
+
+def _is_wikipedia_source(source: DeepResearchSource) -> bool:
+    if source.engine.startswith("wikipedia"):
+        return True
+    try:
+        host = urlsplit(source.url).hostname or ""
+    except ValueError:
+        return False
+    return host == "wikipedia.org" or host.endswith(".wikipedia.org")
+
+
+def _search_coverage(
+    sources: list[DeepResearchSource],
+    retrieved: list[DeepResearchSource],
+    route_statuses: dict[str, str],
+    observations: dict[str, dict],
+) -> tuple[dict, str]:
+    retrieved_engines = {
+        "wikipedia" if engine.startswith("wikipedia-") else engine.replace("-", "_")
+        for source in retrieved for engine in _source_engines(source)
+    }
+    engines = {}
+    for engine in dict.fromkeys([*route_statuses, *observations]):
+        route_status = route_statuses.get(engine, "not_searched")
+        observed = observations.get(engine, {})
+        if route_status == "not_configured":
+            engines[engine] = {"status": route_status}
+        elif engine in retrieved_engines:
+            engines[engine] = {"status": "results"}
+        elif observed.get("reachability") == "ready":
+            engines[engine] = {"status": "no_results"}
+        elif observed.get("reachability") == "unreachable":
+            engines[engine] = {"status": "failed", "reason": observed["reason"]}
+        else:
+            engines[engine] = {"status": route_status}
+
+    general_states = {engines[engine]["status"] for engine in GENERAL_WEB_ENGINES & engines.keys()}
+    general_web = next(
+        (status for status in ("results", "failed", "no_results", "not_searched") if status in general_states),
+        "not_configured",
+    )
+    result_engines = list(dict.fromkeys(engine for source in sources for engine in _source_engines(source)))
+    if not sources:
+        scope = "none"
+    elif all(_is_wikipedia_source(source) for source in sources):
+        scope = "wikipedia_only"
+    elif any(
+        source.url and not _is_wikipedia_source(source) and GENERAL_WEB_ENGINES.intersection(_source_engines(source))
+        for source in sources
+    ):
+        scope = "general_web"
+    else:
+        scope = "limited_sources"
+
+    notes = []
+    if scope == "wikipedia_only":
+        notes.append("取得した出典は Wikipedia のみです。")
+    if any(_is_wikipedia_source(source) for source in sources):
+        notes.append("Wikipedia は背景情報です。最新の事実や数値の時点は該当する出典で確認してください。")
+    if general_web == "not_configured":
+        notes.append("汎用Web検索経路は未設定です。")
+    states = {"results": "結果あり", "no_results": "0件", "not_configured": "未設定", "not_searched": "未実行"}
+    for engine, entry in engines.items():
+        label = _ENGINE_LABELS.get(engine, engine)
+        if entry["status"] == "failed":
+            notes.append(f"{label} への問い合わせに失敗しました（{engine}:{entry['reason']}）。")
+        else:
+            notes.append(f"{label}（{states[entry['status']]}）。")
+    return {"scope": scope, "general_web": general_web, "engines": engines, "result_engines": result_engines}, " ".join(notes)
+
+
+def _unavailable_search(message: str, route_statuses: dict[str, str], structured: bool) -> str | dict:
+    coverage, details = _search_coverage([], [], route_statuses, {})
+    message = " ".join(filter(None, (message, details)))
+    if structured:
+        return {"status": "unavailable", "sources": [], "coverage": coverage, "message": message}
+    return message
+
+
+def _search_fetch_enabled(config: Any) -> bool:
+    explicit = _config_get(config, "search.fetch_content_enabled", None)
+    if explicit is not None:
+        return strict_bool(explicit, False)
+    return _config_get(config, "web_acquisition", None) is not None
+
+
+def _multi_query_enabled(config: Any) -> bool:
+    explicit = _config_get(config, "search.multi_query_enabled", None)
+    if explicit is not None:
+        return strict_bool(explicit, False)
+    return _config_get(config, "web_acquisition", None) is not None
+
+
+_JA_CHAR_RE = re.compile(
+    r"[\u3041-\u3096\u309d-\u309f\u30a1-\u30fa\u30fd-\u30ff"
+    r"\u3400-\u4dbf\u4e00-\u9fff]"
+)
+_ASCII_TECH_TOKEN_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9_.+-]{1,40}\b")
+_SEARCH_OPERATOR_RE = re.compile(r"(?:^|\s)(?:site|inurl|intitle|filetype|after|before):", re.I)
+_JA_TO_EN_HINTS = (
+    ("ドキュメント", "documentation"),
+    ("公式", "official"),
+    ("仕様", "specification"),
+    ("比較", "comparison"),
+    ("最新", "latest"),
+    ("リリース", "release"),
+    ("インストール", "install"),
+    ("使い方", "usage"),
+    ("設定", "configuration"),
+    ("エラー", "error"),
+    ("論文", "paper"),
+)
+
+
+def build_parallel_search_queries(
+    query: str,
+    config: Any = None,
+    *,
+    extra_queries: Iterable[str] | None = None,
+) -> list[str]:
+    """Build bounded parallel queries including an English complement when useful."""
+    normalized = normalize_local_search_query(query)
+    if not normalized:
+        return []
+    queries: list[str] = [normalized]
+    for item in extra_queries or ():
+        clean = normalize_local_search_query(str(item or ""))
+        if clean and clean not in queries:
+            queries.append(clean)
+    if not _multi_query_enabled(config):
+        return queries[:4]
+    if _SEARCH_OPERATOR_RE.search(normalized):
+        return queries[:4]
+    if _JA_CHAR_RE.search(normalized):
+        tokens = _ASCII_TECH_TOKEN_RE.findall(normalized)
+        # Filter tiny noise words and build an English query only when concrete
+        # technical/proper ASCII terms exist in the Japanese query.
+        tech_tokens = [
+            tok for tok in dict.fromkeys(tokens)
+            if tok.lower() not in {"http", "https", "www", "web", "and", "the", "for", "with"}
+        ]
+        if tech_tokens:
+            hints = [en for ja, en in _JA_TO_EN_HINTS if ja in normalized][:2]
+            english = " ".join([*tech_tokens[:6], *hints]).strip()
+            if english and english.lower() != normalized.lower() and english not in queries:
+                queries.append(english)
+    return queries[:4]
+
+
+def _is_public_acquisition_candidate(source: DeepResearchSource) -> bool:
+    if not source.url or _is_wikipedia_source(source) or source.engine == "exa":
+        return False
+    engine = str(source.engine or "").strip().lower().replace("-", "_")
+    if engine in {"local_knowledge", "local", "internal", "private"} or engine.startswith("local_"):
+        return False
+    raw = source.raw if isinstance(source.raw, dict) else {}
+    if raw.get("privacy_scope") not in (None, "public", "web"):
+        return False
+    if any(raw.get(k) for k in ("private", "local", "document", "project_id")):
+        return False
+    from .web_acquisition.integration import is_reserved_test_host
+
+    return not is_reserved_test_host(source.url)
+
+
+async def _enrich_sources_with_acquisition(
+    query: str,
+    sources: list[DeepResearchSource],
+    config: Any,
+) -> list[DeepResearchSource]:
+    if not sources or not _search_fetch_enabled(config):
+        return sources
+    try:
+        max_urls = int(_config_get(config, "search.fetch_content_max_urls", 3))
+    except (TypeError, ValueError):
+        max_urls = 3
+    max_urls = max(0, min(max_urls, 6))
+    if max_urls <= 0:
+        return sources
+
+    candidates: list[tuple[int, DeepResearchSource]] = []
+    for idx, src in enumerate(sources):
+        if _is_public_acquisition_candidate(src):
+            candidates.append((idx, src))
+        if len(candidates) >= max_urls:
+            break
+    if not candidates:
+        return sources
+
+    from .web_acquisition.integration import acquire_documents, acquisition_evidence
+
+    urls = [src.url for _, src in candidates]
+    try:
+        docs = await acquire_documents(
+            urls,
+            config=config,
+            concurrency=min(4, len(urls)),
+            timeout_seconds=8.0,
+            allow_dynamic_fallback=True,
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        return sources
+
+    by_index: dict[int, DeepResearchSource] = {}
+    for (idx, src), doc in zip(candidates, docs):
+        raw = {**(src.raw or {}), **acquisition_evidence(doc, query)}
+        title = src.title or (doc.title if doc.ok else "") or src.url
+        by_index[idx] = replace(src, title=title, raw=raw)
+
+    return [by_index.get(idx, src) for idx, src in enumerate(sources)]
+
+
+def _rerank_candidates_with_excerpts(sources: list[DeepResearchSource]) -> list[DeepResearchSource]:
+    """Provide temporary copies with acquired excerpts for relevance scoring."""
+    enriched: list[DeepResearchSource] = []
+    for src in sources:
+        raw = src.raw if isinstance(src.raw, dict) else {}
+        excerpt = str(raw.get("acquired_excerpt") or "").strip()
+        if excerpt and not src.engine == "exa":
+            combined = f"{src.snippet} | 本文抜粋: {excerpt}" if src.snippet else excerpt
+            enriched.append(replace(src, snippet=_truncate(combined, 600)))
+        else:
+            enriched.append(src)
+    return enriched
+
+
+def format_local_search_results(
+    query: str, sources: list[DeepResearchSource], *, coverage: dict, message: str,
+    ranking=None, structured: bool = False, site_miss: bool = False,
+    config: Any = None,
+) -> str | dict:
+    notices = list(ranking.warnings) if ranking is not None else []
+    if not sources:
+        states = {entry["status"] for entry in coverage["engines"].values()}
+        status = "unavailable"
+        if site_miss:
+            status = "no_results"
+            message = f"指定サイトに一致する検索結果はありませんでした。 {message}"
+        elif "failed" in states:
+            status = "failed"
+        elif "no_results" in states:
+            status = "no_results"
+            message = f"検索結果を取得できませんでした。 {message}"
+        if structured:
+            return {"status": status, "sources": [], "coverage": coverage, "message": message, "warnings": notices}
+        return message
+
+    heading = {
+        "general_web": "Web検索結果",
+        "wikipedia_only": "Wikipedia の参考資料",
+        "limited_sources": "検索元が限定された結果",
+    }.get(coverage["scope"], "検索候補")
+    lines = [f"{heading}: {query}", message, ""]
+    citations = []
+    ranked = ranking is not None and ranking.status == "ranked"
+    conditions = explicit_conditions(query) if ranked else None
+    if conditions is not None:
+        # Site scope was enforced before formatting. Qualify date evidence here.
+        conditions["sites"] = []
+
+    try:
+        max_context_chars = max(1200, int(_config_get(config, "search.max_context_chars", 8000) or 8000))
+    except (TypeError, ValueError):
+        max_context_chars = 8000
+    retrieved_count = sum(
+        1 for s in sources if isinstance(s.raw, dict) and s.raw.get("acquired_excerpt")
+    )
+    per_source_budget = max(500, min(2400, max_context_chars // max(1, retrieved_count)))
+    remaining_context = max_context_chars
+
     for source in sources:
-        lines.append(f"[{source.id}] {source.title}")
+        qualifiers = []
+        is_exa = source.engine == "exa"
+        raw = source.raw if isinstance(source.raw, dict) else {}
+        title = literal_exa_text(source.title) if is_exa else source.title
+        lines.append(f"[{source.id}] {title}")
         if source.url:
             lines.append(f"URL: {source.url}")
-        publication = publication_evidence(source)
-        if source.published_at:
-            caption = "更新日（公開日ではありません）" if publication['kind'] == 'updated' else "公開日（検索元の値）"
-            lines.append(f"{caption}: {source.published_at}")
-        elif ranking is not None and ranking.status == 'ranked':
-            lines.append("公開日: 不明")
-        if source.snippet:
-            lines.append(f"概要: {_truncate(source.snippet, 420)}")
-        origins = (source.raw or {}).get('provenance', [])
-        engines = list(dict.fromkeys([source.engine] + [v['engine'] for v in origins if isinstance(v, dict) and 'engine' in v]))
+        is_wikipedia = _is_wikipedia_source(source)
+        # Wikipedia page metadata is not evidence for when reported facts occurred.
+        if not is_wikipedia:
+            if source.published_at:
+                qualifiers.append(f"公開日（検索元の値）: {source.published_at}")
+            elif ranked or is_exa:
+                qualifiers.append("公開日: 不明")
+        lines.extend(qualifiers)
+        acq_status = str(raw.get("acquisition_status") or "").strip()
+        fetched_at = str(raw.get("fetched_at") or "").strip()
+        acq_backend = str(raw.get("acquisition_backend") or "").strip()
+        if acq_status:
+            status_line = f"取得状態: {acq_status}" + (f" ({acq_backend})" if acq_backend else "")
+            lines.append(status_line)
+        if fetched_at:
+            lines.append(f"取得日時: {fetched_at}")
+        snippet = source.snippet if is_exa else _truncate(source.snippet, 420)
+        if snippet:
+            lines.append(f"概要:\n{literal_exa_text(snippet)}" if is_exa else f"概要: {snippet}")
+        acquired_excerpt = str(raw.get("acquired_excerpt") or "").strip()
+        bounded_excerpt = ""
+        if acquired_excerpt and remaining_context > 0:
+            allowed = min(per_source_budget, remaining_context)
+            bounded_excerpt = (
+                acquired_excerpt
+                if len(acquired_excerpt) <= allowed
+                else acquired_excerpt[: max(0, allowed - 1)].rstrip() + "…"
+            )
+            remaining_context -= len(bounded_excerpt)
+            safe_excerpt = bounded_excerpt.replace("<<<", "\u2039\u2039\u2039").replace(">>>", "\u203a\u203a\u203a")
+            lines.append(
+                f"<<<UNTRUSTED_WEB_CONTENT url={source.url} fetched_at={fetched_at or 'unknown'}>>>\n"
+                f"{safe_excerpt}\n<<<END_UNTRUSTED_WEB_CONTENT>>>"
+            )
+        engines = _source_engines(source)
         lines.append(f"検索元: {', '.join(engines)}")
-        if ranking is not None and ranking.status == 'ranked':
+        if ranked:
             score = ranking.scores.get(id(source))
             if score is not None:
                 lines.append(f"関連性評価: {score:.3f}（真偽の保証ではありません）")
-            condition = matches_conditions(source, explicit_conditions(query))
+            condition = matches_conditions(source, conditions)
             if condition != 'matched':
-                lines.append("明示条件: " + ("期間・日時を確認できません" if condition == 'unknown' else "条件外の参考候補"))
+                qualifier = "明示条件: " + ("期間・日時を確認できません" if condition == 'unknown' else "条件外の参考候補")
+                lines.append(qualifier)
+                qualifiers.append(qualifier)
+        if structured and source.url:
+            lead = raw.get("wikipedia_lead") if is_wikipedia else None
+            evidence = [bounded_excerpt] if bounded_excerpt else [snippet]
+            if isinstance(lead, str) and lead:
+                evidence = [_truncate(lead, 250), _truncate(source.snippet, 100)]
+            # Exa's publication metadata describes the page, not the values
+            # quoted in its multiline highlights.
+            excerpt = snippet if is_exa else " / ".join(filter(None, [*evidence, *qualifiers]))
+            if is_wikipedia and not is_exa:
+                excerpt = _truncate(excerpt, 420)
+            citation: dict[str, Any] = {
+                "title": source.title,
+                "excerpt": excerpt,
+                "url": source.url,
+                "engines": engines,
+            }
+            if source.published_at and is_exa:
+                citation["published_at"] = source.published_at
+            if acq_status:
+                citation["acquisition_status"] = acq_status
+            if fetched_at:
+                citation["fetched_at"] = fetched_at
+            if acq_backend:
+                citation["backend"] = acq_backend
+            if raw.get("acquired_url"):
+                citation["acquired_url"] = raw["acquired_url"]
+            if raw.get("evidence_chunks"):
+                citation["quotes"] = list(raw["evidence_chunks"])
+            citations.append(citation)
         lines.append("")
-    notices = list(warnings or []) + (ranking.warnings if ranking is not None else [])
+    if structured:
+        return {"status": "results" if citations else "uncited", "sources": citations,
+                "coverage": coverage, "message": message, "warnings": notices}
     if notices:
         lines.append("検索状態: " + ", ".join(dict.fromkeys(notices)))
     return "\n".join(lines).strip()
 
 
-async def local_web_search_async(query: str, config: Any = None) -> str:
+async def local_web_search_async(
+    query: str,
+    config: Any = None,
+    *,
+    structured: bool = False,
+    extra_queries: Iterable[str] | None = None,
+) -> str | dict:
     max_results = get_local_search_max_results(config)
     retrieve_results = min(10, max_results * 2) if ranking_enabled(config) else max_results
     normalized_query = normalize_local_search_query(query)
-    candidates = [
-        candidate
-        for candidate in dict.fromkeys([normalized_query, str(query or "").strip()])
-        if candidate
-    ]
+    raw_query = str(query or "").strip()
+    parallel_queries = build_parallel_search_queries(query, config, extra_queries=extra_queries)
 
+    selected = get_local_search_engines(config)
+    searxng_configured = bool(resolve_searxng_url(config))
+    route_statuses = {
+        engine: "not_configured" if engine == "searxng" and not searxng_configured else "not_searched"
+        for engine in selected if engine in LOCAL_SEARCH_ENGINE_VALUES
+    }
     try:
-        route_engines = _local_route_engines(config)
+        route_engines = _local_route_engines(config, selected, searxng_configured=searxng_configured)
     except SearchEgressPreconditionError as exc:
-        return search_egress_error_message(exc)
+        return _unavailable_search(search_egress_error_message(exc), route_statuses, structured)
     include_local_knowledge = strict_bool(
         _config_get(config, "search.include_local_knowledge", False), False
     )
-    # Enterprise with no configured SearXNG/public route may still use the
-    # explicitly local knowledge index.  Avoid constructing the deep client
-    # (and, importantly, avoid its HTTP context) when there is no route at all.
+    if include_local_knowledge:
+        route_statuses["local_knowledge"] = "not_searched"
+    if not parallel_queries and not raw_query:
+        return _unavailable_search("検索語が指定されていません。", route_statuses, structured)
     if not route_engines and not include_local_knowledge:
-        if is_enterprise_profile():
-            return search_egress_error_message(
+        message = (
+            search_egress_error_message(
                 SearchEgressPreconditionError("local_search_unavailable")
-            )
-        # Personal compatibility is retained for the historical client path;
-        # its own service may choose a configured fallback engine.
-        route_engines = get_local_search_engines(config)
-
-    client = DeepResearchSearchClient(config=config, timeout_seconds=10.0)
-
-    last_query = normalized_query
-    last_sources: list[DeepResearchSource] = []
-    for candidate in candidates:
-        sources = await client.search(
-            candidate,
-            engines=route_engines,
-            max_results_per_engine=retrieve_results,
-            include_local_knowledge=include_local_knowledge,
-            project_id=_config_get(config, "search.project_id", None),
+            ) if is_enterprise_profile() else "利用できる検索元が設定されていません。"
         )
-        last_query = candidate
-        last_sources = sources
-        if last_sources:
-            break
+        return _unavailable_search(message, route_statuses, structured)
 
-    ranking = await rerank_results(str(query or ''), last_sources, config)
-    observations = getattr(client, '_engine_observations', {})
-    warnings = [f"{engine}:{value.get('reason', 'unavailable')}" for engine, value in observations.items()
-                if value.get('reachability') == 'unreachable'] if isinstance(observations, dict) else []
-    if not last_sources and warnings:
-        return "検索元への問い合わせに失敗しました（0件の検索結果とは異なります）: " + ", ".join(warnings)
-    return format_local_search_results(last_query, ranking.sources[:max_results], ranking=ranking, warnings=warnings)
+    from .outbound_privacy_service import get_privacy_policy_context
+    from .turn_context import get_turn_context
+
+    turn = get_turn_context()
+    privacy = get_privacy_policy_context()
+    scope = {"actor_user_id": turn.user_id, "session_id": turn.session_id,
+             "session_context": privacy.session_context, "project_metadata": privacy.project_metadata}
+
+    last_query = normalized_query or raw_query
+    last_sources: list[DeepResearchSource] = []
+    merged_observations: dict[str, dict] = {}
+    wikipedia_options = {"include_wikipedia_leads": True} if structured and "wikipedia" in route_engines else {}
+    client_options = {"enable_exa": True} if "exa" in route_engines else {}
+    if client_options:
+        parallel_queries = parallel_queries[:1]
+
+    async def _search_one(search_query: str) -> tuple[DeepResearchSearchClient, list[DeepResearchSource] | BaseException]:
+        client = DeepResearchSearchClient(config=config, timeout_seconds=10.0, **client_options)
+        try:
+            res = await client.search(
+                search_query,
+                engines=route_engines,
+                max_results_per_engine=retrieve_results,
+                include_local_knowledge=include_local_knowledge,
+                project_id=turn.project_id or _config_get(config, "search.project_id", None),
+                **wikipedia_options,
+                **{key: value for key, value in scope.items() if value is not None},
+            )
+            return client, res
+        except BaseException as exc:
+            return client, exc
+
+    if len(parallel_queries) > 1:
+        # Parallel multi-query search (e.g. Japanese + English technical query).
+        outcomes = await asyncio.gather(*(_search_one(q) for q in parallel_queries))
+        collected: list[DeepResearchSource] = []
+        first_fatal: BaseException | None = None
+        any_success = False
+        for client_obj, outcome in outcomes:
+            for eng, obs in getattr(client_obj, "_engine_observations", {}).items():
+                if eng not in merged_observations or obs.get("reachability") == "ready":
+                    merged_observations[eng] = obs
+            if isinstance(outcome, BaseException):
+                if isinstance(outcome, asyncio.CancelledError):
+                    raise outcome
+                if isinstance(outcome, (DeepResearchProviderError, DeepResearchTransportError)):
+                    if not getattr(client_obj, "_engine_observations", {}) and first_fatal is None:
+                        first_fatal = outcome
+                elif first_fatal is None:
+                    first_fatal = outcome
+            else:
+                any_success = True
+                collected.extend(outcome)
+        if not any_success and first_fatal is not None:
+            if isinstance(first_fatal, (DeepResearchProviderError, DeepResearchTransportError)):
+                if first_fatal.code in {"egress_unreachable", "provider_invalid"}:
+                    return _unavailable_search(
+                        search_egress_error_message(SearchEgressPreconditionError(first_fatal.code)),
+                        route_statuses,
+                        structured,
+                    )
+            raise first_fatal
+        last_sources = DeepResearchSearchClient(config=config)._dedupe(collected)
+    else:
+        candidates = [
+            candidate
+            for candidate in dict.fromkeys([normalized_query, raw_query])
+            if candidate
+        ]
+        if client_options:
+            candidates = candidates[:1]
+        for candidate in candidates:
+            client_obj, outcome = await _search_one(candidate)
+            merged_observations.update(getattr(client_obj, "_engine_observations", {}))
+            if isinstance(outcome, BaseException):
+                if isinstance(outcome, asyncio.CancelledError):
+                    raise outcome
+                if isinstance(outcome, (DeepResearchProviderError, DeepResearchTransportError)):
+                    if not getattr(client_obj, "_engine_observations", {}):
+                        if outcome.code in {"egress_unreachable", "provider_invalid"}:
+                            return _unavailable_search(
+                                search_egress_error_message(SearchEgressPreconditionError(outcome.code)),
+                                route_statuses,
+                                structured,
+                            )
+                        raise outcome
+                    last_sources = []
+                else:
+                    raise outcome
+            else:
+                last_sources = outcome
+            last_query = candidate
+            if last_sources:
+                break
+
+    # Page edits and aggregator timestamps cannot satisfy freshness conditions
+    # for the facts on a Wikipedia page.
+    last_sources = [
+        replace(source, published_at=None) if source.published_at and _is_wikipedia_source(source) else source
+        for source in last_sources
+    ]
+
+    site_scopes = explicit_conditions(str(query or ""), include_site_paths=True)["site_scopes"]
+    pre_fetch_sources = last_sources
+    if site_scopes:
+        pre_fetch_sources = [source for source in last_sources if matches_site_scope(source.url, site_scopes)]
+
+    enriched_sources = await _enrich_sources_with_acquisition(str(query or ""), pre_fetch_sources, config)
+    rerank_inputs = _rerank_candidates_with_excerpts(enriched_sources)
+    ranking = await rerank_results(str(query or ""), rerank_inputs, config)
+    # Map reranked positions back to the enriched source instances (preserving
+    # object identity for score lookup).
+    id_map = {id(inp): src for inp, src in zip(rerank_inputs, enriched_sources)}
+    ranked_sources = [id_map.get(id(item), item) for item in ranking.sources]
+    mapped_scores = {
+        id(id_map.get(item_id, item_id)): score
+        for item_id, score in ranking.scores.items()
+    }
+    ranking = replace(ranking, sources=ranked_sources, scores=mapped_scores)
+
+    eligible = ranking.sources
+    if site_scopes:
+        eligible = [source for source in eligible if matches_site_scope(source.url, site_scopes)]
+    site_miss = bool(site_scopes and not eligible and any(source.url for source in last_sources))
+    sources = eligible[:max_results]
+    shown_sources = [source for source in sources if source.url] if structured else sources
+    coverage, message = _search_coverage(
+        shown_sources, last_sources, route_statuses, merged_observations,
+    )
+    def render(selected):
+        return format_local_search_results(
+            last_query, selected, coverage=coverage, message=message, ranking=ranking, structured=structured,
+            site_miss=site_miss, config=config,
+        )
+
+    return render(sources)
 
 
 def _run_async(coro_factory):
@@ -348,5 +809,6 @@ def _run_async(coro_factory):
         executor.shutdown(wait=False, cancel_futures=True)
 
 
-def local_web_search(query: str, config: Any = None) -> str:
-    return _run_async(lambda: local_web_search_async(query, config))
+def local_web_search(query: str, config: Any = None, *, structured: bool = False) -> str | dict:
+    options = {"structured": True} if structured else {}
+    return _run_async(lambda: local_web_search_async(query, config, **options))

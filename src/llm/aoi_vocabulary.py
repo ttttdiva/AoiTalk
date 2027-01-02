@@ -66,7 +66,7 @@ def build_aoi_vocabulary_hint(
         # routing belong to explicit command capabilities/LLM selection, not
         # to ordinary keyword-triggered hints.
         lines.append(
-            "- `inbox` は通常、実案件の `案件情報 / <案件> / Inbox` にある"
+            "- `inbox` は通常、実案件の `プロジェクト / <案件> / Inbox` にある"
             "Work Intake項目です。既定Inbox Space/Projectとは区別してください。"
         )
     if signals.project_information:

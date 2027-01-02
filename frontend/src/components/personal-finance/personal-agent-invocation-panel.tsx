@@ -189,7 +189,7 @@ export function PersonalAgentInvocationPanel({
       <label className="grid max-w-xl gap-1">
         実行対象の本人用 private Agent session
         {/* eslint-disable-next-line no-restricted-syntax -- this owner-only session picker keeps native keyboard/form behavior. */}
-        <select
+        <select className="h-8 w-full min-w-0 rounded-lg border border-input bg-card px-2 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
           aria-label={`${title}のprivate session`}
           value={selectedSessionId}
           disabled={busy || sessions.length === 0}

@@ -58,11 +58,6 @@ export interface ConversationSession {
   last_read_at?: string | null;
   is_unread?: boolean;
   context?: Record<string, unknown> | null;
-  /** Durable server-owned marker for the private AoiDots root. */
-  private_agent_root?: boolean | null;
-  purpose?: string | null;
-  readonly_binding?: boolean | null;
-  private_agent_root_metadata?: Record<string, unknown> | null;
   parent_session_id?: string | null;
   forked_from_message_id?: string | null;
   group_character_names?: string[];
@@ -111,23 +106,6 @@ export interface AgentRunTimelineItem {
   created_at?: string | null;
 }
 
-/**
- * Historical execution metadata returned under `legacy`.
- *
- * Team, profile, and subagent identifiers are no longer part of the current
- * AgentRun contract.  The server may still expose them for an old run so a
- * history screen can explain how that run was created.  Keep this object
- * intentionally optional and open ended: it is display data, never a route
- * selection or a permission input.
- */
-export interface LegacyExecutionRecord {
-  agent_team_id?: string | null;
-  execution_profile_id?: string | null;
-  allowed_subagent_ids?: string[] | null;
-  acting_subagent_id?: string | null;
-  [key: string]: unknown;
-}
-
 export interface AgentRun {
   id: string;
   run_type: string;
@@ -140,8 +118,6 @@ export interface AgentRun {
   work_item_id?: string | null;
   session_id?: string | null;
   task_id?: string | null;
-  /** Historical Team/Profile/Subagent pins, never used for new execution. */
-  legacy?: LegacyExecutionRecord | null;
   previous_attempt_run_id?: string | null;
   resolved_execution_manifest?: Record<string, unknown> | null;
   execution_manifest?: Record<string, unknown> | null;
@@ -153,6 +129,7 @@ export interface AgentRun {
 export interface ConversationAgent {
   id: string;
   display_name: string;
+  is_default_chat_agent?: boolean;
   state?: string | null;
   latest_revision_id?: string | null;
   character_id?: string | null;
@@ -746,6 +723,13 @@ export interface UserSettings {
   llm_provider_visibility?: {
     hidden_provider_ids?: string[];
   };
+  onboarding_guide?: {
+    version?: number;
+    completed?: boolean;
+    skipped?: boolean;
+    current_step?: number;
+    updated_at?: string | null;
+  };
 }
 
 /** クリップ取り込み先（サーバー `user_settings.clip_ingest.targets` の1件）。 */
@@ -761,6 +745,45 @@ export interface ClipIngestTargetSetting {
 
 export interface UserSettingsResponse {
   settings: UserSettings;
+  onboarding_guide?: {
+    version?: number;
+    completed?: boolean;
+    skipped?: boolean;
+    current_step?: number;
+    updated_at?: string | null;
+  };
+}
+
+export interface FirecrawlLocalSettings {
+  enabled?: boolean;
+  browser?: "auto" | "never" | "always" | string;
+  start_timeout_seconds?: number;
+  idle_shutdown_seconds?: number;
+  scrape_timeout_ms?: number;
+  job_timeout_seconds?: number;
+  max_concurrency?: number;
+  map_limit_max?: number;
+  crawl_limit_max?: number;
+  crawl_depth_max?: number;
+  binary_configured?: boolean;
+  chrome_configured?: boolean;
+  binary_detected?: boolean;
+  chrome_detected?: boolean;
+  cloud_disabled?: boolean;
+  binary_path?: string;
+  patched_sha256?: string;
+  home_dir?: string;
+  chrome_path?: string;
+}
+
+export interface WebAcquisitionSettings {
+  selection_profile?: "conservative" | "measured" | string;
+  scrapling_enabled?: boolean;
+  public_cache_ttl_seconds?: number;
+  public_cache_max_entries?: number;
+  min_quality_score?: number;
+  adaptive_storage_path?: string;
+  firecrawl_local?: FirecrawlLocalSettings;
 }
 
 export interface AppSettings {
@@ -769,8 +792,18 @@ export interface AppSettings {
   };
   search: {
     provider: string;
+    x_provider?: string;
     knowledge_enabled: boolean;
+    openai_model?: string;
+    local_engines?: string[];
+    fetch_content_enabled?: boolean;
+    fetch_content_max_urls?: number;
+    multi_query_enabled?: boolean;
+    max_context_chars?: number;
+    jev_rerank_enabled?: boolean;
+    jev_rerank_searxng_public?: boolean;
   };
+  web_acquisition?: WebAcquisitionSettings;
   reasoning: {
     enabled: boolean;
     display_mode: "silent" | "progress" | "detailed" | "debug";
@@ -832,9 +865,32 @@ export interface CharacterProfileSnapshot {
   example_messages?: string | null;
 }
 
+/** 会話キャラが保存している、適用中の共有版（不変snapshot）の表示用の写し。 */
+export interface SharedProfileSnapshotView {
+  revision?: number;
+  profile?: {
+    kind?: string;
+    management_name?: string;
+    name?: string;
+    description?: string;
+    personality_summary?: string;
+    tone?: string;
+    example_messages?: string;
+  };
+}
+
 export interface ManagedCharacter extends CharacterProfileSnapshot {
+  has_model?: boolean;
   id: string;
+  shared_character_id?: string | null;
+  shared_profile_snapshot?: SharedProfileSnapshotView | null;
+  shared_link?: { has_update?: boolean | null; managed_by_other_user?: boolean | null } | null;
   model?: string | null;
+  voice_engine?: string | null;
+  voice_id?: string | null;
+  voice_name?: string | null;
+  speaker_id?: number | null;
+  voice_parameters?: Record<string, unknown> | null;
   allowed_tools?: string[];
   is_enabled?: boolean;
   greeting?: string | null;
@@ -929,6 +985,7 @@ export interface DocsSupertag {
   workspace_id: string | null;
   parent_supertag_id: string | null;
   system_key: string | null;
+  definition_role?: 'label' | 'record_schema' | 'app_record';
   name: string;
   base_type: string | null;
   description: string | null;

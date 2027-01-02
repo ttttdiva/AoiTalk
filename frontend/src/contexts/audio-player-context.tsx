@@ -11,6 +11,7 @@ import {
 import { explorerList, filerBrowse } from "@/lib/explorer-api";
 import { useUserSettings } from "@/contexts/user-settings-context";
 import { getFileExt } from "@/lib/utils";
+import { withBasePath } from "@/lib/base-path";
 
 interface AudioTrack {
   name: string;
@@ -333,8 +334,9 @@ function getFilerFileUrl(filePath: string) {
   if (/^https?:\/\//i.test(filePath)) {
     return filePath;
   }
+  // audio.src is not covered by the base-path fetch patch, so add the base path here.
   if (isAbsoluteFilePath(filePath)) {
-    return `/api/python-proxy/filer/file?path=${encodeURIComponent(filePath)}`;
+    return withBasePath(`/api/python-proxy/filer/file?path=${encodeURIComponent(filePath)}`);
   }
-  return `/api/python-proxy/explorer/serve?path=${encodeURIComponent(filePath)}`;
+  return withBasePath(`/api/python-proxy/explorer/serve?path=${encodeURIComponent(filePath)}`);
 }

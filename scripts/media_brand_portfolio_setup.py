@@ -8,20 +8,98 @@ one atomic setup command. It never creates remote accounts or submits media.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import os
 import sys
 from pathlib import Path
+from typing import Any
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 from uuid import UUID
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts.mediaops_bootstrap import BootstrapError, HttpTransport, canonical, digest, read_json, save_json
 from src.services.media_brand_portfolio_service import SCHEMA, SOURCE_SHA256, portfolio_definition
 
 ENDPOINT = "/api/operations/media/brand-portfolio"
 PLAN_SCHEMA = "mediaops-brand-setup/v1"
+MAX_INPUT_BYTES = 16 * 1024 * 1024
+
+
+class BootstrapError(RuntimeError):
+    pass
+
+
+class ApiError(BootstrapError):
+    def __init__(self, status: int, path: str):
+        self.status = status
+        super().__init__(f"API {status}: {path}")
+
+
+def canonical(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def digest(value: Any) -> str:
+    return hashlib.sha256(canonical(value).encode()).hexdigest()
+
+
+def read_json(path: Path) -> Any:
+    if path.stat().st_size > MAX_INPUT_BYTES:
+        raise BootstrapError("input exceeds 16 MiB")
+    return json.loads(path.read_text(encoding="utf-8-sig"))
+
+
+def save_json(path: Path, value: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pending = path.with_suffix(path.suffix + ".pending")
+    pending.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    pending.replace(path)
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise BootstrapError("API redirects are not permitted")
+
+
+class HttpTransport:
+    def __init__(self, base_url: str):
+        url = urlsplit(base_url)
+        if url.scheme not in {"https", "http"} or not url.hostname or url.username or url.password or url.query or url.fragment:
+            raise BootstrapError("invalid API base URL")
+        if url.scheme == "http" and url.hostname not in {"127.0.0.1", "localhost", "::1"}:
+            raise BootstrapError("non-loopback API requires TLS")
+        self.base_url = base_url.rstrip("/")
+        self.token = os.environ.get("AOITALK_API_TOKEN", "")
+        self.opener = build_opener(NoRedirect())
+
+    def request(self, method, path, payload=None, key=None):
+        if not path.startswith("/api/") or ".." in path or "://" in path:
+            raise BootstrapError("invalid API path")
+        headers = {"Accept": "application/json"}
+        if self.token:
+            headers["Authorization"] = "Bearer " + self.token
+        if key:
+            headers["Idempotency-Key"] = key
+        raw = None if payload is None else canonical(payload).encode()
+        if raw is not None:
+            headers["Content-Type"] = "application/json"
+        request = Request(self.base_url + path, data=raw, headers=headers, method=method)
+        try:
+            with self.opener.open(request, timeout=90) as response:
+                raw = response.read(MAX_INPUT_BYTES + 1)
+                if len(raw) > MAX_INPUT_BYTES:
+                    raise BootstrapError("API response exceeds maximum")
+                return json.loads(raw)
+        except HTTPError as exc:
+            # Never include response bodies or authentication material in logs.
+            raise ApiError(exc.code, path) from None
+        except URLError:
+            raise BootstrapError("API transport unavailable") from None
 
 
 def make_plan(owner: str, project_bindings: dict | None = None) -> dict:

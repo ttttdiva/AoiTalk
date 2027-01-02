@@ -10,12 +10,14 @@ import contextlib
 import json
 import os
 import re
+import subprocess
 import uuid
 from pathlib import Path
 
 from pydantic import Field, StrictBool
 from sqlalchemy import text
 
+from src.runtime_paths import HOME_ROOT, SOURCE_ROOT
 from ..app_config_store import load_app_config_snapshot_sync, update_app_config_keys_sync
 from ..features import Features
 from ..memory.database import get_db_session
@@ -23,7 +25,7 @@ from ..services.storage_roots import assert_no_links
 from ..services.storage_io import StorageError
 from .spec import Record
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = HOME_ROOT
 TRUSTED_REPOSITORY = "https://github.com/ttttdiva/87_see-though_rig.git"
 PROTOCOL_VERSION = 1
 COMMANDS = frozenset({"doctor", "prepare", "project-create", "project-status", "project-run",
@@ -196,7 +198,7 @@ def require_personal():
 
 
 def child_env():
-    keys = {"SystemRoot", "WINDIR", "PATH", "TEMP", "TMP", "HOME", "USERPROFILE",
+    keys = {"SystemRoot", "WINDIR", "ProgramData", "PATH", "TEMP", "TMP", "HOME", "USERPROFILE",
             "HOMEDRIVE", "HOMEPATH", "LANG", "LC_ALL", "CUDA_PATH"}
     allowed = {key.upper() for key in keys}
     env = {k: v for k, v in os.environ.items() if k.upper() in allowed}
@@ -209,11 +211,12 @@ def child_env():
 
 async def process(argv, cwd, timeout=300, cancel=None):
     """Fixed trusted commands only. Bounded separate streams and tree cleanup."""
-    from ..agent_harness.runner import _terminate_local_process
+    from ..utils.process_control import terminate_process_tree
     proc = await asyncio.create_subprocess_exec(*map(str, argv), cwd=str(cwd), env=child_env(),
                                                stdin=asyncio.subprocess.DEVNULL,
                                                stdout=asyncio.subprocess.PIPE,
-                                               stderr=asyncio.subprocess.PIPE)
+                                               stderr=asyncio.subprocess.PIPE,
+                                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     async def drain(stream):
         chunks, count = [], 0
         while chunk := await stream.read(65536):
@@ -234,12 +237,12 @@ async def process(argv, cwd, timeout=300, cancel=None):
         async def watch():
             await cancel.wait()
             if not task.done():
-                _terminate_local_process(proc)
+                terminate_process_tree(proc)
         watcher = asyncio.create_task(watch())
     try:
         return await asyncio.wait_for(task, timeout)
     except BaseException:
-        _terminate_local_process(proc)
+        terminate_process_tree(proc)
         with contextlib.suppress(Exception):
             await asyncio.wait_for(proc.wait(), 10)
         raise
@@ -290,7 +293,7 @@ async def cli(path, command, args=(), timeout=300, cancel=None):
 
 
 def release():
-    path = REPO_ROOT / "resources" / "seethrough-rig" / "release.json"
+    path = SOURCE_ROOT / "resources" / "seethrough-rig" / "release.json"
     try:
         assert_no_links(path, allow_missing=False)
         if path.stat().st_size > 4096:

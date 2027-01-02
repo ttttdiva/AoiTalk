@@ -1,0 +1,48 @@
+[package]
+name = "aoitalk-supervisor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "aoitalk_supervisor"
+path = "src/lib.rs"
+
+[[bin]]
+name = "aoitalk-supervisor"
+path = "src/bin/aoitalk-supervisor.rs"
+
+[[bin]]
+name = "aoitalk-launcher"
+path = "src/bin/aoitalk-launcher.rs"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+sha2.workspace = true
+# NFKC of `urllib.parse._checknetloc`; already in the lock through `idna`.
+icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tempfile = "3"
+base64.workspace = true
+
+[lints]
+workspace = true

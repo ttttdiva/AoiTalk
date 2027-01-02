@@ -20,8 +20,10 @@ import shlex
 import uuid
 from typing import Any, Callable, Dict, Mapping, Optional, Tuple
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from enum import Enum
 
+from .. import feature_modules
 from .operations_direct import OPERATIONS_MUTATION_TOOL_NAMES
 
 logger = logging.getLogger(__name__)
@@ -57,6 +59,35 @@ class PermissionStatus(Enum):
     APPROVED = "approved"
     DENIED = "denied"
     TIMEOUT = "timeout"
+    UNAVAILABLE = "unavailable"
+
+
+@dataclass(frozen=True)
+class JobConfirmationScope:
+    profile: str
+    personal_owner: bool
+    interactive_session: bool
+    owner_delegated: bool = False
+
+
+_job_confirmation_scope: contextvars.ContextVar[JobConfirmationScope | None] = (
+    contextvars.ContextVar("aoitalk_job_confirmation_scope", default=None)
+)
+
+
+def set_job_confirmation_scope(*, profile: str, personal_owner: bool, interactive_session: bool,
+                               owner_delegated: bool = False):
+    return _job_confirmation_scope.set(JobConfirmationScope(profile, personal_owner, interactive_session, owner_delegated))
+
+
+def in_owner_delegated_job() -> bool:
+    """Set by the server after verifying the live Attempt and Job origin."""
+    scope = _job_confirmation_scope.get()
+    return scope is not None and scope.owner_delegated
+
+
+def reset_job_confirmation_scope(token) -> None:
+    _job_confirmation_scope.reset(token)
 
 
 @dataclass
@@ -86,6 +117,7 @@ class PermissionRequest:
     descriptor: Dict[str, Any] = field(default_factory=dict, repr=False)
     original_payload: Any = field(default=None, repr=False)
     candidate_payload: Any = field(default=None, repr=False)
+    resident_event: Optional[Dict[str, Any]] = field(default=None, repr=False)
 
 
 def get_permission_request_scope() -> tuple[Optional[str], Optional[str]]:
@@ -361,6 +393,9 @@ def build_egress_final_binding_digest(
 class EgressApproval(str):
     """String-compatible v2 approval carrying non-sensitive binding metadata."""
 
+    #: 確認画面で利用者が行った「戻す・追加で伏せる」の操作。
+    review_edits: Any = None
+
     def __new__(
         cls,
         value: str,
@@ -415,7 +450,12 @@ FILE_DELETE_TOOLS = {
 
 COMMAND_TOOLS = {"execute_command"}
 
-EXTERNAL_SEARCH_TOOLS = {"web_search", "grok_x_search"}
+EXTERNAL_SEARCH_TOOLS = {
+    "web_search",
+    # edition:personal begin sns
+    "grok_x_search",
+    # edition:personal end sns
+}
 
 PROJECT_MANAGEMENT_MUTATION_TOOLS = {
     "organize_project_information_from_folder",
@@ -450,6 +490,7 @@ DOCS_MUTATION_TOOLS = {
     "inbox_update_item",
     "docs_move_node",
     "docs_archive_node",
+    "docs_delete_node",
 }
 
 DEFAULT_PERMISSION_TOOLS = sorted(
@@ -460,6 +501,7 @@ DEFAULT_PERMISSION_TOOLS = sorted(
     | OPERATIONS_MUTATION_TOOL_NAMES
     | PROJECT_MANAGEMENT_MUTATION_TOOLS
     | DOCS_MUTATION_TOOLS
+    | feature_modules.names("confirm_mutation")
 )
 
 MUTATION_TOOLS = (
@@ -469,6 +511,7 @@ MUTATION_TOOLS = (
     | OPERATIONS_MUTATION_TOOL_NAMES
     | PROJECT_MANAGEMENT_MUTATION_TOOLS
     | DOCS_MUTATION_TOOLS
+    | feature_modules.names("confirm_mutation")
 )
 
 # 取り返しのつかないコマンドを拾うためのパターン。
@@ -940,7 +983,20 @@ class ExternalLLMPermissionManager:
             callback: Async function that takes a message dict and broadcasts to clients
         """
         self._broadcast_callback = callback
-    
+
+    def _auto_approve_enabled(self) -> bool:
+        getter = getattr(self.config, "get", None)
+        settings = getter("external_llm", {}) if callable(getter) else {}
+        return (
+            settings.get("auto_approve", self.auto_approve)
+            if isinstance(settings, Mapping)
+            else self.auto_approve
+        ) is True
+
+    def personal_auto_approve(self) -> bool:
+        """個人版で ``external_llm.auto_approve`` が入っているか。"""
+        return self._auto_approve_enabled() and not _enterprise_permission_scope_required()
+
     def effective_permission_policy(self):
         """現在のプロファイルに適用される PermissionPolicy を返す。
 
@@ -948,13 +1004,32 @@ class ExternalLLMPermissionManager:
         """
         # Import lazily because src.llm package initialization imports src.tools.
         # An eager import here creates a cycle before this module exposes its helpers.
-        from ..llm.generation_policy import get_current_generation_policy
+        from ..llm.generation_policy import (
+            PermissionPolicy,
+            generation_policy_for_profile,
+            get_current_generation_policy,
+        )
 
-        policy = get_current_generation_policy()
+        job_scope = _job_confirmation_scope.get()
+        policy = (
+            generation_policy_for_profile(job_scope.profile)
+            if job_scope is not None
+            else get_current_generation_policy()
+        )
         profile_name = getattr(policy.profile, "value", str(policy.profile))
         override = self.permission_policy_overrides.get(profile_name)
+        if override is None and job_scope is not None:
+            # Jobs historically used chat's confirmation settings. Keep a configured
+            # chat override when there is no explicit override for the work profile.
+            override = self.permission_policy_overrides.get("chat")
         if override is not None:
             return override
+        if (
+            job_scope is not None
+            and job_scope.personal_owner
+            and self.personal_auto_approve()
+        ):
+            return PermissionPolicy.AUTO_APPROVE
         return policy.permission_policy
 
     def is_permission_required(
@@ -974,6 +1049,8 @@ class ExternalLLMPermissionManager:
         """
         from ..llm.generation_policy import PermissionPolicy
 
+        if in_owner_delegated_job():
+            return False
         permission_policy = self.effective_permission_policy()
         if permission_policy == PermissionPolicy.AUTO_APPROVE:
             return False
@@ -993,7 +1070,7 @@ class ExternalLLMPermissionManager:
         if permission_policy == PermissionPolicy.CONFIRM_ALL_TOOLS:
             return tool_name in self.enabled_tools
 
-        if self.auto_approve:
+        if self._auto_approve_enabled():
             return False
         return tool_name in self.enabled_tools
 
@@ -1028,6 +1105,32 @@ class ExternalLLMPermissionManager:
             key for key in self._session_approvals if key[0] != session_key
         }
 
+    async def _broadcast_request(self, request: PermissionRequest, event: dict) -> None:
+        from ..services.outbound_privacy_service import get_privacy_policy_context
+
+        policy = get_privacy_policy_context().session_context or {}
+        if request.user_id and request.session_id and policy.get("surface") == "aoidots":
+            data = {**event["data"], "session_id": request.session_id,
+                    "expires_at": (datetime.now(timezone.utc) + timedelta(seconds=self._timeout_seconds)).isoformat()}
+            event = {**event, "data": data}
+            request.resident_event = event
+        await self._broadcast_callback(event)
+
+    def resident_pending_events(self, *, user_id: str, session_id: str) -> list[dict]:
+        return [request.resident_event for request in self._pending_requests.copy().values()
+                if request.resident_event and request.user_id == user_id and request.session_id == session_id
+                and request.status is PermissionStatus.PENDING and request.future and not request.future.done()]
+
+    async def _clear_resident_request(self, request: PermissionRequest) -> None:
+        if request.resident_event is None:
+            return
+        try:
+            await self._broadcast_callback({"type": "aoidots.permission_resolved",
+                                            "data": {"request_id": request.request_id,
+                                                     "session_id": request.session_id}})
+        except Exception:
+            logger.debug("Resident permission resolution could not be delivered")
+
     async def request_permission(
         self,
         tool_name: str,
@@ -1035,6 +1138,18 @@ class ExternalLLMPermissionManager:
         description: str = "",
         force_required: bool = False,
     ) -> bool:
+        decision = await self.request_permission_decision(
+            tool_name, tool_args, description, force_required
+        )
+        return decision is PermissionStatus.APPROVED
+
+    async def request_permission_decision(
+        self,
+        tool_name: str,
+        tool_args: Dict[str, Any],
+        description: str = "",
+        force_required: bool = False,
+    ) -> PermissionStatus:
         """
         Request permission from user for external LLM API call.
         
@@ -1047,7 +1162,7 @@ class ExternalLLMPermissionManager:
                 Never auto-approves; without a UI the request is denied.
             
         Returns:
-            True if approved, False if denied or timeout
+            Result of the policy check or the interactive confirmation.
         """
         permission_user_id, permission_session_id = get_permission_request_scope()
         # Validate Enterprise scope before both the AUTO_APPROVE shortcut and
@@ -1059,21 +1174,29 @@ class ExternalLLMPermissionManager:
             logger.error(
                 "[ExternalLLMPermission] Enterprise permission request has no user/session scope; denying"
             )
-            return False
+            return PermissionStatus.UNAVAILABLE
 
         # Auto-approve if configured/current mode allows it.
         if not force_required and not self.is_permission_required(tool_name, tool_args):
-            return True
+            return PermissionStatus.APPROVED
+        job_scope = _job_confirmation_scope.get()
+        if job_scope is not None and not job_scope.interactive_session:
+            logger.warning("[ExternalLLMPermission] Job confirmation has no conversation destination")
+            return PermissionStatus.UNAVAILABLE
 
         # このセッションで同種の操作を既に許可済みなら、聞き直さない。
         # A forced boundary (ordinary OpenRouter mutation) never shares a
         # session approval across unidentified scopes: without a reliable
         # user/session scope the cache is neither read nor persisted, so the
         # request is asked once and every later request asks again.
+        forced_calendar_cancel = force_required and (
+            (tool_name == "update_task" and tool_args.get("status") == "cancelled")
+            or (tool_name == "update_calendar_occurrence" and tool_args.get("cancel") is True)
+        )
         cache_key = (
             None
-            if force_required
-            and not _scope_is_real(permission_user_id, permission_session_id)
+            if forced_calendar_cancel
+            or (force_required and not _scope_is_real(permission_user_id, permission_session_id))
             else self._approval_cache_key(tool_name, tool_args)
         )
         if cache_key and cache_key in self._session_approvals:
@@ -1081,16 +1204,17 @@ class ExternalLLMPermissionManager:
                 "[ExternalLLMPermission] セッション承認キャッシュにより自動許可: %s",
                 cache_key,
             )
-            return True
+            return PermissionStatus.APPROVED
 
         # Require broadcast callback
         if self._broadcast_callback is None:
             logger.warning("[ExternalLLMPermission] No broadcast callback set, denying")
-            return False
+            return PermissionStatus.UNAVAILABLE
 
         # Create request
         request_id = str(uuid.uuid4())
         loop = asyncio.get_event_loop()
+        deadline = loop.time() + self._timeout_seconds
         future = loop.create_future()
 
         request = PermissionRequest(
@@ -1109,7 +1233,7 @@ class ExternalLLMPermissionManager:
 
         # Broadcast permission request to WebUI
         try:
-            await self._broadcast_callback({
+            await asyncio.wait_for(self._broadcast_request(request, {
                 "type": "external_llm_permission_request",
                 "data": {
                     "request_id": request_id,
@@ -1122,28 +1246,29 @@ class ExternalLLMPermissionManager:
                     ),
                     "signature": cache_key[2] if cache_key else "",
                 }
-            })
+            }), timeout=max(0, deadline - loop.time()))
 
             logger.info(f"[ExternalLLMPermission] Sent permission request: {request_id} for {tool_name}")
             
             # Wait for response with timeout
             try:
-                result = await asyncio.wait_for(future, timeout=self._timeout_seconds)
-                return result
+                result = await asyncio.wait_for(future, timeout=max(0, deadline - loop.time()))
+                return PermissionStatus.APPROVED if result else PermissionStatus.DENIED
             except asyncio.TimeoutError:
                 logger.warning(f"[ExternalLLMPermission] Permission request timed out: {request_id}")
                 request.status = PermissionStatus.TIMEOUT
-                return False
+                return PermissionStatus.TIMEOUT
                 
         except Exception:
             # Exception text from a provider/UI callback can echo tool
             # arguments or credentials.  Keep diagnostics stable and
             # non-sensitive; the permission result itself remains fail-closed.
             logger.error("[ExternalLLMPermission] Error requesting permission")
-            return False
+            return PermissionStatus.UNAVAILABLE
         finally:
             # Clean up
             self._pending_requests.pop(request_id, None)
+            await self._clear_resident_request(request)
 
     async def request_external_model_prompt(
         self,
@@ -1151,6 +1276,8 @@ class ExternalLLMPermissionManager:
         *,
         redacted_prompt: str = "",
         redaction_findings: Optional[list[dict[str, str]]] = None,
+        redaction_map: Optional[list[dict[str, Any]]] = None,
+        manual_alias_start: int = 1,
         provider: str,
         model: str,
         description: str = "",
@@ -1365,6 +1492,8 @@ class ExternalLLMPermissionManager:
                         "tool": descriptor["tool"],
                         "original_payload": original_event_text,
                         "candidate_payload": candidate_event_text,
+                        "redaction_map": redaction_map or [],
+                        "manual_alias_start": manual_alias_start,
                         "masking_status": (
                             "MASKING_APPLIED"
                             if original_payload is not None
@@ -1378,7 +1507,7 @@ class ExternalLLMPermissionManager:
                         ),
                     }
                 )
-            await self._broadcast_callback(
+            await self._broadcast_request(request,
                 {
                     "type": "external_model_prompt_request",
                     "data": event_data,
@@ -1409,7 +1538,7 @@ class ExternalLLMPermissionManager:
                         ),
                         final_payload=final_payload,
                     )
-                return EgressApproval(
+                approval = EgressApproval(
                     final_payload,
                     request_id=str(result.get("request_id") or request_id),
                     review_nonce=str(result.get("review_nonce") or review_nonce),
@@ -1418,6 +1547,8 @@ class ExternalLLMPermissionManager:
                     ),
                     final_binding_digest=final_binding_digest,
                 )
+                approval.review_edits = result.get("review_edits")
+                return approval
             if isinstance(result, dict) and result.get("approved"):
                 edited_prompt = str(result.get("prompt") or "").strip()
                 return edited_prompt or outbound_prompt
@@ -1436,6 +1567,7 @@ class ExternalLLMPermissionManager:
             if egress_transaction:
                 self._consumed_egress_tokens.add((request_id, str(review_nonce)))
             self._pending_requests.pop(request_id, None)
+            await self._clear_resident_request(request)
 
     async def request_external_egress_review(
         self,
@@ -1592,6 +1724,7 @@ class ExternalLLMPermissionManager:
         contract_version: Any = None,
         review_nonce: Any = None,
         binding_digest: Any = None,
+        review_edits: Any = None,
         scope: Any = "once",
         requester_user_id: Optional[str] = None,
         requester_session_id: Optional[str] = None,
@@ -1652,6 +1785,9 @@ class ExternalLLMPermissionManager:
             if not isinstance(final_payload, str):
                 self._deny_egress_request(request, "malformed_final_payload")
                 return
+            if review_edits is not None and not isinstance(review_edits, Mapping):
+                self._deny_egress_request(request, "malformed_review_edits")
+                return
             final_binding_digest = ""
             if approved:
                 final_binding_digest = build_egress_final_binding_digest(
@@ -1667,6 +1803,8 @@ class ExternalLLMPermissionManager:
                 "binding_digest": binding_digest,
                 "final_binding_digest": final_binding_digest,
             }
+            if approved and review_edits:
+                payload["review_edits"] = dict(review_edits)
             self._consumed_egress_tokens.add(token)
         else:
             if not scope_matches:
@@ -1702,7 +1840,9 @@ class ExternalLLMPermissionManager:
         """Generate a human-readable description of the action"""
         descriptions = {
             "web_search": lambda args: f"OpenAI APIによるWeb検索: 「{args.get('query', '')}」",
+            # edition:personal begin sns
             "grok_x_search": lambda args: f"X (Twitter) 検索: 「{args.get('query', '')}」",
+            # edition:personal end sns
             "execute_command": lambda args: f"コマンド実行: {args.get('command', '')}",
             "create_file": lambda args: f"ファイル作成: {args.get('path', '')}",
             "append_to_file": lambda args: f"ファイル追記: {args.get('path', '')}",
@@ -1747,6 +1887,7 @@ class ExternalLLMPermissionManager:
                 f"Docsノード移動: {args.get('node_id', '')} -> {args.get('new_parent', '')}"
             ),
             "docs_archive_node": lambda args: f"Docsノードのアーカイブ: {args.get('node_id', '')}",
+            "docs_delete_node": lambda args: f"Docsノードの完全削除: {args.get('node_id', '')}",
         }
         
         generator = descriptions.get(tool_name)
@@ -1775,6 +1916,8 @@ async def request_external_model_prompt(
     *,
     redacted_prompt: str = "",
     redaction_findings: Optional[list[dict[str, str]]] = None,
+    redaction_map: Optional[list[dict[str, Any]]] = None,
+    manual_alias_start: int = 1,
     provider: str,
     model: str,
     description: str = "",
@@ -1818,6 +1961,8 @@ async def request_external_model_prompt(
         prompt,
         redacted_prompt=redacted_prompt,
         redaction_findings=redaction_findings,
+        redaction_map=redaction_map,
+        manual_alias_start=manual_alias_start,
         provider=provider,
         model=model,
         description=description,
@@ -1878,32 +2023,43 @@ def check_permission_sync(
     force_required: bool = False,
 ) -> bool:
     """Synchronously check permission from sync tool functions."""
-    if force_required:
-        def check_permission_coro():
-            return check_permission(
-                tool_name, tool_args, description, force_required=True
-            )
-    else:
-        def check_permission_coro():
-            return check_permission(tool_name, tool_args, description)
+    return check_permission_decision_sync(
+        tool_name, tool_args, description, timeout, force_required
+    ) is PermissionStatus.APPROVED
+
+
+def check_permission_decision_sync(
+    tool_name: str,
+    tool_args: Dict[str, Any],
+    description: str = "",
+    timeout: int = 360,
+    force_required: bool = False,
+) -> PermissionStatus:
+    """Preserve the confirmation result across a tool's synchronous boundary."""
+    manager = get_permission_manager()
+    if manager is None:
+        return PermissionStatus.UNAVAILABLE if force_required else PermissionStatus.APPROVED
+
+    def check_in_thread() -> PermissionStatus:
+        return asyncio.run(manager.request_permission_decision(
+            tool_name, tool_args, description, force_required
+        ))
 
     try:
-        loop = asyncio.get_event_loop()
-        if loop.is_running():
-            context = contextvars.copy_context()
-            import concurrent.futures
-
-            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
-                future = executor.submit(
-                    lambda: context.run(
-                        asyncio.run,
-                        check_permission_coro(),
-                    )
-                )
-                return bool(future.result(timeout=timeout))
-        return bool(asyncio.run(check_permission_coro()))
+        asyncio.get_running_loop()
     except RuntimeError:
-        return bool(asyncio.run(check_permission_coro()))
+        try:
+            return check_in_thread()
+        except Exception:
+            logger.error("[ExternalLLMPermission] Permission check failed")
+            return PermissionStatus.UNAVAILABLE
+
+    import concurrent.futures
+
+    context = contextvars.copy_context()
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as executor:
+            return executor.submit(context.run, check_in_thread).result(timeout=timeout)
     except Exception:
         logger.error("[ExternalLLMPermission] Permission check failed")
-        return False
+        return PermissionStatus.UNAVAILABLE

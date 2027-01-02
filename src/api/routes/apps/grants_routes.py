@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Request
+from src.api.operations import Operations, Depends
+from starlette.requests import Request
 from sqlalchemy import and_, select
 
 from ....memory.models import AppGrant, Project
 from ._shared import AppGrantPayload, AppRouterContext
 
 
-def register_app_grant_routes(router: APIRouter, ctx: AppRouterContext) -> None:
+def register_app_grant_routes(router: Operations, ctx: AppRouterContext) -> None:
     """既存順序の位置で App grant endpoint 3件を登録する。"""
     get_db_manager = ctx.get_db_manager
     require_auth_dependency = ctx.require_auth_dependency

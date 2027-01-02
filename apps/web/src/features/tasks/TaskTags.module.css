@@ -1,0 +1,62 @@
+div > button[data-task-row]:has(+ .tags) { flex: 0 1 auto; }
+.tags { display: flex; margin: 0 auto 0 4px; gap: 4px; align-items: center; min-width: 0; max-width: 38%; }
+.tags:not([data-detail]) { flex: none; }
+.tags:not([data-detail]) .unit .chip { padding-inline: 4px; }
+.tags small { flex: none; color: var(--muted-foreground); }
+.unit {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  border-radius: 5px;
+  border-inline-start: 3px solid var(--tag-color,var(--input));
+  background: color-mix(in srgb,var(--tag-color,var(--input)) 15%,var(--background));
+}
+.tags .unit .chip {
+  display: block;
+  min-width: 0;
+  min-height: 22px;
+  max-width: 7rem;
+  padding: 2px 6px;
+  font-size: var(--text-label);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tags .unit .detach { padding: 3px; min-height: 22px; width: 22px; flex: none; color: var(--muted-foreground); }
+.detach svg { width: 13px; height: 13px; }
+.tags .unit button:is(:enabled:hover,[aria-expanded=true]) {
+  background: color-mix(in srgb,var(--foreground) 10%,transparent);
+  color: var(--foreground);
+}
+.panel {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  z-index: 60;
+  color: var(--foreground);
+  background: var(--background);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: 0 8px 28px rgb(0 0 0 / 18%);
+  font-size: var(--text-item);
+  overflow-wrap: anywhere;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 8px;
+  width: min(20rem, calc(100vw - 16px));
+  max-height: min(28rem, 65dvh);
+}
+.panel .filter { width: 100%; justify-content: start; text-align: left; color: var(--primary); }
+.panel fieldset { margin: 6px 0 0; border: 0; border-top: 1px solid var(--border); min-width: 0; padding: 10px 4px 0; display: grid; gap: 10px; }
+.panel label { min-width: 0; }
+.panel input:not([type=color]) { width: 100%; }
+.palette { display: grid; grid-template-columns: repeat(6, 1fr); gap: 8px 4px; }
+.palette button { width: 22px; min-height: 22px; border-radius: 50%; padding: 0; }
+.palette button[aria-pressed=true] { outline: 2px solid var(--foreground); outline-offset: 2px; }
+.row { display: flex; align-items: center; gap: 6px; }
+.row > :last-child { margin-left: auto; }
+.row input { width: 36px; padding: 2px; }
+.panel .danger { color: var(--destructive); justify-self: start; }
+
+.tags[data-detail=yes] { flex-wrap:wrap; max-width:100%; margin:0; }
+.tags[data-detail=yes] .unit .chip { max-width:12rem; }

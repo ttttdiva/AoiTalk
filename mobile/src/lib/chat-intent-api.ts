@@ -11,12 +11,13 @@ function lookupError(status: number, body: unknown): ChatIntentLookupError {
   const code = (body as { detail?: { code?: unknown } } | null)?.detail?.code;
   const message = code === "chat_intent_privacy_blocked" || code === "chat_intent_privacy_unavailable"
     ? "現在の保護設定では意図を外部サービスで推定できません。＋メニューで意図確認をOFFにすると通常送信できます。"
+    : code === "chat_intent_local_unavailable" ? "ローカル Decision モデルの状態をサーバーの設定で確認してください。"
     : status === 401 ? "意図候補の取得にはログインが必要です。"
     : status === 413 || status === 422 ? "意図推定は4000文字以内の本文に対応します。本文と会話の指定を確認してください。"
     : status === 429 ? "意図候補の取得が混み合っています。少し待って再試行してください。"
     : status === 504 ? "意図候補の取得がタイムアウトしました。下書きは保持されています。"
     : status === 403 ? "この会話で意図候補を取得できません。アクセス権と保護設定を確認してください。"
-    : "意図候補を取得できませんでした。接続とサーバーのJEV設定を確認してください。";
+    : "意図候補を取得できませんでした。接続とサーバーの Decision 設定を確認してください。";
   return new ChatIntentLookupError(message);
 }
 

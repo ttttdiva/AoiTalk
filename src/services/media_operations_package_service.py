@@ -26,14 +26,13 @@ from .media_asset_service import _binding as asset_binding
 from .media_product_asset_service import product_artifact_binding_hash
 from ..memory.models.media_operations_content import ContentVariant, ContentVariantRevision
 from .media_operations_content_service import _normalize_payload, canonical_publication_payload
+from ..feature_modules.sns.operations_kernel import MEDIA_ACTION_TYPES, _media_revision_content_hash
 from .operations_service import (
-    MEDIA_ACTION_TYPES,
     OperationsAuthorizationError,
     OperationsConflictError,
     OperationsNotFoundError,
     OperationsService,
     OperationsValidationError,
-    _media_revision_content_hash,
     canonical_json,
     sha256_json,
 )

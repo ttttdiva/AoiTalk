@@ -136,7 +136,8 @@ export function GlobalRail() {
                   />
                 }
               >
-                <Icon className="size-[18px]" />
+                <Icon className="size-[18px] shrink-0" aria-hidden="true" />
+                <span className="ao-global-rail-label" aria-hidden="true">{tab.title}</span>
               </TooltipTrigger>
               <TooltipContent side="right" sideOffset={8}>
                 {tab.title}
@@ -164,13 +165,7 @@ export function GlobalRail() {
             )}
           </RailButton>
         )}
-        <NotificationBellPopover
-          onOpenChange={(open) => {
-            if (open) {
-              window.dispatchEvent(new Event("global-close-workspace-navigation"));
-            }
-          }}
-        />
+        <NotificationBellPopover />
         <RailButton
           label={`テーマを${displayedTheme === "dark" ? "ライト" : "ダーク"}に切り替え`}
           onClick={() => setTheme(resolvedTheme === "dark" ? "light" : "dark")}

@@ -67,13 +67,22 @@ class DatabaseConfig(BaseModel):
     # PostgreSQL only - no configuration needed
 
 
+_LLM_PROVIDER_IDS = [
+    "openai", "openrouter", "deepseek", "deepinfra", "kimi", "gemini", "antigravity-cli",
+    "claude-cli", "codex-cli", "grok-cli", "ollama", "sglang", "openai_compatible_local",
+]
+# edition:personal begin free-team
+_LLM_PROVIDER_IDS.append("hiapi")
+# edition:personal end free-team
+
+
 class Config(BaseModel):
     """メイン設定のバリデーションモデル"""
 
-    default_character: str
+    default_character: str = ""
     llm_model: str
     llm_provider: str = Field(
-        pattern="^(openai|openrouter|deepseek|deepinfra|kimi|gemini|antigravity-cli|claude-cli|codex-cli|grok-cli|ollama|sglang|openai_compatible_local)$"
+        pattern="^(" + "|".join(_LLM_PROVIDER_IDS) + ")$"
     )
     device_index: int = Field(0, ge=0)
 
@@ -133,31 +142,16 @@ class ConfigValidator:
         return result
 
     def _character_config_exists(self, character_name: str) -> bool:
-        """Check whether a character config exists in DB."""
-        service_not_found_error_type = None
+        """Check whether the conversation persona record exists."""
         try:
-            from .services.character_service import (
-                CharacterNotFoundError as _service_not_found_error_type,
-                get_character_for_prompt,
-                _run_sync,
-            )
+            from .persona_slot import current as current_persona
 
-            service_not_found_error_type = _service_not_found_error_type
-
-            char = _run_sync(get_character_for_prompt(character_name))
-            return char is not None
+            return current_persona().fetch_record(character_name) is not None
         except Exception as exc:
             # A true row miss is a validation error, not a database outage.
-            if (
-                isinstance(exc, CharacterNotFoundError)
-                or (
-                    service_not_found_error_type is not None
-                    and isinstance(exc, service_not_found_error_type)
-                )
-                or (
-                    type(exc).__name__ == "CharacterNotFoundError"
-                    and getattr(exc, "status_code", None) == 404
-                )
+            if isinstance(exc, CharacterNotFoundError) or (
+                type(exc).__name__ == "CharacterNotFoundError"
+                and getattr(exc, "status_code", None) == 404
             ):
                 return False
             if isinstance(exc, CharacterLookupError):
@@ -193,7 +187,7 @@ class ConfigValidator:
                     base_config = self.merge_configs(base_config, env_config)
 
         # 必須フィールドの存在チェック
-        required_fields = ["default_character", "llm_model", "llm_provider"]
+        required_fields = ["llm_model", "llm_provider"]
         for field in required_fields:
             if field not in base_config:
                 self.errors.append(f"Required field '{field}' is missing")
@@ -206,7 +200,7 @@ class ConfigValidator:
                 field_path = ".".join(str(loc) for loc in error["loc"])
                 self.errors.append(f"{field_path}: {error['msg']}")
 
-        # キャラクター設定の存在チェック
+        # default_character の記録の存在チェック
         default_char = base_config.get("default_character")
         if default_char:
             if not self._character_config_exists(default_char):

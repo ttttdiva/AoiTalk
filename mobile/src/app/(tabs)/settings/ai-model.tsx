@@ -29,6 +29,7 @@ import {
 import { useRouter } from "expo-router";
 import { ScreenHeader } from "../../../components/screen-header";
 import { ScreenShell } from "../../../components/screen-primitives";
+import { HiapiSettings } from "../../../components/hiapi-settings";
 import { EmbeddingRuntimePanel } from "../../../components/embedding-runtime-panel";
 import { useAuth } from "../../../contexts/AuthContext";
 import {
@@ -77,9 +78,8 @@ import {
   serializeAudioPlayerSettings,
   type AudioPlayerSettings,
 } from "../../../lib/audio-player-settings";
-import type { UserSettings } from "../../../types/api";
 
-type ModelSlot = "main" | "fallback" | "clipIngest";
+type ModelSlot = "main" | "fallback" | "clipIngest" | "clipIngestStrong";
 
 const CUSTOM_MODEL_VALUE = "__custom__";
 
@@ -140,7 +140,6 @@ function formatDocsResyncError(error: unknown): string {
 export default function AiModelSettingsScreen() {
   const router = useRouter();
   const { user, logout, isAuthenticated, isAnonymous } = useAuth();
-  const [userSettings, setUserSettings] = useState<UserSettings>({});
   const [customInstructions, setCustomInstructions] = useState("");
   const [settingsSaving, setSettingsSaving] = useState(false);
   const [customInstructionsDialogVisible, setCustomInstructionsDialogVisible] =
@@ -170,6 +169,7 @@ export default function AiModelSettingsScreen() {
     model: "",
     reasoningEffort: "",
   });
+  const [clipIngestStrong, setClipIngestStrong] = useState<MobileLlmClipIngestConfig>({ enabled: false, provider: "openai", model: "", reasoningEffort: "" });
   const [providerProfiles, setProviderProfiles] =
     useState<Record<DirectMobileLlmProvider, MobileLlmProviderProfile>>(
       EMPTY_PROVIDER_PROFILES,
@@ -242,14 +242,16 @@ export default function AiModelSettingsScreen() {
 
   useEffect(() => {
     void (async () => {
-      const [slot, fallbackConfig, clipIngestConfig] = await Promise.all([
+      const [slot, fallbackConfig, clipIngestConfig, clipIngestStrongConfig] = await Promise.all([
         getMainSlot(),
         getFallbackConfig(),
         getClipIngestConfig(),
+        getClipIngestConfig("strong"),
       ]);
       setMainSlot(slot);
       setFallback(fallbackConfig);
       setClipIngest(clipIngestConfig);
+      setClipIngestStrong(clipIngestStrongConfig);
       await loadProviderProfiles();
       if (!isAuthenticated) {
         return;
@@ -259,7 +261,6 @@ export default function AiModelSettingsScreen() {
         // consumers keep the fast default; this caller opts into discovery.
         setServerEngine(await llmEngineApi.get(true));
         const settings = await taskApi.getUserSettings();
-        setUserSettings(settings);
         setAudioPlayerSettings(getAudioPlayerSettings(settings));
         setCustomInstructions(settings.custom_instructions ?? "");
       } catch {
@@ -372,15 +373,15 @@ export default function AiModelSettingsScreen() {
           setDraftModelChoices([]);
         }
       } else {
-        const config = slot === "clipIngest" ? clipIngest : fallback;
+        const config = slot === "clipIngest" ? clipIngest : slot === "clipIngestStrong" ? clipIngestStrong : fallback;
         const provider = config.provider;
         setDraftProvider(provider);
         initDraftModel(provider, config.model);
         setDraftFallbackEnabled(fallback.enabled);
-        setDraftClipIngestEnabled(clipIngest.enabled);
+        setDraftClipIngestEnabled(config.enabled);
         setDraftEffort(
-          slot === "clipIngest"
-            ? clipIngest.reasoningEffort
+          slot === "clipIngest" || slot === "clipIngestStrong"
+            ? config.reasoningEffort ?? ""
             : fallback.reasoningEffort ?? "",
         );
         const profile = providerProfiles[provider];
@@ -395,6 +396,7 @@ export default function AiModelSettingsScreen() {
     },
     [
       clipIngest,
+      clipIngestStrong,
       fallback,
       initDraftModel,
       loadModelChoices,
@@ -437,7 +439,7 @@ export default function AiModelSettingsScreen() {
       : draftSelectedModel.trim();
 
   // 「メインと同じ」を選んでいる間は、プロバイダー・モデル欄を出さない。
-  const slotFieldsVisible = slotDialog !== "clipIngest" || draftClipIngestEnabled;
+  const slotFieldsVisible = (slotDialog !== "clipIngest" && slotDialog !== "clipIngestStrong") || draftClipIngestEnabled;
 
   const draftEffortOptions = useMemo(
     () =>
@@ -517,15 +519,15 @@ export default function AiModelSettingsScreen() {
     setSlotSaveError(null);
 
     // クリップ取り込みで「メインと同じ」を選んだ場合はモデル指定不要。
-    if (slot === "clipIngest" && !draftClipIngestEnabled) {
+    if ((slot === "clipIngest" || slot === "clipIngestStrong") && !draftClipIngestEnabled) {
       setSlotSaving(true);
       try {
         const next: MobileLlmClipIngestConfig = {
-          ...clipIngest,
+          ...(slot === "clipIngestStrong" ? clipIngestStrong : clipIngest),
           enabled: false,
         };
-        await saveClipIngestConfig(next);
-        setClipIngest(next);
+        await saveClipIngestConfig(next, slot === "clipIngestStrong" ? "strong" : "light");
+        if (slot === "clipIngestStrong") setClipIngestStrong(next); else setClipIngest(next);
         setSlotSelector(null);
         setSlotDialog(null);
       } catch (error) {
@@ -586,7 +588,7 @@ export default function AiModelSettingsScreen() {
       if (slot === "main") {
         await saveMainSlot(draftProvider, model, reasoningEffort);
         setMainSlot({ provider: draftProvider, model, reasoningEffort });
-      } else if (slot === "clipIngest") {
+      } else if (slot === "clipIngest" || slot === "clipIngestStrong") {
         const nextClipIngest: MobileLlmClipIngestConfig = {
           enabled: true,
           provider: draftProvider,
@@ -594,8 +596,8 @@ export default function AiModelSettingsScreen() {
           // 対応しないモデルへ effort を残すと無効な値を送ってしまうので捨てる。
           reasoningEffort: efforts.includes(draftEffort) ? draftEffort : "",
         };
-        await saveClipIngestConfig(nextClipIngest);
-        setClipIngest(nextClipIngest);
+        await saveClipIngestConfig(nextClipIngest, slot === "clipIngestStrong" ? "strong" : "light");
+        if (slot === "clipIngestStrong") setClipIngestStrong(nextClipIngest); else setClipIngest(nextClipIngest);
       } else {
         const nextFallback: MobileLlmFallbackConfig = {
           enabled: draftFallbackEnabled,
@@ -621,6 +623,7 @@ export default function AiModelSettingsScreen() {
     }
   }, [
     clipIngest,
+    clipIngestStrong,
     draftApiKey,
     draftBaseUrl,
     draftClipIngestEnabled,
@@ -697,10 +700,8 @@ export default function AiModelSettingsScreen() {
     setSettingsSaving(true);
     try {
       const next = await taskApi.updateUserSettings({
-        ...userSettings,
         custom_instructions: customInstructions.trim(),
       });
-      setUserSettings(next);
       setCustomInstructions(next.custom_instructions ?? "");
       setCustomInstructionsDialogVisible(false);
     } finally {
@@ -714,10 +715,8 @@ export default function AiModelSettingsScreen() {
     setAudioSettingsSaving(true);
     try {
       const next = await taskApi.updateUserSettings({
-        ...userSettings,
         audio_player: serializeAudioPlayerSettings(nextAudioSettings),
       });
-      setUserSettings(next);
       setAudioPlayerSettings(getAudioPlayerSettings(next));
     } finally {
       setAudioSettingsSaving(false);
@@ -795,6 +794,12 @@ export default function AiModelSettingsScreen() {
       ? `${base} / effort: ${clipIngest.reasoningEffort}`
       : base;
   }, [clipIngest, directSlotSummary, mainSlotSummary]);
+
+  const clipIngestStrongSlotSummary = useMemo(() => {
+    if (!clipIngestStrong.enabled) return `軽量と同じ（${clipIngestSlotSummary}）`;
+    const base = directSlotSummary(clipIngestStrong.provider, clipIngestStrong.model);
+    return clipIngestStrong.reasoningEffort ? `${base} / effort: ${clipIngestStrong.reasoningEffort}` : base;
+  }, [clipIngestStrong, clipIngestSlotSummary, directSlotSummary]);
 
   const customInstructionsSummary = customInstructions.trim()
     ? "設定済み"
@@ -889,12 +894,12 @@ export default function AiModelSettingsScreen() {
           <Surface style={styles.modelSlotCard} elevation={0}>
             <View style={styles.modelSlotHeader}>
               <View style={styles.modelSlotText}>
-                <Text style={styles.settingLabel}>クリップ取り込み</Text>
+                <Text style={styles.settingLabel}>サイト解析（軽量）</Text>
                 <Text style={styles.settingValue} numberOfLines={2}>
                   {clipIngestSlotSummary}
                 </Text>
                 <Text style={styles.settingHint}>
-                  オフライン時のDocs取り込みに使います。
+                  オフライン時の Docs 取り込みに使います。ローカルや低価格モデル向け。
                 </Text>
               </View>
               <Button
@@ -907,9 +912,18 @@ export default function AiModelSettingsScreen() {
                 設定
               </Button>
             </View>
+            <View style={styles.modelSlotHeader}>
+              <View style={styles.modelSlotText}>
+                <Text style={styles.settingLabel}>サイト解析（高精度）</Text>
+                <Text style={styles.settingValue} numberOfLines={2}>{clipIngestStrongSlotSummary}</Text>
+                <Text style={styles.settingHint}>高精度の取り込みに使います。GPT-5.6 などを指定できます。</Text>
+              </View>
+              <Button mode="outlined" compact style={styles.compactButton} onPress={() => openSlotDialog("clipIngestStrong")}>設定</Button>
+            </View>
           </Surface>
         </View>
       </Surface>
+      {isAuthenticated && <HiapiSettings isAdmin={user?.role === "admin"} />}
       {isAuthenticated && <EmbeddingRuntimePanel isAdmin={user?.role === "admin"} />}
       <Portal>
         <Dialog
@@ -1176,8 +1190,8 @@ export default function AiModelSettingsScreen() {
           <Dialog.Title style={styles.dialogTitle}>
             {slotDialog === "fallback"
               ? "フォールバック設定"
-              : slotDialog === "clipIngest"
-                ? "クリップ取り込み設定"
+              : slotDialog === "clipIngest" || slotDialog === "clipIngestStrong"
+                ? (slotDialog === "clipIngestStrong" ? "サイト解析（高精度）設定" : "サイト解析（軽量）設定")
                 : "メイン設定"}
           </Dialog.Title>
           <Dialog.ScrollArea style={styles.dialogScrollArea}>
@@ -1185,17 +1199,17 @@ export default function AiModelSettingsScreen() {
               <Text style={styles.settingHint}>
                 {slotDialog === "fallback"
                   ? "メインの送信失敗時のみ使うプロバイダーとモデルを設定します。"
-                  : slotDialog === "clipIngest"
+                  : slotDialog === "clipIngest" || slotDialog === "clipIngestStrong"
                     ? "サーバー未接続時のクリップ取り込みで使うプロバイダーとモデルを設定します。"
                     : "通常の会話応答に使うプロバイダーとモデルを設定します。"}
               </Text>
 
-              {slotDialog === "clipIngest" ? (
+              {slotDialog === "clipIngest" || slotDialog === "clipIngestStrong" ? (
                 <View style={styles.switchRow}>
                   <View style={styles.switchText}>
                     <Text style={styles.settingLabel}>個別のモデルを指定する</Text>
                     <Text style={styles.settingHint}>
-                      オフの間はメインと同じモデルを使います。
+                      オフの間は{slotDialog === "clipIngestStrong" ? "軽量と同じモデルを使います。" : "メインと同じモデルを使います。"}
                     </Text>
                   </View>
                   <Switch

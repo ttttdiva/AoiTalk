@@ -1,12 +1,12 @@
-"""フロントエンド（Next.js）ビルド指紋・静的アセット検査。
+"""Legacy Web build commands used explicitly by Gateway 85 and npm's postbuild hook.
 
-フロントエンドの依存修復、ビルド指紋の算出/保存、`.next` 静的アセット参照の
-整合性検査、そして必要時のみ再ビルドを行うヘルパー群。挙動は分割前の
-`service_manager.py` と同一（機械的移設）。
+These helpers never run during native service startup. Staging produces
+a separate build for verification without switching any served generation.
 """
 
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -19,13 +19,12 @@ from ._process_utils import _IS_WINDOWS, _read_log_tail
 
 _FRONTEND_BUILD_FINGERPRINT_VERSION = 5
 _FRONTEND_BUILD_FINGERPRINT_NAME = "aoitalk-build-fingerprint.json"
-_FRONTEND_BUILD_FINGERPRINT_REL_PATH = Path(".next") / _FRONTEND_BUILD_FINGERPRINT_NAME
-# The next production build is made here while the served `.next` keeps
-# running, then swapped in while Next.js is stopped (restart downtime only).
 STAGED_FRONTEND_DIST_DIR = ".next-staged"
-PREVIOUS_FRONTEND_DIST_DIR = ".next-previous"
-_SEETHROUGH_RIG_RUNTIME_REL_PATH = (
-    Path("resources") / "seethrough-rig" / "runtime"
+# 画面の外にある、配信物の入力になる runtime。任意モジュールが登録する。
+_MODULE_RUNTIME_REL_PATHS: tuple[Path, ...] = (
+    # edition:personal begin character
+    Path("resources") / "seethrough-rig" / "runtime",
+    # edition:personal end character
 )
 _CHAT_BACKGROUND_REL_PATH = Path("resources") / "chat-background"
 _FRONTEND_BUILD_EXCLUDED_DIR_NAMES = {
@@ -107,43 +106,6 @@ def _npm_command() -> str:
     return "npm.cmd" if _IS_WINDOWS else "npm"
 
 
-def _next_bin_path(frontend_dir: Path) -> Path:
-    bin_name = "next.cmd" if _IS_WINDOWS else "next"
-    return frontend_dir / "node_modules" / ".bin" / bin_name
-
-
-def _ensure_frontend_dependencies(project_root: Path, log_path: Path) -> None:
-    """Repair missing npm executable links before starting Next.js."""
-    frontend_dir = project_root / "frontend"
-    if _next_bin_path(frontend_dir).exists():
-        return
-
-    with log_path.open("w", encoding="utf-8", errors="replace") as log_file:
-        log_file.write(
-            "Next.js executable link is missing; running npm ci before startup.\n"
-        )
-        log_file.flush()
-        result = subprocess.run(
-            [_npm_command(), "ci"],
-            cwd=str(frontend_dir),
-            stdout=log_file,
-            stderr=subprocess.STDOUT,
-            text=True,
-        )
-
-    if result.returncode != 0:
-        raise RuntimeError(
-            "Frontend dependencies are not ready and npm ci failed.\n"
-            f"frontend.log tail:\n{_read_log_tail(log_path)}"
-        )
-
-    if not _next_bin_path(frontend_dir).exists():
-        raise RuntimeError(
-            "npm ci completed, but Next.js executable link is still missing.\n"
-            f"frontend.log tail:\n{_read_log_tail(log_path)}"
-        )
-
-
 def _frontend_build_fingerprint_path(frontend_dir: Path, dist_dir: str = ".next") -> Path:
     return frontend_dir / dist_dir / _FRONTEND_BUILD_FINGERPRINT_NAME
 
@@ -196,15 +158,14 @@ def _iter_frontend_build_input_files(frontend_dir: Path) -> list[Path]:
     return sorted(input_files)
 
 
-def _iter_seethrough_rig_runtime_files(frontend_dir: Path) -> list[Path]:
-    """Return every checked-in See-through Rig runtime file.
+def _iter_module_runtime_files(frontend_dir: Path, rel_path: Path) -> list[Path]:
+    """Return every checked-in file of a runtime that lives outside ``frontend/``.
 
-    The runtime is a local npm ``file:`` dependency of the frontend, so its
-    files are build inputs even though they live outside ``frontend/``.
-    Runtime provenance and hash metadata are intentionally included by using
-    no extension allowlist here.
+    Such a runtime is a local npm ``file:`` dependency of the frontend, so its
+    files are build inputs. Provenance and hash metadata are intentionally
+    included by using no extension allowlist here.
     """
-    runtime_dir = frontend_dir.parent / _SEETHROUGH_RIG_RUNTIME_REL_PATH
+    runtime_dir = frontend_dir.parent / rel_path
     if not runtime_dir.is_dir():
         return []
 
@@ -444,7 +405,7 @@ def _frontend_build_input_hash(path: Path) -> bytes:
     return digest.digest()
 
 
-def _seethrough_rig_runtime_file_hash(path: Path) -> bytes:
+def _module_runtime_file_hash(path: Path) -> bytes:
     """Hash one runtime file without frontend-specific normalization."""
     digest = hashlib.sha256()
     with path.open("rb") as file:
@@ -468,8 +429,11 @@ def _frontend_build_fingerprint(frontend_dir: Path) -> dict[str, object]:
     # preserved timestamps), and combine hashes in deterministic path order.
     digest = hashlib.sha256()
     frontend_paths = _iter_frontend_build_input_files(frontend_dir)
-    runtime_dir = frontend_dir.parent / _SEETHROUGH_RIG_RUNTIME_REL_PATH
-    runtime_paths = _iter_seethrough_rig_runtime_files(frontend_dir)
+    runtimes = [
+        (rel_path, _iter_module_runtime_files(frontend_dir, rel_path))
+        for rel_path in _MODULE_RUNTIME_REL_PATHS
+    ]
+    runtime_count = sum(len(paths) for _rel_path, paths in runtimes)
     chat_background_dir = frontend_dir.parent / _CHAT_BACKGROUND_REL_PATH
     chat_background_paths = _iter_chat_background_files(frontend_dir)
     with ThreadPoolExecutor(max_workers=8, thread_name_prefix="frontend-input") as pool:
@@ -482,14 +446,17 @@ def _frontend_build_fingerprint(frontend_dir: Path) -> dict[str, object]:
             digest.update(file_hash)
             digest.update(b"\0")
 
-        for path, file_hash in zip(
-            runtime_paths, pool.map(_seethrough_rig_runtime_file_hash, runtime_paths)
-        ):
-            relative = "seethrough-rig-runtime/" + path.relative_to(runtime_dir).as_posix()
-            digest.update(relative.encode("utf-8"))
-            digest.update(b"\0")
-            digest.update(file_hash)
-            digest.update(b"\0")
+        for rel_path, runtime_paths in runtimes:
+            runtime_dir = frontend_dir.parent / rel_path
+            label = f"{rel_path.parent.name}-runtime/"
+            for path, file_hash in zip(
+                runtime_paths, pool.map(_module_runtime_file_hash, runtime_paths)
+            ):
+                relative = label + path.relative_to(runtime_dir).as_posix()
+                digest.update(relative.encode("utf-8"))
+                digest.update(b"\0")
+                digest.update(file_hash)
+                digest.update(b"\0")
 
         for path, file_hash in zip(
             chat_background_paths,
@@ -504,9 +471,9 @@ def _frontend_build_fingerprint(frontend_dir: Path) -> dict[str, object]:
     return {
         "version": _FRONTEND_BUILD_FINGERPRINT_VERSION,
         "digest": digest.hexdigest(),
-        "file_count": len(frontend_paths) + len(runtime_paths) + len(chat_background_paths),
+        "file_count": len(frontend_paths) + runtime_count + len(chat_background_paths),
         "frontend_file_count": len(frontend_paths),
-        "runtime_file_count": len(runtime_paths),
+        "runtime_file_count": runtime_count,
         "chat_background_file_count": len(chat_background_paths),
     }
 
@@ -628,15 +595,6 @@ def _collect_next_static_asset_refs(next_dir: Path) -> set[str]:
     return refs
 
 
-def _missing_next_static_assets(next_dir: Path) -> list[str]:
-    missing: list[str] = []
-    for ref in _collect_next_static_asset_refs(next_dir):
-        target = next_dir.joinpath(*ref.split("/"))
-        if not target.is_file():
-            missing.append(ref)
-    return sorted(missing)
-
-
 def _frontend_static_build_invalid_reason(
     frontend_dir: Path, dist_dir: str = ".next"
 ) -> str | None:
@@ -652,36 +610,43 @@ def _frontend_static_build_invalid_reason(
         if not path.exists():
             return f"Next.js build artifact is missing: {path.relative_to(frontend_dir)}"
 
-    missing_assets = _missing_next_static_assets(next_dir)
+    refs = _collect_next_static_asset_refs(next_dir)
+    missing_assets = sorted(ref for ref in refs if not next_dir.joinpath(*ref.split("/")).is_file())
     if missing_assets:
         shown = ", ".join(missing_assets[:5])
         suffix = "" if len(missing_assets) <= 5 else f" and {len(missing_assets) - 5} more"
         return f"Next.js build references missing static asset(s): {shown}{suffix}"
+    # A successful Next build can still contain an empty Tailwind utilities
+    # layer. Check served CSS, not arbitrary files elsewhere in the checkout.
+    css_refs = [ref for ref in refs if ref.endswith('.css')]
+    css = "\n".join(next_dir.joinpath(*ref.split('/')).read_text(encoding='utf-8', errors='replace') for ref in css_refs)
+    missing_utilities = [name for name in ('flex', 'min-h-0', 'flex-1')
+                         if not re.search(r'\.' + re.escape(name) + r'\s*[{,:]', css)]
+    if missing_utilities:
+        return f"Next.js CSS is missing essential utilities: {', '.join(missing_utilities)}"
     return None
 
 
-def _validate_frontend_startup_artifacts(project_root: Path) -> None:
-    """Validate startup prerequisites without installing or building anything."""
-    frontend_dir = project_root / "frontend"
-    if not _next_bin_path(frontend_dir).exists():
-        raise RuntimeError(
-            "Frontend dependencies are not installed. "
-            "Move to the frontend directory and run these commands separately:\n"
-            "  cd frontend\n"
-            "  npm ci\n"
-            "Then retry run.bat. "
-            "run.bat does not install dependencies."
-        )
-
-    invalid_reason = _frontend_static_build_invalid_reason(frontend_dir)
-    if invalid_reason:
-        raise RuntimeError(
-            f"Frontend build is not ready: {invalid_reason}. "
-            "Move to the frontend directory and run these commands separately:\n"
-            "  cd frontend\n"
-            "  npm run build:production\n"
-            "Then retry run.bat."
-        )
+def _log_frontend_fingerprint_mismatch(frontend_dir: Path, stored: object, current: dict[str, object]) -> None:
+    """Log only bounded, explicitly validated marker metadata."""
+    keys = ("version", "file_count", "frontend_file_count", "runtime_file_count", "chat_background_file_count")
+    expected = set(keys) | {"digest"}
+    def digest(value: object) -> str:
+        return value if isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) else "invalid"
+    def number(value: object) -> str:
+        return str(value) if type(value) is int and 0 <= value <= 1000000000 else "invalid"
+    marker = stored if isinstance(stored, dict) else {}
+    state = "valid" if isinstance(stored, dict) and digest(marker.get("digest")) != "invalid" and all(number(marker.get(k)) != "invalid" for k in keys) else "malformed"
+    if stored is None and not _frontend_build_fingerprint_path(frontend_dir).exists():
+        state = "missing"
+    unexpected = min(sum(1 for key in marker if key not in expected), 1000000000)
+    logging.getLogger(__name__).warning(
+        "frontend fingerprint mismatch stage=fingerprint_check marker=%s stored_digest=%s current_digest=%s stored_version=%s current_version=%s stored_counts=%s current_counts=%s unexpected_keys=%d",
+        state, digest(marker.get("digest")), digest(current.get("digest")),
+        number(marker.get("version")), number(current.get("version")),
+        ",".join(number(marker.get(k)) for k in keys[1:]),
+        ",".join(number(current.get(k)) for k in keys[1:]), unexpected,
+    )
 
 
 def _frontend_build_rebuild_reason(frontend_dir: Path) -> tuple[str | None, dict[str, object]]:
@@ -692,6 +657,7 @@ def _frontend_build_rebuild_reason(frontend_dir: Path) -> tuple[str | None, dict
 
     stored = _read_frontend_build_fingerprint(frontend_dir)
     if stored != fingerprint:
+        _log_frontend_fingerprint_mismatch(frontend_dir, stored, fingerprint)
         return "Frontend source fingerprint changed since the last verified build", fingerprint
 
     return None, fingerprint
@@ -717,7 +683,7 @@ def _ensure_frontend_build(
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with log_path.open("w", encoding="utf-8", errors="replace") as log_file:
         log_file.write(
-            f"{reason}; running npm run build:production before startup.\n"
+            f"{reason}; running npm run build:production.\n"
         )
         log_file.flush()
 
@@ -760,6 +726,7 @@ def _ensure_frontend_build(
             env=build_env,
             stdout=log_file,
             stderr=subprocess.STDOUT,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             text=True,
         )
 
@@ -824,6 +791,7 @@ def build_staged_frontend(project_root: Path, log_path: Path, env: dict[str, str
             env=build_env,
             stdout=log_file,
             stderr=subprocess.STDOUT,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             text=True,
         )
     invalid = (
@@ -839,79 +807,3 @@ def build_staged_frontend(project_root: Path, log_path: Path, env: dict[str, str
         )
     _write_frontend_build_fingerprint(frontend_dir, fingerprint, STAGED_FRONTEND_DIST_DIR)
     return "staged"
-
-
-def _retarget_staged_output(next_dir: Path, old: str, new: str) -> None:
-    """Point the build's recorded distDir at the directory it will be served from.
-
-    Next.js bakes ``distDir`` into server route chunks and its config records
-    (always as a quoted literal or a quoted path prefix).  Any remaining
-    reference after the rewrite means an unknown form, so promotion refuses.
-    """
-    old_bytes, new_bytes = old.encode(), new.encode()
-    replacements = [
-        (b'"' + old_bytes + b'"', b'"' + new_bytes + b'"'),
-        (b'"' + old_bytes + b"/", b'"' + new_bytes + b"/"),
-        (b'"' + old_bytes + b"\\\\", b'"' + new_bytes + b"\\\\"),
-    ]
-    leftovers: list[str] = []
-    for root, dirs, files in os.walk(next_dir):
-        if Path(root) == next_dir:
-            # Compiler cache is not served and is rebuilt as needed.
-            dirs[:] = [name for name in dirs if name != "cache"]
-        for name in files:
-            path = Path(root) / name
-            data = path.read_bytes()
-            if old_bytes not in data:
-                continue
-            updated = data
-            for before, after in replacements:
-                updated = updated.replace(before, after)
-            if old_bytes in updated:
-                leftovers.append(str(path.relative_to(next_dir)))
-            elif updated != data:
-                path.write_bytes(updated)
-    if leftovers:
-        raise RuntimeError(
-            f"Staged frontend build has unknown {old} references: {', '.join(leftovers[:5])}"
-        )
-
-
-def promote_staged_frontend_build(project_root: Path) -> str:
-    """Swap a verified ``.next-staged`` into ``.next``; call only while Next.js is stopped.
-
-    Returns ``"promoted"``, ``"none"`` (nothing staged) or ``"stale"`` (the
-    staged build no longer matches the tree and was discarded).  On a failed
-    swap the previous ``.next`` is put back before the error propagates.
-    """
-    frontend_dir = project_root / "frontend"
-    staged = frontend_dir / STAGED_FRONTEND_DIST_DIR
-    if not staged.exists():
-        return "none"
-    fingerprint = _frontend_build_fingerprint(frontend_dir)
-    if (
-        _read_frontend_build_fingerprint(frontend_dir, STAGED_FRONTEND_DIST_DIR) != fingerprint
-        or _frontend_static_build_invalid_reason(frontend_dir, STAGED_FRONTEND_DIST_DIR)
-    ):
-        _remove_dist_dir(frontend_dir, STAGED_FRONTEND_DIST_DIR)
-        return "stale"
-
-    current = frontend_dir / ".next"
-    previous = frontend_dir / PREVIOUS_FRONTEND_DIST_DIR
-    if current.is_symlink() or current.is_junction():
-        raise OSError("Frontend output directory is redirected")
-    try:
-        _retarget_staged_output(staged, STAGED_FRONTEND_DIST_DIR, ".next")
-    except Exception:
-        _remove_dist_dir(frontend_dir, STAGED_FRONTEND_DIST_DIR)
-        raise
-    _remove_dist_dir(frontend_dir, PREVIOUS_FRONTEND_DIST_DIR)
-    if current.exists():
-        os.replace(current, previous)
-    try:
-        os.replace(staged, current)
-    except OSError:
-        if previous.exists() and not current.exists():
-            os.replace(previous, current)
-        raise
-    return "promoted"

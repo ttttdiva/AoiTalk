@@ -17,11 +17,10 @@ import {
 } from "@/components/ui/card";
 import { HelpPopover } from "@/components/ui/help-popover";
 import { cn } from "@/lib/utils";
+import { describeSettingsSaveError } from "@/components/settings/settings-connection";
 
 function readableError(error: unknown): string {
-  return error instanceof Error && error.message
-    ? error.message
-    : "カレンダーの読み込みに失敗しました";
+  return describeSettingsSaveError(error, "カレンダーの読み込みに失敗しました");
 }
 
 function statusLabel(value: string): string {

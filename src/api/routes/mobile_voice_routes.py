@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 from typing import Any, Literal
 
-from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse
+from src.api.operations import Depends, Application
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
+from ...audio import tinyasr
 from ...services.live_voice_service import LiveVoiceActor, LiveVoiceError
 from ...services.mobile_voice_service import (
     MAX_AUDIO_BYTES,
@@ -55,12 +59,13 @@ class MobileVoiceCapabilities(BaseModel):
     input_enabled: bool
     output_enabled: bool
     recognition_engine: str
+    recognition_engines: list[str]
     max_recording_seconds: int
     max_speech_chars: int
 
 
 def register_mobile_voice_routes(
-    app: FastAPI, server: Any, *, service: Any = None
+    app: Application, server: Any, *, service: Any = None
 ) -> Any:
     runtime = service or getattr(server, "_mobile_voice_service", None)
     if runtime is None:
@@ -91,7 +96,15 @@ def register_mobile_voice_routes(
         operation_id="get_mobile_voice_capabilities",
     )
     async def capabilities(_: LiveVoiceActor = Depends(actor)) -> Any:
-        return runtime.capabilities()
+        # Looking for the voice files can wait seconds for a sleeping disk. The server must go on meanwhile.
+        return await asyncio.to_thread(runtime.capabilities)
+
+    @app.get("/api/mobile-voice/tinyasr/{name}", operation_id="get_tinyasr_file")
+    async def tinyasr_file(name: str, _: LiveVoiceActor = Depends(actor)) -> Any:
+        """The installed runtime and model, for a browser that recognizes on its own."""
+        if name not in tinyasr.WEB_FILES or not await asyncio.to_thread(tinyasr.installed, name):
+            raise HTTPException(status_code=404, detail="TinyASRが入っていません。")
+        return FileResponse(tinyasr.model_dir() / name, media_type="application/octet-stream")
 
     @app.post(
         "/api/mobile-voice/transcriptions",

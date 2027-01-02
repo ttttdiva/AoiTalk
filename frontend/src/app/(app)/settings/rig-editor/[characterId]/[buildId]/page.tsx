@@ -5,6 +5,7 @@ import { useParams } from 'next/navigation';
 import useSWR from 'swr';
 import { Button } from '@/components/ui/button';
 import { rigRequest, rigUrl } from '@/lib/seethrough-rig/api';
+import { describeSettingsSaveError } from "@/components/settings/settings-connection";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 type EditorInfo = { core_ref: string; status: string };
@@ -32,7 +33,7 @@ export default function RigEditorPage() {
       });
       setMessage('新しい候補の制作を依頼しました。キャラクター設定で確認してください。使用中モデルは変更していません。');
     } catch (failure) {
-      setMessage(failure instanceof Error ? failure.message : '制作を依頼できませんでした。');
+      setMessage(describeSettingsSaveError(failure, '制作を依頼できませんでした。'));
     } finally {
       setBusy(false);
     }
@@ -52,7 +53,7 @@ export default function RigEditorPage() {
       {message && <p role="status" className="text-sm">{message}</p>}
       {!valid && <p role="alert">モデルの指定が不正です。</p>}
       {isLoading && <p role="status">制作プロジェクトを確認しています…</p>}
-      {error && <p role="alert">{error instanceof Error ? error.message : '制作プロジェクトを開けません。'}</p>}
+      {error && <p role="alert">{describeSettingsSaveError(error, '制作プロジェクトを開けません。')}</p>}
       {data && (
         <iframe
           title="See-through Rig 制作プロジェクト"

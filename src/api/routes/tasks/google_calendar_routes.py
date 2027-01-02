@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from typing import Optional
 
-from fastapi import APIRouter, Depends, Request
-from fastapi.responses import HTMLResponse, RedirectResponse
+from src.api.operations import Operations, Depends
+from starlette.requests import Request
+from starlette.responses import HTMLResponse, RedirectResponse
 
 from ....services.google_calendar_service import GoogleCalendarServiceError
 from ....services.task_management_service import TaskManagementError
@@ -16,7 +17,7 @@ from ._shared import (
 )
 
 
-def register_google_calendar_routes(router: APIRouter, ctx: TaskRouterContext) -> None:
+def register_google_calendar_routes(router: Operations, ctx: TaskRouterContext, *, drive_callbacks=None) -> None:
     require_auth_dependency = ctx.require_auth_dependency
     get_db_manager = ctx.get_db_manager
     google_calendar = ctx.google_calendar
@@ -79,10 +80,40 @@ def register_google_calendar_routes(router: APIRouter, ctx: TaskRouterContext) -
 
     @router.get("/google-calendar/oauth/callback")
     async def google_calendar_oauth_callback(
+        request: Request,
         code: Optional[str] = None,
         state: Optional[str] = None,
         error: Optional[str] = None,
     ):
+        # edition:personal begin personal-ai
+        if state and state.startswith("pickle-sheets."):
+            import asyncio
+            from html import escape
+            from ....features import Features
+            from ....services.pickle_oauth import complete_authorization, PickleOAuthError
+            headers = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
+            if Features.is_enterprise():
+                return HTMLResponse("Pickle setup is unavailable.", status_code=503, headers=headers)
+            try:
+                sheet_id = await asyncio.to_thread(complete_authorization,
+                    request_url=str(request.url), state=state, code=code, error=error)
+            except PickleOAuthError as exc:
+                return HTMLResponse("Pickle OAuth: " + escape(exc.code),
+                                    status_code=exc.status, headers=headers)
+            return HTMLResponse(
+                "<h2>Pickle Google Sheets connected</h2>"
+                "<p>AoiTalk created a dedicated private queue. "
+                "Live Job acceptance remains required before enabling Pickle.</p>"
+                "<p><a href='https://docs.google.com/spreadsheets/d/" + escape(sheet_id) +
+                "/edit'>Open queue</a></p>", headers=headers)
+        # edition:personal end personal-ai
+        # edition:personal begin personal
+        if state and state.startswith(("health-drive.", "document-drive.")):
+            drive_callback = (drive_callbacks or {}).get(state.split(".", 1)[0] + ".")
+            if drive_callback is None:
+                return HTMLResponse("Google Drive integration is unavailable.", status_code=503)
+            return await drive_callback(request, code, state, error)
+        # edition:personal end personal
         session = await get_db_manager().get_session()
         try:
             result = await google_calendar.handle_callback(

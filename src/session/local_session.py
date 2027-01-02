@@ -13,7 +13,7 @@ class LocalSession(BaseSession):
         """ローカルセッションを初期化
         
         Args:
-            character: 使用するキャラクター名
+            character: 使用する担当の名前
             session_id: セッションID（オプション）
         """
         super().__init__(

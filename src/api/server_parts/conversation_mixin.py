@@ -7,8 +7,11 @@ server.py から移設。ロジックは一切変更していない。
 from ..server_shared import *  # noqa: F401,F403
 from concurrent.futures import Future as ConcurrentFuture
 from contextlib import asynccontextmanager, nullcontext
+import contextvars
 import threading
+import time
 from typing import Iterable, Mapping
+import json
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from src.llm.generation_error import DEFAULT_GENERATION_FAILURE_MESSAGE
@@ -42,7 +45,6 @@ TRUSTED_LEGACY_MARKER = object()
 # durable callback hydrator proves the input/message/run/session binding before
 # the dispatch queue installs this marker.  A JSON/WebSocket payload can carry
 # the same field names, but it cannot manufacture this object identity.
-TRUSTED_TYPED_RESUME_MARKER = object()
 
 _CONVERSATION_DISPATCH_RECOVERY_INTERVAL_SECONDS = 5.0
 _CONVERSATION_DISPATCH_RECOVERY_MAX_RETRY_INTERVAL_SECONDS = 60.0
@@ -118,74 +120,7 @@ def _agent_route_failure_code(error: BaseException) -> str | None:
 class ConversationMixin:
     """WebChatServer の会話制御メソッド群。"""
 
-    def _dispatch_native_employee_execution_context(
-        self,
-        data: Dict[str, Any],
-    ):
-        """Return the server-issued native employee execution context.
 
-        Native Windows execution is an *identity-bound* capability, not a
-        consequence of the Enterprise profile or of any model/request field.
-        The capability service resolves the current authenticated principal
-        and configured endpoint mapping.  Keep the import lazy so Personal,
-        Linux, and older deployments retain the no-op path while the service
-        is optional during rolling upgrades.
-
-        ``agent_run_id`` and ``session_id`` are durable server-side dispatch
-        identifiers.  The audit id is derived locally rather than accepting a
-        value from JSON/model output.  The returned object is normally a
-        synchronous context manager; a small compatibility adapter also
-        accepts an async context manager from a future service implementation.
-        """
-
-        try:
-            from ...services.native_employee_execution_service import (
-                current_dispatch_native_employee_execution_context,
-            )
-        except (ImportError, AttributeError):
-            # The capability service is optional while an installation is
-            # rolling forward.  In its absence the existing command boundary
-            # remains fail-closed for Enterprise and Personal keeps legacy
-            # behaviour; do not invent a host identity here.
-            return nullcontext()
-
-        run_id = str(data.get("agent_run_id") or "").strip() or None
-        session_id = str(data.get("session_id") or "").strip() or None
-        audit_parts = [part for part in (session_id, run_id) if part]
-        audit_id = "conversation-dispatch:" + ":".join(audit_parts or ("turn",))
-
-        return current_dispatch_native_employee_execution_context(
-            config=getattr(self, "config", None),
-            run_id=run_id,
-            session_id=session_id,
-            audit_id=audit_id,
-        )
-
-    @asynccontextmanager
-    async def _bound_dispatch_native_employee_execution_context(
-        self,
-        data: Dict[str, Any],
-    ):
-        """Bind one dispatch's native capability for its generation task.
-
-        The context is intentionally task-local and is always reset before
-        the worker task exits.  Supporting both sync and async context
-        managers keeps the dispatch boundary independent from the capability
-        service's implementation details.
-        """
-
-        context = self._dispatch_native_employee_execution_context(data)
-        if hasattr(context, "__aenter__"):
-            async with context as capability:
-                yield capability
-            return
-        if hasattr(context, "__enter__"):
-            with context as capability:
-                yield capability
-            return
-        # A service may deliberately return None for disabled/mismatched
-        # mappings.  Treat that as an explicit no-op, never as authorization.
-        yield context
 
     async def _set_dispatch_user_context(self, data: Dict[str, Any]) -> None:
         """Install the durable dispatch principal for agent tool execution.
@@ -489,55 +424,6 @@ class ConversationMixin:
             return True
 
         queued_payload = dict(delivery["payload"])
-        hydrate_dialogue_payload = getattr(
-            agent_run_service,
-            "hydrate_agent_dialogue_callback_payload",
-            None,
-        )
-        dialogue_payload_hydrated = False
-        if queued_payload.get("_dialogue_transport") and callable(
-            hydrate_dialogue_payload
-        ):
-            queued_payload = await hydrate_dialogue_payload(
-                run_id=agent_run_id,
-                payload=queued_payload,
-                lease_proof=delivery,
-            )
-            dialogue_payload_hydrated = True
-        hydrate_human_payload = getattr(
-            agent_run_service,
-            "hydrate_agent_dialogue_human_input_payload",
-            None,
-        )
-        human_marker = queued_payload.get("agent_dialogue")
-        if (
-            callable(hydrate_human_payload)
-            and (
-                queued_payload.get("_dialogue_human_input")
-                or queued_payload.get("_dialogue_human_control")
-                or (
-                    isinstance(human_marker, Mapping)
-                    and human_marker.get("root_control_turn") is True
-                )
-            )
-        ):
-            queued_payload = await hydrate_human_payload(
-                run_id=agent_run_id,
-                payload=queued_payload,
-                lease_proof=delivery,
-            )
-            dialogue_payload_hydrated = True
-        # Typed resume fields are meaningful only after the durable dialogue
-        # callback has re-proved their immutable input/message/run binding.
-        # Keep the marker in process memory so a client-supplied JSON boolean
-        # cannot grant the prompt projection or authority of a stored answer.
-        if (
-            dialogue_payload_hydrated
-            and queued_payload.get("typed_resume_answer") is True
-            and isinstance(queued_payload.get("typed_resume_answer_body"), str)
-            and queued_payload.get("typed_resume_answer_id")
-        ):
-            queued_payload["_trusted_typed_resume"] = TRUSTED_TYPED_RESUME_MARKER
         for principal_key in (
             "_sender_user_id",
             "_sender_is_admin",
@@ -588,7 +474,7 @@ class ConversationMixin:
             queued_payload["_sender_is_admin"] = (
                 recovered_role == "admin"
             )
-        queued_payload["_response_started_at_monotonic"] = time.monotonic()
+        queued_payload.setdefault("_response_started_at_monotonic", time.monotonic())
         lifecycle.update(
             {
                 "agent_run_id": agent_run_id,
@@ -617,278 +503,16 @@ class ConversationMixin:
             return False
         return True
 
-    def _agent_dialogue_transport_service(self):
-        """Resolve the narrow provider-free dialogue transport seam lazily."""
 
-        service = getattr(self, "_agent_dialogue_transport_service_instance", None)
-        if service is not None:
-            return service
-        factory = getattr(self, "_agent_dialogue_transport_service_factory", None)
-        if callable(factory):
-            service = factory()
-        else:
-            from ...services.agent_dialogue_transport import AgentDialogueTransport
-            bridge = getattr(self, "_agent_dialogue_dispatch_bridge", None)
-            if bridge is None:
-                bridge_factory = getattr(self, "_conversation_dispatch_service_factory", None)
-                if callable(bridge_factory):
-                    bridge = bridge_factory()
-            if bridge is None:
-                # AgentRunService is the canonical bridge implementation. It
-                # receives the recovery session explicitly at handoff; this
-                # construction only binds the method contract and performs no
-                # database work.
-                from ...services.agent_run_service import AgentRunService
 
-                bridge = AgentRunService(
-                    getattr(self, "_db_manager", None),
-                    config=getattr(self, "config", None),
-                )
 
-            service = AgentDialogueTransport(
-                getattr(self, "_db_manager", None),
-                dispatch_bridge=bridge,
-                config=getattr(self, "config", None),
-            )
-        self._agent_dialogue_transport_service_instance = service
-        return service
 
-    def _log_dialogue_transport_recovery_failure(self, stage: str, error_class: str) -> None:
-        # One bounded diagnostic per fixed stage; never log exception text or SQL.
-        reported = getattr(self, "_dialogue_transport_failure_stages", None)
-        if reported is None:
-            reported = self._dialogue_transport_failure_stages = set()
-        if stage in reported:
-            return
-        reported.add(stage)
-        safe_class = "".join(c for c in error_class[:80] if c.isascii() and (c.isalnum() or c == "_"))
-        logger.warning("AgentDialogue transport recovery failed stage=%s class=%s", stage, safe_class or "Unknown")
-
-    async def _recover_agent_dialogue_transports_once(self, *, limit: int = 16) -> int:
-        """Handoff due AgentDialogue Work through the existing recovery tick."""
-
-        stage = "service"
-        try:
-            service = self._agent_dialogue_transport_service()
-            stage = "contract"
-            coordinator = getattr(service, "coordinator", None)
-            claim_transport = getattr(coordinator, "claim_transport", None)
-            handoff = getattr(service, "handoff", None)
-            if not callable(claim_transport) or not callable(handoff):
-                self._log_dialogue_transport_recovery_failure(stage, "MissingCallable")
-                return 0
-            stage = "claim"
-            claims = await claim_transport(limit=max(1, min(int(limit), 64)))
-            if not getattr(self, "_dialogue_transport_first_poll_logged", False):
-                logger.info("AgentDialogue transport first claim poll completed count=%d", len(claims))
-                self._dialogue_transport_first_poll_logged = True
-        except Exception as exc:
-            self._log_dialogue_transport_recovery_failure(stage, type(exc).__name__)
-            # Rolling deployments can start before the dialogue migration is
-            # present. Preserve normal ConversationDispatch recovery and let a
-            # later tick retry the typed lane.
-            lowered = str(exc).casefold()
-            if "no such table" in lowered or "does not exist" in lowered:
-                logger.debug("AgentDialogue transport schema is not installed yet")
-                return 0
-            if _is_transient_conversation_dispatch_error(exc):
-                raise
-            return 0
-        recovered = 0
-        for claim in claims:
-            try:
-                await handoff(claim)
-                recovered += 1
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                code = str(getattr(exc, "code", "") or "").casefold()
-                if code.endswith("conflict") or code.endswith("invalid") or code in {
-                    "dialogue_not_active",
-                    "dialogue_deadline_expired",
-                    "source_provenance_conflict",
-                    "control_revision_conflict",
-                }:
-                    settle = getattr(coordinator, "settle_transport", None)
-                    if callable(settle):
-                        try:
-                            from ...services.agent_work_runtime import ExecutionOutcome
-
-                            await settle(
-                                claim,
-                                ExecutionOutcome(
-                                    classification="permanent",
-                                    error_code=code or "dialogue_transport_rejected",
-                                    error_message="dialogue transport admission was rejected",
-                                ),
-                                source_ok=True,
-                            )
-                            continue
-                        except Exception:
-                            logger.debug("Failed to settle rejected dialogue transport", exc_info=True)
-                release = getattr(coordinator, "release_transport", None)
-                if callable(release):
-                    try:
-                        await release(claim)
-                    except Exception:
-                        logger.debug("Failed to release dialogue transport claim", exc_info=True)
-                if _is_transient_conversation_dispatch_error(exc):
-                    raise
-                logger.warning("AgentDialogue transport handoff deferred", exc_info=True)
-        reconcile_receipts = getattr(service, "reconcile_terminal_receipts", None)
-        if callable(reconcile_receipts):
-            try:
-                recovered += int(await reconcile_receipts(limit=max(1, min(int(limit), 64))))
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                if _is_transient_conversation_dispatch_error(exc):
-                    raise
-                logger.debug("AgentDialogue terminal receipt recovery unavailable", exc_info=True)
-        work_coordinator = getattr(self, "_agent_work_coordinator", None)
-        task_service = getattr(work_coordinator, "_agent_task_service", None)
-        if task_service is not None:
-            try:
-                from ...services.agent_team_media_completion import reconcile_team_media_completion
-
-                recovered += int(await reconcile_team_media_completion(service, task_service, limit=limit))
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                logger.debug("Team media completion recovery unavailable", exc_info=True)
-        reconcile_stale_controls = getattr(
-            service,
-            "reconcile_stale_control_deliveries",
-            None,
-        )
-        if callable(reconcile_stale_controls):
-            try:
-                recovered += int(
-                    await reconcile_stale_controls(limit=max(1, min(int(limit), 64)))
-                )
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                if _is_transient_conversation_dispatch_error(exc):
-                    raise
-                logger.debug(
-                    "AgentDialogue stale control terminalization recovery unavailable",
-                    exc_info=True,
-                )
-        return recovered
-
-    async def _record_agent_dialogue_terminal_callback(self, data: Mapping[str, Any]) -> None:
-        """Publish one typed worker receipt after ordinary Chat callback work."""
-
-        marker = data.get("agent_dialogue") if isinstance(data, Mapping) else None
-        if not isinstance(marker, Mapping) and not data.get("_dialogue_transport"):
-            return
-        marker_role = str((marker or {}).get("role") or "").strip().casefold()
-        marker_kind = str((marker or {}).get("delivery_kind") or "").strip().casefold()
-        if marker_role != "worker" and not (
-            marker_role == "root" and marker_kind == "response"
-        ):
-            # Worker turns emit the normal return receipt. A Root receiver
-            # emits an ACK only for a response Delivery; Root requests/events
-            # must never re-enter the worker return lane.
-            return
-        try:
-            service = self._agent_dialogue_transport_service()
-            callback = getattr(service, "record_worker_terminal", None)
-            if callable(callback):
-                await callback(
-                    run_id=str(data.get("agent_run_id") or "").strip() or None,
-                    delivery_id=str(
-                        (marker or {}).get("delivery_id")
-                        or (marker or {}).get("agent_dialogue_delivery_id")
-                        or data.get("delivery_id")
-                        or ""
-                    ).strip()
-                    or None,
-                    data=data,
-                )
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.warning("Failed to record AgentDialogue terminal receipt", exc_info=True)
-
-    async def _prepare_recovered_project_hint(self, data: dict[str, Any]) -> None:
-        """Validate a REST/dispatch Project hint without scoping the root Chat.
-
-        AoiDots root sessions stay projectless.  The hint is a read-ACL-bound
-        advisory carried by the recovered turn; it must never flow through the
-        ordinary project attach path or mutate ``ConversationSession.project_id``.
-        The direct WebSocket path is handled at its own request boundary.
-        """
-
-        raw_hint = data.get("context_project_hint_id")
-        if raw_hint in (None, ""):
-            return
-        if data.get("project_id") not in (None, ""):
-            raise ValueError("context_project_hint_id cannot be combined with project_id")
-        marker = data.get("agent_dialogue")
-        marker = marker if isinstance(marker, Mapping) else {}
-        receiver_session_id = str(
-            marker.get("receiver_session_id")
-            or marker.get("root_session_id")
-            or ""
-        ).strip()
-        session_id = receiver_session_id or str(data.get("session_id") or "").strip()
-        claimed_session_id = str(data.get("session_id") or "").strip()
-        marker_role = str(marker.get("role") or "").strip().casefold()
-        transport_marker = data.get("_dialogue_transport") is True
-        if transport_marker and marker_role in {"root", "worker"} and not receiver_session_id:
-            raise PermissionError("Recovered dialogue receiver session is missing")
-        if receiver_session_id and claimed_session_id != receiver_session_id:
-            raise PermissionError("Recovered dialogue receiver session mismatch")
-        if marker_role == "root" and marker.get("root_session_id") not in (None, ""):
-            expected_root_session = receiver_session_id or claimed_session_id
-            if str(marker.get("root_session_id")) != expected_root_session:
-                raise PermissionError("Recovered Root receiver session mismatch")
-        sender_user_id = str(data.get("_sender_user_id") or "").strip()
-        if not session_id or not sender_user_id or sender_user_id == "default_user":
-            raise PermissionError("Authenticated user identity is required for project hint")
-        try:
-            session_uuid = UUID(session_id)
-            hint_uuid = UUID(str(raw_hint))
-        except (TypeError, ValueError) as exc:
-            raise ValueError("Invalid context_project_hint_id") from exc
-        manager = getattr(self, "_db_manager", None)
-        if manager is None:
-            from ...memory.database import get_database_manager
-
-            manager = get_database_manager()
-        session_value = manager.get_session()
-        db_session = await session_value if hasattr(session_value, "__await__") else session_value
-        try:
-            from ...memory.models import ConversationSession
-
-            root = await db_session.get(ConversationSession, session_uuid)
-            if root is None or root.deleted_at is not None:
-                raise ValueError("Conversation session not found")
-            if str(root.user_id) != sender_user_id:
-                raise PermissionError("Conversation session owner mismatch")
-            if root.project_id is not None:
-                raise ValueError("AoiDots root session must remain projectless")
-        finally:
-            await db_session.close()
-        await self._assert_project_read_access_for_turn(
-            hint_uuid,
-            user_id=sender_user_id,
-            user_role=("admin" if data.get("_sender_is_admin") is True else "user"),
-        )
-        data["project_id"] = None
-        data["_context_project_hint_advisory"] = {
-            "project_id": str(hint_uuid),
-            "root_session_id": str(session_uuid),
-            "validated": True,
-        }
 
     async def _recover_conversation_dispatches_once(
         self,
         agent_run_service=None,
     ) -> int:
-        recovered = await self._recover_agent_dialogue_transports_once()
+        recovered = 0
         if not self.on_user_input:
             return recovered
         if agent_run_service is None:
@@ -1078,51 +702,6 @@ class ConversationMixin:
         task.add_done_callback(cleanup)
         return True
 
-    async def _active_private_root_for_session(self, session_id: str):
-        """Resolve the canonical active AoiDots root for one session."""
-
-        manager = getattr(self, "_db_manager", None)
-        if manager is None:
-            from ...memory.database import get_database_manager
-
-            manager = get_database_manager()
-        session_value = manager.get_session()
-        db_session = await session_value if hasattr(session_value, "__await__") else session_value
-        try:
-            from ...memory.models import AgentPrivateRoot, ConversationSession
-            from sqlalchemy import select
-
-            if not callable(getattr(db_session, "execute", None)):
-                return None
-            try:
-                session_uuid = UUID(str(session_id))
-            except (TypeError, ValueError):
-                return None
-            if not callable(getattr(db_session, "get", None)):
-                return None
-            try:
-                result = await db_session.execute(
-                    select(AgentPrivateRoot)
-                    .where(
-                        AgentPrivateRoot.session_id == session_uuid,
-                        AgentPrivateRoot.purpose == "aoidots",
-                        AgentPrivateRoot.state == "active",
-                    )
-                    .limit(1)
-                )
-            except Exception as exc:
-                lowered = str(exc).casefold()
-                if "no such table" in lowered or "does not exist" in lowered:
-                    return None
-                raise
-            root = result.scalars().first()
-            if root is not None:
-                conversation = await db_session.get(ConversationSession, session_uuid)
-                if conversation is not None and conversation.project_id is not None:
-                    raise ValueError("AoiDots root session must remain projectless")
-            return root
-        finally:
-            await db_session.close()
 
     async def _attach_project_to_conversation_if_missing(
         self,
@@ -1167,16 +746,6 @@ class ConversationMixin:
                 user_role=user_role,
             )
             return str(parsed_project_id)
-        private_root = await self._active_private_root_for_session(session_id)
-        if private_root is not None:
-            if user_id not in (None, "default_user") and str(private_root.owner_user_id) != str(user_id):
-                raise PermissionError("AoiDots root owner mismatch")
-            if project_id:
-                raise ValueError("AoiDots root session must remain projectless")
-            # A private root can carry only an advisory hint. Returning None
-            # prevents legacy callers from auto-attaching a Project.
-            return None
-
         parsed_project_id = None
         if project_id:
             try:
@@ -1344,13 +913,7 @@ class ConversationMixin:
         actor_user_id: Optional[str] = None,
         actor_role: Optional[str] = None,
     ) -> bool:
-        """Attach an explicit Project under the same child-dialogue fence.
-
-        A private AoiDots root is rejected before this mutation.  For an
-        ordinary worker session, an authenticated actor and the session row
-        are passed to the lifecycle helper in this transaction so pending
-        child inputs/deliveries are fenced before commit.
-        """
+        """Attach a Project to an unscoped conversation atomically."""
         from sqlalchemy import and_, select, update
 
         from ...memory.database import get_database_manager
@@ -1359,28 +922,6 @@ class ConversationMixin:
         db_session = None
         try:
             db_session = await get_database_manager().get_session()
-            from ...memory.models import AgentPrivateRoot
-
-            try:
-                session_uuid = UUID(str(session_id))
-            except (TypeError, ValueError):
-                session_uuid = None
-            if session_uuid is not None:
-                root_result = await db_session.execute(
-                    select(AgentPrivateRoot)
-                    .where(
-                        AgentPrivateRoot.session_id == session_uuid,
-                        AgentPrivateRoot.purpose == "aoidots",
-                        AgentPrivateRoot.state == "active",
-                    )
-                    .with_for_update()
-                )
-                root_scalars = getattr(root_result, "scalars", None)
-                if callable(root_scalars) and root_scalars().first() is not None:
-                    raise ValueError("AoiDots root session must remain projectless")
-            conversation_row = None
-            if session_uuid is not None and callable(getattr(db_session, "get", None)):
-                conversation_row = await db_session.get(ConversationSession, session_uuid)
             result = await db_session.execute(
                 update(ConversationSession)
                 .where(
@@ -1392,27 +933,6 @@ class ConversationMixin:
                 )
                 .values(project_id=project_id)
             )
-            if (
-                int(getattr(result, "rowcount", 0) or 0) == 1
-                and conversation_row is not None
-                and actor_user_id
-            ):
-                from ...services.agent_root_lifecycle import (
-                    fence_child_dialogues_for_binding_change,
-                )
-
-                await fence_child_dialogues_for_binding_change(
-                    db_session,
-                    conversation_row,
-                    actor_user_id=actor_user_id,
-                    current_binding={
-                        "project_id": str(project_id),
-                        "agent_id": str(getattr(conversation_row, "agent_id", "") or "") or None,
-                        "character_name": getattr(conversation_row, "character_name", None),
-                    },
-                    project_id=project_id,
-                    character_name=getattr(conversation_row, "character_name", None),
-                )
             await db_session.commit()
             return bool(getattr(result, "rowcount", 0))
         except Exception:
@@ -1451,14 +971,6 @@ class ConversationMixin:
         conversation = await repository.get_session_by_id(session_id, with_messages=False)
         if conversation is None:
             raise ValueError("Conversation session not found")
-        private_root = await self._active_private_root_for_session(session_id)
-        if private_root is not None and (
-            getattr(conversation, "app_id", None) is not None
-            or getattr(conversation, "app_target_id", None) is not None
-            or app_id not in (None, "")
-            or app_target_id not in (None, "")
-        ):
-            raise ValueError("AoiDots root App binding must remain empty")
         if not app_id:
             if app_target_id:
                 raise ValueError("app_target_id には app_id が必要です")
@@ -1541,31 +1053,11 @@ class ConversationMixin:
         lifecycle = lifecycle if isinstance(lifecycle, dict) else None
         try:
             await self._set_dispatch_user_context(data)
-            await self._prepare_recovered_project_hint(data)
-            # Re-establish the native capability only after the durable
-            # authenticated principal above has been resolved.  The helper
-            # no-ops for Personal/non-Windows/disabled/unmapped dispatches;
-            # coding/Harness scopes remain independent and are nested by the
-            # generation/runtime layers when explicitly requested.
-            async with self._bound_dispatch_native_employee_execution_context(
-                data
-            ):
-                await self._handle_user_message(data)
-                await self._record_agent_dialogue_terminal_callback(data)
+            await self._handle_user_message(data)
         except BaseException as exc:
             route_failure_code = _agent_route_failure_code(exc)
             if lifecycle and route_failure_code:
                 lifecycle["_safe_error_code"] = route_failure_code
-            # The ordinary callback may already have marked the child Run as
-            # failed (for example a typed input question).  Let the dialogue
-            # transport reconcile that exact terminal Run once; it does not
-            # emit a second generic failure notification.
-            try:
-                await self._record_agent_dialogue_terminal_callback(data)
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                logger.debug("AgentDialogue failure receipt callback deferred", exc_info=True)
             if lifecycle and not lifecycle.get("handed_off"):
                 failure_name = (
                     "terminal_failure"
@@ -1710,6 +1202,101 @@ class ConversationMixin:
                 return nested_value.strip()
         return None
 
+    _GENERATION_STEPS_MAX = 100
+    _GENERATION_STEP_ARG_MAX_CHARS = 300
+    _GENERATION_PHASES = frozenset({"loading_model", "reading", "writing"})
+    _GENERATION_COUNT_INT_KEYS = ("count", "total_count", "total")
+    _GENERATION_COUNT_LIST_KEYS = (
+        "results",
+        "items",
+        "hits",
+        "matches",
+        "files",
+        "messages",
+        "events",
+        "tasks",
+        "rows",
+        "nodes",
+    )
+    _GENERATION_STATUS_UNSET = object()
+
+    @classmethod
+    def _clip_generation_step_args(cls, tool_args: Any) -> Dict[str, Any]:
+        if not isinstance(tool_args, Mapping):
+            return {}
+        clipped: Dict[str, Any] = {}
+        for key, value in tool_args.items():
+            name = str(key)
+            if isinstance(value, str):
+                clipped[name] = value[: cls._GENERATION_STEP_ARG_MAX_CHARS]
+            elif value is None or isinstance(value, (int, float, bool)):
+                clipped[name] = value
+            else:
+                try:
+                    text = json.dumps(value, ensure_ascii=False, default=str)
+                except Exception:
+                    text = str(value)
+                clipped[name] = text[: cls._GENERATION_STEP_ARG_MAX_CHARS]
+        return clipped
+
+    @staticmethod
+    def _extract_tool_result_ok(
+        data: Mapping[str, Any], nested_data: Mapping[str, Any]
+    ) -> Optional[bool]:
+        for source in (data, nested_data):
+            if isinstance(source.get("ok"), bool):
+                return source["ok"]
+        tool_result = data.get("tool_result", nested_data.get("tool_result"))
+        if isinstance(tool_result, Mapping):
+            if isinstance(tool_result.get("success"), bool):
+                return tool_result["success"]
+            if isinstance(tool_result.get("ok"), bool):
+                return tool_result["ok"]
+            if tool_result.get("is_error") is True:
+                return False
+            if tool_result.get("error"):
+                return False
+        status_text = str(data.get("status") or nested_data.get("status") or "").lower()
+        if status_text in {"error", "failed", "cancelled"}:
+            return False
+        return None
+
+    @classmethod
+    def _extract_tool_result_count(
+        cls, data: Mapping[str, Any], nested_data: Mapping[str, Any]
+    ) -> Optional[int]:
+        for source in (data, nested_data):
+            explicit = source.get("count")
+            if isinstance(explicit, int) and not isinstance(explicit, bool) and explicit >= 0:
+                return explicit
+        tool_result = data.get("tool_result", nested_data.get("tool_result"))
+        candidate: Any = (
+            tool_result.get("output")
+            if isinstance(tool_result, Mapping) and "output" in tool_result
+            else tool_result
+        )
+        if isinstance(candidate, str):
+            stripped = candidate.lstrip()
+            if stripped and stripped[0] in "{[":
+                try:
+                    candidate = json.loads(stripped)
+                except (ValueError, TypeError):
+                    return None
+            else:
+                return None
+        if isinstance(candidate, list):
+            return len(candidate)
+        if isinstance(candidate, Mapping):
+            for key in cls._GENERATION_COUNT_INT_KEYS:
+                value = candidate.get(key)
+                if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+                    return value
+            for key in cls._GENERATION_COUNT_LIST_KEYS:
+                value = candidate.get(key)
+                if isinstance(value, list):
+                    return len(value)
+        return None
+
     def _set_conversation_generation_status(
         self,
         session_id: Optional[str],
@@ -1720,6 +1307,8 @@ class ConversationMixin:
         active_tool: Optional[str] = None,
         agent_run_id: Optional[str] = None,
         client_message_id: Optional[str] = None,
+        steps: Any = _GENERATION_STATUS_UNSET,
+        phase: Any = _GENERATION_STATUS_UNSET,
     ) -> Dict[str, Any]:
         key = self._generation_status_key(session_id)
         store = self._ensure_generation_status_store()
@@ -1730,12 +1319,27 @@ class ConversationMixin:
         identity_rotated = status == "queued" or bool(
             next_run_id and previous_run_id and next_run_id != previous_run_id
         )
+        if not running:
+            next_steps: list[Dict[str, Any]] = []
+            next_phase: Optional[str] = None
+        else:
+            if steps is self._GENERATION_STATUS_UNSET:
+                base_steps = [] if identity_rotated else list(previous.get("steps") or [])
+            else:
+                base_steps = list(steps or [])
+            next_steps = base_steps[-self._GENERATION_STEPS_MAX :]
+            if phase is self._GENERATION_STATUS_UNSET:
+                next_phase = None if identity_rotated else previous.get("phase")
+            else:
+                next_phase = phase
         payload = {
             "session_id": session_id,
             "running": running,
             "status": status,
             "message": message,
             "active_tool": active_tool,
+            "phase": next_phase,
+            "steps": next_steps,
             "agent_run_id": (
                 agent_run_id
                 if agent_run_id is not None or identity_rotated
@@ -1764,27 +1368,39 @@ class ConversationMixin:
         tasks = self._conversation_generation_tasks.get(key, set())
         running = any(not task.done() for task in tasks if hasattr(task, "done"))
         if status:
-            return dict(status)
-        return {
-            "session_id": session_id,
-            "running": running,
-            "status": "running" if running else "idle",
-            "message": "応答を生成しています" if running else None,
-            "active_tool": None,
-            "agent_run_id": None,
-            "client_message_id": None,
-            "started_at": None,
-            "updated_at": None,
-        }
+            result = dict(status)
+            result["steps"] = list(status.get("steps") or [])
+            result.setdefault("phase", None)
+        else:
+            result = {
+                "session_id": session_id,
+                "running": running,
+                "status": "running" if running else "idle",
+                "message": "応答を生成しています" if running else None,
+                "active_tool": None,
+                "phase": None,
+                "steps": [],
+                "agent_run_id": None,
+                "client_message_id": None,
+                "started_at": None,
+                "updated_at": None,
+            }
+        # This is a snapshot of the replay stream at its own cursor, not of
+        # the separately maintained lifecycle status (which may be ahead).
+        replay = getattr(self, "_session_replay_store", None)
+        snapshot = replay.snapshot(str(session_id)) if replay and session_id else None
+        if snapshot is not None:
+            result["stream_snapshot"] = snapshot
+        return result
 
     def _update_generation_status_from_stream_event(
         self, event_type: str, data: Dict[str, Any]
-    ) -> None:
+    ) -> Optional[Dict[str, Any]]:
         nested = data.get("data")
         nested_data = nested if isinstance(nested, dict) else {}
         session_id = data.get("session_id", nested_data.get("session_id"))
         if not session_id:
-            return
+            return None
 
         message = self._extract_generation_status_message(data)
         tool = data.get("tool", nested_data.get("tool"))
@@ -1810,7 +1426,7 @@ class ConversationMixin:
             and agent_run_id != current_run_id
             and event_type != "stream_start"
         ):
-            return
+            return None
 
         if event_type == "stream_start":
             self._set_conversation_generation_status(
@@ -1822,7 +1438,45 @@ class ConversationMixin:
                 agent_run_id=agent_run_id,
                 client_message_id=client_message_id,
             )
+        elif event_type == "generation_phase":
+            raw_phase = str(data.get("phase") or nested_data.get("phase") or "").strip()
+            if raw_phase in self._GENERATION_PHASES:
+                self._set_conversation_generation_status(
+                    session_id,
+                    running=True,
+                    status=str(current_status.get("status") or "running"),
+                    message=message or current_status.get("message") or "応答を生成しています",
+                    active_tool=current_status.get("active_tool"),
+                    agent_run_id=agent_run_id,
+                    phase=raw_phase,
+                )
         elif event_type == "tool_start":
+            op_id = str(
+                data.get("operation_id")
+                or nested_data.get("operation_id")
+                or data.get("tool_call_id")
+                or nested_data.get("tool_call_id")
+                or ""
+            ).strip()
+            raw_started_at = data.get("started_at", nested_data.get("started_at"))
+            started_at = (
+                raw_started_at
+                if isinstance(raw_started_at, str) and raw_started_at
+                else self._now_iso()
+            )
+            raw_args = data.get("tool_args", nested_data.get("tool_args"))
+            step = {
+                "id": op_id,
+                "tool": active_tool or "",
+                "args": self._clip_generation_step_args(raw_args),
+                "started_at": started_at,
+                "ended_at": None,
+                "ok": None,
+                "count": None,
+            }
+            steps = list(current_status.get("steps") or [])
+            steps.append(step)
+            steps = steps[-self._GENERATION_STEPS_MAX :]
             tool_message = message or (
                 f"{active_tool} を実行しています"
                 if active_tool
@@ -1835,8 +1489,68 @@ class ConversationMixin:
                 message=tool_message,
                 active_tool=active_tool,
                 agent_run_id=agent_run_id,
+                steps=steps,
             )
+            return {
+                "started_at": started_at,
+                "ended_at": None,
+                "ok": None,
+                "count": None,
+            }
         elif event_type == "tool_end":
+            op_id = str(
+                data.get("operation_id")
+                or nested_data.get("operation_id")
+                or data.get("tool_call_id")
+                or nested_data.get("tool_call_id")
+                or ""
+            ).strip()
+            raw_ended_at = data.get("ended_at", nested_data.get("ended_at"))
+            ended_at = (
+                raw_ended_at
+                if isinstance(raw_ended_at, str) and raw_ended_at
+                else self._now_iso()
+            )
+            ok = self._extract_tool_result_ok(data, nested_data)
+            count = self._extract_tool_result_count(data, nested_data)
+            steps = [dict(s) for s in (current_status.get("steps") or [])]
+            matched_idx: Optional[int] = None
+            if op_id:
+                for idx in range(len(steps) - 1, -1, -1):
+                    if str(steps[idx].get("id") or "") == op_id and steps[idx].get("ended_at") is None:
+                        matched_idx = idx
+                        break
+            if matched_idx is None and active_tool:
+                for idx in range(len(steps) - 1, -1, -1):
+                    if str(steps[idx].get("tool") or "") == active_tool and steps[idx].get("ended_at") is None:
+                        matched_idx = idx
+                        break
+            if matched_idx is not None:
+                step = steps[matched_idx]
+                started_at = step.get("started_at") or ended_at
+                step["ended_at"] = ended_at
+                step["ok"] = ok
+                step["count"] = count
+            else:
+                raw_started_at = data.get("started_at", nested_data.get("started_at"))
+                started_at = (
+                    raw_started_at
+                    if isinstance(raw_started_at, str) and raw_started_at
+                    else ended_at
+                )
+                raw_args = data.get("tool_args", nested_data.get("tool_args"))
+                steps.append(
+                    {
+                        "id": op_id,
+                        "tool": active_tool or "",
+                        "args": self._clip_generation_step_args(raw_args),
+                        "started_at": started_at,
+                        "ended_at": ended_at,
+                        "ok": ok,
+                        "count": count,
+                    }
+                )
+                steps = steps[-self._GENERATION_STEPS_MAX :]
             self._set_conversation_generation_status(
                 session_id,
                 running=True,
@@ -1845,7 +1559,14 @@ class ConversationMixin:
                 active_tool=None,
                 agent_run_id=agent_run_id,
                 client_message_id=client_message_id,
+                steps=steps,
             )
+            return {
+                "started_at": started_at,
+                "ended_at": ended_at,
+                "ok": ok,
+                "count": count,
+            }
         elif (
             event_type == "steering_update"
             and str(data.get("status") or "") == "rejected"
@@ -1890,18 +1611,17 @@ class ConversationMixin:
             cancellation_status = str(data.get("status") or "cancelled")
             cancellation_pending = cancellation_status == "cancellation_pending"
             cancellation_failed = cancellation_status == "cancellation_failed"
+            save_failed = (
+                cancellation_failed
+                and data.get("worker_drained") is True
+                and data.get("persistence_failed") is True
+            )
+            if not (cancellation_pending or cancellation_failed):
+                cancellation_status = "cancelled"
             self._set_conversation_generation_status(
                 session_id,
-                running=cancellation_pending or cancellation_failed,
-                status=(
-                    "cancellation_pending"
-                    if cancellation_pending
-                    else (
-                        "cancellation_failed"
-                        if cancellation_failed
-                        else "cancelled"
-                    )
-                ),
+                running=cancellation_pending or (cancellation_failed and not save_failed),
+                status="failed" if save_failed else cancellation_status,
                 message=message or "応答生成を停止しました",
                 active_tool=None,
                 agent_run_id=agent_run_id,
@@ -1914,6 +1634,50 @@ class ConversationMixin:
                 message="応答を保存しました",
                 active_tool=None,
                 agent_run_id=agent_run_id,
+            )
+
+    async def _announce_generation_run_terminal(
+        self,
+        session_id: Optional[str],
+        agent_run_id: Optional[str],
+        client_message_id: Optional[str] = None,
+    ) -> None:
+        """Broadcast ``ai_state`` for a run this process just terminalized.
+
+        Only the terminal status persisted by this process is announced, so a
+        callback that returns while its run still waits (approval, hand-off)
+        stays running for clients.  Runs whose terminal ``ai_state`` already
+        left through ``broadcast_stream_event`` are not announced twice.
+        """
+
+        run_id = str(agent_run_id or "").strip()
+        if not session_id or not run_id:
+            return
+        try:
+            from ...services.agent_run_service import recent_terminal_run_status
+
+            state = {
+                "succeeded": "completed",
+                "failed": "failed",
+                "cancelled": "cancelled",
+            }.get(recent_terminal_run_status(run_id) or "")
+            if state is None:
+                return
+            if run_id in self.__dict__.get("_terminal_ai_state_run_ids", {}):
+                return
+            payload: Dict[str, Any] = {
+                "session_id": session_id,
+                "agent_run_id": run_id,
+                "state": state,
+            }
+            if client_message_id:
+                payload["client_message_id"] = str(client_message_id)
+            await self.broadcast_stream_event("ai_state", payload)
+        except Exception:
+            logger.warning(
+                "Failed to announce terminal ai_state for run %s",
+                run_id,
+                exc_info=True,
             )
 
     def _register_conversation_generation_task(
@@ -1931,6 +1695,12 @@ class ConversationMixin:
                 if not current_tasks:
                     self._conversation_generation_tasks.pop(key, None)
                     no_current_tasks = True
+            # A cancelled Future may finish long before its worker. Once fenced,
+            # only the stop path can publish this run's outcome.
+            if self._is_fenced_generation_run(
+                session_id, getattr(done_task, "_agent_run_id", None)
+            ):
+                no_current_tasks = False
             try:
                 done_task.result()
             except (asyncio.CancelledError, FutureCancelledError):
@@ -1967,6 +1737,78 @@ class ConversationMixin:
 
         if hasattr(task, "add_done_callback"):
             task.add_done_callback(_discard)
+
+    def _record_pending_generation_stop(
+        self, session_id, client_message_id=None, agent_run_id=None
+    ):
+        with self.__dict__.setdefault("_pending_stop_lock", threading.RLock()):
+            key = self._conversation_control_key(session_id)
+            pending = self.__dict__.setdefault("_pending_generation_stops", {})
+            now = time.monotonic()
+            for expired_key, stop in list(pending.items()):
+                elapsed = now - stop["requested_at"]
+                if elapsed >= 120.0:
+                    pending.pop(expired_key, None)
+                    logger.info(
+                        "Pending generation stop expired: session=%s client_message_id=%s elapsed=%.3f",
+                        expired_key, stop["client_message_id"], elapsed,
+                    )
+            pending[key] = {
+                "requested_at": now,
+                "client_message_id": str(client_message_id or "").strip(),
+                "agent_run_id": str(agent_run_id or "").strip(),
+            }
+            logger.info(
+                "Pending generation stop recorded: session=%s client_message_id=%s elapsed=%.3f",
+                key, client_message_id, 0.0,
+            )
+
+    def _consume_pending_generation_stop(
+        self, session_id, client_message_id=None, agent_run_id=None, accepted_at=None
+    ):
+        with self.__dict__.setdefault("_pending_stop_lock", threading.RLock()):
+            key = self._conversation_control_key(session_id)
+            pending = getattr(self, "_pending_generation_stops", {})
+            retries = self.__dict__.setdefault("_pending_stop_retries", {})
+            candidates = retries.get(key, [])
+            stop = next((item for item in candidates if (
+                (not item["client_message_id"] or item["client_message_id"] == str(client_message_id or "").strip())
+                and (not item["agent_run_id"] or item["agent_run_id"] == str(agent_run_id or "").strip())
+            )), None)
+            from_retry = stop is not None
+            if stop is None:
+                stop = pending.get(key)
+            if not stop:
+                return False
+            def remove_stop():
+                if from_retry:
+                    candidates.remove(stop)
+                    if not candidates:
+                        retries.pop(key, None)
+                else:
+                    pending.pop(key, None)
+            elapsed = time.monotonic() - stop["requested_at"]
+            if not from_retry and elapsed >= 120.0:
+                remove_stop()
+                logger.info(
+                    "Pending generation stop expired: session=%s client_message_id=%s elapsed=%.3f",
+                    key, stop["client_message_id"], elapsed,
+                )
+                return False
+            if stop["client_message_id"] and stop["client_message_id"] != str(client_message_id or "").strip():
+                return False
+            if stop["agent_run_id"] and stop["agent_run_id"] != str(agent_run_id or "").strip():
+                return False
+            if not stop["client_message_id"] and not stop["agent_run_id"] and (
+                accepted_at is None or accepted_at >= stop["requested_at"]
+            ):
+                return False
+            remove_stop()
+            logger.info(
+                "Pending generation stop applied: session=%s client_message_id=%s elapsed=%.3f",
+                key, client_message_id, elapsed,
+            )
+            return True
 
     def _schedule_user_input_callback(
         self,
@@ -2125,10 +1967,15 @@ class ConversationMixin:
                     # (for example, a prior Project-enabled turn) override an
                     # intentional OFF dispatch.
                     include_project_context=bool(include_project_context),
+                    memory_capture_target=current_turn.memory_capture_target,
                     session_id=current_turn.session_id or session_id,
                     task_id=task_id or current_turn.task_id,
                     message_id=current_turn.message_id,
                     client_message_id=current_turn.client_message_id,
+                    human_turn=current_turn.human_turn,
+                    job_id=current_turn.job_id,
+                    step_id=current_turn.step_id,
+                    attempt_id=current_turn.attempt_id,
                     tool_call_id=current_turn.tool_call_id,
                     docs_reference_ids=current_turn.docs_reference_ids,
                     explicit_references=(
@@ -2153,7 +2000,7 @@ class ConversationMixin:
                     # branch and could lose their Guide-only suppression
                     # before TerminalMode binds its own context.
                     suppress_automatic_context=bool(suppress_automatic_context),
-                    strict_project_scope=bool(strict_project_scope),
+                    strict_project_scope=bool(strict_project_scope or current_turn.strict_project_scope),
                     context_project_hint_id=(
                         context_project_hint_id
                         or current_turn.context_project_hint_id
@@ -2165,28 +2012,29 @@ class ConversationMixin:
             # control message are scheduled in the same event-loop turn.
             try:
                 await asyncio.sleep(0)
+                if self._consume_pending_generation_stop(session_id, client_message_id, agent_run_id, response_started_at_monotonic):
+                    if dispatch_lifecycle is not None:
+                        dispatch_lifecycle["explicit_stop"] = True
+                        dispatch_lifecycle["pending_stop_applied"] = True
+                    event_data = {"session_id": session_id, "agent_run_id": agent_run_id, "client_message_id": client_message_id, "status": "cancelled", "message": "応答生成を停止しました", "cancelled": 1}
+                    await self.broadcast_stream_event("stream_end", {**event_data, "content": ""})
+                    await self.broadcast_stream_event("stream_cancelled", event_data)
+                    if agent_run_id:
+                        await self.broadcast_stream_event("ai_state", {"session_id": session_id, "agent_run_id": agent_run_id, "state": "cancelled"})
+                    return
                 token = set_current_generation_cancellation(cancellation_handle)
                 try:
-                    # WebSocket turns reach ``_handle_user_message`` directly
-                    # (without the durable-dispatch worker above).  Bind the
-                    # capability for the actual generation callback as well,
-                    # after the server has materialized the run id.  The
-                    # context manager is task-local and resets before the
-                    # callback task is released.
-                    async with self._bound_dispatch_native_employee_execution_context(
-                        {
-                            "agent_run_id": agent_run_id,
-                            "session_id": session_id,
-                        }
-                    ):
-                        return await create_user_input_coro()
+                    return await create_user_input_coro()
                 finally:
                     reset_current_generation_cancellation(token)
-                    if cancellation_handle is not None:
-                        if not cancellation_handle.worker_started.is_set():
-                            cancellation_handle.worker_completed.set()
-                        release_generation_cancellation(cancellation_handle)
             finally:
+                # The initial scheduling yield can itself be cancelled.  This
+                # finally acknowledges the actual coroutine exit even then;
+                # a cancelled cross-thread Future alone cannot prove that.
+                if cancellation_handle is not None:
+                    if not cancellation_handle.worker_started.is_set():
+                        cancellation_handle.worker_completed.set()
+                    release_generation_cancellation(cancellation_handle)
                 if callback_turn_context_token is not None:
                     reset_turn_context(callback_turn_context_token)
                 reset_permission_session_key(permission_scope_token)
@@ -2346,7 +2194,7 @@ class ConversationMixin:
                         )
                         if completed:
                             result = await callback_task
-                            await settle("terminal")
+                            await settle("cancelled" if dispatch_lifecycle.get("explicit_stop") else "terminal")
                             return result
                         if callable(heartbeat) and not await heartbeat():
                             callback_task.cancel()
@@ -2364,7 +2212,7 @@ class ConversationMixin:
                     raise
                 except BaseException:
                     if callback_task.done() and not callback_task.cancelled():
-                        await settle("terminal")
+                        await settle("cancelled" if dispatch_lifecycle.get("explicit_stop") else "terminal")
                     else:
                         if not callback_task.done():
                             callback_task.cancel()
@@ -2380,73 +2228,175 @@ class ConversationMixin:
                         cancellation_handle.worker_completed.set()
                         release_generation_cancellation(cancellation_handle)
                         callback_task.get_coro().close()
-                    if not settlement_attempt_made():
-                        if dispatch_lifecycle.get("explicit_stop"):
-                            await settle("cancelled")
-                        else:
-                            await settle("failure")
+                    try:
+                        if not settlement_attempt_made():
+                            if dispatch_lifecycle.get("explicit_stop"):
+                                await settle("cancelled")
+                            else:
+                                await settle("failure")
+                    finally:
+                        if (dispatch_lifecycle.get("pending_stop_applied")
+                                and not settlement_attempt_made()):
+                            # Keep a failed durable cancellation from being
+                            # redelivered as a new generation. Preserve any
+                            # newer stop for this session separately.
+                            with self.__dict__.setdefault("_pending_stop_lock", threading.RLock()):
+                                key = self._conversation_control_key(session_id)
+                                retry = {
+                                    "requested_at": time.monotonic(),
+                                    "client_message_id": str(client_message_id or "").strip(),
+                                    "agent_run_id": str(agent_run_id or "").strip(),
+                                }
+                                self.__dict__.setdefault("_pending_stop_retries", {}).setdefault(key, []).append(retry)
+                                logger.info(
+                                    "Pending generation stop restored: session=%s client_message_id=%s elapsed=%.3f",
+                                    key, client_message_id, 0.0,
+                                )
 
-            callback_coro = tracked_callback()
+            generation_callback = tracked_callback
         else:
-            callback_coro = cancellation_scoped_callback()
-        if self.main_event_loop:
-            future = asyncio.run_coroutine_threadsafe(
-                callback_coro,
-                self.main_event_loop,
-            )
-            setattr(future, "_generation_callback_coro", callback_coro)
-            setattr(future, "_dispatch_delivery_lifecycle", dispatch_lifecycle)
-            setattr(future, "_agent_run_id", agent_run_id)
-            self._register_conversation_generation_task(session_id, future)
-        else:
-            task = asyncio.create_task(callback_coro)
-            setattr(task, "_generation_callback_coro", callback_coro)
-            if dispatch_lifecycle:
-                setattr(task, "_dispatch_delivery_lifecycle", dispatch_lifecycle)
-            setattr(task, "_agent_run_id", agent_run_id)
-            self._register_conversation_generation_task(session_id, task)
+            generation_callback = cancellation_scoped_callback
+
+        async def terminal_announcing_callback():
+            # Every finished generation announces its durable outcome as an
+            # ai_state terminal, including paths that never stream tokens.
+            # Clients must not depend on status polling to leave "generating".
+            try:
+                return await generation_callback()
+            finally:
+                await self._announce_generation_run_terminal(
+                    session_id, agent_run_id, client_message_id
+                )
+
+        with self.__dict__.setdefault("_pending_stop_lock", threading.RLock()):
+            if self.main_event_loop:
+                # ``asyncio.run_coroutine_threadsafe`` does not propagate the
+                # caller's ContextVars to the target event loop. Capture the
+                # authenticated turn context here and run the callback inside a
+                # child task bound to that snapshot.
+                captured_context = contextvars.copy_context()
+
+                async def context_preserving_callback():
+                    task = asyncio.get_running_loop().create_task(
+                        terminal_announcing_callback(),
+                        context=captured_context,
+                    )
+                    try:
+                        return await task
+                    except asyncio.CancelledError:
+                        task.cancel()
+                        try:
+                            await task
+                        except asyncio.CancelledError:
+                            pass
+                        raise
+
+                callback_coro = context_preserving_callback()
+                future = asyncio.run_coroutine_threadsafe(
+                    callback_coro,
+                    self.main_event_loop,
+                )
+                setattr(future, "_generation_callback_coro", callback_coro)
+                setattr(future, "_dispatch_delivery_lifecycle", dispatch_lifecycle)
+                setattr(future, "_agent_run_id", agent_run_id)
+                setattr(future, "_client_message_id", client_message_id)
+                self._register_conversation_generation_task(session_id, future)
+            else:
+                callback_coro = terminal_announcing_callback()
+                task = asyncio.create_task(callback_coro)
+                setattr(task, "_generation_callback_coro", callback_coro)
+                if dispatch_lifecycle:
+                    setattr(task, "_dispatch_delivery_lifecycle", dispatch_lifecycle)
+                setattr(task, "_agent_run_id", agent_run_id)
+                setattr(task, "_client_message_id", client_message_id)
+                self._register_conversation_generation_task(session_id, task)
 
     async def _handle_stop_generation(self, data: dict) -> Dict[str, Any]:
         session_id = data.get("session_id") if isinstance(data, dict) else None
         requested_run_id = str(
             data.get("agent_run_id") or ""
         ).strip() if isinstance(data, dict) else ""
+        requested_client_id = str(data.get("client_message_id") or "").strip() if isinstance(data, dict) else ""
         key = self._conversation_control_key(session_id)
-        all_tasks = list(self._conversation_generation_tasks.get(key, set()))
-        tasks = [
-            task
-            for task in all_tasks
-            if not requested_run_id
-            or str(getattr(task, "_agent_run_id", "") or "").strip()
-            == requested_run_id
-        ]
+        with self.__dict__.setdefault("_pending_stop_lock", threading.RLock()):
+            all_tasks = list(self._conversation_generation_tasks.get(key, set()))
+            tasks = [
+                task
+                for task in all_tasks
+                if (not requested_run_id or str(getattr(task, "_agent_run_id", "") or "").strip() == requested_run_id)
+                and (not requested_client_id or str(getattr(task, "_client_message_id", "") or "").strip() == requested_client_id)
+                and not task.done()
+            ]
+            initial_status = self._ensure_generation_status_store().get(key)
+            current_status = initial_status or {}
+            status_run_id = str(current_status.get("agent_run_id") or "").strip()
+            if (requested_run_id and status_run_id != requested_run_id) or (
+                requested_client_id
+                and str(current_status.get("client_message_id") or "").strip() != requested_client_id
+            ):
+                status_run_id = ""
+            stopping = self.__dict__.setdefault("_conversation_stops_in_flight", set())
+            owner = (key, status_run_id)
+            single_run = status_run_id and all(
+                getattr(task, "_agent_run_id", None) == status_run_id for task in tasks
+            )
+            previous_stop = self._is_fenced_generation_run(session_id, status_run_id) and (
+                current_status.get("status") in {
+                    "cancellation_pending", "cancellation_failed", "cancelled", "failed"
+                }
+            )
+            if single_run and (owner in stopping or previous_stop):
+                # A repeat after the callback released its handle cannot prove
+                # drain or take ownership of the original stop's persistence.
+                result = {
+                    "session_id": session_id,
+                    "cancelled": 0,
+                    "agent_run_id": status_run_id,
+                    "agent_run_ids": [status_run_id],
+                    "status": current_status["status"] if previous_stop else "cancellation_pending",
+                }
+                if result["status"] != "cancelled":
+                    result.update(persistence_failed=True, persistence_failed_run_ids=[status_run_id])
+                return result
+            if not tasks:
+                self._record_pending_generation_stop(session_id, requested_client_id, requested_run_id)
+            if single_run:
+                stopping.add(owner)
+        try:
+            return await self._stop_selected_generation(
+                session_id, requested_run_id, status_run_id, tasks, initial_status
+            )
+        finally:
+            if single_run:
+                with self._pending_stop_lock:
+                    stopping.discard(owner)
+
+    async def _stop_selected_generation(
+        self, session_id, requested_run_id, status_run_id, tasks, initial_status
+    ) -> Dict[str, Any]:
+        key = self._conversation_control_key(session_id)
         cancelled = 0
         lifecycle_managed_run_ids: set[str] = set()
         run_ids: list[str] = []
         cancelled_awaitables = []
         cancellation_handles: dict[str, Any] = {}
         lifecycle_settlements: list[tuple[str, Dict[str, Any]]] = []
-        current_status = self.get_conversation_generation_status(session_id)
-        status_run_id = str(current_status.get("agent_run_id") or "").strip()
-        if status_run_id and (
-            not requested_run_id or status_run_id == requested_run_id
-        ):
+        if not tasks and not status_run_id:
+            return {"session_id": session_id, "cancelled": 0, "agent_run_id": requested_run_id or None, "agent_run_ids": [], "status": "pending"}
+        if status_run_id:
             run_ids.append(status_run_id)
             await self._fence_generation_run_async(session_id, status_run_id)
             handle = request_generation_cancellation(status_run_id)
             if handle is not None:
                 cancellation_handles[status_run_id] = handle
         human_interaction_manager = getattr(self, "_human_interaction_manager", None)
-        if human_interaction_manager is not None:
-            for run_id in {rid for rid in run_ids if rid}:
-                human_interaction_manager.terminalize_run(run_id)
-            if status_run_id:
-                human_interaction_manager.terminalize_run(status_run_id)
+        if human_interaction_manager is not None and status_run_id:
+            human_interaction_manager.terminalize_run(status_run_id)
         for task in tasks:
             if hasattr(task, "done") and task.done():
                 continue
             task_run_id = str(getattr(task, "_agent_run_id", "") or "").strip()
-            if task_run_id:
+            if task_run_id and task_run_id not in run_ids:
                 run_ids.append(task_run_id)
                 await self._fence_generation_run_async(session_id, task_run_id)
             lifecycle = getattr(task, "_dispatch_delivery_lifecycle", None)
@@ -2458,7 +2408,7 @@ class ConversationMixin:
                 if lifecycle_run_id:
                     lifecycle_managed_run_ids.add(lifecycle_run_id)
                     lifecycle_settlements.append((lifecycle_run_id, lifecycle))
-            if task_run_id:
+            if task_run_id and task_run_id not in cancellation_handles:
                 handle = request_generation_cancellation(task_run_id)
                 if handle is not None:
                     cancellation_handles[task_run_id] = handle
@@ -2469,19 +2419,6 @@ class ConversationMixin:
                     cancelled_awaitables.append(task)
                 elif isinstance(task, ConcurrentFuture):
                     cancelled_awaitables.append(asyncio.wrap_future(task))
-
-        # Resolve a requested run from both the status record and task
-        # metadata.  The status can already point at a newer run while an
-        # older task is still draining, so checking only status before the
-        # task scan incorrectly returned not_found for the older run.
-        if requested_run_id and requested_run_id not in run_ids:
-            return {
-                "session_id": session_id,
-                "cancelled": 0,
-                "agent_run_id": requested_run_id,
-                "agent_run_ids": [],
-                "status": "not_found",
-            }
 
         if cancelled_awaitables:
             cancel_wait_timeout = float(
@@ -2813,132 +2750,118 @@ class ConversationMixin:
         persistence_failed_run_ids = sorted(set(persistence_failed_run_ids))
         drain_timed_out_run_ids = sorted(set(drain_timed_out_run_ids))
 
-        async def finalize_after_late_drain(run_id: str, handle: Any) -> None:
-            late_drain_timeout = float(
-                getattr(
-                    self,
-                    "_conversation_cancel_late_drain_timeout_seconds",
-                    300.0,
+        def track_late_finalize(coro) -> None:
+            late_tasks = self.__dict__.setdefault("_conversation_late_finalize_tasks", set())
+            task = asyncio.create_task(coro)
+            setattr(task, "_conversation_session_id", str(session_id or "").strip())
+            late_tasks.add(task)
+            task.add_done_callback(late_tasks.discard)
+
+        async def finalize_after_late_drain(run_id: str, handle: Any, expected: dict) -> None:
+            loop = asyncio.get_running_loop()
+
+            def still_owned() -> bool:
+                # Each status write replaces the dict, even for a queued turn
+                # with no run id or a new delivery of the same run.
+                return (
+                    not getattr(self, "_conversation_dispatch_shutting_down", False)
+                    and self._ensure_generation_status_store().get(key) is expected
+                    and expected.get("agent_run_id") == run_id == handle.run_id
+                    and expected.get("status") in {"cancellation_pending", "cancellation_failed"}
+                    and not handle.superseded()
                 )
-            )
-            deadline = asyncio.get_running_loop().time() + max(
-                0.0, late_drain_timeout
-            )
+
+            async def persist_drained() -> None:
+                if not still_owned() or not handle.worker_completed.is_set():
+                    return
+                event = {"session_id": session_id, "agent_run_id": run_id, "cancelled": 0}
+                try:
+                    from ...services.agent_run_service import AgentRunService
+
+                    if run_id in lifecycle_settlement_failed_run_ids:
+                        raise RuntimeError("Cancelled dispatch settlement unconfirmed")
+                    service = getattr(self, "_conversation_agent_run_service_factory", AgentRunService)()
+                    if run_id not in lifecycle_managed_run_ids:
+                        cancelled_run = await service.cancel_run(run_id)
+                        if not still_owned() or not handle.worker_completed.is_set():
+                            return
+                        if (
+                            not cancelled_run or cancelled_run.get("id") != run_id
+                            or cancelled_run.get("status") != "cancelled"
+                        ):
+                            raise RuntimeError("Run cancellation unconfirmed")
+                    saved = await service.finalize_cancelled_chat_turn(run_id)
+                    if (
+                        not saved or not saved.get("id")
+                        or saved.get("session_id") != session_id
+                        or saved.get("metadata", {}).get("agent_run_id") != run_id
+                        or saved.get("metadata", {}).get("generation_status") != "cancelled"
+                    ):
+                        raise RuntimeError("Cancelled chat turn persistence unconfirmed")
+                    event.update(
+                        status="cancelled", message="停止済み応答を保存しました",
+                        persistence_failed=False, message_id=saved["id"],
+                        content=saved.get("content", ""), metadata=saved["metadata"],
+                        messages=[saved],
+                    )
+                except Exception:
+                    logger.exception("Failed to finalize late-drained generation: %s", run_id)
+                    event.update(
+                        status="cancellation_failed", state="failed", worker_drained=True,
+                        message="停止しましたが、途中の応答を保存できませんでした",
+                        persistence_failed=True, persistence_failed_run_ids=[run_id],
+                    )
+                if still_owned() and handle.worker_completed.is_set():
+                    await self.broadcast_stream_event("stream_cancelled", event)
+
+            timeout = float(getattr(self, "_conversation_cancel_late_drain_timeout_seconds", 300.0))
+            deadline = loop.time() + max(0.0, timeout)
             while not handle.worker_completed.is_set():
-                remaining = deadline - asyncio.get_running_loop().time()
+                remaining = deadline - loop.time()
                 if remaining <= 0:
                     break
                 await asyncio.sleep(min(0.05, remaining))
-            drained = handle.worker_completed.is_set()
-            if not drained:
-                logger.error(
-                    "Cancelled generation worker never drained: %s",
-                    run_id,
-                )
-                # The worker is no longer allowed to affect a later turn.  A
-                # cancellation_failed event is terminal only because every
-                # subsequent event carrying this run id is fenced below.
-                self._fence_generation_run(session_id, run_id)
-                await self.broadcast_stream_event(
-                    "stream_cancelled",
-                    {
-                        "session_id": session_id,
-                        "agent_run_id": run_id,
-                        "status": "cancellation_failed",
-                        "message": "応答生成を完全に停止できませんでした",
-                        "cancelled": 0,
-                        "persistence_failed": True,
-                        "persistence_failed_run_ids": [run_id],
-                    },
-                )
+            if handle.worker_completed.is_set():
+                await persist_drained()
                 return
-            try:
-                from ...services.agent_run_service import AgentRunService
 
-                service_factory = getattr(
-                    self,
-                    "_conversation_agent_run_service_factory",
-                    AgentRunService,
-                )
-                service = service_factory()
-                if run_id not in lifecycle_managed_run_ids:
-                    await service.cancel_run(run_id)
-                message_payload = await service.finalize_cancelled_chat_turn(run_id)
-                retry_event = {
+            logger.error("Cancelled generation worker never drained: %s", run_id)
+            self._fence_generation_run(session_id, run_id)
+            if not still_owned():
+                return
+            await self.broadcast_stream_event(
+                "stream_cancelled",
+                {
                     "session_id": session_id,
                     "agent_run_id": run_id,
-                    "status": "cancelled",
-                    "message": "停止済み応答を保存しました",
+                    "status": "cancellation_failed",
+                    "message": "応答生成を完全に停止できませんでした",
                     "cancelled": 0,
-                    "persistence_failed": False,
-                }
-                if message_payload:
-                    retry_event.update(
-                        {
-                            "message_id": message_payload.get("id"),
-                            "content": message_payload.get("content", ""),
-                            "metadata": message_payload.get("metadata", {}),
-                            "messages": [message_payload],
-                        }
-                    )
-                await self.broadcast_stream_event(
-                    "stream_cancelled",
-                    retry_event,
-                )
-            except Exception:
-                logger.exception(
-                    "Failed to finalize late-drained generation: %s",
-                    run_id,
-                )
-                self._set_conversation_generation_status(
-                    session_id,
-                    running=True,
-                    status="cancellation_failed",
-                    message="停止しましたが、途中の応答を保存できませんでした",
-                    active_tool=None,
-                    agent_run_id=run_id,
-                )
-                try:
-                    await self.broadcast_stream_event(
-                        "stream_cancelled",
-                        {
-                            "session_id": session_id,
-                            "agent_run_id": run_id,
-                            "status": "cancellation_failed",
-                            "message": (
-                                "停止しましたが、途中の応答を保存できませんでした"
-                            ),
-                            "cancelled": 0,
-                            "persistence_failed": True,
-                            "persistence_failed_run_ids": [run_id],
-                        },
-                    )
-                except Exception:
-                    logger.exception(
-                        "Failed to broadcast late persistence failure: %s",
-                        run_id,
-                    )
-
-        if drain_timed_out_run_ids:
-            late_finalize_tasks = getattr(
-                self,
-                "_conversation_late_finalize_tasks",
-                None,
+                    "persistence_failed": True,
+                    "persistence_failed_run_ids": [run_id],
+                },
             )
-            if late_finalize_tasks is None:
-                late_finalize_tasks = set()
-                self._conversation_late_finalize_tasks = late_finalize_tasks
-            for run_id in drain_timed_out_run_ids:
-                handle = cancellation_handles.get(run_id)
-                if handle is None:
-                    continue
-                task = asyncio.create_task(finalize_after_late_drain(run_id, handle))
+            expected = self._ensure_generation_status_store().get(key, {})
+            if not still_owned() or expected.get("status") != "cancellation_failed":
+                return
+
+            # The worker can finish on another thread, including during the
+            # broadcast above. Keep no polling task alive past the deadline.
+            context = contextvars.copy_context()
+
+            def resume() -> None:
+                if still_owned():
+                    track_late_finalize(persist_drained())
+
+            def notify() -> None:
                 try:
-                    setattr(task, "_conversation_session_id", str(session_id or "").strip())
-                except Exception:
-                    pass
-                late_finalize_tasks.add(task)
-                task.add_done_callback(late_finalize_tasks.discard)
+                    loop.call_soon_threadsafe(resume, context=context)
+                except RuntimeError:
+                    if not loop.is_closed():
+                        raise
+
+            handle.worker_completed.notify_once(notify)
+
         agent_run_id = requested_run_id or (
             distinct_run_ids[-1] if distinct_run_ids else None
         )
@@ -2975,7 +2898,20 @@ class ConversationMixin:
             event_data["content"] = finalized_message.get("content", "")
             event_data["metadata"] = finalized_message.get("metadata", {})
             event_data["messages"] = finalized_messages
-        await self.broadcast_stream_event("stream_cancelled", event_data)
+        # A new queued turn may not have a run id yet. Do not attach the
+        # previous stop to it, even if the worker raced the first drain wait.
+        if not drain_timed_out_run_ids or (
+            self._ensure_generation_status_store().get(key) is initial_status
+            and (not initial_status or initial_status.get("agent_run_id") in (None, agent_run_id))
+            and not any(handle.superseded() for handle in cancellation_handles.values())
+        ):
+            await self.broadcast_stream_event("stream_cancelled", event_data)
+        if drain_timed_out_run_ids:
+            expected = self._ensure_generation_status_store().get(key, {})
+            for run_id in drain_timed_out_run_ids:
+                track_late_finalize(
+                    finalize_after_late_drain(run_id, cancellation_handles[run_id], expected)
+                )
         logger.info(
             "Stop generation requested: session=%s cancelled=%s", key, cancelled
         )
@@ -3003,7 +2939,7 @@ class ConversationMixin:
         sender_user_id: str,
         sender_display_name: str,
         agent_run_id: str,
-    ) -> tuple[Optional[str], bool, str, str]:
+    ) -> tuple[Optional[str], bool, str, str, Any]:
         from ...assistant.chat_turn_persistence import ChatTurnPersistence
 
         persistence = ChatTurnPersistence()
@@ -3047,6 +2983,7 @@ class ConversationMixin:
                     False,
                     str(existing_metadata.get("interrupt_receipt_status") or ""),
                     str(existing_metadata.get("agent_run_id") or ""),
+                    getattr(existing, "created_at", None),
                 )
 
         metadata = {
@@ -3083,11 +3020,12 @@ class ConversationMixin:
                 False,
                 str(existing_metadata.get("interrupt_receipt_status") or ""),
                 str(existing_metadata.get("agent_run_id") or ""),
+                getattr(existing, "created_at", None),
             )
         return (
-            (str(persisted.id), True, "pending", agent_run_id)
+            (str(persisted.id), True, "pending", agent_run_id, getattr(persisted, "created_at", None))
             if persisted is not None
-            else (None, False, "", "")
+            else (None, False, "", "", None)
         )
 
     async def _rollback_steering_user_message(
@@ -3435,7 +3373,10 @@ class ConversationMixin:
                         persisted_user_message_id,
                     )
 
+                from ...utils.datetime_utils import utc_isoformat
+
                 persisted_event = {
+                    "created_at": utc_isoformat(persist_result[4] if len(persist_result) > 4 else None),
                     "session_id": session_id,
                     "role": "user",
                     "message_id": persisted_user_message_id,

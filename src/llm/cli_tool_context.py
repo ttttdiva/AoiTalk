@@ -31,6 +31,10 @@ ENTRY_TOOL_NAMES: tuple[str, ...] = (
     LOAD_TOOL_PACK_TOOL_NAME,
     "media_assistant",
     "web_search",
+    "web_fetch",
+    "web_map",
+    "web_crawl",
+    "web_follow_links",
     "bm25_search",
     "search_files",
     "read_file",
@@ -60,6 +64,79 @@ PROJECT_BASE_TOOL_NAMES: tuple[str, ...] = (
     "summarize_project_requests",
 )
 
+CORE_TASK_PROJECT_TOOL_NAMES: tuple[str, ...] = (
+    "list_projects",
+    "list_project_information",
+    "patch_project_information_doc",
+    "attach_project_information_reference",
+    "upsert_project_qa_entry",
+    "archive_project_qa_entry",
+    "get_project_progress",
+    "get_project_issues",
+    "list_record_tables",
+    "render_project_diagram",
+    "list_tasks",
+    "search_task_candidates",
+    "get_task",
+    "create_task",
+    "update_task",
+    "delete_task",
+    "assign_task",
+    "schedule_task",
+    "list_calendar",
+    "list_project_tasks_changed_since",
+    "start_timer",
+    "stop_timer",
+    "log_time",
+    "get_time_report",
+)
+
+CORE_DOCS_TOOL_NAMES: tuple[str, ...] = (
+    "docs_search",
+    "docs_read",
+    "docs_query",
+    "docs_overview",
+    "docs_ensure_inbox",
+    "docs_create_nodes",
+    "docs_update_node",
+    "docs_mutate",
+    "docs_move_node",
+    "docs_archive_node",
+    "docs_delete_node",
+    # edition:personal begin personal
+    "docs_ingest_personal_document",
+    # edition:personal end personal
+    "docs_attach_workspace_file",
+    "inbox_search_items",
+    "inbox_update_item",
+)
+
+CORE_MEMORY_TOOL_NAMES: tuple[str, ...] = (
+    "memory_search",
+    "memory_get",
+    "memory_explain",
+    "memory_upsert",
+    "memory_update",
+    "memory_forget",
+    "memory_move_scope",
+    "memory_promote_to_project_information",
+    "search_past_chats",
+    "list_chat_sessions",
+    "read_chat_session",
+    "knowledge_search",
+    "knowledge_query",
+    "knowledge_read",
+    "knowledge_status",
+    "media_search",
+    "media_read",
+    "chat_search_sources",
+)
+
+CORE_JOB_TOOL_NAMES: tuple[str, ...] = (
+    "ask_user_question",
+    "agent_activity",
+)
+
 
 @dataclass(frozen=True)
 class CLIToolContextSelection:
@@ -75,7 +152,15 @@ def select_cli_context_tools(
     force_project_tools: bool = False,
     loaded_pack_ids: Iterable[str] = (),
 ) -> CLIToolContextSelection:
-    """Select the tools worth describing in the current CLI system prompt."""
+    """Select the tools worth describing in the current CLI system prompt.
+
+    ``registry`` has already passed through ``tool_exposure.filtered_registry_for_client``
+    (agent authority preflight, ``_agent_tool_ids``, consulting-chat boundary,
+    review/planning allowlists, and deferred tool packs).  Include the core chat
+    tool families present in that filtered registry so CLI routes can use Tasks,
+    Docs, Project Info, Memory, and Delegation under the same permission rules
+    as API routes, while keeping workspace-edit/shell and optional packs gated.
+    """
     all_tools = registry.get_all()
     tools_by_name = {tool.name: tool for tool in all_tools}
     selected_names: list[str] = []
@@ -99,6 +184,10 @@ def select_cli_context_tools(
         )
 
     add_names(ENTRY_TOOL_NAMES, "入口")
+    add_names(CORE_TASK_PROJECT_TOOL_NAMES, "案件/タスク")
+    add_names(CORE_DOCS_TOOL_NAMES, "Docs")
+    add_names(CORE_MEMORY_TOOL_NAMES, "記憶")
+    add_names(CORE_JOB_TOOL_NAMES, "仕事の状況")
 
     loaded_packs = {str(pack_id).strip() for pack_id in loaded_pack_ids if str(pack_id).strip()}
     if loaded_packs:

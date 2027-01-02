@@ -1,5 +1,5 @@
 import type { components } from "./api-types.gen";
-import { EmployeeApiError } from "./agent-employees-api";
+import { AgentApiError } from "./agents-api";
 import { withBasePath } from "./base-path";
 import type { PersonaWorkspaceScope } from "./persona-workspace-model";
 import type { PlatformContentPayload, ContentVariantRevision } from "./media-operations-content-api";
@@ -12,9 +12,9 @@ export type MediaAssetRegistration = components["schemas"]["MediaAssetRegisterRe
 const base = "/api/python-proxy/operations/media";
 const id = encodeURIComponent;
 async function request<T>(path: string, init?: RequestInit, metadata?: (headers: Headers) => void): Promise<T> {
-  const response = await fetch(withBasePath(`${base}${path}`), { credentials: "include", cache: "no-store", ...init }).catch(() => { throw new EmployeeApiError(0); });
+  const response = await fetch(withBasePath(`${base}${path}`), { credentials: "include", cache: "no-store", ...init }).catch(() => { throw new AgentApiError(0); });
   if (!response.ok) {
-    const error = new EmployeeApiError(response.status);
+    const error = new AgentApiError(response.status);
     if (response.status === 503) {
       const body: unknown = await response.json().catch(() => null);
       const detail = body && typeof body === "object" && "detail" in body ? body.detail : null;

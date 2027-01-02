@@ -1,5 +1,5 @@
 import type { components } from "./api-types.gen";
-import { employeeRequest } from "./agent-employees-api";
+import { agentRequest } from "./agents-api";
 import { accountInScope, type PersonaWorkspaceScope } from "./persona-workspace-model";
 import type { ContentVariantRevision } from "./media-operations-content-api";
 import type { PlatformAccount } from "./media-operations-setup-api";
@@ -22,7 +22,7 @@ export const browserPreparationApi = {
   async availability(platform: string, target?: BrowserPreparationTarget): Promise<BrowserPreparationAvailability> {
     if (target && (target.platform !== platform || !target.owner_user_id || !target.persona_id || !target.platform_account_id || !target.platform_account_revision_id || !target.device_id || target.device_id.length > 120 || !Number.isSafeInteger(target.tab_id) || target.tab_id < 1)) throw new Error("本人のaccount・PC・既存タブを明示選択してください。");
     const query = target ? `?${new URLSearchParams({ platform_account_id: target.platform_account_id, device_id: target.device_id, tab_id: String(target.tab_id) })}` : "";
-    const result = await employeeRequest<S["MediaAdapterStatusResponse"]>(`${base}/adapter-status${query}`);
+    const result = await agentRequest<S["MediaAdapterStatusResponse"]>(`${base}/adapter-status${query}`);
     const browser = result?.platforms?.[platform]?.browser_publication;
     const value = object(browser) ? browser.preparation : null;
     if (!object(value) || typeof value.available !== "boolean" || typeof value.source_available !== "boolean" || value.execution_mode !== "manual" || value.publication_confirmation_allowed !== false || value.required_terminal_stage !== "awaiting_final_confirmation" || value.prepare_operation_id !== "media_operations_prepare_browser_action" || value.get_operation_id !== "media_operations_get_browser_preparation" || value.inspect_operation_id !== "media_operations_inspect_browser_preparation" || !Array.isArray(value.blockers) || value.blockers.some(b => typeof b !== "string")) throw new Error("Bridge準備経路の契約と利用可否を照合できません。");
@@ -32,14 +32,14 @@ export const browserPreparationApi = {
     return value as BrowserPreparationAvailability;
   },
   async devices(): Promise<BridgeDevice[]> {
-    const value = await employeeRequest<S["BridgeReply"]>("/api/pc-bridge/devices");
+    const value = await agentRequest<S["BridgeReply"]>("/api/pc-bridge/devices");
     const devices = value?.result?.devices;
     if (!Array.isArray(devices) || devices.some(d => !object(d) || typeof d.id !== "string" || typeof d.name !== "string" || typeof d.online !== "boolean" || typeof d.edge_connected !== "boolean" || !Array.isArray(d.capabilities))) throw new Error("本人の接続済みPC一覧を照合できません。");
     return devices as BridgeDevice[];
   },
-  get: (actionId: string) => employeeRequest<S["MediaBrowserPreparationEnvelope"]>(`${base}/actions/${id(actionId)}/browser-preparation`),
-  prepare: (actionId: string, body: S["MediaBrowserPreparationRequest"]) => employeeRequest<BrowserPreparation>(`${base}/actions/${id(actionId)}/browser-preparation`, "POST", body),
-  inspect: (actionId: string, body: S["MediaBrowserPreparationInspectRequest"]) => employeeRequest<BrowserPreparation>(`${base}/actions/${id(actionId)}/browser-preparation/inspect`, "POST", body),
+  get: (actionId: string) => agentRequest<S["MediaBrowserPreparationEnvelope"]>(`${base}/actions/${id(actionId)}/browser-preparation`),
+  prepare: (actionId: string, body: S["MediaBrowserPreparationRequest"]) => agentRequest<BrowserPreparation>(`${base}/actions/${id(actionId)}/browser-preparation`, "POST", body),
+  inspect: (actionId: string, body: S["MediaBrowserPreparationInspectRequest"]) => agentRequest<BrowserPreparation>(`${base}/actions/${id(actionId)}/browser-preparation/inspect`, "POST", body),
 };
 
 export function browserPreparationReadinessMessage(blockers: readonly string[]): string {

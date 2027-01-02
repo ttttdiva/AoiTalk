@@ -1,0 +1,119 @@
+.bar, .controls {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.bar > h3, .bar > strong { flex: 1; margin: 0; overflow-wrap: anywhere; font-size: var(--text-heading); }
+.bar label.mode { display: flex; flex-flow: row wrap; align-items: center; gap: 8px; }
+.bar label.mode select, .player .controls select {
+  width: auto;
+  padding: 4px 8px;
+  max-width: 100%;
+  min-width: 0;
+  font-size: var(--text-body);
+}
+.version {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  border-bottom: 1px solid var(--border);
+  padding: 10px;
+}
+.version[data-current="true"] { background: var(--accent); color: var(--accent-foreground); }
+.version > div { flex: 1; min-width: min(10rem, 100%); }
+.version strong { font-weight: 600; }
+.version small { display: block; color: var(--muted-foreground); }
+.player { display: flex; min-height: 0; min-width: 0; flex-direction: column; gap: 8px; }
+.surface {
+  display: grid;
+  position: relative;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  height: clamp(13rem, 42vh, 26rem);
+  border-radius: var(--radius);
+  background: var(--muted);
+  overflow: hidden;
+}
+.canvas, .still { width: 100%; height: 100%; min-height: 0; min-width: 0; object-fit: contain; }
+.status {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 12px;
+  gap: 6px;
+  color: var(--muted-foreground);
+  font-size: var(--text-support);
+}
+.controls { justify-content: center; gap: 4px; font-size: var(--text-support); }
+.controls select { text-overflow: ellipsis; }
+.player .controls select { width: auto; max-width: 13rem; }
+.controls button[aria-pressed="true"] { background: var(--accent); color: var(--accent-foreground); }
+.adjust {
+  --panel: var(--background);
+  --line: var(--border);
+  --accent: var(--primary);
+  overflow-wrap: break-word;
+}
+.adjust .controls { margin-block: 12px; justify-content: flex-start; }
+.adjust label { display: block; }
+.adjust :is(input,select) { min-height: 1.75rem; }
+.adjust input[type="checkbox"] { min-height: .9rem; }
+.companion {
+  /* The top of the detail rail; chat.module.css keeps the rail's content below it. */
+  position: absolute;
+  inset: 0 0 auto auto;
+  z-index: 1;
+  width: var(--panel-width, 300px);
+  height: var(--avatar-height);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 4px 8px 6px;
+  background: var(--muted);
+  border: solid var(--border);
+  border-width: 0 0 1px 1px;
+}
+.companion .player { flex: 1; gap: 4px; }
+.companion > .still { flex: 1; }
+.companion .surface { background: transparent; flex: 1; height: auto; }
+.companion .controls { gap: 3px; }
+.companion .controls :is(button, select) { padding-inline: 6px; }
+.companion .bar { gap: 4px; }
+.companion .bar button { min-height: 30px; padding: 4px 8px; }
+.manage {
+  flex: 1;
+  min-width: 0;
+  color: var(--primary);
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+@container chat (max-width: 900px) {
+  .companion {
+    position: static;
+    height: auto;
+    border: 0;
+    background: none;
+    display: grid;
+    align-items: center;
+    align-self: center;
+    gap: 8px;
+    order: 0;
+    flex: 0 1 min(9.5rem, 24dvh);
+    grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+    grid-template-rows: minmax(0,1fr);
+    width: min(100%, 28rem);
+    padding: 4px 10px;
+    overflow: hidden;
+  }
+  .companion .player { flex-direction: row; height: 100%; }
+  .companion .surface { flex: 1 1 8rem; height: 100%; }
+  .companion .controls { flex: 0 0 4rem; }
+}

@@ -49,7 +49,7 @@ function useReducedMotion() {
 function scores(item: MemorySelectionItem) {
   return [item.weighted_score != null ? `選択重み ${item.weighted_score.toFixed(3)}` : null,
     item.semantic_score != null ? `EG2 類似度 ${item.semantic_score.toFixed(3)}` : null,
-    item.jev_relevance != null ? `Jev 関連度 ${item.jev_relevance.toFixed(2)}` : null].filter(Boolean).join(" · ");
+    item.jev_relevance != null ? `判定関連度 ${item.jev_relevance.toFixed(2)}` : null].filter(Boolean).join(" · ");
 }
 
 const TOOL_STATUS = { completed: "完了", partial: "一部取得", failed: "失敗", unavailable: "結果形式を確認できません" };
@@ -164,6 +164,9 @@ export function MemoryVisualization(props: Props) {
   const motionItemCount = family === "tool" ? toolItems.length : items.length;
   const detailKey = detail ? "memory_id" in detail ? detail.memory_id : detail.ref_key : null;
   const observedStage = stages.context_budget ? 2 : stages.relevance_decision ? 1 : 0;
+  const decisionEngine = stages.relevance_decision?.engine;
+  const decisionName = decisionEngine === "d1-2b" ? "Liquid AI d1-2B" : decisionEngine === "torchcast-decision-4b-v1.3" ? "Torchcast Decision 4B" : "Jev";
+  const decisionCompleted = stages.relevance_decision?.status === "completed" && (decisionEngine === "jev" || decisionEngine === "d1-2b" || decisionEngine === "torchcast-decision-4b-v1.3");
   const stopping = props.terminalPhase === "stopping" || props.terminalPhase === "cancellation_pending";
   const cancelled = stopping || props.terminalPhase === "cancelled" || props.terminalPhase === "failed";
   const interruptionText = stopping ? "生成の停止を待っています" : props.terminalPhase === "failed" ? "生成が失敗しました" : "生成を停止しました";
@@ -240,7 +243,7 @@ export function MemoryVisualization(props: Props) {
             {label}<span className={`rank-stage-state ${observation?.status === "running" ? "stage-working" : observation?.status === "completed" ? "stage-done" : observation ? "stage-observed" : "stage-waiting"}`} aria-label={observation ? STATUS[observation.status] : "未観測"}>{observation?.status === "completed" ? <Check size={12} /> : observation?.status === "running" ? <i /> : observation ? <span className="memory-stage-label">{STATUS[observation.status]}</span> : null}</span>
           </button>;
         })}</div><div className="rank-actions"><button onClick={() => changeView("graph")}>とじる</button></div></div>
-        <p className="memory-stage-note">{stage === 1 ? stages.relevance_decision?.engine === "jev" && stages.relevance_decision.status === "completed" ? "実行されたJevの関連度と保護条件による採用順です。" : "Jevの判断は未完了です。候補はホストの条件で選択されます。" : stage === 2 ? "実際に文脈へ採用した記憶を上へまとめます。" : stages.scope_selection?.engine === "eg2" ? "現在の権限で取得したEG2意味検索の候補です。" : "現在の権限で取得した語句検索と保護対象の候補です。"}</p>
+        <p className="memory-stage-note">{stage === 1 ? decisionCompleted ? `${decisionName} の関連度と保護条件による採用順です。` : "関連度の判定が未完了です。候補はホストの条件で選択されます。" : stage === 2 ? "実際に文脈へ採用した記憶を上へまとめます。" : stages.scope_selection?.engine === "eg2" ? "現在の権限で取得したEG2意味検索の候補です。" : "現在の権限で取得した語句検索と保護対象の候補です。"}</p>
         <div className="rank-groups"><RankGroup title="ユーザー・共通" items={items.filter(item => item.scope === "user" || item.scope === "global")} stage={stage} decided={complete} onOpen={open} /><RankGroup title="プロジェクト・会話" items={items.filter(item => item.scope !== "user" && item.scope !== "global")} stage={stage} decided={complete} onOpen={open} /></div>
       </div>}</div>
       <div className={`brain-conversation ${busy ? "is-thinking" : ""}`}><div className="brain-avatar"><AdoptedAvatar /><span className="avatar-thinking" aria-hidden="true">✧</span></div><div className="brain-talk">

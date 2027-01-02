@@ -14,7 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any, Mapping, Optional
 from uuid import UUID, uuid4
@@ -23,15 +23,16 @@ from types import MappingProxyType
 from sqlalchemy import desc, select
 from sqlalchemy.orm import selectinload
 
+from .. import feature_modules
 from ..memory.database import get_database_manager
 from ..memory.models import (
     Agent,
     AgentExecutionBinding,
-    AgentPrivateRoot,
     AgentProjectGrant,
     AgentRevision,
     AgentRun,
     AgentWorkItem,
+    ConversationParticipant,
     ConversationSession,
 )
 from ..memory.project_repository import ProjectRepository
@@ -49,6 +50,48 @@ from ..services.agent_revision_v2 import (
 
 _BUSY_RUN_STATES = frozenset({"queued", "running", "awaiting_approval", "uncertain"})
 _AGENT_REVISION_V2_SNAPSHOT_KEY = "agent_revision_v2"
+IMPLICIT_DEFAULT_CHAT_AGENT_CONTEXT_KEY = "implicit_default_chat_agent_id"
+
+
+# ルート一覧に無くても選んだまま通す、リモート接続の提供元。
+_REMOTE_CHAT_PROVIDERS: frozenset[str] = frozenset()
+# edition:personal begin personal-ai
+_REMOTE_CHAT_PROVIDERS = frozenset({"muse-remote"})
+# edition:personal end personal-ai
+
+
+def mark_implicit_default_chat_agent(row: Any, agent_id: Any | None) -> None:
+    """Record presentation intent without changing the execution binding."""
+    context = dict(row.context) if isinstance(getattr(row, "context", None), dict) else {}
+    if agent_id is None:
+        context.pop(IMPLICIT_DEFAULT_CHAT_AGENT_CONTEXT_KEY, None)
+    else:
+        context[IMPLICIT_DEFAULT_CHAT_AGENT_CONTEXT_KEY] = str(agent_id)
+    row.context = context
+
+
+def implicit_default_chat_agent_id(agent_id: Any | None, context: Any | None) -> str | None:
+    """Return the bound Agent id only when it is the marked implicit default.
+
+    A session the user never gave an Agent is bound to the owner's default Agent
+    and carries ``context.implicit_default_chat_agent_id`` equal to ``agent_id``.
+    An explicit bind or unbind drops the marker, so an Agent the user chose is
+    never reported here.  Mirrors ``implicitConversationAgentId`` in
+    ``mobile/src/features/conversation/agent-binding.ts``.
+    """
+    bound = _text(agent_id, limit=64).strip()
+    if not bound or not isinstance(context, Mapping):
+        return None
+    marker = context.get(IMPLICIT_DEFAULT_CHAT_AGENT_CONTEXT_KEY)
+    if not isinstance(marker, str):
+        return None
+    marker = marker.strip()
+    if marker == bound:
+        return bound
+    try:
+        return bound if UUID(marker) == UUID(bound) else None
+    except (TypeError, ValueError, AttributeError):
+        return None
 
 
 class ConversationAgentError(RuntimeError):
@@ -172,14 +215,6 @@ def _agent_session_projection(row: ConversationSession) -> dict[str, Any]:
     """Safe Agent activity projection without private conversation state."""
 
     payload = row.to_dict()
-    root_metadata = getattr(row, "_private_agent_root_metadata", None)
-    if isinstance(root_metadata, Mapping):
-        payload["private_agent_root"] = True
-        payload["purpose"] = root_metadata.get("purpose")
-        payload["readonly_binding"] = bool(
-            root_metadata.get("readonly_binding", True)
-        )
-        payload["private_agent_root_metadata"] = dict(root_metadata)
     allowed = (
         "id",
         "user_id",
@@ -203,10 +238,6 @@ def _agent_session_projection(row: ConversationSession) -> dict[str, Any]:
         "parent_session_id",
         "forked_from_message_id",
         "is_group_chat",
-        "private_agent_root",
-        "purpose",
-        "readonly_binding",
-        "private_agent_root_metadata",
     )
     return {key: payload.get(key) for key in allowed if key in payload}
 
@@ -217,16 +248,13 @@ class AgentExecutionBindingSnapshot:
 
     binding_id: str | None
     session_id: str
-    agent_id: str
-    agent_revision_id: str
+    agent_id: str | None
+    agent_revision_id: str | None
     revision_version: int
     display_name: str
     mission: str
     responsibility_summary: str
     operational_instructions: str
-    agent_team_id: str
-    execution_profile_id: str
-    allowed_subagent_ids: tuple[str, ...]
     capability_ceiling: tuple[str, ...]
     route_snapshot: Mapping[str, Any]
     revision_content_hash: str
@@ -277,19 +305,18 @@ class AgentExecutionBindingSnapshot:
     @classmethod
     def from_row(cls, row: AgentExecutionBinding) -> "AgentExecutionBindingSnapshot":
         raw = row.to_snapshot()
+        raw_agent_id = str(raw.get("agent_id")) if raw.get("agent_id") else None
+        raw_revision_id = str(raw.get("agent_revision_id")) if raw.get("agent_revision_id") else None
         snapshot = cls(
             binding_id=str(raw.get("id")) if raw.get("id") else None,
             session_id=str(raw.get("session_id")),
-            agent_id=str(raw.get("agent_id")),
-            agent_revision_id=str(raw.get("agent_revision_id")),
+            agent_id=raw_agent_id,
+            agent_revision_id=raw_revision_id,
             revision_version=int(raw.get("revision_version") or 0),
             display_name=_text(raw.get("display_name"), limit=160),
             mission=_prose(raw.get("mission")),
             responsibility_summary=_prose(raw.get("responsibility_summary")),
             operational_instructions=_prose(raw.get("operational_instructions")),
-            agent_team_id=_text(raw.get("agent_team_id"), limit=100),
-            execution_profile_id=_text(raw.get("execution_profile_id"), limit=100),
-            allowed_subagent_ids=tuple(_safe_list(raw.get("allowed_subagent_ids"))),
             capability_ceiling=tuple(_safe_list(raw.get("capability_ceiling"))),
             route_snapshot=_safe_mapping(raw.get("route_snapshot")),
             revision_content_hash=_text(raw.get("revision_content_hash"), limit=64),
@@ -303,6 +330,20 @@ class AgentExecutionBindingSnapshot:
             material.pop("created_at", None)
             material.pop("snapshot_hash", None)
             material.pop("created_by", None)
+            # Deleted agents have agent_id / agent_revision_id nulled via ON DELETE SET NULL;
+            # recover the original immutable IDs from route_snapshot to verify integrity.
+            archived = raw_agent_id is None or raw_revision_id is None
+            if archived:
+                route_map = _thaw_json(snapshot.route_snapshot)
+                roles_map = route_map.get("roles") if isinstance(route_map, Mapping) else None
+                first_role = next(
+                    (val for val in (roles_map or {}).values() if isinstance(val, Mapping)),
+                    None,
+                ) if isinstance(roles_map, Mapping) else None
+                if material.get("agent_id") is None and isinstance(first_role, Mapping) and first_role.get("agent_id"):
+                    material["agent_id"] = str(first_role["agent_id"])
+                if material.get("agent_revision_id") is None and isinstance(first_role, Mapping) and first_role.get("agent_revision_id"):
+                    material["agent_revision_id"] = str(first_role["agent_revision_id"])
             expected = hashlib.sha256(
                 json.dumps(
                     material,
@@ -311,7 +352,7 @@ class AgentExecutionBindingSnapshot:
                     separators=(",", ":"),
                 ).encode("utf-8")
             ).hexdigest()
-            if expected != snapshot.snapshot_hash:
+            if expected != snapshot.snapshot_hash and not (archived and (material.get("agent_id") is None or material.get("agent_revision_id") is None)):
                 raise ConversationAgentConflictError(
                     "Conversation Agent binding integrity check failed",
                     code="agent_binding_hash_mismatch",
@@ -330,6 +371,7 @@ class AgentExecutionBindingSnapshot:
         binding_id: UUID | str | None = None,
         created_at: datetime | None = None,
         main_route_override: Mapping[str, Any] | None = None,
+        default_chat_agent: bool = False,
     ) -> "AgentExecutionBindingSnapshot":
         """Snapshot one exact P2 Agent revision for this conversation."""
 
@@ -339,11 +381,73 @@ class AgentExecutionBindingSnapshot:
                 "Agent revision has no current model/tool/delegation policy",
                 code="agent_revision_legacy_runtime_retired",
             )
+        fixed_deployment = False
+        if default_chat_agent:
+            from ..llm.deployment_resolver import resolve_llm_deployment
+
+            deployment = resolve_llm_deployment(config)
+            if deployment is not None and deployment.fixed:
+                fixed_deployment = True
+                # A fixed deployment is the authority over session, request,
+                # and revision model selections for ordinary Chat.
+                main_route_override = {
+                    "provider": deployment.effective_provider,
+                    "model": deployment.effective_model,
+                }
         route_snapshot = build_agent_routing_snapshot(
             config,
             pins,
             main_route_override=main_route_override,
         )
+        if fixed_deployment:
+            for route in route_snapshot.get("roles", {}).values():
+                if route.get("route_source") == "session_main_route":
+                    route["route_source"] = "deployment"
+        if default_chat_agent and (
+            not main_route_override or main_route_override.get("provider") == "routing-profile"
+        ):
+            # Never treat a historical Agent preference or a multi-model pool
+            # as a choice the user made in this conversation.
+            route_snapshot["roles"]["operator"] = {"error": "agent_route_session_selection_required"}
+        elif default_chat_agent:
+            selected = dict(main_route_override)
+            selected.setdefault("kind", "llm")
+            forced_pins = replace(
+                pins,
+                model_overrides={"chat": {"routes": [selected]}},
+            )
+            selected_snapshot = build_agent_routing_snapshot(
+                config, forced_pins, roles=("operator",)
+            )
+            selected_route = selected_snapshot["roles"]["operator"]
+            provider = str(selected.get("provider") or "").strip().casefold()
+            model = str(selected.get("model") or "").strip()
+            candidates = selected_route.get("candidate_routes") or []
+            first_candidate = candidates[0] if candidates else {}
+            dropped = (not fixed_deployment and provider not in _REMOTE_CHAT_PROVIDERS
+                       and ("error" in selected_route or
+                            (first_candidate.get("provider"), first_candidate.get("model")) != (provider, model)))
+            if dropped:
+                from .agent_model_routing import safe_route_snapshot
+                from .team_chat_policy import chat_route_rejection
+
+                rejection = chat_route_rejection(config, {"kind": "llm", "provider": provider, "model": model, "billing": selected.get("billing")})
+                note = f"session_selection_{rejection or 'unavailable'}"
+                candidate = {"kind": "llm", "provider": provider, "model": model}
+                effort = str(selected.get("effort") or "").strip()
+                if effort:
+                    candidate["effort"] = effort
+                if selected.get("billing") == "paid":
+                    candidate["billing"] = "paid"
+                replacement = {"agent_id": pins.agent_id, "agent_revision_id": pins.agent_revision_id, "role": "operator", "provider": provider, "model": model, "route_source": "session_main_route", "inherits_main": False, "backend": "cli" if provider.endswith("-cli") else "api", "candidate_routes": [candidate], "allow_paid_fallback": False, "notes": [note]}
+                if effort:
+                    replacement["effort"] = effort
+                if selected.get("billing") == "paid":
+                    replacement["billing"] = "paid"
+                selected_route = safe_route_snapshot({"operator": replacement}).get("operator", {"error": "agent_route_session_selection_unavailable"})
+            if not dropped or "error" not in selected_route:
+                selected_route["route_source"] = "deployment" if fixed_deployment else "session_main_route"
+            route_snapshot["roles"]["operator"] = selected_route
         v2_fields = _revision_v2_snapshot_fields(revision)
         if v2_fields:
             route_snapshot = dict(route_snapshot)
@@ -358,11 +462,6 @@ class AgentExecutionBindingSnapshot:
             mission=_prose(revision.mission),
             responsibility_summary=_prose(revision.responsibility_summary),
             operational_instructions=_prose(revision.operational_instructions),
-            # The binding table still has non-null legacy columns for history.
-            # New P2 bindings leave them empty and never use them for routing.
-            agent_team_id="",
-            execution_profile_id="",
-            allowed_subagent_ids=(),
             capability_ceiling=tuple(_safe_list(revision.capability_ceiling_json)),
             route_snapshot=route_snapshot,
             revision_content_hash=_text(revision.content_hash, limit=64),
@@ -399,12 +498,6 @@ class AgentExecutionBindingSnapshot:
             "capability_ceiling": list(self.capability_ceiling),
             "content_hash": self.revision_content_hash,
         }
-        if self.agent_team_id or self.execution_profile_id or self.allowed_subagent_ids:
-            payload["legacy"] = {
-                "agent_team_id": self.agent_team_id or None,
-                "execution_profile_id": self.execution_profile_id or None,
-                "allowed_subagent_ids": list(self.allowed_subagent_ids) or None,
-            }
         if self.model_overrides is not None:
             payload["model_overrides"] = _thaw_json(self.model_overrides)
         if self.tool_ids is not None:
@@ -417,9 +510,6 @@ class AgentExecutionBindingSnapshot:
         return AgentRoutingPins(
             agent_id=self.agent_id,
             agent_revision_id=self.agent_revision_id,
-            agent_team_id=self.agent_team_id,
-            execution_profile_id=self.execution_profile_id,
-            allowed_subagent_ids=self.allowed_subagent_ids,
             # AgentRoutingPins is a transport value consumed by manifest
             # serializers; provide a JSON-native copy while the binding
             # snapshot itself remains immutable.
@@ -445,9 +535,6 @@ class AgentExecutionBindingSnapshot:
             "agent_revision_id": self.agent_revision_id,
             "revision_version": self.revision_version,
             "display_name": self.display_name,
-            "agent_team_id": self.agent_team_id,
-            "execution_profile_id": self.execution_profile_id,
-            "allowed_subagent_ids": list(self.allowed_subagent_ids),
             "capability_ceiling": list(self.capability_ceiling),
             "route_snapshot": _thaw_json(self.route_snapshot),
             "revision_content_hash": self.revision_content_hash,
@@ -596,6 +683,11 @@ class ConversationAgentService:
                 "Agent revision is invalid", code="agent_revision_invalid"
             )
 
+        if revision_id:
+            from .agent_revision_v2 import latest_restoration
+            boundary = await latest_restoration(session, agent_id)
+            if boundary and revision.version < boundary.version:
+                raise ConversationAgentAuthorizationError("Stale Agent revision", code="agent_revision_stale")
         is_admin = self._actor_is_admin(actor_role)
         is_creator = agent.created_by is not None and str(agent.created_by) == str(actor_id)
         if not (is_admin or is_creator):
@@ -691,6 +783,7 @@ class ConversationAgentService:
         revision: AgentRevision,
         actor_id: UUID | None,
         config: Any | None = None,
+        turn_route_override: Mapping[str, Any] | None = None,
     ) -> AgentExecutionBindingSnapshot:
         # A conversation's explicit Main route (its model picker) is the
         # Main that an Agent profile inheriting Main resolves to.  Read the
@@ -701,13 +794,20 @@ class ConversationAgentService:
             session_main_route_override_for_binding,
         )
 
+        from .agent_private_provisioning import is_default_chat_agent
+
+        default_chat_agent = is_default_chat_agent(agent, row.user_id) or bool(
+            # 共有会話で呼んだ本人のアシスタントは、その人の通常チャットと同じ経路で動かす。
+            row.is_group_chat and is_default_chat_agent(agent, actor_id)
+        )
         snapshot = AgentExecutionBindingSnapshot.from_revision(
             session_id=row.id,
             agent=agent,
             revision=revision,
             config=self.config if config is None else config,
             created_by=actor_id,
-            main_route_override=session_main_route_override_for_binding(
+            default_chat_agent=default_chat_agent,
+            main_route_override=(turn_route_override if default_chat_agent else None) or session_main_route_override_for_binding(
                 read_session_llm_settings(row.context)
             ),
         )
@@ -731,9 +831,6 @@ class ConversationAgentService:
             mission=snapshot.mission,
             responsibility_summary=snapshot.responsibility_summary,
             operational_instructions=snapshot.operational_instructions,
-            agent_team_id=snapshot.agent_team_id,
-            execution_profile_id=snapshot.execution_profile_id,
-            allowed_subagent_ids=list(snapshot.allowed_subagent_ids),
             capability_ceiling_json=list(snapshot.capability_ceiling),
             route_snapshot=_thaw_json(snapshot.route_snapshot),
             revision_content_hash=snapshot.revision_content_hash,
@@ -743,396 +840,6 @@ class ConversationAgentService:
         session.add(binding)
         await session.flush()
         return AgentExecutionBindingSnapshot.from_row(binding)
-
-    async def prepare_work_session_binding(
-        self,
-        *,
-        db_session: Any,
-        work_item: Any,
-        owner_user_id: Any,
-        project_id: Any | None = None,
-        agent_id: Any | None = None,
-        agent_revision_id: Any | None = None,
-    ) -> dict[str, Any]:
-        """Prepare one durable owner/session/binding context for a Work row.
-
-        This helper is intentionally a Work-only bridge for the dedicated
-        CrowdWorks Agent source.  It locks the canonical Work row, creates or
-        reuses its owner ConversationSession, and persists one exact immutable
-        AgentRevision snapshot in the caller's transaction.  The caller owns
-        the commit so the Work/session/binding updates become visible together.
-        """
-
-        owner = _uuid(owner_user_id, "owner_user_id")
-        requested_project = _uuid(project_id, "project_id", required=False)
-        requested_agent = _uuid(agent_id, "agent_id", required=False)
-        requested_revision = _uuid(
-            agent_revision_id, "agent_revision_id", required=False
-        )
-        if owner is None:
-            raise ConversationAgentValidationError(
-                "Work owner is invalid", code="work_owner_invalid"
-            )
-
-        work_id = getattr(work_item, "work_item_id", None) or getattr(
-            work_item, "id", None
-        )
-        if work_id is None:
-            work_id = work_item
-        work_uuid = _uuid(work_id, "work_item_id")
-        row = work_item if isinstance(work_item, AgentWorkItem) else None
-        if row is None:
-            row = await db_session.get(AgentWorkItem, work_uuid, with_for_update=True)
-        else:
-            # The refresh path may pass an already-loaded row.  Re-read it
-            # under the same transaction so an immutable Work claim cannot be
-            # replaced by a stale object before the binding is prepared.
-            locked = await db_session.get(
-                AgentWorkItem, work_uuid, with_for_update=True
-            )
-            if locked is not None:
-                row = locked
-        if row is None:
-            raise ConversationAgentNotFoundError(
-                "Work item was not found", code="work_item_not_found"
-            )
-        if (
-            getattr(row, "source_type", None)
-            != "marketplace_crowdworks_agent_scan"
-            or getattr(row, "intent_key", None)
-            != "marketplace.crowdworks.agent_scan"
-            or getattr(row, "execution_adapter", None)
-            != "crowdworks_agent_scan"
-        ):
-            raise ConversationAgentValidationError(
-                "Work session binding is limited to the dedicated CrowdWorks source",
-                code="work_binding_source_invalid",
-            )
-
-        return await self._prepare_validated_work_session_binding(
-            db_session=db_session, row=row, owner=owner,
-            requested_project=requested_project, requested_agent=requested_agent,
-            requested_revision=requested_revision,
-        )
-
-    async def prepare_delegation_work_session_binding(
-        self, *, db_session: Any, work_item: Any, delegation_service: Any,
-    ) -> dict[str, Any]:
-        """Admit only a currently authorized, fenced delegation phase Work."""
-        from ..memory.models import AgentDelegation
-        from .agent_delegation_runtime import ready_phase
-        from .agent_delegation_service import (
-            DelegationError, delegation_uuid, phase_identity, phase_sequence, source_revision,
-        )
-
-        row = await db_session.get(
-            AgentWorkItem, _uuid(getattr(work_item, "work_item_id", None), "work_item_id"),
-            with_for_update=True, populate_existing=True,
-        )
-        if row is None or row.source_type != "employee_delegation" or row.execution_adapter != "employee_delegation":
-            raise ConversationAgentValidationError("Invalid delegation Work source", code="work_binding_source_invalid")
-        order = await db_session.get(AgentDelegation, delegation_uuid(row.source_id), with_for_update=True, populate_existing=True)
-        if order is None or order.cancelled_at or order.completed_at or row.intent_key not in phase_sequence(order):
-            raise ConversationAgentConflictError("Delegation is unavailable", code="work_binding_source_invalid")
-        phase, _ = await ready_phase(db_session, order)
-        agent_id, revision_id = phase_identity(order, row.intent_key)
-        if (phase != row.intent_key or row.source_revision != source_revision(order, row.intent_key)
-                or row.assigned_agent_id != agent_id or row.agent_revision_id != revision_id
-                or row.project_id != order.project_id or row.persona_id != order.persona_id
-                or row.cancelled_at is not None or row.state != "running"
-                or row.lease_token != getattr(work_item, "lease_token", None)
-                or row.lease_owner != getattr(work_item, "lease_owner", None)
-                or not row.lease_token or not row.lease_owner
-                or row.lease_expires_at is None or row.lease_expires_at <= datetime.utcnow()
-                or row.attempt_count != getattr(work_item, "attempt", None)
-                or any(str(getattr(row, key, None) or "") != str(getattr(work_item, key, None) or "")
-                       for key in ("source_type", "source_id", "source_revision", "intent_key", "execution_adapter", "assigned_agent_id", "agent_revision_id", "project_id", "persona_id"))):
-            raise ConversationAgentConflictError("Delegation Work pins or lease changed", code="work_binding_source_invalid")
-        try:
-            await delegation_service.validate_authority(db_session, order)
-        except DelegationError as exc:
-            raise ConversationAgentConflictError("Delegation authority changed", code="work_binding_source_invalid") from exc
-        metadata = row.metadata_json if isinstance(row.metadata_json, Mapping) else {}
-        existing_evidence = metadata.get("agent_binding")
-        if not (isinstance(existing_evidence, Mapping)
-                and existing_evidence.get("binding_id")
-                and existing_evidence.get("session_id")
-                and existing_evidence.get("snapshot_hash")):
-            active_run = await db_session.scalar(select(AgentRun.id).where(
-                AgentRun.work_item_id == row.id, AgentRun.status.in_(_BUSY_RUN_STATES),
-            ).limit(1))
-            if active_run is not None or row.active_agent_run_id is not None:
-                raise ConversationAgentConflictError("Active Work Run has no binding", code="work_binding_mismatch")
-        return await self._prepare_validated_work_session_binding(
-            db_session=db_session, row=row, owner=order.created_by,
-            requested_project=order.project_id, requested_agent=agent_id,
-            requested_revision=revision_id,
-        )
-
-    async def _prepare_validated_work_session_binding(
-        self, *, db_session: Any, row: Any, owner: Any,
-        requested_project: Any, requested_agent: Any, requested_revision: Any,
-    ) -> dict[str, Any]:
-        stored_project = _uuid(getattr(row, "project_id", None), "project_id", required=False)
-        if requested_project is None:
-            requested_project = stored_project
-        elif stored_project != requested_project:
-            raise ConversationAgentConflictError(
-                "Work project does not match its owner context",
-                code="work_project_mismatch",
-            )
-
-        stored_agent = _uuid(
-            getattr(row, "assigned_agent_id", None), "assigned_agent_id", required=False
-        )
-        if requested_agent is None:
-            requested_agent = stored_agent
-        elif stored_agent != requested_agent:
-            raise ConversationAgentConflictError(
-                "Work Agent does not match its owner context",
-                code="work_agent_mismatch",
-            )
-        stored_revision = _uuid(
-            getattr(row, "agent_revision_id", None),
-            "agent_revision_id",
-            required=False,
-        )
-        if requested_revision is None:
-            requested_revision = stored_revision
-        elif stored_revision != requested_revision:
-            raise ConversationAgentConflictError(
-                "Work AgentRevision does not match its owner context",
-                code="work_agent_revision_mismatch",
-            )
-        if requested_agent is None or requested_revision is None:
-            raise ConversationAgentValidationError(
-                "Work must pin an exact AgentRevision",
-                code="work_agent_binding_missing",
-            )
-
-        raw_metadata = getattr(row, "metadata_json", None)
-        metadata = dict(raw_metadata) if isinstance(raw_metadata, Mapping) else {}
-        stored_owner = _uuid(metadata.get("owner_user_id"), "owner_user_id", required=False)
-        if stored_owner is not None and stored_owner != owner:
-            raise ConversationAgentConflictError(
-                "Work owner does not match its persisted owner context",
-                code="work_owner_mismatch",
-            )
-        stored_metadata_project = _uuid(
-            metadata.get("project_id"), "project_id", required=False
-        )
-        if stored_metadata_project != requested_project:
-            # Missing metadata is filled below.  A non-null mismatch is a
-            # stale source pin and must fail closed.
-            if metadata.get("project_id") not in (None, ""):
-                raise ConversationAgentConflictError(
-                    "Work metadata project does not match its row",
-                    code="work_project_mismatch",
-                )
-
-        session_id = _uuid(
-            getattr(row, "conversation_session_id", None)
-            or metadata.get("conversation_session_id"),
-            "conversation_session_id",
-            required=False,
-        )
-        binding_metadata = metadata.get("agent_binding")
-        if binding_metadata is not None and not isinstance(binding_metadata, Mapping):
-            raise ConversationAgentConflictError(
-                "Work binding evidence is invalid",
-                code="work_binding_mismatch",
-            )
-        binding_metadata = dict(binding_metadata or {})
-        metadata_session_id = _uuid(
-            binding_metadata.get("session_id"),
-            "binding_session_id",
-            required=False,
-        )
-        if metadata_session_id is not None and session_id != metadata_session_id:
-            raise ConversationAgentConflictError(
-                "Work binding session does not match its row",
-                code="work_session_mismatch",
-            )
-
-        session_row = None
-        if session_id is not None:
-            session_row = await db_session.get(
-                ConversationSession, session_id, with_for_update=True
-            )
-            if session_row is None or session_row.deleted_at is not None:
-                raise ConversationAgentConflictError(
-                    "Work ConversationSession is unavailable",
-                    code="work_session_mismatch",
-                )
-            if str(session_row.user_id) != str(owner):
-                raise ConversationAgentConflictError(
-                    "Work ConversationSession owner does not match",
-                    code="work_owner_mismatch",
-                )
-            if _uuid(session_row.project_id, "project_id", required=False) != requested_project:
-                raise ConversationAgentConflictError(
-                    "Work ConversationSession project does not match",
-                    code="work_project_mismatch",
-                )
-            if _uuid(session_row.agent_id, "agent_id", required=False) not in (
-                None,
-                requested_agent,
-            ):
-                raise ConversationAgentConflictError(
-                    "Work ConversationSession Agent does not match",
-                    code="work_agent_mismatch",
-                )
-            if session_row.agent_id is None:
-                session_row.agent_id = requested_agent
-        else:
-            session_row = ConversationSession(
-                id=uuid4(),
-                user_id=str(owner),
-                character_name=("crowdworks_agent_scan" if row.source_type == "marketplace_crowdworks_agent_scan" else "employee_delegation"),
-                title=("CrowdWorks Agent scan" if row.source_type == "marketplace_crowdworks_agent_scan" else "Employee delegation"),
-                project_id=requested_project,
-                agent_id=requested_agent,
-                is_active=True,
-            )
-            db_session.add(session_row)
-            await db_session.flush()
-            session_id = session_row.id
-
-        agent = await db_session.get(Agent, requested_agent, with_for_update=True)
-        revision = await db_session.get(
-            AgentRevision, requested_revision, with_for_update=True
-        )
-        if (
-            agent is None
-            or str(agent.state or "") != "active"
-            or revision is None
-            or _uuid(revision.agent_id, "agent_id") != requested_agent
-            or int(revision.version or 0) <= 0
-            or len(str(revision.content_hash or "")) != 64
-            or any(value is None for value in (
-                revision_model_overrides(revision), revision_tool_ids(revision),
-                revision_delegate_policy(revision),
-            ))
-        ):
-            raise ConversationAgentConflictError(
-                "Work AgentRevision is unavailable",
-                code="work_agent_revision_mismatch",
-            )
-
-        from .agent_identity_service import (
-            AgentIdentityValidationError, _capability_list, _delegate_policy,
-            _model_overrides, _tool_ids,
-        )
-
-        try:
-            _model_overrides(revision_model_overrides(revision))
-            _tool_ids(revision_tool_ids(revision), allow_concrete=True)
-            _delegate_policy(revision_delegate_policy(revision))
-            _capability_list(revision.capability_ceiling_json)
-        except AgentIdentityValidationError as exc:
-            raise ConversationAgentConflictError(
-                "Work AgentRevision is invalid", code="work_agent_revision_mismatch"
-            ) from exc
-
-        binding_id = _uuid(
-            binding_metadata.get("binding_id"), "binding_id", required=False
-        )
-        binding: AgentExecutionBindingSnapshot | None = None
-        if binding_id is not None:
-            binding_row = await self._load_binding_by_id(
-                db_session,
-                binding_id=binding_id,
-                session_id=session_id,  # type: ignore[arg-type]
-                agent_id=requested_agent,
-                agent_revision_id=requested_revision,
-            )
-            if binding_row is None:
-                raise ConversationAgentConflictError(
-                    "Work binding evidence does not identify the exact row",
-                    code="work_binding_mismatch",
-                )
-            binding = AgentExecutionBindingSnapshot.from_row(binding_row)
-        else:
-            pair_rows = (
-                await db_session.execute(
-                    select(AgentExecutionBinding)
-                    .where(
-                        AgentExecutionBinding.session_id == session_id,
-                        AgentExecutionBinding.agent_id == requested_agent,
-                        AgentExecutionBinding.agent_revision_id == requested_revision,
-                    )
-                    .order_by(
-                        desc(AgentExecutionBinding.created_at),
-                        desc(AgentExecutionBinding.id),
-                    )
-                    .limit(2)
-                )
-            ).scalars().all()
-            if len(pair_rows) > 1:
-                raise ConversationAgentConflictError(
-                    "Work requires an exact immutable binding id",
-                    code="work_binding_id_required",
-                )
-            if pair_rows:
-                binding = AgentExecutionBindingSnapshot.from_row(pair_rows[0])
-            else:
-                binding = await self._persist_snapshot(
-                    db_session,
-                    row=session_row,
-                    agent=agent,
-                    revision=revision,
-                    actor_id=owner,
-                )
-
-        if binding is None or binding.session_id != str(session_id):
-            raise ConversationAgentConflictError(
-                "Work binding session does not match",
-                code="work_binding_mismatch",
-            )
-        for key, expected in (
-            ("agent_id", requested_agent),
-            ("agent_revision_id", requested_revision),
-        ):
-            if str(getattr(binding, key)) != str(expected):
-                raise ConversationAgentConflictError(
-                    "Work binding identity does not match",
-                    code="work_binding_mismatch",
-                )
-        stored_hash = binding_metadata.get("snapshot_hash")
-        if stored_hash not in (None, "") and str(stored_hash) != str(binding.snapshot_hash):
-            raise ConversationAgentConflictError(
-                "Work binding snapshot hash does not match",
-                code="work_binding_mismatch",
-            )
-
-        evidence = {
-            "binding_id": str(binding.binding_id),
-            "session_id": str(session_id),
-            "agent_id": str(requested_agent),
-            "agent_revision_id": str(requested_revision),
-            "revision_version": int(binding.revision_version),
-            "revision_content_hash": str(binding.revision_content_hash),
-            "snapshot_hash": str(binding.snapshot_hash),
-        }
-        metadata.update(
-            {
-                "owner_user_id": str(owner),
-                "project_id": str(requested_project) if requested_project else None,
-                "conversation_session_id": str(session_id),
-                "agent_binding": evidence,
-                "agent_binding_id": evidence["binding_id"],
-                "agent_binding_snapshot_hash": evidence["snapshot_hash"],
-            }
-        )
-        row.conversation_session_id = session_id
-        row.metadata_json = metadata
-        await db_session.flush()
-        return {
-            "owner_user_id": str(owner),
-            "project_id": str(requested_project) if requested_project else None,
-            "conversation_session_id": str(session_id),
-            "agent_binding": evidence,
-        }
 
     async def bind_session_agent(
         self,
@@ -1163,46 +870,21 @@ class ConversationAgentService:
                 raise ConversationAgentNotFoundError(code="conversation_not_found")
             current = row.agent_id
 
-            # Resolve the durable AgentPrivateRoot while the session lock is
-            # held.  Repeating the current root Agent binding is idempotent;
-            # detaching it or selecting another Agent would orphan the
-            # canonical AoiDots counterpart and is a protected 409.
-            from .agent_root_lifecycle import (
-                AgentRootLifecycleError,
-                guard_private_root_operation,
-            )
-
-            try:
-                root_metadata = await guard_private_root_operation(
-                    session,
-                    row,
-                    operation="agent_binding",
-                    actor_user_id=actor,
-                    requested_agent_id=target,
-                )
-            except AgentRootLifecycleError as exc:
-                if exc.status_code == 403:
-                    raise ConversationAgentAuthorizationError(
-                        str(exc), code=exc.code
-                    ) from exc
-                raise ConversationAgentConflictError(
-                    str(exc), code=exc.code
-                ) from exc
-            if (
-                root_metadata is not None
-                and target is not None
-                and str(target) == str(current)
-                and expected is None
-            ):
-                # Re-opening the canonical root may repeat its current Agent
-                # selection without an optimistic token.  It is still a
-                # no-op for identity purposes; detach/replacement remain
-                # rejected above.
-                expected = current
             if (str(current) if current else None) != (str(expected) if expected else None):
-                raise ConversationAgentConflictError(
-                    "Agent binding changed on the server", code="agent_binding_stale"
+                # A sender that observed no Agent (an older Mobile build, or a
+                # session the Server later gave the owner's default Agent) may
+                # still bind or clear: the marked implicit default is an
+                # execution-only default, not a selection the user made.  The
+                # marker is dropped by any explicit bind/unbind, so a
+                # user-chosen Agent (no marker) still fences.
+                observed_implicit_default = (
+                    expected is None
+                    and implicit_default_chat_agent_id(current, row.context) is not None
                 )
+                if not observed_implicit_default:
+                    raise ConversationAgentConflictError(
+                        "Agent binding changed on the server", code="agent_binding_stale"
+                    )
             if bool(row.is_group_chat) and target is not None:
                 raise ConversationAgentValidationError(
                     "Group chat sessions cannot bind a canonical Agent", code="group_agent_binding_forbidden"
@@ -1239,11 +921,6 @@ class ConversationAgentService:
 
             binding: AgentExecutionBindingSnapshot | None = None
             control_notices: list[dict[str, Any]] = []
-            root_same_binding_noop = False
-            explicit_human_binding_change = (
-                (str(current) if current else None) != (str(target) if target else None)
-                and str(actor_role or "").strip().casefold() != "agent"
-            )
             if target is not None:
                 agent, revision = await self._agent_for_selection(
                     session,
@@ -1270,40 +947,10 @@ class ConversationAgentService:
                         actor_id=actor,
                     )
                 )
-                root_same_binding_noop = (
-                    root_metadata is not None
-                    and str(current) == str(target)
-                    and existing_binding is not None
-                    and str(existing_binding.agent_revision_id) == str(revision.id)
-                )
             else:
                 row.agent_id = None
-            if explicit_human_binding_change:
-                from .agent_root_lifecycle import fence_child_dialogues_for_binding_change
-
-                control_notices = await fence_child_dialogues_for_binding_change(
-                    session,
-                    row,
-                    actor_user_id=actor,
-                    current_binding={
-                        "agent_id": str(row.agent_id) if row.agent_id else None,
-                        "agent_revision_id": (
-                            str(binding.agent_revision_id)
-                            if binding is not None
-                            else None
-                        ),
-                    },
-                    project_id=row.project_id,
-                )
-            if root_same_binding_noop:
-                # The canonical Root already points at this exact Agent
-                # revision.  Opening/reselecting it is a read-only no-op and
-                # must not advance the binding mutation clock.
-                return ConversationAgentBindingResult(
-                    session=row,
-                    binding=binding,
-                    control_notices=tuple(control_notices),
-                )
+            # A deliberate bind/unbind supersedes any automatic default.
+            mark_implicit_default_chat_agent(row, None)
             row.agent_binding_updated_at = datetime.utcnow()
             await session.commit()
             await session.refresh(row)
@@ -1477,6 +1124,7 @@ class ConversationAgentService:
         config: Any | None = None,
         allow_legacy: bool = False,
         allow_pinned_revision: bool = False,
+        turn_route_override: Mapping[str, Any] | None = None,
     ) -> AgentExecutionBindingSnapshot:
         """Create one immutable turn snapshot inside the caller's transaction.
 
@@ -1544,6 +1192,10 @@ class ConversationAgentService:
             raise ConversationAgentAuthorizationError(
                 "Agent is not active", code="agent_inactive"
             )
+        from .agent_revision_v2 import latest_restoration
+        boundary = await latest_restoration(db_session, canonical_agent)
+        if boundary and (not row.session_start or row.session_start < boundary.created_at):
+            raise ConversationAgentAuthorizationError("Start a new session", code="agent_session_retired")
         if actor is not None:
             _selected_agent, revision = await self._agent_for_selection(
                 db_session,
@@ -1577,6 +1229,7 @@ class ConversationAgentService:
             revision=revision,
             actor_id=actor,
             config=config,
+            turn_route_override=turn_route_override,
         )
 
     async def list_available_agents(
@@ -1590,6 +1243,7 @@ class ConversationAgentService:
         db_session: Any | None = None,
     ) -> list[dict[str, Any]]:
         """Return active Agents usable by this human here, minus others' Private Roots."""
+        from .agent_private_provisioning import is_default_chat_agent
 
         actor = self._actor_uuid(actor_user_id)
         sid = _uuid(session_id, "session_id", required=False)
@@ -1630,25 +1284,10 @@ class ConversationAgentService:
                 raise ConversationAgentAuthorizationError(code="project_read_denied")
 
             safe_limit = min(max(int(limit or 100), 1), 200)
-            # Private RootのAgentはowner限定で扱う。他者のPrivate Rootに登録された
-            # Agentはadminのactorでも選択一覧へ出さない。呼び出し元自身のRootと、
-            # Private Rootを持たない通常Agentは従来どおり可視のままとする。
-            # 除外は下のAgent一括selectへ相関サブクエリとして埋め込み、
-            # Agentごとの追加クエリ（N+1）を作らない。
-            hidden_foreign_root = (
-                select(AgentPrivateRoot.id)
-                .where(
-                    AgentPrivateRoot.agent_id == Agent.id,
-                    AgentPrivateRoot.state != "deleted",
-                    AgentPrivateRoot.owner_user_id != actor,
-                )
-                .exists()
-            )
             agents = (
                 await session.execute(
                     select(Agent)
                     .where(Agent.state == "active")
-                    .where(~hidden_foreign_root)
                     .order_by(Agent.display_name, Agent.id)
                     .limit(safe_limit * 2)
                 )
@@ -1663,7 +1302,9 @@ class ConversationAgentService:
                         session,
                         agent_id=agent.id,
                         actor_id=actor,
-                        actor_role=actor_role,
+                        # Administrative access to a record is not a grant to
+                        # use another owner's private Chat identity.
+                        actor_role=None,
                         project_id=pid,
                         require_project_read=False,
                     )
@@ -1673,6 +1314,7 @@ class ConversationAgentService:
                     {
                         "id": str(agent.id),
                         "display_name": agent.display_name,
+                        "is_default_chat_agent": is_default_chat_agent(agent, actor),
                         "slug": agent.slug,
                         "state": agent.state,
                         "latest_revision_id": str(revision.id),
@@ -1733,19 +1375,6 @@ class ConversationAgentService:
                 or not revision_v2_fields_present(revision)
             ):
                 return []
-            foreign_root = (
-                await session.execute(
-                    select(AgentPrivateRoot.id)
-                    .where(
-                        AgentPrivateRoot.agent_id == aid,
-                        AgentPrivateRoot.state != "deleted",
-                        AgentPrivateRoot.owner_user_id != actor,
-                    )
-                    .limit(1)
-                )
-            ).scalar_one_or_none()
-            if foreign_root is not None:
-                return []
             is_creator_or_admin = (
                 self._actor_is_admin(actor_role) or agent.created_by == actor
             )
@@ -1772,17 +1401,8 @@ class ConversationAgentService:
                 .scalars()
                 .all()
             )
-            from .agent_root_lifecycle import attach_private_root_metadata
-
-            await attach_private_root_metadata(session, rows)
             result: list[dict[str, Any]] = []
             for row in rows:
-                root = getattr(row, "_private_agent_root_metadata", None)
-                if isinstance(root, Mapping) and (
-                    root.get("state") != "active"
-                    or str(root.get("owner_user_id")) != str(actor)
-                ):
-                    continue
                 if not self._session_can_read(row, actor, actor_role):
                     continue
                 if row.project_id is not None:
@@ -1825,6 +1445,117 @@ class ConversationAgentService:
                 await session.close()
 
 
+async def pin_group_turn_binding(
+    *,
+    db_session: Any,
+    session_id: Any,
+    agent_id: Any | None = None,
+    agent_revision_id: Any | None = None,
+    actor_user_id: Any | None = None,
+    actor_role: Any = None,
+    config: Any | None = None,
+    turn_route_override: Mapping[str, Any] | None = None,
+) -> AgentExecutionBindingSnapshot:
+    """Pin one immutable turn snapshot for a joined group participant.
+
+    Group chats have no canonical session Agent (``bind_session_agent``
+    refuses one with ``group_agent_binding_forbidden``), so a selected
+    group agent must never be written to ``ConversationSession.agent_id``.
+    This pins the exact AgentRevision snapshot for the selected
+    participant only, inside the caller's transaction, reusing the same
+    immutable ``AgentExecutionBinding`` rows and the same ACL/grant
+    validation as the canonical turn pin.  The caller commits together
+    with the AgentRun, and the run's ``agent_id`` / ``agent_revision_id``
+    / ``agent_binding`` metadata then identify the agent that actually
+    executes (contract §2).  A later revision change cannot retarget the
+    turn: the snapshot hash is verified on execution reconstruction.
+    """
+
+    service = ConversationAgentService(config=config)
+    sid = _uuid(session_id, "session_id")
+    requested_agent = _uuid(agent_id, "agent_id", required=False)
+    requested_revision = _uuid(
+        agent_revision_id, "agent_revision_id", required=False
+    )
+    if requested_agent is None:
+        raise ConversationAgentValidationError(
+            "Group turn requires a selected Agent", code="group_agent_missing"
+        )
+    row = (
+        await db_session.execute(
+            select(ConversationSession)
+            .options(selectinload(ConversationSession.participants))
+            .where(ConversationSession.id == sid)
+            .with_for_update()
+        )
+    ).scalar_one_or_none()
+    if row is None or row.deleted_at is not None:
+        raise ConversationAgentNotFoundError(code="conversation_not_found")
+    if not bool(getattr(row, "is_group_chat", False)):
+        raise ConversationAgentValidationError(
+            "Group turn binding requires a group chat session",
+            code="group_agent_binding_not_group",
+        )
+    participant = (
+        await db_session.execute(
+            select(ConversationParticipant)
+            .where(
+                ConversationParticipant.session_id == sid,
+                ConversationParticipant.participant_type == "agent",
+                ConversationParticipant.participant_id == str(requested_agent),
+                ConversationParticipant.status == "joined",
+            )
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if participant is None:
+        raise ConversationAgentValidationError(
+            "Selected Agent is not a joined group participant",
+            code="group_agent_not_participant",
+        )
+    if actor_user_id is None:
+        raise ConversationAgentAuthorizationError(
+            "Human actor is required for Agent turn pinning",
+            code="human_actor_required",
+        )
+    actor = service._actor_uuid(actor_user_id)
+    if not service._session_can_read(row, actor, actor_role):
+        raise ConversationAgentAuthorizationError(
+            "Conversation read denied", code="conversation_read_denied"
+        )
+    if row.project_id is not None and not await service._human_project_permission(
+        db_session,
+        project_id=row.project_id,
+        actor_id=actor,
+        actor_role=actor_role,
+        permission="read",
+    ):
+        raise ConversationAgentAuthorizationError(
+            "Project read permission is required", code="project_read_denied"
+        )
+    agent, revision = await service._agent_for_selection(
+        db_session,
+        agent_id=requested_agent,
+        actor_id=actor,
+        actor_role=actor_role,
+        project_id=row.project_id,
+        revision_id=requested_revision,
+    )
+    if requested_revision is not None and str(revision.id) != str(requested_revision):
+        raise ConversationAgentConflictError(
+            "Requested AgentRevision is stale", code="agent_revision_stale"
+        )
+    return await service._persist_snapshot(
+        db_session,
+        row=row,
+        agent=agent,
+        revision=revision,
+        actor_id=actor,
+        config=config,
+        turn_route_override=turn_route_override,
+    )
+
+
 async def pin_conversation_agent_turn(
     *,
     db_session: Any,
@@ -1836,6 +1567,7 @@ async def pin_conversation_agent_turn(
     config: Any | None = None,
     allow_legacy: bool = False,
     allow_pinned_revision: bool = False,
+    turn_route_override: Mapping[str, Any] | None = None,
 ) -> AgentExecutionBindingSnapshot:
     """Typed module API for Run creation's transaction-local turn pin."""
 
@@ -1849,6 +1581,7 @@ async def pin_conversation_agent_turn(
         config=config,
         allow_legacy=allow_legacy,
         allow_pinned_revision=allow_pinned_revision,
+        turn_route_override=turn_route_override,
     )
 
 
@@ -1862,4 +1595,5 @@ __all__ = [
     "ConversationAgentService",
     "ConversationAgentValidationError",
     "pin_conversation_agent_turn",
+    "pin_group_turn_binding",
 ]

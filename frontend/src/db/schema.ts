@@ -2,6 +2,7 @@ import {
   pgTable,
   uuid,
   varchar,
+  char,
   text,
   boolean,
   timestamp,
@@ -958,6 +959,32 @@ export const taskReferences = pgTable(
   ],
 );
 
+/**
+ * Task と Agent の仕事（agent_jobs）の正式な結び付き。表は backend の Alembic が作る。
+ * frontend は「この会話から委任した Task」を探すためにだけ読む。
+ */
+export const taskJobLinks = pgTable(
+  "task_job_links",
+  {
+    id: uuid("id").primaryKey(),
+    taskId: uuid("task_id")
+      .references(() => tasks.id, { onDelete: "cascade" })
+      .notNull(),
+    jobId: uuid("job_id").notNull(),
+    origin: varchar("origin", { length: 32 }).notNull(),
+    originSessionId: varchar("origin_session_id", { length: 255 }),
+    jobStatus: varchar("job_status", { length: 32 }).notNull(),
+    sourceRevision: varchar("source_revision", { length: 255 }),
+    contentRevision: varchar("content_revision", { length: 255 }),
+    autoRetries: integer("auto_retries").default(0).notNull(),
+    nextRetryAt: timestamp("next_retry_at"),
+    blockedReason: text("blocked_reason"),
+    createdAt: timestamp("created_at").notNull(),
+    updatedAt: timestamp("updated_at").notNull(),
+  },
+  (table) => [unique("uq_task_job_links_task_job").on(table.taskId, table.jobId)],
+);
+
 /** タスク同士の対称な関連。UUIDの小さい側をtask_a_idへ保存する。 */
 export const taskRelations = pgTable(
   "task_relations",
@@ -1780,6 +1807,7 @@ export const knowledgeSupertags = withLegacyWorkspaceIdAlias(pgTable("knowledge_
   ),
   systemKey: text("system_key"),
   name: varchar("name", { length: 120 }).notNull(),
+  definitionRole: varchar("definition_role", { length: 32 }).default("label").notNull(),
   baseType: varchar("base_type", { length: 40 }).default("note").notNull(),
   description: text("description"),
   icon: varchar("icon", { length: 64 }),
@@ -1992,10 +2020,27 @@ export const knowledgeAttachments = pgTable("knowledge_attachments", {
   filePath: text("file_path").notNull(),
   mimeType: varchar("mime_type", { length: 120 }),
   sizeBytes: integer("size_bytes"),
+  sortOrder: doublePrecision("sort_order"),
+  mediaKind: varchar("media_kind", { length: 16 }),
+  width: integer("width"),
+  height: integer("height"),
+  durationMs: integer("duration_ms"),
   attachmentMetadata: json("attachment_metadata").default({}).notNull(),
   createdBy: uuid("created_by").references(() => users.id),
   createdAt: timestamp("created_at").defaultNow().notNull(),
 });
+
+export const docsClipIngestKeys = pgTable("docs_clip_ingest_keys", {
+  id: uuid("id").primaryKey().$defaultFn(() => crypto.randomUUID()),
+  docsLibraryId: uuid("docs_library_id").references(() => docsLibraries.id, { onDelete: "cascade" }).notNull(),
+  topicNodeId: uuid("topic_node_id").references(() => knowledgeNodes.id, { onDelete: "cascade" }).notNull(),
+  keyType: varchar("key_type", { length: 16 }).notNull(),
+  keyHash: char("key_hash", { length: 64 }).notNull(),
+  createdAt: timestamp("created_at").defaultNow().notNull(),
+}, (table) => [
+  unique("uq_docs_clip_ingest_keys").on(table.docsLibraryId, table.keyType, table.keyHash, table.topicNodeId),
+  index("ix_docs_clip_ingest_keys_lookup").on(table.docsLibraryId, table.keyType, table.keyHash),
+]);
 
 export const knowledgeImportJobs = withLegacyWorkspaceIdAlias(pgTable("knowledge_import_jobs", {
   id: uuid("id")
@@ -4569,7 +4614,7 @@ export const mediaCreativeRecipeRevisions = pgTable("media_creative_recipe_revis
   aspectRatio: varchar("aspect_ratio", { length: 32 }),
   width: integer("width"),
   height: integer("height"),
-  durationSeconds: integer("duration_seconds"),
+  durationSeconds: doublePrecision("duration_seconds"),
   frameCount: integer("frame_count"),
   storyboardJson: json("storyboard_json"),
   candidateCount: integer("candidate_count").default(1).notNull(),

@@ -86,7 +86,6 @@ def quota_binding_fingerprint(
     api_key: str,
     base_url: str | None,
     revision: str = "",
-    credential_source: str = "dedicated",
 ) -> str | None:
     """Stable internal credential revision for the existing quota ledger.
 
@@ -99,10 +98,9 @@ def quota_binding_fingerprint(
         return None
     endpoint = str(base_url).strip().rstrip("/")
     revision_text = str(revision or "")
-    source_text = str(credential_source or "dedicated").strip().lower()
     payload = (
         f"aoi-free-team-openrouter-v2\0{profile_id}\0{endpoint}\0"
-        f"{source_text}\0{revision_text}\0{str(api_key).strip()}"
+        f"existing_openrouter\0{revision_text}\0{str(api_key).strip()}"
     )
     return hashlib.sha256(payload.encode()).hexdigest()
 
@@ -155,7 +153,24 @@ def _count(value: Any) -> int:
     return int(value)
 
 
-def parse_key_payload(payload: Any) -> dict[str, int]:
+def _credit_values(payload: Any) -> dict[str, int | float]:
+    data = payload.get("data") if isinstance(payload, Mapping) else None
+    if not isinstance(data, Mapping):
+        return {}
+    values: dict[str, int | float] = {}
+    for source, target in (("limit", "credit_limit"), ("limit_remaining", "credit_remaining"), ("usage", "credit_usage")):
+        value = data.get(source)
+        if (
+            not isinstance(value, bool)
+            and isinstance(value, (int, float))
+            and 0 <= value <= MAX_SAFE_INTEGER
+            and math.isfinite(value)
+        ):
+            values[target] = value
+    return values
+
+
+def parse_key_payload(payload: Any) -> dict[str, int | float]:
     """used/limit/remaining を検証する。
 
     remaining は ``max(0, limit - used)`` と一致しなければ不正。枠を使い切った状態
@@ -170,18 +185,28 @@ def parse_key_payload(payload: Any) -> dict[str, int]:
     used, limit, remaining = (_count(block.get(key)) for key in ("used", "limit", "remaining"))
     if limit < 1 or remaining != max(0, limit - used):
         raise ObservationError("invalid_response")
-    return {"used": used, "limit": limit, "remaining": remaining}
+    # Credit metadata is independent from the free-model request allowance.
+    # Null denotes an unlimited/unknown value; malformed optional metadata must
+    # not invalidate the separately verified request count.
+    return {"used": used, "limit": limit, "remaining": remaining, **_credit_values(payload)}
 
 
 def fetch_observation(
     api_key: str, *, fetch: FetchJson | None = None, timeout: float = 10.0
-) -> tuple[dict[str, int] | None, str]:
+) -> tuple[dict[str, int | float] | None, str]:
     """(values, failure)。失敗時は数値を持たず、failureは固定コードのみ。"""
 
     if not str(api_key or "").strip():
         return None, "missing_key"
     try:
-        return parse_key_payload((fetch or default_fetch)(KEY_ENDPOINT, api_key, timeout)), ""
+        payload = (fetch or default_fetch)(KEY_ENDPOINT, api_key, timeout)
+        try:
+            return parse_key_payload(payload), ""
+        except ObservationError:
+            # A valid credit figure remains useful even if the independent
+            # request quota block is absent or invalid. Preserve the failure
+            # so callers never mistake it for a verified request allowance.
+            return _credit_values(payload) or None, "invalid_response"
     except Exception as exc:  # noqa: BLE001 - 例外文字列に秘密が混ざり得るため分類のみ使う
         return None, safe_failure_code(exc)
 
@@ -202,7 +227,7 @@ def _empty_status() -> dict[str, Any]:
 class _Entry:
     binding: str
     observed_at: datetime
-    values: dict[str, int] | None
+    values: dict[str, int | float] | None
     failure: str
 
 
@@ -220,9 +245,13 @@ class ObservationStore:
     def unusable_reason(enabled: bool, api_key: str, base_url: str | None) -> str:
         """送信不可の理由（固定コード）。送信可能なら空文字。"""
 
-        if not enabled or not str(api_key or "").strip():
+        if not enabled:
             return "missing_key"
-        return "" if is_official_endpoint(base_url) else "unsupported_endpoint"
+        if not is_official_endpoint(base_url):
+            return "unsupported_endpoint"
+        if not str(api_key or "").strip():
+            return "missing_key"
+        return ""
 
     def binding(
         self,
@@ -231,7 +260,6 @@ class ObservationStore:
         api_key: str,
         base_url: str | None,
         revision: str = "",
-        credential_source: str = "dedicated",
     ) -> str | None:
         """現在のcredential revision（endpoint identity込み）。送信不可はNone。値は外部へ出さない。"""
 
@@ -240,10 +268,9 @@ class ObservationStore:
         key = str(api_key).strip()
         endpoint = str(base_url).strip().rstrip("/")
         revision_text = str(revision or "")
-        source_text = str(credential_source or "dedicated").strip().lower()
         digest = hmac.new(
             self._salt,
-            f"{profile_id}\0{endpoint}\0{source_text}\0{revision_text}\0{key}".encode(),
+            f"{profile_id}\0{endpoint}\0{revision_text}\0{key}".encode(),
             hashlib.sha256,
         )
         return digest.hexdigest()
@@ -257,7 +284,7 @@ class ObservationStore:
         self,
         ticket: int,
         binding: str | None,
-        values: dict[str, int] | None,
+        values: dict[str, int | float] | None,
         failure: str,
         observed_at: datetime,
     ) -> bool:
@@ -280,8 +307,10 @@ class ObservationStore:
         if entry is None or binding is None or not hmac.compare_digest(entry.binding, binding):
             return base
         base["observed_at"] = entry.observed_at.isoformat()
+        if entry.failure:
+            return {**base, **(entry.values or {}), "status": "failed", "failure": entry.failure}
         if entry.values is None:
-            return {**base, "status": "failed", "failure": entry.failure}
+            return {**base, "status": "failed", "failure": "invalid_response"}
         observed = entry.observed_at.astimezone(timezone.utc)
         stale = (
             observed.date() != current.astimezone(timezone.utc).date()

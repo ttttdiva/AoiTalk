@@ -1,0 +1,3 @@
+/* Position comes from the caller: a 6px flex item, or an absolute strip over the panel border. */
+.handle { flex: none; width: 6px; cursor: col-resize; touch-action: none; }
+.handle:is(:focus-visible,:hover,:active) { background: var(--primary); }

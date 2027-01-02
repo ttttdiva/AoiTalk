@@ -15,8 +15,7 @@ logger = logging.getLogger(__name__)
 
 LIVE_VOICE_PROVIDER = "openai_realtime"
 LIVE_VOICE_RESPONSE_EVENT = "live_voice.response.done"
-DEFAULT_DAILY_SPEND_CAP_USD = Decimal("1.00")
-MAX_DAILY_SPEND_CAP_USD = Decimal("1000.00")
+DAILY_SPEND_CAP_USD = Decimal("0.00")
 
 
 @dataclass(frozen=True)
@@ -42,28 +41,9 @@ def utc_day_bounds(now: datetime | None = None) -> tuple[datetime, datetime, dat
     return start, start + timedelta(days=1), day
 
 
-def daily_spend_cap(config: Any) -> Decimal:
-    """Read the per-day Realtime cap; malformed values fall back conservatively."""
-    value: Any = None
-    getter = getattr(config, "get", None)
-    if callable(getter):
-        try:
-            value = getter("live_voice.openai_realtime.daily_spend_cap_usd", None)
-        except Exception:
-            value = None
-    if value is None and isinstance(config, Mapping):
-        section = config.get("live_voice")
-        if isinstance(section, Mapping):
-            realtime = section.get("openai_realtime")
-            if isinstance(realtime, Mapping):
-                value = realtime.get("daily_spend_cap_usd")
-    try:
-        cap = Decimal(str(value)) if value is not None else DEFAULT_DAILY_SPEND_CAP_USD
-    except (InvalidOperation, TypeError, ValueError):
-        return DEFAULT_DAILY_SPEND_CAP_USD
-    if not cap.is_finite() or cap < 0 or cap > MAX_DAILY_SPEND_CAP_USD:
-        return DEFAULT_DAILY_SPEND_CAP_USD
-    return cap
+def daily_spend_cap() -> Decimal:
+    """Realtime is metered self-pay, which stays closed: nothing may be spent on it."""
+    return DAILY_SPEND_CAP_USD
 
 
 def _token_count(value: Any) -> int | None:
@@ -176,7 +156,8 @@ def estimate_realtime_cost_usd(model: str, usage: RealtimeUsage) -> Decimal | No
             resolved_model=model,
             input_tokens=usage.input_tokens,
             output_tokens=usage.output_tokens,
-            cached_tokens=usage.cached_tokens,
+            # No modality split for cache hits: reserve full-price audio.
+            cached_tokens=0,
             occurred_at=datetime.now(timezone.utc).replace(tzinfo=None),
         )
     )

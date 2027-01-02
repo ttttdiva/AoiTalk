@@ -15,8 +15,8 @@ class BaseSession(ABC):
         
         Args:
             session_id: セッションID（指定しない場合は自動生成）
-            mode: セッションモード（local, discord, web等）
-            character: 使用するキャラクター名
+            mode: セッションモード（local, web等）
+            character: 使用する担当の名前
         """
         self.session_id = session_id or str(uuid.uuid4())
         self.mode = mode

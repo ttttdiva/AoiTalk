@@ -1,4 +1,5 @@
-import { and, eq, isNull, or, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { PROJECT_INFORMATION_HUB_TITLE, PROJECT_HUB_TITLES } from "@/lib/docs-model";
 import { db } from "@/db";
 import {
   knowledgeNodes,
@@ -17,7 +18,7 @@ import { appendKnowledgeRevision, upsertKnowledgeSearchIndex } from "./knowledge
 export const PROJECT_INFORMATION_ROOT_SYSTEM_KEY = "project_information_root";
 export const PROJECT_INFORMATION_TAG_SYSTEM_KEY = "project_info";
 
-export const PROJECT_INFORMATION_HUB_TITLE = "案件情報";
+export { PROJECT_INFORMATION_HUB_TITLE };
 
 type AdvisoryLockClient = Pick<typeof db, "execute">;
 
@@ -168,12 +169,12 @@ export async function ensureProjectInformationRoot(
         existing.parentId === null &&
         existing.rootPageId === existing.id &&
         String(existing.systemKey ?? "").trim() === PROJECT_INFORMATION_ROOT_SYSTEM_KEY &&
-        existing.title === "案件情報" &&
+        PROJECT_HUB_TITLES.includes(existing.title) &&
         existing.archivedAt === null &&
         existing.nodeType === "node" &&
         existing.isExplicitBlank !== true;
       if (!canonical && !isLibraryOwner) {
-        throw new Error("案件情報hubの修復にはPersonal Docs Library所有者権限が必要です");
+        throw new Error("プロジェクトルートの修復にはPersonal Docs Library所有者権限が必要です");
       }
       if (canonical) {
         // Normalize a padded legacy key while the library advisory lock is
@@ -188,7 +189,7 @@ export async function ensureProjectInformationRoot(
         return existing;
       }
       const repaired = await updateDocsNode(tx, existing.id, {
-        title: "案件情報",
+        title: PROJECT_INFORMATION_HUB_TITLE,
         parentId: null,
         rootPageId: existing.id,
         projectId: null,
@@ -202,7 +203,7 @@ export async function ensureProjectInformationRoot(
     }
 
     if (!isLibraryOwner) {
-      throw new Error("案件情報hubの作成にはPersonal Docs Library所有者権限が必要です");
+      throw new Error("プロジェクトルートの作成にはPersonal Docs Library所有者権限が必要です");
     }
 
     const created = await insertDocsNode(tx, {
@@ -211,7 +212,7 @@ export async function ensureProjectInformationRoot(
       rootPageId: null,
       projectId: null,
       systemKey: PROJECT_INFORMATION_ROOT_SYSTEM_KEY,
-      title: "案件情報",
+      title: PROJECT_INFORMATION_HUB_TITLE,
       bodyJson: { format: "project_information_collection" },
       nodeType: "node",
       sortOrder: 1,
@@ -224,7 +225,7 @@ export async function ensureProjectInformationRoot(
       updatedAt: new Date(),
     });
     await upsertKnowledgeSearchIndex(tx, rooted, rooted.title);
-    await appendKnowledgeRevision(tx, rooted, userId, "案件情報hubを作成");
+    await appendKnowledgeRevision(tx, rooted, userId, "プロジェクトルートを作成");
     return rooted;
   };
   return client ? run(client) : db.transaction(run);
@@ -373,7 +374,7 @@ export async function resolveProjectInformationNode(options: {
       and(
         eq(knowledgeNodes.docsLibraryId, library.id),
         sql`btrim(${knowledgeNodes.systemKey}) = ${PROJECT_INFORMATION_ROOT_SYSTEM_KEY}`,
-        eq(knowledgeNodes.title, PROJECT_INFORMATION_HUB_TITLE),
+        inArray(knowledgeNodes.title, PROJECT_HUB_TITLES),
         isNull(knowledgeNodes.archivedAt),
         isNull(knowledgeNodes.parentId),
         eq(knowledgeNodes.rootPageId, knowledgeNodes.id),
@@ -540,7 +541,7 @@ export async function getProjectInformationHierarchyNode(options: {
       and(
         eq(knowledgeNodes.docsLibraryId, library.id),
         sql`btrim(${knowledgeNodes.systemKey}) = ${PROJECT_INFORMATION_ROOT_SYSTEM_KEY}`,
-        eq(knowledgeNodes.title, PROJECT_INFORMATION_HUB_TITLE),
+        inArray(knowledgeNodes.title, PROJECT_HUB_TITLES),
         isNull(knowledgeNodes.archivedAt),
         isNull(knowledgeNodes.parentId),
         eq(knowledgeNodes.rootPageId, knowledgeNodes.id),
@@ -701,6 +702,7 @@ export async function ensureProjectInformationHierarchyNode(options: {
         .values({
           docsLibraryId: resolvedDocsLibrary.id,
           systemKey: PROJECT_INFORMATION_TAG_SYSTEM_KEY,
+          definitionRole: "record_schema",
           name: "案件情報",
           baseType: "project_information",
           description: "案件概要、進捗、課題管理、決定事項、参照、Q&Aをまとめる正本ページ",

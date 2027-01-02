@@ -1,0 +1,56 @@
+{
+ "wall": {
+  "left": -6.0,
+  "top": -228.0,
+  "width": 1610.1,
+  "height": 1060,
+  "floor": 564
+ },
+ "fixtures": {
+  "desk": {
+   "width": 380,
+   "height": 182.5,
+   "top": 181.9,
+   "depth": 55.9
+  },
+  "sofa": {
+   "width": 485,
+   "height": 267.8
+  },
+  "shelf": {
+   "width": 280,
+   "height": 531.9
+  },
+  "plant": {
+   "width": 200,
+   "height": 299.9
+  },
+  "frame": {
+   "width": 150,
+   "height": 262.2,
+   "canvas": [
+    -73.8,
+    -205.4,
+    147.3,
+    143.0
+   ]
+  }
+ },
+ "gifts": {
+  "tea": {
+   "width": 40,
+   "height": 30.2,
+   "x": 118
+  },
+  "flower": {
+   "width": 36,
+   "height": 69.3,
+   "x": 122
+  },
+  "plush": {
+   "width": 56,
+   "height": 71.4,
+   "x": 124
+  }
+ }
+}

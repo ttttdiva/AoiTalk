@@ -1,4 +1,5 @@
-import React, { useCallback, useState } from "react";
+import { workspacePalette } from "../../../components/workspace-palette";
+import React, { useCallback, useRef, useState } from "react";
 import {
   FlatList,
   RefreshControl,
@@ -23,12 +24,16 @@ import { useProject } from "../../../contexts/ProjectContext";
 import { useAuth } from "../../../contexts/AuthContext";
 import { useNetworkStore } from "../../../stores/network";
 import { appsRepo } from "../../../repositories/apps";
+import { RepositoryCard } from "../../../components/apps/repository-card";
+import { repositoryReads, type Dashboard, type Read } from "../../../repositories/repository-reads";
 import type { AppSummary } from "../../../lib/apps-api";
 
-const SURFACE = "#1e1e2e";
-const BACKGROUND = "#11111b";
-const TEXT = "#cdd6f4";
-const MUTED = "#a6adc8";
+type ListedRepository = { id: string; name: string; kind: string; app_id?: string | null; parent_id?: string | null };
+
+const SURFACE = workspacePalette.surface;
+const BACKGROUND = workspacePalette.background;
+const TEXT = workspacePalette.text;
+const MUTED = workspacePalette.muted;
 
 function permissionLabel(permission: string | null | undefined): string {
   return permission ? `権限: ${permission}` : "権限情報なし";
@@ -78,8 +83,15 @@ export function AppListItem({ app, onPress }: { app: AppSummary; onPress: () => 
 export default function AppsListScreen() {
   const router = useRouter();
   const { selectedProjectId } = useProject();
-  const { isAuthenticated } = useAuth();
+  const { isAuthenticated, user } = useAuth();
   const online = useNetworkStore((state) => state.connected ?? state.online);
+  const actor = useRef(user?.user_id); actor.current = user?.user_id;
+  const canRegister = isAuthenticated && user?.role === "admin" && online;
+  const [repositories, setRepositories] = useState<Read<ListedRepository[]>>({ state: "unavailable", data: null });
+  const [dashboard, setDashboard] = useState<Read<Dashboard>>({ state: "unavailable", data: null });
+  const [filter, setFilter] = useState<"all" | "app" | "external" | "parent">("all");
+  const [registerKind, setRegisterKind] = useState<"external" | "parent" | null>(null);
+  const [registerPath, setRegisterPath] = useState("");
   const [apps, setApps] = useState<AppSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -91,16 +103,29 @@ export default function AppsListScreen() {
   const [creating, setCreating] = useState(false);
 
   const load = useCallback(async (force = false) => {
+    const requestedActor = user?.user_id;
+    setRepositories({ state: "unavailable", data: null });
+    setDashboard({ state: "unavailable", data: null });
+    setApps([]);
     setError(null);
+    const summary = await repositoryReads.dashboard();
+    const fallback = summary.state === "fresh" ? null : await repositoryReads.list();
+    const repos: Read<ListedRepository[]> = summary.state !== "unavailable" && (summary.state === "fresh" || fallback?.state === "unavailable") ? {
+      state: summary.state,
+      data: [...summary.data.parents.map(parent => ({ id: parent.id, name: parent.name, kind: "parent" })), ...summary.data.repos],
+    } : fallback!;
+    if (actor.current !== requestedActor) return;
+    setRepositories(repos);
+    setDashboard(summary);
     try {
       const next = await appsRepo.list({ projectId: selectedProjectId, force });
-      setApps(next);
+      if (actor.current === requestedActor) setApps(next);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Appsを読み込めませんでした");
     } finally {
       setLoading(false);
     }
-  }, [selectedProjectId]);
+  }, [selectedProjectId, user?.user_id]);
 
   useFocusEffect(
     useCallback(() => {
@@ -158,7 +183,7 @@ export default function AppsListScreen() {
         </View>
       ) : (
         <FlatList
-          data={apps}
+          data={filter === "all" || filter === "app" ? apps.filter(app => !repositories.data?.some(repo => repo.app_id === app.id)) : []}
           keyExtractor={(item) => item.id}
           contentContainerStyle={apps.length === 0 ? styles.emptyContent : styles.listContent}
           refreshControl={
@@ -179,9 +204,20 @@ export default function AppsListScreen() {
               }
             />
           )}
+          ListHeaderComponent={<View>
+            <Text style={styles.emptyTitle}>リポジトリ</Text>
+            <Text style={styles.cardMeta}>{repositories.state === "fresh" ? "最新" : repositories.state === "cached" ? "キャッシュ" : "リポジトリを取得できません"}</Text>
+            {canRegister ? <View style={{ flexDirection: "row" }}><Button onPress={() => setRegisterKind("external")}>リポジトリを足す</Button><Button onPress={() => setRegisterKind("parent")}>親フォルダを足す</Button></View> : null}
+            <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
+              {([['all', 'すべて'], ['app', 'AoiTalk の App'], ['external', '外'], ['parent', '親フォルダ']] as const).map(([value, title]) => <Button key={value} mode={filter === value ? "contained" : "text"} onPress={() => setFilter(value)}>{title}</Button>)}
+            </View>
+            {repositories.data?.filter((repo) => filter === "all" || (filter === "parent" ? !!repo.parent_id || repo.kind === "parent" : filter === "app" ? !!repo.app_id : !repo.app_id && !repo.parent_id && repo.kind !== "parent")).map((repo) => <RepositoryCard key={repo.id} name={repo.name} kind={repo.parent_id ? "parent" : repo.kind} work={dashboard.data?.repos.find((item) => item.id === repo.id) ?? null} onPress={() => router.push({ pathname: "/(tabs)/apps/repository/[repositoryId]", params: { repositoryId: repo.id } })} />)}
+            {repositories.data?.filter(repo => repo.kind === "parent").map(repo => <Button key={`scan-${repo.id}`} disabled={!canRegister || repositories.state !== "fresh" || creating} onPress={() => { setCreating(true); void repositoryReads.rescan(repo.id).then(() => load(true)).catch(e => setError(e instanceof Error ? e.message : "再走査に失敗しました")).finally(() => setCreating(false)); }}>{repo.name} を再走査</Button>)}
+            <Text style={styles.emptyTitle}>利用できる App</Text>
+          </View>}
           ListEmptyComponent={
             <View style={styles.empty}>
-              <Icon source="application-brackets-outline" size={42} color="#585b70" />
+              <Icon source="application-brackets-outline" size={42} color={workspacePalette.dim} />
               <Text style={styles.emptyTitle}>Appsはまだありません</Text>
               <Text style={styles.emptyText}>
                 App を作成すると、Project・Task・Chatとの関係と実行状況をここで確認できます。
@@ -194,13 +230,18 @@ export default function AppsListScreen() {
         <FAB
           icon="plus"
           label="Appを作成"
-          color="#11111b"
+          color={workspacePalette.background}
           style={styles.fab}
           onPress={() => setCreateVisible(true)}
           accessibilityLabel="Appを作成"
         />
       ) : null}
       <Portal>
+        <Dialog visible={registerKind !== null} onDismiss={() => setRegisterKind(null)}>
+          <Dialog.Title>{registerKind === "parent" ? "親フォルダを登録" : "リポジトリを登録"}</Dialog.Title>
+          <Dialog.Content><TextInput label="サーバー上の絶対パス" value={registerPath} onChangeText={setRegisterPath} /></Dialog.Content>
+          <Dialog.Actions><Button onPress={() => setRegisterKind(null)}>キャンセル</Button><Button disabled={!canRegister || repositories.state !== "fresh" || !registerPath.trim() || creating} onPress={() => { if (!registerKind) return; setCreating(true); void repositoryReads.create({ kind: registerKind, path: registerPath.trim() }).then(async () => { setRegisterKind(null); setRegisterPath(""); await load(true); }).catch((e) => setError(e instanceof Error ? e.message : "登録に失敗しました")).finally(() => setCreating(false)); }}>登録</Button></Dialog.Actions>
+        </Dialog>
         <Dialog visible={createVisible} onDismiss={() => !creating && setCreateVisible(false)}>
           <Dialog.Title>Appを作成</Dialog.Title>
           <Dialog.Content>
@@ -244,17 +285,17 @@ export default function AppsListScreen() {
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: BACKGROUND },
   centered: { flex: 1, justifyContent: "center", alignItems: "center" },
-  listContent: { padding: 12, paddingBottom: 100 },
+  listContent: { paddingHorizontal: 8, paddingTop: 6, paddingBottom: 88 },
   emptyContent: { flexGrow: 1, justifyContent: "center", padding: 24 },
-  card: { backgroundColor: SURFACE, borderRadius: 14, marginBottom: 10 },
-  cardTouchable: { alignSelf: "stretch", borderRadius: 14, overflow: "hidden" },
+  card: { backgroundColor: SURFACE, borderRadius: 8, marginBottom: 4, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: workspacePalette.border },
+  cardTouchable: { alignSelf: "stretch", borderRadius: 8, overflow: "hidden" },
   cardRow: { minWidth: 0, flexDirection: "row", alignItems: "center", paddingHorizontal: 12, paddingVertical: 12 },
-  iconCircle: { width: 42, height: 42, flexShrink: 0, borderRadius: 21, backgroundColor: "#313244", justifyContent: "center", alignItems: "center", marginRight: 10 },
+  iconCircle: { width: 42, height: 42, flexShrink: 0, borderRadius: 21, backgroundColor: workspacePalette.raised, justifyContent: "center", alignItems: "center", marginRight: 10 },
   cardCopy: { flex: 1, minWidth: 0, alignItems: "stretch" },
   cardTitle: { width: "100%", minWidth: 0, flexShrink: 1, color: TEXT, fontWeight: "700", fontSize: 16 },
   cardSlug: { width: "100%", minWidth: 0, flexShrink: 1, color: MUTED, fontSize: 12, marginTop: 2 },
   cardMeta: { width: "100%", minWidth: 0, flexShrink: 1, color: MUTED, fontSize: 12, marginTop: 2 },
-  cardDescription: { width: "100%", minWidth: 0, flexShrink: 1, color: "#bac2de", fontSize: 13, marginTop: 5 },
+  cardDescription: { width: "100%", minWidth: 0, flexShrink: 1, color: workspacePalette.secondary, fontSize: 13, marginTop: 5 },
   cardRelated: { width: "100%", minWidth: 0, flexShrink: 1, color: "#89b4fa", fontSize: 12, marginTop: 5 },
   empty: { alignItems: "center", gap: 8 },
   emptyTitle: { color: TEXT, fontSize: 18, fontWeight: "700", marginTop: 8 },

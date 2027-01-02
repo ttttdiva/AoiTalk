@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
+from .app_repository_git_settings import GIT_PATH_FLAGS
 from .app_storage import (
     APP_GITIGNORE_TEXT,
     AppStorageError,
@@ -63,7 +64,7 @@ class AppGitService:
             raise AppGitError("git が見つかりません")
         try:
             return subprocess.run(
-                [str(self.git), *args],
+                [str(self.git), *GIT_PATH_FLAGS, *args],
                 cwd=workspace,
                 text=True,
                 encoding="utf-8",
@@ -72,6 +73,7 @@ class AppGitService:
                 check=check,
                 timeout=timeout,
                 env=env,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         except subprocess.CalledProcessError as exc:
             detail = (exc.stderr or exc.stdout or "").strip()
@@ -99,7 +101,7 @@ class AppGitService:
             if branch == "master":
                 self._run(workspace, "branch", "-M", "main")
         self._run(workspace, "config", "core.autocrlf", "false")
-        added = ensure_app_gitignore(workspace)
+        added = ensure_app_gitignore(workspace) if (workspace / ".gitignore").exists() else []
         if added:
             logger.warning(
                 "App .gitignore に必須ルールを補完しました (app=%s): %s",
@@ -145,26 +147,14 @@ class AppGitService:
         return paths
 
     def status(self, app_id: str | UUID) -> dict[str, Any]:
-        workspace = self.initialize(app_id)
-        status = self._run(workspace, "status", "--porcelain=v1", "--branch", check=False)
-        lines = [line for line in status.stdout.splitlines() if line]
-        branch = None
-        files: list[dict[str, str]] = []
-        for line in lines:
-            if line.startswith("## "):
-                branch = line[3:].split("...", 1)[0]
-                continue
-            if len(line) >= 3:
-                files.append({"code": line[:2], "path": line[3:]})
-        revision = self._resolve_head(workspace)
-        return {
-            "available": True,
-            "clean": not files,
-            "dirty": bool(files),
-            "branch": branch,
-            "revision": revision,
-            "files": files,
-        }
+        """Inspect an existing workspace without initializing or repairing it."""
+        from .app_repository_service import RepositoryError, read_git_status
+
+        try:
+            return read_git_status(self.workspace(app_id))
+        except (RepositoryError, OSError):
+            return {"available": False, "clean": None, "dirty": None,
+                    "branch": None, "revision": None, "files": []}
 
     def checkpoint(self, app_id: str | UUID, message: str, actor: str = "app") -> str | None:
         workspace = self.initialize(app_id)

@@ -3,7 +3,7 @@ import { bridgeConnectionApi, bridgeConnectionLabelsValid, bridgeConnectionPrevi
 import type { PlatformAccount } from "./media-operations-setup-api";
 
 const request = vi.hoisted(() => vi.fn());
-vi.mock("./agent-employees-api", () => ({ employeeRequest: request }));
+vi.mock("./agents-api", () => ({ agentRequest: request }));
 const account = { id: "existing-slot", owner_user_id: "owner", project_id: "brand-project", persona_id: "persona", platform: "x", status: "paused", account_ref: "sns-v6:brand:x", connection_id: null, current_revision: { id: "revision", platform_account_id: "existing-slot", owner_user_id: "owner", project_id: "brand-project", content_hash: "a".repeat(64) } } as PlatformAccount;
 const context = { context_id: "11111111-1111-4111-8111-111111111111", context_epoch: "22222222-2222-4222-8222-222222222222" };
 const input: BridgeConnectionPreviewRequest = { owner_user_id: "owner", project_id: "brand-project", persona_id: "persona", expected_account_revision_id: "revision", expected_account_revision_hash: "a".repeat(64), account_ref: "@Own_Brand", device_id: "own-pc", tab_id: 7, browser_context_label: "Brand A profile", google_account_label: null };

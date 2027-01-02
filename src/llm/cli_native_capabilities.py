@@ -23,18 +23,87 @@ import inspect
 import os
 import platform
 import sys
+import uuid
 from contextvars import ContextVar
+from contextlib import contextmanager
+from enum import Enum
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
+from src.runtime_paths import HOME_ROOT
 from ..tools.registry import ToolRegistry
 from ..features import Features
 
 logger = logging.getLogger(__name__)
 
-_issued_native_delegation_proof: ContextVar[Any | None] = ContextVar(
-    "issued_native_delegation_proof", default=None
-)
+
+class _NativeControlBranch(Enum):
+    WORKSPACE_BINDING_MISSING = "workspace_binding_missing"
+    NATIVE_NOT_ALLOWED = "native_not_allowed"
+    RUN_SCOPE_MISSING = "run_scope_missing"
+    NATIVE_AUTHORITY_DENIED = "native_authority_denied"
+    PHASE_PROOF_UNAVAILABLE = "phase_proof_unavailable"
+    PHASE_BACKEND_MISMATCH = "phase_backend_mismatch"
+    PHASE_ARGS_UNAVAILABLE = "phase_args_unavailable"
+    PHASE_CONTROLS_MISMATCH = "phase_controls_mismatch"
+    STRICT_MCP_UNSUPPORTED = "strict_mcp_unsupported"
+    DIALOGUE_BINDING_MISSING = "dialogue_binding_missing"
+    DIALOGUE_BINDING_MISMATCH = "dialogue_binding_mismatch"
+    DIALOGUE_WORKSPACE_MISSING = "dialogue_workspace_missing"
+    DIALOGUE_WORKSPACE_INVALID = "dialogue_workspace_invalid"
+    SCOPE_PROOF_MISSING = "scope_proof_missing"
+    SCOPE_PROOF_LEASE_REJECTED = "scope_proof_lease_rejected"
+    SCOPE_PROOF_LEASE_EXPIRED = "scope_proof_lease_expired"
+    SCOPE_PROOF_LEASE_INCOMPLETE = "scope_proof_lease_incomplete"
+    SCOPE_PROOF_RUN_REJECTED = "scope_proof_run_rejected"
+    NATIVE_AUTHORITY_ERROR = "native_authority_error"
+    CODEX_ROOT_MARKER_MISSING = "codex_root_marker_missing"
+    CODEX_DIALOGUE_POLICY_REJECTED = "codex_dialogue_policy_rejected"
+    CODEX_SCOPE_PROOF_UNAVAILABLE = "codex_scope_proof_unavailable"
+    MCP_DISABLE_UNAVAILABLE = "mcp_disable_unavailable"
+    ALLOWLIST_BUILDER_MISSING = "allowlist_builder_missing"
+    ALLOWLIST_ERROR = "allowlist_error"
+    ALLOWLIST_UNAVAILABLE = "allowlist_unavailable"
+    FORMAL_MCP_BUILDER_MISSING = "formal_mcp_builder_missing"
+    FORMAL_MCP_ERROR = "formal_mcp_error"
+    FORMAL_RUN_MISMATCH = "formal_run_mismatch"
+
+
+class _NativeGuardStage(Enum):
+    PREFLIGHT = "preflight"
+    INITIAL_CONTROLS = "initial_controls"
+    STRICT_CONTROLS = "strict_controls"
+
+
+_native_guard_stage = ContextVar("native_guard_stage", default=_NativeGuardStage.PREFLIGHT)
+
+
+@contextmanager
+def _native_guard_stage_scope(stage: _NativeGuardStage):
+    token = _native_guard_stage.set(stage)
+    try:
+        yield
+    finally:
+        _native_guard_stage.reset(token)
+
+
+def _native_guard_run_id() -> str:
+    try:
+        from ..services.agent_run_service import get_current_agent_run_id
+        value = get_current_agent_run_id()
+        if type(value) is str and len(value) == 36 and str(uuid.UUID(value)) == value:
+            return value
+    except Exception:
+        pass
+    return "unavailable"
+
+
+def _log_native_control_branch(reason: _NativeControlBranch) -> None:
+    if type(reason) is _NativeControlBranch:
+        run_id = _native_guard_run_id()
+        stage = _native_guard_stage.get().value
+        logger.warning("CLI native control branch: %s run_id=%s stage=%s", reason.value, run_id, stage,
+                       extra={"native_guard_run_id": run_id, "native_guard_stage": stage})
 
 NATIVE_READ = "read"
 NATIVE_EDIT = "edit"
@@ -44,7 +113,7 @@ NATIVE_SHELL = "shell"
 # them redundant.  Managed-workspace / Docs placement / user-file tools and
 # ``bm25_search`` are intentionally absent: they carry AoiTalk authorization.
 # ``get_repo_map`` is an AoiTalk analysis (not a native primitive) and stays a
-# bridge, matching the Agent Team CLI capability mapping.
+# bridge, matching the Agent CLI capability mapping.
 CLI_NATIVE_READ_TOOL_NAMES: frozenset[str] = frozenset(
     {"read_file", "list_directory", "search_files"}
 )
@@ -87,7 +156,7 @@ _BUNDLED_MCP_ENTRY_MODULE = "src.mcp_server_entry"
 # server configuration must additionally opt into the formal work-context
 # contract below; a display name alone never grants MCP access.
 FORMAL_AGENT_MCP_SERVER_KEYS: frozenset[str] = frozenset(
-    {"agent_activity", "agent_dialogue", "dialogue8", "agent_dialogue8"}
+    {"agent_activity"}
 )
 _FORMAL_AGENT_ENTRY_MODULE = "src.mcp_server_entry"
 _FORMAL_AGENT_SERVER_SETTING_KEYS = frozenset(
@@ -141,166 +210,33 @@ def _agent_execution_active(client: Any | None = None) -> bool:
         return bool(getattr(client, "_agent_native_scope_required", False))
 
 
-def _agent_dialogue_policy(client: Any | None) -> tuple[bool, bool, bool] | None:
-    """Return ``(bound, readonly, native_allowed)`` for a CLI Agent client.
-
-    A client marker alone is not a workspace authority.  The adapter attaches
-    an immutable ``AgentDialogueWorkspace`` plus an active lease; the native
-    gate rechecks both before every provider invocation.  ``None`` keeps the
-    legacy context-only compatibility path used by older gate unit tests.
-    """
-
-    if client is None:
+def _agent_run_policy(client: Any | None) -> tuple[bool, bool, bool] | None:
+    """Project the active run scope to CLI native capabilities."""
+    if client is None or not bool(getattr(client, "_agent_native_scope_required", False)):
         return None
-    if not bool(getattr(client, "_agent_native_scope_required", False)):
-        return None
-    # The ephemeral client marker and workspace are not authority on their
-    # own.  Provider execution may hop to a worker thread where the
-    # ``TurnContext`` was lost; in that case the native authority guard would
-    # see no binding and (for historical compatibility) return an allowed
-    # decision.  Require the exact server-issued binding that the client was
-    # built with to still be present on the current turn before exposing any
-    # provider-native tools.
-    try:
-        from ..services.turn_context import get_turn_context
-
-        context_binding = getattr(get_turn_context(), "agent_execution_binding", None)
-    except Exception:
-        context_binding = None
-    client_binding = getattr(client, "_agent_execution_binding", None)
-    if context_binding is None or client_binding is None:
+    scope = _current_run_scope()
+    if scope is None:
         return (False, False, False)
-    if context_binding is not client_binding:
-        return (False, False, False)
-    workspace = getattr(client, "_agent_dialogue_workspace", None)
-    if workspace is None:
-        return (False, False, False)
-    try:
-        from ..services.agent_dialogue_workspace import AgentDialogueWorkspace
-
-        if not isinstance(workspace, AgentDialogueWorkspace):
-            return (False, False, False)
-        workspace.assert_provider_entry()
-    except Exception:
-        return (False, False, False)
-    return (
-        True,
-        bool(getattr(workspace, "readonly", False)),
-        bool(getattr(workspace, "native_allowed", False)),
-    )
-
-
-def _native_delegation_phase_proof(client: Any | None) -> Any | None:
-    """Validate the distinct, server-issued readonly delegation proof."""
-    from ..services.agent_delegation_native_scope import NativeDelegationScopeProof
-    from ..services.turn_context import get_turn_context
-    from ..security.harness_execution_scope import get_current_harness_execution_scope
-    from .tool_policy import get_current_agent_tool_scope
-    from .cli_backends.codex import CodexCLIBackend
-    from pathlib import Path
-
-    proof = getattr(client, "_agent_native_scope_proof", None)
-    if (type(proof) is not NativeDelegationScopeProof
-            or proof is not _issued_native_delegation_proof.get()
-            or type(getattr(client, "cli_backend", None)) is not CodexCLIBackend):
-        return None
-    try:
-        proof.assert_context(client)
-        workspace = proof.workspace
-        scope = workspace.native_scope
-        turn = get_turn_context()
-        tools = get_current_agent_tool_scope()
-        if (not workspace.readonly or not workspace.native_allowed
-                or scope.workspace_access_level != "read"
-                or get_current_harness_execution_scope() is not proof.issued_scope
-                or str(getattr(client.cli_backend, "_model", "") or "") != str(workspace.model_id)
-                or not isinstance(tools, dict) or tools.get("tool_ids") != frozenset()
-                or str(turn.user_id) != proof.owner_id or str(turn.session_id) != proof.session_id
-                or str(turn.project_id) != proof.project_id
-                or str(getattr(client, "session_user_id", None)) != proof.owner_id
-                or str(getattr(client, "current_session_id", None)) != proof.session_id
-                or str(getattr(client, "current_project_id", None)) != proof.project_id
-                or Path(workspace.working_directory).resolve() != Path(scope.canonical_root).resolve()):
-            return None
-    except Exception:
-        return None
-    return proof
-
-
-def _codex_aoidots_agent_execution(client: Any | None) -> bool:
-    """Recognize only the server-marked AoiDots Root/Worker Codex lane."""
-
-    if client is None:
-        return False
-    backend = getattr(client, "cli_backend", None)
-    name_getter = getattr(backend, "get_provider_name", None)
-    provider = str(name_getter() if callable(name_getter) else "").strip().casefold()
-    if provider not in {"codex cli", "codex-cli"}:
-        return False
-    if not bool(getattr(client, "_agent_native_scope_required", False)):
-        logger.info("AoiDots Codex lane not used: client is not an Agent client")
-        return False
-    marker = getattr(client, "_agent_root_scope_marker", None)
-    if not isinstance(marker, Mapping) or str(marker.get("scope_kind") or "") not in {
-        "aoidots",
-        "agent_dialogue",
-    }:
-        # Falling out of this lane sends Codex to the WSL sandbox, where the
-        # host CLI and its ChatGPT login do not exist.  Say why.
-        logger.warning("AoiDots Codex lane not used: scope marker is missing")
-        return False
-    policy = _agent_dialogue_policy(client)
-    if policy is None or not policy[0] or not policy[2]:
-        logger.warning("AoiDots Codex lane not used: dialogue policy=%s", policy)
-        return False
-    if _agent_native_scope_proof(client) is None:
-        logger.warning("AoiDots Codex lane not used: scope proof is unavailable")
-        return False
-    return True
-
-
-def _agent_native_scope_proof(client: Any | None) -> Any | None:
-    """Return the exact server-issued proof attached to one isolated client."""
-
-    proof = getattr(client, "_agent_native_scope_proof", None) if client is not None else None
-    if proof is None:
-        return None
-    try:
-        proof.assert_lease()
-        proof.assert_run(getattr(proof, "run_id", None))
-    except Exception:
-        return None
-    return proof
+    access = scope.workspace_access_level
+    return (True, access != "write", access != "none")
 
 
 def _formal_agent_work_context(client: Any | None) -> dict[str, str] | None:
-    """Build the minimum opaque context a formal Agent MCP server must check."""
-
-    proof = _agent_native_scope_proof(client)
-    binding = getattr(client, "_agent_execution_binding", None) if client is not None else None
-    if proof is None or binding is None:
-        return None
+    """Carry the current Chat Run identity to the first-party MCP server."""
     try:
         from ..services.agent_run_service import get_current_agent_run_id
-
-        current_run_id = str(get_current_agent_run_id() or "").strip()
+        from ..services.turn_context import get_turn_context
+        turn = get_turn_context()
+        values = {
+            "run_id": str(get_current_agent_run_id() or "").strip(),
+            "session_id": str(turn.session_id or "").strip(),
+            "agent_id": str(turn.agent_id or "").strip(),
+            "agent_revision_id": str(turn.agent_revision_id or "").strip(),
+        }
     except Exception:
-        current_run_id = ""
-    if current_run_id and current_run_id != str(proof.run_id):
         return None
-    return {
-        "run_id": str(proof.run_id),
-        "work_item_id": str(proof.work_item_id),
-        "session_id": str(proof.session_id),
-        "agent_id": str(proof.agent_id),
-        "agent_revision_id": str(proof.agent_revision_id),
-        "binding_id": str(proof.binding_id),
-        "binding_snapshot_hash": str(proof.binding_snapshot_hash),
-        "capability_manifest_digest": str(proof.capability_manifest_digest),
-        "authority_digest": str(proof.authority_digest),
-        "lease_owner": str(proof.lease_owner),
-        "lease_token": str(proof.lease_token),
-    }
+    binding = getattr(client, "_agent_execution_binding", None)
+    return values if binding is not None and all(values.values()) else None
 
 
 def _agent_tool_free_invocation_controls(
@@ -328,6 +264,19 @@ def _agent_tool_free_invocation_controls(
             "extra_args": list(tool_free_args),
         }
     return None
+
+
+def _backend_supports_isolated_chat_lane(backend: Any) -> bool:
+    """Return whether ``backend`` provides an isolated chat lane via ``disable_native_tools``."""
+
+    if getattr(backend, "supports_isolated_chat_lane", None) is not True:
+        return False
+    try:
+        return "disable_native_tools" in inspect.signature(
+            backend.execute_prompt
+        ).parameters
+    except (AttributeError, TypeError, ValueError):
+        return False
 
 
 def _agent_native_mcp_disable_args(
@@ -576,7 +525,7 @@ def _trusted_formal_agent_mcp_launch(
         if any(str(key).upper() in _FORMAL_AGENT_ENV_SHADOW_KEYS for key in env):
             return False
 
-    repo_root = Path(__file__).resolve().parents[2]
+    repo_root = HOME_ROOT
     trusted_python_paths = {
         os.path.normcase(os.path.normpath(str(Path(sys.executable).resolve()))),
         os.path.normcase(os.path.normpath(str(repo_root / "venv" / "Scripts" / "python.exe"))),
@@ -614,9 +563,6 @@ def _formal_agent_mcp_server(
     return True
 
 
-_CODEX_AOIDOTS_MCP_ATTESTATION = type("_CodexAoiDotsMcpAttestation", (str,), {})("verified")
-
-
 def formal_agent_mcp_servers_for_cli_backend(
     mcp_servers: Mapping[str, Any] | None,
     backend: Any,
@@ -627,41 +573,12 @@ def formal_agent_mcp_servers_for_cli_backend(
 
     if not _agent_execution_active(client):
         return {}
-    policy = _agent_dialogue_policy(client)
-    if policy is None or not policy[0] or not policy[2]:
-        return {}
     if not bool(getattr(backend, "supports_formal_agent_mcp", False)):
         return {}
     context = _formal_agent_work_context(client)
     if context is None:
         return {}
     configured = dict(mcp_servers or {})
-    codex_aoidots = _codex_aoidots_agent_execution(client)
-    if codex_aoidots:
-        for name in ("agent_activity", "dialogue8"):
-            configured.setdefault(
-                name,
-                {
-                    "command": sys.executable,
-                    "args": ["-m", _FORMAL_AGENT_ENTRY_MODULE, name],
-                },
-            )
-    root_startup_required = False
-    if codex_aoidots and not getattr(client, "_agent_native_phase_required", False):
-        from .openai_compatible_local_engine import OpenAICompatibleLocalClient
-
-        binding = getattr(client, "_agent_execution_binding", None)
-        marker = getattr(client, "_agent_root_scope_marker", None)
-        binding_marker = getattr(binding, "_root_scope_marker", None)
-        root_startup_required = (
-            isinstance(marker, Mapping)
-            and isinstance(binding_marker, Mapping)
-            and dict(marker) == dict(binding_marker)
-            and (
-                OpenAICompatibleLocalClient._is_bound_aoidots_root_turn(client)
-                or OpenAICompatibleLocalClient._is_bound_root_dialogue_turn(client)
-            )
-        )
     result: dict[str, Any] = {}
     for name, settings in configured.items():
         if not _formal_agent_mcp_server(name, settings, context=context):
@@ -671,10 +588,6 @@ def formal_agent_mcp_servers_for_cli_backend(
         copied = dict(settings)
         copied.pop("_aoitalk_root_mcp_startup_required", None)
         copied["_aoitalk_formal_agent_context"] = dict(context)
-        if codex_aoidots:
-            copied["_aoitalk_codex_aoidots_attested"] = _CODEX_AOIDOTS_MCP_ATTESTATION
-            if root_startup_required:
-                copied["_aoitalk_root_mcp_startup_required"] = True
         result[str(name)] = copied
     return result
 
@@ -713,7 +626,10 @@ def current_cli_mcp_servers(
             client=client,
         )
     required = {
-        "web_search": ("web_search",), "x_search": ("grok_x_search",),
+        "web_search": ("web_search",),
+        # edition:personal begin sns
+        "x_search": ("grok_x_search",),
+        # edition:personal end sns
         "media": ("media_assistant",), "os_operations": ("read_file",),
         "memory_knowledge": ("memory_search", "knowledge_search"),
     }
@@ -723,7 +639,7 @@ def current_cli_mcp_servers(
         if not isinstance(settings, dict):
             return False
         if formal_agent_context and str(name) in FORMAL_AGENT_MCP_SERVER_KEYS:
-            # AoiDots Root/Worker authority is checked by the first-party
+            # Agent authority is checked by the first-party
             # receiver on every call; ordinary mcp_enabled=false does not
             # suppress this server-owned bridge.
             return True
@@ -757,8 +673,6 @@ def _ordinary_chat_mcp_integration_off(config: Any) -> bool:
         _policy_config_bool,
         _policy_config_get,
         _runtime_capability_for_tool,
-        get_current_agent_dialogue_authority,
-        get_current_agent_team_role,
         get_current_agent_tool_scope,
         get_current_agent_workspace_scope,
     )
@@ -767,9 +681,7 @@ def _ordinary_chat_mcp_integration_off(config: Any) -> bool:
         not Features.is_enterprise()
         and not _agent_execution_active()
         and _current_run_scope() is None
-        and get_current_agent_team_role() is None
         and get_current_agent_tool_scope() is None
-        and get_current_agent_dialogue_authority() is None
         and get_current_agent_workspace_scope() is None
         and not _policy_config_bool(
             _policy_config_get(config, "mcp_enabled", True), default=True,
@@ -799,19 +711,6 @@ def native_cli_feature_gate_args(
     from .tool_policy import _policy_config_get
 
     disabled = disabled_cli_native_features(config) if disabled_features is None else disabled_features
-    if getattr(client, "_agent_native_phase_required", False):
-        if _native_delegation_phase_proof(client) is None:
-            return None
-        return backend.native_delegation_phase_args()
-    if _codex_aoidots_agent_execution(client):
-        aoidots_gate = getattr(backend, "aoidots_agent_feature_gate_args", None)
-        if callable(aoidots_gate):
-            try:
-                args = aoidots_gate(disabled)
-            except Exception:
-                logger.error("AoiDots Codex capability arguments failed", exc_info=True)
-                return None
-            return None if args is None else [str(item) for item in args]
     gate = getattr(backend, "native_feature_gate_args", None)
     args = gate(disabled) if disabled and callable(gate) else ([] if not disabled else None)
     if args is None:
@@ -851,53 +750,110 @@ def native_cli_invocation_controls(
     """Return enforced controls, or refuse a backend with no safe fallback."""
     from .tool_policy import _runtime_capability_for_tool
 
-    if getattr(client, "_agent_native_phase_required", False):
-        if _native_delegation_phase_proof(client) is None or backend is not client.cli_backend:
-            return None
-        try:
-            return {"extra_args": backend.native_delegation_phase_args()}
-        except (AttributeError, TypeError):
-            return None
+    def tool_free(reason: str, *, allow_isolated_chat_lane: bool = False) -> dict | None:
+        controls = _agent_tool_free_invocation_controls(backend)
+        if (
+            controls is None
+            and allow_isolated_chat_lane
+            and _backend_supports_isolated_chat_lane(backend)
+        ):
+            return {"disable_native_tools": True, "extra_args": []}
+        if controls is None:
+            logger.info("native controls unavailable: reason=%s backend=%s", reason, type(backend).__name__)
+        return controls
 
     if _agent_execution_active(client):
-        dialogue_policy = _agent_dialogue_policy(client)
+        # A Chat Run can expose its first-party activity MCP without owning a
+        # Job workspace or a WorkItem lease.  No native repository tools are
+        # added when the turn has no workspace scope.
+        if _formal_agent_work_context(client) and _current_run_scope() is None:
+            servers = current_cli_mcp_servers(
+                config, backend, getattr(client, "_mcp_servers", {}),
+                include_native_duplicates=True, client=client,
+            )
+            builder = getattr(backend, "get_mcp_args", None)
+            allowlist = getattr(backend, "native_agent_tool_allowlist_args", None)
+            if servers and callable(builder) and callable(allowlist):
+                mcp_args = builder(servers)
+                allowed_args = allowlist(frozenset(), tuple(sorted(servers)))
+                if mcp_args and allowed_args is not None:
+                    return {"extra_args": [
+                        *_remove_mcp_wildcard_deny(native_args or (), allowed_mcp_servers=servers),
+                        *mcp_args, *allowed_args,
+                    ]}
+        dialogue_policy = _agent_run_policy(client)
         if dialogue_policy is not None:
             workspace_bound, readonly, native_allowed = dialogue_policy
             if not workspace_bound:
+                _log_native_control_branch(_NativeControlBranch.WORKSPACE_BINDING_MISSING)
                 # A real ephemeral Agent client must have an active session
                 # workspace before any provider process starts.  The
-                # provider may still use its attested tool-free lane, but it
-                # must never receive a native allowlist without that proof.
-                return _agent_tool_free_invocation_controls(backend)
+                # provider may still use its attested tool-free lane or
+                # isolated chat lane, but it must never receive a native
+                # allowlist without that proof.
+                return tool_free("workspace_binding_missing", allow_isolated_chat_lane=True)
             if not native_allowed:
+                _log_native_control_branch(_NativeControlBranch.NATIVE_NOT_ALLOWED)
                 # Framework-tool turns use the common AoiTalk JSON loop.  Do
                 # not allow the provider's ambient filesystem/shell/MCP
                 # surface even when an AgentRunScope happens to be present.
-                return _agent_tool_free_invocation_controls(backend)
+                return tool_free("native_not_allowed", allow_isolated_chat_lane=True)
         # A Chat Agent must never enter a provider process with its native
         # filesystem/shell/apply-patch surface merely because the human is
         # allowed to use that project.  Without an already-issued finite
-        # AgentRunScope, keep the conversation lane available only when the
-        # provider can prove a tool-free invocation.  Codex deliberately
-        # advertises ``supports_tool_free_capability_gates=False`` and is
-        # denied here before its subprocess starts.
+        # AgentRunScope, keep the conversation lane available via an attested
+        # tool-free lane or isolated chat lane.
         scope = _current_run_scope()
         if scope is None:
-            return _agent_tool_free_invocation_controls(
-                backend,
-            )
+            _log_native_control_branch(_NativeControlBranch.RUN_SCOPE_MISSING)
+            return tool_free("run_scope_missing", allow_isolated_chat_lane=True)
 
         # An issued repository scope is still subject to the current Agent
         # authority.  Native read/edit/shell calls bypass RegistryToolRouter,
         # so map the finite capability set back through the same per-call
         # AgentAuthorityResolver intersection before starting the provider.
         native_capabilities = native_repository_capabilities(backend)
+        if getattr(client, "_consulting_chat", False):
+            # The ordinary chat works directly: native read/edit/shell match
+            # the MCP catalog (create/edit/delete_file, execute_command).
+            # The capability-ceiling intersection below still applies.
+            if getattr(backend, "supports_tool_free_capability_gates", None) is False:
+                return tool_free("consulting_tool_free_unsupported", allow_isolated_chat_lane=True)
+            native_capabilities &= frozenset({NATIVE_READ, NATIVE_EDIT, NATIVE_SHELL})
         if dialogue_policy is not None and readonly:
             # A readonly Dialogue may use provider-native read only when the
             # issued scope and provider attest that capability.  Edits/shell
             # remain disabled at this boundary.
             native_capabilities &= frozenset({NATIVE_READ})
-        if native_capabilities:
+        proof = getattr(client, "_agent_native_scope_proof", None)
+        if proof is not None and getattr(proof, "work_item_id", None) == "":
+            # A Chat turn has no WorkItem. Its pinned binding is the source
+            # of both capability and tool exposure for native tools too.
+            from .tool_policy import agent_revision_tool_id_permits
+
+            binding = getattr(client, "_agent_execution_binding", None)
+            ceiling = frozenset(getattr(binding, "capability_ceiling", ()) or ())
+            tool_ids = getattr(client, "_agent_tool_ids", None)
+            required = {
+                NATIVE_READ: "workspace_read",
+                NATIVE_EDIT: "workspace_write",
+                NATIVE_SHELL: "command_execute",
+            }
+            advertised_capabilities = native_capabilities
+            native_capabilities = frozenset(
+                capability for capability in native_capabilities
+                if required[capability] in ceiling
+                and all(
+                    agent_revision_tool_id_permits(name, tool_ids=tool_ids) is not False
+                    for name in _TOOLS_BY_CAPABILITY[capability]
+                )
+            )
+            if (
+                native_capabilities != advertised_capabilities
+                and getattr(backend, "supports_tool_free_capability_gates", None) is False
+            ):
+                return tool_free("capability_ceiling_unsupported", allow_isolated_chat_lane=True)
+        elif native_capabilities:
             try:
                 from ..services.agent_authority_guard import (
                     guard_agent_native_capabilities_sync,
@@ -915,12 +871,11 @@ def native_cli_invocation_controls(
                     config=config,
                 )
             except Exception:
-                logger.error("Agent native authority resolution failed", exc_info=True)
+                _log_native_control_branch(_NativeControlBranch.NATIVE_AUTHORITY_ERROR)
                 decision = None
             if decision is None or not decision.allowed:
-                return _agent_tool_free_invocation_controls(
-                    backend,
-                )
+                _log_native_control_branch(_NativeControlBranch.NATIVE_AUTHORITY_DENIED)
+                return tool_free("native_authority_denied", allow_isolated_chat_lane=True)
 
         # MCP is a provider-owned side effect surface.  The configured
         # AoiTalk server list is not an exhaustive host/native-session list,
@@ -940,12 +895,12 @@ def native_cli_invocation_controls(
             allowed_mcp_servers=formal_mcp_servers,
         )
         if mcp_disable_args is None:
-            return _agent_tool_free_invocation_controls(
-                backend,
-            )
+            _log_native_control_branch(_NativeControlBranch.MCP_DISABLE_UNAVAILABLE)
+            return tool_free("mcp_disable_unavailable", allow_isolated_chat_lane=True)
         allowlist_builder = getattr(backend, "native_agent_tool_allowlist_args", None)
         if not callable(allowlist_builder):
-            return _agent_tool_free_invocation_controls(backend)
+            _log_native_control_branch(_NativeControlBranch.ALLOWLIST_BUILDER_MISSING)
+            return tool_free("allowlist_builder_missing", allow_isolated_chat_lane=True)
         try:
             try:
                 allowlist_args = allowlist_builder(
@@ -957,22 +912,24 @@ def native_cli_invocation_controls(
                 # production Claude backend implements the two-argument form.
                 allowlist_args = allowlist_builder(native_capabilities)
         except Exception:
-            logger.error("Agent native tool allowlist resolution failed", exc_info=True)
-            return _agent_tool_free_invocation_controls(backend)
+            _log_native_control_branch(_NativeControlBranch.ALLOWLIST_ERROR)
+            return tool_free("allowlist_error", allow_isolated_chat_lane=True)
         if allowlist_args is None:
-            return _agent_tool_free_invocation_controls(backend)
+            _log_native_control_branch(_NativeControlBranch.ALLOWLIST_UNAVAILABLE)
+            return tool_free("allowlist_unavailable", allow_isolated_chat_lane=True)
         formal_mcp_args: list[str] = []
         if formal_mcp_servers:
             mcp_builder = getattr(backend, "get_mcp_args", None)
             if not callable(mcp_builder):
-                return _agent_tool_free_invocation_controls(backend)
+                _log_native_control_branch(_NativeControlBranch.FORMAL_MCP_BUILDER_MISSING)
+                return tool_free("formal_mcp_builder_missing", allow_isolated_chat_lane=True)
             try:
                 formal_mcp_args = [
                     str(item) for item in (mcp_builder(formal_mcp_servers) or [])
                 ]
             except Exception:
-                logger.error("formal Agent MCP argument resolution failed", exc_info=True)
-                return _agent_tool_free_invocation_controls(backend)
+                _log_native_control_branch(_NativeControlBranch.FORMAL_MCP_ERROR)
+                return tool_free("formal_mcp_error", allow_isolated_chat_lane=True)
         native_prefix = (
             _remove_mcp_wildcard_deny(
                 native_args,
@@ -990,8 +947,15 @@ def native_cli_invocation_controls(
             ],
         }
 
+    # AoiDots instantiates an ephemeral, explicitly tool-disabled target.
+    # Some CLIs provide that boundary through their isolated chat process.
+    from .tool_policy import _policy_config_get
+    if (_policy_config_get(config, "runtime.aoidots_desk_text_only", False) is True
+            and _policy_config_get(config, "runtime.target_enable_tools", None) is False):
+        return tool_free("desk_text_only", allow_isolated_chat_lane=True)
+
     if _runtime_capability_for_tool("calculate", config=config) is not None or native_args is None:
-        return _agent_tool_free_invocation_controls(backend)
+        return tool_free("tool_free_unsupported")
     return {"extra_args": [*(extra_args or []), *native_args]} if native_args else {}
 
 
@@ -1034,4 +998,3 @@ def native_cli_capability_gate_error(
         f"{provider}では無効設定（{reason}）に対応するツール除外を保証できないため、実行を停止しました。"
         "この設定を維持して続けるには、機能別のツール除外に対応するClaude Codeなどの別providerを選択してください。"
     )
-

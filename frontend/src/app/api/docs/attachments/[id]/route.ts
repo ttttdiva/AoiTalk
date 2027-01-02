@@ -1,11 +1,16 @@
-import { lstat, readFile, realpath, rename, stat, unlink } from "node:fs/promises";
+import { lstat, realpath, rename, stat, unlink } from "node:fs/promises";
+import { createReadStream } from "node:fs";
+import { Readable } from "node:stream";
 import { randomUUID } from "node:crypto";
 import { isAbsolute, relative, resolve } from "node:path";
 import { NextResponse } from "next/server";
 import { eq } from "drizzle-orm";
 import { db } from "@/db";
+import { docsMediaRoot, isDocsMedia, safeDocsMediaKey } from "@/lib/server/docs-media-root";
+import { getWorkspacesBaseDir, isPathInsideProjectStorageRoot } from "@/lib/server/project-workspace-management";
 import { knowledgeAttachments, knowledgeNodes, projects } from "@/db/schema";
 import { getSession } from "@/lib/auth";
+import { isInlineAttachmentMime, normalizedAttachmentMime } from "@/lib/docs-attachment-mime";
 import { requireDocsNode } from "@/lib/server/knowledge-docs-utils";
 import {
   assertGenericDocsMutationAllowed,
@@ -30,10 +35,24 @@ function isWithinRoot(root: string, target: string) {
 }
 
 /** Resolve only relative paths and legacy absolute paths inside workspaces. */
-function attachmentPathCandidates(filePath: string) {
+function attachmentPathCandidates(filePath: string, mediaRoot: string | null, nodeId: string) {
   const raw = filePath.trim();
   if (!raw) return [] as Array<{ path: string; root: string }>;
   const normalized = raw.replace(/\\/g, "/");
+  if (mediaRoot) {
+    let key = normalized;
+    if (isAbsolute(raw)) {
+      const oldRoot = getWorkspacesBaseDir();
+      if (normalized.split("/").includes("..") || !isWithinRoot(oldRoot, resolve(raw))) return [];
+      key = relative(oldRoot, resolve(raw)).replace(/\\/g, "/");
+    } else if (/^[A-Za-z]:/.test(normalized) || normalized.startsWith("/")) {
+      return [];
+    }
+    if (!safeDocsMediaKey(key)) return [];
+    const parts = key.split("/");
+    if (parts[2].toLowerCase() !== nodeId.toLowerCase()) return [];
+    return [{ root: mediaRoot, path: resolve(mediaRoot, ...parts) }];
+  }
   if (/^[A-Za-z]:/.test(normalized)) return [];
   const roots = workspaceRoots();
   if (isAbsolute(raw) || normalized.startsWith("/")) {
@@ -48,9 +67,11 @@ function attachmentPathCandidates(filePath: string) {
     .filter(({ path, root }) => isWithinRoot(root, path));
 }
 
-async function resolveAttachmentPath(filePath: string) {
-  for (const candidate of attachmentPathCandidates(filePath)) {
+async function resolveAttachmentPath(filePath: string, mimeType: string | null, nodeId: string) {
+  const mediaRoot = isDocsMedia(mimeType) ? docsMediaRoot(getWorkspacesBaseDir()) : null;
+  for (const candidate of attachmentPathCandidates(filePath, mediaRoot, nodeId)) {
     try {
+      if (mediaRoot && !isPathInsideProjectStorageRoot(candidate.root, candidate.path)) continue;
       const info = await lstat(candidate.path);
       // Reject symlinks rather than following them (including an escaped
       // symlinked directory component resolved by realpath below).
@@ -69,11 +90,14 @@ async function resolveAttachmentPath(filePath: string) {
 }
 
 export async function GET(
-  _request: Request,
+  request: Request,
   { params }: { params: Promise<{ id: string }> },
 ) {
+  const errorResponse = (detail: string, status: number) => NextResponse.json(
+    { detail }, { status, headers: { "X-Content-Type-Options": "nosniff" } },
+  );
   const user = await getSession();
-  if (!user) return NextResponse.json({ detail: "認証が必要です" }, { status: 401 });
+  if (!user) return errorResponse("認証が必要です", 401);
 
   const { id } = await params;
   const [attachment] = await db
@@ -81,23 +105,44 @@ export async function GET(
     .from(knowledgeAttachments)
     .where(eq(knowledgeAttachments.id, id))
     .limit(1);
-  if (!attachment) return NextResponse.json({ detail: "添付ファイルが見つかりません" }, { status: 404 });
+  if (!attachment) return errorResponse("添付ファイルが見つかりません", 404);
 
   const access = await requireDocsNode(attachment.nodeId, user, "read");
-  if (!access) return NextResponse.json({ detail: "添付ファイルを閲覧できません" }, { status: 404 });
+  if (!access) return errorResponse("添付ファイルを閲覧できません", 404);
 
   try {
-    const resolvedAttachment = await resolveAttachmentPath(attachment.filePath);
+    const resolvedAttachment = await resolveAttachmentPath(attachment.filePath, attachment.mimeType, attachment.nodeId);
     if (!resolvedAttachment || !resolvedAttachment.info.isFile()) throw new Error("invalid attachment path");
     const info = await stat(resolvedAttachment.path);
     if (!info.isFile()) throw new Error("not a file");
-    const data = await readFile(resolvedAttachment.path);
-    const mimeType = attachment.mimeType || "application/octet-stream";
+    let start = 0;
+    let end = info.size - 1;
+    const range = request.headers.get("range");
+    if (range) {
+      const match = /^bytes=(\d*)-(\d*)$/.exec(range);
+      if (!match || (!match[1] && !match[2]) || !info.size) {
+        return new NextResponse(null, { status: 416, headers: { "Content-Range": `bytes */${info.size}` } });
+      }
+      if (!match[1]) {
+        const suffix = Number(match[2]);
+        if (!Number.isSafeInteger(suffix) || suffix <= 0) return new NextResponse(null, { status: 416, headers: { "Content-Range": `bytes */${info.size}` } });
+        start = Math.max(0, info.size - suffix);
+      } else {
+        start = Number(match[1]);
+        if (match[2]) end = Math.min(Number(match[2]), end);
+      }
+      if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start >= info.size || end < start) {
+        return new NextResponse(null, { status: 416, headers: { "Content-Range": `bytes */${info.size}` } });
+      }
+    }
+    const mimeType = normalizedAttachmentMime(attachment.mimeType);
+    const inline = isInlineAttachmentMime(mimeType);
     const headers: Record<string, string> = {
-      "Content-Type": mimeType,
-      "Content-Length": String(data.byteLength),
-      "Content-Disposition": `inline; filename*=UTF-8''${encodeURIComponent(attachment.fileName)}`,
-      "Cache-Control": "private, max-age=3600",
+      "Content-Type": inline ? mimeType : "application/octet-stream",
+      "Content-Length": String(info.size ? end - start + 1 : 0),
+      "Accept-Ranges": "bytes",
+      "Content-Disposition": `${inline ? "inline" : "attachment"}; filename*=UTF-8''${encodeURIComponent(attachment.fileName)}`,
+      "Cache-Control": "private, no-store",
       "X-Content-Type-Options": "nosniff",
     };
     if (mimeType.toLowerCase() === "image/svg+xml") {
@@ -106,11 +151,11 @@ export async function GET(
       // active content.
       headers["Content-Security-Policy"] = "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'";
     }
-    return new NextResponse(data, {
-      headers,
-    });
+    if (range) headers["Content-Range"] = `bytes ${start}-${end}/${info.size}`;
+    const stream = info.size ? Readable.toWeb(createReadStream(resolvedAttachment.path, { start, end })) as ReadableStream<Uint8Array> : null;
+    return new NextResponse(stream, { status: range ? 206 : 200, headers });
   } catch {
-    return NextResponse.json({ detail: "添付ファイルの実体がありません" }, { status: 404 });
+    return errorResponse("添付ファイルの実体がありません", 404);
   }
 }
 
@@ -143,7 +188,7 @@ export async function DELETE(
     throw error;
   }
 
-  const resolvedAttachment = await resolveAttachmentPath(attachment.filePath);
+  const resolvedAttachment = await resolveAttachmentPath(attachment.filePath, attachment.mimeType, attachment.nodeId).catch(() => null);
   if (!resolvedAttachment) {
     return NextResponse.json({ detail: "添付ファイルの実体が不正です" }, { status: 404 });
   }

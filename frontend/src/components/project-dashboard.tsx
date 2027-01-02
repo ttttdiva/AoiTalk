@@ -488,7 +488,7 @@ export function ProjectDashboard({
           blur="4px"
           offset={8}
         >
-          <div className="grid grid-cols-2 gap-3 xl:grid-cols-4">
+          <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,9rem),1fr))] gap-2">
             <SummaryCard
               icon={<ListTodo className="size-4" />}
               label="総タスク"
@@ -617,7 +617,7 @@ export function ProjectDashboard({
                     </RechartsResponsiveContainer>
                   </div>
                 ) : (
-                  <div className="h-56 flex items-center justify-center text-sm text-muted-foreground">
+                  <div className="py-1 text-sm text-muted-foreground">
                     タグ付きの作業記録がありません
                   </div>
                 )}
@@ -676,7 +676,7 @@ export function ProjectDashboard({
                     </RechartsResponsiveContainer>
                   </div>
                 ) : (
-                  <div className="h-56 flex items-center justify-center text-sm text-muted-foreground">
+                  <div className="py-1 text-sm text-muted-foreground">
                     タスクがありません
                   </div>
                 )}
@@ -746,7 +746,7 @@ export function ProjectDashboard({
                     </RechartsResponsiveContainer>
                   </div>
                 ) : (
-                  <div className="h-40 flex items-center justify-center text-sm text-muted-foreground">
+                  <div className="py-1 text-sm text-muted-foreground">
                     タスクがありません
                   </div>
                 )}
@@ -807,7 +807,7 @@ export function ProjectDashboard({
                     ))}
                   </div>
                 ) : (
-                  <div className="h-32 flex items-center justify-center text-sm text-muted-foreground">
+                  <div className="py-1 text-sm text-muted-foreground">
                     完了タスクがありません
                   </div>
                 )}
@@ -908,14 +908,14 @@ function SummaryCard({
           : undefined
       }
     >
-      <CardContent className="px-4 pb-3 pt-4">
-        <div className="mb-2 flex items-center gap-2">
+      <CardContent className="px-3 py-2">
+        <div className="mb-1 flex items-center gap-1.5">
           <span className={`${color}`}>{icon}</span>
-          <span className="text-[11px] font-medium uppercase tracking-[0.08em] text-muted-foreground">
+          <span className="text-xs font-medium text-muted-foreground">
             {label}
           </span>
         </div>
-        <p className={`text-3xl font-semibold tracking-tight ${color}`}>
+        <p className={`text-xl font-semibold tabular-nums tracking-tight ${color}`}>
           {typeof value === "number" && !isText ? (
             <NumberTicker
               value={value}
@@ -1319,7 +1319,7 @@ function EffortTrackingSection({
                 })}
             </div>
           ) : (
-            <div className="h-32 flex items-center justify-center text-sm text-muted-foreground">
+            <div className="py-1 text-sm text-muted-foreground">
               作業記録がありません
             </div>
           )}

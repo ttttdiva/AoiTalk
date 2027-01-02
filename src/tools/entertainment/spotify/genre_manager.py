@@ -10,6 +10,8 @@ import logging
 from typing import List, Optional, Dict, Any
 from datetime import datetime, timedelta
 
+from src.runtime_paths import HOME_ROOT
+
 logger = logging.getLogger(__name__)
 
 
@@ -17,7 +19,7 @@ class SpotifyGenreManager:
     """Spotifyジャンル管理クラス"""
     
     def __init__(self):
-        self.cache_dir = os.path.join(os.path.dirname(__file__), 'cache')
+        self.cache_dir = str(HOME_ROOT / "src/tools/entertainment/spotify/cache")
         self.cache_file = os.path.join(self.cache_dir, 'genre_seeds.json')
         self.seed_genres_file = os.path.join(os.path.dirname(__file__), 'seed_genres.json')
         self.cache_duration = timedelta(days=7)  # 1週間キャッシュ

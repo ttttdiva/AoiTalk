@@ -14,7 +14,6 @@ and makes the boundary straightforward to exercise with repository fakes.
 from __future__ import annotations
 
 import hashlib
-import json
 import logging
 import re
 import time
@@ -78,11 +77,6 @@ _EVIDENCE_KINDS = frozenset(
         "operations_opportunity",
         "operations_action",
         "media_content_variant",
-        "media_metric_snapshot",
-        "media_experiment",
-        "media_experiment_result",
-        "media_revenue_event",
-        "media_learning_proposal",
     }
 )
 _ATTACK_RE = re.compile(
@@ -489,13 +483,13 @@ def work_intelligence_enabled(config: Any = None, *, default: bool = True) -> bo
 
 
 def _status_text(record: Any) -> str:
-    return _safe_text(_value(record, "status", "state"), limit=48).casefold()
+    return _safe_text(_value(record, "effective_status", "status", "state"), limit=48).casefold()
 
 
 def _active_task(record: Any) -> bool:
     if not _live(record):
         return False
-    return _status_text(record) not in _CLOSED_TASK_STATUSES
+    return _status_text(record) not in _CLOSED_TASK_STATUSES and _status_text(record) != "waiting_next_occurrence"
 
 
 class WorkIntelligenceCompiler:
@@ -625,11 +619,6 @@ class WorkIntelligenceCompiler:
             "operations_opportunities": ("opportunities", "engagement_opportunities"),
             "operations_actions": ("external_actions", "action_signals"),
             "media_content_variants": ("content_variants",),
-            "media_metric_snapshots": ("metric_snapshots", "media_metrics"),
-            "media_experiments": ("experiments",),
-            "media_experiment_results": ("experiment_results",),
-            "media_revenue_events": ("revenue_events",),
-            "media_learning_proposals": ("learning_proposals", "learning"),
             "users": ("people",),
         }.items():
             if canonical not in loaded:
@@ -711,36 +700,6 @@ class WorkIntelligenceCompiler:
         media_content_variants = [
             row
             for row in loaded.get("media_content_variants", [])
-            if _live(row)
-            and _identifier(_value(row, "project_id")) == requested_project_id
-        ]
-        media_metric_snapshots = [
-            row
-            for row in loaded.get("media_metric_snapshots", [])
-            if _live(row)
-            and _identifier(_value(row, "project_id")) == requested_project_id
-        ]
-        media_experiments = [
-            row
-            for row in loaded.get("media_experiments", [])
-            if _live(row)
-            and _identifier(_value(row, "project_id")) == requested_project_id
-        ]
-        media_experiment_results = [
-            row
-            for row in loaded.get("media_experiment_results", [])
-            if _live(row)
-            and _identifier(_value(row, "project_id")) == requested_project_id
-        ]
-        media_revenue_events = [
-            row
-            for row in loaded.get("media_revenue_events", [])
-            if _live(row)
-            and _identifier(_value(row, "project_id")) == requested_project_id
-        ]
-        media_learning_proposals = [
-            row
-            for row in loaded.get("media_learning_proposals", [])
             if _live(row)
             and _identifier(_value(row, "project_id")) == requested_project_id
         ]
@@ -1092,125 +1051,6 @@ class WorkIntelligenceCompiler:
                 )
             )
 
-        for snapshot in media_metric_snapshots[: self.max_evidence]:
-            ref_id = _identifier(_value(snapshot, "id", "snapshot_id"))
-            if not ref_id:
-                continue
-            evidence = self._evidence("media_metric_snapshot", ref_id, snapshot, relation="evidence", uncertain=True)
-            completeness = _safe_text(_value(snapshot, "completeness"), limit=24) or "unknown"
-            source = _safe_text(_value(snapshot, "source"), limit=24)
-            title = "Media metrics snapshot"
-            result.evidence.append(evidence)
-            result.items.append(
-                WorkIntelligenceItem(
-                    kind="media_metric_snapshot",
-                    ref_id=ref_id,
-                    title=title,
-                    status=completeness,
-                    score=6.0 + _contains_query(source, query_terms) * 3.0,
-                    version=_value(snapshot, "snapshot_hash"),
-                    freshness=_iso(_value(snapshot, "observed_at", "created_at")),
-                    source="MediaOps",
-                    evidence=[evidence],
-                    uncertain=True,
-                    provenance={"source": "MediaOps", "relation": "metric_snapshot"},
-                )
-            )
-
-        for experiment in media_experiments[: self.max_evidence]:
-            ref_id = _identifier(_value(experiment, "id", "experiment_id"))
-            if not ref_id:
-                continue
-            evidence = self._evidence("media_experiment", ref_id, experiment, relation="reference")
-            title = _safe_text(_value(experiment, "name", "title"), limit=180) or "Media experiment"
-            status = _status_text(experiment) or "draft"
-            result.evidence.append(evidence)
-            result.items.append(
-                WorkIntelligenceItem(
-                    kind="media_experiment",
-                    ref_id=ref_id,
-                    title=title,
-                    status=status,
-                    score=7.0 + _contains_query(title, query_terms) * 5.0,
-                    version=_value(experiment, "create_hash"),
-                    freshness=_iso(_value(experiment, "updated_at", "created_at")),
-                    source="MediaOps",
-                    evidence=[evidence],
-                    provenance={"source": "MediaOps", "relation": "experiment"},
-                )
-            )
-
-        for experiment_result in media_experiment_results[: self.max_evidence]:
-            ref_id = _identifier(_value(experiment_result, "id", "result_id"))
-            if not ref_id:
-                continue
-            evidence = self._evidence("media_experiment_result", ref_id, experiment_result, relation="evidence", uncertain=True)
-            status = _status_text(experiment_result) or "inconclusive"
-            title = "Media experiment result"
-            result.evidence.append(evidence)
-            result.items.append(
-                WorkIntelligenceItem(
-                    kind="media_experiment_result",
-                    ref_id=ref_id,
-                    title=title,
-                    status=status,
-                    score=6.5,
-                    version=_value(experiment_result, "result_hash"),
-                    freshness=_iso(_value(experiment_result, "created_at")),
-                    source="MediaOps",
-                    evidence=[evidence],
-                    uncertain=status == "inconclusive",
-                    provenance={"source": "MediaOps", "relation": "experiment_result"},
-                )
-            )
-
-        for revenue in media_revenue_events[: self.max_evidence]:
-            ref_id = _identifier(_value(revenue, "id", "event_id"))
-            if not ref_id:
-                continue
-            evidence = self._evidence("media_revenue_event", ref_id, revenue, relation="evidence", uncertain=True)
-            event_type = _safe_text(_value(revenue, "event_type", "type"), limit=24) or "event"
-            title = f"Media revenue event ({event_type})"
-            result.evidence.append(evidence)
-            result.items.append(
-                WorkIntelligenceItem(
-                    kind="media_revenue_event",
-                    ref_id=ref_id,
-                    title=title,
-                    status=event_type,
-                    score=5.5,
-                    version=_value(revenue, "event_hash"),
-                    freshness=_iso(_value(revenue, "event_at", "created_at")),
-                    source="MediaOps",
-                    evidence=[evidence],
-                    uncertain=True,
-                    provenance={"source": "MediaOps", "relation": "revenue_event"},
-                )
-            )
-
-        for proposal in media_learning_proposals[: self.max_evidence]:
-            ref_id = _identifier(_value(proposal, "id", "proposal_id"))
-            if not ref_id:
-                continue
-            evidence = self._evidence("media_learning_proposal", ref_id, proposal, relation="reference")
-            title = _safe_text(_value(proposal, "title"), limit=180) or "Media learning proposal"
-            status = _status_text(proposal) or "pending_review"
-            result.evidence.append(evidence)
-            result.items.append(
-                WorkIntelligenceItem(
-                    kind="media_learning_proposal",
-                    ref_id=ref_id,
-                    title=title,
-                    status=status,
-                    score=8.0 + _contains_query(title, query_terms) * 5.0,
-                    version=_value(proposal, "proposal_hash"),
-                    freshness=_iso(_value(proposal, "created_at")),
-                    source="MediaOps",
-                    evidence=[evidence],
-                    provenance={"source": "MediaOps", "relation": "learning_proposal"},
-                )
-            )
-
         self._apply_advisory_memory_conflicts(result, advisory_memory or ())
         result.items.sort(key=lambda item: (-item.score, item.kind, item.ref_id))
         result.items = result.items[: self.max_items]
@@ -1251,11 +1091,6 @@ class WorkIntelligenceCompiler:
             "media": _latest_timestamp(
                 [
                     *media_content_variants,
-                    *media_metric_snapshots,
-                    *media_experiments,
-                    *media_experiment_results,
-                    *media_revenue_events,
-                    *media_learning_proposals,
                 ],
                 "updated_at",
                 "observed_at",
@@ -1298,11 +1133,6 @@ class WorkIntelligenceCompiler:
                 "operations_opportunities",
                 "operations_actions",
                 "media_content_variants",
-                "media_metric_snapshots",
-                "media_experiments",
-                "media_experiment_results",
-                "media_revenue_events",
-                "media_learning_proposals",
                 "users",
             )
         }
@@ -1327,10 +1157,14 @@ class WorkIntelligenceCompiler:
                     except (TypeError, ValueError):
                         return result
                 try:
-                    task_stmt = task_stmt.options(selectinload(Task.assignees))
+                    task_stmt = task_stmt.options(selectinload(Task.assignees), selectinload(Task.recurrence_rule))
                 except Exception:
                     pass
                 result["tasks"] = _result_rows(await session.execute(task_stmt))
+                from .task_management.effective_state import effective_states
+                states = await effective_states(session, result["tasks"])
+                for task in result["tasks"]:
+                    task.effective_status = states[task.id].status
                 task_ids = [_value(item, "id") for item in result["tasks"] if _value(item, "id")]
                 if task_ids:
                     result["assignees"] = _result_rows(await session.execute(select(TaskAssignee).where(TaskAssignee.task_id.in_(task_ids))))
@@ -1387,19 +1221,13 @@ class WorkIntelligenceCompiler:
                 app_ids = [_value(item, "app_id") for item in result["project_apps"] if _value(item, "app_id")]
                 if app_ids:
                     result["app_jobs"] = _result_rows(await session.execute(select(AppJob).where(AppJob.app_id.in_(app_ids), AppJob.project_id == project_uuid).order_by(AppJob.started_at.desc()).limit(self.max_evidence)))
+                # edition:personal begin sns
                 # MediaOps is optional during rolling deploys.  Keep this
                 # source best-effort and select only rows in the authorized
                 # project scope; the compiler below emits metadata, never raw
                 # metric/provider bodies.
                 try:
                     from ..memory.models.media_operations_content import ContentVariant
-                    from ..memory.models.media_operations_learning import LearningProposal
-                    from ..memory.models.media_operations_metrics import (
-                        Experiment,
-                        ExperimentResult,
-                        MetricSnapshot,
-                        RevenueEvent,
-                    )
 
                     result["media_content_variants"] = _result_rows(
                         await session.execute(
@@ -1409,50 +1237,11 @@ class WorkIntelligenceCompiler:
                             .limit(self.max_evidence)
                         )
                     )
-                    result["media_metric_snapshots"] = _result_rows(
-                        await session.execute(
-                            select(MetricSnapshot)
-                            .where(MetricSnapshot.project_id == project_uuid)
-                            .order_by(MetricSnapshot.observed_at.desc())
-                            .limit(self.max_evidence)
-                        )
-                    )
-                    result["media_experiments"] = _result_rows(
-                        await session.execute(
-                            select(Experiment)
-                            .where(Experiment.project_id == project_uuid)
-                            .order_by(Experiment.updated_at.desc())
-                            .limit(self.max_evidence)
-                        )
-                    )
-                    result["media_experiment_results"] = _result_rows(
-                        await session.execute(
-                            select(ExperimentResult)
-                            .where(ExperimentResult.project_id == project_uuid)
-                            .order_by(ExperimentResult.created_at.desc())
-                            .limit(self.max_evidence)
-                        )
-                    )
-                    result["media_revenue_events"] = _result_rows(
-                        await session.execute(
-                            select(RevenueEvent)
-                            .where(RevenueEvent.project_id == project_uuid)
-                            .order_by(RevenueEvent.event_at.desc())
-                            .limit(self.max_evidence)
-                        )
-                    )
-                    result["media_learning_proposals"] = _result_rows(
-                        await session.execute(
-                            select(LearningProposal)
-                            .where(LearningProposal.project_id == project_uuid)
-                            .order_by(LearningProposal.created_at.desc())
-                            .limit(self.max_evidence)
-                        )
-                    )
                 except Exception:
                     # A deploy that has not yet applied 0009/0011 remains
                     # usable; no media row is synthesized on this path.
                     pass
+                # edition:personal end sns
                 try:
                     from .operations_service import OperationsService
 

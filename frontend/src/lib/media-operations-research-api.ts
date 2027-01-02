@@ -1,4 +1,4 @@
-import type { components } from "@/lib/api-types.gen";
+import type { components } from "@/lib/api-types.personal";
 
 type Schemas = components["schemas"];
 

@@ -1,0 +1,34 @@
+.call {
+  display: grid;
+  gap: 6px;
+  margin: 0 0 8px;
+  min-width: 0;
+  padding: 8px 12px 10px;
+  border: 1px solid var(--border);
+  border-inline-start: 3px solid var(--primary);
+  border-radius: var(--radius);
+  background: var(--background);
+  color: var(--foreground);
+  font-size: var(--text-item);
+}
+.call:focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }
+.call header, .actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.call header { min-height: 30px; }
+.call header span { flex: 1; min-width: 0; }
+.call header strong { font-size: var(--text-heading); }
+.call select { max-width: 100%; min-width: 0; }
+.call p { margin: 0; overflow-wrap: anywhere; }
+.caption { max-height: 3lh; overflow: auto; white-space: pre-wrap; }
+.call .end, .call .failure { color: var(--destructive); }
+.call .end {
+  margin-inline-start: auto;
+  border: 1px solid color-mix(in oklch, var(--destructive) 42%, var(--border));
+}
+.call .end:hover { background: color-mix(in oklch, var(--destructive) 12%, var(--background)); }
+@media (max-width: 540px) {
+  .call { padding-inline: 8px; }
+  .call select { flex: 1 1 100%; }
+  .call button { min-height: 36px; padding-inline: 8px; }
+  .call .end { margin-inline-start: 0; }
+  .caption { max-height: 2lh; }
+}

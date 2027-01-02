@@ -1,3 +1,8 @@
+import { workspacePalette } from "../../components/workspace-palette";
+import { ProjectExecutionPanel } from "../../features/tasks/project-execution-panel";
+import { RepositoryPicker } from "../../components/apps/repository-picker";
+import { repositoryReads, type Read, type Repository } from "../../repositories/repository-reads";
+import { useNetworkStore } from "../../stores/network";
 import React, { useCallback, useState } from 'react';
 import { Alert, ScrollView, StyleSheet, View } from 'react-native';
 import { useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
@@ -32,7 +37,11 @@ import type {
 export default function ProjectDetailScreen() {
   const router = useRouter();
   const { id } = useLocalSearchParams<{ id: string }>();
-  const { user } = useAuth();
+  const { user, isAuthenticated } = useAuth();
+  const online = useNetworkStore(state => state.connected ?? state.online);
+  const actor = React.useRef(user?.user_id); actor.current = user?.user_id;
+  const [repositories, setRepositories] = useState<Read<Repository[]>>({state: "unavailable", data: null});
+  const [repositoryId, setRepositoryId] = useState<string | null>(null);
   const [project, setProject] = useState<Project | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -61,6 +70,7 @@ export default function ProjectDetailScreen() {
         taskApi.getNotificationSettings(id),
       ]);
       setProject(nextProject);
+      setRepositoryId(typeof nextProject.metadata?.repository_id === "string" ? nextProject.metadata.repository_id : null);
       setMembers(nextMembers);
       setUsage(nextUsage);
       setNotifications(nextNotifications);
@@ -84,22 +94,27 @@ export default function ProjectDetailScreen() {
     }, [load]),
   );
 
+  React.useEffect(() => { let active = true; setRepositories({state: "unavailable", data: null}); if (isAuthenticated) void repositoryReads.list().then(result => { if (active) setRepositories(result); }); return () => { active = false; }; }, [user?.user_id, isAuthenticated, online]);
+  const canEditRepository = !!project && project.owner_id === user?.user_id;
   const handleSave = async () => {
-    if (!id || !name.trim() || !canManageSettings) return;
+    if (!id || !name.trim() || !canManageSettings || !online || !isAuthenticated || (canEditRepository && repositories.state !== "fresh")) return;
     setSaving(true);
     try {
+      if (canEditRepository) { const requestedActor = user?.user_id; const current = await repositoryReads.list(); if (current.state !== "fresh") setRepositories(current); if (actor.current !== requestedActor || current.state !== "fresh" || (repositoryId && !current.data.some(r => r.id === repositoryId && r.owner_user_id === user?.user_id))) throw new Error("リポジトリを確認できません"); }
       const updated = await projectApi.update(id, {
         name: name.trim(),
         description: description.trim() || null,
         project_metadata: {
           ...(project?.metadata ?? {}),
           color: normalizeProjectColor(color),
+          ...(canEditRepository ? { repository_id: repositoryId, repo_path: null } : {}),
         },
         allow_join_requests: allowJoinRequests,
         storage_quota_mb: storageQuotaMb.trim() ? Number(storageQuotaMb) : undefined,
       });
       setProject(updated);
       setDialogVisible(false);
+      await load();
     } catch (error) {
       Alert.alert('Project', error instanceof Error ? error.message : 'Update failed');
     } finally {
@@ -145,6 +160,10 @@ export default function ProjectDetailScreen() {
           <EmptyState message="Projectが見つかりません。" />
         ) : null}
         {project ? <>
+        <ProjectExecutionPanel key={project.id} projectId={project.id} online={Boolean(online && isAuthenticated)}
+          onOpenTask={taskId => router.push({ pathname: "/(tabs)/tasks/[taskId]", params: { taskId } })}
+          onOpenJob={jobId => router.push({ pathname: "/operations/resources/job/[jobId]", params: { jobId } })}
+          onOpenConversation={jobId => router.push({ pathname: "/operations/jobs/[jobId]", params: { jobId } })} />
         <Surface style={styles.card} elevation={0}>
           <Text style={styles.cardTitle}>Overview</Text>
           <Text style={styles.bodyText}>{project?.description || 'No description'}</Text>
@@ -229,6 +248,7 @@ export default function ProjectDetailScreen() {
               style={styles.input}
               disabled={!canManageSettings}
             />
+            {canEditRepository ? <RepositoryPicker repositories={(repositories.data ?? []).filter(r => r.owner_user_id === user?.user_id)} value={repositoryId} onChange={setRepositoryId} disabled={!online || repositories.state !== "fresh"} /> : null}
             <ProjectColorPicker
               value={color}
               onChange={setColor}
@@ -252,13 +272,13 @@ export default function ProjectDetailScreen() {
             </View>
           </Dialog.Content>
           <Dialog.Actions>
-            <Button textColor="#a6adc8" onPress={() => setDialogVisible(false)}>
+            <Button textColor={workspacePalette.muted} onPress={() => setDialogVisible(false)}>
               Cancel
             </Button>
             <Button
               textColor="#7c3aed"
               onPress={() => void handleSave()}
-              disabled={saving || !name.trim() || !canManageSettings}
+              disabled={saving || !name.trim() || !canManageSettings || !online || !isAuthenticated || (canEditRepository && repositories.state !== "fresh")}
             >
               Save
             </Button>
@@ -270,31 +290,31 @@ export default function ProjectDetailScreen() {
 }
 
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: '#11111b' },
+  container: { flex: 1, backgroundColor: workspacePalette.background },
   content: { padding: 16, gap: 12, paddingBottom: 32 },
-  card: { backgroundColor: '#1e1e2e', borderRadius: 12, padding: 16 },
+  card: { backgroundColor: workspacePalette.surface, borderRadius: 12, padding: 16 },
   cardTitle: { color: '#7c3aed', fontSize: 13, fontWeight: '700', marginBottom: 10 },
-  bodyText: { color: '#cdd6f4', fontSize: 13, lineHeight: 19 },
-  metaText: { color: '#a6adc8', fontSize: 13, marginBottom: 6 },
+  bodyText: { color: workspacePalette.text, fontSize: 13, lineHeight: 19 },
+  metaText: { color: workspacePalette.muted, fontSize: 13, marginBottom: 6 },
   colorRow: { flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 10 },
   colorDot: {
     width: 14,
     height: 14,
     borderRadius: 7,
     borderWidth: 1,
-    borderColor: '#cdd6f4',
+    borderColor: workspacePalette.text,
   },
   memberRow: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     paddingVertical: 6,
     borderBottomWidth: 1,
-    borderBottomColor: '#313244',
+    borderBottomColor: workspacePalette.raised,
   },
-  memberName: { color: '#cdd6f4', fontSize: 13, flex: 1 },
+  memberName: { color: workspacePalette.text, fontSize: 13, flex: 1 },
   memberRole: { color: '#89b4fa', fontSize: 12, marginLeft: 8 },
-  dialog: { backgroundColor: '#1e1e2e' },
-  dialogTitle: { color: '#cdd6f4' },
+  dialog: { backgroundColor: workspacePalette.surface },
+  dialogTitle: { color: workspacePalette.text },
   headerButtonContent: { minHeight: 44, paddingHorizontal: 8 },
   input: { marginBottom: 12 },
   switchRow: {
@@ -303,5 +323,5 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     marginTop: 4,
   },
-  switchLabel: { color: '#cdd6f4', fontSize: 14 },
+  switchLabel: { color: workspacePalette.text, fontSize: 14 },
 });

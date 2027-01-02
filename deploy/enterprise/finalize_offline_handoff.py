@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Produce a complete offline release pair from an authenticated source handoff.
+"""Bind an authenticated source handoff to its dependency ZIP.
 
 This connected-PC interface needs no private repository checkout and no custom
-OfflineInputRoot. The original ZIP is never modified. The ordinary release
-builder can instead call collect directly in its own sanitized staging tree.
+OfflineInputRoot. The original ZIP is never modified. A dependency ZIP from an
+earlier release is reused (--dependency-zip) while the dependency definitions
+are unchanged; otherwise the inputs are collected and packaged here. The
+ordinary release builder calls dependency_bundle in its own staging tree.
 """
 from __future__ import annotations
 
@@ -24,9 +26,11 @@ import zipfile
 
 from enterprise_release_common import (
     BLOCK, ContractError, atomic_json, hash_file, no_links, preflight_publication, publish_directory,
-    read_json, relative_path, verify_checksums, write_checksums, write_zip,
+    relative_path, verify_checksums, write_checksums, write_zip,
 )
-from produce_offline_inputs import collect, inspect_source, verify_completed_inputs, verify_proof
+import dependency_bundle
+from produce_offline_inputs import collect, inspect_source, verify_completed_inputs
+import release_guide
 
 
 MAX_SOURCE_BYTES = 8 * 1024**3
@@ -94,10 +98,11 @@ def extract_source(archive: Path, destination: Path) -> None:
 
 
 def finalize(archive: Path, expected_sha256: str, destination: Path, *, collector=None, verifier=None, hydrator=None,
-             blob_cache: Path | None = None, resume_inputs: Path | None = None) -> dict:
+             blob_cache: Path | None = None, resume_inputs: Path | None = None, dependency_zip: Path | None = None,
+             backends=None, previous_handoff: Path | None = None) -> dict:
     destination = no_links(destination)
-    if resume_inputs is not None and blob_cache is not None:
-        raise ContractError('offline input root and OCI blob cache are mutually exclusive')
+    if sum(value is not None for value in (resume_inputs, blob_cache, dependency_zip)) > 1:
+        raise ContractError('offline input root, OCI blob cache and dependency ZIP are mutually exclusive')
     if resume_inputs is not None:
         resume_inputs = no_links(resume_inputs)
         if resume_inputs == destination or resume_inputs in destination.parents or destination in resume_inputs.parents:
@@ -112,10 +117,6 @@ def finalize(archive: Path, expected_sha256: str, destination: Path, *, collecto
     # cannot change any pin, source binding, dependency resolution or proof.
     # Keep failed acquisition cache outside this finalizer's disposable staging.
     collector = collector or partial(collect, failure_cache_parent=destination.parent)
-    if verifier is None or hydrator is None:
-        from offline_inputs import hydrate_archive, verify_companion
-        verifier = verifier or verify_companion
-        hydrator = hydrator or hydrate_archive
     staging = Path(tempfile.mkdtemp(prefix='.enterprise-release-', dir=destination.parent))
     checkpoint = None
     published = False
@@ -133,56 +134,51 @@ def finalize(archive: Path, expected_sha256: str, destination: Path, *, collecto
         original_offline = manifest.get('offline_build', {})
         if original_offline.get('mode') != 'none' or original_offline.get('enabled') is not False:
             raise ContractError('already-bound releases must reuse their original companion, not be regenerated')
-        if resume_inputs is not None:
-            inputs = resume_inputs
-            verify_completed_inputs(inputs, manifest_path)
-        else:
-            # This private owned container is outside disposable packaging
-            # staging. Even a failed input publication leaves its completed
-            # producer stage recoverable without another multi-GiB copy.
-            checkpoint = Path(tempfile.mkdtemp(prefix='.enterprise-input-checkpoint-', dir=destination.parent))
-            inputs = checkpoint / 'inputs'
-            if blob_cache is None:
-                collector(manifest_path, inputs)
-            else:
-                collector(manifest_path, inputs, blob_cache=blob_cache)
-        # A collector return value is not sufficient: the proof and the full
-        # canonical consumer must validate the actual emitted bytes.
-        verify_proof(inputs, manifest, source)
-        document = read_json(inputs / 'offline-build-manifest.json')
         output = staging / 'complete'
         output.mkdir(mode=0o700)
+        checks = {'verifier': verifier, 'hydrator': hydrator}
+        options = {'backends': backends} if backends else {}
+        if dependency_zip is not None:
+            # Reuse: verified in place, never copied, never regenerated.
+            bound = dependency_bundle.resolve(manifest_path, output, dependency_zip=dependency_zip,
+                                              **options, **checks)
+        else:
+            if resume_inputs is not None:
+                inputs = resume_inputs
+                verify_completed_inputs(inputs, manifest_path)
+            else:
+                # This private owned container is outside disposable packaging
+                # staging. Even a failed input publication leaves its completed
+                # producer stage recoverable without another multi-GiB copy.
+                checkpoint = Path(tempfile.mkdtemp(prefix='.enterprise-input-checkpoint-', dir=destination.parent))
+                inputs = checkpoint / 'inputs'
+                if blob_cache is not None:
+                    collector(manifest_path, inputs, blob_cache=blob_cache, **options)
+                else:
+                    collector(manifest_path, inputs, **options)
+            # A collector return value is not sufficient: resolve re-reads the
+            # proof and runs the canonical consumer on the packaged bytes.
+            bound = dependency_bundle.resolve(manifest_path, output, inputs=inputs, **options, **checks)
         commit = manifest['source_commit']
-        companion_name = f'{prefix}_Enterprise_Offline_Inputs_{commit}.zip'
         handoff_name = f'{prefix}_Enterprise_Handoff_{commit}.zip'
-        companion = output / companion_name
-        write_zip(inputs, companion)
-        manifest['offline_build'] = dict(original_offline,
-            format=document['format'], version=1, enabled=True, mode='external-directory', root='',
-            source_commit=commit, source_tree_sha256=document['source_tree_sha256'],
-            handoff_binding_sha256=document['handoff_binding_sha256'], network='none',
-            companion_archive=companion_name, companion_sha256=hash_file(companion),
-            manifest_sha256=hash_file(inputs / 'offline-build-manifest.json'),
-            npm_lock_sha256=hash_file(source / 'frontend/package-lock.json'),
-            pyproject_sha256=hash_file(source / 'pyproject.toml'))
+        manifest['offline_build'] = bound['offline_build']
         atomic_json(manifest_path, manifest)
+        release_guide.write(handoff, previous=previous_handoff)
         write_checksums(handoff)
-        verifier(inputs, manifest_path, archive=companion)
         target = output / handoff_name
         write_zip(handoff, target)
         # Verify the transport, not merely the staging tree. This also ensures
-        # that the manifest checksum and source binding survive ZIP packaging.
+        # that the manifest checksum and dependency binding survive packaging.
         roundtrip = staging / 'roundtrip'
         extract_source(target, roundtrip)
-        # Never consume the recovery checkpoint or a caller-owned input root.
-        # The separate private extraction validates the actual transport bytes.
-        roundtrip_inputs = staging / 'roundtrip-inputs'
-        hydrator(companion, roundtrip_inputs)
-        verifier(roundtrip_inputs, roundtrip / 'bundle-manifest.json', archive=companion)
-        receipt = {'format': 'enterprise-offline-release-capsule', 'version': 1,
+        companion = Path(bound['companion_path'])
+        dependency_bundle.check(roundtrip / 'bundle-manifest.json', companion)
+        reused = bound['decision'] == 'reused'
+        receipt = {'format': 'enterprise-offline-release-capsule', 'version': 2,
                    'status': 'complete', 'source_commit': commit,
+                   'dependency_key': bound['dependency_key'], 'backends': bound['backends'],
                    'handoff': {'file': handoff_name, 'sha256': hash_file(target)},
-                   'companion': {'file': companion_name, 'sha256': hash_file(companion)}}
+                   'companion': {'file': companion.name, 'sha256': hash_file(companion), 'reused': reused}}
         atomic_json(output / 'release-capsule.json', receipt)
         publish_directory(output, destination)
         published = True
@@ -220,11 +216,18 @@ def main() -> int:
     reuse.add_argument('--oci-blob-cache', type=Path,
                        help='optional read-only previous producer directory; all reused OCI bytes are re-verified and the full offline build remains mandatory')
     reuse.add_argument('--offline-input-root', type=Path,
-                       help='read-only completed input checkpoint; its exact source binding, full payload and existing offline proof are revalidated before packaging')
+                       help='read-only completed input checkpoint; its dependency binding, full payload and existing offline proof are revalidated before packaging')
+    reuse.add_argument('--dependency-zip', type=Path,
+                       help='reuse the dependency ZIP of an earlier release; refused unless its dependencies match and it is unmodified')
+    parser.add_argument('--backend', action='append', dest='backends',
+                        help='inference backend whose image the dependency ZIP must carry (default: external only)')
+    parser.add_argument('--previous-handoff', type=Path,
+                        help='previous source handoff ZIP, used to describe changes in release-notes.json')
     args = parser.parse_args()
     try:
         receipt = finalize(args.handoff_zip, args.expected_sha256, args.output, blob_cache=args.oci_blob_cache,
-                           resume_inputs=args.offline_input_root)
+                           resume_inputs=args.offline_input_root, dependency_zip=args.dependency_zip,
+                           backends=args.backends, previous_handoff=args.previous_handoff)
     except (ContractError, OSError, ValueError, KeyError, zipfile.BadZipFile) as exc:
         parser.exit(1, f'Enterprise standalone producer failed: {type(exc).__name__}: {exc}\n')
     print(json.dumps(receipt, sort_keys=True))

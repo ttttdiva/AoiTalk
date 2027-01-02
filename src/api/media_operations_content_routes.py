@@ -8,11 +8,12 @@ these routes only authenticate, validate and forward opaque references.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
 from typing import Annotated, Any, Callable, Literal
 from urllib.parse import urlsplit
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
+from src.api.operations import Operations, Depends, Header, Query
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from ..memory.models import MediaPlatform
@@ -296,10 +297,6 @@ _PAYLOAD_PLATFORM = {
     "instagram_reel": "instagram",
 }
 
-# Backwards-compatible semantic names for callers that do not need to
-# distinguish a single post from a thread at import time.
-XContentPayload = XPostContentPayload
-
 
 # ---------------------------------------------------------------------------
 # Command/response models
@@ -320,10 +317,6 @@ class ContentVariantCreateFields(_ContentCommandModel):
         if _PAYLOAD_PLATFORM.get(self.payload.type) != self.platform.value:
             raise ValueError("payload platform does not match variant platform")
         return self
-
-
-class ContentVariantCreateRequest(ContentVariantCreateFields):
-    content_item_id: OpaqueRef
 
 
 class ContentVariantRevisionCreateRequest(_ContentCommandModel):
@@ -692,8 +685,8 @@ def create_media_operations_content_router(
     get_db_manager: Callable[[], Any],
     get_user_from_request: Callable[..., Any],
     require_auth_dependency: Callable[..., Any],
-) -> APIRouter:
-    router = APIRouter(prefix="/api/operations/media", tags=["operations-media"])
+) -> Operations:
+    router = Operations(prefix="/api/operations/media", tags=["operations-media"])
     content = service.MediaOperationsContentService()
 
     async def current_actor(request: Request) -> dict[str, Any]:
@@ -777,28 +770,6 @@ def create_media_operations_content_router(
         )
 
     @router.post(
-        "/content-variants",
-        response_model=ContentVariantDetailResponse,
-        operation_id="media_create_content_variant",
-    )
-    async def create_content_variant(
-        payload: ContentVariantCreateRequest,
-        request: Request,
-        idempotency_key: Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=255)],
-        _: Any = Depends(require_auth_dependency),
-    ) -> Any:
-        actor = await current_actor(request)
-        data = _payload_data(payload)
-        content_item_id = data.pop("content_item_id")
-        return await call(
-            "create_variant",
-            actor,
-            content_item_id=content_item_id,
-            idempotency_key=idempotency_key,
-            **data,
-        )
-
-    @router.post(
         "/content-items/{content_item_id}/variants",
         response_model=ContentVariantDetailResponse,
         operation_id="media_create_content_item_variant",
@@ -819,19 +790,6 @@ def create_media_operations_content_router(
             idempotency_key=idempotency_key,
             **data,
         )
-
-    @router.get(
-        "/content-variants/{variant_id}",
-        response_model=ContentVariantDetailResponse,
-        operation_id="media_get_content_variant",
-    )
-    async def get_content_variant(
-        variant_id: str,
-        request: Request,
-        _: Any = Depends(require_auth_dependency),
-    ) -> Any:
-        actor = await current_actor(request)
-        return await call("get_variant", actor, variant_id)
 
     @router.post(
         "/content-variants/{variant_id}/revisions",
@@ -876,19 +834,6 @@ def create_media_operations_content_router(
         detail = await call("get_variant", actor, variant_id)
         revisions = detail.get("revisions", []) if isinstance(detail, dict) else []
         return revisions[offset : offset + limit]
-
-    @router.get(
-        "/content-variant-revisions/{revision_id}",
-        response_model=ContentVariantRevisionResponse,
-        operation_id="media_get_content_variant_revision",
-    )
-    async def get_content_variant_revision(
-        revision_id: str,
-        request: Request,
-        _: Any = Depends(require_auth_dependency),
-    ) -> Any:
-        actor = await current_actor(request)
-        return await call("get_variant_revision", actor, revision_id)
 
     @router.post(
         "/content-variant-revisions/{revision_id}/qa",
@@ -1016,7 +961,6 @@ __all__ = [
     "AssessmentCheckRequest",
     "AssessmentFindingRequest",
     "ContentVariantCreateFields",
-    "ContentVariantCreateRequest",
     "ContentVariantDetailResponse",
     "ContentVariantListResponse",
     "ContentVariantReadinessResponse",
@@ -1048,7 +992,6 @@ __all__ = [
     "StockItemResponse",
     "StockSelectedOutputResponse",
     "StockVariantResponse",
-    "XContentPayload",
     "XPostContentPayload",
     "XThreadContentPayload",
     "YouTubeContentPayload",

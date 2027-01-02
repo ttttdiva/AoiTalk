@@ -1,3 +1,4 @@
+import { workspacePalette } from "../../../components/workspace-palette";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Alert,
@@ -26,6 +27,7 @@ import { goBackOrReplace } from "../../../lib/navigation";
 import { getTokenSnapshot } from "../../../lib/auth";
 import { registerOutboxResolutionEditor } from "../../../lib/outbox-resolution-editor-guard";
 import { isApiHttpError } from "../../../lib/api-client";
+import { request as rosterRequest } from "../../../lib/roster-api";
 import { ScreenHeader } from "../../../components/screen-header";
 import {
   OutlineEditor,
@@ -35,6 +37,11 @@ import { TagPicker } from "../../../components/docs/tag-picker";
 import { FieldEditor } from "../../../components/docs/field-editor";
 import { MovePicker } from "../../../components/docs/move-picker";
 import { ClipIngestDialog } from "../../../components/docs/clip-ingest-dialog";
+import { DocsAttachments, DocsQueryCards } from "../../../components/docs/docs-cards";
+import { AlbumGallery } from "../../../components/docs/album-gallery";
+import { ContactMediaPanel } from "../../../components/docs/contact-media-panel";
+import { DailyLedgerCard } from "../../../components/docs/daily-ledger-card";
+import { SupertagAppPanel } from "../../../components/docs/supertag-app-panel";
 import { DocsTaskBinding } from "../../../components/docs/task-binding";
 import { DocBlockEditor } from "../../../components/docs/verbatim-blocks";
 import {
@@ -199,6 +206,8 @@ export default function DocsNodeScreen() {
   const [titleEditing, setTitleEditing] = useState(false);
   const [descDraft, setDescDraft] = useState("");
   const [propertiesVisible, setPropertiesVisible] = useState(false);
+  const [historyVisible, setHistoryVisible] = useState(false);
+  const [hiddenOutlineIds, setHiddenOutlineIds] = useState<ReadonlySet<string>>(new Set());
   const [showArchived, setShowArchived] = useState(false);
   const [reloadToken, setReloadToken] = useState(0);
   const [loadError, setLoadError] = useState(false);
@@ -883,18 +892,40 @@ export default function DocsNodeScreen() {
         onBack={() => goBackOrReplace(router, "/(tabs)/docs")}
         right={
           <>
+            {node?.system_key?.startsWith("event_monitor_roster:") ? <IconButton
+              icon="account-group-outline"
+              accessibilityLabel="名簿の詳細を開く"
+              onPress={() => {
+                void (async () => {
+                  try {
+                    const status = await rosterRequest<{ instance_id: string }>("status");
+                    const ref = await rosterRequest<{ account_id: string }>("get_reference", { node_id: nodeId }, status.instance_id);
+                    router.push({ pathname: "/(tabs)/docs/roster", params: { accountId: ref.account_id } });
+                  } catch (error) { Alert.alert("名簿参照を開けません", error instanceof Error ? error.message : "再取得してください"); }
+                })();
+              }}
+            /> : null}
             <IconButton
               icon="tray-arrow-down"
               size={22}
-              iconColor="#a6adc8"
+              iconColor={workspacePalette.muted}
               accessibilityLabel="クリップ取り込み"
               style={styles.headerAction}
               onPress={() => setClipIngestVisible(true)}
             />
             <IconButton
+              icon="history"
+              size={22}
+              iconColor={workspacePalette.muted}
+              accessibilityLabel="履歴"
+              style={styles.headerAction}
+              disabled={!node}
+              onPress={() => setHistoryVisible(true)}
+            />
+            <IconButton
               icon="tune-variant"
               size={22}
-              iconColor="#cdd6f4"
+              iconColor={workspacePalette.text}
               accessibilityLabel="プロパティ"
               style={styles.headerAction}
               disabled={!node || nodeReadOnly}
@@ -913,6 +944,7 @@ export default function DocsNodeScreen() {
         onMoveRequest={requestMove}
         onChanged={bump}
         onBodyPendingChange={setOutlineBodyPending}
+        hiddenNodeIds={hiddenOutlineIds}
         readOnly={nodeReadOnly}
         listHeader={
           <Surface style={styles.editorHeader} elevation={0}>
@@ -950,7 +982,7 @@ export default function DocsNodeScreen() {
                   scrollEnabled={false}
                   rejectResponderTermination={false}
                   placeholder="タイトル"
-                  placeholderTextColor="#6c7086"
+                  placeholderTextColor={workspacePalette.dim}
                   selectionColor="#89b4fa"
                   maxLength={500}
                   style={styles.titleInput}
@@ -988,6 +1020,30 @@ export default function DocsNodeScreen() {
               </Text>
             ) : null}
             {node ? (
+              <SupertagAppPanel
+                key={`${authIdentity}:${nodeId}`}
+                node={node}
+                reloadToken={reloadToken}
+                onOpen={openNode}
+                onHiddenNodeIds={(ids) => setHiddenOutlineIds((current) => {
+                  const next = new Set(ids);
+                  return current.size === next.size && [...next].every((id) => current.has(id)) ? current : next;
+                })}
+              />
+            ) : null}
+            {node && visibleTags.length > 0 && !protectedProjectNode && !nodeReadOnly ? (
+              <View style={styles.embeddedFields}>
+                <FieldEditor nodeId={nodeId} reloadToken={reloadToken} />
+              </View>
+            ) : null}
+            {node ? <DocsAttachments key={`${authIdentity}:${nodeId}`} nodeId={nodeId} reloadToken={reloadToken} /> : null}
+            {node && visibleTags.some((tag) => tag.system_key === "album") ? <AlbumGallery key={`${authIdentity}:${nodeId}`} nodeId={nodeId} canEdit={!nodeReadOnly} /> : null}
+            {node && !node.project_id && visibleTags.some((tag) => tag.system_key === "contact") ? (
+              <ContactMediaPanel key={`${authIdentity}:${nodeId}`} nodeId={nodeId} canEdit={!nodeReadOnly} />
+            ) : null}
+            {node?.node_type === "day" && node.day_date ? <DailyLedgerCard dayDate={node.day_date} onOpenNode={(targetId) => router.push(`/docs/${targetId}` as never)} /> : null}
+        {node?.node_type === "search" ? <DocsQueryCards key={`${authIdentity}:${nodeId}`} query={node.query_json} reloadToken={reloadToken} onOpen={openNode} /> : null}
+            {node ? (
               <DocBlockEditor
                 node={node}
                 testIdPrefix="docs-page-block"
@@ -1004,6 +1060,22 @@ export default function DocsNodeScreen() {
         }
       />
 
+      <Portal>
+        <Dialog visible={historyVisible} onDismiss={() => setHistoryVisible(false)} style={styles.dialog}>
+          <Dialog.Title style={styles.dialogTitle}>履歴</Dialog.Title>
+          <Dialog.Content>
+            <Text style={styles.backlinkTitle}>
+              作成: {node?.created_at ? new Date(node.created_at).toLocaleString("ja-JP") : "—"}
+            </Text>
+            <Text style={styles.backlinkTitle}>
+              更新: {node?.updated_at ? new Date(node.updated_at).toLocaleString("ja-JP") : "—"}
+            </Text>
+          </Dialog.Content>
+          <Dialog.Actions>
+            <Button textColor={workspacePalette.muted} onPress={() => setHistoryVisible(false)}>閉じる</Button>
+          </Dialog.Actions>
+        </Dialog>
+      </Portal>
       <Portal>
         <Dialog visible={propertiesVisible} onDismiss={() => setPropertiesVisible(false)} style={styles.dialog}>
           <Dialog.Title style={styles.dialogTitle}>プロパティ</Dialog.Title>
@@ -1110,7 +1182,7 @@ export default function DocsNodeScreen() {
             </ScrollView>
           </Dialog.ScrollArea>
           <Dialog.Actions>
-            <Button textColor="#a6adc8" onPress={() => setPropertiesVisible(false)}>閉じる</Button>
+            <Button textColor={workspacePalette.muted} onPress={() => setPropertiesVisible(false)}>閉じる</Button>
           </Dialog.Actions>
         </Dialog>
       </Portal>
@@ -1138,7 +1210,7 @@ export default function DocsNodeScreen() {
 }
 
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: "#11111b" },
+  container: { flex: 1, backgroundColor: workspacePalette.background },
   center: { flex: 1, alignItems: "center", justifyContent: "center" },
   loadErrorCenter: { gap: 12, paddingHorizontal: 24 },
   loadErrorBanner: {
@@ -1152,14 +1224,14 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   errorText: { color: "#f9e2af", fontSize: 14, lineHeight: 20 },
-  emptyText: { color: "#a6adc8", fontSize: 16 },
-  editorHeader: { backgroundColor: "#11111b", paddingHorizontal: 2, paddingTop: 4 },
+  emptyText: { color: workspacePalette.muted, fontSize: 16 },
+  editorHeader: { backgroundColor: workspacePalette.background, paddingHorizontal: 2, paddingTop: 4 },
   headerAction: { margin: 0, width: 44, height: 44, flexShrink: 0 },
   titleLoading: { height: 42, alignItems: "flex-start", justifyContent: "center", paddingLeft: 8 },
   titleInput: {
     minHeight: 42,
     backgroundColor: "transparent",
-    color: "#cdd6f4",
+    color: workspacePalette.text,
     fontSize: 21,
     fontWeight: "700",
     lineHeight: 28,
@@ -1174,16 +1246,17 @@ const styles = StyleSheet.create({
     paddingHorizontal: 6,
     paddingVertical: 7,
   },
-  titleDisplayText: { color: "#cdd6f4", fontSize: 21, fontWeight: "700", lineHeight: 28, includeFontPadding: false },
-  titlePlaceholder: { color: "#6c7086", fontSize: 21, fontWeight: "700", lineHeight: 28, includeFontPadding: false },
-  tagSummary: { color: "#a6adc8", fontSize: 12, paddingHorizontal: 6, paddingBottom: 5 },
+  titleDisplayText: { color: workspacePalette.text, fontSize: 21, fontWeight: "700", lineHeight: 28, includeFontPadding: false },
+  titlePlaceholder: { color: workspacePalette.dim, fontSize: 21, fontWeight: "700", lineHeight: 28, includeFontPadding: false },
+  tagSummary: { color: workspacePalette.muted, fontSize: 12, paddingHorizontal: 6, paddingBottom: 5 },
+  embeddedFields: { paddingHorizontal: 8, paddingBottom: 10 },
   localSyncWarning: { color: "#f38ba8", fontSize: 12, lineHeight: 17 },
-  dialog: { backgroundColor: "#1e1e2e", maxHeight: "88%" },
-  dialogTitle: { color: "#cdd6f4" },
-  dialogScrollArea: { maxHeight: 620, borderColor: "#313244" },
+  dialog: { backgroundColor: workspacePalette.surface, maxHeight: "88%" },
+  dialogTitle: { color: workspacePalette.text },
+  dialogScrollArea: { maxHeight: 620, borderColor: workspacePalette.raised },
   propertiesContent: { paddingVertical: 8, gap: 12 },
   sectionLabel: { color: "#c084fc", fontSize: 12, fontWeight: "700", marginTop: 4 },
-  readOnlyNote: { color: "#a6adc8", fontSize: 12, lineHeight: 18 },
-  descInput: { backgroundColor: "#181825" },
-  backlinkTitle: { color: "#cdd6f4", fontSize: 14 },
+  readOnlyNote: { color: workspacePalette.muted, fontSize: 12, lineHeight: 18 },
+  descInput: { backgroundColor: workspacePalette.low },
+  backlinkTitle: { color: workspacePalette.text, fontSize: 14 },
 });

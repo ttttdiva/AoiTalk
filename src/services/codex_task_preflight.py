@@ -7,7 +7,9 @@ a daemon, edits Codex configuration, or reads authentication files.  The
 deployment-owned native worker may explicitly call
 ``ensure_managed_codex_daemon`` after its policy/owner/CLI-adoption gate; that
 hook performs one bounded official ``daemon start`` only for an explicit
-stopped state and never restarts or stops a shared daemon.
+stopped state and never restarts or stops a shared daemon.  The deployment
+worker instead uses an owned foreground child with the same requirements RPC
+and exact adopted CLI receipt, so a restrictive launcher needs no breakaway.
 """
 
 from __future__ import annotations
@@ -25,10 +27,12 @@ from typing import Any, Callable, Mapping
 from ..llm.codex_task_completion import (
     SUPPORTED_CODEX_VERSIONS,
     CodexTaskProtocolError,
+    _ProcessTransport,
     _default_codex_home,
     codex_app_server_command,
     is_supported_codex_user_agent,
 )
+from ..llm.codex_instruction_review import ReviewedHostInstructions
 from ..llm.codex_proxy_websocket import CodexProxyWebSocketTransport
 
 
@@ -307,24 +311,30 @@ def _rpc(
 
 
 class CodexManagedConfigPreflight:
-    """Callable callback accepted by :class:`LocalAgentTaskRunner`."""
+    """Callable preflight callback."""
 
     def __init__(
         self,
         *,
         socket_path: str | Path | None = None,
         timeout_seconds: float = 5.0,
-        transport_factory: Callable[..., Any] = CodexProxyWebSocketTransport,
+        transport_factory: Callable[..., Any] | None = None,
         command_factory: Callable[[Path], list[str]] | None = None,
         auto_ensure_daemon: bool = False,
+        owned_process: bool = False,
     ) -> None:
         timeout = float(timeout_seconds)
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("timeout_seconds must be finite and positive")
         self.socket_path = Path(socket_path) if socket_path is not None else default_control_socket()
         self.timeout_seconds = timeout
-        self.transport_factory = transport_factory
-        self.command_factory = command_factory or self._default_command
+        if owned_process and auto_ensure_daemon:
+            raise ValueError("owned preflight cannot start a shared daemon")
+        self.owned_process = owned_process is True
+        self.transport_factory = transport_factory or (_ProcessTransport if self.owned_process else CodexProxyWebSocketTransport)
+        self.command_factory = command_factory or (
+            (lambda _socket: codex_app_server_command()) if self.owned_process else self._default_command
+        )
         # Only the deployment-owned native runtime may opt into this after
         # its sealed policy/owner/CLI-adoption gate.  General server wiring
         # keeps the default fail-closed and never starts a daemon.
@@ -357,6 +367,13 @@ class CodexManagedConfigPreflight:
         check()
         socket_path = self.socket_path
         profile = getattr(ctx, "codex_profile", None)
+        review = getattr(ctx, "instruction_review", None) if self.owned_process else None
+        if self.owned_process:
+            # Deployment-only mode: reuse the worker's owned child and exact
+            # human-adopted CLI receipt, never a detached/shared daemon.
+            if profile is not None or not isinstance(review, ReviewedHostInstructions):
+                raise CodexTaskPreflightError("codex_preflight_deployment_receipt_required")
+            review.check()
         if profile is not None:
             profile.check(owner=ctx.user_id, read_roots=[Path(ctx.spec.workspace)])
             if profile.session is not None:
@@ -368,13 +385,15 @@ class CodexManagedConfigPreflight:
                 deployment_authorized=True,
                 socket_path=socket_path,
             )
-        if not socket_path.is_absolute() or not socket_path.exists():
+        if not self.owned_process and (not socket_path.is_absolute() or not socket_path.exists()):
             raise CodexTaskPreflightError("codex_preflight_daemon_unavailable")
         workspace = Path(ctx.spec.workspace)
         deadline = time.monotonic() + self.timeout_seconds
 
         def guard() -> None:
             check()
+            if review is not None:
+                review.check()
             if profile is not None:
                 profile.check(owner=ctx.user_id, read_roots=[workspace])
             if time.monotonic() >= deadline:
@@ -383,6 +402,8 @@ class CodexManagedConfigPreflight:
         transport = None
         try:
             command = self.command_factory(socket_path)
+            if review is not None:
+                review.verify_command(command)
             transport = self.transport_factory(profile.command(command), workspace, profile=profile) if profile is not None else self.transport_factory(command, workspace)
             set_control = getattr(transport, "set_control", None)
             if callable(set_control):
@@ -411,6 +432,8 @@ class CodexManagedConfigPreflight:
                 raise CodexTaskPreflightError("codex_preflight_unverified_cli_version")
             if profile is not None and initialized.get("codexHome") != str(profile.home):
                 raise CodexTaskPreflightError("codex_preflight_app_profile_home_mismatch")
+            if review is not None:
+                review.verify_cli(command, user_agent)
             transport.send({"method": "initialized"})
             requirements = _rpc(
                 transport,

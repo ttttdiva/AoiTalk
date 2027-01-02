@@ -367,8 +367,9 @@ function Invoke-Watcher([string]$Nonce, [switch]$CurrentProcess) {
     }
 
     try {
-        try { $Host.UI.RawUI.WindowTitle = "AoiTalk Plugin" } catch { }
+        if ($env:AOITALK_UNIFIED_CONSOLE -ne "1") { try { $Host.UI.RawUI.WindowTitle = "41_AoiTalk - Plugin MCP watcher" } catch {} }
         Write-Host "AoiTalk Plugin watcher is active. Use run_plugin.bat --stop to stop this watcher and its verified runtime."
+        Write-Host "Status and logs: $RepoRoot\logs\aoitalk_plugin"
         & $Launcher -Watch -ControlInternal -InstanceNonce $Nonce -OwnerMode $script:ControlOwnerMode `
             -ProcessKind $script:ControlProcessKind -EnvFile $EnvFile | ForEach-Object { Write-Host $_ }
         if ($LASTEXITCODE -ne 0) { throw "Plugin watcher ended with exit code $LASTEXITCODE." }

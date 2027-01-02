@@ -1,6 +1,6 @@
 """Independent supervisor for immutable server App Action runtimes.
 
-The supervisor is a separate process from FastAPI and the API worker.  It
+The supervisor runs separately from the Axum host and the API worker. It
 reads only the server-owned SQLite journal, launches through
 ``app_job_isolation`` and communicates progress through that journal.  A
 restart therefore has a status-only recovery path and never receives enough
@@ -18,6 +18,7 @@ import time
 from pathlib import Path
 from typing import Any, Mapping
 
+from src.runtime_paths import HOME_ROOT, module_environment
 from .app_action_server_journal import (
     ServerActionJournal,
     ServerActionJournalError,
@@ -63,7 +64,7 @@ def spawn_supervisor_process(
     """Spawn the independent supervisor with no visible Windows console."""
 
     executable = python_executable or sys.executable
-    repository_root = Path(cwd).resolve() if cwd is not None else Path(__file__).resolve().parents[2]
+    repository_root = Path(cwd).resolve() if cwd is not None else HOME_ROOT
     command = [
         executable,
         "-m",
@@ -73,7 +74,7 @@ def spawn_supervisor_process(
         "--run-id",
         str(run_id),
     ]
-    return subprocess.Popen(command, cwd=str(repository_root), **_hidden_popen_kwargs())
+    return subprocess.Popen(command, cwd=str(repository_root), env=module_environment(), **_hidden_popen_kwargs())
 
 
 def _safe_child_env(row: Mapping[str, Any]) -> dict[str, str]:
@@ -82,6 +83,7 @@ def _safe_child_env(row: Mapping[str, Any]) -> dict[str, str]:
         "PATHEXT",
         "SYSTEMROOT",
         "WINDIR",
+        "PROGRAMDATA",
         "TEMP",
         "TMP",
         "USERPROFILE",
@@ -124,7 +126,7 @@ def _safe_child_env(row: Mapping[str, Any]) -> dict[str, str]:
     # Resolve the runtime interpreter before any inherited host path.  This is
     # the same repository convention used by the existing App Job runner.
     runtime_bins = [Path(sys.executable).resolve().parent]
-    repo_root = Path(__file__).resolve().parents[2]
+    repo_root = HOME_ROOT
     project_venv_bin = repo_root / "venv" / ("Scripts" if os.name == "nt" else "bin")
     if project_venv_bin.is_dir():
         runtime_bins.insert(0, project_venv_bin)

@@ -5,7 +5,10 @@ from __future__ import annotations
 import base64
 from typing import TYPE_CHECKING, Any, Literal
 
-from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from src.api.operations import Depends, Application
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.websockets import WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, ConfigDict, Field
 
 from ...services.live_voice_service import (
@@ -55,7 +58,7 @@ class VoiceSessionPipelineSpeechRequest(BaseModel):
 
 
 def register_voice_session_routes(
-    app: FastAPI,
+    app: Application,
     server: "WebChatServer",
     *,
     service: VoiceSessionService | None = None,

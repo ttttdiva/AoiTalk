@@ -9,6 +9,21 @@ export type AppArchiveExclusions = {
   runtime?: boolean;
   credentials?: boolean;
 };
+
+function archiveQuery(projectId?: string, exclusions: AppArchiveExclusions = {}, includePaths?: string[] | null, latestCommitOnly = false, fwrequestRunnable = false): string {
+  const query = new URLSearchParams();
+  if (projectId) query.set("project_id", projectId);
+  if (includePaths != null) query.set("include_paths", JSON.stringify(includePaths));
+  if (exclusions.git) query.set("exclude_git", "true");
+  if (exclusions.dependencies) query.set("exclude_dependencies", "true");
+  if (exclusions.runtime) query.set("exclude_runtime", "true");
+  if (exclusions.credentials) query.set("exclude_credentials", "true");
+  if (latestCommitOnly) query.set("latest_commit_only", "true");
+  if (fwrequestRunnable) query.set("fwrequest_runnable", "true");
+  const suffix = query.toString();
+  return suffix ? `?${suffix}` : "";
+}
+
 export type AppBindingMode = "development" | "installed";
 export type AppJobType = "build" | "test" | "run" | "package";
 
@@ -445,6 +460,7 @@ export const appsApi = {
     ),
   getTargets: (appId: string, projectId?: string) => appsApiFetch<{ targets: AppTarget[] }>(`/apps/${appId}/targets${projectId ? `?project_id=${encodeURIComponent(projectId)}` : ""}`),
   getFiles: (appId: string, projectId?: string) => appsApiFetch<AppFilesResponse>(`/apps/${appId}/files${projectId ? `?project_id=${encodeURIComponent(projectId)}` : ""}`),
+  getArchiveFiles: (appId: string, projectId?: string) => appsApiFetch<AppFilesResponse>(`/apps/${appId}/files?archive_current=true${projectId ? `&project_id=${encodeURIComponent(projectId)}` : ""}`),
   previewSourceImport: (appId: string, input: { files: AppSourceImportFile[]; expected_revision?: string | null; root_mode?: "strip_common" | "preserve" }, projectId?: string) => {
     const formData = new FormData();
     input.files.forEach(({ file, relativePath }) => {
@@ -471,17 +487,8 @@ export const appsApi = {
    * App一式のzip URL。既定は全階層・除外なしで、GUIで選択された範囲とカテゴリだけをqueryへ載せる。
    * 一括取得なのでバックエンドは runner 以上を要求する。
    */
-  downloadArchive: (appId: string, projectId?: string, exclusions: AppArchiveExclusions = {}, includePaths?: string[] | null, latestCommitOnly = false) => {
-    const query = new URLSearchParams();
-    if (projectId) query.set("project_id", projectId);
-    if (includePaths !== undefined && includePaths !== null) query.set("include_paths", JSON.stringify(includePaths));
-    if (exclusions.git) query.set("exclude_git", "true");
-    if (exclusions.dependencies) query.set("exclude_dependencies", "true");
-    if (exclusions.runtime) query.set("exclude_runtime", "true");
-    if (exclusions.credentials) query.set("exclude_credentials", "true");
-    if (latestCommitOnly) query.set("latest_commit_only", "true");
-    const suffix = query.toString();
-    return `${API_PREFIX}/apps/${encodeURIComponent(appId)}/files/archive${suffix ? `?${suffix}` : ""}`;
+  downloadArchive: (appId: string, projectId?: string, exclusions: AppArchiveExclusions = {}, includePaths?: string[] | null, latestCommitOnly = false, fwrequestRunnable = false) => {
+    return `${API_PREFIX}/apps/${encodeURIComponent(appId)}/files/archive${archiveQuery(projectId, exclusions, includePaths, latestCommitOnly, fwrequestRunnable)}`;
   },
   writeFile: (appId: string, input: { path: string; content: string; expected_sha256?: string }, projectId?: string) =>
     appsApiFetch<{ success: boolean; path: string; sha256: string; revision?: string | null }>(

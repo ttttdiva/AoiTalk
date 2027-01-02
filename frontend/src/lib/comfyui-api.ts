@@ -52,7 +52,7 @@ async function fetchWithTimeout<T>(
 
     if (!res.ok) {
       const detail = await res.json().catch(() => ({ detail: res.statusText }));
-      throw new Error(detail.detail || res.statusText);
+      throw Object.assign(new Error(detail.detail || res.statusText), { status: res.status });
     }
 
     if (res.status === 204) return undefined as T;

@@ -6,7 +6,10 @@ import inspect
 from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from src.api.operations import Operations, Depends
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import Response
 
 from ..services.x_cookie_service import (
     X_COOKIE_MAX_BYTES,
@@ -45,8 +48,8 @@ def create_x_cookie_router(
     get_db_manager,
     get_user_from_request,
     require_auth_dependency,
-) -> APIRouter:
-    router = APIRouter(prefix="/api/users/me/x-cookie", tags=["x-cookie"])
+) -> Operations:
+    router = Operations(prefix="/api/users/me/x-cookie", tags=["x-cookie"])
 
     def _require_auth(request: Request) -> Any:
         """Preserve sync auth dependency execution and harden error headers.

@@ -5,10 +5,10 @@
   "description": "Machine-readable conformance contract for the native AoiTalk mobile client.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["contract_version", "product", "navigation", "capabilities"],
+  "required": ["contract_version", "product", "navigation", "capabilities", "android"],
   "properties": {
     "$schema": {"type": "string"},
-    "contract_version": {"type": "string", "const": "mobile-product-contract/v1"},
+    "contract_version": {"type": "string", "const": "mobile-product-contract/v2"},
     "product": {
       "type": "object",
       "additionalProperties": false,
@@ -51,6 +51,7 @@
         }
       }
     },
+    "android": {"$ref": "#/$defs/android"},
     "capabilities": {
       "type": "array",
       "items": {"$ref": "#/$defs/capability"},
@@ -59,6 +60,57 @@
     }
   },
   "$defs": {
+    "android": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["destinations", "routes", "entry_points", "capabilities", "operations"],
+      "properties": {
+        "destinations": {
+          "type": "object", "minProperties": 1,
+          "additionalProperties": {"$ref": "#/$defs/kotlinSite"}
+        },
+        "routes": {
+          "type": "object", "minProperties": 1,
+          "additionalProperties": {
+            "allOf": [{"$ref": "#/$defs/androidAnchor"}, {"required": ["destination"]}]
+          }
+        },
+        "entry_points": {
+          "type": "object", "minProperties": 1,
+          "additionalProperties": {"$ref": "#/$defs/androidAnchor"}
+        },
+        "capabilities": {
+          "type": "object", "minProperties": 1,
+          "additionalProperties": {
+            "type": "array", "minItems": 1, "uniqueItems": true,
+            "items": {"$ref": "#/$defs/androidAnchor"}
+          }
+        },
+        "operations": {
+          "type": "object", "minProperties": 1,
+          "additionalProperties": {
+            "allOf": [{"$ref": "#/$defs/androidAnchor"}, {"required": ["requires"]}]
+          }
+        }
+      }
+    },
+    "kotlinSite": {
+      "type": "string",
+      "pattern": "^(?:[a-zA-Z_][a-zA-Z0-9_]*/)*[a-zA-Z_][a-zA-Z0-9_]*\\.kt#[a-zA-Z_][a-zA-Z0-9_]*$"
+    },
+    "androidAnchor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["site"],
+      "dependentRequired": {"via": ["reason"], "reason": ["via"]},
+      "properties": {
+        "site": {"$ref": "#/$defs/kotlinSite"},
+        "destination": {"type": "string", "minLength": 1},
+        "requires": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
+        "via": {"type": "string", "minLength": 1},
+        "reason": {"type": "string", "minLength": 1}
+      }
+    },
     "route": {
       "type": "object",
       "additionalProperties": false,
@@ -79,7 +131,7 @@
       "required": ["id", "kind", "target"],
       "properties": {
         "id": {"type": "string", "pattern": "^[a-z][a-z0-9_.-]*$"},
-        "kind": {"type": "string", "enum": ["bootstrap", "auth", "tab", "sidebar", "settings", "parent", "deep_link", "system"]},
+        "kind": {"type": "string", "enum": ["bootstrap", "auth", "tab", "sidebar", "header", "settings", "parent", "deep_link", "system"]},
         "target": {"type": "string"},
         "from": {"type": "string"},
         "notes": {"type": "string"}
@@ -91,7 +143,7 @@
       "required": ["operation_id", "transport"],
       "properties": {
         "operation_id": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_.-]*$"},
-        "transport": {"type": "string", "enum": ["fastapi", "sync", "local", "external", "next_bff"]},
+        "transport": {"type": "string", "enum": ["axum", "sync", "local", "external", "next_bff"]},
         "method": {"type": "string", "enum": ["GET", "POST", "PUT", "PATCH", "DELETE", "LOCAL"]},
         "role": {"type": "string", "enum": ["read", "create", "update", "delete", "command", "local"]}
       }
@@ -126,18 +178,23 @@
         "id": {"type": "string", "pattern": "^[a-z][a-z0-9_.-]*$"},
         "given": {"type": "string", "minLength": 1},
         "when": {"type": "string", "minLength": 1},
-        "then": {"type": "string", "minLength": 1}
+        "then": {"type": "string", "minLength": 1},
+        "android_test": {"$ref": "#/$defs/kotlinSite"}
       }
     },
     "capability": {
       "type": "object",
       "additionalProperties": false,
       "required": ["id", "domain", "criticality", "transport", "operations", "mobile", "roles", "permissions", "scope", "offline", "persistence", "mutation", "acceptance"],
+      "allOf": [{
+        "if": {"properties": {"mobile": {"properties": {"implementation": {"pattern": "^apps/mobile/"}}}}},
+        "then": {"properties": {"acceptance": {"items": {"required": ["android_test"]}}}}
+      }],
       "properties": {
         "id": {"type": "string", "pattern": "^[a-z][a-z0-9_.-]*$"},
         "domain": {"type": "string", "enum": ["auth", "navigation", "apps", "chat", "memory", "tasks", "projects", "files", "docs", "settings", "operations"]},
         "criticality": {"type": "string", "enum": ["p0", "p1", "p2"]},
-        "transport": {"type": "string", "enum": ["fastapi", "sync", "local", "external", "next_bff"]},
+        "transport": {"type": "string", "enum": ["axum", "sync", "local", "external", "next_bff"]},
         "operations": {"type": "array", "items": {"$ref": "#/$defs/operation"}, "uniqueItems": true},
         "mobile": {
           "type": "object",
@@ -146,14 +203,17 @@
           "properties": {
             "routes": {"type": "array", "items": {"type": "string"}, "uniqueItems": true, "minItems": 1},
             "entry_points": {"type": "array", "items": {"type": "string"}, "uniqueItems": true, "minItems": 1},
-            "implementation": {"type": "string", "minLength": 1}
+            "implementation": {
+              "type": "string",
+              "pattern": "^(?:mobile/src/(?!.*\\.\\./)[^\\\\]+|apps/mobile/app/src/main/java/com/aoitalk/mobile/(?:[a-zA-Z_]\\w*/)*[a-zA-Z_]\\w*\\.kt)$"
+            }
           }
         },
         "roles": {"type": "array", "items": {"type": "string", "enum": ["anonymous", "user", "member", "owner", "admin", "gm", "participant"]}, "uniqueItems": true, "minItems": 1},
         "permissions": {"type": "array", "items": {"type": "string", "enum": ["public", "read", "write", "create", "update", "delete", "manage", "execute"]}, "uniqueItems": true, "minItems": 1},
         "scope": {"$ref": "#/$defs/scope"},
         "offline": {"$ref": "#/$defs/offline"},
-        "persistence": {"type": "string", "enum": ["none", "server", "sqlite_cache", "outbox", "sqlite_and_outbox"]},
+        "persistence": {"type": "string", "enum": ["none", "server", "sqlite_cache", "async_storage_cache", "outbox", "sqlite_and_outbox"]},
         "mutation": {"type": "string", "enum": ["none", "direct_online", "local_first", "outbox_replay", "local_only"]},
         "acceptance": {"type": "array", "items": {"$ref": "#/$defs/acceptance"}, "uniqueItems": true, "minItems": 1},
         "notes": {"type": "string"}

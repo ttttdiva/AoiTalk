@@ -11,6 +11,7 @@ import {
   type NetworkEndpointRoutingConfig,
 } from "./connection-routing";
 import { normalizeApiUrl, requireConfiguredApiUrl } from "./api-url";
+import { releaseServerPowerHold } from "./server-power/hold";
 
 export interface EndpointSettings {
   apiUrl: string;
@@ -56,6 +57,13 @@ export async function saveEndpointSettings(
     const nextFingerprint = normalizeApiServerFingerprint(normalizedApiUrl);
     const basicWriteNeeded =
       !storedApiUrl || normalizeApiUrl(storedApiUrl) !== normalizedApiUrl;
+    // 別のサーバーやポータルへ切り替えたら、前のサーバーの停止ホールドは残さない。
+    if (
+      previousFingerprint !== nextFingerprint ||
+      (previousRouting?.portalUrl ?? "") !== (normalizedRouting.portalUrl ?? "")
+    ) {
+      await releaseServerPowerHold();
+    }
 
     try {
       if (!basicWriteNeeded && previousFingerprint === nextFingerprint) {

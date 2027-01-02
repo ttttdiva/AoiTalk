@@ -1,0 +1,40 @@
+.scenery {
+  position:absolute; inset:0; overflow:hidden; pointer-events:none;
+  background:radial-gradient(ellipse at 50% 36%,light-dark(#fafcff,#2c3b56),light-dark(#dfe8f5,#171e2c));
+}
+.scenery canvas {position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:50% 100%}
+/* 「背景なし」は背景を描かず、上の無地だけにする。 */
+.scenery[data-scene=plain] :is(canvas,.motes) {display:none}
+/* Blue air between her and the room: she stands out, the room stays a room. */
+.air {
+  position:absolute;inset:0;
+  background:
+    radial-gradient(ellipse 46% 60% at 50% 44%,light-dark(#ffffff59,#9ccbff3d),transparent 72%),
+    linear-gradient(to bottom,light-dark(#e4f0ff3d,#0b163399) 0,light-dark(#e4f0ff14,#0f1e4252) 34%,light-dark(#dceaff26,#0a142e8c) 100%);
+}
+.scenery[data-scene=plain] .air {opacity:.35}
+.motes i {
+  position:absolute;bottom:-3%;left:calc(var(--x)*1%);width:var(--s);height:var(--s);border-radius:50%;
+  background:radial-gradient(circle,#fff8e6e6,#ffe0b466 45%,transparent 70%);
+  opacity:0;animation:rise var(--t) var(--d) infinite;
+}
+.motes i:nth-child(1) {--x:8;--s:7px;--t:19s;--d:-3s}
+.motes i:nth-child(2) {--x:17;--s:12px;--t:26s;--d:-14s}
+.motes i:nth-child(3) {--x:24;--s:5px;--t:17s;--d:-9s}
+.motes i:nth-child(4) {--x:31;--s:9px;--t:23s;--d:-20s}
+.motes i:nth-child(5) {--x:40;--s:5px;--t:21s;--d:-1s}
+.motes i:nth-child(6) {--x:52;--s:8px;--t:28s;--d:-17s}
+.motes i:nth-child(7) {--x:61;--s:5px;--t:18s;--d:-6s}
+.motes i:nth-child(8) {--x:68;--s:13px;--t:27s;--d:-11s}
+.motes i:nth-child(9) {--x:75;--s:6px;--t:20s;--d:-16s}
+.motes i:nth-child(10) {--x:83;--s:9px;--t:24s;--d:-4s}
+.motes i:nth-child(11) {--x:90;--s:6px;--t:22s;--d:-19s}
+.motes i:nth-child(12) {--x:96;--s:11px;--t:25s;--d:-8s}
+@keyframes rise {
+  0% {transform:translate3d(0,0,0);opacity:0}
+  12% {opacity:.75}
+  50% {transform:translate3d(18px,-52vh,0);opacity:.55}
+  85% {opacity:.3}
+  100% {transform:translate3d(-12px,-104vh,0);opacity:0}
+}
+@media (prefers-reduced-motion: reduce) {.motes {display:none}}

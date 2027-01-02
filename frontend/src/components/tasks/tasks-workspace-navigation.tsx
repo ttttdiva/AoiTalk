@@ -1,9 +1,21 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { FolderOpen, Layers, ListChecks, MoreHorizontal } from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
+import {
+  ChevronDown,
+  ChevronRight,
+  FolderOpen,
+  Layers,
+  ListChecks,
+  MoreHorizontal,
+} from "lucide-react";
 
 import type { Project, Space } from "@/lib/task-api";
+import {
+  readCollapsedTaskSpaceIds,
+  TASK_SIDEBAR_COLLAPSED_SPACES_KEY,
+  writeCollapsedTaskSpaceIds,
+} from "@/lib/tasks-page-utils";
 import { cn } from "@/lib/utils";
 import type { TaskViewMode } from "@/components/tasks/hooks/use-task-view-preferences";
 import type { TaskBrowseScope } from "@/lib/task-browse-scope";
@@ -123,6 +135,49 @@ function ResourceColorAction({
   );
 }
 
+const COLLAPSED_SPACES_EVENT = "aoitalk:tasks-collapsed-spaces";
+
+/**
+ * 格納したスペースの ID（利用者のブラウザごとに localStorage へ保存）。
+ * デスクトップのナビとモバイルのドロワーが同時に在っても揃うよう、変更を通知する。
+ */
+function useCollapsedTaskSpaces() {
+  const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
+
+  useEffect(() => {
+    const sync = () => setCollapsed(readCollapsedTaskSpaceIds());
+    sync();
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === null || event.key === TASK_SIDEBAR_COLLAPSED_SPACES_KEY) {
+        sync();
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    window.addEventListener(COLLAPSED_SPACES_EVENT, sync);
+    return () => {
+      window.removeEventListener("storage", onStorage);
+      window.removeEventListener(COLLAPSED_SPACES_EVENT, sync);
+    };
+  }, []);
+
+  const toggle = useCallback(
+    (spaceId: string) => {
+      const next = new Set(collapsed);
+      if (next.has(spaceId)) next.delete(spaceId);
+      else next.add(spaceId);
+      setCollapsed(next);
+      writeCollapsedTaskSpaceIds(next);
+      // 保存できなかった環境では通知せず、この画面の状態だけで開閉する。
+      if (readCollapsedTaskSpaceIds().has(spaceId) === next.has(spaceId)) {
+        window.dispatchEvent(new Event(COLLAPSED_SPACES_EVENT));
+      }
+    },
+    [collapsed],
+  );
+
+  return { collapsed, toggle };
+}
+
 /**
  * Tasks の route-scoped workspace navigation。
  *
@@ -168,6 +223,8 @@ export function TasksWorkspaceNavigation({
   const treeProjects = (projects ?? activeProjects ?? []).filter(
     (project) => !project.is_completed,
   );
+  const { collapsed: collapsedSpaceIds, toggle: toggleSpaceCollapsed } =
+    useCollapsedTaskSpaces();
 
   return (
     <nav
@@ -225,16 +282,20 @@ export function TasksWorkspaceNavigation({
         <TaskViewSwitcher value={viewMode} onChange={onViewModeChange} />
       </section>
 
-      <section className="min-h-0 space-y-2" aria-labelledby="tasks-scope-heading">
+      <section
+        className="flex min-h-0 flex-1 flex-col gap-2"
+        aria-labelledby="tasks-scope-heading"
+      >
         <h2
           id="tasks-scope-heading"
-          className="px-1 text-[10px] font-semibold uppercase tracking-[0.12em] text-sidebar-foreground/55"
+          className="shrink-0 px-1 text-[10px] font-semibold uppercase tracking-[0.12em] text-sidebar-foreground/55"
         >
           スペースとプロジェクト
         </h2>
         <div
-          className="space-y-1"
+          className="min-h-0 flex-1 space-y-1 overflow-y-auto overscroll-contain"
           role="listbox"
+          tabIndex={0}
           aria-label="タスクのスペースとプロジェクト"
         >
           {spaces.map((space) => {
@@ -248,9 +309,27 @@ export function TasksWorkspaceNavigation({
               !browseScope &&
               space.source !== "remote" &&
               space.can_write === true;
+            const hasProjects = spaceProjects.length > 0;
+            const isCollapsed = hasProjects && collapsedSpaceIds.has(space.id);
+            const isProjectSelected = (project: Project) =>
+              browseScope
+                ? browseScope.kind === "project" && browseScope.id === project.id
+                : projectTab === project.id;
+            // 格納中も、選んでいるプロジェクトだけは残して「どこを見ているか」を示す。
+            const visibleProjects = isCollapsed
+              ? spaceProjects.filter(isProjectSelected)
+              : spaceProjects;
+            const projectListId = `task-space-projects-${space.id}`;
+            const toggleLabel = `${space.name}のプロジェクトを${
+              isCollapsed ? "展開" : "格納"
+            }`;
 
             return (
-              <div key={space.id} className="group min-w-0">
+              <div
+                key={space.id}
+                className="group min-w-0"
+                data-space-collapsed={isCollapsed ? "true" : undefined}
+              >
                 <div className="relative flex min-w-0 items-center">
                   <button
                     type="button"
@@ -259,24 +338,82 @@ export function TasksWorkspaceNavigation({
                     data-testid={`task-space-${space.id}`}
                     onClick={() => onSpaceChange(space.id)}
                     className={cn(
-                      "relative flex min-w-0 flex-1 items-center gap-2 rounded px-2.5 py-1.5 pr-8 text-left text-xs transition-colors",
+                      "relative flex min-w-0 flex-1 items-center gap-2 rounded py-1.5 pl-8 pr-8 text-left text-xs transition-colors",
                       selected
                         ? "bg-sidebar-accent text-sidebar-foreground before:absolute before:inset-y-0 before:left-0 before:w-0.5 before:bg-primary"
                         : "text-sidebar-foreground/70 hover:bg-sidebar-accent/60 hover:text-sidebar-foreground",
                     )}
                   >
-                    <Layers
-                      className="size-3.5 shrink-0"
-                      aria-hidden="true"
-                      style={
-                        space.color ? { color: space.color } : undefined
-                      }
-                    />
-                    <span className="truncate">
+                    <span className="min-w-0 flex-1 truncate">
                       {space.source === "remote" ? "[EP] " : ""}
                       {space.name}
                     </span>
+                    {isCollapsed ? (
+                      <span
+                        aria-hidden="true"
+                        data-testid={`task-space-hidden-count-${space.id}`}
+                        className="shrink-0 rounded bg-sidebar-foreground/10 px-1.5 tabular-nums text-[10px] leading-4 text-sidebar-foreground/65"
+                      >
+                        {spaceProjects.length}
+                      </span>
+                    ) : null}
                   </button>
+                  {hasProjects ? (
+                    // スペースのアイコンが開閉のボタン。行（名前）の押下＝スペースの選択とは分ける。
+                    <button
+                      type="button"
+                      aria-label={toggleLabel}
+                      title={isCollapsed ? "プロジェクトを展開" : "プロジェクトを格納"}
+                      aria-expanded={!isCollapsed}
+                      aria-controls={
+                        visibleProjects.length > 0 ? projectListId : undefined
+                      }
+                      data-testid={`task-space-toggle-${space.id}`}
+                      onKeyDown={(event) => {
+                        // タスクの一覧の Enter（フォーカス中のタスクを開く）へ渡さない。開閉はボタンの標準の動作に任せる。
+                        if (event.key === "Enter" || event.key === " ") event.stopPropagation();
+                      }}
+                      onClick={(event) => {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        toggleSpaceCollapsed(space.id);
+                      }}
+                      className={cn(
+                        "group/space-toggle absolute left-[3px] top-1/2 z-10 grid size-7 -translate-y-1/2 place-items-center rounded transition hover:bg-sidebar-foreground/10 hover:text-sidebar-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                        selected
+                          ? "text-sidebar-foreground"
+                          : "text-sidebar-foreground/70",
+                      )}
+                    >
+                      <Layers
+                        className="size-3.5 group-hover/space-toggle:hidden group-focus-visible/space-toggle:hidden"
+                        aria-hidden="true"
+                        style={space.color ? { color: space.color } : undefined}
+                      />
+                      {isCollapsed ? (
+                        <ChevronRight
+                          className="hidden size-3.5 group-hover/space-toggle:block group-focus-visible/space-toggle:block"
+                          aria-hidden="true"
+                        />
+                      ) : (
+                        <ChevronDown
+                          className="hidden size-3.5 group-hover/space-toggle:block group-focus-visible/space-toggle:block"
+                          aria-hidden="true"
+                        />
+                      )}
+                    </button>
+                  ) : (
+                    <Layers
+                      className={cn(
+                        "pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2",
+                        selected
+                          ? "text-sidebar-foreground"
+                          : "text-sidebar-foreground/70",
+                      )}
+                      aria-hidden="true"
+                      style={space.color ? { color: space.color } : undefined}
+                    />
+                  )}
                   {canEdit ? (
                     <ResourceColorAction
                       resourceId={space.id}
@@ -287,13 +424,13 @@ export function TasksWorkspaceNavigation({
                   ) : null}
                 </div>
 
-                {spaceProjects.length > 0 ? (
-                  <div className="ml-4 space-y-0.5 border-l border-sidebar-border/60 pl-2">
-                    {spaceProjects.map((project) => {
-                      const projectSelected = browseScope
-                        ? browseScope.kind === "project" &&
-                          browseScope.id === project.id
-                        : projectTab === project.id;
+                {visibleProjects.length > 0 ? (
+                  <div
+                    id={projectListId}
+                    className="ml-4 space-y-0.5 border-l border-sidebar-border/60 pl-2"
+                  >
+                    {visibleProjects.map((project) => {
+                      const projectSelected = isProjectSelected(project);
                       const count = projectTaskCounts.get(project.id);
                       const projectCanEdit =
                         !browseScope &&

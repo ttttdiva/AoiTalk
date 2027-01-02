@@ -6,7 +6,10 @@ from datetime import datetime
 from typing import Any, Literal
 from uuid import UUID
 
-from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from src.api.operations import Depends, Application
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from ...services.agent_identity_service import AgentIdentityError, AgentIdentityService
@@ -113,7 +116,7 @@ class PersonalAgentInvokeResponse(BaseModel):
 
 
 def register_personal_agent_routes(
-    app: FastAPI,
+    app: Application,
     server: Any,
     *,
     controller: PersonalAgentController | None = None,

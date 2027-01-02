@@ -1,6 +1,6 @@
 """Outbound privacy boundary for model/provider requests.
 
-The service deliberately lives outside Agent Team and provider-specific code.
+The service deliberately lives outside Job and provider-specific code.
 It is a small, dependency-free gate which can be used both by native async
 runtime transports and by synchronous provider adapters.  In ``direct`` mode
 it is a no-op; ``protected`` mode applies deterministic redaction first and
@@ -26,18 +26,48 @@ import logging
 import math
 import os
 import re
+import contextlib
 import contextvars
 import threading
 from collections import OrderedDict
 from dataclasses import dataclass, field, replace
-from typing import Any, Awaitable, Callable, Iterable, Mapping, MutableMapping
+from typing import Any, Awaitable, Callable, Iterable, Mapping
 from urllib.parse import urlsplit
+
+from ..llm.provider_extensions import PROVIDER_IDS as EXTENSION_PROVIDER_IDS
 
 import httpx
 
+from .masking_judge import LocalMaskingJudge, is_single_name_char, single_name_spans
+from .masking_policy import (
+    apply_user_preference,
+    current_user_id,
+    is_model_provider,
+    strict_masking,
+    user_preference,
+)
 from .secret_patterns import HIGH_CONFIDENCE_API_TOKEN_RE
 
 logger = logging.getLogger(__name__)
+
+
+def _is_openai_api_destination(*candidates: Any) -> bool:
+    """Return True when any candidate URL/host points at api.openai.com.
+
+    Provider names are caller-controlled labels (for example
+    ``openai_realtime``), so the free-tier gate must also look at the
+    actual destination host instead of trusting the provider name alone.
+    """
+
+    for candidate in candidates:
+        text = str(candidate or "").strip()
+        if not text:
+            continue
+        parsed = urlsplit(text if "://" in text else f"//{text}")
+        host = (parsed.hostname or "").strip().lower().rstrip(".")
+        if host == "api.openai.com":
+            return True
+    return False
 
 # Synchronous provider adapters can call ``protect_sync`` from an already
 # running event loop. Keep those bridge threads bounded so a callback that
@@ -83,7 +113,7 @@ MASKING_UNNECESSARY = "MASKING_UNNECESSARY"
 
 @dataclass(frozen=True)
 class PrivacyPolicyContext:
-    """Request-local policy metadata inherited by nested Agent Team calls.
+    """Request-local policy metadata inherited by nested child Job calls.
 
     The context is carried by :mod:`contextvars`, rather than a process-global
     mutable setting, so an Agent/Tool child sees the same effective project and
@@ -122,6 +152,46 @@ def get_privacy_policy_context() -> PrivacyPolicyContext:
     return _privacy_policy_context.get()
 
 
+
+_direct_only: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "aoitalk_outbound_direct_only", default=False
+)
+_no_masking: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "aoitalk_outbound_no_masking", default=False
+)
+
+
+@contextlib.contextmanager
+def direct_outbound_scope():
+    """Apply neither masking nor the local-model restriction inside this block.
+
+    Only for owner-operated paths whose policy is decided to be ``direct``
+    regardless of global/session/project settings.
+    """
+
+    token = _direct_only.set(True)
+    try:
+        yield
+    finally:
+        _direct_only.reset(token)
+
+
+@contextlib.contextmanager
+def clip_ingest_privacy_scope():
+    """ClipIngest（投げ込み）では伏せ字を作らない。
+
+    取り込んだ内容は社内の記録になるので、マスキングを掛けると記録が壊れる。
+    代わりに、マスキングが必要になる設定ではクラウドへ出さず
+    ``local_only`` に上げる。マスキングを使わない設定は変えない。
+    """
+
+    token = _no_masking.set(True)
+    try:
+        yield
+    finally:
+        _no_masking.reset(token)
+
+
 def current_effective_privacy_mode(config: Any | None = None) -> str:
     """Resolve policy using the request-local inherited context, if present."""
 
@@ -144,10 +214,22 @@ EXTERNAL_PROVIDER_IDS = frozenset(
         # provider remains external even when its configured URL is loopback.
         "deepseek",
         "deepinfra",
+        # edition:personal begin free-team
+        "hiapi",
+        # edition:personal end free-team
+        "opencode-go",
+        "mistral",
+        "mistral-vibe-cli",
         "kimi",
+        "anthropic",
+        # edition:personal begin free-team
+        *EXTENSION_PROVIDER_IDS,
+        # edition:personal end free-team
+        # edition:personal begin personal-ai
         "chatgpt-web",
         "chatgpt_web",
         "web-chatgpt",
+        # edition:personal end personal-ai
         "codex-cli",
         "claude-cli",
         "antigravity-cli",
@@ -155,20 +237,27 @@ EXTERNAL_PROVIDER_IDS = frozenset(
         "claude",
         "grok",
         "yahoo_realtime",
+        "exa",
         # Canonical external sink labels used by adapter descriptors.  Their
         # endpoint/transport is still bound into each transaction; the labels
         # simply prevent an unknown provider from being treated as trusted.
         "mcp_external",
+        # edition:personal begin voice
         "nijivoice",
         "discord",
+        # edition:personal end voice
         "webex",
         "google_calendar",
         "growi",
         "remote_aoitalk",
         "web_push",
+        # edition:personal begin media
         "spotify",
+        # edition:personal end media
         "youtube",
+        # edition:personal begin media
         "niconico",
+        # edition:personal end media
         "google_speech",
         "heartbeat_webhook",
         "ogp_fetch",
@@ -185,9 +274,13 @@ LOCAL_PROVIDER_IDS = frozenset(
         "openai_compatible_local",
         "mage_vl",
         "speech_recognition",
+        # edition:personal begin voice
         "aivisspeech",
         "voicevox",
+        # edition:personal end voice
+        # edition:personal begin media
         "comfyui",
+        # edition:personal end media
     }
 )
 CLI_PROVIDER_IDS = frozenset(
@@ -493,9 +586,13 @@ _EXTERNAL_EGRESS_TOOL_NAMES = frozenset(
     {
         "browser_agent",
         "web_search",
+        # edition:personal begin sns
         "grok_x_search",
+        # edition:personal end sns
         "web_search_mcp",
+        # edition:personal begin sns
         "x_search",
+        # edition:personal end sns
     }
 )
 
@@ -534,8 +631,13 @@ class RawMediaBlocked(PrivacyError):
     """Raised instead of sending unredactable binary/media content externally."""
 
 
-def redact_secret_for_local_display(value: Any) -> Any:
+def redact_secret_for_local_display(value: Any, *, force_masks: bool = False) -> Any:
     """Redact credential-like values for a local human-facing projection.
+
+    ``force_masks`` runs the detection regardless of the effective privacy
+    mode.  It exists for authorization boundaries (such as the Muse scope
+    validator) that must reject credential-like arguments consistently,
+    instead of inheriting the display mode of the surrounding request.
 
     This helper is deliberately *secret-only*: unlike the outbound privacy
     gateway it does not replace names, emails, paths, private hosts, or other
@@ -546,10 +648,17 @@ def redact_secret_for_local_display(value: Any) -> Any:
     websocket/audit previews.  Every mapping key is passed through the same
     text redactor as values; credential-label detection still uses the raw key
     so that the associated value can be replaced wholesale before recursion.
+
+    Where masking is not in force (``direct``, the personal default) the text
+    stays as it is: masked files, diffs and records make the work fail.
     """
+
+    masks = force_masks or current_effective_privacy_mode() == "protected"
 
     def redact_text(text: str) -> str:
         result = str(text)
+        if not masks:
+            return result
 
         def labelled(match: re.Match[str]) -> str:
             prefix = match.groupdict().get("prefix") or ""
@@ -595,7 +704,7 @@ def redact_secret_for_local_display(value: Any) -> Any:
                     # Refuse to produce an ambiguous human-facing object
                     # rather than silently dropping or merging evidence.
                     raise ValueError("display_redaction_key_collision")
-                if _DISPLAY_SECRET_KEY_RE.search(key_text):
+                if masks and _DISPLAY_SECRET_KEY_RE.search(key_text):
                     output[redacted_key] = _DISPLAY_SECRET_MARKER if item not in (None, "") else item
                 else:
                     output[redacted_key] = walk(item)
@@ -658,6 +767,9 @@ class PrivacyResult:
     candidate_payload: Any = field(default=None, repr=False)
     final_payload: Any = field(default=None, repr=False)
     masking_status: str = MASKING_UNNECESSARY
+    redaction_map: tuple[Mapping[str, Any], ...] = field(default=(), repr=False, compare=False)
+    #: 確認画面で手動の伏せ字を足す時に使ってよい最初の番号(同じ会話の既存分を避ける)。
+    manual_alias_start: int = field(default=1, compare=False)
     egress_descriptor: Any = field(default=None, repr=False, compare=False)
 
     @property
@@ -806,7 +918,7 @@ def privacy_config(config: Any | None = None) -> PrivacyConfig:
             default_mode = "direct"
         mode_value = default_mode
     mode = str(mode_value or "direct").strip().lower()
-    if mode not in {"direct", "protected", "local_only"}:
+    if mode not in {"direct", "protected", "local_only"} or _direct_only.get():
         mode = "direct"
     missing_ip_policy = object()
     configured_ip_policy = _get(
@@ -1237,202 +1349,6 @@ def _local_sidecar_endpoint(
     return endpoint, api_key
 
 
-def _local_sidecar_model(config: Any | None, settings: PrivacyConfig) -> str:
-    # ``local_model`` is deliberately an explicit privacy setting.  Falling
-    # back to the primary provider/model (especially an Enterprise Qwen route)
-    # would make the semantic detector inherit an unverified reasoning profile
-    # and defeat the privacy boundary.  Provider model settings remain useful
-    # for ordinary generation, never for this sidecar.
-    return str(settings.local_model or "").strip()
-
-
-def _local_sidecar_profile(
-    config: Any | None,
-    model: str,
-) -> tuple[dict[str, Any], bool]:
-    """Return an explicitly declared sidecar capability profile.
-
-    Profiles can be supplied beside ``local_model`` using either the compact
-    ``local_model_profile`` mapping or the individual capability aliases.  If
-    a model is known to AoiTalk's local model registry, its profile is also
-    considered authoritative.  The boolean indicates whether a profile was
-    found at all; callers use this to avoid inventing a non-thinking wire.
-    """
-
-    explicit = _config_value(
-        config,
-        "external_model_privacy.local_model_profile",
-        "external_model_privacy.sidecar_profile",
-        default=None,
-    )
-    profile: dict[str, Any] = {}
-    # Consult the canonical managed llama.cpp registry first.  Its capability
-    # declaration lives under ``capabilities.reasoning`` rather than the
-    # generic local-server profile helper (which only covers a subset of
-    # platforms).
-    if model:
-        try:
-            from ..llm.openai_compatible_local_profiles import (
-                llama_cpp_model_profile,
-                llama_cpp_profile_capabilities,
-                local_server_profile_for_model,
-            )
-
-            known = llama_cpp_model_profile(model) or local_server_profile_for_model(model)
-            if isinstance(known, Mapping):
-                profile.update(dict(known))
-                capabilities = llama_cpp_profile_capabilities(profile=known)
-                if isinstance(capabilities, Mapping):
-                    profile.setdefault("capabilities", dict(capabilities))
-                    if "reasoning" in capabilities:
-                        profile.setdefault("supports_reasoning", bool(capabilities["reasoning"]))
-        except Exception:  # pragma: no cover - optional registry import
-            pass
-    if isinstance(explicit, Mapping):
-        explicit_profile = dict(explicit)
-        # A managed model profile is authoritative.  An operator overlay may
-        # add metadata for an otherwise unknown model, but it cannot turn a
-        # registry-declared reasoning model (for example Qwen3) into a
-        # purported non-thinking detector.
-        known_reasoning = profile.get("supports_reasoning")
-        if known_reasoning is None:
-            known_reasoning = profile.get("reasoning")
-        if known_reasoning is None and isinstance(profile.get("capabilities"), Mapping):
-            known_reasoning = profile["capabilities"].get("reasoning")
-        explicit_reasoning = explicit_profile.get("supports_reasoning")
-        if explicit_reasoning is None:
-            explicit_reasoning = explicit_profile.get("reasoning")
-        explicit_non_reasoning = explicit_profile.get("supports_non_reasoning")
-        if explicit_non_reasoning is None:
-            explicit_non_reasoning = explicit_profile.get("non_reasoning_supported")
-        if isinstance(known_reasoning, str):
-            known_reasoning = known_reasoning.strip().lower() in {"1", "true", "yes", "on"}
-        if isinstance(explicit_reasoning, str):
-            normalized = explicit_reasoning.strip().lower()
-            explicit_reasoning = (
-                normalized in {"1", "true", "yes", "on"}
-                if normalized in {"0", "1", "true", "false", "yes", "no", "on", "off"}
-                else explicit_reasoning
-            )
-        if isinstance(explicit_non_reasoning, str):
-            normalized = explicit_non_reasoning.strip().lower()
-            explicit_non_reasoning = (
-                normalized in {"1", "true", "yes", "on"}
-                if normalized in {"0", "1", "true", "false", "yes", "no", "on", "off"}
-                else explicit_non_reasoning
-            )
-        if (
-            bool(known_reasoning) is True
-            and (
-                explicit_reasoning is False
-                or explicit_non_reasoning is True
-                or any(key in explicit_profile for key in ("non_reasoning_wire", "reasoning_disable_wire", "wire"))
-            )
-        ):
-            profile["_non_reasoning_profile_conflict"] = True
-        else:
-            profile.update(explicit_profile)
-    # Accept a flat capability declaration for deployments that keep settings
-    # in an environment-backed key/value store.
-    for key in (
-        "supports_non_reasoning",
-        "non_reasoning_supported",
-        "supports_reasoning",
-        "reasoning",
-        "reasoning_enabled",
-        "non_reasoning_wire",
-        "reasoning_disable_wire",
-        "wire",
-    ):
-        value = _config_value(
-            config,
-            f"external_model_privacy.local_model_{key}",
-            default=None,
-        )
-        if value is not None and key not in profile:
-            profile[key] = value
-
-    return profile, bool(profile)
-
-
-def _sidecar_non_reasoning_wire(profile: Mapping[str, Any]) -> dict[str, Any] | None:
-    """Resolve a formally declared disable-thinking request wire.
-
-    The privacy detector is intentionally conservative: a profile must either
-    provide an explicit, supported wire or explicitly declare that the model
-    has no reasoning capability.  We never infer a wire from a model name or
-    silently pass a provider-specific option that the profile did not claim.
-    """
-
-    for key in ("non_reasoning_wire", "reasoning_disable_wire", "wire"):
-        value = profile.get(key)
-        if isinstance(value, Mapping) and value:
-            candidate = dict(value)
-            # At present llama.cpp/Qwen-compatible local servers expose this
-            # exact extra_body shape.  Reject arbitrary transport keys rather
-            # than pretending they disable hidden reasoning.
-            if candidate == {
-                "chat_template_kwargs": {"enable_thinking": False}
-            }:
-                return candidate
-            return None
-    # A profile that explicitly declares reasoning disabled may use the common
-    # Qwen/llama.cpp chat-template flag.  This fallback is still declaration
-    # driven; no model-id heuristic is allowed to manufacture it.
-    supports_non_reasoning = profile.get("supports_non_reasoning")
-    if supports_non_reasoning is None:
-        supports_non_reasoning = profile.get("non_reasoning_supported")
-    if isinstance(supports_non_reasoning, str):
-        supports_non_reasoning = (
-            supports_non_reasoning.strip().lower() in {"1", "true", "yes", "on"}
-            if supports_non_reasoning.strip().lower()
-            in {"0", "1", "true", "false", "yes", "no", "on", "off"}
-            else None
-        )
-    effort_supports_disable = profile.get("reasoning_effort_supports_disable")
-    if isinstance(effort_supports_disable, str):
-        effort_supports_disable = effort_supports_disable.strip().lower() in {
-            "1",
-            "true",
-            "yes",
-            "on",
-        }
-    if supports_non_reasoning is None and effort_supports_disable is True:
-        supports_non_reasoning = True
-    reasoning = profile.get("reasoning")
-    supports_reasoning = profile.get("supports_reasoning")
-    if reasoning is None and isinstance(profile.get("capabilities"), Mapping):
-        reasoning = profile["capabilities"].get("reasoning")
-    if supports_reasoning is None and isinstance(profile.get("capabilities"), Mapping):
-        supports_reasoning = profile["capabilities"].get("reasoning")
-    for name, value in (("reasoning", reasoning), ("supports_reasoning", supports_reasoning)):
-        if isinstance(value, str):
-            normalized = value.strip().lower()
-            parsed = (
-                normalized in {"1", "true", "yes", "on"}
-                if normalized in {"0", "1", "true", "false", "yes", "no", "on", "off"}
-                else None
-            )
-            if name == "reasoning":
-                reasoning = parsed
-            else:
-                supports_reasoning = parsed
-    if (
-        supports_non_reasoning is True
-        or reasoning is False
-        or supports_reasoning is False
-    ):
-        return {"chat_template_kwargs": {"enable_thinking": False}}
-    return None
-
-
-_SEMANTIC_REASONING_FIELD_RE = re.compile(
-    r"(?:reasoning|thinking|chain[_-]?of[_-]?thought|deliberation|thoughts?|analysis)",
-    re.IGNORECASE,
-)
-# Values used solely to describe a multimodal wire are not user text.  Skip
-# these literals in the semantic detector so ``raw_media_policy=confirm`` can
-# still reach its explicit review callback when no textual content is present.
 _SEMANTIC_PROTOCOL_LITERALS = frozenset(
     {
         "system",
@@ -1455,67 +1371,6 @@ _SEMANTIC_PROTOCOL_LITERALS = frozenset(
         "content_block",
     }
 )
-_MISSING = object()
-
-
-def _response_field(value: Any, name: str, default: Any = _MISSING) -> Any:
-    """Read a field from an OpenAI object or a mapping without coercion."""
-
-    if isinstance(value, Mapping):
-        return value.get(name, default)
-    try:
-        return getattr(value, name)
-    except Exception:  # noqa: BLE001
-        return default
-
-
-def _response_items(value: Any) -> Iterable[tuple[str, Any]]:
-    """Yield serializable fields from SDK/Pydantic objects for safety checks."""
-
-    if isinstance(value, Mapping):
-        yield from ((str(key), item) for key, item in value.items())
-        return
-    try:
-        model_dump = getattr(value, "model_dump", None)
-        if callable(model_dump):
-            dumped = model_dump()
-            if isinstance(dumped, Mapping):
-                yield from ((str(key), item) for key, item in dumped.items())
-                return
-    except Exception:  # noqa: BLE001
-        pass
-    try:
-        attributes = vars(value)
-    except Exception:  # noqa: BLE001
-        attributes = {}
-    if isinstance(attributes, Mapping):
-        yield from ((str(key), item) for key, item in attributes.items())
-
-
-def _reject_reasoning_fields(value: Any, *, _seen: set[int] | None = None) -> None:
-    """Reject any reasoning/thinking metadata anywhere in a model response."""
-
-    seen = _seen if _seen is not None else set()
-    identity = id(value)
-    if identity in seen or value is None or isinstance(value, (str, bytes, bytearray)):
-        return
-    seen.add(identity)
-    for key, item in _response_items(value):
-        normalized = re.sub(r"[^a-z0-9]+", "_", key.lower()).strip("_")
-        if _SEMANTIC_REASONING_FIELD_RE.search(normalized):
-            raise PrivacyError(
-                f"semantic privacy sidecar returned reasoning field: {key}"
-            )
-        if isinstance(item, (Mapping, list, tuple, set)) or not isinstance(
-            item, (str, bytes, bytearray, int, float, bool, type(None))
-        ):
-            if isinstance(item, (list, tuple, set)):
-                for nested in item:
-                    _reject_reasoning_fields(nested, _seen=seen)
-            else:
-                _reject_reasoning_fields(item, _seen=seen)
-
-
 def _reject_duplicate_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     """JSON decoder hook that rejects duplicate keys at every object level."""
 
@@ -1595,203 +1450,18 @@ def build_semantic_redactor(
     config: Any | None,
     settings: PrivacyConfig | None = None,
 ) -> Callable[..., Awaitable[Any]] | None:
-    """Create a tool-free local sidecar callback for semantic extraction.
+    """Return the local-LLM judge that reads the text in context.
 
     ``None`` is returned only when semantic redaction is explicitly disabled.
-    In protected mode, enabling semantic redaction without a dedicated local
-    model returns a callback that fails closed; it must not silently become a
-    deterministic/raw cloud path.  A configured but untrusted endpoint follows
-    the same callback-failure behavior.
+    The judge uses the main local model (or ``external_model_privacy.local_model``
+    when an operator separates it) and fails closed when that model is missing,
+    stopped, not local, or answers in an unreadable form.
     """
 
     active = settings or privacy_config(config)
     if not active.semantic_redaction_enabled:
         return None
-    model = _local_sidecar_model(config, active)
-    if not model:
-        async def _missing_sidecar(_text: str, *_args: Any) -> Any:
-            raise PrivacyError(
-                "semantic privacy sidecar local_model is not configured"
-            )
-
-        return _missing_sidecar
-    provider = active.local_provider
-    endpoint, api_key = _local_sidecar_endpoint(config, provider)
-    classification = provider_classification(
-        provider,
-        base_url=endpoint,
-        trusted_local_hosts=active.trusted_local_hosts,
-    )
-
-    async def _failed_sidecar(_text: str, *_args: Any) -> Any:
-        raise PrivacyError(
-            f"semantic privacy sidecar endpoint is not trusted ({provider}: {endpoint})"
-        )
-
-    if classification != "local":
-        return _failed_sidecar
-
-    profile, profile_known = _local_sidecar_profile(config, model)
-    # A known reasoning-capable profile is not an acceptable privacy detector
-    # unless its operator supplied an explicit non-reasoning capability.  A
-    # reasoning-only response can omit the requested JSON while still returning
-    # HTTP 200, which is indistinguishable from an unsafe detector failure.
-    profile_reasoning = profile.get("supports_reasoning")
-    if profile_reasoning is None:
-        profile_reasoning = profile.get("reasoning")
-    if profile_reasoning is None:
-        profile_reasoning = profile.get("reasoning_enabled")
-    if profile_reasoning is None and isinstance(profile.get("capabilities"), Mapping):
-        profile_reasoning = profile["capabilities"].get("reasoning")
-    if isinstance(profile_reasoning, str):
-        normalized_reasoning = profile_reasoning.strip().lower()
-        if normalized_reasoning in {"0", "false", "no", "off"}:
-            profile_reasoning = False
-        elif normalized_reasoning in {"1", "true", "yes", "on"}:
-            profile_reasoning = True
-    non_reasoning_wire = _sidecar_non_reasoning_wire(profile)
-
-    async def _redact(text: str, requested_model: str = "") -> Any:
-        # Import lazily to keep optional provider paths import-safe and to make
-        # it explicit that this client bypasses the main outbound gateway only
-        # after the endpoint was classified as trusted local.
-        from openai import AsyncOpenAI
-
-        # The sidecar transport has an explicit finite timeout and disables SDK
-        # retries.  Protected payloads must fail closed promptly when the local
-        # model is unavailable; an SDK retry could otherwise hold the parent
-        # request open indefinitely and obscure the privacy decision.
-        requested = str(requested_model or "").strip()
-        # ``requested_model`` is accepted for backwards-compatible callback
-        # signatures, but it may not switch the selected privacy model after
-        # the profile/capability decision has been made.
-        if requested and requested != model:
-            raise PrivacyError("semantic privacy sidecar model override is not permitted")
-        sidecar_model = model
-        source_text = str(text or "")
-        if len(source_text) > active.semantic_max_input_chars_per_payload:
-            raise PrivacyError("semantic privacy sidecar input budget exceeded")
-        if not profile_known:
-            raise PrivacyError(
-                "semantic privacy sidecar model has no declared capability profile"
-            )
-        if profile.get("_non_reasoning_profile_conflict"):
-            raise PrivacyError(
-                "semantic privacy sidecar profile conflicts with managed model capabilities"
-            )
-        if profile_known and profile_reasoning is not False and non_reasoning_wire is None:
-            raise PrivacyError(
-                "semantic privacy sidecar model has no declared non-reasoning profile"
-            )
-        timeout = httpx.Timeout(
-            active.semantic_timeout_seconds,
-            connect=min(2.0, active.semantic_timeout_seconds),
-        )
-        client = AsyncOpenAI(
-            api_key=api_key or "local",
-            base_url=endpoint,
-            timeout=timeout,
-            max_retries=0,
-        )
-        system = (
-            "You are AoiTalk's local privacy detector. Return JSON only in the "
-            '{"entities":[{"text":"...","category":"..."}]} format. '
-            "Extract exact sensitive substrings from the user text. Never rewrite, "
-            "summarize, delete, or call tools. If no entities exist, return an empty list."
-        )
-        request = {
-            "model": sidecar_model,
-            "messages": [
-                {"role": "system", "content": system},
-                {"role": "user", "content": source_text},
-            ],
-            "temperature": 0,
-            "max_tokens": active.semantic_max_output_tokens,
-        }
-        if non_reasoning_wire:
-            request["extra_body"] = dict(non_reasoning_wire)
-        try:
-            schema = {
-                "type": "json_schema",
-                "json_schema": {
-                    "name": "privacy_entities",
-                    "strict": True,
-                    "schema": {
-                        "type": "object",
-                        "additionalProperties": False,
-                        "required": ["entities"],
-                        "properties": {
-                            "entities": {
-                                "type": "array",
-                                "maxItems": active.semantic_max_entities_per_payload,
-                                "items": {
-                                    "type": "object",
-                                    "additionalProperties": False,
-                                    "required": ["text", "category"],
-                                    "properties": {
-                                        "text": {
-                                            "type": "string",
-                                            "minLength": 1,
-                                            "maxLength": 512,
-                                        },
-                                        "category": {
-                                            "type": "string",
-                                            "minLength": 1,
-                                            "maxLength": 64,
-                                        },
-                                    },
-                                },
-                            }
-                        },
-                    },
-                },
-            }
-            try:
-                response = await _await_bounded(
-                    client.chat.completions.create(
-                        **request,
-                        response_format=schema,
-                    ),
-                    active.semantic_timeout_seconds,
-                )
-            except asyncio.TimeoutError as exc:
-                raise PrivacyError("semantic privacy sidecar timed out") from exc
-        finally:
-            try:
-                close = getattr(client, "close", None)
-                if callable(close):
-                    closed = close()
-                    if inspect.isawaitable(closed):
-                        # Client cleanup is part of the sidecar boundary too;
-                        # a custom transport must not turn a finite semantic
-                        # deadline into an unbounded close wait.
-                        await _await_bounded(closed, 1.0)
-            except Exception:
-                pass
-        # Chat completion responses must contain one non-reasoning choice and
-        # a normal stop finish.  We intentionally do not fall back to
-        # ``output_text``: accepting a second response shape can hide a
-        # reasoning-only/tool/partial response from the privacy gate.
-        _reject_reasoning_fields(response)
-        choices = _response_field(response, "choices", _MISSING)
-        if not isinstance(choices, (list, tuple)) or len(choices) != 1:
-            raise PrivacyError("semantic privacy sidecar response choices mismatch")
-        choice = choices[0]
-        if _response_field(choice, "finish_reason", _MISSING) != "stop":
-            raise PrivacyError("semantic privacy sidecar finish_reason must be stop")
-        message = _response_field(choice, "message", _MISSING)
-        content = _response_field(message, "content", _MISSING)
-        if not isinstance(content, str):
-            raise PrivacyError("semantic privacy sidecar returned empty output")
-        return {
-            "entities": _parse_semantic_entities(
-                content,
-                source_text,
-                max_entities=active.semantic_max_entities_per_payload,
-            )
-        }
-
-    return _redact
+    return LocalMaskingJudge(config)
 
 
 async def request_external_privacy_review(
@@ -1849,12 +1519,11 @@ async def request_external_privacy_review(
         prompt,
         redacted_prompt=redacted_prompt,
         redaction_findings=[finding.as_dict() for finding in result.findings],
+        redaction_map=[dict(item) for item in result.redaction_map],
+        manual_alias_start=result.manual_alias_start,
         provider=str(provider or ""),
         model=str(model or ""),
-        description=(
-            f"{result.source_kind} の外部送信 payload を確認してください "
-            f"(risk={result.risk_level})"
-        ),
+        description="この内容をクラウドへ送ります。伏せる語に漏れがないか、原文と見比べてください。",
         confirm=True,
         notify=notify,
         request_kind="external_data_review",
@@ -1881,6 +1550,7 @@ async def request_external_privacy_review(
     )
     if approved is None:
         return {"approved": False}
+    review_edits = getattr(approved, "review_edits", None)
     # Embedded/legacy review callbacks may already return a structured
     # response mapping (the v2 manager returns the exact string instead).
     # Preserve that payload for compatibility while still normalizing the
@@ -1921,6 +1591,8 @@ async def request_external_privacy_review(
                 "final_payload": final_value,
                 "payload": approved.get("payload"),
             }
+            if approved.get("review_edits"):
+                normalized_response["review_edits"] = approved["review_edits"]
             # Preserve the server-generated v2 binding attestation so the
             # gateway can verify the exact editor string immediately before
             # decoding/revalidating it.  These fields contain only digests
@@ -2001,6 +1673,8 @@ async def request_external_privacy_review(
         "final_payload": str(approved),
         "payload": edited,
     }
+    if review_edits:
+        normalized_response["review_edits"] = review_edits
     # ``EgressApproval`` is a string-compatible result returned by the v2
     # permission manager.  Carry its non-sensitive binding metadata through
     # the gateway without changing the legacy string-facing API.
@@ -2021,6 +1695,7 @@ def effective_privacy_mode(
     *,
     session_context: Mapping[str, Any] | None = None,
     project_metadata: Mapping[str, Any] | None = None,
+    user_id: str | None = None,
 ) -> str:
     """Resolve global/session/project mode without allowing a weaker override.
 
@@ -2029,7 +1704,12 @@ def effective_privacy_mode(
     project policy.
     """
 
-    values = [privacy_config(config).mode]
+    if _direct_only.get():
+        return "direct"
+    session_user = session_context.get("user_id") if isinstance(session_context, Mapping) else None
+    preference = user_preference(config, current_user_id(user_id or session_user))
+    # ユーザーの選択は全体の既定を置き換える。project/session は厳しくする側だけ。
+    values = [apply_user_preference(privacy_config(config).mode, preference)]
     project = project_metadata.get("privacy_mode") if isinstance(project_metadata, Mapping) else None
     session = session_context.get("privacy_mode") if isinstance(session_context, Mapping) else None
     for value in (project, session):
@@ -2037,7 +1717,10 @@ def effective_privacy_mode(
         if normalized in {"direct", "protected", "local_only"}:
             values.append(normalized)
     rank = {"direct": 0, "protected": 1, "local_only": 2}
-    return max(values, key=lambda item: rank.get(item, 0))
+    mode = max(values, key=lambda item: rank.get(item, 0))
+    if mode == "protected" and _no_masking.get():
+        return "local_only"
+    return mode
 
 
 def _host_is_trusted_local(host: str, trusted_hosts: Iterable[str] = ()) -> bool:
@@ -2086,9 +1769,13 @@ def provider_classification(
                     "ollama",
                     "mage-vl",
                     "speech-recognition",
+                    # edition:personal begin voice
                     "aivisspeech",
                     "voicevox",
+                    # edition:personal end voice
+                    # edition:personal begin media
                     "comfyui",
+                    # edition:personal end media
                 }
                 else "unknown"
             )
@@ -2223,6 +1910,77 @@ class _SemanticBudget:
     entities: int = 0
 
 
+_ALIAS_TOKEN_RE = re.compile(r"\[(?:AOI|WF)_[A-Z0-9_]+\]")
+_ALIAS_SPLIT_RE = re.compile(r"(\[(?:AOI|WF)_[A-Z0-9_]+\])")
+_MANUAL_ALIAS_RE = re.compile(r"\[AOI_MANUAL_[0-9]{1,4}\]")
+# 認証情報は確認画面からも元に戻して送れない。
+_UNRESTORABLE_CATEGORIES = frozenset({"SECRET", "JWT", "AWS_ACCESS_KEY", "CREDENTIAL"})
+_MODEL_ID_RE = re.compile(r"[A-Za-z0-9_.:/@\-]{1,200}")
+
+
+def _is_model_field(key: Any, item: Any, depth: int) -> bool:
+    """送信先のモデル指定は文章ではないので書き換えない。"""
+
+    return (
+        depth == 0
+        and key == "model"
+        and isinstance(item, str)
+        and bool(_MODEL_ID_RE.fullmatch(item))
+    )
+
+
+def _appears_outside_aliases(text: str, raw: str) -> bool:
+    if is_single_name_char(raw):
+        # 漢字1文字は伏せ字の中に現れない。熟語の一部は残っていてよい。
+        return bool(single_name_spans(text, raw))
+    return bool(raw) and any(raw in part for part in _ALIAS_SPLIT_RE.split(text)[0::2])
+
+
+def _is_subsequence(part: str, whole: str) -> bool:
+    iterator = iter(whole)
+    return all(char in iterator for char in part)
+
+
+def _map_text_leaves(
+    value: Any, exempt: frozenset[str], apply: Callable[[str], str], depth: int = 0
+) -> Any:
+    """文章の欄だけに ``apply`` を掛けた写しを返す。"""
+
+    if depth > _MAX_PAYLOAD_DEPTH:
+        raise PrivacyError("privacy payload depth exceeded")
+    if isinstance(value, str):
+        if (
+            value in exempt
+            or value.strip().lower() in (_MEDIA_CONTAINER_KEYS | _SEMANTIC_PROTOCOL_LITERALS)
+            or value.startswith("data:")
+            or (len(value) > 256 and _is_plain_base64(value))
+        ):
+            return value
+        return apply(value)
+    if isinstance(value, Mapping):
+        return {
+            key: item
+            if _is_model_field(key, item, depth)
+            else _map_text_leaves(item, exempt, apply, depth + 1)
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple, set, frozenset)):
+        items = [_map_text_leaves(item, exempt, apply, depth + 1) for item in value]
+        return items if isinstance(value, list) else type(value)(items)
+    return value
+
+
+def _text_leaves(value: Any, exempt: frozenset[str]) -> list[str]:
+    leaves: list[str] = []
+
+    def collect(text: str) -> str:
+        leaves.append(text)
+        return text
+
+    _map_text_leaves(value, exempt, collect)
+    return leaves
+
+
 class OutboundPrivacyGateway:
     """Session-scoped gateway used immediately before provider transport."""
 
@@ -2239,6 +1997,7 @@ class OutboundPrivacyGateway:
         review_callback: Callable[..., Any] | None = None,
         session_context: Mapping[str, Any] | None = None,
         project_metadata: Mapping[str, Any] | None = None,
+        force_review: bool = False,
     ) -> None:
         self.config = config
         inherited = get_privacy_policy_context()
@@ -2249,29 +2008,52 @@ class OutboundPrivacyGateway:
         self.session_context = dict(session_context) if isinstance(session_context, Mapping) else None
         self.project_metadata = dict(project_metadata) if isinstance(project_metadata, Mapping) else None
         self.settings = privacy_config(config)
+        self.session_id = str(session_id or "")
+        self.user_id = str(user_id or "")
+        self.force_review = bool(force_review)
         self.settings = replace(
             self.settings,
             mode=effective_privacy_mode(
                 config,
                 session_context=self.session_context,
                 project_metadata=self.project_metadata,
+                user_id=self.user_id,
             ),
         )
-        self.session_id = str(session_id or "")
-        self.user_id = str(user_id or "")
+        self.strict = strict_masking(config, current_user_id(self.user_id))
         self.semantic_redactor = semantic_redactor
         self.review_callback = review_callback
         self._raw_to_alias: dict[str, str] = {}
         self._alias_to_raw: dict[str, str] = {}
         self._ip_aliases_by_identity: dict[str, str] = {}
         self._counters: dict[str, int] = {}
+        self._semantic_values: dict[str, str] = {}
+        # ``materialize_one_way`` は版や利用者の選択に関係なく伏せる。
+        self._forced_mode = False
         self.audit: list[dict[str, Any]] = []
         self._semantic_redactor = semantic_redactor
+        self._apply_masking_requirements()
+
+    def _apply_masking_requirements(self) -> None:
+        """版とユーザーの選択に応じて、文脈判断を必須にし上限を整える。"""
+
+        if self.strict and self.settings.mode == "protected":
+            self.settings = replace(self.settings, semantic_redaction_enabled=True)
         if self._semantic_redactor is None:
-            self._semantic_redactor = build_semantic_redactor(config, self.settings)
+            self._semantic_redactor = build_semantic_redactor(self.config, self.settings)
         # Keep the public attribute backwards-compatible for test/embedding
         # adapters that inspect or replace the callback after construction.
         self.semantic_redactor = self._semantic_redactor
+        if isinstance(self.semantic_redactor, LocalMaskingJudge):
+            limits = self.semantic_redactor.budget_overrides
+            self.settings = replace(
+                self.settings,
+                semantic_callback_timeout_seconds=limits["callback_timeout_seconds"],
+                semantic_total_timeout_seconds=limits["total_timeout_seconds"],
+                semantic_max_input_chars_per_payload=int(limits["max_input_chars"]),
+                semantic_max_entities_per_payload=int(limits["max_entities"]),
+                semantic_max_calls_per_payload=512,
+            )
 
     @property
     def mode(self) -> str:
@@ -2303,7 +2085,8 @@ class OutboundPrivacyGateway:
         ``PrivacyError`` contract.
         """
 
-        previous = self.settings
+        previous, forced = self.settings, self._forced_mode
+        self._forced_mode = True
         # ``protect`` skips transformation for ``direct`` mode and trusted
         # local providers.  Force the protected branch with a non-transport
         # label while preserving all configured redaction/sidecar settings.
@@ -2332,7 +2115,7 @@ class OutboundPrivacyGateway:
                 semantic_exempt_values=semantic_exempt_values,
             )
         finally:
-            self.settings = previous
+            self.settings, self._forced_mode = previous, forced
         # ``protect`` already raises when semantic detection fails.  Keep this
         # explicit guard so a future implementation cannot accidentally expose
         # an uncertain result by returning a failed status.
@@ -2423,14 +2206,49 @@ class OutboundPrivacyGateway:
         self.project_metadata = (
             dict(project_metadata) if isinstance(project_metadata, Mapping) else None
         )
+        user = self._requester()
         self.settings = replace(
             self.settings,
             mode=effective_privacy_mode(
                 self.config,
                 session_context=self.session_context,
                 project_metadata=self.project_metadata,
+                user_id=user,
             ),
         )
+        self.strict = strict_masking(self.config, user)
+        self._apply_masking_requirements()
+
+    def _requester(self) -> str:
+        """いま依頼しているユーザー。共有の関門では実行中のターンを優先する。"""
+
+        return current_user_id() or self.user_id
+
+    def _for_request(self) -> "OutboundPrivacyGateway":
+        """送る瞬間の利用者と範囲で方針を決め直す。
+
+        LLMエンジンは起動時に作った関門を使い回すので、作った時の判定のままだと
+        利用者のオン/オフや ClipIngest の範囲が効かない。変わる場合だけ、伏せ字の
+        対応表と監査を共有した写しで処理する。
+        """
+
+        if self._forced_mode:
+            return self
+        user = self._requester()
+        mode = effective_privacy_mode(
+            self.config,
+            session_context=self.session_context,
+            project_metadata=self.project_metadata,
+            user_id=user,
+        )
+        strict = strict_masking(self.config, user)
+        if mode == self.settings.mode and strict == self.strict:
+            return self
+        clone = copy.copy(self)
+        clone.settings = replace(self.settings, mode=mode)
+        clone.strict = strict
+        clone._apply_masking_requirements()
+        return clone
 
     def provider_class(self, provider: str, base_url: str | None = None) -> str:
         return provider_classification(
@@ -2439,9 +2257,13 @@ class OutboundPrivacyGateway:
             trusted_local_hosts=self.settings.trusted_local_hosts,
         )
 
+    def _kept_here(self, provider: str, classification: str) -> bool:
+        """Whether ``local_only`` stops this transport."""
+        return self.settings.mode == "local_only" and classification != "local"
+
     def ensure_provider_allowed(self, provider: str, *, base_url: str | None = None) -> str:
         classification = self.provider_class(provider, base_url)
-        if self.settings.mode == "local_only" and classification != "local":
+        if self._kept_here(provider, classification):
             raise ExternalProviderBlocked(
                 f"external provider '{provider}' is blocked by local_only privacy mode"
             )
@@ -2472,6 +2294,135 @@ class OutboundPrivacyGateway:
         if identity_key:
             self._ip_aliases_by_identity[identity_key] = alias
         return alias
+
+    def _mask_value(
+        self, text: str, raw: str, category: str, findings: list[RedactionFinding]
+    ) -> str:
+        """``raw`` を伏せ字にする。既にある伏せ字の中は書き換えない。"""
+
+        if not _appears_outside_aliases(text, raw):
+            return text
+        alias = self._placeholder(category, raw)
+        finding = RedactionFinding(category, alias)
+        if finding not in findings:
+            findings.append(finding)
+        if is_single_name_char(raw):
+            for start in reversed(single_name_spans(text, raw)):
+                text = text[:start] + alias + text[start + 1 :]
+            return text
+        parts = _ALIAS_SPLIT_RE.split(text)
+        parts[0::2] = [part.replace(raw, alias) for part in parts[0::2]]
+        return "".join(parts)
+
+    def _mask_known_semantic(
+        self, payload: Any, exempt: frozenset[str], findings: list[RedactionFinding]
+    ) -> Any:
+        """一か所で見つけた名前を、別の欄や別のメッセージでも伏せる。"""
+
+        ordered = sorted(self._semantic_values.items(), key=lambda item: len(item[0]), reverse=True)
+
+        def apply(text: str) -> str:
+            for raw, category in ordered:
+                text = self._mask_value(text, raw, category, findings)
+            return text
+
+        return _map_text_leaves(payload, exempt, apply)
+
+    async def _sweep_semantic_values(
+        self, payload: Any, exempt: frozenset[str], findings: list[RedactionFinding]
+    ) -> Any:
+        """伏せた後の文面をもう一度読み直して、残りを伏せる。"""
+
+        payload = self._mask_known_semantic(payload, exempt, findings)
+        judge = self.semantic_redactor
+        if not isinstance(judge, LocalMaskingJudge):
+            return payload
+        for _ in range(judge.verify_passes):
+            text = "\n".join(_text_leaves(payload, exempt))
+            if not any(char.isalnum() for char in _ALIAS_TOKEN_RE.sub("", text)):
+                break
+            entities = await asyncio.wait_for(
+                judge.detect(text, verify=True),
+                self.settings.semantic_total_timeout_seconds,
+            )
+            missed = [item for item in entities if _appears_outside_aliases(text, item["text"])]
+            if not missed:
+                break
+            for item in missed:
+                self._semantic_values[item["text"]] = item["category"]
+            payload = self._mask_known_semantic(payload, exempt, findings)
+        return payload
+
+    def _redaction_map(self, candidate: Any) -> tuple[Mapping[str, Any], ...]:
+        """確認画面に出す「伏せ字 → 元の語」の一覧。送信文に現れるものだけ。"""
+
+        present = set(_ALIAS_TOKEN_RE.findall("\n".join(_text_leaves(candidate, frozenset()))))
+        rows: list[Mapping[str, Any]] = []
+        for alias, raw in self._alias_to_raw.items():
+            if alias not in present:
+                continue
+            category = alias[len("[AOI_") :].rsplit("_", 1)[0]
+            rows.append(
+                {
+                    "placeholder": alias,
+                    "original": raw,
+                    "category": category,
+                    "restorable": category not in _UNRESTORABLE_CATEGORIES,
+                }
+            )
+        return tuple(rows)
+
+    def _next_manual_alias(self) -> int:
+        used = [
+            int(alias[len("[AOI_MANUAL_") : -1])
+            for alias in self._alias_to_raw
+            if _MANUAL_ALIAS_RE.fullmatch(alias)
+        ]
+        return max(used, default=0) + 1
+
+    def _apply_review_edits(
+        self, edits: Any, original_payload: Any
+    ) -> tuple[frozenset[str], tuple[str, ...]]:
+        """確認画面の操作(戻す・追加で伏せる)を検証して取り込む。"""
+
+        denied = PrivacyReviewDenied("external egress review edits are malformed")
+        if not isinstance(edits, Mapping) or not set(edits) <= {"added", "restored"}:
+            raise denied
+        restored = edits.get("restored") or []
+        added = edits.get("added") or []
+        if not isinstance(restored, list) or not isinstance(added, list):
+            raise denied
+        if len(restored) > 1024 or len(added) > 200:
+            raise denied
+        allowed: set[str] = set()
+        for alias in restored:
+            if not isinstance(alias, str) or alias not in self._alias_to_raw:
+                raise denied
+            if alias[len("[AOI_") :].rsplit("_", 1)[0] in _UNRESTORABLE_CATEGORIES:
+                raise PrivacyReviewDenied("external egress review restored a credential")
+            allowed.add(self._alias_to_raw[alias])
+        originals = _text_leaves(original_payload, frozenset())
+        added_values: list[str] = []
+        for item in added:
+            if not isinstance(item, Mapping) or set(item) != {"placeholder", "value"}:
+                raise denied
+            alias, value = item["placeholder"], item["value"]
+            if (
+                not isinstance(alias, str)
+                or not _MANUAL_ALIAS_RE.fullmatch(alias)
+                or not isinstance(value, str)
+                or not value.strip()
+                or len(value) > 512
+                or "[AOI_" in value
+                or self._alias_to_raw.get(alias, value) != value
+                or not any(value in text for text in originals)
+            ):
+                raise denied
+            self._alias_to_raw[alias] = value
+            self._raw_to_alias[value] = alias
+            allowed.discard(value)
+            added_values.append(value)
+        return frozenset(allowed), tuple(added_values)
 
     def _replace_pattern(self, text: str, pattern: re.Pattern[str], category: str, findings: list[RedactionFinding]) -> str:
         count = 0
@@ -2776,6 +2727,7 @@ class OutboundPrivacyGateway:
         *,
         candidate_payload: Any,
         semantic_exempt_values: frozenset[str] = frozenset(),
+        allowed_values: frozenset[str] = frozenset(),
     ) -> Any:
         """Validate the exact value selected by a human review.
 
@@ -2788,6 +2740,10 @@ class OutboundPrivacyGateway:
         different protected projection.  Returning a newly masked value here
         would silently change the value the user approved, so edits are
         rejected rather than auto-mutated.
+
+        ``allowed_values`` are originals the reviewer explicitly chose to send
+        unmasked.  Only text that the edit introduced is judged: the candidate
+        itself already passed, and ``direct`` mode sends originals by design.
         """
 
         # Binary/media values are intentionally never editable.  Preserve the
@@ -2846,6 +2802,37 @@ class OutboundPrivacyGateway:
             candidate_unchanged = final_payload == candidate_payload
         except Exception:
             candidate_unchanged = _payload_hash(final_payload) == _payload_hash(candidate_payload)
+
+        direct = self.settings.mode == "direct"
+        if direct and candidate_unchanged:
+            return _snapshot_payload(final_payload)
+        reviewed_text = "\n".join(_text_leaves(candidate_payload, frozenset()))
+        reviewed_lines = set(reviewed_text.split("\n"))
+        ordered_allowed = sorted(allowed_values, key=len, reverse=True)
+
+        def introduced(value: str) -> bool:
+            """編集で文章が増えたか(伏せ字を消した・戻しただけなら False)。"""
+
+            for line in value.split("\n"):
+                if line in reviewed_lines:
+                    continue
+                rest = _ALIAS_TOKEN_RE.sub("", line)
+                for item in ordered_allowed:
+                    rest = rest.replace(item, "")
+                if rest.strip() and not any(
+                    _is_subsequence(rest, _ALIAS_TOKEN_RE.sub("", old)) for old in reviewed_lines
+                ):
+                    return True
+            return False
+
+        def already_reviewed(item: str) -> bool:
+            rest = item
+            for allowed in ordered_allowed:
+                rest = rest.replace(allowed, "")
+            rest = rest.strip()
+            return not rest or item in reviewed_text or rest in reviewed_text or any(
+                item in allowed for allowed in ordered_allowed
+            )
 
         budget: _SemanticBudget | None = None
         if self.settings.semantic_redaction_enabled and self.semantic_redactor is not None:
@@ -2959,18 +2946,40 @@ class OutboundPrivacyGateway:
                     redacted, _findings = self._deterministic_redact(scan_value)
                     redacted = restore_known_alias_assignments(redacted, alias_assignments)
                 if redacted != value:
-                    raise PrivacyReviewDenied(
-                        "external egress final payload failed redaction revalidation"
+                    # 見つかった値が、確認済みの文面にあったものか、利用者が
+                    # 戻すと決めたものだけなら通す。新しく増えた値は拒否する。
+                    new_aliases = set(_ALIAS_TOKEN_RE.findall(redacted)) - set(
+                        _ALIAS_TOKEN_RE.findall(value)
                     )
-                if self.settings.semantic_redaction_enabled and self.semantic_redactor:
+                    raws = [self._alias_to_raw.get(alias, "") for alias in new_aliases]
+                    if not raws or not all(
+                        raw and (raw in allowed_values or raw in reviewed_text) for raw in raws
+                    ):
+                        raise PrivacyReviewDenied(
+                            "external egress final payload failed redaction revalidation"
+                        )
+                if not direct and value not in semantic_exempt_values:
+                    # 伏せたはずの値を利用者が書き戻していないか。
+                    for raw in tuple(self._alias_to_raw.values()):
+                        if (
+                            raw not in allowed_values
+                            and raw not in reviewed_text
+                            and _appears_outside_aliases(value, raw)
+                        ):
+                            raise PrivacyReviewDenied(
+                                "external egress final payload failed redaction revalidation"
+                            )
+                if not direct and self.settings.semantic_redaction_enabled and self.semantic_redactor:
                     if value.strip().lower() not in (
                         _MEDIA_CONTAINER_KEYS | _SEMANTIC_PROTOCOL_LITERALS
-                    ) and value not in semantic_exempt_values:
+                    ) and value not in semantic_exempt_values and introduced(value):
                         entities, status = await self._semantic_entities(
                             scan_value,
                             budget=budget,
                         )
-                        if status == "failed" or entities:
+                        if status == "failed" or any(
+                            not already_reviewed(entity["text"]) for entity in entities
+                        ):
                             raise PrivacyReviewDenied(
                                 "external egress final payload failed semantic revalidation"
                             )
@@ -2993,7 +3002,11 @@ class OutboundPrivacyGateway:
                         # gateway is safe to retain; any other non-empty value
                         # would reintroduce a secret without a deterministic
                         # redaction step in the original candidate.
-                        if _DISPLAY_SECRET_KEY_RE.search(key_text) and item not in (None, ""):
+                        if (
+                            not direct
+                            and _DISPLAY_SECRET_KEY_RE.search(key_text)
+                            and item not in (None, "")
+                        ):
                             # A candidate can legitimately contain a
                             # redaction marker that was produced upstream
                             # (for example ``[REDACTED]`` in a persisted
@@ -3066,6 +3079,17 @@ class OutboundPrivacyGateway:
         # boundary.
         if type(provider) is not str or not provider.strip():
             raise PrivacyError("external egress provider is malformed")
+        active = self._for_request()
+        if active is not self:
+            return await active.protect(
+                payload,
+                provider=provider,
+                base_url=base_url,
+                source_kind=source_kind,
+                model=model,
+                descriptor=descriptor,
+                semantic_exempt_values=semantic_exempt_values,
+            )
         # Capture before any redaction/caching/review callback.  The original
         # is retained only in this request's in-memory result so the v2 review
         # event can show exactly what would leave the process; _audit never
@@ -3130,7 +3154,7 @@ class OutboundPrivacyGateway:
             )
         egress_descriptor = egress_descriptor.normalized()
         classification = self.provider_class(provider, base_url=base_url)
-        if self.settings.mode == "local_only" and classification != "local":
+        if self._kept_here(provider, classification):
             # A blocked provider attempt is still an auditable decision, but
             # never retain the raw payload in the result/audit trail.
             blocked = PrivacyResult(
@@ -3153,6 +3177,15 @@ class OutboundPrivacyGateway:
             raise ExternalProviderBlocked(
                 f"external provider '{provider}' is blocked by local_only privacy mode"
             )
+        # クラウドのAIへ渡る送信は、伏せ字の対象なら毎回本人が確かめる。
+        review_policy = self.settings.review_policy
+        if self.force_review or (
+            self.strict
+            and self.settings.mode == "protected"
+            and classification != "local"
+            and is_model_provider(provider)
+        ):
+            review_policy = "always"
         resolved_model = model
         if not resolved_model and isinstance(payload, Mapping):
             candidate_model = payload.get("model")
@@ -3179,7 +3212,7 @@ class OutboundPrivacyGateway:
             # Trusted local routes are never review-gated.  ``direct`` mode
             # external routes still need the explicit always-review path, so
             # only return early when no external transaction review applies.
-            if classification == "local" or self.settings.review_policy != "always":
+            if classification == "local" or review_policy != "always":
                 self._audit(result)
                 return result
             # ``direct + always`` deliberately keeps the true payload
@@ -3296,7 +3329,7 @@ class OutboundPrivacyGateway:
         # ``always`` means every request must go through the review callback;
         # serving a previously approved payload would silently bypass that
         # requirement.
-        cache_allowed = bool(self.user_id and self.session_id) and self.settings.review_policy != "always"
+        cache_allowed = bool(self.user_id and self.session_id) and review_policy != "always"
         provider_key = str(provider or "").strip().lower()
         base_url_key = str(base_url or "").strip()
         source_kind_key = str(source_kind or "").strip()
@@ -3320,7 +3353,7 @@ class OutboundPrivacyGateway:
             _payload_hash(payload),
             self.settings.mode,
             self.settings.ip_address_policy,
-            self.settings.review_policy,
+            review_policy,
             self.settings.notify,
             self.settings.redaction_terms,
             self.settings.trusted_local_hosts,
@@ -3347,7 +3380,7 @@ class OutboundPrivacyGateway:
             and not contains_media
             and cache_key in self._cache
             # High-risk redaction entries must not bypass a fresh approval.
-            and not (self.settings.review_policy == "high_risk" and cached_findings)
+            and not (review_policy == "high_risk" and cached_findings)
         ):
             serialized, aliases = self._cache.pop(cache_key)
             self._cache[cache_key] = (serialized, aliases)
@@ -3474,15 +3507,15 @@ class OutboundPrivacyGateway:
                         redacted,
                         budget=semantic_budget,
                     )
-                semantic_status = status if status != "disabled" else semantic_status
+                # "disabled"(判断なし)と "skipped"(固定文言)は、他の欄の判定結果を打ち消さない。
+                if status not in {"disabled", "skipped"}:
+                    semantic_status = status
                 if status == "failed":
                     raise PrivacyError("semantic privacy redaction failed")
                 for entity in entities:
                     raw = entity["text"]
-                    alias = self._placeholder(entity["category"], raw)
-                    if raw in redacted:
-                        redacted = redacted.replace(raw, alias)
-                        findings.append(RedactionFinding(entity["category"], alias))
+                    self._semantic_values[raw] = entity["category"]
+                    redacted = self._mask_value(redacted, raw, entity["category"], findings)
                 return redacted
             if isinstance(value, Mapping):
                 identity = id(value)
@@ -3495,6 +3528,9 @@ class OutboundPrivacyGateway:
                         output_key = await transform(key, depth=depth + 1) if logical_tool_data and isinstance(key, str) else key
                         if output_key in transformed:
                             raise PrivacyError("tool result key collision after redaction")
+                        if _is_model_field(key, item, depth):
+                            transformed[output_key] = item
+                            continue
                         normalized_key = str(key or "").strip().lower().replace("-", "_")
                         child_media_context = media_context or normalized_key in _MEDIA_CONTAINER_KEYS
                         if normalized_key in _MEDIA_BASE64_KEYS or normalized_key == "data":
@@ -3624,6 +3660,14 @@ class OutboundPrivacyGateway:
 
         try:
             protected_payload = await transform(payload)
+            if semantic_status == "success":
+                try:
+                    protected_payload = await self._sweep_semantic_values(
+                        protected_payload, semantic_exempt, findings
+                    )
+                except Exception:
+                    semantic_status = "failed"
+                    raise
         except RawMediaBlocked:
             blocked = PrivacyResult(
                 payload=None,
@@ -3735,8 +3779,8 @@ class OutboundPrivacyGateway:
         media_review_required = bool(
             raw_media_found and self.settings.raw_media_policy == "confirm"
         )
-        review_required = media_review_required or self.settings.review_policy == "always" or (
-            self.settings.review_policy == "high_risk" and risk == "high"
+        review_required = media_review_required or review_policy == "always" or (
+            review_policy == "high_risk" and risk == "high"
         )
         if review_required:
             # Capture an immutable candidate before invoking any review/UI
@@ -3745,6 +3789,11 @@ class OutboundPrivacyGateway:
             # otherwise mutate ``candidate_payload`` in place and make a
             # newly injected raw value compare equal at the commit point.
             candidate_snapshot = _snapshot_payload(result.candidate_payload)
+            result = replace(
+                result,
+                redaction_map=self._redaction_map(candidate_snapshot),
+                manual_alias_start=self._next_manual_alias(),
+            )
             try:
                 reviewed = await self._review(result)
             except PrivacyReviewDenied as exc:
@@ -3771,6 +3820,16 @@ class OutboundPrivacyGateway:
                     "external egress review candidate was mutated with an unreviewed field"
                 )
             result = replace(result, review="approved", decision="allow")
+            allowed_values: frozenset[str] = frozenset()
+            added_values: tuple[str, ...] = ()
+            if isinstance(reviewed, Mapping) and reviewed.get("review_edits"):
+                try:
+                    allowed_values, added_values = self._apply_review_edits(
+                        reviewed["review_edits"], original_payload
+                    )
+                except PrivacyReviewDenied:
+                    self._audit(replace(result, review="failed", decision="deny"))
+                    raise
             if reviewed is True:
                 # Boolean approval is a compatibility seam for embedded
                 # callers; it can only approve the already masked candidate.
@@ -3799,7 +3858,11 @@ class OutboundPrivacyGateway:
                     denied = replace(result, review="failed", decision="deny")
                     self._audit(denied)
                     raise PrivacyReviewDenied("external egress review omitted final payload")
-                if "payload" in reviewed:
+                # The WebUI manager returns the edited editor string together
+                # with its final binding digest (verified in ``_review``), so
+                # an edit made in the dialog is attested.  Only an unattested
+                # changed copy is refused.
+                if "payload" in reviewed and not reviewed.get("final_binding_digest"):
                     # Mapping-valued review callbacks are legacy compatibility
                     # seams.  Permit a structural wrapper that contains the
                     # exact approved candidate, but do not accept a changed
@@ -3830,7 +3893,17 @@ class OutboundPrivacyGateway:
                     final_payload,
                     candidate_payload=candidate_snapshot,
                     semantic_exempt_values=semantic_exempt,
+                    allowed_values=allowed_values,
                 )
+                remaining = _text_leaves(final_payload, semantic_exempt)
+                if any(
+                    _appears_outside_aliases(text, value)
+                    for value in added_values
+                    for text in remaining
+                ):
+                    raise PrivacyReviewDenied(
+                        "external egress final payload failed redaction revalidation"
+                    )
             except PrivacyReviewDenied:
                 denied = replace(result, review="failed", decision="deny")
                 self._audit(denied)
@@ -3849,7 +3922,7 @@ class OutboundPrivacyGateway:
             # Any policy that actually requires approval (high_risk/always)
             # must not cache an approved payload, so the next request is
             # reviewed again.
-            and (result.risk_level == "low" or self.settings.review_policy == "never")
+            and (result.risk_level == "low" or review_policy == "never")
         ):
             try:
                 serialized = json.dumps(result.payload, ensure_ascii=False, sort_keys=True, default=str)
@@ -3987,6 +4060,63 @@ class OutboundPrivacyGateway:
             active = replace(active, action=str(source_kind or "external_egress"))
         return active.normalized()
 
+    def _check_generation_billing(self, descriptor: EgressDescriptor, sender: Any = None) -> None:
+        from urllib.parse import urlsplit
+
+        provider = descriptor.provider.strip().lower()
+        if provider == "gemini_decision":
+            # Only the quota-enforcing Decisions sender can use this endpoint.
+            # Descriptors alone cannot authorize an arbitrary transport.
+            from functools import partial
+            from .gemini_decision_service import (
+                GEMINI_DECISION_ENDPOINT, GEMINI_DECISION_MODEL, GeminiDecisionService,
+            )
+
+            if (type(sender) is partial
+                    and inspect.ismethod(sender.func)
+                    and sender.func.__func__ is GeminiDecisionService._send
+                    and type(sender.func.__self__) is GeminiDecisionService
+                    and sender.func.__self__.gateway is self
+                    and descriptor.destination == GEMINI_DECISION_ENDPOINT
+                    and descriptor.model == GEMINI_DECISION_MODEL
+                    and descriptor.transport == "https.post"
+                    and descriptor.action == "gemini_decision"):
+                return
+            raise PrivacyError("gemini_wire_lease_unverified")
+        # Jev runs on its monthly free campaign credit, not on self-pay. Spend
+        # exhaustion is enforced in JevDecisionService.evaluate.
+        if provider == "openai_realtime":
+            raise PrivacyError("metered_billing_disabled")
+        if provider == "anthropic":
+            from ..jobs.prepaid_allowance import credit_active
+            if not descriptor.model or not credit_active(self.config, provider, model=descriptor.model):
+                raise PrivacyError("metered_billing_disabled")
+        if provider in {
+            "kimi",
+            "deepinfra",
+            "deepseek",
+            # edition:personal begin free-team
+            "hiapi",
+            # edition:personal end free-team
+        }:
+            from ..jobs.prepaid_allowance import enabled_for
+            if not enabled_for(self.config, provider, model=descriptor.model):
+                raise PrivacyError("metered_billing_disabled")
+        host = urlsplit(descriptor.destination).hostname
+        if (provider in {"gemini", "google-gemini", "google-genai"}
+                or host == "generativelanguage.googleapis.com"):
+            lease_verified = False
+            # edition:personal begin free-team
+            from ..llm.gemini_engine import GEMINI_FREE_TEAM_WIRE_CONFIG, GeminiFreeTeamWireGuard
+
+            guard = self.config.get(GEMINI_FREE_TEAM_WIRE_CONFIG) if self.config else None
+            lease_verified = (isinstance(guard, GeminiFreeTeamWireGuard)
+                              and descriptor.transport in {"gemini.chat.send_message", "gemini.generate_content"}
+                              and host == "generativelanguage.googleapis.com")
+            # edition:personal end free-team
+            if not lease_verified:
+                raise PrivacyError("gemini_wire_lease_unverified")
+
     async def execute(
         self,
         payload: Any,
@@ -4002,6 +4132,7 @@ class OutboundPrivacyGateway:
         credential_identity: Mapping[str, str] | None = None,
         sdk_max_retries: int | None = None,
         httpx_transport_retries: int | None = None,
+        input_counter: Any = None,
     ) -> Any:
         """Protect, review and invoke one external sender exactly once.
 
@@ -4031,6 +4162,7 @@ class OutboundPrivacyGateway:
             source_kind=source_kind,
             model=model,
         )
+        self._check_generation_billing(active_descriptor, active_sender)
         result = await self.protect(
             payload,
             provider=active_provider,
@@ -4049,13 +4181,19 @@ class OutboundPrivacyGateway:
             final_payload = result.payload
         # Calling the sender is the commit point.  Keep it outside the review
         # callback and invoke it once with the exact approved value.
-        if active_provider.strip().lower() == "openai":
-            from .free_team_service import execute_budgeted_openai_request
-            return await execute_budgeted_openai_request(final_payload,
-                config=self.config, provider=active_provider,
+        # edition:personal begin free-team
+        if active_provider.strip().lower() in {"openai", "anthropic"} or _is_openai_api_destination(
+            active_descriptor.destination, base_url
+        ):
+            from ..llm.openai_admission import execute_request
+            return await execute_request(final_payload,
+                config=self.config, provider=("anthropic" if active_provider.strip().lower() == "anthropic"
+                    and not _is_openai_api_destination(active_descriptor.destination, base_url) else "openai"),
                 model=model or active_descriptor.model, identity=credential_identity,
                 sender=active_sender, sdk_max_retries=sdk_max_retries,
-                httpx_transport_retries=httpx_transport_retries)
+                httpx_transport_retries=httpx_transport_retries,
+                **({"input_counter": input_counter} if input_counter is not None else {}))
+        # edition:personal end free-team
         sent = active_sender(final_payload)
         return await sent if inspect.isawaitable(sent) else sent
 
@@ -4095,6 +4233,7 @@ class OutboundPrivacyGateway:
             source_kind=source_kind,
             model=model,
         )
+        self._check_generation_billing(active_descriptor)
         result = self.protect_sync(
             payload,
             provider=active_provider,
@@ -4107,14 +4246,19 @@ class OutboundPrivacyGateway:
         final_payload = getattr(result, "final_payload", None)
         if final_payload is None and getattr(result, "payload", None) is not None:
             final_payload = result.payload
-        if active_provider.strip().lower() == "openai":
-            from .free_team_service import execute_budgeted_openai_request
-            sent = execute_budgeted_openai_request(final_payload,
-                config=self.config, provider=active_provider,
+        budgeted: Callable[[], Any] | None = None
+        # edition:personal begin free-team
+        if active_provider.strip().lower() in {"openai", "anthropic"} or _is_openai_api_destination(
+            active_descriptor.destination, base_url
+        ):
+            from ..llm.openai_admission import execute_request
+            budgeted = lambda: execute_request(final_payload,
+                config=self.config, provider=("anthropic" if active_provider.strip().lower() == "anthropic"
+                    and not _is_openai_api_destination(active_descriptor.destination, base_url) else "openai"),
                 model=model or active_descriptor.model, identity=credential_identity,
                 sender=active_sender)
-        else:
-            sent = active_sender(final_payload)
+        # edition:personal end free-team
+        sent = budgeted() if budgeted is not None else active_sender(final_payload)
         if inspect.isawaitable(sent):
             # A blocking adapter occasionally runs on an event-loop thread.
             # Use a daemon bridge rather than nest asyncio.run or block an
@@ -4446,6 +4590,7 @@ __all__ = [
     "ExternalProviderBlocked",
     "PrivacyPolicyContext",
     "OutboundPrivacyGateway",
+    "clip_ingest_privacy_scope",
     "EgressDescriptor",
     "PrivacyConfig",
     "PrivacyError",

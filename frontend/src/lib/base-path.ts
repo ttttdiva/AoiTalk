@@ -68,6 +68,7 @@ if(!base||window.__atBasePathInstalled)return;
 window.__atBasePathInstalled=true;
 function add(value){
   if(typeof value!=="string"||!value)return value;
+  if(value[0]==="#")return value;
   if(value[0]==="/"&&value[1]!=="/"){
     if(value===base||value.indexOf(base+"/")===0)return value;
     return base+value;

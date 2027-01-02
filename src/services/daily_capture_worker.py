@@ -9,7 +9,8 @@ from uuid import uuid4
 from sqlalchemy import and_, or_, select
 
 from ..memory.models import DocsDailyCapture
-from .daily_capture_service import DailyCaptureConflict, DailyCaptureService, parse_plan
+from .automation_platform.decision import evaluate_decision
+from .daily_capture_service import DailyCaptureConflict, DailyCaptureService
 from .docs_consistency import DocsConflict
 
 logger = logging.getLogger(__name__)
@@ -21,9 +22,9 @@ class DailyCaptureWorker:
     LEASE_SECONDS = 180
     MODEL_TIMEOUT = 120
 
-    def __init__(self, get_db_manager, *, plan_llm_factory=None, poll_interval=2.0):
+    def __init__(self, get_db_manager, *, config=None, poll_interval=2.0):
         self.get_db_manager = get_db_manager
-        self.plan_llm_factory = plan_llm_factory
+        self.config = config
         self.poll_interval = poll_interval
         self._task = None
 
@@ -92,6 +93,33 @@ class DailyCaptureWorker:
         return (job is not None and job.status == "running" and job.lease_token == token
                 and job.lease_expires_at is not None and job.lease_expires_at > datetime.utcnow())
 
+    async def _select(self, actor, job_id, prepared):
+        plan = {"tag_ids": [], "link_ids": []}
+        options = prepared["options"]
+        if not options or not prepared["memo"].strip():
+            return plan
+        questions = {}
+        state = {"memo": prepared["memo"], "candidates": {}}
+        for index, (kind, _, label) in enumerate(options):
+            category = "話題タグ" if kind == "tag_ids" else "ノート"
+            state["candidates"][f"item{index}"] = label
+            questions[f"item{index}"] = {
+                "type": "noul",
+                "instructions": f"候補 item{index} はメモに直接関連する{category}ですか。",
+                "criteria": {"true": "メモと同じ具体的な話題を扱う", "false": "別の話題か、関連が不明である"},
+            }
+        decision = await evaluate_decision(
+            self.config, str(actor), str(job_id), state, questions, purpose="daily_capture"
+        )
+        ranked = sorted(
+            ((decision["answers"][f"item{i}"]["noul"], kind, ident)
+             for i, (kind, ident, _) in enumerate(options)), reverse=True,
+        )
+        for score, kind, ident in ranked:
+            if score > 0.5 and len(plan[kind]) < 5:
+                plan[kind].append(ident)
+        return plan
+
     async def run_once(self):
         claim = await self.claim()
         if claim is None:
@@ -110,13 +138,7 @@ class DailyCaptureWorker:
                 await session.commit()
             finally:
                 await session.close()
-            if self.plan_llm_factory is None:
-                raise RuntimeError("Daily organizer model unavailable")
-            async def generate():
-                async with self.plan_llm_factory(user_id=str(actor), session_id=None, project_id=None) as llm:
-                    return await llm(prepared["prompt"])
-            raw = await asyncio.wait_for(generate(), timeout=self.MODEL_TIMEOUT)
-            plan = parse_plan(raw, prepared["tag_ids"], prepared["link_ids"])
+            plan = await asyncio.wait_for(self._select(actor, job_id, prepared), timeout=self.MODEL_TIMEOUT)
             session = await self.get_db_manager().get_session()
             try:
                 job = (await session.execute(select(DocsDailyCapture).where(DocsDailyCapture.id == job_id).with_for_update())).scalar_one_or_none()

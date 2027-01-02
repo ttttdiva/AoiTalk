@@ -11,19 +11,19 @@ estimated billed cost は集計時に請求スコープ単位・UTC日界で決�
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import logging
 import time
 import uuid
 from collections import defaultdict
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, TypeVar, Union
 
 from sqlalchemy import and_, or_, select
-from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import load_only
 
 from ..memory.database import get_database_manager, get_db_session
@@ -103,6 +103,7 @@ def resolve_openai_usage_attribution(
     candidate: Any | None = None,
     quota_scopes: Iterable[str] = (),
     metrics_source: str | None = None,
+    occurred_at: datetime | None = None,
 ) -> _OpenAIUsageAttribution:
     """Trust only a matching local OpenAI reservation marker.
 
@@ -145,10 +146,23 @@ def resolve_openai_usage_attribution(
             _append_metrics_source_reason(metrics_source, reason),
         )
 
+    # edition:personal begin free-team
     status = str(getattr(reservation, "status", "") or "").strip().lower()
     candidate_id = str(getattr(reservation, "candidate_id", "") or "").strip()
     provider = str(getattr(candidate, "provider", "") or "").strip().lower()
     candidate_model = str(getattr(candidate, "model", "") or "").strip().casefold()
+    wire_model = str(requested_model or "").strip()
+    api_request = getattr(reservation, "pool_id", None) == "api-request"
+    estimated = getattr(reservation, "estimated_usage", None)
+    estimated = estimated if isinstance(estimated, Mapping) else {}
+    model_matches = candidate_model == wire_model.casefold()
+    if api_request:
+        from .free_team_service import complimentary_candidate_matches_model
+
+        model_matches = (
+            estimated.get("model") == wire_model
+            and complimentary_candidate_matches_model(candidate_id, candidate_model, wire_model)
+        )
     expected_pool_id = f"{candidate_id}-daily" if candidate_id else ""
     reservation_pools = {
         str(value).strip()
@@ -158,7 +172,7 @@ def resolve_openai_usage_attribution(
     if (
         status not in {"reserved", "committed", "uncertain"}
         or provider != "openai"
-        or candidate_model != str(requested_model or "").strip().casefold()
+        or not model_matches
         or not expected_pool_id
         or expected_pool_id not in reservation_pools
     ):
@@ -174,8 +188,30 @@ def resolve_openai_usage_attribution(
             _append_metrics_source_reason(metrics_source, reason),
         )
 
-    estimated = getattr(reservation, "estimated_usage", None)
-    estimated = estimated if isinstance(estimated, Mapping) else {}
+    if api_request:
+        from .free_team_service import _openai_request_acquired_at, _reservation_timestamp
+
+        scope = estimated.get("billing_scope_id")
+        usage_at = _reservation_timestamp(occurred_at)
+        acquired_at = _openai_request_acquired_at(estimated)
+        created_at = _reservation_timestamp(getattr(reservation, "created_at", None))
+        completed_at = _reservation_timestamp(getattr(reservation, "finalized_at", None))
+        if (
+            not scope or scope != active_scope or scope != marker_scope
+            or set(quota_scopes) != {scope}
+            or reservation_pools != {expected_pool_id}
+            or usage_at is None or acquired_at is None or created_at is None
+            or not acquired_at <= created_at <= usage_at
+            or acquired_at.date() != usage_at.date()
+            or (status == "committed" and completed_at is None)
+            or (completed_at is not None and not created_at <= completed_at <= usage_at)
+        ):
+            return _OpenAIUsageAttribution(
+                marker_scope or active_scope, None,
+                _append_metrics_source_reason(metrics_source, "reservation_binding_mismatch"),
+            )
+        return _OpenAIUsageAttribution(scope, reservation_uuid, metrics_source)
+
     reservation_scope = estimated.get("billing_scope_id")
     metrics = estimated.get("metrics")
     if not reservation_scope and isinstance(metrics, Mapping):
@@ -196,6 +232,8 @@ def resolve_openai_usage_attribution(
     reason = "scope_from_reservation" if marker_scope and marker_scope != reservation_scope else None
     source = _append_metrics_source_reason(metrics_source, reason) if reason else metrics_source
     return _OpenAIUsageAttribution(reservation_scope, reservation_uuid, source)
+    # edition:personal end free-team
+    return _OpenAIUsageAttribution(marker_scope or active_scope, None, metrics_source)
 
 
 async def _resolve_openai_usage_attribution_from_session(
@@ -206,6 +244,7 @@ async def _resolve_openai_usage_attribution_from_session(
     supplied_scope: str | None,
     supplied_reservation_id: Any,
     metrics_source: str | None,
+    occurred_at: datetime,
 ) -> _OpenAIUsageAttribution:
     raw_id = supplied_reservation_id
     reservation_uuid = _coerce_agent_run_uuid(raw_id)
@@ -218,6 +257,7 @@ async def _resolve_openai_usage_attribution_from_session(
             metrics_source=metrics_source,
         )
 
+    # edition:personal begin free-team
     from ..memory.models.free_team import (
         FreeTeamCandidateModel,
         FreeTeamQuotaPool,
@@ -225,6 +265,13 @@ async def _resolve_openai_usage_attribution_from_session(
     )
 
     reservation = await session.get(FreeTeamReservation, reservation_uuid)
+    if reservation is None:
+        from ..memory.models.free_team import CreditAllowanceReservation
+
+        credit = await session.get(CreditAllowanceReservation, reservation_uuid)
+        if (credit is not None and credit.provider == "openai" and credit.model == requested_model
+                and credit.status in {"settled", "uncertain", "reserved"}):
+            return _OpenAIUsageAttribution("granted_credit", reservation_uuid, metrics_source)
     candidate = None
     quota_scopes: list[str] = []
     if reservation is not None:
@@ -252,6 +299,16 @@ async def _resolve_openai_usage_attribution_from_session(
         candidate=candidate,
         quota_scopes=quota_scopes,
         metrics_source=metrics_source,
+        occurred_at=occurred_at,
+    )
+    # edition:personal end free-team
+    return resolve_openai_usage_attribution(
+        requested_model=requested_model,
+        current_scope=current_scope,
+        supplied_scope=supplied_scope,
+        supplied_reservation_id=reservation_uuid,
+        metrics_source=metrics_source,
+        occurred_at=occurred_at,
     )
 
 
@@ -545,6 +602,8 @@ class _Bucket:
         self.list_cost = ZERO
         self.billed_cost = ZERO
         self.provider_reported_cost: Optional[Decimal] = None
+        self.partial_list_cost = ZERO
+        self.partial_count = 0
         self.unpriced_request_count = 0
         self.unpriced_tokens = 0
         self.metered_request_count = 0
@@ -569,6 +628,9 @@ class _Bucket:
                 self.provider_reported_cost or ZERO
             ) + row.provider_reported_cost
         if row.is_unpriced:
+            if row.list_total_cost > ZERO:
+                self.partial_count += 1
+                self.partial_list_cost += row.list_total_cost
             self.unpriced_request_count += 1
             self.unpriced_tokens += row.total_tokens
         if not row.is_non_metered:
@@ -621,6 +683,8 @@ class _Bucket:
             # 互換: 既存クライアントは total_cost を参照する。定価換算を返す。
             "total_cost": _f(self.list_cost, 6),
             "unpriced_request_count": self.unpriced_request_count,
+            "partially_priced_request_count": self.partial_count,
+            "partially_priced_list_cost": _f(self.partial_list_cost),
             "unpriced_tokens": self.unpriced_tokens,
             "pricing_coverage_percent": self.coverage_percent,
             "is_partial": self.unpriced_request_count > 0,
@@ -680,6 +744,10 @@ class TokenTrackingService:
         except Exception:
             logger.exception("料金キャッシュの読み込みに失敗しました")
         return result
+
+    async def _free_tier_config_async(self) -> FreeTierConfig:
+        """``_free_tier_config`` for the event loop: it reads the whole app config from the database."""
+        return await asyncio.to_thread(self._free_tier_config)
 
     def _free_tier_config(self) -> FreeTierConfig:
         """アプリ設定からOpenAIデータ共有無料枠の設定を読む。"""
@@ -742,6 +810,8 @@ class TokenTrackingService:
         request_type: str = "chat",
         latency_ms: int = 0,
         is_streaming: bool = False,
+        ttft_ms: float | None = None,
+        tokens_per_second: float | None = None,
     ) -> Optional[Dict[str, Any]]:
         """API呼び出し1回分のトークン使用量とlist costを記録する。
 
@@ -757,6 +827,28 @@ class TokenTrackingService:
         # a later ambient context.
         if agent_run_id is _AGENT_RUN_ID_UNSET:
             agent_run_id = get_current_agent_run_id()
+        # Automatic performance record (speed / duration / TTFT / VRAM
+        # for local models).  Fire-and-forget: recording must never
+        # delay or break the inference that produced this usage.
+        if latency_ms and output_tokens:
+            try:
+                from src.services.model_performance import (
+                    schedule_record_from_usage,
+                )
+
+                schedule_record_from_usage(
+                    provider=provider,
+                    model=str(requested_model or model or ""),
+                    output_tokens=int(output_tokens or 0),
+                    input_tokens=int(input_tokens or 0) or None,
+                    duration_ms=float(latency_ms),
+                    ttft_ms=ttft_ms,
+                    tokens_per_second=tokens_per_second,
+                    request_type=request_type,
+                )
+            except Exception:
+                logger.debug("model performance scheduling failed",
+                             exc_info=True)
         try:
             # Provider completion must not become an implicit migration trigger.
             # ``DatabaseManager.get_session`` initializes lazily, so usage
@@ -782,9 +874,10 @@ class TokenTrackingService:
             output_tokens = max(int(output_tokens or 0), 0)
 
             requested = str(requested_model or model or "")
+            occurred_at = datetime.utcnow()
             openai_usage = canonical_provider(provider) == "openai"
             free_tier_config = (
-                self._free_tier_config()
+                await self._free_tier_config_async()
                 if openai_usage
                 else None
             )
@@ -806,13 +899,15 @@ class TokenTrackingService:
                     cached_tokens=cache_read_tokens,
                     cache_write_tokens=cache_write_tokens,
                     tool_invocations=dict(tool_invocations) if tool_invocations else None,
-                    provider_reported_cost=_dec_or_none(provider_reported_cost),
+                    provider_reported_cost=provider_reported_cost,
                     provider_reported_cost_details=(
                         dict(provider_reported_cost_details)
                         if provider_reported_cost_details
                         else None
                     ),
-                    occurred_at=datetime.utcnow(),
+                    occurred_at=occurred_at,
+                    reported_total_tokens=reported_total_tokens,
+                    reasoning_tokens=max(int(reasoning_tokens or 0), 0),
                 )
             )
 
@@ -820,16 +915,6 @@ class TokenTrackingService:
                 max(int(reported_total_tokens), 0)
                 if reported_total_tokens is not None else None
             )
-            if (reported_total is not None
-                and reported_total > input_tokens + output_tokens
-                and breakdown.provider_reported_cost is None):
-                # A provider total with an incomplete breakdown cannot be priced.
-                breakdown = replace(
-                    breakdown, pricing_status=PricingStatus.UNKNOWN, is_unknown=True,
-                    list_input_cost=ZERO, list_output_cost=ZERO,
-                    list_tool_cost=ZERO, list_total_cost=ZERO,
-                )
-
             row = TokenUsage(
                 id=uuid.uuid4(),
                 session_id=session_id,
@@ -847,7 +932,8 @@ class TokenTrackingService:
                 agent_name=agent_name,
                 input_tokens=input_tokens,
                 output_tokens=output_tokens,
-                total_tokens=(reported_total if reported_total is not None else input_tokens + output_tokens),
+                total_tokens=(reported_total if reported_total is not None else input_tokens + output_tokens
+                              + (max(int(reasoning_tokens or 0), 0) if canonical_provider(provider) == "gemini" else 0)),
                 cached_tokens=cache_read_tokens,
                 reasoning_tokens=max(int(reasoning_tokens or 0), 0),
                 cache_read_tokens=cache_read_tokens,
@@ -899,6 +985,7 @@ class TokenTrackingService:
                                     supplied_scope=billing_scope_id,
                                     supplied_reservation_id=quota_reservation_id,
                                     metrics_source=metrics_source,
+                                    occurred_at=occurred_at,
                                 )
                         else:
                             attribution = await _resolve_openai_usage_attribution_from_session(
@@ -908,15 +995,21 @@ class TokenTrackingService:
                                 supplied_scope=billing_scope_id,
                                 supplied_reservation_id=quota_reservation_id,
                                 metrics_source=metrics_source,
+                                occurred_at=occurred_at,
                             )
+                        if attribution.billing_scope_id == "granted_credit":
+                            row.free_incentive_group = None
                         row.billing_scope_id = attribution.billing_scope_id
                         row.quota_reservation_id = attribution.quota_reservation_id
+                        if attribution.quota_reservation_id is not None:
+                            row.created_at = occurred_at
                         row.metrics_source = attribution.metrics_source
                     except Exception as exc:
                         # The provider response has already completed. Preserve
-                        # the usage row and original correlation on lookup errors;
+                        # the usage row on lookup errors;
                         # never make audio/generation success depend on this
                         # optional attribution check.
+                        row.quota_reservation_id = None
                         row.metrics_source = _append_metrics_source_reason(
                             metrics_source, "reservation_validation_unavailable"
                         )
@@ -1002,7 +1095,7 @@ class TokenTrackingService:
                 "reasoning_tokens": row.reasoning_tokens or 0,
                 "pricing_status": row.pricing_status,
                 "list_total_cost": money(row.list_total_cost)
-                if row.pricing_status in {"priced", "free_incentive"} else None,
+                if row.pricing_status in {"priced", "free_incentive"} or row.list_total_cost else None,
                 "provider_reported_cost": money(row.provider_reported_cost),
                 "created_at": row.created_at,
             }
@@ -1049,7 +1142,7 @@ class TokenTrackingService:
         user_id では絞り込まずに読み込む。戻り値の2番目は、履歴行数の
         上限に達して割当が部分的になったかどうかを示す。
         """
-        cfg = config if config is not None else self._free_tier_config()
+        cfg = config if config is not None else await self._free_tier_config_async()
         if not cfg.enabled:
             return {}, False
 
@@ -1090,7 +1183,7 @@ class TokenTrackingService:
         if row.provider_reported_cost is not None:
             # プロバイダ報告額が実請求額。無料枠の推定は適用しない。
             return row.provider_reported_cost, False
-        if include_free_incentive:
+        if include_free_incentive and not row.is_unpriced:
             allocation = allocations.get(row.row_id)
             if allocation is not None and allocation.is_free:
                 return allocation.billed_cost, True
@@ -1381,7 +1474,7 @@ class TokenTrackingService:
             return []
 
     async def _agent_labels(self, raw_names: Sequence[Any]) -> Dict[str, str]:
-        """キャラクターのslug/名前からユーザー向け表示名を解決する。"""
+        """担当のslug/名前からユーザー向け表示名を解決する。"""
         names = [str(raw).strip() for raw in raw_names if str(raw or "").strip()]
         if not names:
             return {}
@@ -1495,6 +1588,8 @@ class TokenTrackingService:
             logger.exception("合計コストの取得に失敗しました")
             return {
                 **_empty_bucket_dict(),
+                "is_partial": True,
+                "pricing_coverage_percent": None,
                 "start_date": start.isoformat() if start else None,
                 "end_date": end.isoformat() if end else None,
             }
@@ -1505,7 +1600,7 @@ class TokenTrackingService:
         """本日（UTC日界）の無料枠使用量・上限・残量を返す。"""
         from .pricing.free_tier import FREE_TIER_LIMITS
 
-        config = self._free_tier_config()
+        config = await self._free_tier_config_async()
         now_utc = datetime.utcnow()
         day_start = _utc_day_start(now_utc)
         day_end = day_start + timedelta(days=1)

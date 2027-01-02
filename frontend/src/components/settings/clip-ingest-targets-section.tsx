@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { SettingsDisclosure } from "@/components/settings/settings-disclosure";
 import {
   Command,
   CommandDialog,
@@ -15,27 +15,19 @@ import {
 } from "@/components/ui/command";
 import { Label } from "@/components/ui/label";
 import { HelpPopover } from "@/components/ui/help-popover";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import {
-  clipIngestFallbackId,
   ClipIngestTarget,
   formatClipIngestBreadcrumb,
   isAllowedClipIngestTarget,
   normalizeClipIngestTargets,
   parseClipIngestTargets,
   removeClipIngestTarget,
-  selectClipIngestFallback,
   setClipIngestTargetEnabled,
-} from "@/lib/clip-ingest-settings";
+} from "../../../../shared/clip-ingest-settings";
 import { cn } from "@/lib/utils";
 import { ChevronRight, FileText, Loader2, Plus, Tags, Trash2 } from "lucide-react";
+import { describeSettingsSaveError } from "@/components/settings/settings-connection";
 import { toast } from "sonner";
 
 type PageHit = {
@@ -101,7 +93,7 @@ export function ClipIngestTargetsSection() {
   useEffect(() => {
     apiFetch<{ settings: unknown }>("/api/users/me/settings")
       .then((data) => setTargets(parseClipIngestTargets(data.settings)))
-      .catch((error) => toast.error(`取り込み先設定を取得できません: ${error.message}`))
+      .catch(() => toast.error("取り込み先設定を取得できません"))
       .finally(() => setLoading(false));
   }, []);
 
@@ -135,14 +127,12 @@ export function ClipIngestTargetsSection() {
           setPages([]);
           if (error instanceof ApiError) {
             setPageSearchError(
-              `ページを検索できません (HTTP ${error.status}): ${error.message}`,
+              describeSettingsSaveError(error, "ページを検索できません。しばらくしてからもう一度お試しください"),
             );
             return;
           }
           setPageSearchError(
-            `ページ検索の通信に失敗しました: ${
-              error instanceof Error ? error.message : String(error)
-            }`,
+            "ページ検索の通信に失敗しました。しばらくしてからもう一度お試しください",
           );
         })
         .finally(() => {
@@ -154,7 +144,7 @@ export function ClipIngestTargetsSection() {
 
   const addPage = (page: PageHit) => {
     if (!isAllowedClipIngestTarget(page)) {
-      toast.error("Film配下はクリップ取り込み先にできません");
+      toast.error("Film配下やInboxはクリップ取り込み先にできません");
       return;
     }
     if (targets.some((target) => target.node_id === page.id)) {
@@ -179,8 +169,6 @@ export function ClipIngestTargetsSection() {
     setTargets((current) => current.map((target) => target.node_id === nodeId ? { ...target, ...patch } : target));
   };
 
-  const fallbackId = clipIngestFallbackId(targets);
-
   const save = async () => {
     setSaving(true);
     try {
@@ -192,68 +180,38 @@ export function ClipIngestTargetsSection() {
       setTargets(parseClipIngestTargets(result.settings));
       toast.success("クリップ取り込み先を保存しました");
     } catch (error) {
-      toast.error(`保存できません: ${error instanceof Error ? error.message : String(error)}`);
+      toast.error(describeSettingsSaveError(error, "保存できません"));
     } finally {
       setSaving(false);
     }
   };
 
   return (
-    <Card size="sm" className="py-0">
-      <CardHeader className="flex min-h-10 flex-row items-center justify-between gap-2 p-0 !px-0">
-        <div
-          role="button"
-          tabIndex={0}
-          aria-expanded={sectionOpen}
-          data-settings-target-activation="clip-ingest"
-          onClick={() => setSectionOpen((v) => !v)}
-          onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); setSectionOpen((v) => !v); } }}
-          className="flex min-h-10 min-w-0 flex-1 cursor-pointer items-center gap-2 px-3 py-2"
-        >
-          <ChevronRight className={cn("size-4 shrink-0 text-muted-foreground transition-transform", sectionOpen && "rotate-90")} />
-          <CardTitle className="flex items-center gap-2 text-sm leading-5">
-            クリップ取り込み先
-            {!loading && targets.length ? <Badge variant="secondary">{targets.length}件</Badge> : null}
-          </CardTitle>
-        </div>
-        <div className="flex h-10 shrink-0 items-center gap-2 pr-3">
-          <HelpPopover label="クリップ取り込み先">
-            クリップを自動分類して保存するDocsノードを設定します。
-          </HelpPopover>
-          <Button variant="outline" size="sm" className="h-7" onClick={(event) => { event.stopPropagation(); setSectionOpen(true); setPickerOpen(true); }} disabled={loading}>
+    <>
+      <SettingsDisclosure
+        id="clip-ingest"
+        targetId="clip-ingest"
+        title="クリップ取り込み先"
+        icon={<FileText className="size-4" />}
+        summary={!loading && targets.length ? <Badge variant="secondary">{targets.length}件</Badge> : null}
+        help="クリップを自動分類して保存するDocsノードを設定します。"
+        actions={
+          <Button variant="outline" size="sm" className="h-7" onClick={() => { setSectionOpen(true); setPickerOpen(true); }} disabled={loading}>
             <Plus className="size-3.5" />追加
           </Button>
-        </div>
-      </CardHeader>
-      {sectionOpen ? (
-      <CardContent className="space-y-3">
+        }
+        open={sectionOpen}
+        onOpenChange={setSectionOpen}
+      >
         {loading ? (
           <div className="flex items-center gap-2 text-sm text-muted-foreground"><Loader2 className="size-4 animate-spin" />読み込み中...</div>
         ) : targets.length === 0 ? (
           <p className="rounded-lg border border-dashed p-4 text-sm text-muted-foreground">取り込み先は未登録です。この状態ではクリップ取り込みはDocsを変更しません。</p>
         ) : (
           <div className="overflow-hidden rounded-lg border">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b bg-muted/20 px-3 py-2">
-              <Label htmlFor="clip-ingest-fallback" className="text-sm">分類できなかった場合</Label>
-              <Select
-                value={fallbackId ?? "none"}
-                onValueChange={(value) => setTargets((current) =>
-                  selectClipIngestFallback(current, value && value !== "none" ? value : null),
-                )}
-              >
-                <SelectTrigger id="clip-ingest-fallback" data-testid="clip-ingest-fallback-select" className="w-full max-w-64">
-                  <SelectValue>
-                    {targets.find((target) => target.node_id === fallbackId)?.label ?? "保存しない"}
-                  </SelectValue>
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="none">保存しない</SelectItem>
-                  {targets.filter((target) => target.enabled).map((target) => (
-                    <SelectItem key={target.node_id} value={target.node_id}>{target.label}</SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
+            <p className="border-b bg-muted/20 px-3 py-2 text-xs text-muted-foreground">
+              分類や文章生成を完了できない投入は Docs（Inbox）へ保存せず、受付台帳の「要確認」に残ります。
+            </p>
             <div className="divide-y">
             {targets.map((target) => {
            const isOpen = expanded.has(target.node_id);
@@ -318,8 +276,7 @@ export function ClipIngestTargetsSection() {
           </div>
         )}
         <div className="flex justify-end"><Button onClick={save} disabled={loading || saving}>{saving ? <Loader2 className="size-4 animate-spin" /> : null}{saving ? "保存中..." : "保存"}</Button></div>
-      </CardContent>
-      ) : null}
+      </SettingsDisclosure>
 
       <CommandDialog open={pickerOpen} onOpenChange={setPickerOpen} title="クリップ取り込み先を追加" description="既存のDocsノードをタイトルまたはエイリアスで検索します">
         <Command shouldFilter={false}>
@@ -331,6 +288,6 @@ export function ClipIngestTargetsSection() {
           </CommandGroup></CommandList>
         </Command>
       </CommandDialog>
-    </Card>
+    </>
   );
 }

@@ -8,11 +8,6 @@ exo / MLX LM 各エンジンの「起動すべきか」の判定、起動引数�
 `validate_openai_compatible_local_launch_selection` は、テストが
 `service_manager.<名前>` を monkeypatch した状態でそれらの本体が実行される都合上、
 パッケージ `__init__.py`（ファサード）側に定義している。
-
-リポジトリルートの算出について: 分割前は `src/service_manager.py` から
-`Path(__file__).resolve().parent.parent` でルートを求めていた。本モジュールは
-1 階層深い `src/service_manager/` 配下にあるため、同じ結果を得るよう
-`Path(__file__).resolve().parents[2]` を用いる。
 """
 
 import importlib.util
@@ -30,6 +25,8 @@ from pathlib import Path
 from urllib.parse import urlparse
 from urllib.request import urlopen
 
+from src.runtime_paths import HOME_ROOT
+from src.llm.basalt_profile import is_basalt_model
 from src.llm.openai_compatible_local_profiles import (
     EXO_BASE_URL,
     FREETOKEN_DEFAULT_HOST,
@@ -42,8 +39,11 @@ from src.llm.openai_compatible_local_profiles import (
     LLAMA_CPP_DEFAULT_PORT,
     LLAMA_CPP_DEFAULT_READINESS_TIMEOUT,
     llama_cpp_model_profile,
+    llama_cpp_control_vector_metadata,
     llama_cpp_mtp_metadata,
     llama_cpp_mmproj_metadata,
+    llama_cpp_required_capabilities,
+    llama_cpp_speculative_metadata,
     llama_cpp_reasoning_effort_metadata,
     llama_cpp_thinking_mode,
     llama_cpp_profile_legacy_kind,
@@ -63,6 +63,8 @@ from src.services.local_llm_runtime_manager import (
 from src.services.local_llm_paths import (
     canonicalize_llama_cpp_model_root_override,
     default_llama_cpp_model_root,
+    llama_cpp_profile_runtime_storage_key as _llama_cpp_profile_runtime_storage_key,
+    llama_cpp_saved_profile_settings,
     llama_cpp_executable_setting,
     llama_cpp_model_discovery_roots,
     local_llm_storage_root,
@@ -87,7 +89,7 @@ _DEFAULT_AI_ROOT = local_llm_storage_root()
 _DEFAULT_DEV_ROOT = repository_root().parent
 _DEFAULT_HOT_LLM_ROOT = default_llama_cpp_model_root()
 _DEFAULT_MUSE_GLIMMER_MODEL_PATH = ""
-_LLAMA_CPP_MIN_MUSE_BUILD = int(
+_LLAMA_CPP_MIN_MUSE_GLIMMER_BUILD = int(
     (llama_cpp_model_profile("muse-glimmer-30b") or {}).get(
         "minimum_llama_cpp_build"
     )
@@ -124,6 +126,16 @@ _LLAMA_CPP_MANAGED_EXTRA_FLAGS = frozenset(
         "-md",
         "--spec-draft-hf",
         "--spec-draft-n-max",
+        "--spec-draft-ngl",
+        "-ngld",
+        "--gpu-layers-draft",
+        "--n-gpu-layers-draft",
+        # Control vectors are likewise profile-owned: a user-supplied
+        # vector/mode could silently change (or drop) the profile contract.
+        "--control-vector",
+        "--control-vector-scaled",
+        "--control-vector-layer-range",
+        "--cvec-mode",
     }
 )
 
@@ -366,9 +378,6 @@ def _llama_cpp_discovery_roots(raw: dict[str, object]) -> list[Path]:
             roots.insert(0, override)
     return roots
 
-_PROFILE_RUNTIME_CANONICAL_KEY_PREFIX = "encoded_"
-
-
 def _llama_cpp_profile_runtime_key(
     model: str | None,
     *,
@@ -380,23 +389,6 @@ def _llama_cpp_profile_runtime_key(
     return str(model or "").strip()
 
 
-def _llama_cpp_profile_runtime_storage_key(profile_key: str) -> str:
-    """Return the literal-safe key used below ``profile_runtime``.
-
-    ``app_config_store`` treats every dot in a patch key as a nested path
-    separator.  Encode every new key, including dotless custom IDs, so a
-    user-chosen ID cannot collide with the reserved canonical prefix of a
-    dotted profile.  Hex is deliberately used instead of a reversible
-    punctuation escape: it cannot introduce another dot (or any other
-    config-path separator).
-    """
-
-    value = str(profile_key or "").strip()
-    if not value:
-        return value
-    return f"{_PROFILE_RUNTIME_CANONICAL_KEY_PREFIX}{value.encode('utf-8').hex()}"
-
-
 def _llama_cpp_profile_runtime_entry(settings: dict[str, object]) -> dict[str, object]:
     entry: dict[str, object] = {}
     for key in _PROFILE_RUNTIME_SETTING_KEYS:
@@ -404,6 +396,8 @@ def _llama_cpp_profile_runtime_entry(settings: dict[str, object]) -> dict[str, o
         if value is None or value == "":
             continue
         entry[key] = value
+    if settings.get("model_root_source") == "profile":
+        entry["model_root"] = settings["model_root"]
     return entry
 
 
@@ -419,7 +413,7 @@ def should_resolve_llama_cpp_runtime_for_engine_switch(
     """Return True only when nested llama.cpp runtime should be resolved/persisted."""
 
     model_id = str(model or "").strip()
-    if not model_id or model_id.casefold() == "local-model":
+    if not model_id or model_id.casefold() == "local-model" or is_basalt_model(model_id):
         return False
     if next_profile is not None:
         return True
@@ -528,48 +522,31 @@ def _restore_llama_cpp_profile_runtime(
     model_profile: dict[str, object],
     *,
     override_keys: set[str],
-) -> None:
+) -> set[str]:
     profile_key = _llama_cpp_profile_runtime_key(
         str(model_profile.get("id") or ""),
         model_profile=model_profile,
     )
     if not profile_key:
-        return
-    store = raw.get("profile_runtime")
-    if not isinstance(store, dict):
-        return
-
-    # New writes use a literal-safe encoded key.  Read both the historical
-    # literal map entry and the malformed nested shape produced when a dotted
-    # profile key was written through app_config_store before that encoding was
-    # introduced (for example store["qwen3"]["8-27b"]).
-    saved = store.get(_llama_cpp_profile_runtime_storage_key(profile_key))
-    if not isinstance(saved, dict):
-        saved = store.get(profile_key)
-    if not isinstance(saved, dict) and "." in profile_key:
-        cursor: object = store
-        for part in profile_key.split("."):
-            if not isinstance(cursor, dict):
-                cursor = None
-                break
-            cursor = cursor.get(part)
-        if isinstance(cursor, dict):
-            saved = cursor
-    if not isinstance(saved, dict):
-        return
+        return set()
+    saved = llama_cpp_saved_profile_settings(raw, profile_key)
+    restored = set()
+    preferred = set(model_profile.get("preferred_runtime_settings", ()))
     for field in _PROFILE_RUNTIME_SETTING_KEYS:
         if field in override_keys:
             continue
         if field == "readiness_timeout" and (
             "readiness_timeout_seconds" in override_keys
-            or raw.get("readiness_timeout_seconds") not in (None, "")
+            or (field not in preferred and raw.get("readiness_timeout_seconds") not in (None, ""))
         ):
             continue
-        if raw.get(field) not in (None, ""):
+        if field not in preferred and raw.get(field) not in (None, ""):
             continue
         value = saved.get(field)
         if value is not None and value != "":
             raw[field] = value
+            restored.add(field)
+    return restored
 
 
 def _llama_cpp_settings(
@@ -688,16 +665,15 @@ def _llama_cpp_settings(
                 raw.pop(key, None)
         model_profile = llama_cpp_model_profile(selected_model)
 
-    # Restore target-profile values whenever they are absent, not only during
-    # a detected hot-switch.  This also repairs configurations written by the
-    # old dotted-key patcher when the application restarts on the same profile.
-    # _restore_llama_cpp_profile_runtime only fills missing values, so an
-    # explicit current setting (including auto_start=False) remains authoritative.
+    # Restore saved settings after a restart and when selecting another model.
+    # Explicit request overrides always win over saved values.
+    override_keys = set(overrides or {})
+    restored_settings = set()
     if model_profile:
-        _restore_llama_cpp_profile_runtime(
+        restored_settings = _restore_llama_cpp_profile_runtime(
             raw,
             model_profile,
-            override_keys=set(overrides or {}),
+            override_keys=override_keys,
         )
 
     def _text(key: str, *env_names: str, default: str = "") -> str:
@@ -795,7 +771,7 @@ def _llama_cpp_settings(
             config,
         ).installed_managed_llama_cpp_executable(model_profile)
     model_path_env_names = ["LLAMA_CPP_MODEL_PATH"]
-    if llama_cpp_profile_legacy_kind(model_profile) == "muse":
+    if llama_cpp_profile_legacy_kind(model_profile) == "muse-glimmer":
         model_path_env_names.append("MUSE_GLIMMER_MODEL_PATH")
     model_path_from_environment = any(
         str(os.getenv(name) or "").strip() for name in model_path_env_names
@@ -805,20 +781,18 @@ def _llama_cpp_settings(
         *model_path_env_names,
         default=_DEFAULT_MUSE_GLIMMER_MODEL_PATH,
     )
-    try:
+    profile_key = str(model_profile["id"]) if model_profile else ""
+    profile_root = llama_cpp_saved_profile_settings(raw, profile_key).get("model_root") if profile_key else None
+    if str(profile_root or "").strip():
         model_root_resolution = resolve_llama_cpp_model_root(
-            config,
-            settings=raw,
+            config, settings=raw, profile_id=profile_key
         )
-    except ValueError:
-        # A malformed legacy/persisted path must not make the catalog or
-        # engine route unreachable.  Surface the safe repository-local
-        # default; the dedicated model-root endpoint still rejects the stale
-        # value and provides the admin reset action.
-        model_root_resolution = resolve_llama_cpp_model_root(
-            config,
-            explicit="",
-        )
+    else:
+        try:
+            model_root_resolution = resolve_llama_cpp_model_root(config, settings=raw)
+        except ValueError:
+            # Preserve the recovery path for an invalid legacy global root.
+            model_root_resolution = resolve_llama_cpp_model_root(config, explicit="")
     discovery_roots = [model_root_resolution.path]
     # Keep the historical module constant as a test/embedding seam only.
     # Production defaults point at the shared resolver root; a monkeypatched
@@ -826,6 +800,7 @@ def _llama_cpp_settings(
     # ambient workstation fallback.
     if (
         _DEFAULT_HOT_LLM_ROOT != default_llama_cpp_model_root()
+        and model_root_resolution.source != "profile"
         and not (
             str(raw.get("model_root") or "").strip()
             or str(raw.get("model_dir") or "").strip()
@@ -856,6 +831,16 @@ def _llama_cpp_settings(
         model_path_from_environment
         or (overrides is not None and "model_path" in overrides)
     )
+    if model_path and model_root_resolution.source == "profile":
+        try:
+            base_path = validate_managed_child(model_root_resolution.path, model_path)
+            for shard in _llama_cpp_model_path_shards(model_profile, base_path):
+                validate_managed_child(model_root_resolution.path, shard)
+            model_path = str(base_path)
+        except ValueError:
+            if explicit_model_path:
+                raise
+            model_path = ""
     if (
         model_profile
         and str(model_path or "").strip()
@@ -933,9 +918,17 @@ def _llama_cpp_settings(
         if model_profile and model_profile.get("default_gpu_layers") is not None
         else LLAMA_CPP_DEFAULT_GPU_LAYERS
     )
+    # Keep the global environment value as a fallback when this profile has
+    # no explicit layer count of its own.
+    preferred_settings = (model_profile or {}).get("preferred_runtime_settings", ())
+    profile_gpu_layers = (
+        "gpu_layers" in preferred_settings
+        and "gpu_layers" in override_keys.union(restored_settings)
+    )
+    gpu_layers_env = () if profile_gpu_layers else ("LLAMA_CPP_GPU_LAYERS",)
     gpu_layers_text = _text(
         "gpu_layers",
-        "LLAMA_CPP_GPU_LAYERS",
+        *gpu_layers_env,
         default=str(gpu_layers_default),
     )
     if gpu_layers_text.casefold() == "auto":
@@ -1033,6 +1026,10 @@ def _llama_cpp_settings(
             base_model_path=model_path,
             discovery_roots=discovery_roots,
         )
+        if model_root_resolution.source == "profile":
+            for key in ("artifact_path", "variant_model_path"):
+                if path := mtp_resolution.get(key):
+                    validate_managed_child(model_root_resolution.path, path)
     else:
         mtp_enabled = False
         mtp_resolution = {
@@ -1583,7 +1580,7 @@ def resolve_llama_cpp_runtime(
         os.getenv("LLAMA_CPP_MODEL_PATH")
         or (
             os.getenv("MUSE_GLIMMER_MODEL_PATH")
-            if llama_cpp_profile_legacy_kind(profile) == "muse"
+            if llama_cpp_profile_legacy_kind(profile) == "muse-glimmer"
             else ""
         )
         or ""
@@ -1913,7 +1910,7 @@ def _validate_llama_cpp_extra_args(extra_args: object) -> None:
             )
 
 
-def _llama_cpp_is_muse_selection(
+def _llama_cpp_is_muse_glimmer_selection(
     model: str | None,
     *,
     model_alias: str = "",
@@ -1926,7 +1923,7 @@ def _llama_cpp_is_muse_selection(
         model_path=model_path,
         served_alias=model_alias,
     )
-    return llama_cpp_profile_legacy_kind(profile) == "muse"
+    return llama_cpp_profile_legacy_kind(profile) == "muse-glimmer"
 
 
 def _llama_cpp_declared_model_filenames(
@@ -2025,17 +2022,17 @@ def _discover_llama_cpp_model_path(
                 ):
                     return str(safe_candidate)
 
-    # Registered non-Muse profiles declare an exact GGUF filename.  Never
+    # Registered non-Glimmer profiles declare an exact GGUF filename.  Never
     # silently pick an arbitrary newest file from their profile directory:
     # that can load a different model while the served alias still appears
-    # superficially valid.  Muse retains its historical directory fallback
+    # superficially valid.  Muse Glimmer retains its historical directory fallback
     # because its published k-quant artifact has no one canonical filename.
-    if official and llama_cpp_profile_legacy_kind(model_profile) != "muse":
+    if official and llama_cpp_profile_legacy_kind(model_profile) != "muse-glimmer":
         return ""
 
     search_dirs: list[Path] = []
     for root in discovery_roots:
-        if llama_cpp_profile_legacy_kind(model_profile) == "muse":
+        if llama_cpp_profile_legacy_kind(model_profile) == "muse-glimmer":
             search_dirs.extend(
                 [
                     root / "Muse-Glimmer-30B",
@@ -2698,6 +2695,12 @@ def _llama_cpp_model_path_profile_mismatch_error(
         and path_profile_id
         and selected_profile_id
         and path_profile_id != selected_profile_id
+        # Sibling profiles may deliberately share one GGUF (for example a
+        # plain profile and a runtime-variant profile of the same model).
+        # When the actual file is exactly the selected profile's declared
+        # filename, filename lookup resolving to the sibling is not a
+        # mismatch.
+        and actual_filename.casefold() != expected_filename.casefold()
     ):
         mismatch_reason = (
             f"path profile={path_profile_id!r}"
@@ -2796,7 +2799,7 @@ def _llama_cpp_runtime_applies_to_selection(
     overrides: dict[str, object] | None = None,
     is_windows: bool | None = None,
 ) -> bool:
-    """Avoid inheriting a prior Muse runtime for an unrelated custom model."""
+    """Avoid inheriting a prior Muse Glimmer runtime for an unrelated custom model."""
 
     model_id = str(selected_model or "").strip()
     deployment = resolve_llm_deployment(config)
@@ -2808,7 +2811,7 @@ def _llama_cpp_runtime_applies_to_selection(
         return False
     # ``local-model`` is the operator-managed external OpenAI-compatible
     # endpoint.  Never let stale nested llama.cpp settings make it managed.
-    if model_id.casefold() == "local-model":
+    if model_id.casefold() == "local-model" or is_basalt_model(model_id):
         return False
     if overrides:
         return True
@@ -2828,7 +2831,7 @@ def _llama_cpp_runtime_applies_to_selection(
         )
         and not _llama_cpp_is_profile_selection(model_id)
     ):
-        # During a hot switch this is the old persisted Muse selection.  Do
+        # During a hot switch this is the old persisted Muse Glimmer selection.  Do
         # not apply its GGUF/alias to an unrelated custom target.
         return False
     persisted_alias = str(raw.get("model_alias") or "").strip()
@@ -2840,7 +2843,7 @@ def _llama_cpp_runtime_applies_to_selection(
         model_alias=persisted_alias,
         model_path=persisted_path,
     ):
-        # A non-Muse GGUF path is an explicit managed runtime even when the
+        # A non-Glimmer GGUF path is an explicit managed runtime even when the
         # selected model ID currently differs from its alias; validation must
         # reject that mismatch rather than silently use a custom endpoint.
         return True
@@ -3516,7 +3519,7 @@ def _freetoken_launch_plan(
         str(settings["port"]),
     ]
     args.extend(str(item) for item in settings["extra_args"])
-    return args, project_root or Path(__file__).resolve().parents[2]
+    return args, project_root or HOME_ROOT
 
 
 def _freetoken_health_ready(base_url: str) -> bool:
@@ -3657,7 +3660,7 @@ def _mlx_lm_launch_plan(
         "MLX_LM_COMMAND",
         "openai_compatible_local.mlx_lm.command",
     )
-    project_root = Path(__file__).resolve().parents[2]
+    project_root = HOME_ROOT
     if command:
         return _split_launch_command(command, "MLX LM"), project_root
 
@@ -3774,15 +3777,15 @@ def _resolve_llama_cpp_executable(
 def _validate_llama_cpp_version(
     executable: str,
     *,
-    muse: bool = False,
+    muse_glimmer: bool = False,
     minimum_build: int | None = None,
     model_label: str = "llama.cpp",
     required_commit: str | None = None,
 ) -> str | None:
     """Reject failed version probes and unverified profile build/commit requirements."""
 
-    if minimum_build is None and muse:
-        minimum_build = _LLAMA_CPP_MIN_MUSE_BUILD
+    if minimum_build is None and muse_glimmer:
+        minimum_build = _LLAMA_CPP_MIN_MUSE_GLIMMER_BUILD
     required_commit_text = str(required_commit or "").strip().lower()
     if required_commit_text and not re.fullmatch(
         r"[0-9a-f]{7,40}",
@@ -3867,7 +3870,7 @@ def _validate_llama_cpp_version(
     if build < minimum_build:
         effective_label = (
             "Muse Glimmer"
-            if muse and model_label == "llama.cpp"
+            if muse_glimmer and model_label == "llama.cpp"
             else model_label
         )
         raise RuntimeError(
@@ -3930,7 +3933,7 @@ def _resolve_llama_cpp_profile_launch_executable(
         try:
             _validate_llama_cpp_version(
                 executable,
-                muse=False,
+                muse_glimmer=False,
                 minimum_build=(
                     int(minimum_build) if minimum_build is not None else None
                 ),
@@ -3983,6 +3986,72 @@ def _resolve_llama_cpp_profile_launch_executable(
                 fallback,
             )
         return fallback
+
+
+_LLAMA_CPP_CAPABILITY_CACHE: dict[tuple[object, ...], tuple[str, ...]] = {}
+_LLAMA_CPP_CAPABILITY_CACHE_LOCK = threading.Lock()
+
+
+def _llama_cpp_missing_capabilities(
+    executable: str, required: list[str]
+) -> list[str]:
+    """Return required CLI tokens missing from ``llama-server --help``.
+
+    Fail closed: when the executable cannot be probed at all, every required
+    token is reported missing so launch stops with a clear capability error
+    instead of an opaque llama.cpp argument failure (or, worse, a launch
+    without the profile's control vector).
+    """
+
+    if not required:
+        return []
+    identity = _llama_cpp_executable_identity(executable)
+    cache_key = (identity, tuple(required)) if identity is not None else None
+    if cache_key is not None:
+        with _LLAMA_CPP_CAPABILITY_CACHE_LOCK:
+            cached = _LLAMA_CPP_CAPABILITY_CACHE.get(cache_key)
+        if cached is not None:
+            return list(cached)
+    try:
+        result = subprocess.run(
+            [executable, "--help"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        output = f"{result.stdout or ''}\n{result.stderr or ''}".lower()
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        output = ""
+    missing = [token for token in required if token not in output]
+    if cache_key is not None and output.strip():
+        with _LLAMA_CPP_CAPABILITY_CACHE_LOCK:
+            _LLAMA_CPP_CAPABILITY_CACHE[cache_key] = tuple(missing)
+    return missing
+
+
+def _llama_cpp_required_sidecar_path(
+    *,
+    settings: dict[str, object],
+    model_file_path: Path,
+    artifact: dict[str, object],
+    label: str,
+    selected_model: str,
+) -> str:
+    """Resolve one required sidecar beside the model, or fail closed."""
+
+    filename = str(artifact.get("filename") or "")
+    candidate = model_file_path.parent / filename
+    if not _llama_cpp_regular_non_symlink_file(candidate):
+        raise RuntimeError(
+            f"{label} のrequired {artifact.get('kind') or 'artifact'}が"
+            f"見つかりません: {filename}。"
+            "未インストールとして扱い、素のモデルでは起動しません。"
+            "設定タブからモデル一式をインストールしてください。"
+        )
+    if settings["model_root_source"] == "profile":
+        candidate = validate_managed_child(settings["model_root"], candidate)
+    return str(candidate)
 
 
 def _llama_cpp_launch_plan(
@@ -4055,6 +4124,8 @@ def _llama_cpp_launch_plan(
     if mmproj_metadata:
         candidate_mmproj = model_file_path.parent / str(mmproj_metadata["filename"])
         if _llama_cpp_regular_non_symlink_file(candidate_mmproj):
+            if settings["model_root_source"] == "profile":
+                candidate_mmproj = validate_managed_child(settings["model_root"], candidate_mmproj)
             mmproj_path = str(candidate_mmproj)
         elif mmproj_metadata.get("required"):
             raise RuntimeError(
@@ -4068,6 +4139,47 @@ def _llama_cpp_launch_plan(
         model_profile=model_profile,
         is_windows=is_windows,
     )
+    # Profile-owned speculative draft / control vector.  Both artifacts are
+    # required: a missing file or an incapable llama.cpp build stops launch
+    # here, before any process starts, with the exact missing piece named.
+    profile_label = str(
+        (model_profile or {}).get("label") or selected_model
+    )
+    speculative = llama_cpp_speculative_metadata(profile=model_profile)
+    draft_path = ""
+    if speculative:
+        draft_path = _llama_cpp_required_sidecar_path(
+            settings=settings,
+            model_file_path=model_file_path,
+            artifact=speculative["draft_artifact"],
+            label=profile_label,
+            selected_model=selected_model,
+        )
+    control_vector = llama_cpp_control_vector_metadata(profile=model_profile)
+    control_vector_path = ""
+    if control_vector:
+        control_vector_path = _llama_cpp_required_sidecar_path(
+            settings=settings,
+            model_file_path=model_file_path,
+            artifact=control_vector["artifact"],
+            label=profile_label,
+            selected_model=selected_model,
+        )
+    required_capabilities = llama_cpp_required_capabilities(
+        profile=model_profile
+    )
+    if required_capabilities:
+        missing_capabilities = _llama_cpp_missing_capabilities(
+            executable, required_capabilities
+        )
+        if missing_capabilities:
+            raise RuntimeError(
+                f"{profile_label} には llama.cpp の "
+                f"{', '.join(missing_capabilities)} 対応ビルドが必要です"
+                f"（現在の実行ファイル: {executable}）。"
+                "--cvec-mode project は上流llama.cpp公式releaseに未収録のため、"
+                "対応ビルドへ更新するまで起動しません。"
+            )
 
     args = [
         executable,
@@ -4113,6 +4225,41 @@ def _llama_cpp_launch_plan(
         extra_args = filtered_extra_args
         extra_args.extend(["--reasoning", "on"])
     args.extend(extra_args)
+    image_max_tokens = (model_profile or {}).get("image_max_tokens")
+    if mmproj_path and isinstance(image_max_tokens, int) and image_max_tokens > 0:
+        if not any(
+            token.split("=", 1)[0].casefold() == "--image-max-tokens"
+            for token in extra_args
+        ):
+            args.extend(["--image-max-tokens", str(image_max_tokens)])
+    if speculative and draft_path:
+        args.extend(
+            [
+                "--model-draft",
+                draft_path,
+                "--spec-type",
+                str(speculative["type"]),
+                "--spec-draft-n-max",
+                str(speculative["n_max"]),
+            ]
+        )
+    if control_vector and control_vector_path:
+        scale = float(control_vector["scale"])
+        scale_text = str(int(scale)) if scale.is_integer() else repr(scale)
+        # NOTE: the value is "<windows path>:1.0" style (drive-letter colon
+        # plus scale colon).  A --cvec-mode-capable build must split at the
+        # last colon; upstream's split(':') rejects Windows absolute paths.
+        args.extend(
+            [
+                "--control-vector-scaled",
+                f"{control_vector_path}:{scale_text}.0" if scale.is_integer() else f"{control_vector_path}:{scale_text}",
+                "--cvec-mode",
+                str(control_vector["mode"]),
+                "--control-vector-layer-range",
+                str(control_vector["layer_range"][0]),
+                str(control_vector["layer_range"][1]),
+            ]
+        )
     # MTP flags are generated only from the resolved profile capability and
     # artifact state.  Never add spec-draft-n-max here; llama.cpp owns its
     # current default (3) and AoiTalk does not persist a tuning knob for it.
@@ -4196,7 +4343,7 @@ def _llama_cpp_launch_plan(
         required_text = str(required_arg)
         args = [item for item in args if item != required_text]
         args.append(required_text)
-    return args, project_root or Path(__file__).resolve().parents[2]
+    return args, project_root or HOME_ROOT
 
 
 def _llama_cpp_launch_args(
@@ -4365,6 +4512,8 @@ def _start_logged_openai_compatible_process(
     mirror_to_parent_console: bool = False,
     create_new_console_on_windows: bool = True,
     console_title: str | None = None,
+    env_overrides: dict[str, str] | None = None,
+    hide_window: bool = False,
 ) -> subprocess.Popen:
     from src.utils.log_housekeeping import rotate_log_if_over_size
 
@@ -4376,6 +4525,8 @@ def _start_logged_openai_compatible_process(
         "stdout": subprocess.PIPE if mirror_to_parent_console else log_file,
         "stderr": subprocess.STDOUT,
     }
+    if env_overrides:
+        popen_kwargs["env"] = {**os.environ, **env_overrides}
     if mirror_to_parent_console:
         # Keep the parent-side pipe unbuffered so partial llama.cpp output is
         # forwarded without waiting for a BufferedReader fill threshold.
@@ -4386,6 +4537,8 @@ def _start_logged_openai_compatible_process(
         and create_new_console_on_windows
     ):
         popen_kwargs["creationflags"] = subprocess.CREATE_NEW_CONSOLE
+    elif _IS_WINDOWS and hide_window:
+        popen_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
     elif not _IS_WINDOWS:
         popen_kwargs["start_new_session"] = True
     try:
@@ -4479,7 +4632,7 @@ def _start_llama_cpp_visible_console(
         # others, and the new console would stay blank.  Without them the
         # console uses its own handles.
         console = subprocess.Popen(
-            [powershell, "-NoLogo", "-NoProfile", "-Command", script],
+            ["cmd.exe", "/d", "/c", "call", powershell, "-NoLogo", "-NoProfile", "-Command", script],
             cwd=str(log_path.parent),
             creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0),
             env=console_env,
@@ -4763,6 +4916,14 @@ def _start_llama_cpp_server(
             proc,
             "_aoi_local_model_alias",
             str(settings.get("model_alias") or "").strip(),
+        )
+        from ._process_utils import _record_owned_local_runtime_process
+
+        _record_owned_local_runtime_process(
+            proc,
+            runtime="llama_cpp",
+            model=str(getattr(proc, "_aoi_local_model_alias", "") or ""),
+            endpoint=str(getattr(proc, "_aoi_local_base_url", "") or ""),
         )
     except Exception:
         logger.debug("llama.cpp process endpoint metadataを設定できません", exc_info=True)

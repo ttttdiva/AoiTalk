@@ -85,7 +85,7 @@ _DEFAULT_PORTS = {"http": 80, "https": 443}
 _DIRECTOR_SCOPE_CAPABILITY = object()
 
 # A worker is intentionally a deny-list rather than a role-name convention:
-# Agent Team role identifiers are extensible, and any unrecognised role must
+# Agent role identifiers are extensible, and any unrecognised role must
 # not become a way to acquire the Director lane.
 _WORKER_PRINCIPALS = frozenset(
     {
@@ -95,8 +95,6 @@ _WORKER_PRINCIPALS = frozenset(
         "qa",
         "qa_worker",
         "qa-worker",
-        "agent_team",
-        "agent-team",
         "subagent",
         "sub_agent",
         "sub-agent",
@@ -116,26 +114,6 @@ def _normalise_principal(value: str | None) -> str:
     if not principal:
         raise BrowserLaneViolation("browser scope requires an explicit principal")
     return principal
-
-
-def _agent_team_role_bound() -> bool:
-    """Return whether this call is running inside a local Agent Team child.
-
-    The import is intentionally lazy: ``tool_policy`` imports a broad set of
-    runtime modules, while this small security gate must remain importable by
-    the browser adapters themselves.  A missing policy module means there is
-    no role binding; an explicitly bound role is always treated as a worker
-    context and therefore cannot acquire the Director capability.
-    """
-
-    try:
-        from src.llm.tool_policy import get_current_agent_team_role
-    except ImportError:
-        return False
-    except Exception:
-        # A policy import failure must not become a Director capability leak.
-        return True
-    return bool(str(get_current_agent_team_role() or "").strip())
 
 
 def _normalise_lane(value: BrowserLane | str) -> BrowserLane:
@@ -414,10 +392,6 @@ class BrowserRunScope:
         lane = _normalise_lane(self.lane)
         principal = _normalise_principal(self.principal)
         if lane is BrowserLane.DIRECTOR:
-            if _agent_team_role_bound():
-                raise BrowserLaneViolation(
-                    "Agent Team workers cannot acquire the Director browser lane"
-                )
             if self.capability is not _DIRECTOR_SCOPE_CAPABILITY:
                 raise BrowserLaneViolation(
                     "Director browser capability is parent-owned and cannot be forged"

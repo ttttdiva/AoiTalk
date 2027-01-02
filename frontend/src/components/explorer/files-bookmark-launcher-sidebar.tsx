@@ -3,6 +3,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -35,7 +36,6 @@ import { executeExplorerBookmark } from "@/lib/explorer-bookmark-navigation";
 import {
   bookmarkNameMnemonic,
   buildExplorerBookmarkTree,
-  countBookmarkDescendants,
   flattenExplorerBookmarkTree,
   isBookmarkDescendantOf,
   isExplorerBookmarkFolder,
@@ -61,6 +61,7 @@ import {
 } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { MenuMnemonicButton, MenuMnemonicSurface } from "@/components/ui/menu-mnemonic";
 import {
   explorerAddBookmark,
   explorerAddLauncher,
@@ -79,6 +80,8 @@ import {
 import { cn } from "@/lib/utils";
 import { toast } from "sonner";
 import { useIncrementalSearch } from "@/hooks/use-incremental-search";
+import { useConfirm } from "@/hooks/use-confirm";
+import { getMenuMnemonicEventKey, isEditableMenuTarget } from "@/lib/menu-mnemonics";
 import {
   filesSidebarBrowseScopeKey,
   getFilesSidebarServerSnapshot,
@@ -348,6 +351,7 @@ function reportSidebarGuard(message: string) {
  */
 export function FilesBookmarkLauncherSidebar() {
   const pathname = usePathname();
+  const confirm = useConfirm();
   const sidebarSnapshot = useSyncExternalStore(
     subscribeFilesSidebar,
     getFilesSidebarSnapshot,
@@ -430,8 +434,11 @@ export function FilesBookmarkLauncherSidebar() {
   const folderDialogRequestGenerationRef = useRef(0);
   const folderDialogInFlightRef = useRef(false);
   const bookmarkRequestsInFlightRef = useRef(new Set<string>());
+  const folderDeletesInFlightRef = useRef(new Set<string>());
+  const bookmarkDeleteLiveRef = useRef(true);
   const persistedBookmarkRequestKeysRef = useRef(new Set<string>());
   const contextMenuRef = useRef<HTMLDivElement>(null);
+  const contextMenuOriginRef = useRef<HTMLElement | null>(null);
   const [filesDropTargetActive, setFilesDropTargetActive] = useState(false);
   const [bookmarkDropParentId, setBookmarkDropParentId] = useState<string | null>(null);
   const [quickLauncherOpen, setQuickLauncherOpen] = useState(false);
@@ -640,6 +647,15 @@ export function FilesBookmarkLauncherSidebar() {
     if (rows.length === 0 && bookmarks.length > 0) append(bookmarks, bookmarkScope);
     return rows;
   }, [bookmarkCollections, bookmarkScope, bookmarks]);
+
+  const bookmarkDeleteContextRef = useRef({ userId, scopeKey, pathname, filerTab, currentBookmarkScopeIdentity, rows: allOwnedBookmarks });
+  useLayoutEffect(() => {
+    bookmarkDeleteContextRef.current = { userId, scopeKey, pathname, filerTab, currentBookmarkScopeIdentity, rows: allOwnedBookmarks };
+  }, [allOwnedBookmarks, currentBookmarkScopeIdentity, filerTab, pathname, scopeKey, userId]);
+  useLayoutEffect(() => {
+    bookmarkDeleteLiveRef.current = true;
+    return () => { bookmarkDeleteLiveRef.current = false; };
+  }, []);
 
   useEffect(() => {
     for (const { item, owner } of allOwnedBookmarks) {
@@ -1195,6 +1211,7 @@ export function FilesBookmarkLauncherSidebar() {
   }, [bookmarkScope, browseData?.files, isPathInFilesScope, launchers, launcherEnabled, reloadLaunchers, reportListingUnavailable, scopeReady]);
 
   const removeItem = useCallback(async (item: SidebarItem) => {
+    let pendingFolderKey: string | null = null;
     try {
       if (activeTab === "bookmarks") {
         const currentRow = currentOwnedBookmarkRow(item as ExplorerBookmark);
@@ -1205,14 +1222,48 @@ export function FilesBookmarkLauncherSidebar() {
         const currentItem = currentRow.item;
         const owner = currentRow.owner;
         if (isExplorerBookmarkFolder(currentItem)) {
+          const requestContext = bookmarkDeleteContextRef.current;
+          const requestKey = `${bookmarkOwnerKey(owner)}|${normalizeBookmarkPath(currentItem.path)}`;
+          if (folderDeletesInFlightRef.current.has(requestKey)) return;
+          folderDeletesInFlightRef.current.add(requestKey);
+          pendingFolderKey = requestKey;
           const ownerItems = ownedRowsForOwner(owner).map((row) => row.item);
-          const descendantCount = currentItem.id
-            ? countBookmarkDescendants(ownerItems, currentItem.id)
-            : 0;
+          const folderId = currentItem.id;
+          const descendantsOf = (items: ExplorerBookmark[]) => folderId
+            ? items.filter((entry) => entry.id && entry.id !== folderId && isBookmarkDescendantOf(items, entry.id, folderId))
+            : [];
+          const membership = (items: ExplorerBookmark[]) => items.map((entry) =>
+            JSON.stringify([entry.id, entry.path, entry.parent_id ?? null, entry.kind ?? null, entry.name]),
+          ).sort().join("\n");
+          const descendants = descendantsOf(ownerItems);
+          const descendantCount = descendants.length;
+          const confirmedMembership = membership(descendants);
           const message = descendantCount > 0
             ? `「${currentItem.name}」と配下の ${descendantCount} 件を削除します。よろしいですか？`
             : `「${currentItem.name}」を削除します。よろしいですか？`;
-          if (!window.confirm(message)) return;
+          // The menu unmounts when D runs. Capture its persistent row as the
+          // shared dialog's return-focus target rather than the disappearing menu.
+          if (contextMenuRef.current?.contains(document.activeElement)) {
+            contextMenuOriginRef.current?.focus({ preventScroll: true });
+          }
+          if (!await confirm({ title: "ブックマークフォルダの削除", description: message, confirmLabel: "削除", cancelLabel: "キャンセル", destructive: true })) return;
+          const latest = bookmarkDeleteContextRef.current;
+          const liveRow = latest.rows.find((row) => ownersMatch(row.owner, owner) && (
+            currentItem.id ? row.item.id === currentItem.id : normalizeBookmarkPath(row.item.path) === normalizeBookmarkPath(currentItem.path)
+          ));
+          const liveItems = latest.rows.filter((row) => ownersMatch(row.owner, owner)).map((row) => row.item);
+          if (
+            !bookmarkDeleteLiveRef.current || latest.userId !== requestContext.userId || latest.scopeKey !== requestContext.scopeKey ||
+            latest.pathname !== requestContext.pathname || latest.filerTab !== requestContext.filerTab ||
+            latest.currentBookmarkScopeIdentity !== requestContext.currentBookmarkScopeIdentity ||
+            !liveRow || !isExplorerBookmarkFolder(liveRow.item) ||
+            liveRow.item.path !== currentItem.path || liveRow.item.name !== currentItem.name ||
+            (liveRow.item.parent_id ?? null) !== (currentItem.parent_id ?? null) ||
+            membership(descendantsOf(liveItems)) !== confirmedMembership
+          ) {
+            reportSidebarGuard("対象や所有者が切り替わったため削除を中止しました");
+            return;
+          }
         }
         assertApiSuccess(await explorerRemoveBookmark(currentItem.path, owner), "ブックマーク削除");
         persistedBookmarkRequestKeysRef.current.delete(
@@ -1225,8 +1276,10 @@ export function FilesBookmarkLauncherSidebar() {
       }
     } catch (error) {
       reportSidebarError("項目の削除に失敗しました", error);
+    } finally {
+      if (pendingFolderKey) folderDeletesInFlightRef.current.delete(pendingFolderKey);
     }
-  }, [activeTab, bookmarkScope, currentOwnedBookmarkRow, ownedRowsForOwner, refreshBookmarksForOwner, reloadLaunchers]);
+  }, [activeTab, bookmarkScope, confirm, currentOwnedBookmarkRow, ownedRowsForOwner, refreshBookmarksForOwner, reloadLaunchers]);
 
   const renameItem = useCallback(async (item: SidebarItem) => {
     const nextName = window.prompt("表示名を変更", itemName(item));
@@ -1606,12 +1659,14 @@ export function FilesBookmarkLauncherSidebar() {
   const onItemContextMenu = (event: MouseEvent, item: SidebarItem) => {
     event.preventDefault();
     event.stopPropagation();
+    contextMenuOriginRef.current = event.currentTarget as HTMLElement;
     setContextMenu({ item, x: event.clientX, y: event.clientY });
   };
 
   const onSidebarBackgroundContextMenu = (event: MouseEvent<HTMLElement>) => {
     event.preventDefault();
     event.stopPropagation();
+    contextMenuOriginRef.current = event.currentTarget;
     setContextMenu({ item: null, x: event.clientX, y: event.clientY });
   };
 
@@ -1880,13 +1935,20 @@ export function FilesBookmarkLauncherSidebar() {
         </DialogContent>
       </Dialog>
       {contextMenu && (
-        <div
+        <MenuMnemonicSurface
           ref={contextMenuRef}
           role="menu"
           data-testid="files-bookmark-launcher-context-menu"
           className="fixed z-[100] min-w-32 rounded-md border border-border bg-popover p-1 text-popover-foreground shadow-md"
           style={{ left: contextMenu.x, top: contextMenu.y }}
           onClick={(event) => event.stopPropagation()}
+          onKeyDownCapture={(event) => {
+            if (event.repeat && getMenuMnemonicEventKey(event) === "D" &&
+              !event.nativeEvent.isComposing && event.nativeEvent.keyCode !== 229 && !isEditableMenuTarget(event.target)) {
+              event.preventDefault();
+              event.stopPropagation();
+            }
+          }}
           onContextMenu={(event) => {
             event.preventDefault();
             event.stopPropagation();
@@ -1896,10 +1958,11 @@ export function FilesBookmarkLauncherSidebar() {
             event.preventDefault();
             event.stopPropagation();
             setContextMenu(null);
+            contextMenuOriginRef.current?.focus({ preventScroll: true });
           }}
         >
           {activeTab === "bookmarks" && canUseGenericBookmarks && (
-            <button
+            <MenuMnemonicButton role="button" mnemonic="N" aria-label="フォルダを作成"
               type="button"
               className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs hover:bg-accent"
               onClick={() => {
@@ -1911,16 +1974,16 @@ export function FilesBookmarkLauncherSidebar() {
               }}
             >
               <FolderPlus className="size-3" />フォルダを作成
-            </button>
+            </MenuMnemonicButton>
           )}
           {contextMenu.item && (
             <>
-              <button type="button" className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs hover:bg-accent" onClick={() => { void renameItem(contextMenu.item!); setContextMenu(null); }}><Pencil className="size-3" />名前変更</button>
-              <button type="button" className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs text-destructive hover:bg-accent" onClick={() => { void removeItem(contextMenu.item!); setContextMenu(null); }}><Trash2 className="size-3" />削除</button>
+              <MenuMnemonicButton role="button" mnemonic="R" aria-label="名前変更" className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs hover:bg-accent" onClick={() => { void renameItem(contextMenu.item!); setContextMenu(null); contextMenuOriginRef.current?.focus({ preventScroll: true }); }}><Pencil className="size-3" />名前変更</MenuMnemonicButton>
+              <MenuMnemonicButton role="button" mnemonic="D" aria-label="削除" className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs text-destructive hover:bg-accent" onClick={() => { void removeItem(contextMenu.item!); setContextMenu(null); contextMenuOriginRef.current?.focus({ preventScroll: true }); }}><Trash2 className="size-3" />削除</MenuMnemonicButton>
             </>
           )}
-          <button type="button" className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs hover:bg-accent" onClick={() => setContextMenu(null)}><MoreHorizontal className="size-3" />閉じる</button>
-        </div>
+          <MenuMnemonicButton role="button" mnemonic="C" aria-label="閉じる" className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs hover:bg-accent" onClick={() => { setContextMenu(null); contextMenuOriginRef.current?.focus({ preventScroll: true }); }}><MoreHorizontal className="size-3" />閉じる</MenuMnemonicButton>
+        </MenuMnemonicSurface>
       )}
     </aside>
   );

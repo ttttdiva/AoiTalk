@@ -1,5 +1,7 @@
 "use client";
 
+import Link from "next/link";
+
 import { useEffect, useState } from "react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -13,6 +15,15 @@ const LABELS: Record<EmbeddingRuntimeStatus["state"], string> = {
   unloaded: "未ロード", loading: "読み込み中", loaded: "待機中", busy: "処理中",
   releasing: "解放中", failed: "エラー", closed: "終了",
 };
+
+/** auto / cpu / cuda:0 などの装置名を画面の言葉にする。知らない値はそのまま出す。 */
+function deviceLabel(device: string | null | undefined): string {
+  const value = String(device ?? "").trim();
+  if (!value || value === "auto") return "自動";
+  if (value === "cpu") return "CPU";
+  if (value.startsWith("cuda")) return value.includes(":") ? `GPU ${value.split(":")[1]}` : "GPU";
+  return value;
+}
 
 export function EmbeddingRuntimePanel({ isAdmin = false }: { isAdmin?: boolean } = {}) {
   const canManage = isAdmin === true;
@@ -79,7 +90,7 @@ export function EmbeddingRuntimePanel({ isAdmin = false }: { isAdmin?: boolean }
             <HelpPopover label="意味検索・索引作成">
               <p>ON: 検索と索引作成で意味検索（埋め込み）を使います。モデルは必要になった時点で読み込みます。</p>
               <p>OFF: 新しい意味検索・索引作成の受付を止めます。進行中の推論は完了を待ちます。OFF中の索引更新は保留し、ONに戻すと再開します。OFF の間もキーワード（字句）検索と、Docs・タスク・ファイルなどの通常操作は使えます。</p>
-              <p>他の用途が GPU を使用している間は、ON にしても索引処理は待機することがあります。</p>
+              <p>他の用途が GPU を使用している間は、ON にしても索引処理は待機することがあります。 <Link className="text-primary underline" href="/operations?tab=resources&resource_kind=gpu">共有リソースで確認 →</Link></p>
               <p>下の「メモリを解放」は一度だけ解放する操作で、この設定とは別です。ON のままなら次の推論で再読み込みします。</p>
             </HelpPopover>
           </span>
@@ -133,9 +144,9 @@ export function EmbeddingRuntimePanel({ isAdmin = false }: { isAdmin?: boolean }
         {canManage && phase === "off_released" && <p role="status">OFF: モデルは解放済みです。意味検索と索引作成は停止し、キーワード（字句）検索のみ動作します。</p>}
         {canManage && status && <dl className="grid grid-cols-2 gap-2">
           <dt>実行 / 待機リクエスト</dt><dd>{status.active_requests} / {status.queued_requests}</dd>
-          <dt>配置 / 精度</dt><dd>{status.effective_device ?? status.configured_device} / {status.precision ?? "未ロード"}</dd>
-          <dt>アイドル自動解放</dt><dd>{resident ? "常駐中は無効" : status.idle_timeout_seconds === 0 ? "OFF" : `${status.idle_timeout_seconds} 秒`}</dd>
-          <dt>Worker PID</dt><dd>{status.pid ?? "なし"}</dd>
+          <dt>実行する装置 / 精度</dt><dd>{deviceLabel(status.effective_device ?? status.configured_device)} / {status.precision ?? "未ロード"}</dd>
+          <dt>使わないときの自動解放</dt><dd>{resident ? "常駐中は無効" : status.idle_timeout_seconds === 0 ? "OFF" : `${status.idle_timeout_seconds} 秒`}</dd>
+          <dt>処理プロセスの ID</dt><dd>{status.pid ?? "起動していません"}</dd>
         </dl>}
         {canManage && status?.metrics_source === "last_worker_response" && typeof status.metrics.rss_bytes === "number" && (
           <p className="text-muted-foreground">メモリ: {(status.metrics.rss_bytes / 1024 / 1024).toFixed(1)} MiB（直近の推論応答時点）</p>

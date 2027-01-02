@@ -1,13 +1,19 @@
 """LLM モード/エンジン切替・モデルカタログ・Ollama モデル管理ルート (server.py から移設)"""
 
+from ...llm.route_billing import main_billing_matches
+from ...llm import provider_extensions
+# edition:personal begin free-team
+from .free_cloud_routes import free_cloud_setting_changes, register_free_cloud_routes, verify_and_activate
+# edition:personal end free-team
+
 import asyncio
 import copy
+from dataclasses import dataclass, field, replace
 import hashlib
 import json
 import logging
 import os
 from pathlib import Path
-import re
 import socket
 import threading
 import time
@@ -17,10 +23,13 @@ from functools import wraps
 from typing import TYPE_CHECKING, Any, Callable, Dict, Optional
 from urllib.parse import urlsplit
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request
-from fastapi.responses import JSONResponse
+from src.api.operations import Depends, Application, Query
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import JSONResponse
 from sqlalchemy import select
 
+from ...llm.text_records import bounded_lines, log_dropped, read_records, split_columns
 from ...services.llm_model_catalog import (
     _strata_static_catalog_settings,
     build_engine_options as build_llm_engine_options,
@@ -40,7 +49,6 @@ from ...services.llm_model_catalog import (
 from ...services.model_roles_service import resolve_execution_main_route
 from ...services.conversation_session_selection import (
     merge_session_llm_settings,
-    new_chat_llm_defaults_envelope,
     read_session_llm_settings,
     session_main_route_override_for_binding,
     session_llm_settings_envelope,
@@ -54,6 +62,10 @@ from ...services.local_llm_paths import (
     canonicalize_llama_cpp_model_root_override,
     resolve_llama_cpp_model_root,
 )
+from ...services.torchcast_decision_runtime import torchcast_runtime
+# edition:personal begin integrations
+from .shared_torchcast_routes import SharedTorchcastAccess, register_shared_torchcast_routes
+# edition:personal end integrations
 from ...features import Features
 from ...llm.openrouter_provider_routing import (
     MODEL_PROVIDER_OPTIONS_CONFIG_KEY,
@@ -165,9 +177,11 @@ def _llama_cpp_model_root_payload(config: Any, *, success: bool | None = None) -
         else {}
     )
     raw = raw if isinstance(raw, dict) else {}
-    override = canonicalize_llama_cpp_model_root_override(
-        raw.get("model_root"),
-        create=False,
+    stored_override = raw.get("model_root")
+    override = (
+        canonicalize_llama_cpp_model_root_override(stored_override, create=False)
+        if str(stored_override or "").strip()
+        else None
     )
     payload: dict[str, Any] = {
         "model_root": str(resolved.path),
@@ -284,6 +298,24 @@ def _delete_config_value(config: Any, key: str) -> None:
             return
 
 
+def _clear_route_health_for_api_keys(config: Any, changes: dict[str, Any]) -> None:
+    """An API key update clears that provider's route-health penalty (design §5)."""
+    providers = []
+    for key in changes:
+        if key.endswith("_api_key"):
+            providers.append(key[: -len("_api_key")])
+        elif key.endswith(".api_key"):
+            providers.append(key[: -len(".api_key")])
+    if not providers:
+        return
+    try:
+        from ...jobs.routing import clear_route_health
+        reset_map = clear_route_health(config, providers)
+        _persist_config_changes(config, {"agent_jobs.route_health_reset_at": reset_map})
+    except Exception:
+        logger.debug("Route health reset after API key update failed", exc_info=True)
+
+
 def _persist_config_changes(
     config: Any,
     changes: dict[str, Any],
@@ -299,15 +331,33 @@ def _persist_config_changes(
     if not changes:
         return
 
+    key_changed = False
+    # edition:personal begin free-team
+    key_changed = "hiapi_api_key" in changes and changes["hiapi_api_key"] != config.get("hiapi_api_key", "")
+    # edition:personal end free-team
+
     live_mapping = getattr(config, "config", None)
     if isinstance(live_mapping, dict):
         from ...app_config_store import update_app_config_keys_sync
 
         if not update_app_config_keys_sync(changes):
             raise RuntimeError("Failed to persist LLM configuration")
+        # edition:personal begin free-team
+        if key_changed:
+            _set_dotted_mapping_value(live_mapping, "hiapi.campaign.enabled", False)
+        # edition:personal end free-team
         for key, value in changes.items():
             _set_dotted_mapping_value(live_mapping, key, copy.deepcopy(value))
+        _clear_route_health_for_api_keys(config, changes)
         return
+
+    if key_changed:
+        changes = {
+            **changes,
+            # edition:personal begin free-team
+            "hiapi.campaign.enabled": False,
+            # edition:personal end free-team
+        }
 
     if isinstance(config, dict):
         # Lightweight route/test configurations do not expose Config.set or a
@@ -315,6 +365,7 @@ def _persist_config_changes(
         # production Config instances take the DB-backed branch above.
         for key, value in changes.items():
             _set_dotted_mapping_value(config, key, copy.deepcopy(value))
+        _clear_route_health_for_api_keys(config, changes)
         return
 
     previous_values = {
@@ -340,6 +391,7 @@ def _persist_config_changes(
             else:
                 config.set(key, old_value)
         raise
+    _clear_route_health_for_api_keys(config, changes)
 
 
 def _restore_llm_client(server: Any, old_client: Any) -> None:
@@ -532,65 +584,28 @@ def _apply_strata_runtime_change(
         raise
 
 
-def _extract_json_object(text: str) -> dict[str, Any]:
-    value = str(text or "").strip()
-    if not value:
-        raise ValueError("empty LLM response")
-    try:
-        parsed = json.loads(value)
-    except json.JSONDecodeError:
-        match = re.search(r"\{[\s\S]*\}", value)
-        if not match:
-            raise
-        parsed = json.loads(match.group(0))
-    if not isinstance(parsed, dict):
-        raise ValueError("LLM response is not a JSON object")
-    return parsed
-
-
-def _normalize_docs_ai_result(command: str, parsed: dict[str, Any]) -> dict[str, Any]:
-    mode = str(parsed.get("mode") or "").strip()
-    if command == "rewrite":
-        replacement = str(parsed.get("replacement") or parsed.get("title") or "").strip()
-        return {
-            "mode": "replace_title",
-            "replacement": replacement[:500],
-            "summary": str(parsed.get("summary") or "AI rewrite proposal").strip()[:500],
-        }
+def _docs_ai_result(command: str, raw: str) -> dict[str, Any]:
+    label = {"rewrite": "題名", "fill_fields": "項目", "extract_tasks": "タスク"}.get(command, "行")
+    rows = read_records(raw, (label, "概要"), job="docs_command")
+    summary = next((value[:500] for key, value in rows if key == "概要"), "")
+    items = [value for key, value in rows if key == label]
+    if command == "rewrite" and items:
+        return {"mode": "replace_title", "replacement": items[0][:500], "summary": summary or "AI rewrite proposal"}
     if command == "fill_fields":
-        fields = parsed.get("fields")
-        normalized_fields = []
-        if isinstance(fields, list):
-            for item in fields[:20]:
-                if not isinstance(item, dict):
-                    continue
-                name = str(item.get("name") or item.get("field") or "").strip()
-                value = str(item.get("value") or "").strip()
-                if name:
-                    normalized_fields.append({"name": name[:120], "value": value[:1000]})
-        return {
-            "mode": "field_suggestions",
-            "fields": normalized_fields,
-            "summary": str(parsed.get("summary") or "AI field suggestions").strip()[:500],
-        }
-    lines = parsed.get("lines")
-    if not isinstance(lines, list):
-        lines = parsed.get("children")
-    normalized_lines = [
-        str(item).strip()[:500]
-        for item in (lines if isinstance(lines, list) else [])
-        if str(item).strip()
-    ][:12]
-    if command == "extract_tasks":
-        normalized_lines = [
-            line if "#Task" in line or "#タスク" in line else f"{line} #Task"
-            for line in normalized_lines
-        ]
-    return {
-        "mode": mode if mode == "insert_children" else "insert_children",
-        "lines": normalized_lines,
-        "summary": str(parsed.get("summary") or "AI child node proposal").strip()[:500],
-    }
+        fields = []
+        for item in items:
+            name, value = split_columns(item, 2)
+            if name and value:
+                fields.append({"name": name[:120], "value": value[:1000]})
+        log_dropped("docs_command", len(items) - len(fields))
+        if fields:
+            return {"mode": "field_suggestions", "fields": fields[:20], "summary": summary or "AI field suggestions"}
+    elif items:
+        lines = [item[:500] for item in items[:12]]
+        if command == "extract_tasks":
+            lines = [line if "#Task" in line or "#タスク" in line else f"{line} #Task" for line in lines]
+        return {"mode": "insert_children", "lines": lines, "summary": summary or "AI child node proposal"}
+    raise ValueError("No usable Docs suggestion")
 
 
 async def _run_docs_ai_completion(llm_client: Any, prompt: str) -> str:
@@ -687,11 +702,11 @@ async def _build_docs_ai_context(node_id: str | None, user_id: str | None = None
             for tag in tags
             if str(tag.ai_instructions or "").strip()
         )
-        return "\n".join(
+        return bounded_lines(
             [
                 "Docs context:",
                 f"Current node: {node.title or ''}",
-                f"Body: {(node.body_text or '')[:1000]}",
+                f"Body: {node.body_text or ''}",
                 f"Parent: {parent.title if parent else '(root)'}",
                 "Sibling outline:",
                 *[f"- {item.title or ''}" for item in siblings],
@@ -700,7 +715,7 @@ async def _build_docs_ai_context(node_id: str | None, user_id: str | None = None
                 *field_lines,
                 "AI instructions:",
                 instructions or "(none)",
-            ]
+            ], 8000
         )
     finally:
         await session.close()
@@ -995,14 +1010,18 @@ def _normalize_llama_cpp_request_settings(body: dict[str, Any]) -> dict[str, Any
         "runtime",
         "server_profile",
         "base_url",
+        # edition:personal begin personal-ai
         "muse_model_filename",
+        # edition:personal end personal-ai
         "model_filename",
         "official_filename",
         "filename",
         "served_alias",
         "quantization",
         "jinja_required",
+        # edition:personal begin personal-ai
         "muse_minimum_llama_cpp_build",
+        # edition:personal end personal-ai
         "minimum_llama_cpp_build",
         "profile_id",
         "served_alias",
@@ -1226,6 +1245,362 @@ def _freetoken_runtime_settings_changed(
     )
 
 
+_PROVIDER_MODEL_CONFIG_KEYS = {
+    "sglang": "sglang.model",
+    "ollama": "ollama.model",
+    "openai_compatible_local": "openai_compatible_local.model",
+    "openrouter": "openrouter.model",
+    "codex-cli": "codex_cli.model",
+    "claude-cli": "claude_cli.model",
+    "antigravity-cli": "antigravity_cli.model",
+    "grok-cli": "grok_cli.model",
+    "gemini": "gemini.model",
+    "openai": "openai.model",
+    "kimi": "kimi.model",
+    "deepseek": "deepseek.model",
+    "deepinfra": "deepinfra.model",
+    # edition:personal begin free-team
+    "hiapi": "hiapi.model",
+    # edition:personal end free-team
+    "opencode-go": "opencode-go.model",
+    "mistral": "mistral.model",
+    # edition:personal begin free-team
+    **{pid: spec.model_config for pid, spec in provider_extensions.PROVIDERS.items()},
+    # edition:personal end free-team
+}
+
+# Providers whose connection settings are saved by ``/api/llm/provider-settings``.
+_PROVIDER_SETTINGS_PROVIDERS = frozenset(_PROVIDER_MODEL_CONFIG_KEYS)
+
+
+@dataclass(frozen=True)
+class _LocalSelectionRequest:
+    """Validated local-runtime inputs of an engine / provider-settings body."""
+
+    selected_managed_runtime: str | None = None
+    freetoken_selected: bool = False
+    strata_selected: bool = False
+    freetoken_settings: dict[str, Any] = field(default_factory=dict)
+    strata_response_mode: str | None = None
+    llama_model_profile: dict[str, Any] | None = None
+    llama_profile_selected: bool = False
+    llama_cpp_settings: dict[str, Any] = field(default_factory=dict)
+
+
+def _parse_local_selection_request(
+    config: Any,
+    provider: str,
+    model: str,
+    body: dict[str, Any],
+    base_url: Any,
+    *,
+    validate_strata_launch: bool,
+) -> _LocalSelectionRequest:
+    """Validate the runtime-specific inputs of one provider/model request.
+
+    Shared by the engine switch and the connection-settings save so both
+    reject the same malformed Strata / FreeToken / llama.cpp input.
+    """
+
+    selected_managed_runtime = (
+        managed_local_runtime_for_model(config, model)
+        if provider == "openai_compatible_local"
+        else None
+    )
+    freetoken_selected = selected_managed_runtime == "freetoken"
+    strata_selected = selected_managed_runtime == "strata"
+    freetoken_settings: dict[str, Any] = {}
+    strata_response_mode: str | None = None
+    llama_model_profile: dict[str, Any] | None = None
+    llama_profile_selected = False
+    llama_cpp_settings: dict[str, Any] = {}
+
+    if selected_managed_runtime == "basalt":
+        # The pinned profile has no user-selectable launch settings.
+        return _LocalSelectionRequest(selected_managed_runtime="basalt")
+    if strata_selected:
+        if body.get("llama_cpp") not in (None, {}) or body.get("runtime_settings") not in (None, {}):
+            raise HTTPException(status_code=400, detail="Strataではllama.cpp設定を使用できません")
+        if validate_strata_launch:
+            from src.service_manager import validate_openai_compatible_local_launch_selection
+
+            try:
+                validate_openai_compatible_local_launch_selection(config, provider=provider, model=model)
+            except (OSError, ValueError) as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+    elif freetoken_selected:
+        forbidden_llama_input = bool(
+            body.get("llama_cpp") not in (None, {})
+            or body.get("runtime_settings") not in (None, {})
+            or isinstance(body.get("runtime"), dict)
+            or any(key in body for key in _LLAMA_CPP_SETTING_KEYS)
+        )
+        if forbidden_llama_input:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "FreeTokenではllama_cpp runtime設定を指定できません。"
+                    "freetokenオブジェクトを使用してください"
+                ),
+            )
+        if isinstance(base_url, str) and base_url.strip():
+            raise HTTPException(
+                status_code=400,
+                detail="FreeTokenの接続先はfreetoken.host/portで指定してください",
+            )
+        if body.get("reasoning_effort") not in (None, ""):
+            raise HTTPException(
+                status_code=400,
+                detail="FreeTokenではllama.cpp reasoning_effortを指定できません",
+            )
+        freetoken_settings = _normalize_freetoken_request_settings(body)
+    else:
+        llama_model_profile = (
+            llama_cpp_model_profile(model)
+            if provider == "openai_compatible_local"
+            else None
+        )
+        llama_profile_selected = llama_model_profile is not None
+        llama_cpp_settings = (
+            _normalize_llama_cpp_request_settings(body)
+            if provider == "openai_compatible_local"
+            else {}
+        )
+        # ``local-model`` is the explicit external OpenAI-compatible
+        # sentinel.  Ignore nested llama.cpp controls for it so a stale
+        # path/alias cannot replace the operator-provided base URL.
+        if (
+            provider == "openai_compatible_local"
+            and model.casefold() == "local-model"
+        ):
+            llama_cpp_settings = {}
+
+    requested_reasoning_effort = body.get("reasoning_effort")
+    if strata_selected and requested_reasoning_effort not in (None, ""):
+        if not isinstance(requested_reasoning_effort, str):
+            raise HTTPException(
+                status_code=400,
+                detail="Strataのresponse modeはfast / thinkingから選択してください",
+            )
+        from ...llm.provider_mode_adapters import FAST_THINKING_MODE_OPTIONS
+
+        strata_response_mode = requested_reasoning_effort.strip().lower()
+        if strata_response_mode not in FAST_THINKING_MODE_OPTIONS:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Strataのresponse modeは "
+                    f"{', '.join(FAST_THINKING_MODE_OPTIONS)} から選択してください"
+                ),
+            )
+    if (
+        provider == "openai_compatible_local"
+        and not freetoken_selected
+        and not strata_selected
+        and isinstance(requested_reasoning_effort, str)
+    ):
+        effort_metadata = llama_cpp_reasoning_effort_metadata(model)
+        normalized_effort = requested_reasoning_effort.strip().lower()
+        if effort_metadata and normalized_effort not in effort_metadata["options"]:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "選択モデルの推論effortは "
+                    f"{', '.join(effort_metadata['options'])} から選択してください"
+                ),
+            )
+    return _LocalSelectionRequest(
+        selected_managed_runtime=selected_managed_runtime,
+        freetoken_selected=freetoken_selected,
+        strata_selected=strata_selected,
+        freetoken_settings=freetoken_settings,
+        strata_response_mode=strata_response_mode,
+        llama_model_profile=llama_model_profile,
+        llama_profile_selected=llama_profile_selected,
+        llama_cpp_settings=llama_cpp_settings,
+    )
+
+
+def _provider_connection_changes(
+    body: dict[str, Any],
+    *,
+    provider: str,
+    model: str,
+    base_url: Any,
+    local: _LocalSelectionRequest,
+    next_managed_runtime: bool,
+    write_model: bool = True,
+    persist_llama_effort: bool = True,
+) -> dict[str, Any]:
+    """Return the config keys that carry one provider's connection settings.
+
+    The main route keys (``llm_provider`` / ``llm_model`` / selection kind /
+    routing profile) are never produced here: the engine switch adds them
+    itself, while the connection-settings save never touches them.
+    ``write_model=False`` leaves ``<provider>.model`` alone, and
+    ``persist_llama_effort=False`` validates a llama.cpp effort without
+    writing it to the active (top-level) runtime.
+    """
+
+    changes: dict[str, Any] = {}
+    model_key = _PROVIDER_MODEL_CONFIG_KEYS.get(provider)
+    if write_model and model_key and model:
+        changes[model_key] = model
+    if local.selected_managed_runtime == "basalt":
+        # A pinned loopback route must not replace a manual endpoint or
+        # rebind its credential. The model resolver supplies the address.
+        return changes
+    if provider == "openai_compatible_local":
+        if local.freetoken_selected:
+            for setting_key, setting_value in local.freetoken_settings.items():
+                changes[
+                    f"openai_compatible_local.freetoken.{setting_key}"
+                ] = setting_value
+        else:
+            # An ``auto_start=false`` selection is an operator-owned manual
+            # runtime, but its explicit settings still round-trip.
+            for setting_key, setting_value in local.llama_cpp_settings.items():
+                changes[
+                    f"openai_compatible_local.llama_cpp.{setting_key}"
+                ] = setting_value
+
+    if (
+        provider == "openai_compatible_local"
+        and not local.freetoken_selected
+        and not local.strata_selected
+        and (
+            bool(local.llama_cpp_settings)
+            or (next_managed_runtime and local.llama_profile_selected)
+        )
+        and isinstance(base_url, str)
+        and base_url.strip()
+    ):
+        # The nested runtime's host/port is authoritative.  This also
+        # makes the client and readiness probe share one endpoint.
+        changes["openai_compatible_local.base_url"] = base_url
+    elif isinstance(base_url, str) and base_url.strip():
+        if provider in {
+            "ollama",
+            "openrouter",
+            "kimi",
+            "deepseek",
+            "deepinfra",
+            # edition:personal begin free-team
+            "hiapi",
+            # edition:personal end free-team
+            "openai_compatible_local",
+        }:
+            changes[f"{provider}.base_url"] = base_url.strip()
+        elif provider == "sglang":
+            changes["sglang_base_url"] = base_url.strip()
+    elif (
+        provider == "openai_compatible_local"
+        and next_managed_runtime
+        and not local.freetoken_selected
+        and not local.strata_selected
+    ):
+        from src.llm.openai_compatible_local_profiles import (
+            local_server_profile_for_model,
+        )
+
+        profile = local_server_profile_for_model(model)
+        if profile:
+            changes["openai_compatible_local.base_url"] = profile["base_url"]
+
+    api_key = body.get("api_key")
+    if isinstance(api_key, str) and api_key.strip():
+        api_key_config_keys = {
+            "openrouter": "openrouter_api_key",
+            "kimi": "kimi_api_key",
+            "deepseek": "deepseek_api_key",
+            "deepinfra": "deepinfra_api_key",
+            # edition:personal begin free-team
+            "hiapi": "hiapi_api_key",
+            # edition:personal end free-team
+            "opencode-go": "opencode_go_api_key",
+            "mistral": "mistral_api_key",
+            # edition:personal begin free-team
+            **{pid: spec.key_config for pid, spec in provider_extensions.PROVIDERS.items() if spec.key_required},
+            # edition:personal end free-team
+            "ollama": "ollama.api_key",
+            "openai_compatible_local": "openai_compatible_local.api_key",
+            "sglang": "sglang_api_key",
+        }
+        api_key_config_key = api_key_config_keys.get(provider)
+        if api_key_config_key:
+            changes[api_key_config_key] = api_key.strip()
+
+    # edition:personal begin free-team
+    if provider in provider_extensions.PROVIDERS:
+        changes.update(free_cloud_setting_changes(provider, body))
+    # edition:personal end free-team
+
+    if "enable_tools" in body and provider in {
+        "ollama",
+        "openai_compatible_local",
+        "openrouter",
+    }:
+        changes[f"{provider}.enable_tools"] = bool(body["enable_tools"])
+        if provider == "openrouter":
+            # Explicit user choice: value and provenance travel in the
+            # same atomic patch (and the live mirror) so the default
+            # migration never overrides an intentional ``false``.
+            changes["openrouter.enable_tools_source"] = "user"
+
+    if "enable_response_format" in body and provider == "openai_compatible_local":
+        changes["openai_compatible_local.enable_response_format"] = bool(
+            body["enable_response_format"]
+        )
+
+    if "enable_extra_body" in body and provider == "openai_compatible_local":
+        changes["openai_compatible_local.enable_extra_body"] = bool(
+            body["enable_extra_body"]
+        )
+
+    reasoning_effort = body.get("reasoning_effort")
+    if isinstance(reasoning_effort, str):
+        effort = reasoning_effort.strip()
+        if effort and provider == "codex-cli":
+            changes["codex_cli.reasoning_effort"] = effort
+        elif effort and provider == "claude-cli":
+            changes["claude_cli.reasoning_effort"] = effort
+        elif effort and provider == "kimi" and effort == "max":
+            changes["kimi.reasoning_effort"] = "max"
+        elif effort and provider == "deepseek":
+            if effort not in {"none", "high", "max"}:
+                raise HTTPException(
+                    status_code=400,
+                    detail="DeepSeekの推論モードは none / high / max から選択してください",
+                )
+            changes["deepseek.reasoning_effort"] = effort
+        elif effort and provider == "deepinfra":
+            if effort not in {"none", "low", "medium", "high"}:
+                raise HTTPException(
+                    status_code=400,
+                    detail="DeepInfraの推論モードは none / low / medium / high から選択してください",
+                )
+            changes["deepinfra.reasoning_effort"] = effort
+        elif (
+            effort
+            and provider == "openai_compatible_local"
+            and not local.freetoken_selected
+            and not local.strata_selected
+        ):
+            metadata = llama_cpp_reasoning_effort_metadata(model)
+            if metadata is not None:
+                if effort not in metadata["options"]:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=(
+                            "選択モデルの推論effortは "
+                            f"{', '.join(metadata['options'])} から選択してください"
+                        ),
+                    )
+                if persist_llama_effort:
+                    changes["openai_compatible_local.llama_cpp.reasoning_effort"] = effort
+    return changes
+
+
 def _local_runtime_public_reason(state: dict[str, Any]) -> str | None:
     """Return a path/secret-free explanation for one manager state."""
 
@@ -1280,6 +1655,59 @@ def _probe_llama_cpp_endpoint(endpoint: str) -> str:
         return "closed"
     except (PermissionError, TimeoutError, OSError, ValueError):
         return "unknown"
+
+
+def _local_runtime_acquisition_projection(value: Any) -> dict[str, Any] | None:
+    """Public form of the broker's unfinished acquisition for this model.
+
+    Only a known phase and plain second counts leave the server; ``message``
+    is the one sentence the UI shows ("ローカルモデルを準備中（ソース検証 42秒）")."""
+
+    if not isinstance(value, dict):
+        return None
+    from src.shared_local_runtime.progress import (
+        acquisition_message,
+        effective_phase,
+        effective_phase_elapsed,
+        phase_label,
+        whole_seconds,
+    )
+
+    phase = value.get("phase")
+    if phase_label(phase) is None:
+        return None
+    blocked_by = value.get("blocked_by")
+    # Queued behind the same model's own cold start: that start's phase is what the user waits for.
+    shown_phase = effective_phase(phase, blocked_by)
+    queue_elapsed = whole_seconds(value.get("phase_elapsed_s"))
+    phase_elapsed = whole_seconds(
+        effective_phase_elapsed(phase, value.get("phase_elapsed_s"), blocked_by)
+    )
+    projection: dict[str, Any] = {
+        "phase": shown_phase,
+        "label": phase_label(shown_phase),
+        "queued": shown_phase == "queued",
+        "message": acquisition_message(phase, queue_elapsed, blocked_by),
+    }
+    elapsed = whole_seconds(value.get("elapsed_s"))
+    if elapsed is not None:
+        projection["elapsed_s"] = elapsed
+    if phase_elapsed is not None:
+        projection["phase_elapsed_s"] = phase_elapsed
+    return projection
+
+
+def _pending_local_runtime_acquisition(model_id: str) -> dict[str, Any] | None:
+    """Ask the shared-runtime broker what it is doing for ``model_id`` (best effort)."""
+
+    try:
+        from src.service_manager._shared_local_runtime import (
+            pending_acquisition_for_profile,
+        )
+
+        return pending_acquisition_for_profile(model_id)
+    except Exception:
+        return None
 
 
 def _local_runtime_api_payload(
@@ -1445,7 +1873,9 @@ def _local_runtime_api_payload(
 
         settings = _strata_static_catalog_settings(config, model)
         strata_public = {key: settings[key] for key in ("context_size", "vision", "host", "port", "auto_start")}
-        strata_public.update({"operator_only": settings["operator_only"], "setup_notice": SETUP_NOTICE, "source_revision": profile["source_revision"], "source_url": profile["source_url"]})
+        strata_public.update({"operator_only": settings["operator_only"], "setup_notice": profile.get("setup_notice", SETUP_NOTICE), "source_revision": profile["source_revision"], "source_url": profile["source_url"]})
+        if profile.get("offline_prepare"):
+            strata_public.update(offline_prepare=True, mtp_enabled=settings["mtp_enabled"])
 
     server_public: dict[str, Any] = {
         "status": str(
@@ -1503,6 +1933,14 @@ def _local_runtime_api_payload(
             and server_ready is False
             and endpoint_offline
         )
+
+    acquisition = _local_runtime_acquisition_projection(server_state.get("acquisition"))
+    if acquisition is not None:
+        # The broker is preparing this model right now (verifying, starting,
+        # loading, or queued behind another model operation). That is not the
+        # idle "loads when you send" state, whatever the process list says.
+        server_public["acquisition"] = acquisition
+        server_public["auto_start_on_send"] = False
 
     return {
         "task_id": task_id,
@@ -1595,13 +2033,15 @@ def _local_runtime_api_payload(
             "installer_required": status == "installer_required",
             "start": _explicit_action("start"),
             "stop": _explicit_action("stop"),
-            "delete_model": _explicit_action("delete_model"),
+            "delete_model": bool(model_installed and done and runtime in {
+                "llama_cpp", "freetoken", "strata",
+            }),
         },
         "reason": reason,
     }
 
 
-def register_llm_routes(app: FastAPI, server: "WebChatServer") -> None:
+def register_llm_routes(app: Application, server: "WebChatServer") -> None:
     """LLM mode / models / engine / Ollama 管理ルートを登録する"""
     require_auth = cookie_auth_dependency(server._enforce_cookie_auth)
 
@@ -1629,10 +2069,13 @@ def register_llm_routes(app: FastAPI, server: "WebChatServer") -> None:
     # from request cancellation; otherwise each browser timeout would leave a
     # new filesystem-heavy catalog build behind it.
     normal_catalog_tasks: dict[str, asyncio.Task[Any]] = {}
+    normal_catalog_snapshots: dict[str, tuple[float, Any]] = {}
+    normal_catalog_primers: dict[str, asyncio.Task[Any]] = {}
     # Cloud registry refreshes are independent from local runtime discovery.
     # Coalesce explicit DeepInfra refreshes as well as the TTL-triggered
     # normal read, so several settings tabs cannot fan out identical GETs.
     deepinfra_catalog_tasks: dict[str, asyncio.Task[Any]] = {}
+    deepinfra_background_tasks: dict[str, asyncio.Task[Any]] = {}
     deepinfra_refresh_retry_until: dict[str, float] = {}
     deepinfra_refresh_errors: dict[str, str] = {}
     model_catalog_cache_write_lock = asyncio.Lock()
@@ -1656,7 +2099,12 @@ def register_llm_routes(app: FastAPI, server: "WebChatServer") -> None:
                 return current
             return None
 
+        from ...jobs.model_ledger import SETTING_KEY
+        from ...jobs.team_composition import paused_harnesses, setting
+
         snapshot = {
+            "paused": sorted(paused_harnesses(config)),
+            "disabled_models": setting(config, SETTING_KEY),
             "provider": str(provider or "").strip().lower(),
             "llm_provider": value("llm_provider"),
             "llm_model": value("llm_model"),
@@ -1685,6 +2133,9 @@ def register_llm_routes(app: FastAPI, server: "WebChatServer") -> None:
             "strata": {
                 key: value(f"openai_compatible_local.strata.{key}")
                 for key in (
+                    "qwen4",
+                    "qwen4_unbound",
+                    "qwen4_ud",
                     "source_root",
                     "data_dir",
                     "gguf_dir",
@@ -1792,6 +2243,64 @@ def register_llm_routes(app: FastAPI, server: "WebChatServer") -> None:
             if worker.done() and normal_catalog_tasks.get(key) is worker:
                 normal_catalog_tasks.pop(key, None)
 
+    async def _read_normal_catalog(config: Any, provider: Optional[str], cached: Any) -> Any:
+        """Return static/saved models immediately while local inventory warms."""
+        key = _normal_catalog_snapshot_key(config, provider)
+        snapshot = normal_catalog_snapshots.get(key)
+        if snapshot and time.monotonic() - snapshot[0] < 60:
+            result = copy.deepcopy(snapshot[1])
+            if isinstance(result, dict):
+                # An explicit start/stop can outlive the request that primed
+                # this snapshot. Never report a cached state as live.
+                from ...services.llm_engine_switch_service import local_selection_error, local_selection_state
+
+                for group in result.get("providers", []):
+                    if group.get("id") != "openai_compatible_local":
+                        continue
+                    for option in group.get("models", []):
+                        if option.get("server") != "basalt":
+                            continue
+                        state = await asyncio.to_thread(
+                            local_selection_state, config, option["id"], start=False,
+                        )
+                        if state != option.get("runtime_state") or (
+                            state == "failed" and option.get("runtime_error") != local_selection_error(option["id"])
+                        ):
+                            normal_catalog_snapshots.pop(key, None)
+                            return await _read_normal_catalog(config, provider, cached)
+                result["local_inventory_pending"] = False
+            return result
+
+        async def prime() -> Any:
+            try:
+                result = await _run_coalesced_normal_catalog(
+                    _build_model_catalog, key + ":inventory", config, False, provider,
+                    cached, False, True)
+                if len(normal_catalog_snapshots) >= 16:
+                    normal_catalog_snapshots.pop(next(iter(normal_catalog_snapshots)))
+                normal_catalog_snapshots[key] = (time.monotonic(), result)
+                return result
+            except Exception:
+                logger.warning("Background model inventory refresh failed")
+                return None
+
+        # The static catalogue retains the current model, configured role
+        # models and saved provider snapshots; only filesystem inventory is
+        # pending. Build this before scheduling the heavy worker so cold
+        # requests do not contend against their own inventory scan.
+        result = await _run_coalesced_normal_catalog(
+            _build_model_catalog, key + ":static", config, False, provider,
+            cached, False, False)
+        pending = normal_catalog_primers.get(key)
+        if pending is None or pending.done():
+            pending = asyncio.create_task(prime())
+            normal_catalog_primers[key] = pending
+            pending.add_done_callback(lambda task: normal_catalog_primers.pop(key, None)
+                                      if normal_catalog_primers.get(key) is task else None)
+        if isinstance(result, dict):
+            result = {**result, "local_inventory_pending": True}
+        return result
+
     async def _run_coalesced_deepinfra_catalog(
         operation: Callable[..., Any],
         snapshot_key: str,
@@ -1881,6 +2390,15 @@ def register_llm_routes(app: FastAPI, server: "WebChatServer") -> None:
                 status_code=403,
                 detail="Administrator privileges required",
             )
+
+    shared_decision_lock = asyncio.Lock()
+    # edition:personal begin integrations
+    shared_torchcast = SharedTorchcastAccess(server.config, shared_decision_lock, torchcast_runtime)
+    server._shared_torchcast_access = shared_torchcast
+    register_shared_torchcast_routes(app, shared_torchcast)
+    # edition:personal end integrations
+    from .decision_gateway_routes import install_decision_gateway
+    server._decision_gateway = install_decision_gateway(app, server.config)
 
     async def _require_session_settings_access(
         request: Request,
@@ -2206,6 +2724,16 @@ def register_llm_routes(app: FastAPI, server: "WebChatServer") -> None:
                 model=model_id,
                 owned_process=owned_process,
             )
+        if state.get("runtime"):
+            acquisition = await asyncio.to_thread(
+                _pending_local_runtime_acquisition,
+                model_id,
+            )
+            if acquisition is not None:
+                state["server"] = {
+                    **(state["server"] if isinstance(state.get("server"), dict) else {}),
+                    "acquisition": acquisition,
+                }
         return JSONResponse(_local_runtime_api_payload(state, server.config))
 
     @app.post("/api/llm/local-runtime/prepare")
@@ -2246,7 +2774,7 @@ def register_llm_routes(app: FastAPI, server: "WebChatServer") -> None:
         is_strata = managed_local_runtime_for_model(server.config, model_id) == "strata"
         setup_kwargs: dict[str, Any] = {}
         if is_strata:
-            from src.services.strata_runtime import normalize_strata_settings, strata_external, strata_settings
+            from src.services.strata_runtime import normalize_strata_settings, strata_config_key, strata_external, strata_settings
 
             if strata_external(server.config):
                 raise HTTPException(status_code=409, detail="EnterpriseのStrataはoperator管理です。AoiTalkからsetupしません")
@@ -2269,11 +2797,14 @@ def register_llm_routes(app: FastAPI, server: "WebChatServer") -> None:
             if action not in {"setup", "configure"}:
                 raise HTTPException(status_code=400, detail="Strata actionが不正です")
             configure_only = body.get("configure_only") is True or action == "configure"
+            profile = strata_model_profile(model_id)
             if not configure_only and body.get("setup_confirmed") is not True:
-                raise HTTPException(status_code=400, detail="公式setup実行・大容量downloadの確認が必要です")
+                detail = "ローカル生成の確認が必要です" if profile.get("offline_prepare") else "公式setup実行・大容量downloadの確認が必要です"
+                raise HTTPException(status_code=400, detail=detail)
             try:
                 settings = normalize_strata_settings(body.get("strata", {}))
-                profile = strata_model_profile(model_id)
+                if "mtp_enabled" in settings and not profile.get("offline_prepare"):
+                    raise ValueError("この Strata profile では MTP を変更できません")
                 deepseek_profile = bool(
                     profile
                     and str(profile.get("setup_family") or "").casefold()
@@ -2281,7 +2812,8 @@ def register_llm_routes(app: FastAPI, server: "WebChatServer") -> None:
                 )
                 if deepseek_profile:
                     settings = _normalize_deepseek_strata_settings(settings, profile)
-                changes = {f"openai_compatible_local.strata.{key}": value for key, value in settings.items()}
+                config_key = strata_config_key(model_id)
+                changes = {f"{config_key}.{key}": value for key, value in settings.items()}
                 endpoint = None if deepseek_profile else body.get("base_url")
                 if endpoint is not None:
                     from urllib.parse import urlsplit
@@ -2307,7 +2839,7 @@ def register_llm_routes(app: FastAPI, server: "WebChatServer") -> None:
                         and effective.get(performance_key) is not None
                     ):
                         changes[
-                            f"openai_compatible_local.strata.{performance_key}"
+                            f"{config_key}.{performance_key}"
                         ] = effective[performance_key]
                 if not configure_only and not effective["auto_start"]:
                     raise ValueError("外部Strataのsetupはoperatorが行ってください")
@@ -2318,12 +2850,28 @@ def register_llm_routes(app: FastAPI, server: "WebChatServer") -> None:
                 if (
                     not configure_only
                     and not deepseek_profile
+                    and profile.get("setup_family") != "qwen4-35b-a3b"
                     and not settings.get("data_dir")
                     and not server.config.get(
                         "openai_compatible_local.strata.data_dir", ""
                     )
                 ):
-                    raise ValueError("大容量データの保存先（repository外）を明示してください")
+                    # Settings-tab install uses the managed default
+                    # (model root / strata). Only refuse when that default
+                    # would land inside the repository.
+                    from pathlib import Path as _Path
+
+                    from src.services.local_llm_paths import repository_root
+
+                    data_dir = _Path(str(effective.get("data_dir") or ""))
+                    try:
+                        data_dir.resolve(strict=False).relative_to(
+                            repository_root().resolve(strict=False)
+                        )
+                    except (OSError, RuntimeError, ValueError):
+                        pass
+                    else:
+                        raise ValueError("大容量データの保存先（repository外）を明示してください")
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
             if configure_only:
@@ -2373,6 +2921,104 @@ def register_llm_routes(app: FastAPI, server: "WebChatServer") -> None:
             ) from None
         return JSONResponse(_local_runtime_api_payload(state, server.config))
 
+    @app.post("/api/llm/local-runtime/stop")
+    @_guard_llm_runtime_change
+    async def stop_local_runtime(
+        request: Request,
+        _: None = Depends(_require_global_config_admin),
+    ):
+        """Stop all running AoiTalk-managed local model servers (header panel)."""
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(
+                status_code=400, detail="JSON objectを指定してください"
+            ) from exc
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="JSON objectを指定してください")
+        if body.get("confirm") is not True:
+            raise HTTPException(status_code=400, detail="停止の確認が必要です")
+        from ...services.llm_engine_switch_service import (
+            stop_all_managed_local_runtimes,
+        )
+
+        try:
+            result = await _run_llm_runtime_change_async(
+                stop_all_managed_local_runtimes,
+                server.config,
+            )
+        except Exception:
+            logger.exception("Local model stop failed")
+            raise HTTPException(
+                status_code=500, detail="ローカルLLMの停止に失敗しました"
+            ) from None
+        configured_model = (
+            str(server.config.get("llm_model", "") or "").strip()
+            if str(server.config.get("llm_provider", "") or "").strip().lower()
+            == "openai_compatible_local"
+            else ""
+        )
+        normal_catalog_snapshots.clear()
+        busy = [
+            row for row in (result.get("busy") or [])
+            if isinstance(row, dict) and str(row.get("model") or "").strip()
+        ]
+        return JSONResponse(
+            {
+                **result,
+                # A busy scope means a generation is still running: neither
+                # stopped nor "nothing was running".
+                "already_stopped": int(result["stopped"]) == 0 and not busy,
+                "configured": bool(configured_model),
+                "configured_model": configured_model,
+            }
+        )
+
+    @app.post("/api/llm/local-runtime/delete")
+    @_guard_llm_runtime_change
+    async def delete_local_runtime_model(
+        request: Request,
+        _: None = Depends(_require_global_config_admin),
+    ):
+        """Delete one registered local model's weights (settings tab)."""
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(
+                status_code=400, detail="JSON objectを指定してください"
+            ) from exc
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="JSON objectを指定してください")
+        model_id = str(body.get("model") or "").strip()
+        if not model_id:
+            raise HTTPException(status_code=400, detail="model は必須です")
+        if body.get("confirm") is not True:
+            raise HTTPException(status_code=400, detail="削除の確認が必要です")
+        from ...services.local_model_management import (
+            LocalModelInUseError,
+            LocalModelNotInstalledError,
+            delete_local_model,
+        )
+
+        try:
+            result = await asyncio.to_thread(
+                delete_local_model,
+                server.config,
+                model_id,
+                manager=local_runtime_manager,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except (LocalModelInUseError, LocalModelNotInstalledError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except Exception:
+            logger.exception("Local model delete failed")
+            raise HTTPException(
+                status_code=500, detail="ローカルモデルの削除に失敗しました"
+            ) from None
+        normal_catalog_snapshots.clear()
+        return JSONResponse(result)
+
     @app.get("/api/llm/local-runtime/tasks/{task_id}")
     async def get_local_runtime_task(
         task_id: str,
@@ -2394,6 +3040,8 @@ def register_llm_routes(app: FastAPI, server: "WebChatServer") -> None:
             ) from None
 
         payload = _local_runtime_api_payload(state, server.config)
+        if payload.get("done") and payload.get("status") in {"succeeded", "ready"}:
+            normal_catalog_snapshots.clear()
         return JSONResponse(
             payload,
             status_code=404 if payload["status"] == "not_found" else 200,
@@ -2467,24 +3115,32 @@ def register_llm_routes(app: FastAPI, server: "WebChatServer") -> None:
         if raw_value is not None and not isinstance(raw_value, str):
             raise HTTPException(status_code=400, detail="model_root は文字列またはnullで指定してください")
         try:
-            canonical = canonicalize_llama_cpp_model_root_override(
-                raw_value,
-                create=True,
-            )
+            if raw_value and raw_value.strip():
+                canonical = canonicalize_llama_cpp_model_root_override(raw_value, create=True)
+            else:
+                # The effective fallback may be an external environment root.
+                # Validate it with the saved override removed before persisting.
+                resolve_llama_cpp_model_root(server.config, settings={"model_root": ""})
+                canonical = None
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        _persist_config_changes(
-            server.config,
-            {
-                "openai_compatible_local.llama_cpp.model_root": str(canonical or ""),
-            },
-        )
-        try:
-            return JSONResponse(
-                _llama_cpp_model_root_payload(server.config, success=True)
+        async with shared_decision_lock:
+            # edition:personal begin integrations
+            if shared_torchcast.has_clients:
+                raise HTTPException(status_code=409, detail="共有Decisionモデルを使用中です")
+            # edition:personal end integrations
+            _persist_config_changes(
+                server.config,
+                {
+                    "openai_compatible_local.llama_cpp.model_root": str(canonical or ""),
+                },
             )
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            try:
+                return JSONResponse(
+                    _llama_cpp_model_root_payload(server.config, success=True)
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     # ── LLM Mode API Endpoints ──────────────────────────────────────────
     @app.get("/api/llm/mode")
@@ -2507,18 +3163,10 @@ def register_llm_routes(app: FastAPI, server: "WebChatServer") -> None:
             raise HTTPException(status_code=503, detail="LLM client is not configured")
 
         mode_instruction = {
-            "continue": "Return child outline lines that naturally continue the selected Docs node.",
-            "extract_tasks": "Extract actionable task lines. Each line must be a task title.",
-            "rewrite": "Rewrite the selected node title. Return replacement only in JSON.",
-            "fill_fields": "Suggest field values for empty Docs fields.",
-        }.get(command, "Return child outline lines that naturally continue the selected Docs node.")
-        json_shape = (
-            '{"mode":"replace_title","replacement":"...","summary":"..."}'
-            if command == "rewrite"
-            else '{"mode":"field_suggestions","fields":[{"name":"...","value":"..."}],"summary":"..."}'
-            if command == "fill_fields"
-            else '{"mode":"insert_children","lines":["..."],"summary":"..."}'
-        )
+            "extract_tasks": "実行できるタスクを抜き出す。1件ずつ「タスク: 題名」。",
+            "rewrite": "選んだノードの題名を書き直す。「題名: 新しい題名」。",
+            "fill_fields": "空欄を提案する。1件ずつ「項目: 項目名 | 値」。",
+        }.get(command, "選んだノードに続く子ノードを1件ずつ「行: 本文」で書く。")
         # Cookie/Bearer auth validates the request but does not necessarily
         # populate ``request.state.user``.  Resolve the same authenticated
         # principal used by the other API routes before constructing a Docs
@@ -2541,20 +3189,13 @@ def register_llm_routes(app: FastAPI, server: "WebChatServer") -> None:
                 actor_id = getattr(state_user, "id", None) if state_user is not None else None
         docs_context = await _build_docs_ai_context(node_id, actor_id)
         llm_prompt = (
-            "You are AoiTalk Docs AI. Respond with strict JSON only, no markdown.\n"
-            f"Command: {command}\n"
-            f"Node ID: {node_id or ''}\n"
-            f"Instruction: {mode_instruction}\n"
-            f"Required JSON shape: {json_shape}\n"
-            "Write concise Japanese content unless the user prompt clearly uses another language.\n"
-            "User/selection context:\n"
+            f"{mode_instruction}最後に「概要: 提案の要約」。依頼の言語で、指定がなければ日本語で簡潔に。\n"
             f"{prompt or '(empty)'}\n\n"
             f"{docs_context}"
         )
         try:
             raw = await _run_docs_ai_completion(llm_client, llm_prompt)
-            parsed = _extract_json_object(raw)
-            result = _normalize_docs_ai_result(command, parsed)
+            result = _docs_ai_result(command, raw)
         except Exception as exc:
             logger.exception("Docs AI command failed")
             raise HTTPException(status_code=502, detail="Docs AI generation failed", headers={"x-error": str(exc)})
@@ -2608,7 +3249,9 @@ def register_llm_routes(app: FastAPI, server: "WebChatServer") -> None:
 
                 # Construct against a read-only candidate first.  A failed
                 # preflight/client build must not alter DB or live config.
-                new_client = create_llm_client(staged_config)
+                from ...llm.route_billing import apply_main_route_billing
+                client_config = apply_main_route_billing(staged_config, resolve_execution_main_route(staged_config))
+                new_client = create_llm_client(client_config)
                 next_state = build_llm_mode_state(staged_config, client=new_client)
                 # The production setter assigns first and absorbs callback
                 # failures.  Install the ready client before DB commit so a
@@ -2786,8 +3429,17 @@ def register_llm_routes(app: FastAPI, server: "WebChatServer") -> None:
             refreshed_provider["cached_at"] = refreshed_at
         return next_cache
 
+    async def _inventory_actor(request: Request) -> str | None:
+        # Internal or forwarded claims cannot publish an interactive
+        # administrator's model inventory.
+        scope = dict(request.scope)
+        scope["headers"] = [(k, v) for k, v in request.scope.get("headers", [])
+                            if k.lower() != b"x-internal-auth" and not k.lower().startswith(b"x-forwarded-")]
+        return await _resolve_request_user_id(Request(scope))
+
     @app.get("/api/llm/models")
     async def get_llm_models(
+        request: Request,
         refresh: bool = Query(False),
         provider: Optional[str] = Query(None),
         _: None = Depends(require_auth),
@@ -2795,10 +3447,9 @@ def register_llm_routes(app: FastAPI, server: "WebChatServer") -> None:
         """Return provider-grouped model options for the settings screen."""
         started_at = time.perf_counter()
         # Catalog construction and cache I/O are synchronous. Keep them off the
-        # FastAPI event loop; normal reads use a read-only local inventory so an
-        # installed model is selectable before its first request. HTTP runtime
-        # discovery remains an explicit refresh operation; a slow local
-        # endpoint must not hide the disk inventory behind the request timeout.
+        # FastAPI event loop. Normal cold reads return static and saved models
+        # immediately, then cache read-only local inventory in the background.
+        # Explicit refresh still waits for bounded runtime discovery.
         # Positional arguments keep this safe for lightweight test doubles.
         cached_catalog = await asyncio.to_thread(load_model_catalog_cache)
         deepinfra_key = _deepinfra_catalog_key(server.config)
@@ -2830,6 +3481,12 @@ def register_llm_routes(app: FastAPI, server: "WebChatServer") -> None:
                 True,
             )
         elif refresh:
+            from ...services.model_selection import begin_ollama_inventory, remember_ollama_models
+
+            actor = await _inventory_actor(request)
+            manager = getattr(server, "_ollama_model_manager", None)
+            address = getattr(manager, "base_url", "")
+            pending = begin_ollama_inventory(server.config, actor, address)
             catalog = await _run_bounded_runtime_discovery(
                 _build_model_catalog,
                 server.config,
@@ -2839,28 +3496,45 @@ def register_llm_routes(app: FastAPI, server: "WebChatServer") -> None:
                 True,
                 False,
             )
+            if actor and pending and manager is getattr(server, "_ollama_model_manager", None) and manager.base_url == address:
+                # A static entry, default profile or previously saved name
+                # does not prove installation. Only this actual probe does.
+                ollama = next((row for row in catalog.get("providers", []) if row.get("id") == "ollama"), {})
+                installed = [row for row in ollama.get("chat_models", [])
+                             if row.get("source") == "installed" and row.get("installed") is True]
+                remember_ollama_models(server.config, actor, pending, installed)
         elif deepinfra_auto_refresh:
-            catalog = await _run_coalesced_deepinfra_catalog(
-                _build_model_catalog,
-                deepinfra_key,
-                server.config,
-                True,
-                "deepinfra",
-                cached_catalog,
-                False,
-                True,
-            )
+            # Normal first reads must never await a remote registry. Return
+            # the local/static snapshot while refreshing the remote cache in
+            # the background; explicit refresh still waits for fresh results.
+            async def refresh_deepinfra_in_background() -> None:
+                try:
+                    fresh = await _run_coalesced_deepinfra_catalog(
+                        _build_model_catalog, deepinfra_key, server.config,
+                        True, "deepinfra", cached_catalog, False, False)
+                    providers = fresh.get("providers", []) if isinstance(fresh, dict) else []
+                    item = next((item for item in providers if isinstance(item, dict) and item.get("id") == "deepinfra"), None)
+                    if item and not item.get("error"):
+                        await _persist_catalog_provider_cache(cached_catalog, "deepinfra", fresh)
+                        deepinfra_refresh_retry_until.pop(deepinfra_key, None)
+                        deepinfra_refresh_errors.pop(deepinfra_key, None)
+                    elif item:
+                        deepinfra_refresh_retry_until[deepinfra_key] = time.monotonic() + DEEPINFRA_MODEL_CATALOG_RETRY_SECONDS
+                        deepinfra_refresh_errors[deepinfra_key] = DEEPINFRA_MODEL_CATALOG_ERROR
+                except Exception:
+                    logger.warning("Background DeepInfra catalog refresh failed")
+                    deepinfra_refresh_retry_until[deepinfra_key] = time.monotonic() + DEEPINFRA_MODEL_CATALOG_RETRY_SECONDS
+            # Build the static response first, before the remote and local
+            # background workers can compete with this cold request.
+            catalog = await _read_normal_catalog(server.config, provider, cached_catalog)
+            pending = deepinfra_background_tasks.get(deepinfra_key)
+            if pending is None or pending.done():
+                pending = asyncio.create_task(refresh_deepinfra_in_background())
+                deepinfra_background_tasks[deepinfra_key] = pending
+                pending.add_done_callback(lambda task: deepinfra_background_tasks.pop(deepinfra_key, None)
+                                          if deepinfra_background_tasks.get(deepinfra_key) is task else None)
         else:
-            catalog = await _run_coalesced_normal_catalog(
-                _build_model_catalog,
-                _normal_catalog_snapshot_key(server.config, provider),
-                server.config,
-                refresh,
-                provider,
-                cached_catalog,
-                False,
-                True,
-            )
+            catalog = await _read_normal_catalog(server.config, provider, cached_catalog)
         refresh_targets: list[str] = []
         if refresh:
             if provider:
@@ -2872,8 +3546,6 @@ def register_llm_routes(app: FastAPI, server: "WebChatServer") -> None:
                     if isinstance(item, dict)
                     and str(item.get("id") or "") in CACHEABLE_REMOTE_PROVIDERS
                 ]
-        elif deepinfra_auto_refresh:
-            refresh_targets = ["deepinfra"]
 
         if refresh_targets:
             catalog_providers = catalog.get("providers") if isinstance(catalog, dict) else []
@@ -2912,6 +3584,11 @@ def register_llm_routes(app: FastAPI, server: "WebChatServer") -> None:
                         )
         elif not refresh:
             _annotate_deepinfra_failure(catalog, deepinfra_key)
+        billing = server.config.get("agent_jobs.provider_billing", {})
+        catalog["paid_route_providers"] = [
+            provider for provider in ("openai", "openrouter")
+            if isinstance(billing, dict) and billing.get(provider) == "paid"
+        ]
         return _attach_server_timing(
             JSONResponse(catalog),
             "aoi_llm_models",
@@ -3007,6 +3684,7 @@ def register_llm_routes(app: FastAPI, server: "WebChatServer") -> None:
             "model": model,
             "persisted_provider": provider,
             "persisted_model": model,
+            "llm_billing": "paid" if main_billing_matches(server.config, provider, model) else None,
             "available_included": include_available,
             "effective_main": resolve_execution_main_route(server.config),
         }
@@ -3041,13 +3719,46 @@ def register_llm_routes(app: FastAPI, server: "WebChatServer") -> None:
             started_at,
         )
 
-    @app.post("/api/llm/engine")
-    @_guard_llm_runtime_change
-    async def set_llm_engine(request: Request, _: None = Depends(_require_global_config_admin)):
-        """Switch the active LLM engine (provider/model)."""
-        started_at = time.perf_counter()
+    def _require_model_choice(provider: str, model: str) -> None:
+        from ...jobs.harness_routes import executor_id_for_provider
+        from ...jobs.model_ledger import disabled_message, route_disabled_by
+
+        provider = provider.casefold()
+        executor = executor_id_for_provider(provider)
+        # Local models retired only from AoiDots's jobs ledger may still be selected
+        # in chat/settings (see test_basalt_profile.test_unregistered_deepseek_is_not_a_basalt_pack);
+        # still enforce paused provider, withdrawn identity, and explicit owner disablement.
+        if provider == "openai_compatible_local":
+            from ...jobs import model_selection
+            from ...jobs.model_ledger import model_enabled
+            from ...jobs.team_composition import harness_paused
+            from ...llm.deployment_resolver import is_withdrawn
+
+            if harness_paused(server.config, executor, provider):
+                raise HTTPException(status_code=403, detail=disabled_message("provider"))
+            if is_withdrawn(model) or not model_enabled(
+                server.config, model_selection.scope_model_for_route(model, executor, provider)
+            ):
+                raise HTTPException(status_code=403, detail=disabled_message("model"))
+            return
+        if reason := route_disabled_by(server.config, executor, provider, model):
+            raise HTTPException(status_code=403, detail=disabled_message(reason))
+
+    async def _switch_llm_engine(
+        request: Request,
+        *,
+        body: dict[str, Any] | None = None,
+        switching_main: bool = True,
+    ) -> dict[str, Any]:
+        """Apply one engine request and return its response payload.
+
+        ``switching_main=False`` re-applies the running route for a
+        connection-settings save: the route selection keys are left alone and
+        no credential gate for a newly selected provider applies.
+        """
         try:
-            body = await request.json()
+            if body is None:
+                body = await request.json()
             provider = str(body.get("provider", "")).strip()
             model = str(body.get("model", "")).strip()
             base_url = body.get("base_url")
@@ -3058,132 +3769,42 @@ def register_llm_routes(app: FastAPI, server: "WebChatServer") -> None:
                     detail="refresh_runtime は真偽値で指定してください",
                 )
 
+            if switching_main:
+                if provider and model:
+                    _require_model_choice(provider, model)
+                billing = body.get("billing")
+                if billing not in (None, "", "free", "paid"):
+                    raise HTTPException(status_code=400, detail="billing は paid または未設定で指定してください")
+                if billing is not None and "billing" in body and provider.lower() not in {"openai", "openrouter"}:
+                    raise HTTPException(status_code=400, detail="billing は OpenAI または OpenRouter の経路にのみ指定できます")
+                if billing == "paid":
+                    from ...services.agent_identity_service import validate_paid_routes
+                    try:
+                        validate_paid_routes(server.config, {"kind": "llm", "provider": provider.lower(), "model": model, "billing": "paid"})
+                    except ValueError as exc:
+                        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
             if not provider or not model:
                 raise HTTPException(
                     status_code=400,
                     detail="provider と model は必須です",
                 )
 
-            selected_managed_runtime = (
-                managed_local_runtime_for_model(
-                    server.config,
-                    model,
-                )
-                if provider == "openai_compatible_local"
-                else None
+            local_request = _parse_local_selection_request(
+                server.config,
+                provider,
+                model,
+                body,
+                base_url,
+                validate_strata_launch=True,
             )
-            freetoken_selected = selected_managed_runtime == "freetoken"
-            strata_selected = selected_managed_runtime == "strata"
-            freetoken_settings: dict[str, Any] = {}
-            strata_response_mode: str | None = None
-
-            if strata_selected:
-                if body.get("llama_cpp") not in (None, {}) or body.get("runtime_settings") not in (None, {}):
-                    raise HTTPException(status_code=400, detail="Strataではllama.cpp設定を使用できません")
-                llama_model_profile = None
-                llama_profile_selected = False
-                llama_cpp_settings = {}
-                from src.service_manager import validate_openai_compatible_local_launch_selection
-
-                try:
-                    validate_openai_compatible_local_launch_selection(server.config, provider=provider, model=model)
-                except (OSError, ValueError) as exc:
-                    raise HTTPException(status_code=409, detail=str(exc)) from exc
-            elif freetoken_selected:
-                forbidden_llama_input = bool(
-                    body.get("llama_cpp") not in (None, {})
-                    or body.get("runtime_settings") not in (None, {})
-                    or isinstance(body.get("runtime"), dict)
-                    or any(key in body for key in _LLAMA_CPP_SETTING_KEYS)
-                )
-                if forbidden_llama_input:
-                    raise HTTPException(
-                        status_code=400,
-                        detail=(
-                            "FreeTokenではllama_cpp runtime設定を指定できません。"
-                            "freetokenオブジェクトを使用してください"
-                        ),
-                    )
-                if (
-                    isinstance(base_url, str)
-                    and base_url.strip()
-                ):
-                    raise HTTPException(
-                        status_code=400,
-                        detail=(
-                            "FreeTokenの接続先はfreetoken.host/portで"
-                            "指定してください"
-                        ),
-                    )
-                if body.get("reasoning_effort") not in (None, ""):
-                    raise HTTPException(
-                        status_code=400,
-                        detail=(
-                            "FreeTokenではllama.cpp reasoning_effortを"
-                            "指定できません"
-                        ),
-                    )
-                freetoken_settings = (
-                    _normalize_freetoken_request_settings(body)
-                )
-                llama_model_profile = None
-                llama_profile_selected = False
-                llama_cpp_settings = {}
-            else:
-                llama_model_profile = (
-                    llama_cpp_model_profile(model)
-                    if provider == "openai_compatible_local"
-                    else None
-                )
-                llama_profile_selected = llama_model_profile is not None
-                llama_cpp_settings = (
-                    _normalize_llama_cpp_request_settings(body)
-                    if provider == "openai_compatible_local"
-                    else {}
-                )
-                # ``local-model`` is the explicit external OpenAI-compatible
-                # sentinel.  Ignore nested llama.cpp controls for it so a stale
-                # path/alias cannot replace the operator-provided base URL.
-                if (
-                    provider == "openai_compatible_local"
-                    and model.casefold() == "local-model"
-                ):
-                    llama_cpp_settings = {}
-
-            requested_reasoning_effort = body.get("reasoning_effort")
-            if strata_selected and requested_reasoning_effort not in (None, ""):
-                if not isinstance(requested_reasoning_effort, str):
-                    raise HTTPException(
-                        status_code=400,
-                        detail="Strataのresponse modeはfast / thinkingから選択してください",
-                    )
-                from ...llm.provider_mode_adapters import FAST_THINKING_MODE_OPTIONS
-
-                strata_response_mode = requested_reasoning_effort.strip().lower()
-                if strata_response_mode not in FAST_THINKING_MODE_OPTIONS:
-                    raise HTTPException(
-                        status_code=400,
-                        detail=(
-                            "Strataのresponse modeは "
-                            f"{', '.join(FAST_THINKING_MODE_OPTIONS)} から選択してください"
-                        ),
-                    )
-            if (
-                provider == "openai_compatible_local"
-                and not freetoken_selected
-                and not strata_selected
-                and isinstance(requested_reasoning_effort, str)
-            ):
-                effort_metadata = llama_cpp_reasoning_effort_metadata(model)
-                normalized_effort = requested_reasoning_effort.strip().lower()
-                if effort_metadata and normalized_effort not in effort_metadata["options"]:
-                    raise HTTPException(
-                        status_code=400,
-                        detail=(
-                            "選択モデルの推論effortは "
-                            f"{', '.join(effort_metadata['options'])} から選択してください"
-                        ),
-                    )
+            selected_managed_runtime = local_request.selected_managed_runtime
+            freetoken_selected = local_request.freetoken_selected
+            strata_selected = local_request.strata_selected
+            freetoken_settings = local_request.freetoken_settings
+            strata_response_mode = local_request.strata_response_mode
+            llama_profile_selected = local_request.llama_profile_selected
+            llama_cpp_settings = local_request.llama_cpp_settings
             deployment = resolve_llm_deployment(server.config)
             persist_user_config = not (
                 deployment is not None and deployment.fixed
@@ -3257,8 +3878,7 @@ def register_llm_routes(app: FastAPI, server: "WebChatServer") -> None:
                 )
                 if (
                     provider == "openai_compatible_local"
-                    and not freetoken_selected
-                and not strata_selected
+                    and selected_managed_runtime not in {"freetoken", "strata", "basalt"}
                     and next_managed_runtime
                 )
                 else False
@@ -3306,7 +3926,7 @@ def register_llm_routes(app: FastAPI, server: "WebChatServer") -> None:
                         status_code=409,
                         detail="EnterpriseのSGLang接続先はデプロイ設定で固定されています",
                     )
-            if provider == "kimi":
+            if switching_main and provider == "kimi":
                 supplied_key = str(body.get("api_key") or "").strip()
                 configured_key = str(server.config.get("kimi_api_key", "") or "").strip()
                 if not supplied_key and not configured_key and not os.getenv("MOONSHOT_API_KEY"):
@@ -3314,7 +3934,7 @@ def register_llm_routes(app: FastAPI, server: "WebChatServer") -> None:
                         status_code=400,
                         detail="Kimi APIキーを設定してください",
                     )
-            if provider == "deepseek":
+            if switching_main and provider == "deepseek":
                 supplied_key = str(body.get("api_key") or "").strip()
                 configured_key = str(
                     server.config.get("deepseek_api_key", "") or ""
@@ -3328,7 +3948,7 @@ def register_llm_routes(app: FastAPI, server: "WebChatServer") -> None:
                         status_code=400,
                         detail="DeepSeek APIキーを設定してください",
                     )
-            if provider == "deepinfra":
+            if switching_main and provider == "deepinfra":
                 supplied_key = str(body.get("api_key") or "").strip()
                 configured_key = str(
                     server.config.get("deepinfra_api_key", "") or ""
@@ -3342,20 +3962,14 @@ def register_llm_routes(app: FastAPI, server: "WebChatServer") -> None:
                         status_code=400,
                         detail="DeepInfra APIキーを設定してください",
                     )
-            if provider == "routing-profile" and model != "free-team":
+            routing_profiles: tuple[str, ...] = ()
+            # edition:personal begin free-team
+            routing_profiles = ("free-team",)
+            # edition:personal end free-team
+            if provider == "routing-profile" and model not in routing_profiles:
                 raise HTTPException(
                     status_code=400,
                     detail="未対応のルーティングプロファイルです",
-                )
-            if (
-                provider == "routing-profile"
-                and model == "free-team"
-                and server.config.get("routing_profiles.free-team.enabled", True)
-                is False
-            ):
-                raise HTTPException(
-                    status_code=409,
-                    detail="無料Teamを有効にしてから選択してください",
                 )
 
             previous_provider = str(server.config.get("llm_provider", "") or "")
@@ -3442,7 +4056,7 @@ def register_llm_routes(app: FastAPI, server: "WebChatServer") -> None:
             # is still runtime-managed when its nested settings carry a path
             # or served alias.  Resolve that ownership from the generic
             # runtime helpers so profile transitions clean up custom values
-            # just like Muse/Qwen transitions.
+            # just like Muse Glimmer/Qwen transitions.
             previous_runtime_managed = bool(
                 previous_runtime_ownership is not None
                 and previous_runtime_ownership.managed_runtime
@@ -3490,8 +4104,7 @@ def register_llm_routes(app: FastAPI, server: "WebChatServer") -> None:
                 and profile_changed
                 and provider == "openai_compatible_local"
                 and next_managed_runtime
-                and not freetoken_selected
-                and not strata_selected
+                and selected_managed_runtime not in {"freetoken", "strata", "basalt"}
             ):
                 from src.service_manager._local_llm_servers import (
                     _PROFILE_RUNTIME_SETTING_KEYS,
@@ -3519,8 +4132,7 @@ def register_llm_routes(app: FastAPI, server: "WebChatServer") -> None:
             if (
                 persist_user_config
                 and provider == "openai_compatible_local"
-                and not freetoken_selected
-                and not strata_selected
+                and selected_managed_runtime not in {"freetoken", "strata", "basalt"}
                 and not llama_cpp_settings
                 and next_profile is None
                 and previous_llama_runtime_configured
@@ -3552,213 +4164,38 @@ def register_llm_routes(app: FastAPI, server: "WebChatServer") -> None:
                 config_changes[key] = next_value
 
             # configを更新して永続化する
-            _apply_config("llm_provider", provider)
-            _apply_config("llm_model", model)
-            _apply_config(
-                "llm_selection_kind",
-                "routing_profile" if provider == "routing-profile" else "static",
-            )
-            _apply_config(
-                "routing_profile_id",
-                "free-team" if provider == "routing-profile" else "",
-            )
-            if provider == "sglang":
-                _apply_config("sglang.model", model)
-            elif provider == "ollama":
-                _apply_config("ollama.model", model)
-            elif provider == "openai_compatible_local":
-                _apply_config("openai_compatible_local.model", model)
-                if freetoken_selected:
-                    for setting_key, setting_value in freetoken_settings.items():
-                        _apply_config(
-                            f"openai_compatible_local.freetoken.{setting_key}",
-                            setting_value,
-                        )
-                elif next_managed_runtime:
-                    for setting_key, setting_value in llama_cpp_settings.items():
-                        _apply_config(
-                            f"openai_compatible_local.llama_cpp.{setting_key}",
-                            setting_value,
-                        )
-                elif llama_cpp_settings:
-                    # ``auto_start=false`` is an intentional operator-owned
-                    # manual runtime, but its explicit settings still need to
-                    # be persisted for the next launch/config round-trip.
-                    for setting_key, setting_value in llama_cpp_settings.items():
-                        _apply_config(
-                            f"openai_compatible_local.llama_cpp.{setting_key}",
-                            setting_value,
-                        )
-                elif (
-                    "auto_start" in llama_cpp_settings
-                    and llama_cpp_settings["auto_start"] is False
-                ):
-                    # An explicit false is the operator-ownership opt-out.  It
-                    # is safe (and important) to persist that one setting so a
-                    # later request cannot accidentally reclassify this route
-                    # as AoiTalk-managed.  Other runtime controls remain
-                    # untouched for external profile switches.
-                    _apply_config(
-                        "openai_compatible_local.llama_cpp.auto_start",
-                        False,
-                    )
-            elif provider == "openrouter":
-                _apply_config("openrouter.model", model)
-            elif provider == "codex-cli":
-                _apply_config("codex_cli.model", model)
-            elif provider == "claude-cli":
-                _apply_config("claude_cli.model", model)
-            elif provider == "antigravity-cli":
-                _apply_config("antigravity_cli.model", model)
-            elif provider == "grok-cli":
-                _apply_config("grok_cli.model", model)
-            elif provider == "gemini":
-                _apply_config("gemini.model", model)
-            elif provider == "openai":
-                _apply_config("openai.model", model)
-            elif provider == "kimi":
-                _apply_config("kimi.model", model)
-            elif provider == "deepseek":
-                _apply_config("deepseek.model", model)
-            elif provider == "deepinfra":
-                _apply_config("deepinfra.model", model)
-
-            if (
-                provider == "openai_compatible_local"
-                and not freetoken_selected
-                and not strata_selected
-                and (
-                    bool(llama_cpp_settings)
-                    or (next_managed_runtime and llama_profile_selected)
-                )
-                and isinstance(base_url, str)
-                and base_url.strip()
-            ):
-                # The nested runtime's host/port is authoritative.  This also
-                # makes the client and readiness probe share one endpoint.
-                _apply_config("openai_compatible_local.base_url", base_url)
-            elif isinstance(base_url, str) and base_url.strip():
-                if provider in {
-                    "ollama",
-                    "openrouter",
-                    "kimi",
-                    "deepseek",
-                    "deepinfra",
-                    "openai_compatible_local",
-                }:
-                    _apply_config(f"{provider}.base_url", base_url.strip())
-                elif provider == "sglang":
-                    _apply_config("sglang_base_url", base_url.strip())
-            elif (
-                provider == "openai_compatible_local"
-                and next_managed_runtime
-                and not freetoken_selected
-                and not strata_selected
-            ):
-                from src.llm.openai_compatible_local_profiles import (
-                    local_server_profile_for_model,
-                )
-
-                profile = local_server_profile_for_model(model)
-                if profile:
-                    _apply_config(
-                        "openai_compatible_local.base_url",
-                        profile["base_url"],
-                    )
-
-            api_key = body.get("api_key")
-            if isinstance(api_key, str) and api_key.strip():
-                if provider == "openrouter":
-                    _apply_config("openrouter_api_key", api_key.strip())
-                elif provider == "kimi":
-                    _apply_config("kimi_api_key", api_key.strip())
-                elif provider == "deepseek":
-                    _apply_config("deepseek_api_key", api_key.strip())
-                elif provider == "deepinfra":
-                    _apply_config("deepinfra_api_key", api_key.strip())
-                elif provider == "ollama":
-                    _apply_config("ollama.api_key", api_key.strip())
-                elif provider == "openai_compatible_local":
-                    _apply_config(
-                        "openai_compatible_local.api_key",
-                        api_key.strip(),
-                    )
-                elif provider == "sglang":
-                    _apply_config("sglang_api_key", api_key.strip())
-
-            if "enable_tools" in body and provider in {
-                "ollama",
-                "openai_compatible_local",
-                "openrouter",
-            }:
-                _apply_config(f"{provider}.enable_tools", bool(body["enable_tools"]))
-                if provider == "openrouter":
-                    # Explicit user choice: value and provenance travel in the
-                    # same atomic patch (and the live mirror) so the default
-                    # migration never overrides an intentional ``false``.
-                    _apply_config(
-                        "openrouter.enable_tools_source",
-                        "user",
-                    )
-
-            if (
-                "enable_response_format" in body
-                and provider == "openai_compatible_local"
-            ):
+            if switching_main:
+                _apply_config("llm_provider", provider)
+                _apply_config("llm_model", model)
+                _apply_config("llm_billing", {"provider": provider.lower().strip(), "model": model.strip()} if billing == "paid" else None)
                 _apply_config(
-                    "openai_compatible_local.enable_response_format",
-                    bool(body["enable_response_format"]),
+                    "llm_selection_kind",
+                    "routing_profile" if provider == "routing-profile" else "static",
                 )
-
-            if "enable_extra_body" in body and provider == "openai_compatible_local":
                 _apply_config(
-                    "openai_compatible_local.enable_extra_body",
-                    bool(body["enable_extra_body"]),
+                    "routing_profile_id",
+                    model if provider == "routing-profile" else "",
                 )
-
-            reasoning_effort = body.get("reasoning_effort")
-            if isinstance(reasoning_effort, str):
-                effort = reasoning_effort.strip()
-                if effort and provider == "codex-cli":
-                    _apply_config("codex_cli.reasoning_effort", effort)
-                elif effort and provider == "claude-cli":
-                    _apply_config("claude_cli.reasoning_effort", effort)
-                elif effort and provider == "kimi" and effort == "max":
-                    _apply_config("kimi.reasoning_effort", "max")
-                elif effort and provider == "deepseek":
-                    if effort not in {"none", "high", "max"}:
-                        raise HTTPException(
-                            status_code=400,
-                            detail="DeepSeekの推論モードは none / high / max から選択してください",
-                        )
-                    _apply_config("deepseek.reasoning_effort", effort)
-                elif effort and provider == "deepinfra":
-                    if effort not in {"none", "low", "medium", "high"}:
-                        raise HTTPException(
-                            status_code=400,
-                            detail="DeepInfraの推論モードは none / low / medium / high から選択してください",
-                        )
-                    _apply_config("deepinfra.reasoning_effort", effort)
-                elif (
-                    effort
-                    and provider == "openai_compatible_local"
-                    and not freetoken_selected
-                and not strata_selected
+            for config_key, config_value in _provider_connection_changes(
+                body,
+                provider=provider,
+                model=model,
+                base_url=base_url,
+                local=local_request,
+                next_managed_runtime=next_managed_runtime,
+                write_model=switching_main,
+            ).items():
+                # A managed host/port is resolved from its own settings.
+                # Keep the manual endpoint paired with its saved credential.
+                if (
+                    config_key == "openai_compatible_local.base_url"
+                    and next_managed_runtime
+                    and selected_managed_runtime
+                    and server.config.get(config_key)
+                    and not body.get("api_key")
                 ):
-                    metadata = llama_cpp_reasoning_effort_metadata(model)
-                    if metadata is not None:
-                        if effort not in metadata["options"]:
-                            raise HTTPException(
-                                status_code=400,
-                                detail=(
-                                    "選択モデルの推論effortは "
-                                    f"{', '.join(metadata['options'])} から選択してください"
-                                ),
-                            )
-                        _apply_config(
-                            "openai_compatible_local.llama_cpp.reasoning_effort",
-                            effort,
-                        )
+                    continue
+                _apply_config(config_key, config_value)
 
             from src.service_manager import (
                 should_resolve_llama_cpp_runtime_for_engine_switch,
@@ -3937,10 +4374,12 @@ def register_llm_routes(app: FastAPI, server: "WebChatServer") -> None:
                 # Build against the staged selection before committing anything.
                 # Failed preflight/client creation therefore leaves DB, config,
                 # and the active client untouched.
-                new_client = create_llm_client(staged_config)
+                from ...llm.route_billing import apply_main_route_billing
+                client_config = apply_main_route_billing(staged_config, resolve_execution_main_route(staged_config))
+                new_client = create_llm_client(client_config)
                 next_mode_state = build_llm_mode_state(staged_config, client=new_client)
                 # Known llama.cpp profiles may explicitly expose no response
-                # mode (for example a text-only roleplay profile with no
+                # mode (for example a text-only profile with no
                 # verified reasoning/thinking contract).  Do not resurrect the
                 # generic ``fast`` fallback here: that would persist and send
                 # an unsupported mode after a model switch.  Unknown external
@@ -4017,6 +4456,14 @@ def register_llm_routes(app: FastAPI, server: "WebChatServer") -> None:
                         "旧managed local runtimeの停止を延期しました: %s",
                         exc,
                     )
+                if previous_provider == "openai_compatible_local" and previous_model:
+                    from ...jobs import local_runtime_release
+
+                    await local_runtime_release.request_release(
+                        server.config,
+                        previous_provider,
+                        previous_model,
+                    )
 
             logger.info(f"LLM engine switched to {provider}/{model}")
 
@@ -4069,16 +4516,324 @@ def register_llm_routes(app: FastAPI, server: "WebChatServer") -> None:
                     )
                 except ValueError:
                     pass
-            return _attach_server_timing(
-                JSONResponse(response),
-                "aoi_llm_engine",
-                started_at,
-            )
+            return response
         except HTTPException:
             raise
         except Exception as e:
             logger.error(f"Failed to switch LLM engine: {e}")
             raise HTTPException(status_code=500, detail=str(e))
+
+    @app.post("/api/llm/engine")
+    @_guard_llm_runtime_change
+    async def set_llm_engine(request: Request, _: None = Depends(_require_global_config_admin)):
+        """Switch the active LLM engine (provider/model)."""
+        started_at = time.perf_counter()
+        response = await _switch_llm_engine(request)
+        return _attach_server_timing(
+            JSONResponse(response),
+            "aoi_llm_engine",
+            started_at,
+        )
+
+    async def _save_provider_settings(
+        request: Request, body: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Persist one provider's connection settings; the main route is untouched."""
+
+        provider = str(body.get("provider", "")).strip()
+        model = str(body.get("model", "")).strip()
+        base_url = body.get("base_url")
+        base_url_text = base_url if isinstance(base_url, str) else None
+        if provider not in _PROVIDER_SETTINGS_PROVIDERS:
+            raise HTTPException(
+                status_code=400,
+                detail="接続設定を保存できるプロバイダーを指定してください",
+            )
+        if model:
+            _require_model_choice(provider, model)
+        if provider == "openai_compatible_local" and not model:
+            raise HTTPException(
+                status_code=400,
+                detail="ローカルruntimeの接続設定には model が必要です",
+            )
+        if not isinstance(body.get("refresh_runtime", False), bool):
+            raise HTTPException(
+                status_code=400,
+                detail="refresh_runtime は真偽値で指定してください",
+            )
+
+        deployment = resolve_llm_deployment(server.config)
+        if deployment is not None:
+            if deployment.fixed:
+                raise HTTPException(
+                    status_code=409,
+                    detail="固定deploymentの接続設定はdeployment側で管理されるため保存できません",
+                )
+            allowed, reason = deployment.provider_available(provider)
+            if not allowed:
+                raise HTTPException(
+                    status_code=409,
+                    detail=reason or "このdeploymentでは使用できないプロバイダーです",
+                )
+        elif Features.is_enterprise() and provider == "sglang":
+            raise HTTPException(
+                status_code=409,
+                detail="EnterpriseのSGLang接続先はデプロイ設定で固定されています",
+            )
+
+        main_provider = str(server.config.get("llm_provider", "") or "").strip()
+        main_model = str(server.config.get("llm_model", "") or "").strip()
+        same_provider = bool(main_provider) and main_provider.lower() == provider.lower()
+        main_route = {"provider": main_provider, "model": main_model}
+        saved_message = "接続設定を保存しました"
+
+        if same_provider and (
+            provider != "openai_compatible_local" or not model or model == main_model
+        ):
+            # The active route runs on this provider: re-apply it through the
+            # engine pipeline so the running client / owned runtime follows
+            # the new settings, without rewriting the route selection itself.
+            engine_response = await _switch_llm_engine(
+                request,
+                body={**body, "provider": main_provider, "model": main_model},
+                switching_main=False,
+            )
+            result: dict[str, Any] = {
+                "success": True,
+                "provider": main_provider,
+                "model": main_model,
+                "applied_to_main": True,
+                "main": main_route,
+                "message": saved_message,
+            }
+            if "llama_cpp" in engine_response:
+                result["llama_cpp"] = engine_response["llama_cpp"]
+            return result
+
+        local_request = _parse_local_selection_request(
+            server.config,
+            provider,
+            model,
+            body,
+            base_url_text,
+            validate_strata_launch=False,
+        )
+        target_managed = bool(
+            provider == "openai_compatible_local"
+            and _selection_runtime_ownership(
+                server.config,
+                provider,
+                model,
+                llama_cpp_settings=local_request.llama_cpp_settings,
+                freetoken_settings=local_request.freetoken_settings,
+            ).managed_runtime
+        )
+        from src.service_manager._local_llm_servers import (
+            _PROFILE_RUNTIME_SETTING_KEYS,
+        )
+
+        # Per-model llama.cpp values live in the model's own profile entry;
+        # every other key is shared by all local models of the provider.
+        shared_llama_settings = {
+            key: value
+            for key, value in local_request.llama_cpp_settings.items()
+            if key not in _PROFILE_RUNTIME_SETTING_KEYS
+        }
+        # Another local model of the running provider shares credentials, the
+        # llama.cpp endpoint, ... with the active runtime: those provider-wide
+        # values go through the engine pipeline below (only when they really
+        # change it) instead of being written behind the running client.
+        main_runtime = (
+            managed_local_runtime_for_model(server.config, main_model)
+            if same_provider
+            else None
+        )
+        direct_body = body
+        direct_local = replace(local_request, llama_cpp_settings=shared_llama_settings)
+        # A managed runtime derives its own endpoint.
+        direct_base_url = (
+            None
+            if target_managed
+            or local_request.strata_selected
+            or local_request.freetoken_selected
+            else base_url_text
+        )
+        if same_provider:
+            direct_body = {
+                key: value
+                for key, value in body.items()
+                if key
+                not in {
+                    "api_key",
+                    "enable_tools",
+                    "enable_response_format",
+                    "enable_extra_body",
+                    "reasoning_effort",
+                }
+            }
+            direct_base_url = None
+            if main_runtime == "freetoken":
+                direct_local = replace(direct_local, freetoken_settings={})
+            elif main_runtime == "llama_cpp":
+                direct_local = replace(direct_local, llama_cpp_settings={})
+        changes: dict[str, Any] = _provider_connection_changes(
+            direct_body,
+            provider=provider,
+            model=model,
+            base_url=direct_base_url,
+            local=direct_local,
+            next_managed_runtime=False,
+            write_model=not same_provider,
+            persist_llama_effort=False,
+        )
+        if (
+            provider == "openai_compatible_local"
+            and not local_request.freetoken_selected
+            and not local_request.strata_selected
+        ):
+            from src.service_manager import (
+                _llama_cpp_settings,
+                build_llama_cpp_profile_runtime_patch,
+                should_resolve_llama_cpp_runtime_for_engine_switch,
+            )
+
+            profile_overrides = dict(local_request.llama_cpp_settings)
+            requested_effort = body.get("reasoning_effort")
+            if (
+                isinstance(requested_effort, str)
+                and requested_effort.strip()
+                and llama_cpp_reasoning_effort_metadata(model) is not None
+            ):
+                profile_overrides["reasoning_effort"] = requested_effort.strip()
+            if should_resolve_llama_cpp_runtime_for_engine_switch(
+                server.config,
+                model=model,
+                llama_cpp_settings=local_request.llama_cpp_settings or None,
+                next_profile=local_request.llama_model_profile,
+            ):
+                changes.update(
+                    build_llama_cpp_profile_runtime_patch(
+                        server.config,
+                        model=model,
+                        settings=_llama_cpp_settings(
+                            server.config,
+                            model=model,
+                            overrides=profile_overrides or None,
+                        ),
+                    )
+                )
+
+        applied_to_main = False
+        if same_provider:
+            main_body: dict[str, Any] = {
+                "provider": main_provider,
+                "model": main_model,
+            }
+            api_key = body.get("api_key")
+            main_changed = isinstance(api_key, str) and bool(api_key.strip())
+            if main_changed:
+                main_body["api_key"] = api_key
+            for flag in (
+                "enable_tools",
+                "enable_response_format",
+                "enable_extra_body",
+            ):
+                if flag in body:
+                    main_body[flag] = body[flag]
+                    main_changed = main_changed or bool(body[flag]) != bool(
+                        server.config.get(f"openai_compatible_local.{flag}", False)
+                    )
+            if main_runtime == "freetoken":
+                if local_request.freetoken_selected and local_request.freetoken_settings:
+                    main_body["freetoken"] = body.get("freetoken")
+                    main_changed = main_changed or _freetoken_runtime_settings_changed(
+                        server.config,
+                        model=main_model,
+                        settings=local_request.freetoken_settings,
+                    )
+            elif main_runtime == "llama_cpp":
+                if shared_llama_settings and not local_request.freetoken_selected:
+                    main_body["llama_cpp"] = shared_llama_settings
+                    main_changed = main_changed or _llama_cpp_runtime_settings_changed(
+                        server.config,
+                        model=main_model,
+                        settings=shared_llama_settings,
+                    )
+            elif main_runtime is None and base_url_text and not target_managed:
+                main_body["base_url"] = base_url_text
+                main_changed = main_changed or (
+                    base_url_text.strip()
+                    != str(server.config.get("openai_compatible_local.base_url", "") or "").strip()
+                )
+            if main_changed:
+                await _switch_llm_engine(
+                    request,
+                    body=main_body,
+                    switching_main=False,
+                )
+                applied_to_main = True
+
+        if changes:
+            _persist_config_changes(server.config, changes)
+        result = {
+            "success": True,
+            "provider": provider,
+            "model": model,
+            "applied_to_main": applied_to_main,
+            "main": main_route,
+            "message": saved_message,
+        }
+        # edition:personal begin free-team
+        if provider in provider_extensions.PROVIDERS and provider_extensions.PROVIDERS[provider].key_required and changes:
+            # A saved key or account becomes usable only after one real request succeeds.
+            result["free_cloud"] = await verify_and_activate(server.config, provider, _persist_config_changes)
+        # edition:personal end free-team
+        if provider == "openai_compatible_local":
+            try:
+                result["llama_cpp"] = _llama_cpp_model_root_payload(server.config)
+            except ValueError:
+                pass
+        return result
+
+    # edition:personal begin free-team
+    from .hiapi_campaign_routes import register_campaign_routes
+
+    register_campaign_routes(app, server, _require_global_config_admin, _persist_config_changes)
+    register_free_cloud_routes(app, server, _require_global_config_admin, _persist_config_changes)
+    # edition:personal end free-team
+
+    @app.post("/api/llm/provider-settings")
+    @_guard_llm_runtime_change
+    async def set_llm_provider_settings(
+        request: Request, _: None = Depends(_require_global_config_admin)
+    ):
+        """Save one provider's connection settings without changing the main model."""
+        started_at = time.perf_counter()
+        try:
+            body = await request.json()
+            if not isinstance(body, dict):
+                raise HTTPException(
+                    status_code=400,
+                    detail="リクエストはJSONオブジェクトで指定してください",
+                )
+            result = await _save_provider_settings(request, body)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            # The body carries credentials: log only the exception type.
+            logger.error(
+                "Failed to save LLM provider settings: exception_type=%s",
+                type(exc).__name__,
+            )
+            raise HTTPException(
+                status_code=500,
+                detail="接続設定を保存できませんでした",
+            ) from None
+        return _attach_server_timing(
+            JSONResponse(result),
+            "aoi_llm_provider_settings",
+            started_at,
+        )
 
     @app.get("/api/ollama/status")
     async def get_ollama_status(_: None = Depends(require_auth)):
@@ -4086,9 +4841,19 @@ def register_llm_routes(app: FastAPI, server: "WebChatServer") -> None:
         return JSONResponse(server._ollama_model_manager.status())
 
     @app.get("/api/ollama/models")
-    async def get_ollama_models(_: None = Depends(require_auth)):
+    async def get_ollama_models(request: Request, _: None = Depends(require_auth)):
         """List installed Ollama models."""
-        return JSONResponse(server._ollama_model_manager.list_models())
+        from ...services.model_selection import begin_ollama_inventory, remember_ollama_models
+
+        actor = await _inventory_actor(request)
+        manager = server._ollama_model_manager
+        address = getattr(manager, "base_url", "")
+        pending = begin_ollama_inventory(server.config, actor, address)
+        result = await asyncio.to_thread(manager.list_models)
+        if actor and pending and manager is server._ollama_model_manager and manager.base_url == address:
+            models = result.get("models") if (result.get("success") is True and result.get("base_url") == address) else None
+            remember_ollama_models(server.config, actor, pending, models if isinstance(models, list) else [])
+        return JSONResponse(result)
 
     @app.delete("/api/ollama/models")
     async def delete_ollama_model(
@@ -4097,6 +4862,9 @@ def register_llm_routes(app: FastAPI, server: "WebChatServer") -> None:
         """Delete an installed Ollama model."""
         try:
             result = server._ollama_model_manager.delete_model(payload.model)
+            from ...services.model_selection import invalidate_ollama_models
+
+            invalidate_ollama_models(server.config)
             return JSONResponse(result)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -4144,65 +4912,16 @@ def register_llm_routes(app: FastAPI, server: "WebChatServer") -> None:
             session_id,
             require_write=False,
         )
-        repo = ConversationRepository()
-        row = await repo.get_session_by_id(session_id)
-        if row is None:
-            raise HTTPException(status_code=404, detail="Session not found")
-        return JSONResponse(
-            session_llm_settings_envelope(row.context, server.config)
-        )
-
-    @app.get("/api/llm/new-chat-defaults")
-    async def get_new_chat_llm_defaults(
-        request: Request,
-        _: None = Depends(require_auth),
-    ):
-        from ...services.user_llm_preference_service import get_user_last_used_main_route
-
-        last_used_route: dict[str, str] = {}
-        user_id = await _resolve_request_user_id(request)
-        if user_id:
-            try:
-                last_used_route = await get_user_last_used_main_route(user_id)
-            except Exception:
-                last_used_route = {}
-        return JSONResponse(
-            new_chat_llm_defaults_envelope(server.config, last_used_route)
-        )
-
-    @app.put("/api/llm/new-chat-defaults")
-    async def put_new_chat_llm_defaults(
-        request: Request,
-        _: None = Depends(require_auth),
-    ):
-        from ...services.user_llm_preference_service import (
-            get_user_last_used_main_route,
-            record_user_last_used_main_route,
-        )
-
-        last_used_route: dict[str, str] = {}
-        user_id = await _resolve_request_user_id(request)
-        if user_id:
-            try:
-                body = await request.json()
-            except Exception:
-                body = {}
-            route = body.get("main_route") if isinstance(body, dict) else {}
-            updated_at = body.get("updated_at") if isinstance(body, dict) else None
-            if updated_at is None and isinstance(route, dict):
-                updated_at = route.get("updated_at")
-            try:
-                await record_user_last_used_main_route(
-                    user_id,
-                    route,
-                    updated_at=updated_at,
-                )
-                last_used_route = await get_user_last_used_main_route(user_id)
-            except Exception:
-                last_used_route = {}
-        return JSONResponse(
-            new_chat_llm_defaults_envelope(server.config, last_used_route)
-        )
+        db_session = await get_database_manager().get_session()
+        try:
+            repo = ConversationRepository(db_session)
+            row = await repo.get_session_by_id(session_id)
+            if row is None:
+                raise HTTPException(status_code=404, detail="Session not found")
+            envelope = session_llm_settings_envelope(row.context, server.config)
+        finally:
+            await db_session.close()
+        return JSONResponse(envelope)
 
     @app.put("/api/llm/session-settings")
     async def put_session_llm_settings(
@@ -4213,13 +4932,39 @@ def register_llm_routes(app: FastAPI, server: "WebChatServer") -> None:
         from ...memory.database import get_database_manager
 
         body = await request.json()
-        update_last_used = body.get("update_last_used", True)
-        if type(update_last_used) is not bool:
-            raise HTTPException(
-                status_code=400,
-                detail="update_last_used must be a boolean",
-            )
         session_id = str(body.get("session_id") or "").strip()
+        if "start_local_model" in body or "local_model_status" in body:
+            # A new chat has no persisted session yet. This command neither
+            # updates a session nor accepts an endpoint, path or launch flags.
+            from ...llm.basalt_profile import basalt_model_options
+            from ...services.llm_engine_switch_service import (
+                local_selection_error, local_selection_failure_reason, local_selection_state,
+            )
+            from ...services.team_chat_policy import chat_route_rejection_message
+
+            start = "start_local_model" in body
+            key = "start_local_model" if start else "local_model_status"
+            model = body[key]
+            if set(body) - {key, "session_id"} or model not in [item["id"] for item in basalt_model_options()]:
+                raise HTTPException(status_code=400, detail="対象モデルが不正です")
+            if session_id:
+                await _require_session_settings_access(request, session_id, require_write=True)
+            provider = "openai_compatible_local"
+            config = server.config
+            reason = chat_route_rejection_message(config, {"kind": "llm", "provider": provider, "model": model})
+            if reason:
+                raise HTTPException(status_code=403, detail=reason)
+            if resolve_llm_deployment(config) is not None:
+                raise HTTPException(status_code=403, detail="この環境では使用するモデルが固定されています。")
+            if not provider_runtime_ownership(provider, config, model=model).managed_runtime:
+                raise HTTPException(status_code=403, detail="このモデルは AoiTalk の起動管理対象外です。")
+            try:
+                state = await asyncio.to_thread(local_selection_state, config, model, start=start)
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise HTTPException(status_code=500, detail=local_selection_failure_reason(exc)) from exc
+            if state == "failed":
+                return {"runtime_state": state, "runtime_error": local_selection_error(model)}
+            return {"runtime_state": state}
         if not session_id:
             raise HTTPException(status_code=400, detail="session_id is required")
         await _require_session_settings_access(
@@ -4241,11 +4986,14 @@ def register_llm_routes(app: FastAPI, server: "WebChatServer") -> None:
             if row is None:
                 raise HTTPException(status_code=404, detail="Session not found")
             previous_session_settings = read_session_llm_settings(row.context)
-            settings, warnings = validate_session_llm_settings(
-                patch if isinstance(patch, dict) else {},
-                context=row.context,
-                config=server.config,
-            )
+            try:
+                settings, warnings = validate_session_llm_settings(
+                    patch if isinstance(patch, dict) else {},
+                    context=row.context,
+                    config=server.config,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
             invalid_effort_warnings = [
                 warning
                 for warning in warnings
@@ -4325,15 +5073,6 @@ def register_llm_routes(app: FastAPI, server: "WebChatServer") -> None:
             previous_model = str(previous_route.get("model") or "").strip()
             next_provider = str(next_route.get("provider") or "").strip().lower()
             next_model = str(next_route.get("model") or "").strip()
-            if not next_provider or not next_model:
-                # Clearing a session override returns to the global Main
-                # route. Resolve that fallback before deciding whether the
-                # previous explicit local runtime is still needed; otherwise
-                # clearing an override for the same local model would stop
-                # the global worker unnecessarily.
-                global_route = resolve_execution_main_route(server.config)
-                next_provider = str(global_route.get("provider") or "").strip().lower()
-                next_model = str(global_route.get("model") or "").strip()
             if previous_provider == "openai_compatible_local" or (
                 next_provider == "openai_compatible_local"
                 and next_model
@@ -4382,6 +5121,14 @@ def register_llm_routes(app: FastAPI, server: "WebChatServer") -> None:
                             supersedable=True,
                             **switch_kwargs,
                         )
+                        if previous_provider == "openai_compatible_local" and previous_model:
+                            from ...jobs import local_runtime_release
+
+                            await local_runtime_release.request_release(
+                                server.config,
+                                previous_provider,
+                                previous_model,
+                            )
                 except Exception as exc:
                     # Settings are already durable and the next session turn
                     # has its own strict ensure path. Surface a warning while
@@ -4390,27 +5137,6 @@ def register_llm_routes(app: FastAPI, server: "WebChatServer") -> None:
                         "ローカルLLM runtimeの切替を延期しました。"
                         f"次の送信時に再試行します: {exc}"
                     )
-        if update_last_used and "main_route" in patch:
-            main_route = (
-                settings.get("main_route")
-                if isinstance(settings.get("main_route"), dict)
-                else {}
-            )
-            # Admins and shared-session participants may write another user's
-            # session, so last-used follows whoever made the selection.
-            actor_id = await _resolve_request_user_id(request)
-            owner_id = actor_id or str(row.user_id or "").strip()
-            if owner_id:
-                try:
-                    from ...services.user_llm_preference_service import (
-                        has_explicit_last_used_route,
-                        record_user_last_used_main_route,
-                    )
-
-                    if has_explicit_last_used_route(main_route):
-                        await record_user_last_used_main_route(owner_id, main_route)
-                except Exception:
-                    pass
         from ...services.session_llm_generation import invalidate_session_llm_client_cache
 
         invalidate_session_llm_client_cache(

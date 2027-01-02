@@ -1,7 +1,7 @@
 export type ChatComposerShortcutAction =
   | "project_context"
   | "generation_profile_menu"
-  | "llm_mode_menu"
+  | "chat_picker"
   | "tools_menu"
   | "web_search";
 
@@ -23,7 +23,7 @@ export const CHAT_SHORTCUT_HELP_ITEMS: ShortcutHelpItem[] = [
   { keys: ["Ctrl", "."], description: "ツールメニューを開く" },
   {
     keys: ["Ctrl", "Shift", "M"],
-    description: "LLM mode/effortメニューを開く",
+    description: "Agent・キャラクター・モデル・effort を選ぶ",
   },
   {
     keys: ["Ctrl", "Shift", "P"],
@@ -65,7 +65,7 @@ export function getChatComposerShortcutAction(
     !event.metaKey &&
     key === "m"
   ) {
-    return "llm_mode_menu";
+    return "chat_picker";
   }
 
   if (

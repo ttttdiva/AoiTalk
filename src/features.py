@@ -17,8 +17,9 @@ Feature Flags System for AoiTalk
 
 import os
 import logging
-from pathlib import Path
 from typing import Dict, Optional, Any
+
+from src.runtime_paths import HOME_ROOT
 
 logger = logging.getLogger(__name__)
 
@@ -30,31 +31,29 @@ class Features:
     DEFAULTS: Dict[str, bool] = {
         "voice_input": True,       # マイク入力 (音声認識)
         "tts_output": True,        # 音声読み上げ (TTS)
+        # edition:personal begin voice
         "discord_bot": True,       # Discord Bot機能
+        # edition:personal end voice
         "crawler_status": True,    # クローラーステータス監視
-        "entertainment": True,     # Spotify/YouTube/ニコニコ等
+        "entertainment": True,     # 娯楽系の連携
         "code_agent": False,       # コード保守エージェント（企業用）
         "remote_server_view": True,  # 外部AoiTalkサーバー接続・閲覧（個人版で有効）
-        # Personal is an active Agent/media automation product. The common
-        # durable coordinator remains the mandatory dependency for autonomy.
         "autonomous_agent_runtime": True,
-        "virtual_company": True,
-        "media_operations_autonomy": True,
     }
 
     # Enterprise profile - minimal features for code maintenance
     ENTERPRISE_DEFAULTS: Dict[str, bool] = {
         "voice_input": False,
         "tts_output": False,
+        # edition:personal begin voice
         "discord_bot": False,
+        # edition:personal end voice
         "crawler_status": False,
         "entertainment": False,
         "code_agent": True,
         # 会社版は外向きの外部サーバー接続をしない（逆方向接続の禁止）
         "remote_server_view": False,
         "autonomous_agent_runtime": False,
-        "virtual_company": False,
-        "media_operations_autonomy": False,
     }
 
     @classmethod
@@ -101,7 +100,7 @@ class Features:
             logger.info("Feature Flags: Personal プロファイルを使用")
         elif profile_name:
             # Try to load from YAML file
-            profile_path = Path(__file__).parent.parent / "config" / "profiles" / f"{profile_name}.yaml"
+            profile_path = HOME_ROOT / "config" / "profiles" / f"{profile_name}.yaml"
             if profile_path.exists():
                 try:
                     import yaml
@@ -142,17 +141,17 @@ class Features:
         # These capabilities are outside the Enterprise contract.  Keep the
         # restriction fail-closed even when a stale .env tries to override a
         # profile value; Enterprise must not expose unauthenticated audio,
-        # Discord, crawler, or entertainment integrations by accident.
+        # bot, crawler, or entertainment integrations by accident.
         if cls.is_enterprise() and feature in {
             "voice_input",
             "tts_output",
+            # edition:personal begin voice
             "discord_bot",
+            # edition:personal end voice
             "crawler_status",
             "entertainment",
             "remote_server_view",
             "autonomous_agent_runtime",
-            "virtual_company",
-            "media_operations_autonomy",
         }:
             return False
 
@@ -163,12 +162,6 @@ class Features:
             result = env_value.lower() in ("true", "1", "yes")
             if not cls._initialized:
                 logger.debug(f"Feature '{feature}': {result} (from env: {env_key})")
-            if feature == "media_operations_autonomy" and result and not cls.is_enabled(
-                "autonomous_agent_runtime"
-            ):
-                # Media autonomy is a WorkSource on the future common runtime;
-                # never expose it as enabled when that coordinator gate is off.
-                return False
             return result
         
         # 2. Check profile settings
@@ -177,20 +170,12 @@ class Features:
             result = profile_settings[feature]
             if not cls._initialized:
                 logger.debug(f"Feature '{feature}': {result} (from profile)")
-            if feature == "media_operations_autonomy" and result and not cls.is_enabled(
-                "autonomous_agent_runtime"
-            ):
-                return False
             return result
         
         # 3. Fall back to defaults
         result = cls.DEFAULTS.get(feature, False)
         if not cls._initialized:
             logger.debug(f"Feature '{feature}': {result} (from defaults)")
-        if feature == "media_operations_autonomy" and result and not cls.is_enabled(
-            "autonomous_agent_runtime"
-        ):
-            return False
         return result
     
     @classmethod
@@ -216,18 +201,7 @@ class Features:
         """Return invalid WS01 feature combinations without enabling them."""
 
         errors: list[str] = []
-        if cls.media_operations_autonomy() and not cls.autonomous_agent_runtime():
-            errors.append(
-                "media_operations_autonomy requires autonomous_agent_runtime"
-            )
-        if cls.is_enterprise() and any(
-            cls.is_enabled(name)
-            for name in (
-                "autonomous_agent_runtime",
-                "virtual_company",
-                "media_operations_autonomy",
-            )
-        ):
+        if cls.is_enterprise() and cls.is_enabled("autonomous_agent_runtime"):
             errors.append("Enterprise profile forbids WS01 autonomous/company features")
         return errors
 
@@ -254,10 +228,12 @@ class Features:
         """Check if TTS output is enabled"""
         return cls.is_enabled("tts_output")
     
+    # edition:personal begin voice
     @classmethod
     def discord_bot(cls) -> bool:
         """Check if Discord bot functionality is enabled"""
         return cls.is_enabled("discord_bot")
+    # edition:personal end voice
     
     @classmethod
     def crawler_status(cls) -> bool:
@@ -266,7 +242,7 @@ class Features:
     
     @classmethod
     def entertainment(cls) -> bool:
-        """Check if entertainment features (Spotify, YouTube, etc.) are enabled"""
+        """Check if entertainment features (music and video services) are enabled"""
         return cls.is_enabled("entertainment")
     
     @classmethod
@@ -284,12 +260,3 @@ class Features:
         """Whether the future common durable Agent coordinator is enabled."""
         return cls.is_enabled("autonomous_agent_runtime")
 
-    @classmethod
-    def virtual_company(cls) -> bool:
-        """Whether company/employment Agent management surfaces are enabled."""
-        return cls.is_enabled("virtual_company")
-
-    @classmethod
-    def media_operations_autonomy(cls) -> bool:
-        """Whether future autonomous MediaOps WorkSources may be registered."""
-        return cls.is_enabled("media_operations_autonomy")

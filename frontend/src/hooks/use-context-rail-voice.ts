@@ -49,60 +49,106 @@ export function useContextRailVoice(enabled = true): ContextRailVoiceState {
   const connected = Boolean(runtime?.isConnected);
   const localMicEnabled = runtime?.runtimeFeatures?.features?.local_mic === true;
   const runtimeVoiceStatus = runtime?.voiceStatus ?? null;
-  const [status, setStatus] = useState<RuntimeVoiceStatus | null>(runtimeVoiceStatus);
+  const active = enabled && connected && localMicEnabled;
+  const [status, setStatus] = useState<RuntimeVoiceStatus | null>(
+    active ? runtimeVoiceStatus : null,
+  );
   const [config, setConfig] = useState<ContextRailVoiceConfig | null>(null);
-  const [loading, setLoading] = useState(false);
   const [error, setError] = useState(false);
-  const statusRef = useRef<RuntimeVoiceStatus | null>(runtimeVoiceStatus);
+  const statusRef = useRef<RuntimeVoiceStatus | null>(
+    active ? runtimeVoiceStatus : null,
+  );
   const requestRef = useRef<AbortController | null>(null);
   const [visible, setVisible] = useState(
     () => typeof document === "undefined" || !document.hidden,
   );
+  // Whether the status request / config fetch run at all right now.
+  const configActive = active && visible;
+  // The first status request starts as soon as the hook is active and visible,
+  // so it is already loading in that first render.
+  const [loading, setLoading] = useState(configActive);
+
+  // Leaving the active state (rail disabled, disconnected, local mic off, tab
+  // hidden for the config) clears what was measured for it. This follows the
+  // props, so it is adjusted during render instead of an effect.
+  const [syncedActivity, setSyncedActivity] = useState({ active, configActive });
+  if (
+    syncedActivity.active !== active ||
+    syncedActivity.configActive !== configActive
+  ) {
+    setSyncedActivity({ active, configActive });
+    if (!active) {
+      setStatus(null);
+      setError(false);
+    }
+    if (!configActive) setConfig(null);
+    // Becoming active and visible (re)starts the status request; anything else
+    // ends it, because the effect aborts the request that was in flight.
+    setLoading(configActive);
+  }
 
   const updateStatus = useCallback((next: RuntimeVoiceStatus | null) => {
     statusRef.current = next;
     setStatus(next);
   }, []);
-  const refresh = useCallback(async () => {
+  // One status request. State is written only from the promise callbacks, never
+  // synchronously: the activation effect starts it directly, with `loading`
+  // already derived from the activity change above.
+  const fetchStatus = useCallback((): Promise<void> => {
     if (
       !enabled ||
       !connected ||
       !localMicEnabled ||
       !visible
     ) {
-      return;
+      return Promise.resolve();
     }
     requestRef.current?.abort();
     const controller = new AbortController();
     requestRef.current = controller;
-    setLoading(true);
     const timeoutId = window.setTimeout(
       () => controller.abort(),
       VOICE_REQUEST_TIMEOUT_MS,
     );
-    try {
-      const response = await fetch("/api/python-proxy/voice_status", {
-        credentials: "include",
-        cache: "no-store",
-        signal: controller.signal,
+    return new Promise<Response>((resolve) =>
+      resolve(
+        fetch("/api/python-proxy/voice_status", {
+          credentials: "include",
+          cache: "no-store",
+          signal: controller.signal,
+        }),
+      ),
+    )
+      .then(async (response) => {
+        if (!response.ok) throw new Error(`voice status: ${response.status}`);
+        return (await response.json()) as RuntimeVoiceStatus;
+      })
+      .then(
+        (next) => {
+          if (controller.signal.aborted) return;
+          updateStatus(next);
+          setError(false);
+        },
+        () => {
+          if (controller.signal.aborted) return;
+          updateStatus(null);
+          setError(true);
+        },
+      )
+      .finally(() => {
+        window.clearTimeout(timeoutId);
+        if (requestRef.current === controller) {
+          requestRef.current = null;
+          setLoading(false);
+        }
       });
-      if (!response.ok) throw new Error(`voice status: ${response.status}`);
-      const next = (await response.json()) as RuntimeVoiceStatus;
-      if (controller.signal.aborted) return;
-      updateStatus(next);
-      setError(false);
-    } catch {
-      if (controller.signal.aborted) return;
-      updateStatus(null);
-      setError(true);
-    } finally {
-      window.clearTimeout(timeoutId);
-      if (requestRef.current === controller) {
-        requestRef.current = null;
-        setLoading(false);
-      }
-    }
   }, [connected, enabled, localMicEnabled, updateStatus, visible]);
+  // Poll ticks and the retry button show the in-flight state themselves.
+  const refresh = useCallback(async () => {
+    if (!enabled || !connected || !localMicEnabled || !visible) return;
+    setLoading(true);
+    await fetchStatus();
+  }, [connected, enabled, fetchStatus, localMicEnabled, visible]);
 
   // Keep the RuntimeProvider's ready/recording transitions visible immediately
   // without replacing fresh RMS samples from this hook.
@@ -117,9 +163,7 @@ export function useContextRailVoice(enabled = true): ContextRailVoiceState {
   useEffect(() => {
     if (!enabled || !connected || !localMicEnabled) {
       requestRef.current?.abort();
-      updateStatus(null);
-      setError(false);
-      setLoading(false);
+      statusRef.current = null;
       return;
     }
 
@@ -127,12 +171,12 @@ export function useContextRailVoice(enabled = true): ContextRailVoiceState {
       setVisible(!document.hidden);
     };
     document.addEventListener("visibilitychange", onVisibilityChange);
-    void refresh();
+    void fetchStatus();
     return () => {
       requestRef.current?.abort();
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [connected, enabled, localMicEnabled, refresh, updateStatus]);
+  }, [connected, enabled, fetchStatus, localMicEnabled, updateStatus]);
 
   // Do not poll when the backend says voice is unavailable. The provider's
   // existing 15s status check (and visibility refresh above) will notice when
@@ -161,10 +205,7 @@ export function useContextRailVoice(enabled = true): ContextRailVoiceState {
   }, [connected, enabled, localMicEnabled, refresh, status?.ready, status?.recording, visible]);
 
   useEffect(() => {
-    if (!enabled || !connected || !localMicEnabled || !visible) {
-      setConfig(null);
-      return;
-    }
+    if (!enabled || !connected || !localMicEnabled || !visible) return;
     const controller = new AbortController();
     const timeoutId = window.setTimeout(
       () => controller.abort(),

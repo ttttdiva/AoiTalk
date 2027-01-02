@@ -77,8 +77,9 @@ async function mockConfirmationApis(page: Page, options: { otherOwner?: boolean 
 }
 
 async function models(page: Page) {
+  // 言語モデル is its own page; its 接続・ローカル tab holds the provider and model pickers.
+  if (!page.url().includes("/settings/llm-model")) await page.goto("/settings/llm-model?tab=base");
   const section = page.locator('[data-settings-surface="language-models"]');
-  await section.getByRole("button", { name: /言語モデル/ }).click();
   await expect(section.getByRole("combobox", { name: "LLMプロバイダー" })).toContainText("Gemini");
   await expect(section.getByRole("combobox", { name: "LLMモデル" })).toContainText("Fixture Base");
   return section;
@@ -142,10 +143,10 @@ test.describe("既存OpenAI無料枠の本人確認記録", () => {
     expect(fixture.writes.at(-1)).toEqual({ path: "/free-team/openai-confirmation", method: "DELETE", body: { expected_record_id: "fixture-record-2" } });
     await page.keyboard.press("Escape");
     const reloadedSection = page.locator('[data-settings-surface="language-models"]');
-    const routing = reloadedSection.getByRole("tab", { name: /Routing/ });
+    const routing = reloadedSection.getByRole("tab", { name: "認識・生成" });
     await routing.click();
     await expect(routing).toHaveAttribute("aria-selected", "true");
-    await reloadedSection.getByRole("tab", { name: /Base Model/ }).click();
+    await reloadedSection.getByRole("tab", { name: "接続・ローカル" }).click();
     await expect(reloadedSection.getByRole("combobox", { name: "LLMプロバイダー" })).toContainText("Gemini");
     await expect(reloadedSection.getByRole("combobox", { name: "LLMモデル" })).toContainText("Fixture Base");
     expect(fixture.writes).toHaveLength(4);

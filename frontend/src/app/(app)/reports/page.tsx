@@ -5,19 +5,16 @@ import useSWR from "swr";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
-import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
   BarChart3,
-  Clock,
   FolderKanban,
-  ListChecks,
-  Activity,
   ChevronLeft,
   ChevronRight,
   CircleDot,
   TimerReset,
+  SlidersHorizontal,
 } from "lucide-react";
 import {
   taskApi,
@@ -43,7 +40,7 @@ import { useTaskCompletionRefresh } from "@/hooks/use-task-completion-refresh";
 import { getUserSettings, patchUserSettings } from "@/lib/user-settings";
 import { useProject } from "@/contexts/project-context";
 import { useTheme } from "@/contexts/theme-context";
-import { useWorkspaceShellRegistration } from "@/components/layout/shell-context";
+import { Popover, PopoverTrigger, PopoverContent } from "@/components/ui/popover";
 import { TaskDetailModal } from "@/components/tasks/task-detail-modal";
 import { BucketBar } from "./reports-bucket-bar";
 import { ReportsEditDialog } from "./reports-edit-dialog";
@@ -66,7 +63,6 @@ import {
   type ReportsViewSettings,
   type EntryColumnLayout,
 } from "./reports-utils";
-import { ReportsWorkspaceNavigation } from "./reports-workspace-navigation";
 import { TaskBrowseScopePicker } from "@/components/tasks/task-browse-scope-picker";
 
 // SWR キャッシュキー。レポートページで一意なので固定文字列を使う（安定キー）。
@@ -727,253 +723,55 @@ export default function ReportsPage() {
           ? `プロジェクト: ${selectedProject.name}`
           : "プロジェクト未選択";
 
-  useWorkspaceShellRegistration({
-    id: "reports-workspace",
-    workspaceNavigation: (
-      <ReportsWorkspaceNavigation
-        scope={scope}
-        activeView={activeView}
-        period={period}
-        customFrom={customFrom}
-        customTo={customTo}
-        scopeLabel={reportsScopeLabel}
-        readOnly={reportsReadOnly || hasReadOnlyData}
-        weekOffset={weekOffset}
-        showScheduleFrames={showScheduleFrames}
-        canShowScheduleFrames={canShowScheduleFrames}
-        onScopeChange={handleScopeChange}
-        onActiveViewChange={setActiveView}
-        onPeriodChange={setPeriod}
-        onCustomFromChange={setCustomFrom}
-        onCustomToChange={setCustomTo}
-        onWeekOffsetChange={setWeekOffset}
-        onShowScheduleFramesChange={setShowScheduleFrames}
-        browseScope={browseScope}
-        browseProjects={browseProjects}
-        browseSpaces={browseSpaces}
-        participatingProjects={participatingProjects ?? projects ?? []}
-        participatingSpaces={participatingSpaces ?? spaces ?? []}
-        onBrowseScopeChange={handleBrowseScopeChange}
-      />
-    ),
-  });
-
   return (
     <div
-      className="flex min-h-full flex-col gap-4 bg-background p-4 pb-16 md:p-6"
+      className="flex min-h-full min-w-0 flex-col gap-4 bg-background p-3 pb-8 md:p-4"
       data-shell-workspace="reports"
       data-shell-region="reports-canvas"
     >
-      <header className="hidden shrink-0 items-center justify-between gap-4 border-b border-border/80 pb-4 md:flex">
-        <div className="flex min-w-0 items-center gap-3">
-          <div className="grid size-9 shrink-0 place-items-center rounded-md bg-primary/10 text-primary">
-            <BarChart3 className="size-5" aria-hidden="true" />
-          </div>
+      <header className="space-y-3 border-b border-border pb-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="min-w-0">
-            <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-muted-foreground">
-              Reports
-            </p>
-            <h1 className="truncate text-xl font-semibold tracking-tight">
-          {activeView === "timeline" ? "週間タイムライン" : "サマリー"}
-            </h1>
+            <h1 className="text-lg font-semibold">{activeView === "timeline" ? "週間タイムライン" : "作業レポート"}</h1>
+            <p className="truncate text-xs text-muted-foreground" title={reportsScopeLabel}>{reportsScopeLabel}</p>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(reportsReadOnly || hasReadOnlyData) && <span className="rounded border border-border px-2 py-1 text-xs text-muted-foreground">{browseReadOnly ? "明示参照・読み取り専用" : remoteReadOnly ? "リモート・読み取り専用" : "一部読み取り専用"}</span>}
+            <div role="group" aria-label="レポートのビュー" className="flex items-center gap-0.5 rounded border border-border bg-card p-0.5">
+              {([["summary", "サマリー"], ["timeline", "タイムライン"]] as const).map(([value,label]) => <Button key={value} type="button" variant={activeView === value ? "secondary" : "ghost"} size="sm" aria-pressed={activeView === value} onClick={() => setActiveView(value)}>{label}</Button>)}
+            </div>
+            <Popover>
+              <PopoverTrigger render={<Button variant="outline" size="sm" aria-label="詳細フィルター" />}><SlidersHorizontal aria-hidden="true" /> フィルター</PopoverTrigger>
+              <PopoverContent align="end" className="w-[min(24rem,calc(100vw-2rem))] max-h-[70vh] overflow-y-auto p-3">
+                <p className="font-semibold">詳細フィルター</p>
+                <TaskBrowseScopePicker browseScope={browseScope} projects={browseProjects} spaces={browseSpaces} participatingProjects={participatingProjects ?? projects ?? []} participatingSpaces={participatingSpaces ?? spaces ?? []} onBrowseScopeChange={handleBrowseScopeChange} />
+                {period === "this_week" && <label className="flex items-center gap-2 text-sm">
+                  <Checkbox checked={showScheduleFrames} disabled={!canShowScheduleFrames} onCheckedChange={checked => setShowScheduleFrames(checked === true)} /> 予定時間の枠を表示
+                </label>}
+              </PopoverContent>
+            </Popover>
           </div>
         </div>
-        <div className="flex flex-wrap items-center justify-end gap-2">
-          {(reportsReadOnly || hasReadOnlyData) && (
-            <span className="inline-flex items-center rounded-full border border-primary/35 bg-primary/10 px-2.5 py-1 text-xs text-primary">
-              {browseReadOnly
-                ? "明示参照・読み取り専用"
-                : remoteReadOnly
-                  ? "リモート・読み取り専用"
-                  : "一部読み取り専用"}
-            </span>
-          )}
-          <div className="inline-flex items-center gap-1 rounded-md border border-border bg-card p-1 text-xs">
-            {(["this_week", "this_month", "custom"] as const).map((value) => (
-              <button
-                key={value}
-                type="button"
-                onClick={() => setPeriod(value)}
-                aria-label={
-                  value === "this_week"
-                    ? "今週"
-                    : value === "this_month"
-                      ? "今月"
-                      : "カスタム"
-                }
-                className={`rounded px-2.5 py-1.5 transition-colors ${
-                  period === value
-                    ? "bg-primary text-primary-foreground"
-                    : "text-muted-foreground hover:bg-muted hover:text-foreground"
-                }`}
-              >
-                {value === "this_week" ? "W" : value === "this_month" ? "M" : "…"}
-              </button>
-            ))}
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+          <div role="group" aria-label="レポートの範囲" className="flex flex-wrap items-center gap-0.5">
+            {([["project","プロジェクト単位"],["space","スペース単位"],["all","全表示"]] as const).map(([value,label]) => <Button key={value} type="button" size="sm" variant={scope === value ? "secondary" : "ghost"} aria-pressed={scope === value} onClick={() => handleScopeChange(value)}>{label}</Button>)}
           </div>
-          {period === "custom" && (
-            <div className="flex items-center gap-1.5">
-              <Input
-                type="date"
-                value={customFrom}
-                onChange={(e) => setCustomFrom(e.target.value)}
-                className="h-8 w-32 bg-card text-xs"
-                aria-label="レポート開始日"
-              />
-              <span className="text-xs text-muted-foreground">–</span>
-              <Input
-                type="date"
-                value={customTo}
-                onChange={(e) => setCustomTo(e.target.value)}
-                className="h-8 w-32 bg-card text-xs"
-                aria-label="レポート終了日"
-              />
-            </div>
-          )}
-          {activeView === "timeline" && period === "this_week" && (
-            <div className="inline-flex items-center gap-1 rounded-md border border-border bg-card p-1 text-xs">
-              <Button
-                variant="ghost"
-                size="icon"
-                className="size-7"
-                onClick={() => setWeekOffset((offset) => offset - 1)}
-                aria-label="前の週"
-              >
-                <ChevronLeft className="size-3.5" />
-              </Button>
-              <span className="min-w-[96px] text-center text-[11px] text-muted-foreground">
-                {weekLabel}
-              </span>
-              <Button
-                variant="ghost"
-                size="icon"
-                className="size-7"
-                onClick={() => setWeekOffset((offset) => Math.min(offset + 1, 0))}
-                disabled={weekOffset >= 0}
-                aria-label="次の週"
-              >
-                <ChevronRight className="size-3.5" />
-              </Button>
-            </div>
-          )}
+          <div role="group" aria-label="レポートの期間" className="flex items-center gap-0.5 rounded border border-border bg-card p-0.5">
+            {([["this_week","今週"],["this_month","今月"],["custom","カスタム"]] as const).map(([value,label]) => <Button key={value} type="button" size="sm" variant={period === value ? "secondary" : "ghost"} aria-pressed={period === value} onClick={() => setPeriod(value)}>{label}</Button>)}
+          </div>
+          {period === "custom" && <div className="flex flex-wrap items-center gap-1.5">
+            <Input type="date" value={customFrom} onChange={e => setCustomFrom(e.target.value)} aria-label="レポート開始日" className="w-32" />
+            <span className="text-muted-foreground">–</span>
+            <Input type="date" value={customTo} onChange={e => setCustomTo(e.target.value)} aria-label="レポート終了日" className="w-32" />
+          </div>}
+          {period === "this_week" && <div className="flex items-center gap-1">
+            <Button size="icon-sm" variant="ghost" aria-label="前の週" onClick={() => setWeekOffset(offset => offset - 1)}><ChevronLeft /></Button>
+            <span className="min-w-24 text-center text-xs font-medium tabular-nums">{weekLabel}</span>
+            <Button size="icon-sm" variant="ghost" aria-label="次の週" disabled={weekOffset >= 0} onClick={() => setWeekOffset(offset => Math.min(offset + 1, 0))}><ChevronRight /></Button>
+            {weekOffset !== 0 && <Button size="sm" variant="ghost" onClick={() => setWeekOffset(0)}>今週に戻す</Button>}
+          </div>}
         </div>
       </header>
-      {/* ヘッダー */}
-      <div className="flex flex-wrap items-center gap-3 md:hidden">
-        <Tabs value={scope} onValueChange={(v) => handleScopeChange(v as ScopeMode)}>
-          <TabsList>
-            <TabsTrigger value="project">プロジェクト単位</TabsTrigger>
-            <TabsTrigger value="space">スペース単位</TabsTrigger>
-            <TabsTrigger value="all">全表示</TabsTrigger>
-          </TabsList>
-        </Tabs>
-
-        <div className="text-xs text-muted-foreground">
-          {browseScope
-            ? `参照: ${browseScopeResource?.name ?? browseScope.id}`
-            : scope === "all"
-            ? "全プロジェクト横断"
-            : scope === "space"
-              ? selectedSpace
-                ? `スペース: ${selectedSpace.name}`
-                : "スペース未選択"
-              : selectedProject
-                ? `プロジェクト: ${selectedProject.name}`
-                : "プロジェクト未選択"}
-        </div>
-
-        <div className="ml-auto flex flex-wrap items-center gap-3">
-          <Tabs
-            value={period}
-            onValueChange={(v) => setPeriod(v as PeriodPreset)}
-          >
-            <TabsList>
-              <TabsTrigger value="this_week">今週</TabsTrigger>
-              <TabsTrigger value="this_month">今月</TabsTrigger>
-              <TabsTrigger value="custom">カスタム</TabsTrigger>
-            </TabsList>
-          </Tabs>
-
-          {period === "custom" && (
-            <div className="flex items-center gap-2">
-              <Input
-                type="date"
-                value={customFrom}
-                onChange={(e) => setCustomFrom(e.target.value)}
-                className="w-36"
-              />
-              <span className="text-sm text-muted-foreground">~</span>
-              <Input
-                type="date"
-                value={customTo}
-                onChange={(e) => setCustomTo(e.target.value)}
-                className="w-36"
-              />
-            </div>
-          )}
-
-          {period === "this_week" && (
-            <div className="flex items-center gap-2">
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => setWeekOffset((o) => o - 1)}
-              >
-                <ChevronLeft className="size-4" />
-                前の週
-              </Button>
-              <span className="text-sm font-medium min-w-[120px] text-center">
-                {weekLabel}
-              </span>
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => setWeekOffset((o) => o + 1)}
-                disabled={weekOffset >= 0}
-              >
-                次の週
-                <ChevronRight className="size-4" />
-              </Button>
-              {weekOffset !== 0 && (
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={() => setWeekOffset(0)}
-                >
-                  今週
-                </Button>
-              )}
-            </div>
-          )}
-          {period === "this_week" && (
-            <label
-              className={`flex items-center gap-2 rounded-md border px-3 py-2 text-sm ${
-                canShowScheduleFrames
-                  ? "border-border text-foreground"
-                  : "border-border/60 text-muted-foreground"
-              }`}
-            >
-              <Checkbox
-                checked={showScheduleFrames}
-                disabled={!canShowScheduleFrames}
-                onCheckedChange={(checked) =>
-                  setShowScheduleFrames(checked === true)
-                }
-              />
-              <span>予定時間の枠を表示</span>
-            </label>
-          )}
-          <TaskBrowseScopePicker
-            className="w-full basis-full"
-            browseScope={browseScope}
-            projects={browseProjects}
-            spaces={browseSpaces}
-            participatingProjects={participatingProjects ?? projects ?? []}
-            participatingSpaces={participatingSpaces ?? spaces ?? []}
-            onBrowseScopeChange={handleBrowseScopeChange}
-          />
-        </div>
-      </div>
 
       {loading ? (
         <div className="space-y-4">
@@ -1006,53 +804,11 @@ export default function ReportsPage() {
         </div>
       ) : (
         <>
-          {/* サマリーカード */}
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-            <Card size="sm" className="border-border/80 bg-card/80">
-              <CardHeader className="flex-row items-center justify-between space-y-0 pb-2">
-                <CardTitle className="text-[11px] font-semibold uppercase tracking-[0.12em] text-muted-foreground">
-                  合計作業時間
-                </CardTitle>
-                <Clock className="size-4 text-primary" aria-hidden="true" />
-              </CardHeader>
-              <CardContent>
-                <p className="text-3xl font-semibold tracking-tight">
-                  {formatSeconds(report.summary.total_seconds)}
-                </p>
-                <p className="mt-1 text-xs text-muted-foreground">
-                  {period === "this_month" ? "今月" : period === "custom" ? "カスタム期間" : "今週"}の集計
-                </p>
-              </CardContent>
-            </Card>
-            <Card size="sm" className="border-border/80 bg-card/80">
-              <CardHeader className="flex-row items-center justify-between space-y-0 pb-2">
-                <CardTitle className="text-[11px] font-semibold uppercase tracking-[0.12em] text-muted-foreground">
-                  エントリ数
-                </CardTitle>
-                <ListChecks className="size-4 text-primary" aria-hidden="true" />
-              </CardHeader>
-              <CardContent>
-                <p className="text-3xl font-semibold tracking-tight">
-                  {report.summary.entry_count}
-                </p>
-                <p className="mt-1 text-xs text-muted-foreground">記録済みのタイムエントリ</p>
-              </CardContent>
-            </Card>
-            <Card size="sm" className="border-border/80 bg-card/80">
-              <CardHeader className="flex-row items-center justify-between space-y-0 pb-2">
-                <CardTitle className="text-[11px] font-semibold uppercase tracking-[0.12em] text-muted-foreground">
-                  計測中
-                </CardTitle>
-                <Activity className="size-4 text-primary" aria-hidden="true" />
-              </CardHeader>
-              <CardContent>
-                <p className="text-3xl font-semibold tracking-tight">
-                  {report.summary.active_entries}
-                </p>
-                <p className="mt-1 text-xs text-muted-foreground">現在進行中のエントリ</p>
-              </CardContent>
-            </Card>
-          </div>
+          <dl className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,12rem),1fr))] gap-px overflow-hidden rounded-md border border-border bg-border">
+            <div className="bg-card px-3 py-2.5"><dt className="text-xs text-muted-foreground">合計作業時間</dt><dd className="mt-1 text-xl font-semibold tabular-nums">{formatSeconds(report.summary.total_seconds)}</dd></div>
+            <div className="bg-card px-3 py-2.5"><dt className="text-xs text-muted-foreground">エントリ数</dt><dd className="mt-1 text-xl font-semibold tabular-nums">{report.summary.entry_count}</dd></div>
+            <div className="bg-card px-3 py-2.5"><dt className="text-xs text-muted-foreground">計測中</dt><dd className="mt-1 text-xl font-semibold tabular-nums">{report.summary.active_entries}</dd></div>
+          </dl>
 
           {/* 週間タイムライン */}
           {activeView === "timeline" && period === "this_week" && (
@@ -1124,7 +880,7 @@ export default function ReportsPage() {
                       ))}
                     </div>
                   ) : (
-                    <p className="py-8 text-center text-sm text-muted-foreground">プロジェクト別の記録はありません。</p>
+                    <p className="py-1 text-sm text-muted-foreground">プロジェクト別の記録はありません。</p>
                   )}
                 </CardContent>
               </Card>
@@ -1149,7 +905,7 @@ export default function ReportsPage() {
                             </span>
                             <div
                               className="w-full rounded-t bg-primary/80 transition-all group-hover:bg-primary"
-                              style={{ height: `${Math.max(8, Math.round(ratio * 136))}px` }}
+                              style={{ height: `${Math.max(0, Math.round(ratio * 136))}px` }}
                               title={`${bucket.label}: ${formatSeconds(bucket.seconds)}`}
                             />
                             <span className="max-w-full truncate text-[10px] text-muted-foreground">
@@ -1160,7 +916,7 @@ export default function ReportsPage() {
                       })}
                     </div>
                   ) : (
-                    <p className="py-8 text-center text-sm text-muted-foreground">日別の記録はありません。</p>
+                    <p className="py-1 text-sm text-muted-foreground">日別の記録はありません。</p>
                   )}
                 </CardContent>
               </Card>
@@ -1213,7 +969,7 @@ export default function ReportsPage() {
                         );
                       })
                   ) : (
-                    <p className="px-5 py-8 text-center text-sm text-muted-foreground">現在計測中のエントリはありません。</p>
+                    <p className="px-3 py-1 text-sm text-muted-foreground">現在計測中のエントリはありません。</p>
                   )}
                 </CardContent>
               </Card>

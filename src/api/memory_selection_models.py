@@ -14,7 +14,7 @@ class MemorySelectionStage(BaseModel):
     pipeline: Literal["automatic_context_memory"]
     stage: MemoryStage
     status: MemoryStatus
-    engine: Literal["host", "jev", "eg2"]
+    engine: Literal["host", "jev", "gemini-decision-2", "d1-2b", "torchcast-decision-4b-v1.3", "eg2"]
     reason: str | None = Field(default=None, max_length=96)
     candidate_count: int | None = Field(default=None, ge=0, le=10000)
     selected_count: int | None = Field(default=None, ge=0, le=10000)
@@ -26,7 +26,7 @@ class MemorySelectionItem(BaseModel):
     version: int = Field(ge=1)
     candidate_rank: int = Field(ge=1, le=10000)
     selected: bool
-    selection_reason: Literal["pinned", "keyword_and_scope_match", "semantic_match", "scope_priority", "context_budget_exceeded", "jev_low_relevance", "jev_not_evaluated"] | None
+    selection_reason: Literal["pinned", "keyword_and_scope_match", "semantic_match", "scope_priority", "context_budget_exceeded", "jev_low_relevance", "jev_not_evaluated", "d1_low_relevance", "d1_not_evaluated"] | None
     weighted_score: float | None = Field(default=None, ge=0, le=1)
     jev_relevance: float | None = Field(default=None, ge=0, le=1)
     semantic_score: float | None = Field(default=None, ge=-1, le=1)

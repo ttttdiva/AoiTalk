@@ -30,6 +30,7 @@ class JsonToolCallRecord:
     tool: str
     arguments: dict[str, Any]
     result: str
+    executed: bool = True
 
     @property
     def successful(self) -> bool:
@@ -103,7 +104,7 @@ def run_json_tool_loop(
         if name and name.strip()
     }
 
-    # Breaker behavior is opt-in for generic JSON loops. Agent Team v3 callers
+    # Breaker behavior is opt-in for generic JSON loops. Agent capability callers
     # pass a shared breaker explicitly; ordinary callers retain their historic
     # configured round budget.
     active_failure_breaker = failure_breaker
@@ -221,6 +222,7 @@ def run_json_tool_loop(
             active_failure_breaker is not None
             and active_failure_breaker.is_open(family, scope)
         ):
+            executed = False
             tool_result = json.dumps(
                 {
                     "success": False,
@@ -231,7 +233,7 @@ def run_json_tool_loop(
                 ensure_ascii=False,
             )
         else:
-            tool_result = execute_json_tool_call(
+            tool_result, executed = _execute_json_tool_call_with_provenance(
                 registry,
                 provider_tool_name,
                 arguments,
@@ -257,6 +259,7 @@ def run_json_tool_loop(
                 tool=tool_name,
                 arguments=dict(observable_arguments),
                 result=str(tool_result),
+                executed=executed,
             )
         )
         safe_action = json.dumps(
@@ -381,9 +384,22 @@ def execute_json_tool_call(
     *,
     fallback_request: str | None = None,
 ) -> str:
+    output, _ = _execute_json_tool_call_with_provenance(
+        registry, tool_name, arguments, fallback_request=fallback_request
+    )
+    return output
+
+
+def _execute_json_tool_call_with_provenance(
+    registry: ToolRegistry,
+    tool_name: str,
+    arguments: dict[str, Any],
+    *,
+    fallback_request: str | None = None,
+) -> tuple[str, bool]:
     tool = registry.get(tool_name)
     if tool is None:
-        return "Tool not found: unavailable"
+        return "Tool not found: unavailable", False
 
     normalized_args = _normalize_arguments(
         tool,
@@ -400,13 +416,13 @@ def execute_json_tool_call(
         )
     )
     if result.success:
-        return result.output
+        return result.output, result.executed
     # Preserve machine-readable failures produced by RegistryToolRouter.
     # JSON-loop callers and the circuit breaker need error_code/retryable/
     # diagnostic_code rather than a flattened natural-language exception.
     if parse_structured_tool_failure(result.output) is not None:
-        return result.output
-    return f"Tool execution error: {result.error or result.output}"
+        return result.output, result.executed
+    return f"Tool execution error: {result.error or result.output}", result.executed
 
 
 def _tool_spec(tool: ToolDefinition) -> dict[str, Any]:

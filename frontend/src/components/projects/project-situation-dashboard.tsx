@@ -30,23 +30,32 @@ import {
   type KnowledgeCaptureNotificationTarget,
 } from "@/lib/knowledge-capture";
 import {
+  getProjectTaskEffectiveStatus,
+  getProjectTaskLatestActivityAt,
   normalizeProjectOperations,
   projectWorkStateLabel,
-  type ProjectWork,
+  selectProjectWorkByTask,
+  sortProjectSituationTasks,
 } from "./project-situation-model";
 
+const AUTO_REFRESH_INTERVAL_MS = 30_000;
+const AUTO_REFRESH_COOLDOWN_MS = 2_000;
+
 type Source<T> = {
+  scopeKey: string;
   key: string;
   data: T | null;
   error: string | null;
   checkedAt: string | null;
 };
 function useSource<T>(
+  scopeKey: string,
   key: string,
   enabled: boolean,
   loader: (signal: AbortSignal) => Promise<T>,
 ) {
   const [source, setSource] = useState<Source<T>>({
+    scopeKey: "",
     key: "",
     data: null,
     error: null,
@@ -59,6 +68,7 @@ function useSource<T>(
       .then((data) => {
         if (!controller.signal.aborted)
           setSource({
+            scopeKey,
             key,
             data,
             error: null,
@@ -68,6 +78,7 @@ function useSource<T>(
       .catch(() => {
         if (!controller.signal.aborted)
           setSource({
+            scopeKey,
             key,
             data: null,
             error: "取得できませんでした",
@@ -75,10 +86,35 @@ function useSource<T>(
           });
       });
     return () => controller.abort();
-  }, [key, enabled, loader]);
-  return source.key === key && enabled
-    ? { ...source, loading: false }
-    : { key, data: null, error: null, checkedAt: null, loading: enabled };
+  }, [scopeKey, key, enabled, loader]);
+  if (!enabled) {
+    return {
+      scopeKey,
+      key,
+      data: null,
+      error: null,
+      checkedAt: null,
+      loading: false,
+      refreshing: false,
+    };
+  }
+  if (source.scopeKey === scopeKey) {
+    if (source.key === key) {
+      return { ...source, loading: false, refreshing: false };
+    }
+    if (source.data !== null) {
+      return { ...source, loading: false, refreshing: true };
+    }
+  }
+  return {
+    scopeKey,
+    key,
+    data: null,
+    error: null,
+    checkedAt: null,
+    loading: true,
+    refreshing: false,
+  };
 }
 async function readJson(url: string, signal: AbortSignal): Promise<unknown> {
   const response = await fetch(url, {
@@ -110,6 +146,7 @@ function taskState(status: string): string {
         in_progress: "進行中",
         on_hold: "保留",
         review: "レビュー中",
+        blocked: "停止中",
         closed: "完了",
       } as Record<string, string>
     )[status] ?? status
@@ -125,7 +162,7 @@ function taskAssignee(task: Task): string {
 }
 function preparationQuestions(task: Task): string[] {
   if (
-    task.status === "closed" ||
+    getProjectTaskEffectiveStatus(task) === "closed" ||
     task.metadata?.agent_triage_status !== "needs_user"
   )
     return [];
@@ -186,10 +223,8 @@ function ProjectSituationContent({
   const runtime = useOptionalRuntimeContext();
   const features = runtime?.runtimeFeatures?.application_features;
   const operationsKnown =
-    typeof features?.virtual_company === "boolean" &&
     typeof features?.autonomous_agent_runtime === "boolean";
   const operationsEnabled =
-    features?.virtual_company === true &&
     features?.autonomous_agent_runtime === true;
   const [revision, setRevision] = useState(0);
   const [showAll, setShowAll] = useState(false);
@@ -201,7 +236,36 @@ function ProjectSituationContent({
   const [reviewLoading, setReviewLoading] = useState<string | null>(null);
   const [reviewError, setReviewError] = useState<string | null>(null);
   const reviewController = useRef<AbortController | null>(null);
+  const lastAutoRefreshRef = useRef<number>(0);
   useEffect(() => () => reviewController.current?.abort(), []);
+  useEffect(() => {
+    const triggerAutoRefresh = () => {
+      if (
+        typeof document !== "undefined" &&
+        document.visibilityState !== "visible"
+      ) {
+        return;
+      }
+      const now = Date.now();
+      if (now - lastAutoRefreshRef.current < AUTO_REFRESH_COOLDOWN_MS) return;
+      lastAutoRefreshRef.current = now;
+      setRevision((value) => value + 1);
+    };
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") triggerAutoRefresh();
+    };
+    window.addEventListener("focus", triggerAutoRefresh);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    const intervalId = window.setInterval(
+      triggerAutoRefresh,
+      AUTO_REFRESH_INTERVAL_MS,
+    );
+    return () => {
+      window.removeEventListener("focus", triggerAutoRefresh);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      window.clearInterval(intervalId);
+    };
+  }, []);
   const key = `${projectId}:${revision}`;
   const loadTasks = useCallback(
     async (signal: AbortSignal) => {
@@ -209,7 +273,7 @@ function ProjectSituationContent({
         // Projects also exposes explicitly readable admin-only targets.
         // Re-authorize this concrete view rather than using participation scope.
         { browse_project_id: projectId },
-        { signal },
+        { signal, cache: "no-store" },
       );
       if (tasks.some((task) => task.project_id !== projectId))
         throw new Error("タスクのProjectを確認できませんでした");
@@ -263,14 +327,15 @@ function ProjectSituationContent({
     (signal: AbortSignal) => loadCandidates("draft_ready", signal),
     [loadCandidates],
   );
-  const tasks = useSource(key, true, loadTasks);
+  const tasks = useSource(projectId, key, true, loadTasks);
   const operations = useSource(
+    `${projectId}:${operationsEnabled}`,
     `${key}:${operationsEnabled}`,
     operationsEnabled,
     loadOperations,
   );
-  const questions = useSource(key, true, loadQuestions);
-  const drafts = useSource(key, true, loadDrafts);
+  const questions = useSource(projectId, key, true, loadQuestions);
+  const drafts = useSource(projectId, key, true, loadDrafts);
 
   const openCandidate = useCallback(
     async (item: KnowledgeCaptureCandidate) => {
@@ -406,26 +471,25 @@ function ProjectSituationContent({
     canWrite,
     taskBrowseSuffix,
   ]);
-  const rootTasks = (tasks.data ?? [])
-    .filter((task) => !task.parent_task_id)
-    .sort(
-      (left, right) =>
-        Number(left.status === "closed") - Number(right.status === "closed"),
-    );
-  const completed = rootTasks.filter((task) => task.status === "closed").length;
-  const inProgress = rootTasks.filter(
-    (task) => task.status === "in_progress",
-  ).length;
-  const visibleTasks = showAllTasks ? rootTasks : rootTasks.slice(0, 6);
-  const workByTask = new Map<string, ProjectWork>();
   // Attention is paged independently and can contain a task's Work beyond
   // current_work. Do not label that already-received association as absent.
-  for (const work of [
-    ...(operations.data?.work ?? []),
-    ...(operations.data?.attention ?? []),
-  ])
-    if (work.taskId && !workByTask.has(work.taskId))
-      workByTask.set(work.taskId, work);
+  const workByTask = selectProjectWorkByTask(
+    operations.data?.work ?? [],
+    operations.data?.attention ?? [],
+  );
+  const rootTasks = sortProjectSituationTasks(
+    (tasks.data ?? []).filter(
+      (task) => !task.parent_task_id && !task.deleted_at && !task.archived_at,
+    ),
+    workByTask,
+  );
+  const completed = rootTasks.filter(
+    (task) => getProjectTaskEffectiveStatus(task) === "closed",
+  ).length;
+  const inProgress = rootTasks.filter(
+    (task) => getProjectTaskEffectiveStatus(task) === "in_progress",
+  ).length;
+  const visibleTasks = showAllTasks ? rootTasks : rootTasks.slice(0, 6);
   const noCoverage =
     !operationsEnabled ||
     !tasks.data ||
@@ -722,6 +786,8 @@ function ProjectSituationContent({
                 {visibleTasks.map((task) => {
                   const work = workByTask.get(task.id);
                   const prep = preparationQuestions(task);
+                  const effectiveStatus = getProjectTaskEffectiveStatus(task);
+                  const activityAt = getProjectTaskLatestActivityAt(task, work);
                   return (
                     <li
                       key={task.id}
@@ -731,7 +797,7 @@ function ProjectSituationContent({
                         <div className="min-w-0 flex-1">
                           <div className="mb-1 flex flex-wrap items-center gap-2">
                             <Badge variant="outline" className="text-xs">
-                              {taskState(task.status)}
+                              {taskState(effectiveStatus)}
                             </Badge>
                             <h3 className="min-w-0 text-base font-semibold [overflow-wrap:anywhere]">
                               {task.title}
@@ -739,7 +805,10 @@ function ProjectSituationContent({
                           </div>
                           <p className="flex flex-wrap gap-x-3 gap-y-1 text-xs text-muted-foreground">
                             <span>{taskAssignee(task)}</span>
-                            <span>更新 {time(task.updated_at)}</span>
+                            <span>更新 {time(activityAt)}</span>
+                            {task.has_recurrence && task.effective_start_at ? (
+                              <span>次回 {time(task.effective_start_at)}</span>
+                            ) : null}
                           </p>
                         </div>
                         <Link

@@ -1,4 +1,10 @@
+import { SharedCharacterLink } from "../../../components/shared-character-link";
+import {
+  appliedSharedProfile,
+  SharedCharacterAppliedProfile,
+} from "../../../components/shared-character-applied-profile";
 import {NativeRigSettings} from '../../../features/characters/rig-settings';
+import { NativeDrama3TtsSettings } from '../../../features/characters/drama3-tts-settings';
 import { useChatAvatarPreference } from '../../../features/characters/use-chat-avatar-preference';
 import React, { useCallback, useMemo, useRef, useState } from "react";
 import { Alert, Pressable, StyleSheet, View } from "react-native";
@@ -248,6 +254,11 @@ export default function SettingsCharacterScreen() {
             const enabled = isCharacterEnabled(character);
             const selected =
               enabled && character.slug === selectedCharacter?.slug;
+            // リンク中は会話で使われる適用中の共有版を、そうでなければ行の値を示す。
+            const applied = appliedSharedProfile(character);
+            const preview = applied
+              ? applied.description || applied.personality_summary
+              : character.description || character.personality_summary;
             return (
               <Pressable
                 key={character.id}
@@ -300,6 +311,7 @@ export default function SettingsCharacterScreen() {
                     >
                       {character.character_type || "assistant"}
                     </Chip>
+                    {character.shared_character_id ? <Chip compact style={styles.metaChip} textStyle={styles.metaChipText}>{character.shared_profile_snapshot?.profile?.kind === "u1" ? "独自版_U1" : "一般版"}{character.shared_link?.has_update ? "・更新あり" : ""}</Chip> : null}
                     {character.model ? (
                       <Chip
                         compact
@@ -310,12 +322,12 @@ export default function SettingsCharacterScreen() {
                       </Chip>
                     ) : null}
                   </View>
-                  {character.description || character.personality_summary ? (
+                  {preview ? (
                     <Text
                       style={styles.characterDescription}
                       numberOfLines={3}
                     >
-                      {character.description || character.personality_summary}
+                      {preview}
                     </Text>
                   ) : null}
                 </Surface>
@@ -349,6 +361,16 @@ export default function SettingsCharacterScreen() {
           現在のキャラクターでチャットを開始
         </Button>
       </Surface>
+      {selectedCharacter && appliedSharedProfile(selectedCharacter) ? (
+        <SharedCharacterAppliedProfile
+          character={selectedCharacter}
+          onOpenSharedCharacters={() => router.push("/(tabs)/settings/shared-character")}
+        />
+      ) : selectedCharacter?.shared_character_id ? (
+        <Text style={{ marginHorizontal: 16 }}>説明・性格・口調・会話例は共有キャラクターの適用版が会話で使われます。</Text>
+      ) : null}
+      {isAuthenticated && selectedCharacter && <SharedCharacterLink key={selectedCharacter.id} characterId={selectedCharacter.id} characterName={selectedCharacter.name} initial={selectedCharacter} sharedId={(selectedCharacter as ManagedCharacter & { shared_character_id?: string | null }).shared_character_id} onChanged={() => void loadCharacters()} />}
+      {selectedCharacter ? <NativeDrama3TtsSettings key={`drama3:${selectedCharacter.id}`} character={selectedCharacter} isAuthenticated={isAuthenticated} onSaved={() => void loadCharacters()} /> : null}
       {isAuthenticated&&selectedCharacter&&<NativeRigSettings key={selectedCharacter.id+':'+(user?.user_id??'')} characterId={selectedCharacter.id} characterName={selectedCharacter.name}/>}
     </ScreenShell>
   );

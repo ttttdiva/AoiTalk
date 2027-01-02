@@ -13,7 +13,7 @@ from datetime import datetime
 from os import PathLike
 from typing import Any, Callable, Literal, Optional
 
-from fastapi import HTTPException
+from starlette.exceptions import HTTPException
 from pydantic import BaseModel, Field
 
 from ....services.task_management._shared import (
@@ -31,7 +31,7 @@ class CreateTaskPayload(BaseModel):
     knowledge_node_id: Optional[str] = None
     title: str
     description: Optional[str] = None
-    status: str = "todo"
+    status: str = "open"
     priority: Optional[str] = None
     start_at: Optional[str] = None
     end_at: Optional[str] = None
@@ -106,6 +106,13 @@ class TaskReferencePayload(BaseModel):
     metadata: Optional[dict[str, Any]] = None
 
 
+class OccurrenceCancellation(BaseModel):
+    mode: Literal["single", "future"]
+    task_id: str
+    original_start_at: str
+    expected_updated_at: str
+
+
 class OccurrenceUpdatePayload(BaseModel):
     """Patch payload for a materialized task occurrence.
 
@@ -178,7 +185,9 @@ class TimeLogPayload(BaseModel):
 
 
 class NotificationSettingsPayload(BaseModel):
+    # edition:personal begin voice
     discord_webhook_url: Optional[str] = None
+    # edition:personal end voice
     default_reminder_offsets: Optional[list[int]] = None
     notify_overdue: Optional[bool] = None
 
@@ -419,7 +428,6 @@ class TaskRouterContext:
     sanitize_file_name: Callable
     validate_project_relative_path: Callable
     unique_target_path: Callable
-    write_unique_target_file: Callable
     attachment_kind: Callable
     serialize_attachment: Callable
     serialize_task_reference: Callable
@@ -449,3 +457,4 @@ class TaskRouterContext:
     # ``None`` は ``AOITALK_WORKSPACES_DIR`` 由来の既定 root へ委ねる意味で、
     # 既存の呼び出し（テスト・外部利用）を壊さないための keyword-only 既定値。
     workspace_root: "str | PathLike[str] | None" = field(default=None, kw_only=True)
+    person_broadcaster: Any = field(default=None, kw_only=True)

@@ -99,54 +99,6 @@ export function getSettingsScrollContainer(
   );
 }
 
-function getSettingsSection(
-  category: string,
-  root?: ParentNode,
-): HTMLElement | null {
-  if (typeof document === "undefined" && !root) return null;
-  const searchRoot = root ?? document;
-  // Category ids are registry-owned values, so an id selector is safe here;
-  // use the data attribute as a fallback for test/embedded shell mounts.
-  return (
-    (searchRoot.querySelector<HTMLElement>(`#${category}`) as HTMLElement | null) ??
-    searchRoot.querySelector<HTMLElement>(
-      `[data-settings-group="${category}"]`,
-    )
-  );
-}
-
-/**
- * Move one Settings category into view and focus its heading without moving
- * any outer/root scroller.  Returns false when the page or target has not
- * mounted yet so callers can retry after an async section render.
- */
-export function scrollSettingsCategory(
-  category: string,
-  options: {
-    behavior?: SettingsScrollBehavior;
-    focus?: boolean;
-    root?: ParentNode;
-  } = {},
-): boolean {
-  const { behavior = "smooth", focus = true, root } = options;
-  const container = getSettingsScrollContainer(root);
-  const section = getSettingsSection(category, root);
-  if (!container || !section || !container.contains(section)) return false;
-
-  const didScroll = scrollSettingsElement(section, {
-    behavior,
-    focus: false,
-    root,
-  });
-  if (!didScroll) return false;
-
-  if (focus) {
-    const heading = section.querySelector<HTMLElement>("h2") ?? section;
-    heading.focus?.({ preventScroll: true });
-  }
-  return true;
-}
-
 /**
  * Scroll an already-mounted direct target (including a nested target frame)
  * inside the Shared Shell viewport.  Disclosure opening/focus remains the

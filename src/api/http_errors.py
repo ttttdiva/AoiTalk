@@ -1,4 +1,4 @@
-"""Safe HTTP error boundary helpers for FastAPI applications."""
+"""Secret-free HTTP responses and diagnostics for application operations."""
 
 from __future__ import annotations
 
@@ -10,16 +10,19 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse
-from starlette.exceptions import HTTPException as StarletteHTTPException
+from src.runtime_paths import SOURCE_ROOT
+from src.api.operations import Application
+from src.api.operations.connection import client_gone
+from starlette.exceptions import HTTPException
+from starlette.requests import ClientDisconnect, Request
+from starlette.responses import JSONResponse
 
 from src.config_errors import CharacterLookupErrorCategory, _safe_identifier
-from src.llm.generation_error import GenerationErrorKind, user_message_for_generation_kind
+from src.llm.generation_error import GenerationErrorKind, is_canonical_generation_message
 
 logger = logging.getLogger(__name__)
 
-_PROJECT_ROOT = Path(__file__).resolve().parents[2]
+_PROJECT_ROOT = SOURCE_ROOT
 _SAFE_DIAGNOSTIC_CHARS = re.compile(r"[^A-Za-z0-9_.-]+")
 _MAX_EXCEPTION_CLASS_LENGTH = 96
 _MAX_SOURCE_PATH_LENGTH = 128
@@ -131,10 +134,12 @@ _SAFE_CONSUMER_UNAVAILABLE_CODES = frozenset(
     {
         CONSUMER_UNAVAILABLE_CATEGORY,
         "consumer_auth_unavailable",
+        # edition:personal begin personal-ai
         "muse_canonical_binding_not_configured",
         "muse_session_unavailable",
         "muse_service_unavailable",
         "grok_bot_service_unavailable",
+        # edition:personal end personal-ai
         "provider_unavailable",
     }
 )
@@ -287,16 +292,17 @@ def whitelist_error_detail(
         # caller-supplied message are treated as untrusted and downgraded to
         # the generic internal payload; this keeps arbitrary dicts from
         # becoming a message injection path.
-        expected_message = user_message_for_generation_kind(code)
-        if (
-            code not in _SAFE_LLM_ERROR_CODES
-            or expected_message is None
-            or detail.get("message") != expected_message
+        # The message may name the provider that answered (for example
+        # DeepSeek), so accept any canonical per-provider variant of the
+        # allowlisted kind rather than a single OpenAI-worded string.
+        supplied_message = detail.get("message")
+        if code not in _SAFE_LLM_ERROR_CODES or not is_canonical_generation_message(
+            code, supplied_message
         ):
             category = INTERNAL_ERROR_CATEGORY
             code = INTERNAL_ERROR_CODE
         else:
-            message = expected_message
+            message = supplied_message
             # Retryability is derived from the canonical code.  Ignore any
             # caller-provided ``retryable`` field, which is untrusted input.
             retryable = code in _RETRYABLE_LLM_ERROR_CODES
@@ -342,13 +348,13 @@ def _json_error_response(
     )
 
 
-def register_http_error_handlers(app: FastAPI) -> None:
+def register_http_error_handlers(app: Application) -> None:
     """Register secret-free handlers for unhandled API failures."""
 
-    @app.exception_handler(StarletteHTTPException)
+    @app.exception_handler(HTTPException)
     async def starlette_http_exception_handler(
         request: Request,
-        exc: StarletteHTTPException,
+        exc: HTTPException,
     ) -> JSONResponse:
         if exc.status_code < 500:
             return _json_error_response(
@@ -357,13 +363,24 @@ def register_http_error_handlers(app: FastAPI) -> None:
                 headers=dict(exc.headers or {}),
             )
         payload = whitelist_error_detail(exc.detail, request)
-        logger.error(
-            "HTTP %s without safe detail at %s %s trace_id=%s",
-            exc.status_code,
-            request.method,
-            request.url.path,
-            payload["trace_id"],
-        )
+        if payload["category"] == INTERNAL_ERROR_CATEGORY:
+            logger.error(
+                "HTTP %s without safe detail at %s %s trace_id=%s",
+                exc.status_code,
+                request.method,
+                request.url.path,
+                payload["trace_id"],
+            )
+        else:
+            logger.warning(
+                "HTTP %s at %s %s category=%s code=%s trace_id=%s",
+                exc.status_code,
+                request.method,
+                request.url.path,
+                payload["category"],
+                payload["code"],
+                payload["trace_id"],
+            )
         return _json_error_response(status_code=exc.status_code, detail=payload)
 
     @app.exception_handler(Exception)
@@ -371,24 +388,18 @@ def register_http_error_handlers(app: FastAPI) -> None:
         request: Request,
         exc: Exception,
     ) -> JSONResponse:
+        if client_gone(request.scope, exc):
+            # Let the transport release the request. There is no client for
+            # a fallback response, even when the first header failed.
+            raise exc
         if isinstance(exc, HTTPException):
-            if exc.status_code < 500:
-                return _json_error_response(
-                    status_code=exc.status_code,
-                    detail=exc.detail,
-                    headers=dict(exc.headers or {}),
-                )
-            payload = whitelist_error_detail(exc.detail, request)
-            logger.error(
-                "HTTPException without safe detail at %s %s trace_id=%s",
-                request.method,
-                request.url.path,
-                payload["trace_id"],
-            )
-            return _json_error_response(status_code=exc.status_code, detail=payload)
+            return await starlette_http_exception_handler(request, exc)
 
         payload = build_internal_error_payload(request)
-        exception_class, source_frame = _safe_unhandled_exception_metadata(exc)
+        diagnostic = exc
+        if isinstance(exc, ClientDisconnect) and isinstance(exc.__context__, OSError):
+            diagnostic = exc.__context__
+        exception_class, source_frame = _safe_unhandled_exception_metadata(diagnostic)
         logger.error(
             "Unhandled exception at %s %s trace_id=%s request_id=%s "
             "exception_class=%s source_frame=%s",

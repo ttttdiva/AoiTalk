@@ -23,7 +23,10 @@ type ShortcutSection = {
 const SHORTCUT_SECTIONS: ShortcutSection[] = [
   {
     title: "チャット",
-    items: CHAT_SHORTCUT_HELP_ITEMS,
+    items: [
+      { keys: ["Alt", "Shift", "D"], description: "AoiDotsを開閉（どの画面からでも）" },
+      ...CHAT_SHORTCUT_HELP_ITEMS,
+    ],
   },
   {
     title: "ページ移動",
@@ -91,6 +94,7 @@ const SHORTCUT_SECTIONS: ShortcutSection[] = [
   {
     title: "Files",
     items: [
+      { keys: ["Shift", "F5"], description: "現在のフォルダを更新" },
       { keys: ["Ctrl", "D"], description: "現在のフォルダをブックマークへ登録" },
       { keys: ["Ctrl", "Shift", "D"], description: "フォーカス中のファイルをランチャーへ登録" },
       { keys: ["Alt", "Q"], description: "ブックマークへ切り替えて一覧にフォーカス" },

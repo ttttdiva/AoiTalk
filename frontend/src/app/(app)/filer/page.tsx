@@ -2055,6 +2055,22 @@ function ExplorerContent() {
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       const activeElement = document.activeElement;
+      const primaryModifier = e.ctrlKey || e.metaKey;
+      if (
+        e.key === "F5" &&
+        e.shiftKey &&
+        !primaryModifier &&
+        !e.altKey &&
+        isDefaultStorage &&
+        !editingFile &&
+        !recordTableFile &&
+        (activeElement === document.body ||
+          isFilesWorkspaceTarget(activeElement, explorerRootRef.current))
+      ) {
+        e.preventDefault();
+        if (!e.repeat) void refresh();
+        return;
+      }
       if (
         activeElement &&
         activeElement !== document.body &&
@@ -2063,7 +2079,6 @@ function ExplorerContent() {
         return;
       }
       const key = e.key.toLowerCase();
-      const primaryModifier = e.ctrlKey || e.metaKey;
       const isQuickFilterShortcut =
         primaryModifier && !e.altKey && !e.shiftKey && key === "s";
       const isFileSearchShortcut =
@@ -2433,6 +2448,7 @@ function ExplorerContent() {
     homeNavigate,
     incrementalSearch,
     isTextInput,
+    isDefaultStorage,
     isExplorerInteractionBlocked,
     itemByPath,
     loading,
@@ -2459,6 +2475,7 @@ function ExplorerContent() {
     previewFile,
     quickFilterOpen,
     recordTableFile,
+    refresh,
     renameTarget,
     viewerFile,
   ]);
@@ -2869,10 +2886,10 @@ function ExplorerContent() {
             className="flex h-full min-h-0 flex-col overflow-auto bg-background"
           >
             {/* ヘッダー */}
-            <div className="flex min-h-14 shrink-0 items-center justify-between gap-4 border-b border-border bg-card/40 px-6">
+            <div className="flex min-h-12 shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-1 border-b border-border bg-card/40 px-3 py-1.5 sm:px-4">
               <div className="flex min-w-0 items-center gap-3">
                 <h1 className="text-[16px] font-semibold">Files</h1>
-                {isRemoteWorkspace && <span className="rounded border border-amber-400/30 bg-amber-400/10 px-2 py-0.5 text-[10px] font-medium text-amber-300">Read-only</span>}
+                {isRemoteWorkspace && <span className="rounded border border-border bg-muted px-2 py-0.5 text-xs font-medium text-foreground">読み取り専用</span>}
               </div>
               {isDefaultStorage ? (
                 <ExplorerToolbar
@@ -2892,17 +2909,19 @@ function ExplorerContent() {
             <div className="flex shrink-0 items-center gap-3 border-b border-border px-3 pt-1 sm:px-6" data-files-toolbar="source-storage">
               <div className="flex min-w-0 flex-1 items-center gap-5 overflow-x-auto">
                 <Button
-                  variant={isDefaultStorage && filerTab === "workspace" && !isAbsoluteFilerPath ? "default" : "outline"}
+                  variant="ghost"
+                  aria-pressed={isDefaultStorage && filerTab === "workspace" && !isAbsoluteFilerPath}
                   size="sm"
-                  className={cn("h-9 rounded-none border-0 border-b-2 border-transparent bg-transparent px-0 text-xs text-muted-foreground hover:bg-transparent hover:text-foreground", isDefaultStorage && filerTab === "workspace" && !isAbsoluteFilerPath && "border-primary text-primary")}
+                  className={cn("h-9 rounded-none border-0 border-b-2 border-transparent bg-transparent px-0 text-xs text-muted-foreground hover:bg-transparent hover:text-foreground", isDefaultStorage && filerTab === "workspace" && !isAbsoluteFilerPath && "border-primary font-semibold text-foreground")}
                   onClick={() => {selectDefaultStorage(); setFilerTab("workspace");}}
                 >
                   {FILER_TAB_LABELS.workspace}
                 </Button>
                 <Button
-                  variant={isDefaultStorage && filerTab === "user" && !isAbsoluteFilerPath ? "default" : "outline"}
+                  variant="ghost"
+                  aria-pressed={isDefaultStorage && filerTab === "user" && !isAbsoluteFilerPath}
                   size="sm"
-                  className={cn("h-9 rounded-none border-0 border-b-2 border-transparent bg-transparent px-0 text-xs text-muted-foreground hover:bg-transparent hover:text-foreground", isDefaultStorage && filerTab === "user" && !isAbsoluteFilerPath && "border-primary text-primary")}
+                  className={cn("h-9 rounded-none border-0 border-b-2 border-transparent bg-transparent px-0 text-xs text-muted-foreground hover:bg-transparent hover:text-foreground", isDefaultStorage && filerTab === "user" && !isAbsoluteFilerPath && "border-primary font-semibold text-foreground")}
                   onClick={() => {selectDefaultStorage(); setFilerTab("user");}}
                 >
                   {FILER_TAB_LABELS.user}
@@ -2910,8 +2929,8 @@ function ExplorerContent() {
               </div>
               <div className="ml-auto flex min-w-0 shrink-0 items-center gap-3 pb-1">
                 {isDefaultStorage && selectedPaths.length > 0 && (
-                  <span className="hidden shrink-0 text-xs font-medium text-primary xl:inline" aria-live="polite">
-                    {selectedPaths.length} item{selectedPaths.length === 1 ? "" : "s"} selected
+                  <span className="shrink-0 text-xs font-medium text-foreground tabular-nums" aria-live="polite">
+                    {selectedPaths.length}件選択中
                   </span>
                 )}
                 <StorageControls />
@@ -2921,7 +2940,7 @@ function ExplorerContent() {
             <StorageWorkspacePanel />
             {isDefaultStorage && <>
             {/* ナビゲーション（ホーム・上位移動・パンくず） */}
-            <div className="flex shrink-0 items-center gap-2 border-b border-border px-6 py-1 text-sm">
+            <div className="flex shrink-0 items-center gap-2 border-b border-border px-3 py-1 text-sm sm:px-4">
                 <Button
                   variant="ghost"
                   size="xs"
@@ -3022,19 +3041,20 @@ function ExplorerContent() {
               browseData &&
               visibleDirectories.length === 0 &&
               visibleFiles.length === 0 && (
-                <div className="mx-6 my-8 flex max-w-lg flex-col items-center overflow-hidden rounded-md border border-border bg-card/40 text-center text-sm text-muted-foreground">
-                  <img
-                    src={withBasePath("/images/ui/empty-files.png")}
-                    alt=""
-                    className="aspect-[16/7] w-full object-cover"
-                  />
-                  <div className="px-6 py-5">
+                <div role="status" className="flex flex-col items-center gap-2 px-4 py-12 text-center text-sm text-muted-foreground">
+                  {(quickFilterOpen && normalizedQuickFilter) || fileSearchActive
+                    ? <Search className="size-7" aria-hidden="true" />
+                    : <Folder className="size-7" aria-hidden="true" />}
+                  <p className="font-medium text-foreground">
                     {quickFilterOpen && normalizedQuickFilter
                       ? "一致する項目はありません。"
                       : fileSearchActive
                       ? "検索結果はありません。"
-                      : "このフォルダは空です。ファイルをドラッグ&ドロップでアップロードできます。"}
-                  </div>
+                      : "このフォルダは空です。"}
+                  </p>
+                  {!(quickFilterOpen && normalizedQuickFilter) && !fileSearchActive && capabilities.canCreate && (
+                    <p>ファイルをドラッグ&amp;ドロップするか、上部のアップロードから追加できます。</p>
+                  )}
                 </div>
               )}
             </>}

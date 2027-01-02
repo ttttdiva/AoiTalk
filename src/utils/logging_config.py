@@ -59,6 +59,7 @@ class FileOnlyLogFilter(logging.Filter):
             return True
 
 
+# edition:personal begin media
 class SpotipyRateLimitFilter(logging.Filter):
     """Filter the known, repetitive Spotipy rate-limit message."""
 
@@ -67,6 +68,7 @@ class SpotipyRateLimitFilter(logging.Filter):
             return "Your application has reached a rate/request limit" not in record.getMessage()
         except Exception:
             return True
+# edition:personal end media
 
 
 class LoggingConfig:
@@ -88,13 +90,17 @@ class LoggingConfig:
     # restores DEBUG so opting into diagnostics really does expose their
     # records.
     SUPPRESSED_LOGGERS = [
+        # edition:personal begin media
         "spotipy",
+        # edition:personal end media
         "urllib3.util.retry",
         "urllib3.connectionpool",
         "urllib3",
         "httpx",
         "httpcore",
+        # edition:personal begin media
         "spotify",
+        # edition:personal end media
     ]
 
     FILE_ONLY_LOG_ATTR = FILE_ONLY_LOG_ATTR
@@ -144,10 +150,12 @@ class LoggingConfig:
         return logging.Formatter(self.format_string, self.date_format)
 
     def _add_standard_filters(self, handler: logging.Handler, *, console: bool) -> None:
+        # edition:personal begin media
         # Spotipy filtering historically applied at the root logger.  Keeping
         # it on handlers as well ensures propagated child records are filtered
         # without relying on logger-level filter propagation details.
         handler.addFilter(SpotipyRateLimitFilter())
+        # edition:personal end media
         handler.addFilter(HttpSecretLogFilter())
         if console:
             handler.addFilter(
@@ -189,10 +197,12 @@ class LoggingConfig:
 
         # Preserve the root-level filter for callers that emit directly on
         # the root logger, while handlers cover propagated child records.
+        # edition:personal begin media
         for existing in list(root_logger.filters):
             if isinstance(existing, SpotipyRateLimitFilter):
                 root_logger.removeFilter(existing)
         root_logger.addFilter(SpotipyRateLimitFilter())
+        # edition:personal end media
 
         self._suppress_noisy_loggers()
         install_http_log_redaction()
@@ -245,6 +255,7 @@ def setup_default_logging(debug: bool = False) -> LoggingConfig:
     return LoggingConfig(level=level)
 
 
+# edition:personal begin voice
 def setup_discord_logging(log_file: Path, debug: bool = False) -> LoggingConfig:
     """Set up logging for the Discord bot."""
 
@@ -257,6 +268,7 @@ def setup_discord_logging(log_file: Path, debug: bool = False) -> LoggingConfig:
         config.set_module_level("discord.gateway", logging.INFO)
 
     return config
+# edition:personal end voice
 
 
 __all__ = [
@@ -264,7 +276,11 @@ __all__ = [
     "FILE_ONLY_LOG_EXTRA",
     "FileOnlyLogFilter",
     "LoggingConfig",
+    # edition:personal begin media
     "SpotipyRateLimitFilter",
+    # edition:personal end media
     "setup_default_logging",
+    # edition:personal begin voice
     "setup_discord_logging",
+    # edition:personal end voice
 ]

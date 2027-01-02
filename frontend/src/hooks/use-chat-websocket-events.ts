@@ -2,14 +2,15 @@
 
 import {
   useEffect,
+  useRef,
   type Dispatch,
   type RefObject,
   type SetStateAction,
 } from "react";
 import { toast } from "sonner";
 import { usePetChatActivity } from "@/components/pets/use-pet-chat-activity";
+import { applyAgentRunEvent, refreshAgentRunOnTransition } from "@/hooks/use-agent-run";
 import type {
-  ChatToolResultMetadata,
   ConversationMessage,
   ConversationSession,
   LlmMode,
@@ -17,7 +18,7 @@ import type {
 import type { SubmittedSteeringInstruction } from "@/components/chat/chat-composer";
 import type { useWebSocket } from "@/hooks/use-websocket";
 import type { RefreshPersistedMessagesOptions } from "@/hooks/use-chat-persistence";
-import type { chatTimelineReducer } from "@/lib/chat-state";
+import { activeRun, clientMessageId, type createTimelineStore } from "@/lib/chat-timeline";
 import {
   createLocalMessage,
   isChatToolResultMetadata,
@@ -31,11 +32,19 @@ import {
   getWebSocketMessageSessionId,
   isWebSocketMessageForSession,
 } from "@/lib/chat-websocket-events";
+import {
+  aiStateStatusMessage,
+  mapAiStateToGenerationEventType,
+  parseAiStateEvent,
+  parseConversationPersistedEvent,
+  parseMessageAckEvent,
+  persistedRowAnnouncementId,
+} from "@/lib/chat-realtime-events";
 import type {
   ChatGenerationEvent,
   ChatGenerationState,
 } from "@/lib/chat-generation-state";
-import { selectGenerationAgentRunId } from "@/lib/chat-generation-state";
+import { selectGenerationAgentRunId, selectGenerationIsBusy } from "@/lib/chat-generation-state";
 import { explorerBookmarks, explorerSearch } from "@/lib/explorer-api";
 import {
   parsePlanApprovalRequestData,
@@ -49,22 +58,20 @@ import {
 } from "@/components/chat/chat-permission-dialogs";
 
 type WSMessage = NonNullable<ReturnType<typeof useWebSocket>["lastMessage"]>;
-type ChatTimelineAction = Parameters<typeof chatTimelineReducer>[1];
 
 type UseChatWebSocketEventsArgs = {
   lastMessage: WSMessage | null;
+  pendingMessages?: WSMessage[];
+  acknowledgeMessages?: (messages: WSMessage[]) => void;
   activeSessionId: string | null;
   connectionGeneration?: number;
-  streamBuffer: RefObject<string>;
   currentSession: ConversationSession | null;
 
   processedEventIdsRef: RefObject<Set<string>>;
   processedLegacyMessageRef: RefObject<unknown>;
-  liveToolResultsRef: RefObject<ChatToolResultMetadata[]>;
-  streamingIntervalRef: RefObject<ReturnType<typeof setInterval> | null>;
   responsePollGenerationRef: RefObject<number>;
 
-  dispatchChatTimeline: Dispatch<ChatTimelineAction>;
+  timelineStore: ReturnType<typeof createTimelineStore>;
   refreshPersistedMessages: (
     sessionId: string,
     options?: RefreshPersistedMessagesOptions,
@@ -97,8 +104,6 @@ type UseChatWebSocketEventsArgs = {
   setSteeringInstructions: Dispatch<
     SetStateAction<SubmittedSteeringInstruction[]>
   >;
-  setStreamingContent: (content: string) => void;
-  setLiveToolResults: (results: ChatToolResultMetadata[]) => void;
 
   generationState: ChatGenerationState;
   dispatchGeneration: Dispatch<ChatGenerationEvent>;
@@ -115,16 +120,15 @@ type UseChatWebSocketEventsArgs = {
  */
 export function useChatWebSocketEvents({
   lastMessage,
+  pendingMessages,
+  acknowledgeMessages,
   activeSessionId,
   connectionGeneration,
-  streamBuffer,
   currentSession,
   processedEventIdsRef,
   processedLegacyMessageRef,
-  liveToolResultsRef,
-  streamingIntervalRef,
   responsePollGenerationRef,
-  dispatchChatTimeline,
+  timelineStore,
   refreshPersistedMessages,
   bumpSessionForAssistant,
   maybeGenerateLoadedSessionTitle,
@@ -142,8 +146,6 @@ export function useChatWebSocketEvents({
   setPlanApprovalRequest,
   setPlanApprovalFeedbackDraft,
   setSteeringInstructions,
-  setStreamingContent,
-  setLiveToolResults,
   generationState,
   dispatchGeneration,
   onMemorySelectionEvent,
@@ -152,10 +154,32 @@ export function useChatWebSocketEvents({
   setVolume,
 }: UseChatWebSocketEventsArgs) {
   usePetChatActivity(generationState.lifecycle.phase, generationState.lifecycle.sessionId, activeSessionId);
+  const terminalRunsRef = useRef<{ sessionId: string | null; runs: Set<string> }>({ sessionId: null, runs: new Set() });
+  const runTransitionsRef = useRef<{ sessionId: string | null; states: Map<string, string> }>({ sessionId: null, states: new Map() });
   useEffect(() => {
-    if (!lastMessage) return;
+    if (terminalRunsRef.current.sessionId !== activeSessionId) {
+      terminalRunsRef.current = { sessionId: activeSessionId, runs: new Set() };
+    }
+    if (runTransitionsRef.current.sessionId !== activeSessionId) {
+      runTransitionsRef.current = { sessionId: activeSessionId, states: new Map() };
+    }
+    if (["completed", "failed", "cancelled"].includes(generationState.lifecycle.phase) && generationState.lifecycle.agentRunId) {
+      terminalRunsRef.current.runs.add(generationState.lifecycle.agentRunId);
+    }
+    let provisionalRunId: string | null = null;
+    const messages = pendingMessages ?? (lastMessage ? [lastMessage] : []);
+    const processed: WSMessage[] = [];
+    for (const lastMessage of messages) {
+      let retain = false;
+      (() => {
 
     if (!isWebSocketMessageForSession(lastMessage, activeSessionId)) return;
+    if (
+      typeof lastMessage.type === "string" &&
+      lastMessage.type.startsWith("aoidots.")
+    ) {
+      return;
+    }
     if (
       typeof lastMessage.__connection_generation === "number" &&
       (lastMessage.__connection_generation !== connectionGeneration ||
@@ -173,13 +197,43 @@ export function useChatWebSocketEvents({
     const eventClientMessageId =
       getWebSocketMessageClientMessageId(lastMessage);
     const eventId = getWebSocketMessageEventKey(lastMessage);
-    const currentAgentRunId = activeSessionId
+    let currentAgentRunId: string | null = provisionalRunId ?? (activeSessionId
       ? selectGenerationAgentRunId(generationState, activeSessionId)
-      : null;
+      : null);
+    const generationBusy = selectGenerationIsBusy(generationState, activeSessionId);
+    const remoteQueuedRun = lastMessage.type === "ai_state" &&
+      parseAiStateEvent(lastMessage)?.state === "queued" && eventAgentRunId;
+    if (remoteQueuedRun && !generationBusy && currentAgentRunId !== eventAgentRunId &&
+        !terminalRunsRef.current.runs.has(eventAgentRunId) && activeSessionId) {
+      // A participant started a new turn after this viewer's previous turn ended.
+      dispatchGeneration({ type: "session_initialized", sessionId: activeSessionId });
+      provisionalRunId = eventAgentRunId;
+      currentAgentRunId = eventAgentRunId;
+    }
+    if (remoteQueuedRun && generationBusy && !currentAgentRunId &&
+        generationState.lifecycle.clientMessageId &&
+        eventClientMessageId !== generationState.lifecycle.clientMessageId) {
+      // The local dispatch response must bind the run before run-only events.
+      retain = true;
+      return;
+    }
+    const aiStateTerminal = lastMessage.type === "ai_state" &&
+      ["completed", "failed", "cancelled"].includes(String(parseAiStateEvent(lastMessage)?.state ?? ""));
+    if (aiStateTerminal && eventAgentRunId && generationBusy && !currentAgentRunId &&
+        generationState.lifecycle.clientMessageId &&
+        eventClientMessageId !== generationState.lifecycle.clientMessageId) {
+      // A run-only terminal can overtake the REST dispatch response.  Keep it
+      // until the run is bound instead of dropping the only end-of-run signal.
+      retain = true;
+      return;
+    }
+    const isAssistantPersisted =
+      lastMessage.type === "conversation_persisted" && lastMessage.role === "assistant";
     if (
       eventAgentRunId &&
       currentAgentRunId &&
       eventAgentRunId !== currentAgentRunId &&
+      !isAssistantPersisted &&
       lastMessage.type !== "steering_update" &&
       lastMessage.type !== "ask_user_question_closed" &&
       lastMessage.type !== "live_voice.event"
@@ -217,15 +271,17 @@ export function useChatWebSocketEvents({
       lastMessage.type === "status_update" ||
       lastMessage.type === "reasoning_progress" ||
       lastMessage.type === "stream_start" ||
+      lastMessage.type === "stream_token" ||
       lastMessage.type === "stream_cancelled" ||
       lastMessage.type === "stream_end" ||
-      lastMessage.type === "response" ||
-      (lastMessage.type === "conversation_persisted" &&
-        lastMessage.role === "assistant");
+      lastMessage.type === "response";
     // REST dispatch acceptance can bind agent_run_id after the first WS event
     // arrives.  Do not consume that event's id until it can be correlated; the
     // generation-state update will rerun this effect with the same message.
-    if (requiresGenerationCorrelation && !generationIsCorrelated) return;
+    if (requiresGenerationCorrelation && !generationIsCorrelated) {
+      retain = Boolean(!currentAgentRunId && eventAgentRunId && generationState.lifecycle.generationEpoch != null);
+      return;
+    }
 
     if (eventId) {
       if (processedEventIdsRef.current.has(eventId)) return;
@@ -237,6 +293,26 @@ export function useChatWebSocketEvents({
     } else {
       if (processedLegacyMessageRef.current === lastMessage) return;
       processedLegacyMessageRef.current = lastMessage;
+    }
+
+    const streamRunId = eventAgentRunId ?? currentAgentRunId ?? eventClientMessageId ?? generationState.lifecycle.clientMessageId ?? "pending";
+    if (eventAgentRunId && ["tool_start", "tool_end", "status_update", "ai_state", "stream_start", "stream_end", "response", "stream_cancelled", "ask_user_question_request", "plan_approval_request", "tool_permission_request"].includes(lastMessage.type)) {
+      applyAgentRunEvent(eventAgentRunId, lastMessage);
+      const state = lastMessage.type === "ai_state" ? parseAiStateEvent(lastMessage)?.state
+        : lastMessage.type === "stream_start" ? "running"
+        : lastMessage.type === "stream_end" || lastMessage.type === "response" ? (lastMessage.status === "failed" ? "failed" : "completed")
+        : lastMessage.type === "stream_cancelled" ? (lastMessage.status === "cancellation_pending" || lastMessage.status === "cancellation_failed" ? null : "cancelled")
+        : ["ask_user_question_request", "plan_approval_request", "tool_permission_request"].includes(lastMessage.type) ? "awaiting_approval"
+        : lastMessage.type === "status_update" && ["failed", "completed", "cancelled", "awaiting_approval"].includes(String(lastMessage.status)) ? String(lastMessage.status) : null;
+      if (state && runTransitionsRef.current.states.get(eventAgentRunId) !== state) {
+        runTransitionsRef.current.states.set(eventAgentRunId, state);
+        refreshAgentRunOnTransition(eventAgentRunId);
+      }
+    }
+    const stream = activeRun(timelineStore.getState(), activeSessionId);
+    if (lastMessage.type === "stream_token") {
+      if (activeSessionId && typeof lastMessage.content === "string") timelineStore.dispatch({ type: "streamToken", sessionId: activeSessionId, runId: streamRunId, content: lastMessage.content, epoch: typeof lastMessage.stream_epoch === "string" ? lastMessage.stream_epoch : undefined, seq: typeof lastMessage.session_seq === "number" ? lastMessage.session_seq : undefined });
+      return;
     }
 
     if (lastMessage.type === "memory_selection_progress") {
@@ -458,9 +534,32 @@ export function useChatWebSocketEvents({
       return;
     }
 
+    // Job の配送（質問・本人の介入・最終成果）は、サーバーが Job の所有者名義でこの
+    // 会話へ保存する。保存直後に job.updated（進捗の通知は attempt_id を持つ）を送る
+    // ので、new_message を取りこぼしても、この通知でこの会話の差分を取り直す。
+    if (lastMessage.type === "job.updated") {
+      if (activeSessionId && !lastMessage.attempt_id) {
+        void refreshPersistedMessages(activeSessionId, { trigger: "websocket" });
+      }
+      return;
+    }
+
     if (lastMessage.type === "new_message") {
       const data = lastMessage.data as Record<string, unknown> | undefined;
       if (isForeignSessionEvent(data?.session_id)) return;
+      // 他の書き手（Job の配送）が保存した行は、本文を持つ { type: "assistant" } ではなく
+      // 保存済みの行（id と role）で届く。生成中の応答ではないので仮の吹き出しは作らず、
+      // 行の id を目印に差分を再取得する（保存済みの行は id で一意になり二重に出ない）。
+      const announcedRowId = persistedRowAnnouncementId(lastMessage);
+      if (announcedRowId) {
+        if (activeSessionId) {
+          void refreshPersistedMessages(activeSessionId, {
+            trigger: "websocket",
+            announcedMessageId: announcedRowId,
+          });
+        }
+        return;
+      }
       if (data && data.type === "assistant") {
         setSteeringInstructions([]);
         const content = (data.message as string) || "";
@@ -491,8 +590,8 @@ export function useChatWebSocketEvents({
             content,
             metadata,
           );
-          dispatchChatTimeline({
-            type: "append",
+          timelineStore.dispatch({
+            type: "localMessage",
             message: messageId ? { ...liveAssistant, id: messageId } : liveAssistant,
           });
           void refreshPersistedMessages(activeSessionId, {
@@ -505,11 +604,78 @@ export function useChatWebSocketEvents({
       return;
     }
 
+    // 自分の送信行を保存済みとして確定する。promote は transient 行だけを
+    // 対象にし、update は該当する client_message_id の行だけを対象にする
+    // ため、他参加者の行や既に保存済みの行が二重表示されることはない。
+    // outbox の整理は履歴の hydrate（既存の reconcile）が行う。
+    const confirmOwnMessage = (clientId: string, serverMessageId: string, createdAt?: string) => {
+      if (!activeSessionId) return;
+      timelineStore.dispatch({ type: "sendAccepted", sessionId: activeSessionId, clientMessageId: clientId });
+      const row = timelineStore.getState().rows.find((item) => item.message.session_id === activeSessionId && clientMessageId(item.message) === clientId);
+      if (row) {
+        const message = { ...row.message, id: serverMessageId, ...(createdAt ? { created_at: createdAt } : {}) };
+        if (createdAt) timelineStore.dispatch({ type: "applyEvent", message });
+        else timelineStore.dispatch({ type: "edit", key: row.key, message });
+      }
+    };
+
     if (lastMessage.type === "conversation_persisted") {
-      const sessionId = (lastMessage.session_id as string) || "";
+      const persistedEvent = parseConversationPersistedEvent(lastMessage);
+      const sessionId =
+        persistedEvent?.sessionId ?? ((lastMessage.session_id as string) || "");
       if (activeSessionId && sessionId === activeSessionId) {
-        if (lastMessage.role === "assistant") {
+        if (lastMessage.role === "assistant" && typeof lastMessage.created_at === "string") {
+          const messageId = getWebSocketMessageId(lastMessage);
+          const eventRunId = getWebSocketMessageAgentRunId(lastMessage);
+          const row = timelineStore.getState().rows.find((item) => item.message.session_id === sessionId && item.message.role === "assistant" && ((messageId && item.message.id === messageId) || (eventRunId && item.message.metadata.agent_run_id === eventRunId)));
+          if (row && messageId) timelineStore.dispatch({ type: "applyEvent", message: { ...row.message, id: messageId, created_at: lastMessage.created_at } });
+        }
+        if (lastMessage.role === "assistant" && generationIsCorrelated) {
           setSteeringInstructions([]);
+        }
+        // 保存済みの assistant 行は、その run の応答が確定した通知でもある。
+        // ストリームを伴わない経路（stream_start/stream_end が無い）では
+        // これが最初の終端シグナルになるため、ここで生成状態を終了させる。
+        // ストリーム中（本文表示中）は stream_end が本文と一緒に終端させるので
+        // 触らない。キャラクターの分配応答は 1 run に複数行あり、run の終端は
+        // ai_state / stream_end が伝えるため対象外にする。
+        if (
+          lastMessage.role === "assistant" &&
+          generationIsCorrelated &&
+          eventAgentRunId &&
+          persistedEvent?.senderType !== "character" &&
+          !(stream && stream.content)
+        ) {
+          dispatchGeneration({
+            type: "completed",
+            sessionId,
+            agentRunId: eventAgentRunId,
+            clientMessageId: eventClientMessageId,
+            assistantMessageId: getWebSocketMessageId(lastMessage),
+            // 保存済みなので保存待ちにはしない（行は直後の new_message と
+            // 下の再取得で入る）。run 側の終端が failed / cancelled なら、
+            // reducer がこの暫定の完了を上書きする。
+            awaitingPersistence: false,
+            provisional: true,
+            // 同じ event_id は後続の assistant_persisted が使うため派生させる。
+            eventId: eventId ? `${eventId}:run-terminal` : null,
+          });
+        }
+        // 人間メッセージの保存通知は、自分の送信行の ACK 相当としても扱う。
+        // REST 経路では HTTP 202 が同じ役割を果たす。sender が人間で
+        // client_message_id が付いている場合だけ確定し、AI 行や他参加者の
+        // 行には触れない。
+        if (
+          persistedEvent?.clientMessageId &&
+          persistedEvent.messageId &&
+          (persistedEvent.role === "user" ||
+            persistedEvent.senderType === "user")
+        ) {
+          confirmOwnMessage(
+            persistedEvent.clientMessageId,
+            persistedEvent.messageId,
+            typeof lastMessage.created_at === "string" ? lastMessage.created_at : undefined,
+          );
         }
         void (async () => {
           const announcedMessageId = getWebSocketMessageId(lastMessage);
@@ -529,7 +695,7 @@ export function useChatWebSocketEvents({
             );
             if (persistedAssistant) {
               bumpSessionForAssistant(sessionId, persistedAssistant.id);
-              dispatchGeneration({
+              if (generationIsCorrelated) dispatchGeneration({
                 type: "assistant_persisted",
                 sessionId,
                 agentRunId: announcedRunId,
@@ -540,6 +706,97 @@ export function useChatWebSocketEvents({
             }
           }
         })();
+      }
+      return;
+    }
+
+    if (lastMessage.type === "message_ack") {
+      const ack = parseMessageAckEvent(lastMessage);
+      if (ack && activeSessionId && ack.sessionId === activeSessionId) {
+        confirmOwnMessage(ack.clientMessageId, ack.messageId);
+        timelineStore.dispatch({ type: "dispatchAccepted", sessionId: activeSessionId, clientMessageId: ack.clientMessageId });
+        void refreshPersistedMessages(activeSessionId, {
+          trigger: "websocket",
+          announcedMessageId: ack.messageId,
+        });
+      }
+      return;
+    }
+
+    if (lastMessage.type === "ai_state") {
+      const aiState = parseAiStateEvent(lastMessage);
+      if (aiState && activeSessionId && aiState.sessionId === activeSessionId) {
+        const acceptedClientId = eventClientMessageId ?? (eventAgentRunId && eventAgentRunId === generationState.lifecycle.agentRunId ? generationState.lifecycle.clientMessageId : null);
+        if (eventAgentRunId && acceptedClientId) timelineStore.dispatch({ type: "dispatchAccepted", sessionId: activeSessionId, clientMessageId: acceptedClientId });
+        // AI 状態は人間投稿の ACK とは別に表示する。failed / cancelled の
+        // 場合も dispatchGeneration の終端イベントだけで、タイムラインの
+        // 人間メッセージには触れないため人間メッセージは残る。
+        const statusMessage = aiStateStatusMessage(
+          aiState.state,
+          aiState.reason,
+        );
+        switch (mapAiStateToGenerationEventType(aiState.state)) {
+          case "dispatch_accepted":
+            dispatchGeneration({
+              type: "dispatch_accepted",
+              sessionId: activeSessionId,
+              agentRunId: aiState.agentRunId,
+              clientMessageId: eventClientMessageId,
+              statusMessage,
+              eventId,
+            });
+            break;
+          case "stream_started":
+            dispatchGeneration({
+              type: "stream_started",
+              sessionId: activeSessionId,
+              agentRunId: aiState.agentRunId,
+              clientMessageId: eventClientMessageId,
+              statusMessage,
+              eventId,
+            });
+            break;
+          case "cancellation_pending":
+            dispatchGeneration({
+              type: "cancellation_pending",
+              sessionId: activeSessionId,
+              agentRunId: aiState.agentRunId,
+              clientMessageId: eventClientMessageId,
+              statusMessage,
+              eventId,
+            });
+            break;
+          case "completed":
+            dispatchGeneration({
+              type: "completed",
+              sessionId: activeSessionId,
+              agentRunId: aiState.agentRunId,
+              clientMessageId: eventClientMessageId,
+              statusMessage,
+              eventId,
+            });
+            break;
+          case "cancelled":
+            dispatchGeneration({
+              type: "cancelled",
+              sessionId: activeSessionId,
+              agentRunId: aiState.agentRunId,
+              clientMessageId: eventClientMessageId,
+              statusMessage,
+              eventId,
+            });
+            break;
+          case "failed":
+            dispatchGeneration({
+              type: "failed",
+              sessionId: activeSessionId,
+              agentRunId: aiState.agentRunId,
+              clientMessageId: eventClientMessageId,
+              statusMessage,
+              eventId,
+            });
+            break;
+        }
       }
       return;
     }
@@ -569,13 +826,8 @@ export function useChatWebSocketEvents({
           });
           return;
         }
-        dispatchChatTimeline({
-          type: "append_to_last_assistant",
-          sessionId: activeSessionId,
-          content,
-          messageId,
-          agentRunId: imageAgentRunId,
-        });
+        const row = [...timelineStore.getState().rows].reverse().find((item) => item.message.session_id === activeSessionId && item.message.role === "assistant" && (messageId ? item.message.id === messageId : item.message.metadata.agent_run_id === imageAgentRunId));
+        if (row) timelineStore.dispatch({ type: "edit", key: row.key, message: { ...row.message, content: `${row.message.content}\n\n${content}`.trim() } });
       }
       return;
     }
@@ -677,18 +929,18 @@ export function useChatWebSocketEvents({
               item.id === clientMessageId ? { ...item, status } : item,
             ),
           );
-          dispatchChatTimeline({
-            type: "update_by_client_message_id",
-            sessionId: activeSessionId,
-            clientMessageId,
-            update: (message) => ({
-              ...message,
+          const row = timelineStore.getState().rows.find((item) => item.message.session_id === activeSessionId && (item.message.client_message_id === clientMessageId || item.message.metadata.client_message_id === clientMessageId));
+          if (row) timelineStore.dispatch({
+            type: "edit",
+            key: row.key,
+            message: {
+              ...row.message,
               metadata: {
-                ...message.metadata,
+                ...row.message.metadata,
                 delivery_mode: "immediate_interrupt",
                 delivery_status: status,
               },
-            }),
+            },
           });
           if (lastMessage.status === "rejected") {
             toast.error(
@@ -703,12 +955,7 @@ export function useChatWebSocketEvents({
         lastMessage.type === "tool_end" &&
         isChatToolResultMetadata(lastMessage.tool_result)
       ) {
-        const nextResults = [
-          ...liveToolResultsRef.current,
-          lastMessage.tool_result,
-        ];
-        liveToolResultsRef.current = nextResults;
-        setLiveToolResults(nextResults);
+        if (activeSessionId) timelineStore.dispatch({ type: "streamToolResult", sessionId: activeSessionId, runId: streamRunId, result: lastMessage.tool_result });
       }
     }
 
@@ -728,16 +975,7 @@ export function useChatWebSocketEvents({
           eventId,
         });
       }
-      setStreamingContent("");
-      liveToolResultsRef.current = [];
-      setLiveToolResults([]);
-      // ストリーミングバッファを定期的に反映
-      if (streamingIntervalRef.current) {
-        clearInterval(streamingIntervalRef.current);
-      }
-      streamingIntervalRef.current = setInterval(() => {
-        setStreamingContent(streamBuffer.current);
-      }, 50);
+      if (activeSessionId) timelineStore.dispatch({ type: "startRun", sessionId: activeSessionId, runId: streamRunId, epoch: typeof lastMessage.stream_epoch === "string" ? lastMessage.stream_epoch : undefined, seq: typeof lastMessage.session_seq === "number" ? lastMessage.session_seq : undefined });
     }
 
     if (lastMessage.type === "stream_cancelled") {
@@ -764,11 +1002,11 @@ export function useChatWebSocketEvents({
         const failedRunId =
           getWebSocketMessageAgentRunId(lastMessage) ??
           selectGenerationAgentRunId(generationState, activeSessionId);
-        const partialContent = streamBuffer.current;
-        const partialToolResults = liveToolResultsRef.current;
+        const partialContent = (stream?.content ?? "");
+        const partialToolResults = (stream?.toolResults ?? []);
         if (activeSessionId && partialContent.trim()) {
-          dispatchChatTimeline({
-            type: "append",
+          timelineStore.dispatch({
+            type: "localMessage",
             message: {
               id: `temp-assistant-cancellation-failed-${failedRunId ?? activeSessionId}`,
               session_id: activeSessionId,
@@ -801,13 +1039,7 @@ export function useChatWebSocketEvents({
             eventId,
           });
         }
-        if (streamingIntervalRef.current) {
-          clearInterval(streamingIntervalRef.current);
-          streamingIntervalRef.current = null;
-        }
-        setStreamingContent("");
-        liveToolResultsRef.current = [];
-        setLiveToolResults([]);
+        if (activeSessionId) timelineStore.dispatch({ type: "clearRun", sessionId: activeSessionId });
         setSteeringInstructions([]);
         toast.error(
           typeof lastMessage.message === "string"
@@ -837,10 +1069,6 @@ export function useChatWebSocketEvents({
           eventId,
         });
       }
-      if (streamingIntervalRef.current) {
-        clearInterval(streamingIntervalRef.current);
-        streamingIntervalRef.current = null;
-      }
       const cancelledAssistants =
         getCancelledAssistantPayloads(lastMessage);
       const failedRunIds = Array.isArray(
@@ -865,8 +1093,8 @@ export function useChatWebSocketEvents({
           : (failedBufferRunId ?? activeSessionId ?? "unknown");
       if (activeSessionId) {
         for (const cancelledAssistant of cancelledAssistants) {
-          dispatchChatTimeline({
-            type: "append",
+          timelineStore.dispatch({
+            type: "localMessage",
             message: {
               id: cancelledAssistant.messageId,
               session_id: activeSessionId,
@@ -882,21 +1110,21 @@ export function useChatWebSocketEvents({
         }
         if (
           lastMessage.persistence_failed === true &&
-          streamBuffer.current.trim()
+          (stream?.content ?? "").trim()
         ) {
-          dispatchChatTimeline({
-            type: "append",
+          timelineStore.dispatch({
+            type: "localMessage",
             message: {
               id: `temp-assistant-cancelled-${failedBufferKey}`,
               session_id: activeSessionId,
               role: "assistant",
-              content: streamBuffer.current,
+              content: (stream?.content ?? ""),
               metadata: {
                 agent_run_id: failedBufferRunId ?? undefined,
                 generation_status: "cancelled",
                 partial: true,
                 persistence_failed: true,
-                tool_results: liveToolResultsRef.current,
+                tool_results: (stream?.toolResults ?? []),
               },
               created_at: new Date().toISOString(),
               parent_message_id: null,
@@ -906,9 +1134,7 @@ export function useChatWebSocketEvents({
           });
         }
       }
-      setStreamingContent("");
-      liveToolResultsRef.current = [];
-      setLiveToolResults([]);
+      if (activeSessionId) timelineStore.dispatch({ type: "clearRun", sessionId: activeSessionId });
       setSteeringInstructions([]);
       if (lastMessage.persistence_failed === true) {
         toast.error("停止しましたが、一部の途中応答を保存できませんでした");
@@ -932,27 +1158,38 @@ export function useChatWebSocketEvents({
       if (!generationIsCorrelated) return;
       const terminalMessageId = getWebSocketMessageId(lastMessage);
       if (activeSessionId) {
-        dispatchGeneration({
-          type: "completed",
+        const terminal = {
           sessionId: activeSessionId,
           agentRunId: eventAgentRunId,
           clientMessageId: eventClientMessageId,
           assistantMessageId: terminalMessageId,
           eventId,
-          awaitingPersistence: !terminalMessageId,
-        });
+        };
+        if (lastMessage.status === "failed") {
+          dispatchGeneration({ ...terminal, type: "failed" });
+        } else {
+          // status の無い stream_end は本文の確定であって Run の決着ではない。
+          // Run がある場合は後続の ai_state（completed/failed/cancelled）や
+          // status 付き stream_end が決着を伝えるので、それまでは暫定の完了に
+          // して失敗・停止で上書きできるようにする。Run が無い経路では後続の
+          // 終端が来ないため、従来どおりここで確定する。
+          const provisional =
+            lastMessage.status !== "completed" &&
+            Boolean(eventAgentRunId ?? currentAgentRunId);
+          dispatchGeneration({
+            ...terminal,
+            type: "completed",
+            awaitingPersistence: !terminalMessageId,
+            ...(provisional ? { provisional: true } : {}),
+          });
+        }
       }
       setSteeringInstructions([]);
-      // インターバル停止
-      if (streamingIntervalRef.current) {
-        clearInterval(streamingIntervalRef.current);
-        streamingIntervalRef.current = null;
-      }
 
       const finalContent =
-        (lastMessage.content as string) || streamBuffer.current;
+        (lastMessage.content as string) || (stream?.content ?? "");
       if (finalContent && activeSessionId) {
-        const toolResults = liveToolResultsRef.current;
+        const toolResults = (stream?.toolResults ?? []);
         const streamEndAgentRunId =
           getWebSocketMessageAgentRunId(lastMessage) ??
           selectGenerationAgentRunId(generationState, activeSessionId);
@@ -966,13 +1203,7 @@ export function useChatWebSocketEvents({
             trigger: "websocket",
             announcedMessageId: terminalMessageId,
           });
-          if (streamingIntervalRef.current) {
-            clearInterval(streamingIntervalRef.current);
-            streamingIntervalRef.current = null;
-          }
-          setStreamingContent("");
-          liveToolResultsRef.current = [];
-          setLiveToolResults([]);
+          timelineStore.dispatch({ type: "clearRun", sessionId: activeSessionId });
           return;
         }
         const assistantMetadata: ConversationMessage["metadata"] = {};
@@ -988,17 +1219,15 @@ export function useChatWebSocketEvents({
           finalContent,
           assistantMetadata,
         );
-        dispatchChatTimeline({
-          type: "append",
+        timelineStore.dispatch({
+          type: "localMessage",
           message: streamEndMessageId
             ? { ...liveAssistant, id: streamEndMessageId }
             : liveAssistant,
         });
       }
 
-      setStreamingContent("");
-      liveToolResultsRef.current = [];
-      setLiveToolResults([]);
+      if (activeSessionId) timelineStore.dispatch({ type: "clearRun", sessionId: activeSessionId });
       if (activeSessionId) {
         void refreshPersistedMessages(activeSessionId, {
           trigger: "websocket",
@@ -1006,14 +1235,19 @@ export function useChatWebSocketEvents({
         });
       }
     }
+      })();
+      if (!retain) processed.push(lastMessage);
+    }
+    acknowledgeMessages?.(processed);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     lastMessage,
+    pendingMessages,
+    acknowledgeMessages,
     activeSessionId,
     connectionGeneration,
     refreshPersistedMessages,
-    streamBuffer,
-    play,
+      play,
     stopAudio,
     setVolume,
     updateSidebarTitle,

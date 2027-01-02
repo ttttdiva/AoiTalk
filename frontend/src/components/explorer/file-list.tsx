@@ -17,6 +17,9 @@ import {
   Music,
   FileIcon,
   ArrowUpDown,
+  ArrowUp,
+  ArrowDown,
+  Check,
   Table2,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
@@ -66,6 +69,7 @@ interface SortHeaderProps {
   label: string;
   columnKey: SortKey;
   activeSortKey: SortKey;
+  sortDir: "asc" | "desc";
   onToggle: (key: SortKey) => void;
 }
 
@@ -73,17 +77,30 @@ function SortHeader({
   label,
   columnKey,
   activeSortKey,
+  sortDir,
   onToggle,
 }: SortHeaderProps) {
+  const active = activeSortKey === columnKey;
+  const SortIcon = active ? (sortDir === "asc" ? ArrowUp : ArrowDown) : ArrowUpDown;
+  const numeric = columnKey === "size";
   return (
     <th
-      className="cursor-pointer px-3 py-2 text-left text-[11px] font-semibold uppercase tracking-wide text-muted-foreground hover:text-foreground"
-      onClick={() => onToggle(columnKey)}
+      scope="col"
+      aria-sort={active ? (sortDir === "asc" ? "ascending" : "descending") : undefined}
+      className={cn("p-0 text-xs font-medium whitespace-nowrap", numeric ? "text-right" : "text-left")}
     >
-      <span className="inline-flex items-center gap-0.5">
+      <button
+        type="button"
+        onClick={() => onToggle(columnKey)}
+        className={cn(
+          "group/sort flex min-h-9 w-full items-center gap-1 px-3 text-left transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring focus-visible:outline-offset-[-2px]",
+          numeric && "justify-end",
+          active ? "font-semibold text-foreground" : "text-muted-foreground",
+        )}
+      >
         {label}
-        {activeSortKey === columnKey && <ArrowUpDown className="size-3" />}
-      </span>
+        <SortIcon aria-hidden="true" className={cn("size-3 shrink-0", !active && "opacity-40 group-hover/sort:opacity-100 group-focus-visible/sort:opacity-100")} />
+      </button>
     </th>
   );
 }
@@ -218,29 +235,32 @@ export function FileList({
 
   return (
     <div className="overflow-auto rounded-md border border-border bg-card/20">
-      <table className="w-full text-[13px]">
+      <table className="w-full min-w-[30rem] text-[13px]">
         <thead>
           <tr className="border-b border-border bg-muted/25">
-            <th className="w-6 px-1" />
+            <th scope="col" aria-label="種別アイコン・選択状態" className="w-12 px-1" />
             <SortHeader
               label="名前"
               columnKey="name"
               activeSortKey={sortKey}
+              sortDir={sortDir}
               onToggle={toggleSort}
             />
             <SortHeader
               label="サイズ"
               columnKey="size"
               activeSortKey={sortKey}
+              sortDir={sortDir}
               onToggle={toggleSort}
             />
             <SortHeader
               label="更新日"
               columnKey="date"
               activeSortKey={sortKey}
+              sortDir={sortDir}
               onToggle={toggleSort}
             />
-            <th className="px-3 py-2 text-left text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+            <th scope="col" className="whitespace-nowrap px-3 py-2 text-left text-xs font-medium text-muted-foreground">
               種別
             </th>
           </tr>
@@ -257,11 +277,12 @@ export function FileList({
             <tr
               key={dir.path}
               data-explorer-item-path={dir.path}
+              data-selected={selectedItems.has(dir.path) ? "true" : undefined}
               draggable
               className={cn(
                 "cursor-pointer border-b border-border/70 transition-colors hover:bg-muted/45",
-                selectedItems.has(dir.path) && "bg-primary/5",
-                focusedItemPath === dir.path && "outline outline-1 outline-primary/45 outline-offset-[-1px]",
+                selectedItems.has(dir.path) && "bg-primary/15 hover:bg-primary/20",
+                focusedItemPath === dir.path && "outline outline-2 outline-primary outline-offset-[-2px]",
                 clipboard?.operation === "cut" &&
                   clipboard.paths.includes(dir.path) &&
                   "opacity-50",
@@ -280,14 +301,19 @@ export function FileList({
               onDragLeave={handleDragLeaveFolder}
               onDrop={(e) => handleDropOnFolder(e, dir.path)}
             >
-              <td className="w-10 px-3 py-2">
-                <Folder className="size-4 text-tertiary" />
+              <td className="w-12 px-2 py-1.5">
+                <div className="flex items-center gap-1.5">
+                  <span className="inline-flex size-3 shrink-0 items-center justify-center">
+                    {selectedItems.has(dir.path) && <><Check className="size-3 text-foreground" aria-hidden="true" /><span className="sr-only">選択中</span></>}
+                  </span>
+                  <Folder className="size-4 shrink-0 text-tertiary" aria-hidden="true" />
+                </div>
               </td>
-              <td className="max-w-[34rem] px-3 py-2 font-medium">{dir.name}</td>
-              <td className="px-3 py-2 text-muted-foreground">
+              <td className="max-w-[34rem] px-3 py-1.5 font-medium [overflow-wrap:anywhere]">{dir.name}</td>
+              <td className="whitespace-nowrap px-3 py-1.5 text-right tabular-nums text-muted-foreground">
                 {dir.item_count != null ? `${dir.item_count}件` : "-"}
               </td>
-              <td className="whitespace-nowrap px-3 py-2 text-muted-foreground">
+              <td className="whitespace-nowrap px-3 py-1.5 tabular-nums text-muted-foreground">
                 {formatExplorerDateTime(dir.modified_at)}
               </td>
               <td className="px-3 py-2 text-muted-foreground">フォルダ</td>
@@ -297,11 +323,12 @@ export function FileList({
             <tr
               key={file.path}
               data-explorer-item-path={file.path}
+              data-selected={selectedItems.has(file.path) ? "true" : undefined}
               draggable={!isRecordTableFile(file)}
               className={cn(
                 "cursor-pointer border-b border-border/70 transition-colors hover:bg-muted/45",
-                selectedItems.has(file.path) && "bg-primary/5",
-                focusedItemPath === file.path && "outline outline-1 outline-primary/45 outline-offset-[-1px]",
+                selectedItems.has(file.path) && "bg-primary/15 hover:bg-primary/20",
+                focusedItemPath === file.path && "outline outline-2 outline-primary outline-offset-[-2px]",
                 clipboard?.operation === "cut" &&
                   clipboard.paths.includes(file.path) &&
                   "opacity-50",
@@ -319,14 +346,21 @@ export function FileList({
                 handleDragStart(e, file);
               }}
             >
-              <td className="w-10 px-3 py-2">{fileTypeIcon(file)}</td>
-              <td className="max-w-[34rem] px-3 py-2 font-medium">{file.name}</td>
-              <td className="px-3 py-2 text-muted-foreground">
+              <td className="w-12 px-2 py-1.5">
+                <div className="flex items-center gap-1.5">
+                  <span className="inline-flex size-3 shrink-0 items-center justify-center">
+                    {selectedItems.has(file.path) && <><Check className="size-3 text-foreground" aria-hidden="true" /><span className="sr-only">選択中</span></>}
+                  </span>
+                  {fileTypeIcon(file)}
+                </div>
+              </td>
+              <td className="max-w-[34rem] px-3 py-1.5 font-medium [overflow-wrap:anywhere]">{file.name}</td>
+              <td className="whitespace-nowrap px-3 py-1.5 text-right tabular-nums text-muted-foreground">
                 {isRecordTableFile(file)
                   ? `${file.row_count ?? 0}行`
                   : formatSize(file.size)}
               </td>
-              <td className="whitespace-nowrap px-3 py-2 text-muted-foreground">
+              <td className="whitespace-nowrap px-3 py-1.5 tabular-nums text-muted-foreground">
                 {formatExplorerDateTime(file.modified_at)}
               </td>
               <td className="px-3 py-2 text-muted-foreground">

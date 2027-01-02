@@ -1,5 +1,5 @@
 import type { components } from "./api-types.gen";
-import { employeeRequest, EmployeeApiError } from "./agent-employees-api";
+import { agentRequest, AgentApiError } from "./agents-api";
 import type { PlatformContentPayload, ContentVariantRevision } from "./media-operations-content-api";
 import type { PlatformAccount } from "./media-operations-setup-api";
 import { accountInScope, type PersonaWorkspaceScope } from "./persona-workspace-model";
@@ -17,8 +17,8 @@ export type ProviderReadiness = {
 const base = "/api/operations/media";
 const id = encodeURIComponent;
 async function request<T>(path: string, method = "GET", body?: unknown): Promise<T> {
-  try { return await employeeRequest<T>(path, method, body); }
-  catch (error) { if (error instanceof EmployeeApiError) throw error; throw new Error("公開経路の応答を取得できません。保存状態を照合してください。"); }
+  try { return await agentRequest<T>(path, method, body); }
+  catch (error) { if (error instanceof AgentApiError) throw error; throw new Error("公開経路の応答を取得できません。保存状態を照合してください。"); }
 }
 function readinessProjection(value: ProviderReadiness): ProviderReadiness {
   if (!value || typeof value.platform_account_id !== "string" || typeof value.account_revision_id !== "string" || typeof value.platform !== "string" || typeof value.account_status !== "string" || typeof value.credential_status !== "string" || typeof value.verified !== "boolean" || !Array.isArray(value.operations) || value.operations.some(row => !row || typeof row.operation !== "string" || typeof row.status !== "string")) throw new Error("接続先の準備状態を照合できません。接続設定を再取得してください。");

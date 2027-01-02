@@ -70,6 +70,7 @@ function proxyConversationIdFromUrl(url: string): string {
 async function installFixture(
   page: Page,
   defaultsGate: DefaultsGate,
+  options: { rejectFirstDispatch?: boolean } = {},
 ): Promise<SendCounters> {
   const counters: SendCounters = {
     defaults: 0,
@@ -167,6 +168,10 @@ async function installFixture(
       }
       const body = (route.request().postDataJSON() ?? {}) as Record<string, unknown>;
       counters.dispatches.push(body);
+      if (options.rejectFirstDispatch && counters.dispatches.length === 1) {
+        await route.fulfill({ status: 400, json: { detail: "rejected by fixture" } });
+        return;
+      }
       const sessionId = proxyConversationIdFromUrl(route.request().url());
       await route.fulfill({
         json: {
@@ -215,6 +220,18 @@ test("新規送信はdefaults待機中にbubbleとcomposerを先に更新し、c
       .filter({ hasText: MESSAGE })
       .first();
     await expect(pendingBubble).toBeVisible({ timeout: TIMING_BUDGET_MS });
+    await pendingBubble.evaluate((row) => {
+      const observed = { row, removed: false, loading: false };
+      (window as unknown as { optimisticObservation: typeof observed }).optimisticObservation = observed;
+      new MutationObserver((records) => {
+        for (const record of records) {
+          for (const node of Array.from(record.removedNodes)) {
+            if (node === row || node.contains(row)) observed.removed = true;
+          }
+        }
+        if (document.body.textContent?.includes("メッセージを読み込み中...")) observed.loading = true;
+      }).observe(document.body, { childList: true, subtree: true, characterData: true });
+    });
     const bubbleVisibleAt = performance.now();
     await expect(input).toHaveValue("", { timeout: TIMING_BUDGET_MS });
     const inputClearedAt = performance.now();
@@ -263,10 +280,32 @@ test("新規送信はdefaults待機中にbubbleとcomposerを先に更新し、c
       content: MESSAGE,
     });
     expect(counters.dispatches[0]?.message).toBe(MESSAGE);
+    expect(await page.evaluate(() => {
+      const observation = (window as unknown as { optimisticObservation: { row: Element; removed: boolean; loading: boolean } }).optimisticObservation;
+      return { removed: observation.removed, loading: observation.loading, connected: observation.row.isConnected };
+    })).toEqual({ removed: false, loading: false, connected: true });
   } finally {
     if (!defaultsGate.released) {
       defaultsGate.released = true;
       defaultsGate.release();
     }
   }
+});
+
+test("確定的な拒否はユーザー行で再試行し、同じ送信IDを使う", async ({ page }) => {
+  const gate = createDefaultsGate();
+  gate.released = true;
+  gate.release();
+  const counters = await installFixture(page, gate, { rejectFirstDispatch: true });
+  const input = await openNewChat(page);
+  await input.fill(MESSAGE);
+  await page.getByTitle("送信").dispatchEvent("click");
+  const row = page.locator('[data-chat-message-own="true"]').filter({ hasText: MESSAGE });
+  await expect(row.getByTestId("chat-message-failed")).toBeVisible();
+  await expect(page.getByText("応答生成を開始できませんでした", { exact: false })).toHaveCount(0);
+  await row.getByRole("button", { name: "再試行" }).click();
+  await expect.poll(() => counters.dispatches.length).toBe(2);
+  expect(counters.dispatches[0]?.client_message_id).toBeTruthy();
+  expect(counters.dispatches[1]?.client_message_id).toBe(counters.dispatches[0]?.client_message_id);
+  await expect(row.getByTestId("chat-message-failed")).toHaveCount(0);
 });

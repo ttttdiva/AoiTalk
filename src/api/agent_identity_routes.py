@@ -11,14 +11,18 @@ from __future__ import annotations
 
 import inspect
 import logging
+import re
 from collections.abc import Mapping
 from datetime import datetime
 from typing import Annotated, Any, Callable, Literal, Union
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
-from fastapi.responses import JSONResponse
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
+from src.api.operations import Operations, Depends, Header, Query
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, StrictBool, field_validator
+from sqlalchemy import select
 
 from ..features import Features
 from ..services.agent_authority import AgentAuthorityResolver
@@ -27,6 +31,9 @@ from ..services.agent_identity_service import (
     AgentIdentityService,
 )
 from ..memory.models import (
+    Agent,
+    AgentRevision,
+    ConversationSession,
     AgentProjectGrant,
     AgentSpaceAssignment,
     AgentTaskAssignment,
@@ -34,6 +41,18 @@ from ..memory.models import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+async def _load_route_revision(identity: AgentIdentityService, revision_id: str) -> dict[str, Any] | None:
+    session = await identity._session()
+    try:
+        row = (await session.execute(select(
+            AgentRevision.agent_id, AgentRevision.model_overrides,
+            AgentRevision.tool_ids, AgentRevision.delegate_policy,
+        ).where(AgentRevision.id == UUID(str(revision_id))))).mappings().one_or_none()
+        return dict(row) if row is not None else None
+    finally:
+        await session.close()
 
 
 _MAX_MAP_FIELDS = 24
@@ -96,6 +115,11 @@ class CreateAgentRequest(_CommandModel):
     idempotency_key: str | None = Field(default=None, max_length=255)
     slug: str | None = Field(default=None, max_length=100)
     character_id: str | None = Field(default=None, max_length=64)
+    permission_controls_enabled: StrictBool = False
+
+
+class AgentPermissionControlsRequest(_CommandModel):
+    permission_controls_enabled: StrictBool
 
 
 class AgentStateRequest(_CommandModel):
@@ -124,6 +148,7 @@ class AgentIdentityListItem(BaseModel):
     display_name: str
     slug: str | None = None
     state: str
+    permission_controls_enabled: bool
     character_id: str | None = None
     thumbnail_artifact_id: str | None = None
     create_hash: str
@@ -174,8 +199,9 @@ AgentRevisionRoute = Annotated[
 
 class AgentModelOverride(BaseModel):
     routes: list[AgentRevisionRoute]
+    primary_count: int | None = Field(default=None, ge=1, le=64)
     allow_paid_fallback: bool | None = None
-    fallback_on: list[Literal["model_unavailable", "provider_unavailable", "rate_limited", "connect_timeout"]] | None = None
+    fallback_on: list[Literal["model_unavailable", "provider_unavailable", "rate_limited", "connect_timeout", "quota_exhausted"]] | None = None
 
     @field_validator("fallback_on", mode="before")
     @classmethod
@@ -188,20 +214,13 @@ class AgentModelOverride(BaseModel):
 
 class AgentDelegatePolicy(BaseModel):
     agents: list[str] | Literal["any_owned"]
-    workers: list[str]
 
 
 class AgentEffectiveModelRoute(BaseModel):
     route: AgentRevisionRoute
-    source: Literal["agent", "global", "inherit_chat", "legacy"]
-
-
-class AgentRevisionLegacy(BaseModel):
-    """Historical Team/Profile pins retained only for old revision display."""
-
-    agent_team_id: str | None = None
-    execution_profile_id: str | None = None
-    allowed_subagent_ids: list[str] | None = None
+    source: Literal["agent", "global", "global_free_pool", "legacy", "specialty_team"]
+    candidates: list[AgentRevisionRoute] = []
+    primary_count: int = 1
 
 
 class AgentRevisionProjection(BaseModel):
@@ -212,12 +231,11 @@ class AgentRevisionProjection(BaseModel):
     mission: str
     responsibility_summary: str
     operational_instructions: str
-    legacy: AgentRevisionLegacy | None = None
     capability_ceiling: list[str]
     wake_policy: dict[str, Any]
     budget_policy: dict[str, Any]
     concurrency_policy: dict[str, Any]
-    model_overrides: dict[str, AgentModelOverride] | None
+    model_overrides: dict[str, AgentModelOverride | bool | str] | None
     tool_ids: list[str] | None
     delegate_policy: AgentDelegatePolicy | None
     effective_model_routes: dict[str, AgentEffectiveModelRoute]
@@ -226,6 +244,15 @@ class AgentRevisionProjection(BaseModel):
     created_by_user_id: UUID | None
     created_at: str | None
     route_warnings: list[dict[str, str]] | None = None
+
+
+class EditableAgentRevision(BaseModel):
+    revision_id: UUID
+    version: int
+    content_hash: str
+    mission: str
+    responsibility_summary: str
+    operational_instructions: str
 
 
 class AgentRevisionEnvelope(BaseModel):
@@ -312,6 +339,25 @@ class TaskAssignmentRequest(_CommandModel):
     active_until: datetime | None = None
 
 
+class TaskAgentAssignmentItem(BaseModel):
+    id: str
+    agent_id: str
+    task_id: str
+    display_name: str
+    assignment_role: Literal["owner", "executor", "reviewer", "observer"]
+    state: Literal["active", "revoked", "expired"]
+    active_from: str | None = None
+    active_until: str | None = None
+
+
+class TaskAgentAssignmentProjection(BaseModel):
+    task_id: str
+    can_manage: bool
+    truncated: bool
+    assignments: list[TaskAgentAssignmentItem]
+
+
+# edition:personal begin sns
 class PersonaOperatorAssignmentRequest(_CommandModel):
     persona_id: str = Field(min_length=1, max_length=64)
     role: Literal["operator", "strategist", "researcher", "creator", "analyst", "publisher"] = "operator"
@@ -324,6 +370,7 @@ class PersonaOperatorAssignmentRequest(_CommandModel):
 class PersonaOperatorCeilingRequest(_CommandModel):
     capability_ceiling: list[str] = Field(max_length=_MAX_LIST_ITEMS)
     expected_capability_ceiling: list[str] = Field(max_length=_MAX_LIST_ITEMS)
+# edition:personal end sns
 
 
 class AssignmentStateRequest(_CommandModel):
@@ -376,33 +423,7 @@ def _json_safe(value: Any, *, _depth: int = 0) -> Any:
     return None
 
 
-def _revision_api_projection(value: Any) -> Any:
-    """Move retired topology pins under ``legacy`` at the HTTP boundary.
-
-    The ORM and historical readers still expose the old columns so route
-    snapshots and old revisions can be inspected.  They are intentionally
-    removed from the current revision contract and cannot be sent back as
-    writable top-level fields.
-    """
-
-    if not isinstance(value, Mapping):
-        return value
-    result = dict(value)
-    legacy = result.pop("legacy", None)
-    legacy_payload = dict(legacy) if isinstance(legacy, Mapping) else {}
-    for key in ("agent_team_id", "team_id", "execution_profile_id", "allowed_subagent_ids"):
-        if key in result:
-            raw = result.pop(key)
-            canonical = "agent_team_id" if key == "team_id" else key
-            legacy_payload.setdefault(canonical, raw)
-    if legacy_payload:
-        result["legacy"] = legacy_payload
-    return result
-
-
 def _response(key: str, value: Any, *, status_code: int = 200) -> JSONResponse:
-    if key == "revision":
-        value = _revision_api_projection(value)
     return JSONResponse(
         content={"success": True, key: _json_safe(value)},
         status_code=status_code,
@@ -411,8 +432,6 @@ def _response(key: str, value: Any, *, status_code: int = 200) -> JSONResponse:
 
 def _list_response(key: str, values: Any) -> JSONResponse:
     items = values if isinstance(values, (list, tuple)) else []
-    if key == "revisions":
-        items = [_revision_api_projection(item) for item in items]
     safe = _json_safe(list(items))
     return JSONResponse(content={"success": True, key: safe, "total": len(items)})
 
@@ -450,12 +469,19 @@ def _user_field(user: Any, name: str, default: Any = None) -> Any:
     return getattr(user, name, default)
 
 
+def _is_human_user(user: Any) -> bool:
+    actor_kind = _user_field(user, "actor_type") or _user_field(user, "principal_kind")
+    return not _user_field(user, "is_agent", False) and (
+        not actor_kind or str(actor_kind).strip().casefold() == "human"
+    )
+
+
 def create_agent_identity_router(
     get_db_manager,
     get_user_from_request,
     require_auth_dependency,
     config=None,
-) -> APIRouter:
+) -> Operations:
     """Build WS01 Organization, Agent, assignment, and authority routes."""
 
     # ``get_db_manager`` is a callable in WebChatServer but accepting an
@@ -467,7 +493,7 @@ def create_agent_identity_router(
 
     identity = AgentIdentityService(db_manager, config=config)
     authority = AgentAuthorityResolver(db_manager, config=config)
-    router = APIRouter(prefix="/api", tags=["agent-identity"])
+    router = Operations(prefix="/api", tags=["agent-identity"])
 
     async def current_user(request: Request) -> Any:
         return await _resolve_user(get_user_from_request, request)
@@ -489,26 +515,12 @@ def create_agent_identity_router(
 
     async def human_actor(request: Request) -> tuple[Any, str]:
         user = await current_user(request)
-        actor_kind = _user_field(user, "actor_type") or _user_field(user, "principal_kind")
-        if bool(_user_field(user, "is_agent", False)):
-            raise HTTPException(status_code=403, detail="ordinary human authorization required")
-        if actor_kind and str(actor_kind).strip().casefold() != "human":
+        if not _is_human_user(user):
             raise HTTPException(status_code=403, detail="ordinary human authorization required")
         actor_id = _user_field(user, "id") or _user_field(user, "user_id")
         if actor_id in (None, ""):
             raise HTTPException(status_code=401, detail="Not authenticated")
         return actor_id, str(_user_field(user, "role", "user") or "user")
-
-    def company_enabled() -> None:
-        try:
-            flag = getattr(Features, "virtual_company", None)
-            enabled = bool(flag() if callable(flag) else flag)
-        except Exception:
-            enabled = bool(Features.is_enabled("virtual_company"))
-        if not enabled:
-            # Company-specific surfaces remain undiscoverable in Personal and
-            # Enterprise defaults until a future workstream enables the gate.
-            raise HTTPException(status_code=404, detail="virtual company features are disabled")
 
     def assignment_response(kind: str, value: Any, *, status_code: int = 200) -> JSONResponse:
         return _response(kind, value, status_code=status_code)
@@ -566,12 +578,15 @@ def create_agent_identity_router(
         request: Request,
         state: str | None = Query(default=None, max_length=16),
         limit: int = Query(default=100, ge=1, le=200),
+        task_candidates: bool = Query(default=False, description="Only active workers available for task assignment"),
         _: Any = Depends(require_auth_dependency),
     ) -> AgentIdentityListResponse:
         user = await current_user(request)
         actor_id = _user_field(user, "id") or _user_field(user, "user_id")
         role = str(_user_field(user, "role", "user") or "user").strip().casefold()
         kwargs: dict[str, Any] = {"state": state, "limit": limit}
+        if task_candidates:
+            kwargs["task_candidates"] = True
         # Operations users see the Agents they own, including the lazily
         # provisioned default Chat Agent.  Administrators retain the existing
         # all-Agent catalog.  The service marks the default by its stable
@@ -588,12 +603,11 @@ def create_agent_identity_router(
         )
 
     @router.get("/agents/catalog")
-    async def get_employee_catalog(request: Request, _: Any = Depends(require_auth_dependency)) -> dict[str, Any]:
-        company_enabled()
+    async def get_agent_catalog(request: Request, _: Any = Depends(require_auth_dependency)) -> dict[str, Any]:
         if not Features.autonomous_agent_runtime():
-            raise HTTPException(status_code=404, detail="employee runtime is disabled")
+            raise HTTPException(status_code=404, detail="agent runtime is disabled")
         actor_id = await admin_actor(request)
-        return await _invoke(identity.employee_catalog, actor_user_id=actor_id)
+        return await _invoke(identity.agent_catalog, actor_user_id=actor_id)
 
     @router.get("/agent-tools/catalog", response_model=AgentToolCatalogResponse)
     async def get_agent_tools_catalog(
@@ -614,10 +628,56 @@ def create_agent_identity_router(
             raise HTTPException(status_code=404, detail="Agent not found")
         return _response("agent", result)
 
+    @router.get("/agents/{agent_id}/sessions")
+    async def get_agent_sessions(
+        agent_id: UUID,
+        request: Request,
+        limit: int = Query(default=100, ge=1, le=200),
+        _: Any = Depends(require_auth_dependency),
+    ) -> JSONResponse:
+        actor_id, role = await human_actor(request)
+        session = await identity._session()
+        try:
+            agent = await session.get(Agent, agent_id)
+            if agent is None:
+                raise HTTPException(status_code=404, detail="Agent not found")
+            if role.strip().casefold() != "admin" and str(agent.created_by) != str(actor_id):
+                raise HTTPException(status_code=403, detail="Agent owner authorization required")
+            stmt = (
+                select(ConversationSession)
+                .where(ConversationSession.agent_id == agent_id, ConversationSession.deleted_at.is_(None))
+                .order_by(ConversationSession.last_activity.desc(), ConversationSession.id.desc())
+                .limit(limit)
+            )
+            rows = (await session.execute(stmt)).scalars().all()
+            return _list_response("sessions", [
+                {
+                    "id": str(row.id),
+                    "user_id": row.user_id,
+                    "agent_id": str(row.agent_id),
+                    "character_name": row.character_name,
+                    "title": row.title,
+                    "session_start": row.session_start,
+                    "last_activity": row.last_activity,
+                    "message_count": row.message_count,
+                    "project_id": str(row.project_id) if row.project_id else None,
+                }
+                for row in rows
+            ])
+        finally:
+            await session.close()
+
     @router.patch("/agents/{agent_id}/thumbnail", response_model=AgentThumbnailResponse)
     async def patch_agent_thumbnail(agent_id: str, payload: AgentThumbnailPatchRequest, request: Request, _: Any = Depends(require_auth_dependency)) -> Any:
         actor_id = await admin_actor(request)
         return await _invoke(identity.update_thumbnail, agent_id=agent_id, artifact_id=payload.artifact_id, expected_artifact_id=payload.expected_artifact_id, actor_user_id=actor_id)
+
+    @router.patch("/agents/{agent_id}/permission-controls")
+    async def patch_permission_controls(agent_id: str, payload: AgentPermissionControlsRequest,
+        request: Request, _: Any = Depends(require_auth_dependency)) -> JSONResponse:
+        actor_id, _ = await human_actor(request)
+        return _response("agent", await _invoke(identity.set_permission_controls,
+            agent_id=agent_id, enabled=payload.permission_controls_enabled, actor_user_id=actor_id))
 
     @router.patch("/agents/{agent_id}/state")
     async def patch_agent_state(
@@ -661,19 +721,22 @@ def create_agent_identity_router(
     )
     async def get_agent_revisions(
         agent_id: str,
-        request: Request,
         limit: int = Query(default=100, ge=1, le=200),
         _: Any = Depends(require_auth_dependency),
     ) -> JSONResponse:
-        await current_user(request)
         return _list_response("revisions", await _invoke(identity.list_revisions, agent_id, limit=limit))
+
+    @router.get("/agents/{agent_id}/revisions/{revision_id}/editable", response_model=EditableAgentRevision)
+    async def get_editable_agent_revision(agent_id: str, revision_id: str, request: Request, _: Any = Depends(require_auth_dependency)) -> JSONResponse:
+        actor_id, _ = await human_actor(request)
+        result = await _invoke(identity.get_editable_revision, agent_id, revision_id, actor_user_id=actor_id)
+        return JSONResponse(content=result, headers={"Cache-Control": "no-store"})
 
     @router.get(
         "/agent-revisions/{revision_id}",
         response_model=AgentRevisionEnvelope,
     )
-    async def get_revision(revision_id: str, request: Request, _: Any = Depends(require_auth_dependency)) -> JSONResponse:
-        await current_user(request)
+    async def get_revision(revision_id: str, _: Any = Depends(require_auth_dependency)) -> JSONResponse:
         result = await _invoke(identity.get_revision, revision_id)
         if result is None:
             raise HTTPException(status_code=404, detail="Agent revision not found")
@@ -683,7 +746,6 @@ def create_agent_identity_router(
     @router.get("/agents/{agent_id}/organization-profile")
     async def get_organization_profile(agent_id: str, request: Request, _: Any = Depends(require_auth_dependency)) -> JSONResponse:
         await current_user(request)
-        company_enabled()
         result = await _invoke(identity.get_organization_profile, agent_id)
         if result is None:
             raise HTTPException(status_code=404, detail="Agent organization profile not found")
@@ -696,7 +758,6 @@ def create_agent_identity_router(
         request: Request,
         _: Any = Depends(require_auth_dependency),
     ) -> JSONResponse:
-        company_enabled()
         actor_id = await admin_actor(request)
         return _response(
             "organization_profile",
@@ -716,7 +777,6 @@ def create_agent_identity_router(
         request: Request,
         _: Any = Depends(require_auth_dependency),
     ) -> JSONResponse:
-        company_enabled()
         actor_id = await admin_actor(request)
         return assignment_response("space_assignment", await _invoke(identity.create_space_assignment, agent_id=agent_id, **_dump(payload), actor_user_id=actor_id), status_code=201)
 
@@ -729,18 +789,15 @@ def create_agent_identity_router(
         _: Any = Depends(require_auth_dependency),
     ) -> JSONResponse:
         await current_user(request)
-        company_enabled()
         return _list_response("space_assignments", await _invoke(identity.list_assignments, AgentSpaceAssignment, agent_id=agent_id, include_inactive=include_inactive, limit=limit))
 
     @router.post("/agents/{agent_id}/space-assignments/{assignment_id}/revoke")
     async def revoke_space_assignment(agent_id: str, assignment_id: str, request: Request, _: Any = Depends(require_auth_dependency)) -> JSONResponse:
-        company_enabled()
         actor_id = await admin_actor(request)
         return assignment_response("space_assignment", await _invoke(identity.revoke_assignment, AgentSpaceAssignment, assignment_id, actor_user_id=actor_id, agent_id=agent_id))
 
     @router.patch("/agents/{agent_id}/space-assignments/{assignment_id}/state")
     async def patch_space_assignment_state(agent_id: str, assignment_id: str, payload: AssignmentStateRequest, request: Request, _: Any = Depends(require_auth_dependency)) -> JSONResponse:
-        company_enabled()
         actor_id = await admin_actor(request)
         return assignment_response("space_assignment", await _invoke(identity.transition_assignment, AgentSpaceAssignment, assignment_id, payload.state, actor_user_id=actor_id, agent_id=agent_id))
 
@@ -751,7 +808,6 @@ def create_agent_identity_router(
         request: Request,
         _: Any = Depends(require_auth_dependency),
     ) -> JSONResponse:
-        company_enabled()
         actor_id = await admin_actor(request)
         return assignment_response("project_grant", await _invoke(identity.create_project_grant, agent_id=agent_id, **_dump(payload), actor_user_id=actor_id), status_code=201)
 
@@ -764,20 +820,25 @@ def create_agent_identity_router(
         _: Any = Depends(require_auth_dependency),
     ) -> JSONResponse:
         await current_user(request)
-        company_enabled()
         return _list_response("project_grants", await _invoke(identity.list_assignments, AgentProjectGrant, agent_id=agent_id, include_inactive=include_inactive, limit=limit))
 
     @router.post("/agents/{agent_id}/project-grants/{assignment_id}/revoke")
     async def revoke_project_grant(agent_id: str, assignment_id: str, request: Request, _: Any = Depends(require_auth_dependency)) -> JSONResponse:
-        company_enabled()
         actor_id = await admin_actor(request)
         return assignment_response("project_grant", await _invoke(identity.revoke_assignment, AgentProjectGrant, assignment_id, actor_user_id=actor_id, agent_id=agent_id))
 
     @router.patch("/agents/{agent_id}/project-grants/{assignment_id}/state")
     async def patch_project_grant_state(agent_id: str, assignment_id: str, payload: AssignmentStateRequest, request: Request, _: Any = Depends(require_auth_dependency)) -> JSONResponse:
-        company_enabled()
         actor_id = await admin_actor(request)
         return assignment_response("project_grant", await _invoke(identity.transition_assignment, AgentProjectGrant, assignment_id, payload.state, actor_user_id=actor_id, agent_id=agent_id))
+
+    @router.get("/tasks/{task_id}/agent-assignees", response_model=TaskAgentAssignmentProjection)
+    async def get_task_agent_assignees(
+        task_id: str, request: Request, _: Any = Depends(require_auth_dependency),
+    ) -> Any:
+        user = await current_user(request)
+        actor_id = _user_field(user, "id") or _user_field(user, "user_id")
+        return await _invoke(identity.task_assignment_projection, task_id=task_id, actor_user_id=actor_id)
 
     @router.post("/agents/{agent_id}/task-assignments", status_code=201)
     async def post_task_assignment(
@@ -786,7 +847,6 @@ def create_agent_identity_router(
         request: Request,
         _: Any = Depends(require_auth_dependency),
     ) -> JSONResponse:
-        company_enabled()
         actor_id = await admin_actor(request)
         return assignment_response("task_assignment", await _invoke(identity.create_task_assignment, agent_id=agent_id, **_dump(payload), actor_user_id=actor_id), status_code=201)
 
@@ -799,21 +859,19 @@ def create_agent_identity_router(
         _: Any = Depends(require_auth_dependency),
     ) -> JSONResponse:
         await current_user(request)
-        company_enabled()
         return _list_response("task_assignments", await _invoke(identity.list_assignments, AgentTaskAssignment, agent_id=agent_id, include_inactive=include_inactive, limit=limit))
 
     @router.post("/agents/{agent_id}/task-assignments/{assignment_id}/revoke")
     async def revoke_task_assignment(agent_id: str, assignment_id: str, request: Request, _: Any = Depends(require_auth_dependency)) -> JSONResponse:
-        company_enabled()
         actor_id = await admin_actor(request)
         return assignment_response("task_assignment", await _invoke(identity.revoke_assignment, AgentTaskAssignment, assignment_id, actor_user_id=actor_id, agent_id=agent_id))
 
     @router.patch("/agents/{agent_id}/task-assignments/{assignment_id}/state")
     async def patch_task_assignment_state(agent_id: str, assignment_id: str, payload: AssignmentStateRequest, request: Request, _: Any = Depends(require_auth_dependency)) -> JSONResponse:
-        company_enabled()
         actor_id = await admin_actor(request)
         return assignment_response("task_assignment", await _invoke(identity.transition_assignment, AgentTaskAssignment, assignment_id, payload.state, actor_user_id=actor_id, agent_id=agent_id))
 
+    # edition:personal begin sns
     @router.post("/agents/{agent_id}/persona-operator-assignments", status_code=201)
     async def post_persona_operator_assignment(
         agent_id: str,
@@ -821,7 +879,6 @@ def create_agent_identity_router(
         request: Request,
         _: Any = Depends(require_auth_dependency),
     ) -> JSONResponse:
-        company_enabled()
         actor_id = await admin_actor(request)
         return assignment_response("persona_operator_assignment", await _invoke(identity.create_persona_operator_assignment, agent_id=agent_id, **_dump(payload), actor_user_id=actor_id), status_code=201)
 
@@ -833,7 +890,6 @@ def create_agent_identity_router(
         request: Request,
         _: Any = Depends(require_auth_dependency),
     ) -> JSONResponse:
-        company_enabled()
         actor_id = await admin_actor(request)
         return assignment_response("persona_operator_assignment", await _invoke(
             identity.update_persona_operator_ceiling, agent_id=agent_id, assignment_id=assignment_id,
@@ -848,20 +904,18 @@ def create_agent_identity_router(
         _: Any = Depends(require_auth_dependency),
     ) -> JSONResponse:
         await current_user(request)
-        company_enabled()
         return _list_response("persona_operator_assignments", await _invoke(identity.list_assignments, PersonaOperatorAssignment, agent_id=agent_id, include_inactive=include_inactive, limit=limit))
 
     @router.post("/agents/{agent_id}/persona-operator-assignments/{assignment_id}/revoke")
     async def revoke_persona_operator_assignment(agent_id: str, assignment_id: str, request: Request, _: Any = Depends(require_auth_dependency)) -> JSONResponse:
-        company_enabled()
         actor_id = await admin_actor(request)
         return assignment_response("persona_operator_assignment", await _invoke(identity.revoke_assignment, PersonaOperatorAssignment, assignment_id, actor_user_id=actor_id, agent_id=agent_id))
 
     @router.patch("/agents/{agent_id}/persona-operator-assignments/{assignment_id}/state")
     async def patch_persona_operator_assignment_state(agent_id: str, assignment_id: str, payload: AssignmentStateRequest, request: Request, _: Any = Depends(require_auth_dependency)) -> JSONResponse:
-        company_enabled()
         actor_id = await admin_actor(request)
         return assignment_response("persona_operator_assignment", await _invoke(identity.transition_assignment, PersonaOperatorAssignment, assignment_id, payload.state, actor_user_id=actor_id, agent_id=agent_id))
+    # edition:personal end sns
 
     # ── Effective authority inspection ────────────────────────────────
     @router.get("/agents/{agent_id}/effective-authority")
@@ -879,7 +933,7 @@ def create_agent_identity_router(
         external_action_approved: bool | None = Query(default=None),
         _: Any = Depends(require_auth_dependency),
     ) -> JSONResponse:
-        await admin_actor(request)
+        actor_id = await admin_actor(request)
 
         def split_capabilities(values: list[str] | None) -> list[str] | None:
             if values is None:
@@ -895,6 +949,8 @@ def create_agent_identity_router(
         result = await _invoke(
             authority.resolve,
             agent_id=agent_id,
+            actor_user_id=actor_id,
+            permission_controls_snapshot=False,
             revision_id=revision_id,
             project_id=project_id,
             space_id=space_id,
@@ -907,6 +963,75 @@ def create_agent_identity_router(
         if hasattr(result, "to_dict") and callable(result.to_dict):
             result = result.to_dict()
         return _response("authority", result)
+
+    @router.get("/agents/{agent_id}/route-metadata")
+    async def get_agent_route_metadata(
+        agent_id: UUID,
+        request: Request,
+        role: Literal["chat", "summarize", "code", "review", "research", "planner", "researcher", "writer", "data_worker", "general_worker", "operator", "explorer", "code_worker", "reviewer", "summarizer"],
+        revision_id: UUID | None = None,
+        project_id: UUID | None = None,
+        space_id: UUID | None = None,
+        persona_id: UUID | None = None,
+        required_capability: str | None = Query(default=None, max_length=80),
+        _: Any = Depends(require_auth_dependency),
+    ) -> dict[str, Any]:
+        """Return only bounded route identifiers and the existing authority decision."""
+        from ..services.agent_revision_v2 import resolve_agent_role_route_v2
+
+        actor_id = await admin_actor(request)
+        try:
+            decision = await authority.resolve(
+                agent_id=agent_id, actor_user_id=actor_id,
+                permission_controls_snapshot=False, revision_id=revision_id,
+                project_id=project_id, space_id=space_id, persona_id=persona_id,
+                required_capability=required_capability,
+            )
+        except Exception:
+            raise HTTPException(status_code=503, detail="Authority unavailable") from None
+        safe_authority = {
+            "allowed": bool(decision.allowed),
+            "agent_id": decision.agent_id,
+            "agent_revision_id": decision.agent_revision_id,
+            "project_id": decision.project_id,
+            "space_id": decision.space_id,
+            "persona_id": decision.persona_id,
+            "capabilities": sorted(decision.capabilities),
+            "deny_reasons": list(decision.deny_reasons),
+        }
+        result: dict[str, Any] = {"authority": safe_authority, "role": role, "route": None, "route_status": "unknown"}
+        if not decision.allowed or not decision.agent_revision_id:
+            return result
+        try:
+            revision = await _load_route_revision(identity, decision.agent_revision_id)
+            if not revision or str(revision.get("agent_id")) != str(agent_id):
+                return result
+            route, source = resolve_agent_role_route_v2(config, revision, role)
+        except Exception:
+            # Resolver errors can contain configuration details: never log or return them.
+            return result
+        if route is None:
+            result["route_status"] = "unavailable"
+            return result
+        if source not in {"agent", "global", "global_free_pool"}:
+            return result
+        def identifier(value: Any) -> str | None:
+            if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}", value):
+                return None
+            if "://" in value or re.match(
+                r"(?i)^(?:sk-|ghp_|github_pat_|aoitpat_|hf_|xox[baprs]-|bearer[\s:]+|AIza)",
+                value,
+            ) or re.fullmatch(r"eyJ[A-Za-z0-9_-]*\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", value):
+                return None
+            return value
+        kind = route.get("kind") if isinstance(route, Mapping) else None
+        keys = ("provider", "model") if kind == "llm" else ("pool_id",) if kind == "pool" else ()
+        clean = {key: identifier(route.get(key)) for key in keys}
+        if not keys or any(value is None for value in clean.values()):
+            return result
+        result["route"] = {"kind": kind, **clean, "source": source}
+        result["route_status"] = "available"
+        return result
 
     return router
 
@@ -921,7 +1046,6 @@ __all__ = [
     "AgentRevisionEnvelope",
     "AgentRevisionListEnvelope",
     "AgentRevisionProjection",
-    "AgentRevisionLegacy",
     "AgentEffectiveModelRoute",
     "AgentRevisionRoute",
     "AgentToolCatalogItem",
@@ -930,8 +1054,10 @@ __all__ = [
     "SpaceAssignmentRequest",
     "ProjectGrantRequest",
     "TaskAssignmentRequest",
+    # edition:personal begin sns
     "PersonaOperatorAssignmentRequest",
     "PersonaOperatorCeilingRequest",
+    # edition:personal end sns
     "AssignmentStateRequest",
     "create_agent_identity_router",
     "create_agent_router",

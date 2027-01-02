@@ -76,7 +76,7 @@ def _assert_delete_destination_scope(service_module: Any) -> dict | None:
         scope = get_current_run_scope()
         if scope is None:
             return None
-        # Deletion in File Explorer normally moves into `.trash`, which is a
+        # Deletion in File Explorer normally moves into private workspace trash, which is a
         # second mutation destination.  Validate that destination too; a
         # selected repository nested under a larger workspace must not leak a
         # deleted file into the workspace-level trash outside the run root.

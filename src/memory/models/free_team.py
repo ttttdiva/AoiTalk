@@ -1,10 +1,10 @@
-"""無料Teamの認証情報、候補、クォータ、予約台帳モデル。"""
+"""Free Teamの認証情報、候補、クォータ、予約台帳モデル。"""
 
 from __future__ import annotations
 
 import uuid
 import os
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any
 
@@ -19,13 +19,13 @@ from sqlalchemy import (
     Numeric,
     String,
     Text,
+    UniqueConstraint,
 )
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import relationship
 
 from ...services.free_team_defaults import (
-    OPENROUTER_DEFAULT_FREE_DAILY_TIER,
-    OPENROUTER_FREE_DAILY_TIERS,
+    OPENROUTER_FREE_DAILY_LIMIT,
     OPENROUTER_SAFETY_MARGIN_REQUESTS,
 )
 
@@ -35,6 +35,16 @@ from .base import Base, _encrypted_text_property
 # These are the existing shared model-group pools, never per-user/key pools.
 OPENAI_DAILY_QUOTA_GROUPS = {"openai-sol-daily": "1m", "openai-luna-daily": "10m"}
 OPENAI_SAFETY_TOKENS = Decimal("30000")
+OPENAI_SAFETY_MARGIN_RATIO = Decimal("0.03")
+# Reduced reserves require an explicit daily-cap choice; legacy rows keep 3%.
+# Owner direction (2026-12-24): Luna keeps a 30,000-token margin
+# (0.003 x 10,000,000) and Sol keeps none, so the complimentary caps are
+# 9,970,000 and 1,000,000 tokens/day.
+OPENAI_REDUCED_SAFETY_MARGIN_RATIOS = {
+    "openai-sol-daily": Decimal("0"),
+    "openai-luna-daily": Decimal("0.003"),
+}
+OPENAI_REDUCED_MARGIN_KEY = "openai_reduced_safety_margin"
 
 
 def _iso(value: datetime | None) -> str | None:
@@ -203,11 +213,18 @@ class FreeTeamQuotaPool(Base):
         return max(Decimal("0"), observed)
 
     @property
+    def openai_minimum_safety_margin_ratio(self) -> Decimal:
+        if (self.reset_policy or {}).get(OPENAI_REDUCED_MARGIN_KEY) is True:
+            return OPENAI_REDUCED_SAFETY_MARGIN_RATIOS.get(self.id, OPENAI_SAFETY_MARGIN_RATIO)
+        return OPENAI_SAFETY_MARGIN_RATIO
+
+    @property
     def safety_margin(self) -> Decimal:
         ratio = Decimal(self.safety_margin_ratio or 0)
         units = Decimal(self.safety_margin_units or 0)
-        return max(units, Decimal(self.limit_value or 0) * ratio,
-                   OPENAI_SAFETY_TOKENS if self.id in OPENAI_DAILY_QUOTA_GROUPS else Decimal("0"))
+        if self.id in OPENAI_DAILY_QUOTA_GROUPS:
+            ratio = max(ratio, self.openai_minimum_safety_margin_ratio)
+        return max(units, Decimal(self.limit_value or 0) * ratio)
 
     @property
     def provider_observed_limit(self) -> Decimal | None:
@@ -222,12 +239,7 @@ class FreeTeamQuotaPool(Base):
             return None
         return value if value.is_finite() and value >= 1 else None
 
-    def daily_cap_for_tier(
-        self,
-        usage_tier: str | None = None,
-        *,
-        openrouter_free_tier: int | None = None,
-    ) -> Decimal:
+    def daily_cap_for_tier(self, usage_tier: str | None = None) -> Decimal:
         limit = Decimal(self.limit_value or 0)
         if self.id in OPENAI_DAILY_QUOTA_GROUPS:
             from ...services.pricing.free_tier import free_tier_limit_for_group
@@ -245,30 +257,19 @@ class FreeTeamQuotaPool(Base):
             safety_margin = max(
                 Decimal(self.safety_margin_units or 0),
                 limit * Decimal(self.safety_margin_ratio or 0),
-                OPENAI_SAFETY_TOKENS,
+                limit * self.openai_minimum_safety_margin_ratio,
             )
             return max(Decimal("0"), limit - safety_margin)
         elif self.id == "openrouter-free-rpd":
-            if openrouter_free_tier is not None:
-                try:
-                    selected_tier = int(openrouter_free_tier)
-                except (TypeError, ValueError, OverflowError):
-                    selected_tier = OPENROUTER_DEFAULT_FREE_DAILY_TIER
-                if selected_tier not in OPENROUTER_FREE_DAILY_TIERS:
-                    selected_tier = OPENROUTER_DEFAULT_FREE_DAILY_TIER
-                local_cap = self.configured_daily_cap
-                provider_limit = Decimal(selected_tier)
-                observed_limit = self.provider_observed_limit
-                if observed_limit is not None:
-                    provider_limit = min(provider_limit, observed_limit)
-                provider_cap = max(
-                    Decimal("0"),
-                    provider_limit - Decimal(OPENROUTER_SAFETY_MARGIN_REQUESTS),
-                )
-                return min(local_cap, provider_cap)
+            provider_limit = Decimal(OPENROUTER_FREE_DAILY_LIMIT)
             observed_limit = self.provider_observed_limit
             if observed_limit is not None:
-                limit = min(limit, observed_limit)
+                provider_limit = min(provider_limit, observed_limit)
+            provider_cap = max(
+                Decimal("0"),
+                provider_limit - Decimal(OPENROUTER_SAFETY_MARGIN_REQUESTS),
+            )
+            return min(self.configured_daily_cap, provider_cap)
         return max(Decimal("0"), limit - self.safety_margin)
 
     @property
@@ -288,7 +289,7 @@ class FreeTeamQuotaPool(Base):
             safety_margin = max(
                 Decimal(self.safety_margin_units or 0),
                 limit * Decimal(self.safety_margin_ratio or 0),
-                OPENAI_SAFETY_TOKENS,
+                limit * self.openai_minimum_safety_margin_ratio,
             )
             return max(Decimal("0"), limit - safety_margin)
         return max(Decimal("0"), limit - self.safety_margin)
@@ -298,18 +299,10 @@ class FreeTeamQuotaPool(Base):
         # A model accessed without application settings must use the safe tier.
         return self.daily_cap_for_tier()
 
-    def available_for_tier(
-        self,
-        usage_tier: str | None = None,
-        *,
-        openrouter_free_tier: int | None = None,
-    ) -> Decimal:
+    def available_for_tier(self, usage_tier: str | None = None) -> Decimal:
         return max(
             Decimal("0"),
-            self.daily_cap_for_tier(
-                usage_tier,
-                openrouter_free_tier=openrouter_free_tier,
-            )
+            self.daily_cap_for_tier(usage_tier)
             - Decimal(self.consumed or 0)
             - Decimal(self.reserved or 0)
             - self.provider_sync_delta,
@@ -317,10 +310,11 @@ class FreeTeamQuotaPool(Base):
 
     @property
     def provider_managed_cap(self) -> bool:
+        from ...llm.gemini_free_models import QUOTA_IDS, LEGACY_QUOTA_IDS
         return (
-            self.id in {"gemini-free-rpm", "gemini-free-tpm", "gemini-free-rpd"}
+            self.id in (QUOTA_IDS | LEGACY_QUOTA_IDS)
             and self.credential_profile_id == "gemini-free"
-            and self.metric_type == self.id.removeprefix("gemini-free-")
+            and self.metric_type == (self.id.rsplit(":", 1)[-1] if self.id in QUOTA_IDS else self.id.removeprefix("gemini-free-"))
             and isinstance(self.reset_policy, dict)
             and self.reset_policy.get("local_cap_mode") == "provider"
         )
@@ -333,17 +327,10 @@ class FreeTeamQuotaPool(Base):
         self,
         *,
         openai_usage_tier: str | None = None,
-        openrouter_free_tier: int | None = None,
     ) -> dict[str, Any]:
-        daily_cap = self.daily_cap_for_tier(
-            openai_usage_tier,
-            openrouter_free_tier=openrouter_free_tier,
-        )
+        daily_cap = self.daily_cap_for_tier(openai_usage_tier)
         configured_daily_cap = self.configured_daily_cap
-        available = self.available_for_tier(
-            openai_usage_tier,
-            openrouter_free_tier=openrouter_free_tier,
-        )
+        available = self.available_for_tier(openai_usage_tier)
         return {
             "id": self.id,
             "credential_profile_id": self.credential_profile_id,
@@ -463,7 +450,6 @@ class FreeTeamReservation(Base):
     )
     routing_profile_id = Column(String(100), nullable=False, default="free-team")
     pool_id = Column(String(100), nullable=False, index=True)
-    member_key = Column(String(100), nullable=True)
     status = Column(String(32), nullable=False, default="reserved", index=True)
     estimated_usage = Column(JSON, nullable=False, default=dict)
     actual_usage = Column(JSON, nullable=False, default=dict)
@@ -487,7 +473,6 @@ class FreeTeamReservation(Base):
             "candidate_id": self.candidate_id,
             "routing_profile_id": self.routing_profile_id,
             "pool_id": self.pool_id,
-            "member_key": self.member_key,
             "status": self.status,
             "estimated_usage": dict(self.estimated_usage or {}),
             "actual_usage": dict(self.actual_usage or {}),
@@ -497,4 +482,103 @@ class FreeTeamReservation(Base):
             "created_at": _iso(self.created_at),
             "expires_at": _iso(self.expires_at),
             "finalized_at": _iso(self.finalized_at),
+        }
+
+
+class FreeTeamGeminiCreditEvidence(Base):
+    """Append-only administrator observations of Google billing and credits."""
+
+    __tablename__ = "free_team_gemini_credit_evidence"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    credential_profile_id = Column(
+        String(100), ForeignKey("free_team_credential_profiles.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    credential_fingerprint = Column(String(128), nullable=False)
+    observed_at = Column(DateTime(timezone=True), nullable=False)
+    actor = Column(String(255), nullable=False)
+    payload = Column(JSON, nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+
+    __table_args__ = (
+        UniqueConstraint("credential_profile_id", "observed_at", name="uq_free_team_gemini_credit_profile_observed"),
+    )
+
+
+class CreditAllowancePool(Base):
+    """配布クレジットを全モデル・全実行経路で共有する USD 上限の周期（epoch）。
+
+    利用額は予約行の集計を正本とし、この行は組織・プロバイダー単位の周期識別と監査履歴だけを持つ。
+    周期は暦月や更新予定日では進まず、実配布額・残高・期限・外部上限の確認が揃った時だけ進む。
+    """
+
+    __tablename__ = "credit_allowance_pools"
+
+    id = Column(String(80), primary_key=True)
+    provider = Column(String(40), nullable=False, default="openai")
+    organization_id = Column(String(120), nullable=False, default="")
+    funding_class = Column(String(32), nullable=False, default="granted_credit")
+    epoch_id = Column(String(120), nullable=False)
+    epoch_started_at = Column(DateTime(timezone=True), nullable=False)
+    events = Column(JSON, nullable=False, default=list)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+    updated_at = Column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=lambda: datetime.now(timezone.utc),
+        onupdate=lambda: datetime.now(timezone.utc),
+    )
+
+
+class CreditAllowanceReservation(Base):
+    """共有 USD 上限への原子的な事前予約と、実績確定・保留（未確定）の台帳。"""
+
+    __tablename__ = "credit_allowance_reservations"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    pool_id = Column(
+        String(80),
+        ForeignKey("credit_allowance_pools.id", ondelete="RESTRICT"),
+        nullable=False,
+        index=True,
+    )
+    epoch_id = Column(String(120), nullable=False)
+    # reserved: 送信前の予約 / settled: 実績確定 / released: 未送信が証明された / uncertain: 送信有無・金額が未確定
+    status = Column(String(24), nullable=False, default="reserved")
+    kind = Column(String(24), nullable=False, default="request")
+    provider = Column(String(40), nullable=False)
+    organization_id = Column(String(120), nullable=False, default="")
+    model = Column(String(240), nullable=False, default="")
+    caller = Column(String(120), nullable=False, default="")
+    estimate_usd = Column(Numeric(24, 6), nullable=False, default=Decimal("0"))
+    actual_usd = Column(Numeric(24, 6), nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+    settled_at = Column(DateTime(timezone=True), nullable=True)
+    detail = Column(JSON, nullable=False, default=dict)
+
+    __table_args__ = (
+        Index("ix_credit_allowance_reservation_pool_status", "pool_id", "status"),
+        Index("ix_credit_allowance_reservation_pool_created", "pool_id", "created_at"),
+        Index("ix_credit_allowance_reservation_pool_epoch_status", "pool_id", "epoch_id", "status"),
+    )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": str(self.id),
+            "pool_id": self.pool_id,
+            "epoch_id": self.epoch_id,
+            "status": self.status,
+            "kind": self.kind,
+            "provider": self.provider,
+            "organization_id": self.organization_id,
+            "model": self.model,
+            "caller": self.caller,
+            "estimate_usd": str(self.estimate_usd),
+            "actual_usd": None if self.actual_usd is None else str(self.actual_usd),
+            "created_at": _iso(self.created_at),
+            "expires_at": _iso(self.expires_at),
+            "settled_at": _iso(self.settled_at),
+            "detail": _safe_public_mapping(self.detail or {}),
         }

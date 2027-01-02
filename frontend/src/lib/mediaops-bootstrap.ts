@@ -18,7 +18,6 @@ export type BootstrapPlan = {
     model_overrides?: ObjectValue | null;
     tool_ids?: string[] | null;
     delegate_policy?: ObjectValue | null;
-    legacy?: { agent_team_id?: string | null; execution_profile_id?: string | null; allowed_subagent_ids?: string[] | null } | null;
   }>;
   actions: BootstrapAction[]; blocked: ObjectValue[]; plan_hash: string;
 };

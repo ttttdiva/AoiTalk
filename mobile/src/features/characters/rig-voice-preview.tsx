@@ -5,6 +5,7 @@ import { useFocusEffect } from 'expo-router';
 import type { components } from '../../types/api-types.gen';
 import { playVoiceBase64 } from '../conversation/voice-audio';
 import { assertRigScope, rigRequest, type RigScope } from './rig-api';
+import { describeRigError } from './rig-errors';
 
 type SpeechResponse = components['schemas']['MobileVoiceSpeechResponse'];
 
@@ -62,7 +63,7 @@ export function NativeRigVoicePreview({ scope, character, onPlaybackStart }: {
       await playVoiceBase64(response.audio_base64, controller.signal, character);
     } catch (cause) {
       if (!controller.signal.aborted && !focus.signal.aborted) {
-        setError(cause instanceof Error ? cause.message : '音声を再生できませんでした。');
+        setError(describeRigError(cause, '音声を再生できませんでした。'));
       }
     } finally {
       focus.signal.removeEventListener('abort', stop);

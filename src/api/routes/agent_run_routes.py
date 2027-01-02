@@ -5,8 +5,10 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request
-from fastapi.responses import JSONResponse
+from src.api.operations import Depends, Application, Query
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from ...memory.database import get_database_manager
@@ -50,7 +52,7 @@ class AgentRunHistoryResponse(BaseModel):
     runs: list[AgentRunActivityDTO] = Field(default_factory=list)
 
 
-def register_agent_run_routes(app: FastAPI, server: "WebChatServer") -> None:
+def register_agent_run_routes(app: Application, server: "WebChatServer") -> None:
     require_auth = cookie_auth_dependency(server._enforce_cookie_auth)
 
     async def _current_user(request: Request) -> dict:
@@ -120,15 +122,12 @@ def register_agent_run_routes(app: FastAPI, server: "WebChatServer") -> None:
     async def _assert_run_binding(
         run: dict,
         *,
-        expected_session_id: str | None = None,
         expected_project_id: str | None = None,
     ) -> None:
         """Ensure persisted run/session/project scope cannot cross projects."""
         run_session_id = str(run.get("session_id") or "").strip() or None
         run_project_id = str(run.get("project_id") or "").strip() or None
 
-        if expected_session_id is not None and run_session_id != str(expected_session_id):
-            raise HTTPException(status_code=403, detail="Access denied")
         if expected_project_id is not None and run_project_id != str(expected_project_id):
             raise HTTPException(status_code=403, detail="Access denied")
 
@@ -169,7 +168,6 @@ def register_agent_run_routes(app: FastAPI, server: "WebChatServer") -> None:
         request: Request,
         include_events: bool = Query(True),
         include_tool_calls: bool = Query(True),
-        include_edges: bool = Query(False),
         include_timeline: bool = Query(True),
         _: None = Depends(require_auth),
     ):
@@ -179,7 +177,6 @@ def register_agent_run_routes(app: FastAPI, server: "WebChatServer") -> None:
             run_id,
             include_events=include_events,
             include_tool_calls=include_tool_calls,
-            include_edges=include_edges,
             include_timeline=include_timeline,
         )
         if run is None:
@@ -211,15 +208,18 @@ def register_agent_run_routes(app: FastAPI, server: "WebChatServer") -> None:
             status=status,
             limit=limit,
         )
-        for run in runs:
-            await _assert_run_binding(run, expected_session_id=session_id)
-            if run.get("project_id"):
-                await _assert_project_access(str(run["project_id"]), user_info)
-            elif not run.get("session_id") and (
-                str(user_info.get("role") or "") != "admin"
-                and str(run.get("user_id") or "") != str(user_info["id"])
+        if runs:
+            # Re-read the live binding after loading the page. Every row must
+            # match it, including an explicitly unscoped conversation. Never
+            # choose the project from a run or carry this grant to another page.
+            project_id = await _session_project_id(session_id)
+            if any(
+                run.get("session_id") != session_id or run.get("project_id") != project_id
+                for run in runs
             ):
                 raise HTTPException(status_code=403, detail="Access denied")
+            if project_id is not None:
+                await _assert_project_access(project_id, user_info)
         return JSONResponse(
             {
                 "success": True,

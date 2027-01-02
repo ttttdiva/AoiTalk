@@ -1,6 +1,9 @@
+import { withBasePath } from "@/lib/base-path";
+
 export type CharacterOption = {
   slug: string;
   name: string;
+  avatarUrl?: string | null;
 };
 
 type CharacterPayload = {
@@ -8,6 +11,25 @@ type CharacterPayload = {
   characters?: unknown;
   current?: unknown;
 };
+
+function normalizeCharacterAvatarUrl(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || /[\x00-\x1f\x7f]/u.test(trimmed)) return undefined;
+  if (trimmed.startsWith("/api/python-proxy/")) {
+    return withBasePath(trimmed);
+  }
+  if (trimmed.startsWith("/api/")) {
+    return withBasePath(`/api/python-proxy${trimmed.slice(4)}`);
+  }
+  if (trimmed.startsWith("/") && !trimmed.startsWith("//")) {
+    return withBasePath(trimmed);
+  }
+  if (/^https?:\/\//iu.test(trimmed)) {
+    return trimmed;
+  }
+  return undefined;
+}
 
 export function normalizeCharacterOptions(
   payload: CharacterPayload,
@@ -27,7 +49,10 @@ export function normalizeCharacterOptions(
     const name = typeof record.name === "string" ? record.name.trim() : "";
     if (!slug || !name || seen.has(slug)) continue;
     seen.add(slug);
-    options.push({ slug, name });
+    const avatarUrl = normalizeCharacterAvatarUrl(
+      record.avatar_url ?? record.avatarUrl,
+    );
+    options.push(avatarUrl ? { slug, name, avatarUrl } : { slug, name });
   }
 
   if (options.length > 0) return options;
@@ -48,11 +73,7 @@ export function resolveCurrentCharacterSlug(
 ): string {
   const value = typeof current === "string" ? current.trim() : "";
   if (!value) return "";
-  const canonicalValue =
-    value === "project_management_assistant" &&
-    options.some((option) => option.slug === "project_manager")
-      ? "project_manager"
-      : value;
+  const canonicalValue = value;
   return (
     options.find((option) => option.slug === canonicalValue)?.slug ??
     options.find((option) => option.name === canonicalValue)?.slug ??

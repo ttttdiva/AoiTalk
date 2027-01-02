@@ -72,6 +72,7 @@ export function CalendarWorkspaceNavigation({
   participatingProjects,
   participatingSpaces,
   onBrowseScopeChange,
+  hideScope = false,
 }: {
   scope: CalendarWorkspaceScope;
   scopeLabel: string;
@@ -93,6 +94,7 @@ export function CalendarWorkspaceNavigation({
   participatingProjects?: Project[];
   participatingSpaces?: Space[];
   onBrowseScopeChange: (scope: TaskBrowseScope | null) => void;
+  hideScope?: boolean;
 }) {
   const anchor = useMemo(() => parseDate(currentDate), [currentDate]);
   const days = useMemo(() => buildMiniCalendarDays(anchor), [anchor]);
@@ -172,6 +174,7 @@ export function CalendarWorkspaceNavigation({
         </div>
       </section>
 
+      {!hideScope && (
       <section className="ao-calendar-nav-section" aria-labelledby="calendar-scope-heading">
         <h2 id="calendar-scope-heading" className="ao-calendar-nav-heading">
           Scope
@@ -200,6 +203,7 @@ export function CalendarWorkspaceNavigation({
           ))}
         </div>
       </section>
+      )}
 
       <section className="ao-calendar-nav-section" aria-labelledby="calendar-filter-heading">
         <h2 id="calendar-filter-heading" className="ao-calendar-nav-heading">
@@ -208,7 +212,7 @@ export function CalendarWorkspaceNavigation({
         <div className="ao-calendar-filter-options">
           <label className="ao-calendar-filter-option">
             <Checkbox
-              checked={showDocsLayer}
+              checked={showDocsLayer && !browseScope}
               disabled={Boolean(browseScope)}
               onCheckedChange={(checked) => onShowDocsLayerChange(checked === true)}
             />

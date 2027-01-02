@@ -31,6 +31,7 @@ _EXTERNAL_ONLY_PROVIDERS = frozenset(
         "deepseek",
         "deepinfra",
         "kimi",
+        "anthropic",
         "codex-cli",
         "claude-cli",
         "antigravity-cli",
@@ -114,6 +115,10 @@ def _openai_compatible_local_runtime(
         return None, False
 
     runtime = managed_local_runtime_for_model(config, selected_model)
+    if runtime == "basalt":
+        # The verified Windows pack is prepared separately. It does not
+        # inherit llama.cpp's auto-start or installation policy.
+        return runtime, _IS_WINDOWS
     if runtime == "strata":
         from src.services.strata_runtime import strata_external
 
@@ -272,8 +277,8 @@ def provider_runtime_ownership(
             provider_id=provider,
             process_owner="managed" if managed else "external",
             managed_runtime=managed,
-            supports_install=actionable,
-            supports_delete=actionable and runtime != "strata",
+            supports_install=actionable and runtime != "basalt",
+            supports_delete=actionable and runtime not in {"strata", "basalt"},
             supports_stop=actionable,
             platform_candidate=True,
             platform_reason=(

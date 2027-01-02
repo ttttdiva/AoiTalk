@@ -1,5 +1,19 @@
 package expo.modules.docskeyboard
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.icu.text.BreakIterator
+import android.text.Selection
+import android.text.Spannable
+import android.view.ActionMode
+import android.view.InputDevice
+import android.view.Menu
+import android.view.MenuItem
+import android.view.ViewConfiguration
+import android.view.textclassifier.TextClassifier
+import android.widget.FrameLayout
+import android.widget.ScrollView
+import android.widget.TextView
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
@@ -21,6 +35,7 @@ import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.CompletionInfo
@@ -35,6 +50,7 @@ import android.view.inputmethod.PreviewableHandwritingGesture
 import android.view.inputmethod.TextAttribute
 import com.facebook.react.views.textinput.ContentSizeWatcher
 import com.facebook.react.views.textinput.ReactEditText
+import com.facebook.react.uimanager.RootView
 import expo.modules.kotlin.AppContext
 import expo.modules.kotlin.viewevent.EventDispatcher
 import expo.modules.kotlin.views.ExpoView
@@ -53,6 +69,25 @@ class DocsOutlineInputView(context: Context, appContext: AppContext) : ExpoView(
   val onSubmit by EventDispatcher()
   val onFocus by EventDispatcher()
   val onContentSizeChange by EventDispatcher()
+  val onDoubleTap by EventDispatcher()
+
+  private data class TapSeed(val epoch: Long, val generation: Long, val time: Long, val x: Float, val y: Float)
+  private var tapSeed: TapSeed? = null
+  private var tapGesture: OutlineDoubleTap? = null
+
+  fun setTapSeed(value: Map<String, Any?>?) {
+    tapSeed = if (value == null) null else {
+      val epoch = counter(value["epoch"]) ?: return
+      val generation = counter(value["generation"]) ?: return
+      val time = counter(value["time"]) ?: return
+      val x = (value["x"] as? Number)?.toFloat() ?: return
+      val y = (value["y"] as? Number)?.toFloat() ?: return
+      if (!x.isFinite() || !y.isFinite()) null else TapSeed(epoch, generation, time, x, y)
+    }
+    tapGesture = tapSeed?.let { OutlineDoubleTap(it.epoch, it.generation, it.time, it.x, it.y) }
+  }
+  val onSelectionSeed by EventDispatcher()
+  val onSelectionEnd by EventDispatcher()
 
   private var focusLifecycleReady = false
   private val state = OutlineInputState()
@@ -67,6 +102,280 @@ class DocsOutlineInputView(context: Context, appContext: AppContext) : ExpoView(
   private var awaitingFirstInput: AwaitingFirstInput? = null
   private var active = false
   private var replacingText = false
+  // Selection uses another instance of THIS Expo view; the retained input is never reparented.
+  private var selectionOnly = false
+  private var selectionEnabled = false
+  private var selectionIntent = 0L
+  private var copyRequest = 0L
+  private var copyScroll: CopyScrollView? = null
+  private var copyView: CopyTextView? = null
+  private var copyActionMode: ActionMode? = null
+  private var seedTask: Runnable? = null
+  private var actionModeTimeout: Runnable? = null
+
+  fun setSelectionOnly(value: Boolean) {
+    selectionOnly = value
+    editor.visibility = if (value) View.GONE else View.VISIBLE
+  }
+
+  fun setSelectionEnabled(value: Boolean) { selectionEnabled = value }
+  fun setSelectionIntent(value: Long) { selectionIntent = value }
+
+  private fun emitSelectionSeed(x: Float, y: Float, intent: Long): Boolean {
+    if (!selectionEnabled || selectionOnly || !active || !editor.isFocused) return false
+    val layout = editor.layout ?: return false
+    val snapshot = state.snapshot()
+    val offset = editor.getOffsetForPosition(x, y).coerceIn(0, editor.length())
+    val line = layout.getLineForOffset(offset)
+    val density = resources.displayMetrics.density
+    onSelectionSeed(mapOf("intent" to intent, "epoch" to snapshot.epoch, "generation" to snapshot.generation,
+      "eventCount" to snapshot.eventCount, "text" to editor.text.toString(), "offset" to offset,
+      "x" to x / density, "y" to y / density,
+      "lineCenter" to (editor.totalPaddingTop +
+        (layout.getLineTop(line) + layout.getLineBottom(line)) / 2f - editor.scrollY) / density))
+    return true
+  }
+
+  /** Lazy, immutable copy snapshot. No text from this surface reaches OutlineInputState. */
+  fun setSelectionRequest(value: Map<String, Any?>?) {
+    val requestId = value?.let { counter(it["requestId"]) } ?: 0L
+    if (requestId != 0L && requestId == copyRequest) return
+    endCopySelection(5)
+    if (value == null || requestId == 0L) return
+    // Do not depend on Expo prop delivery order (selectionOnly may arrive later).
+    copyRequest = requestId
+    var frames = 0
+    seedTask = object : Runnable {
+      override fun run() {
+        if (copyRequest != requestId) return
+        if ((!isLaidOut || width <= 0 || height <= 0) && frames++ < 4) {
+          postOnAnimation(this); return
+        }
+        seedTask = null
+        openCopySelection(value)
+      }
+    }.also { post(it) }
+  }
+
+  private fun openCopySelection(value: Map<String, Any?>) {
+    fun invalid() { endCopySelection(5) }
+    if (!selectionOnly || !isAttachedToWindow || width <= 0) { invalid(); return }
+    val text = value["text"] as? String ?: run { invalid(); return }
+    val rows = value["rows"] as? List<*> ?: run { invalid(); return }
+    val seed = value["seed"] as? Map<*, *> ?: run { invalid(); return }
+    val nodeId = seed["nodeId"] as? String ?: run { invalid(); return }
+    fun number(name: String) = (seed[name] as? Number)?.toFloat()?.takeIf { it.isFinite() }
+    val bodyWidth = number("width")?.takeIf { it > 8 } ?: run { invalid(); return }
+    val bodyHeight = number("height")?.takeIf { it > 0 } ?: run { invalid(); return }
+    val left = number("left")?.takeIf { it >= 0 } ?: run { invalid(); return }
+    val top = number("top") ?: run { invalid(); return }
+    val x = number("x") ?: run { invalid(); return }
+    val y = number("y") ?: run { invalid(); return }
+    if (dp(left + bodyWidth) > width + 1 || x < 0 || x > bodyWidth || y < 0 || y > bodyHeight) {
+      invalid(); return
+    }
+    var end = -1
+    var seedStart = -1
+    var seedEnd = -1
+    val seen = HashSet<String>()
+    for (raw in rows) {
+      val row = raw as? Map<*, *> ?: run { invalid(); return }
+      val id = row["nodeId"] as? String ?: run { invalid(); return }
+      val start = counter(row["start"])?.takeIf { it <= text.length }?.toInt()
+        ?: run { invalid(); return }
+      val nextEnd = counter(row["end"])?.takeIf { it <= text.length }?.toInt()
+        ?: run { invalid(); return }
+      if (!seen.add(id) || id.isEmpty() || start != end + 1 || nextEnd < start ||
+        start > 0 && text[start - 1] != '\n') { invalid(); return }
+      if (id == nodeId) { seedStart = start; seedEnd = nextEnd }
+      end = nextEnd
+    }
+    if (end != text.length || seedStart < 0 || text.isEmpty()) { invalid(); return }
+    val source = text.substring(seedStart, seedEnd)
+    val probe = TextView(context).apply {
+      configureCopyText(this)
+      gravity = Gravity.CENTER_VERTICAL or Gravity.START
+      setText(styledCopyText(source), TextView.BufferType.SPANNABLE)
+      measure(View.MeasureSpec.makeMeasureSpec(dp(bodyWidth), View.MeasureSpec.EXACTLY),
+        View.MeasureSpec.makeMeasureSpec(dp(bodyHeight), View.MeasureSpec.EXACTLY))
+      layout(0, 0, measuredWidth, measuredHeight)
+    }
+    val nativeOffset = seed["offset"]?.let(::counter)?.takeIf { it <= source.length }?.toInt()
+    if (seed.containsKey("offset") && nativeOffset == null) { invalid(); return }
+    val localOffset = nativeOffset ?: probe.getOffsetForPosition(dp(x).toFloat(), dp(y).toFloat())
+    val rawOffset = (seedStart + localOffset).coerceIn(0, text.length - 1)
+    val boundaries = BreakIterator.getCharacterInstance().apply { setText(text) }
+    val from = if (boundaries.isBoundary(rawOffset)) rawOffset else boundaries.preceding(rawOffset)
+    val to = boundaries.following(from).takeIf { it != BreakIterator.DONE } ?: text.length
+    val probeLine = probe.layout.getLineForOffset(localOffset.coerceIn(0, source.length))
+    val sourceCenter = number("lineCenter")?.let(::dp) ?: (probe.totalPaddingTop +
+      (probe.layout.getLineTop(probeLine) + probe.layout.getLineBottom(probeLine)) / 2)
+    val targetCenter = dp(top) + sourceCenter
+    val scroll = CopyScrollView(context)
+    val view = CopyTextView(context)
+    configureCopyText(view)
+    view.setText(styledCopyText(text), TextView.BufferType.SPANNABLE)
+    view.setTextIsSelectable(true)
+    view.keyListener = null
+    if (Build.VERSION.SDK_INT >= 26) view.setTextClassifier(TextClassifier.NO_OP)
+    view.customSelectionActionModeCallback = object : ActionMode.Callback {
+      private fun onlyCopy(menu: Menu) {
+        menu.clear()
+        menu.add(0, android.R.id.copy, 0, android.R.string.copy)
+          .setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM)
+      }
+      override fun onCreateActionMode(mode: ActionMode, menu: Menu): Boolean {
+        if (copyRequest == 0L) return false
+        copyActionMode = mode
+        actionModeTimeout?.let(::removeCallbacks)
+        actionModeTimeout = null
+        onlyCopy(menu)
+        return true
+      }
+      override fun onPrepareActionMode(mode: ActionMode, menu: Menu): Boolean {
+        onlyCopy(menu); return true
+      }
+      override fun onActionItemClicked(mode: ActionMode, item: MenuItem): Boolean {
+        if (item.itemId == android.R.id.copy) view.onTextContextMenuItem(android.R.id.copy)
+        return true
+      }
+      override fun onDestroyActionMode(mode: ActionMode) {
+        if (copyActionMode === mode) {
+          copyActionMode = null
+          val request = copyRequest
+          // Editor still collapses a Spannable selection AFTER this callback returns.
+          post { if (request == copyRequest && copyView === view) endCopySelection(2) }
+        }
+      }
+    }
+    scroll.setBackgroundColor(Color.parseColor("#1e1e2e"))
+    scroll.addView(view, FrameLayout.LayoutParams(dp(bodyWidth), LayoutParams.WRAP_CONTENT).apply {
+      leftMargin = dp(left)
+    })
+    copyScroll = scroll
+    copyView = view
+    addView(scroll, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+    val request = copyRequest
+    // A lost layout callback must never leave the opaque copy surface covering the editor.
+    actionModeTimeout = Runnable {
+      actionModeTimeout = null
+      if (request == copyRequest && copyActionMode == null) endCopySelection(5)
+    }.also { postDelayed(it, 2000L) }
+    afterCopyLayout(view) firstLayout@{
+      if (request != copyRequest || copyView !== view) return@firstLayout
+      val layout = view.layout ?: run { endCopySelection(5); return@firstLayout }
+      val line = layout.getLineForOffset(from)
+      val center = (layout.getLineTop(line) + layout.getLineBottom(line)) / 2
+      // Reflow is opaque; align the seed line, rather than pretending RN and joined rows coincide.
+      // Changing TextView padding inside its own layout callback invalidates its text layout
+      // before View.layout finishes and can lose the resulting requestLayout.
+      view.post padding@{
+        if (request != copyRequest || copyView !== view || !view.isAttachedToWindow) return@padding
+        view.setPadding(dp(4f), max(dp(3f), targetCenter - center), dp(4f), max(height, dp(3f)))
+        afterCopyLayout(view) seedLayout@{
+          if (request != copyRequest || copyView !== view) return@seedLayout
+          val current = view.layout ?: run { endCopySelection(5); return@seedLayout }
+          val currentLine = current.getLineForOffset(from)
+          val cy = view.totalPaddingTop +
+            (current.getLineTop(currentLine) + current.getLineBottom(currentLine)) / 2f
+          val cx = view.totalPaddingLeft + current.getPrimaryHorizontal(from)
+          scroll.scrollTo(0, max(0, (cy - targetCenter).roundToInt()))
+          view.requestFocus()
+          // TextView's own Editor owns the handles. A custom startActionMode alone cannot create them.
+          val now = SystemClock.uptimeMillis()
+          val downTime = now - ViewConfiguration.getLongPressTimeout()
+          val down = MotionEvent.obtain(downTime, now, MotionEvent.ACTION_DOWN, cx, cy, 0)
+          down.source = InputDevice.SOURCE_TOUCHSCREEN
+          view.onTouchEvent(down)
+          down.recycle()
+          Selection.setSelection(view.text as Spannable, from, to)
+          val handled = view.performLongClick()
+          val up = MotionEvent.obtain(downTime, now,
+            MotionEvent.ACTION_UP, cx, cy, 0)
+          up.source = InputDevice.SOURCE_TOUCHSCREEN
+          view.onTouchEvent(up)
+          up.recycle()
+          if (!handled) endCopySelection(5)
+        }
+        view.requestLayout()
+      }
+    }
+  }
+
+  private fun afterCopyLayout(view: View, action: () -> Unit) {
+    if (view.isLaidOut && !view.isLayoutRequested) { action(); return }
+    view.addOnLayoutChangeListener(object : View.OnLayoutChangeListener {
+      override fun onLayoutChange(v: View, l: Int, t: Int, r: Int, b: Int,
+        oldL: Int, oldT: Int, oldR: Int, oldB: Int) {
+        view.removeOnLayoutChangeListener(this)
+        action()
+      }
+    })
+  }
+
+  private fun configureCopyText(view: TextView) {
+    view.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+    view.includeFontPadding = false
+    view.gravity = Gravity.TOP or Gravity.START
+    view.setPadding(dp(4f), dp(3f), dp(4f), dp(3f))
+    view.setTextColor(Color.parseColor("#cdd6f4"))
+    view.highlightColor = Color.parseColor("#89b4fa")
+    view.setHorizontallyScrolling(false)
+  }
+
+  private fun styledCopyText(text: String) = SpannableString(text).apply {
+    setSpan(FixedLineHeightSpan(fixedLineHeight), 0, length, Spanned.SPAN_INCLUSIVE_INCLUSIVE)
+  }
+
+  fun endCopySelection(reason: Int = 2) {
+    seedTask?.let(::removeCallbacks)
+    seedTask = null
+    actionModeTimeout?.let(::removeCallbacks)
+    actionModeTimeout = null
+    val request = copyRequest
+    copyRequest = 0L
+    val mode = copyActionMode
+    copyActionMode = null
+    mode?.finish()
+    copyView?.apply { setTextIsSelectable(false); text = ""; clearFocus() }
+    copyScroll?.let(::removeView)
+    copyView = null
+    copyScroll = null
+    if (request != 0L) onSelectionEnd(mapOf("requestId" to request, "reason" to reason))
+  }
+
+  private inner class CopyTextView(context: Context) : TextView(context) {
+    override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? = null
+    override fun onTextContextMenuItem(id: Int): Boolean {
+      if (id != android.R.id.copy || copyRequest == 0L) return true
+      val from = minOf(selectionStart, selectionEnd)
+      val to = maxOf(selectionStart, selectionEnd)
+      if (from >= 0 && to > from && to <= text.length) {
+        (context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
+          .setPrimaryClip(ClipData.newPlainText("", text.subSequence(from, to).toString()))
+        val request = copyRequest
+        post { if (request == copyRequest && copyView === this) endCopySelection(1) }
+      }
+      return true
+    }
+    override fun onKeyPreIme(keyCode: Int, event: KeyEvent): Boolean {
+      if (keyCode == KeyEvent.KEYCODE_BACK) {
+        if (event.action == KeyEvent.ACTION_UP) endCopySelection(3)
+        return true
+      }
+      return super.onKeyPreIme(keyCode, event)
+    }
+  }
+
+  private inner class CopyScrollView(context: Context) : ScrollView(context) {
+    override fun onInterceptTouchEvent(event: MotionEvent): Boolean {
+      val intercepted = super.onInterceptTouchEvent(event)
+      if (intercepted && event.actionMasked == MotionEvent.ACTION_MOVE) {
+        post { if (copyScroll === this) endCopySelection(4) }
+      }
+      return intercepted
+    }
+  }
   private var pendingParagraphReset: PendingParagraphReset? = null
   private var pendingParagraphResetTimer: Runnable? = null
   private var lastHeight = Float.NaN
@@ -231,6 +540,8 @@ class DocsOutlineInputView(context: Context, appContext: AppContext) : ExpoView(
   fun setActive(value: Boolean) {
     active = value
     if (!value) {
+      tapSeed = null
+      tapGesture = null
       releasePendingParagraphFrame()
       state.cancelFocusThroughCurrentEpoch()
       awaitingFirstInput = null
@@ -397,6 +708,7 @@ class DocsOutlineInputView(context: Context, appContext: AppContext) : ExpoView(
   }
 
   override fun onDetachedFromWindow() {
+    endCopySelection(6)
     state.cancelAllFocus()
     releasePendingParagraphFrame()
     removeCallbacks(reportSize)
@@ -421,6 +733,7 @@ class DocsOutlineInputView(context: Context, appContext: AppContext) : ExpoView(
 
   override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
     super.onWindowFocusChanged(hasWindowFocus)
+    if (!hasWindowFocus && selectionOnly) endCopySelection(6)
     if (hasWindowFocus) tryFulfillPendingFocus()
   }
 
@@ -502,10 +815,54 @@ class DocsOutlineInputView(context: Context, appContext: AppContext) : ExpoView(
   }
 
   private inner class OutlineEditText(context: Context) : ReactEditText(context) {
+    private var selectionDownX = 0f
+    private var selectionDownY = 0f
+    private var selectionDownIntent = 0L
+    // D may own onTouchEvent / doubletap. This hook is deliberately separate.
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+      if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+        selectionDownX = event.x; selectionDownY = event.y; selectionDownIntent = selectionIntent
+      }
+      return super.dispatchTouchEvent(event)
+    }
+    override fun performLongClick(): Boolean =
+      emitSelectionSeed(selectionDownX, selectionDownY, selectionDownIntent) || super.performLongClick()
+
     private var lastEnterDownTime = -1L
     private var lastEnterEventTime = -1L
     private var retainedConnection: OutlineInputConnection? = null
     private var frozenLayout: StaticLayout? = null
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+      val seed = tapSeed
+      val gesture = tapGesture
+      if (seed != null && gesture != null) {
+        val snapshot = state.snapshot()
+        val location = IntArray(2)
+        val rootLocation = IntArray(2)
+        var reactRoot: View? = this
+        while (reactRoot != null && reactRoot !is RootView) reactRoot = reactRoot.parent as? View
+        getLocationInWindow(location)
+        reactRoot?.getLocationInWindow(rootLocation)
+        val x = OutlineDoubleTap.rootCoordinate(location[0], event.x, rootLocation[0], resources.displayMetrics.density)
+        val y = OutlineDoubleTap.rootCoordinate(location[1], event.y, rootLocation[1], resources.displayMetrics.density)
+        val now = System.currentTimeMillis()
+        val safe = reactRoot != null && active && isFocused && selectionStart == selectionEnd &&
+          text?.let { !hasComposition(it) } == true && event.pointerCount == 1
+        when (event.actionMasked) {
+          MotionEvent.ACTION_DOWN -> gesture.down(now, event.eventTime, snapshot.epoch, snapshot.generation, snapshot.eventCount, x, y, safe)
+          MotionEvent.ACTION_MOVE -> gesture.move(now, snapshot.epoch, snapshot.generation, x, y, safe)
+          MotionEvent.ACTION_UP -> {
+            val accepted = gesture.up(now, event.eventTime, snapshot.epoch, snapshot.generation, snapshot.eventCount, x, y, safe)
+            tapSeed = null
+            tapGesture = null
+            if (accepted) onDoubleTap(mapOf("epoch" to seed.epoch, "generation" to seed.generation))
+          }
+          else -> { tapSeed = null; tapGesture = null }
+        }
+      }
+      return super.onTouchEvent(event)
+    }
 
     fun captureFrozenFrame() {
       releaseFrozenFrame()

@@ -60,7 +60,12 @@ load_env() {
                 [ "${value:0:1}" = "${value: -1}" ]; then
                 value="${value:1:${#value}-2}"
             fi
-            export "$key=$value"
+            # Only the DB bootstrap consumes this file in Bash. Python reads its
+            # own settings with python-dotenv. Preserve the launcher environment.
+            case "$key" in
+                POSTGRES_HOST|POSTGRES_PORT|POSTGRES_USER|POSTGRES_PASSWORD|POSTGRES_DB|AOITALK_SKIP_DB_SETUP|AOITALK_INSTALL_AUDIO_DEPS)
+                    if [[ ! -v "$key" ]]; then export "$key=$value"; fi ;;
+            esac
         fi
     done < .env
 }
@@ -91,59 +96,40 @@ ensure_env_file() {
     fi
 }
 
-ensure_node() {
-    if ! command -v node >/dev/null 2>&1; then
-        command -v sudo >/dev/null 2>&1 || die "Node.js がなく sudo もありません。Node.js 20以上を先に用意してください。"
-        log "Node.js LTS をインストールします。"
-        curl -fsSL https://deb.nodesource.com/setup_lts.x | sudo -E bash -
-        sudo apt-get install -y nodejs
-    fi
-    node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 20 ? 0 : 1)' \
-        || die "Node.js 20以上が必要です: $(node --version)"
-    log "Node.js: $(node --version), npm: $(npm --version)"
-}
-
 find_python() {
     local candidate
+    if [ -e venv ] || [ -L venv ]; then
+        [ -x venv/bin/python ] || return 1
+        printf '%s\n' "$SCRIPT_DIR/venv/bin/python"
+        return 0
+    fi
     for candidate in "${PYTHON:-}" python3.12 python3; do
         [ -n "$candidate" ] || continue
         if command -v "$candidate" >/dev/null 2>&1 && \
-            "$candidate" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)' >/dev/null 2>&1; then
+            "$candidate" -B scripts/python_312_gate.py >/dev/null 2>&1; then
             command -v "$candidate"
             return 0
         fi
     done
-
-    # Debian/Ubuntu の標準リポジトリに 3.12 がない場合でも、uv の管理Pythonを使える。
     if command -v uv >/dev/null 2>&1; then
-        log "Python 3.12 が見つからないため uv で取得します。" >&2
-        uv python install 3.12 >&2
-        uv python find 3.12
-        return 0
+        uv python find --no-python-downloads 3.12
+        return
     fi
     return 1
 }
 
 ensure_python_venv() {
-    local python_cmd
-    python_cmd="$(find_python)" || die "Python 3.12以上が必要です。uv または python3.12 を用意してください。"
-    log "Python: $($python_cmd --version)"
-
-    if [ -d venv ] && { [ ! -x venv/bin/python ] || ! venv/bin/python -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)' >/dev/null 2>&1; }; then
-        log "既存venvのPythonが古いため作り直します。"
-        rm -rf venv
-    fi
+    local python_cmd="$1"
     if [ ! -d venv ]; then
-        "$python_cmd" -m venv venv || {
-            command -v sudo >/dev/null 2>&1 && sudo apt-get install -y python3-venv python3-pip || true
-            "$python_cmd" -m venv venv || die "venv の作成に失敗しました。"
-        }
+        "$python_cmd" -m venv venv || die "venv の作成に失敗しました。Python の venv モジュールを確認してください。"
     fi
-
     # shellcheck disable=SC1091
     . venv/bin/activate
     python -m pip install --upgrade pip wheel
+    local extra_deps_installed=false
+    # edition:personal begin voice
     if is_true "${AOITALK_INSTALL_AUDIO_DEPS:-false}"; then
+        extra_deps_installed=true
         python -m pip install -e '.[audio,test,irodori,yomi-linter]'
         # DACVAE's descript-audiotools dependency pins protobuf<3.20, while
         # AoiTalk (mem0ai) requires protobuf>=5.29.6. Keep the existing
@@ -156,7 +142,9 @@ ensure_python_venv() {
             absl-py argbind einops ffmpy ipython julius librosa markdown2 matplotlib \
             flatten-dict importlib-resources pyloudnorm pystoi randomname rich scipy \
             soundfile tensorboard torch-stoi
-    else
+    fi
+    # edition:personal end voice
+    if [ "$extra_deps_installed" = false ]; then
         python -m pip install -e '.[test]'
     fi
     python scripts/setup_embeddinggemma2_worker.py --host-check
@@ -170,22 +158,8 @@ ensure_postgres() {
 
     local host="${POSTGRES_HOST:-127.0.0.1}"
     local port="${POSTGRES_PORT:-5432}"
-    if ! command -v pg_isready >/dev/null 2>&1; then
-        if command -v sudo >/dev/null 2>&1; then
-            log "PostgreSQLクライアントがないためインストールします。"
-            sudo apt-get update
-            sudo apt-get install -y postgresql postgresql-client
-        else
-            die "pg_isready がありません。PostgreSQL または AOITALK_SKIP_DB_SETUP=true を用意してください。"
-        fi
-    fi
-
-    if ! pg_isready -h "$host" -p "$port" >/dev/null 2>&1; then
-        if [[ "$host" == "localhost" || "$host" == "127.0.0.1" || "$host" == "::1" ]] && command -v sudo >/dev/null 2>&1; then
-            log "ローカルPostgreSQLを起動します。"
-            sudo systemctl enable --now postgresql 2>/dev/null || sudo service postgresql start 2>/dev/null || true
-        fi
-    fi
+    command -v pg_isready >/dev/null 2>&1 || \
+        die "PostgreSQL クライアントを用意するか、外部管理時は AOITALK_SKIP_DB_SETUP=true を指定してください。"
     pg_isready -h "$host" -p "$port" >/dev/null 2>&1 || \
         die "PostgreSQL ${host}:${port} に接続できません。Docker Composeを使う場合は AOITALK_SKIP_DB_SETUP=true を指定してください。"
 
@@ -226,30 +200,25 @@ ensure_postgres() {
     log "PostgreSQL ${host}:${port}/${db} を確認しました。pgvector拡張は必須にしません。"
 }
 
-ensure_frontend() {
-    [ -f frontend/package.json ] || { log "frontend/package.json がないためビルドをスキップします。"; return; }
-    install -m 600 .env frontend/.env
-    # run.sh は canonical な frontend/.next を npm start で配信するため、
-    # セットアップでは検証用の npm run build ではなく本番ビルドを生成する。
-    (cd frontend && npm ci && npm run build:production)
-}
-
 main() {
-    printf '%s\n' '===================================' 'AoiTalk Linux セットアップ開始' '==================================='
+    if [ "$#" -gt 1 ] || { [ "$#" -eq 1 ] && [ "$1" != "--check" ]; }; then
+        printf '使い方: ./setup.sh [--check]\n' >&2
+        exit 2
+    fi
+    local python_cmd
+    python_cmd="$(find_python)" || die "Python 3.12 以上が必要です。既存の venv は削除せず環境を確認してください。"
+    "$python_cmd" -B scripts/python_312_gate.py || die "Python 3.12 以上の環境を確認してください。"
+    "$python_cmd" -B scripts/setup_native.py preflight
+    if [ "${1:-}" = "--check" ]; then return 0; fi
     ensure_env_file
     load_env
-    ensure_node
     ensure_postgres
-    ensure_python_venv
-    ensure_frontend
+    ensure_python_venv "$python_cmd"
 
-    log "Alembicマイグレーションを実行します。"
-    # shellcheck disable=SC1091
-    . venv/bin/activate
-    python scripts/init_db_schema.py
-    chmod +x setup.sh run.sh 2>/dev/null || true
-    printf '%s\n' '===================================' 'セットアップ完了' '==================================='
-    printf '起動: ./run.sh\n'
+    log "ネイティブ実行環境を準備します。"
+    "$SCRIPT_DIR/venv/bin/python" -B scripts/setup_native.py prepare
+    chmod +x setup.sh run.sh
+    printf '%s\n' 'セットアップを完了しました。./run.sh で起動できます。'
     printf '初回ログイン: admin / .env の AOITALK_BOOTSTRAP_ADMIN_PASSWORD\n'
 }
 

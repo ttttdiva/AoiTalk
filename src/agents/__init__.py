@@ -7,18 +7,24 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .base import BaseAgent
+    # edition:personal begin media
     from .media_agent import MediaAgent
+    # edition:personal end media
     from .project_management_agent import ProjectManagementAgent
 
 __all__ = [
     "BaseAgent",
+    # edition:personal begin media
     "MediaAgent",
+    # edition:personal end media
     "ProjectManagementAgent",
 ]
 
 _AGENT_MODULES = {
     "BaseAgent": "base",
+    # edition:personal begin media
     "MediaAgent": "media_agent",
+    # edition:personal end media
     "ProjectManagementAgent": "project_management_agent",
 }
 

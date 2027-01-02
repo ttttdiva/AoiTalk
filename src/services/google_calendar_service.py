@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
-import os
+import hmac
 import json
+import os
+import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Optional
@@ -17,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..memory.models import GoogleCalendarConnection, Task
 from ..security.field_crypto import decrypt_text_if_needed, encrypt_text
+from ..security_secret import resolve_auth_secret_env
 from ..task_time import DEFAULT_TASK_TIMEZONE, normalize_task_timezone
 from .outbound_privacy_service import (
     EgressDescriptor,
@@ -92,12 +95,46 @@ class GoogleCalendarService:
         self.client_id = os.getenv("GOOGLE_CALENDAR_CLIENT_ID", "").strip()
         self.client_secret = os.getenv("GOOGLE_CALENDAR_CLIENT_SECRET", "").strip()
         self.redirect_uri = os.getenv("GOOGLE_CALENDAR_REDIRECT_URI", "").strip()
-        self.state_secret = (
-            os.getenv("GOOGLE_CALENDAR_STATE_SECRET", "").strip()
-            or os.getenv("INTERNAL_API_KEY", "").strip()
-            or "aoitalk-google-calendar-state"
+        self.serializer = self._state_signer(config)
+
+    @staticmethod
+    def _state_signer(config: Any | None) -> URLSafeTimedSerializer | None:
+        # Keep the existing dedicated signer when the operator provided one.
+        # Never sign or verify an OAuth state with a public sample or raw key
+        # shared with a different protocol.
+        secret = os.getenv("GOOGLE_CALENDAR_STATE_SECRET", "").strip()
+        if len(secret.encode()) >= 32:
+            return URLSafeTimedSerializer(secret)
+        for key in ("INTERNAL_API_KEY", "AOITALK_WEB_AUTH_SECRET", "NEXTAUTH_SECRET",
+                    "AUTH_SECRET", "AOITALK_JWT_SECRET"):
+            try:
+                raw = resolve_auth_secret_env((key,), error_type=ValueError)
+            except ValueError:
+                # An optional blank setting must not disable other integrations
+                # or block selection of the next configured server secret.
+                continue
+            secret = (raw or "").strip()
+            if len(secret.encode()) >= 32:
+                break
+        else:
+            if isinstance(config, dict):
+                web = config.get("web_interface")
+                auth = web.get("auth") if isinstance(web, dict) else None
+            elif hasattr(config, "get"):
+                try:
+                    auth = config.get("web_interface.auth", None)
+                except (KeyError, TypeError, ValueError):
+                    return None
+            else:
+                auth = None
+            raw = auth.get("secret") if isinstance(auth, dict) else None
+            if not isinstance(raw, str) or len(raw.strip().encode()) < 32:
+                return None
+            secret = raw.strip()
+        signing_key = hmac.digest(
+            secret.encode(), b"aoitalk:google-calendar:oauth-state:v1", "sha256"
         )
-        self.serializer = URLSafeTimedSerializer(self.state_secret)
+        return URLSafeTimedSerializer(signing_key)
 
     def _privacy_gateway_for_user(
         self, user_id: UUID | str | None = None
@@ -216,7 +253,7 @@ class GoogleCalendarService:
 
     @property
     def configured(self) -> bool:
-        return bool(self.client_id and self.client_secret and self.redirect_uri)
+        return bool(self.client_id and self.client_secret and self.redirect_uri and self.serializer is not None)
 
     async def get_connection(
         self, session: AsyncSession, user_id: UUID
@@ -311,7 +348,7 @@ class GoogleCalendarService:
         platform: str,
         mobile_redirect_uri: Optional[str] = None,
     ) -> str:
-        if not self.configured:
+        if not self.configured or self.serializer is None:
             raise GoogleCalendarServiceError(
                 "Google Calendar integration is not configured", 503
             )
@@ -658,34 +695,75 @@ class GoogleCalendarService:
             query["message"] = message
         return urlunparse(parsed._replace(query=urlencode(query)))
 
+    def _callback_origin(self) -> str | None:
+        """Only a configured OAuth callback may designate the message recipient."""
+        value = self.redirect_uri
+        if not value.isascii() or re.search(r"[\x00-\x20\x7f\\?#]", value):
+            return None
+        try:
+            url = urlparse(value)
+            host = url.hostname or ""
+            port = url.port
+        except ValueError:
+            return None
+        if (
+            url.username is not None
+            or url.password is not None
+            or url.params
+            or url.netloc.endswith(":")
+            or port == 0
+            or url.path not in (
+                "/api/google-calendar/oauth/callback",
+                "/at/api/google-calendar/oauth/callback",
+            )
+        ):
+            return None
+        if url.scheme != "https" and not (
+            url.scheme == "http" and host in {"127.0.0.1", "localhost", "::1"}
+        ):
+            return None
+        if ":" in host:
+            if "%" in host:
+                return None
+            host = f"[{host}]"
+        elif not all(
+            re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+            for label in host.split(".")
+        ):
+            return None
+        if url.netloc.lower() != host + (f":{port}" if port else ""):
+            return None
+        suffix = f":{port}" if port and port != (443 if url.scheme == "https" else 80) else ""
+        return f"{url.scheme}://{host}{suffix}"
+
     def render_web_callback_html(
         self, *, success: bool, email: Optional[str] = None, error: Optional[str] = None
     ) -> str:
-        payload = json.dumps(
-            {
-                "source": "aoitalk-google-calendar",
-                "success": success,
-                "email": email,
-                "error": error,
-            }
-        )
+        # Only a wake-up signal, never account data or an OAuth response. The
+        # opener must verify the current user and read their settings again.
+        payload = json.dumps({"source": "aoitalk-google-calendar", "success": success})
+        target = json.dumps(self._callback_origin())
         return f"""<!doctype html>
-<html>
+<html lang="ja">
+  <head><meta charset="utf-8"><meta name="referrer" content="no-referrer">
+    <title>Google カレンダー連携</title></head>
   <body>
+    <p>設定画面で接続状態を確認してください。この画面は閉じられます。</p>
     <script>
+      history.replaceState(null, "", location.pathname);
       const payload = {payload};
-      if (window.opener) {{
-        window.opener.postMessage(payload, "*");
+      const targetOrigin = {target};
+      if (window.opener && targetOrigin) {{
+        window.opener.postMessage(payload, targetOrigin);
       }}
       window.close();
-      document.body.textContent = payload.success
-        ? "Google Calendar connected. You can close this window."
-        : "Google Calendar connection failed.";
     </script>
   </body>
 </html>"""
 
     def _load_state(self, state: Optional[str]) -> dict[str, Any]:
+        if not self.configured or self.serializer is None:
+            raise GoogleCalendarServiceError("Google Calendar integration is not configured", 503)
         if not state:
             raise GoogleCalendarServiceError("Missing OAuth state", 400)
         try:

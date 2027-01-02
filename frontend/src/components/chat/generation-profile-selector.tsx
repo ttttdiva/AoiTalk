@@ -30,14 +30,14 @@ const GENERATION_PROFILES = [
     value: "assisted_work",
     label: "支援作業",
     mnemonic: "S",
-    desc: "検証ループあり、ツールは確認",
+    desc: "検証ループあり、実行前に確認する",
     icon: ShieldCheck,
   },
   {
     value: "autonomous_work",
     label: "自律作業",
     mnemonic: "A",
-    desc: "検証ループあり、権限を自動承認",
+    desc: "検証ループあり、確認なしで最後まで進める",
     icon: Code,
   },
   {

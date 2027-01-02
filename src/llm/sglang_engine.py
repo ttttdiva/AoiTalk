@@ -44,8 +44,10 @@ from ..services.project_context import (
 from ..services.context_builder import ContextBuilder, ContextBundle
 from ..services.turn_context import (
     AOITALK_HELP_ISOLATED_SYSTEM_PROMPT,
+    plain_generation_requires_help_prompt,
     bind_context_to_iterator,
     get_turn_context,
+    usage_ledger_suppressed,
 )
 from ..tools.registry import ToolRegistry, get_registry
 from ..tools.adapters import OpenAIAPIAdapter
@@ -68,8 +70,6 @@ from .agent_runtime import (
     OpenAIToolCallRecord,
     build_tool_hint_context_sync,
     compose_tool_hint_user_message,
-    dialogue_provider_wire_max_output_tokens,
-    dialogue_provider_usage_with_rate_card,
     guard_tool_execution_claims,
     run_openai_tool_call_loop,
 )
@@ -779,7 +779,12 @@ class SGLangClient:
             return "あなたは親切なAIアシスタントです。"
 
         # Load character configuration
-        character_config = self.config.get_character_config(self.character_name)
+        if not str(self.character_name or "").strip():
+            return "あなたは親切なAIアシスタントです。"
+        try:
+            character_config = self.config.get_character_config(self.character_name)
+        except FileNotFoundError:
+            return "あなたは親切なAIアシスタントです。"
         personality = character_config.get('personality', {})
         character_name = character_config.get('name', self.character_name)
 
@@ -795,7 +800,7 @@ class SGLangClient:
         """
         self.character_name = character_name
         self.system_prompt = self._build_system_prompt()
-        logger.info(f"[SGLangClient] キャラクター変更: {character_name}")
+        logger.info(f"[SGLangClient] 担当の変更: {character_name}")
 
     def update_character(self, yaml_filename: str):
         """Update character from YAML file
@@ -809,9 +814,9 @@ class SGLangClient:
                 self.character_name = new_config.get('name', yaml_filename)
                 self.clear_history()
                 self.system_prompt = self._build_system_prompt()
-                logger.info(f"[SGLangClient] キャラクター更新: {self.character_name}")
+                logger.info(f"[SGLangClient] 担当の更新: {self.character_name}")
             else:
-                logger.warning(f"[SGLangClient] キャラクター設定が見つかりません: {yaml_filename}")
+                logger.warning(f"[SGLangClient] 担当の設定が見つかりません: {yaml_filename}")
 
     def set_system_prompt(self, prompt: str):
         """Set custom system prompt
@@ -938,28 +943,6 @@ class SGLangClient:
         # Merge them before the gateway so a review cannot approve one object
         # while the sender silently appends another.
         request_payload.update(transport_kwargs)
-        budget_user_input = next(
-            (
-                str(message.get("content") or "")
-                for message in reversed(request_payload.get("messages") or [])
-                if isinstance(message, dict)
-                and str(message.get("role") or "") == "user"
-            ),
-            "",
-        )
-        payload_cap = dialogue_provider_wire_max_output_tokens(
-            self,
-            user_input=budget_user_input,
-            requested=int(request_payload.get("max_tokens") or 0),
-            payload=request_payload,
-        )
-        if payload_cap is not None:
-            if payload_cap <= 0:
-                raise ValueError("AgentDialogue provider budget is exhausted")
-            request_payload["max_tokens"] = min(
-                int(request_payload.get("max_tokens") or payload_cap),
-                payload_cap,
-            )
         if suppress_automatic_context is None:
             suppress_automatic_context = bool(
                 getattr(get_turn_context(), "suppress_automatic_context", False)
@@ -1195,12 +1178,6 @@ class SGLangClient:
         ledger: UnifiedTurnLedger,
     ) -> dict[str, Any]:
         captured_usage = self._capture_usage(response)
-        budget = getattr(self, "_agent_dialogue_budget", None)
-        if isinstance(budget, dict) and budget.get("max_cost_micros") is not None:
-            captured_usage = dialogue_provider_usage_with_rate_card(
-                captured_usage,
-                budget.get("server_rate_card"),
-            ) or captured_usage
         from .agent_run_budget import get_agent_run_budget
 
         run_budget = get_agent_run_budget(self, config=getattr(self, "config", None))
@@ -1228,7 +1205,7 @@ class SGLangClient:
             **transport_kwargs,
         )
         usage = self._capture_turn_usage(response, ledger)
-        if not bool(getattr(get_turn_context(), "suppress_automatic_context", False)):
+        if not usage_ledger_suppressed():
             persist_usage_sync(
                 self,
                 provider="sglang",
@@ -1660,7 +1637,8 @@ class SGLangClient:
         request_type: str = "memory_extraction",
     ) -> str:
         """Run side-effect-free extraction without touching turn/history state."""
-        if bool(getattr(get_turn_context(), "suppress_automatic_context", False)):
+        if (get_turn_context().suppress_automatic_context
+                and (request_type != "plain" or plain_generation_requires_help_prompt())):
             system_prompt = AOITALK_HELP_ISOLATED_SYSTEM_PROMPT
         gateway = self._sync_privacy_gateway()
 
@@ -1862,15 +1840,6 @@ class SGLangClient:
         Returns:
             Generated response text or generator
         """
-        projected_max_tokens = dialogue_provider_wire_max_output_tokens(
-            self,
-            user_input=user_input,
-            requested=max_tokens,
-        )
-        if projected_max_tokens is not None:
-            if projected_max_tokens <= 0:
-                raise ValueError("AgentDialogue provider budget is exhausted")
-            max_tokens = projected_max_tokens
         isolated_provider_state = (
             _snapshot_help_stream_provider_state(self)
             if bool(getattr(get_turn_context(), "suppress_automatic_context", False))
@@ -1983,7 +1952,11 @@ class SGLangClient:
                 time.perf_counter() - tool_hint_started
             ) * 1000
             stable_context: list[tuple[str, str]] = []
+            from .manager_parts.context_building import current_datetime_context
+
             dynamic_context: list[tuple[str, str]] = []
+            if not suppress_automatic_context:
+                dynamic_context.append(("Current date and time", current_datetime_context()))
             stable_block, dynamic_block = (
                 self._current_context_bundle.render_partitioned_for_prompt()
                 if self._current_context_bundle
@@ -2244,18 +2217,38 @@ class SGLangClient:
                     response_text = guard_tool_execution_claims(response_text, [])
 
                 if not suppress_automatic_context:
+                    review_result_ids: set[int] = set()
+
+                    def run_agentic_round(prompt: str) -> str:
+                        return self._run_agentic_review_once(
+                                prompt,
+                                temperature=temperature,
+                                max_tokens=max_tokens,
+                                user_input=user_input,
+                            turn_ledger=turn_ledger,
+                        )
+
+                    def run_reviewer(prompt: str) -> str:
+                        previous_count = len(turn_ledger.results)
+                        try:
+                            return run_agentic_round(prompt)
+                        finally:
+                            review_result_ids.update(
+                                id(result) for result in turn_ledger.results[previous_count:]
+                            )
+
                     response_text = run_agentic_completion_loop_sync(
                         client=self,
-                        run_once=lambda prompt: self._run_agentic_review_once(
-                            prompt,
-                            temperature=temperature,
-                            max_tokens=max_tokens,
-                            user_input=user_input,
-                            turn_ledger=turn_ledger,
-                        ),
+                        run_once=run_agentic_round,
+                        run_review_once=run_reviewer,
                         context=render_messages_for_review(messages),
                         user_input=user_input,
                         initial_response=response_text,
+                        tools_available=bool(api_tools),
+                        audit_tool_calls_provider=lambda: [
+                            self._tool_call_record(result) for result in turn_ledger.results
+                            if id(result) not in review_result_ids
+                        ],
                     )
                 response_text = self._privacy_gateway.restore(response_text)
                 self._record_model_transcript(messages, response_text)
@@ -2479,6 +2472,7 @@ class SGLangClient:
             tool=result.call.tool,
             arguments=dict(result.call.arguments),
             result=result.model_output,
+            executed=result.executed,
         )
 
     def _record_tool_result(self, result: UnifiedToolResult) -> None:
@@ -2972,7 +2966,7 @@ class SGLangClient:
             # Add to history after streaming is complete
             if not suppress_automatic_context:
                 self._record_model_transcript(messages, full_response)
-            if not suppress_automatic_context:
+            if not usage_ledger_suppressed(suppressed=suppress_automatic_context):
                 persist_usage_sync(
                     self,
                     provider="sglang",
@@ -3019,10 +3013,13 @@ class SGLangClient:
 
     def _get_fallback_response(self) -> str:
         """Get fallback response for errors"""
-        if self.config:
-            character_config = self.config.get_character_config(self.character_name)
-            personality = character_config.get('personality', {})
-            return personality.get('fallbackReply', 'すみません、エラーが発生しました。')
+        if self.config and str(self.character_name or "").strip():
+            try:
+                character_config = self.config.get_character_config(self.character_name)
+                personality = character_config.get('personality', {})
+                return personality.get('fallbackReply', 'すみません、エラーが発生しました。')
+            except FileNotFoundError:
+                pass
         return 'すみません、エラーが発生しました。'
 
     async def generate_response_async(

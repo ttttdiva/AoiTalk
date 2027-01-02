@@ -10,7 +10,7 @@ import {
   serializeView,
 } from "@/lib/server/knowledge-docs-utils";
 
-const VIEW_LAYOUTS = new Set(["list", "table", "board", "calendar", "cards"]);
+const VIEW_LAYOUTS = new Set(["list", "table", "board", "calendar", "cards", "dashboard", "timeline", "gallery"]);
 
 export async function PATCH(
   request: NextRequest,

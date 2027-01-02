@@ -1,3 +1,4 @@
+import { mergeTaskAgentMetadataPatch } from "../lib/task-agent-assignees";
 /**
  * Task Repository.
  *
@@ -1239,13 +1240,15 @@ function localUpdatePatch(
       typeof data.sort_order === "number" ? data.sort_order : null;
   }
   if ("metadata" in data) {
-    const nextMetadata = objectPayload(taskMetadataInput(data));
+    const metadataPatch = objectPayload(taskMetadataInput(data));
+    const nextMetadata = mergeTaskAgentMetadataPatch(objectPayload(currentMetadata), metadataPatch);
     patch.taskMetadata =
       "auto_close_on_due" in data
         ? metadataWithAutoClose(nextMetadata, data.auto_close_on_due)
         : nextMetadata;
   } else if (Object.prototype.hasOwnProperty.call(data, "task_metadata")) {
-    const nextMetadata = objectPayload(taskMetadataInput(data));
+    const metadataPatch = objectPayload(taskMetadataInput(data));
+    const nextMetadata = mergeTaskAgentMetadataPatch(objectPayload(currentMetadata), metadataPatch);
     patch.taskMetadata =
       "auto_close_on_due" in data
         ? metadataWithAutoClose(nextMetadata, data.auto_close_on_due)

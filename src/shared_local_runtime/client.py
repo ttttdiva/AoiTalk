@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 import uuid
 
-from . import DEFAULT_URL, PROTOCOL_VERSION
+from . import DEFAULT_URL, PROTOCOL_VERSION, acquisition_digest
 
 log = logging.getLogger(__name__)
 
@@ -219,7 +219,7 @@ class Client:
                 return
         self._cancel(request_id, broker_id=broker_id)
 
-    def acquire(self, profile_id, *, kind="consumer", snapshot_id=None, holder=None, force_restart=False, wait_for_model_ready=True, request_id=None, cancel_handle=None):
+    def acquire(self, profile_id, *, kind="consumer", snapshot_id=None, holder=None, force_restart=False, wait_for_model_ready=True, request_id=None, cancel_handle=None, progress_callback=None):
         if self.closed.is_set():
             raise SharedRuntimeError("Shared runtime client is closed")
         if cancel_handle is not None and self._handle_cancel_requested(cancel_handle):
@@ -233,6 +233,7 @@ class Client:
         if snapshot_id:
             data["snapshot_id"] = snapshot_id
         remove_cancel_callback = None
+        stop_progress = threading.Event()
         with self.lock:
             if self.closed.is_set():
                 raise SharedRuntimeError("Shared runtime client is closed")
@@ -253,6 +254,12 @@ class Client:
                         data["request_id"], data["broker_id"]
                     )
                 )
+            if progress_callback is not None:
+                threading.Thread(
+                    target=self._report_acquire_progress,
+                    args=(data["request_id"], data["broker_id"], progress_callback, stop_progress),
+                    name="shared-runtime-acquire-progress", daemon=True,
+                ).start()
             reply = self._request("/v1/acquire", data, timeout=3660)
             if reply.get("broker_id") != self.broker_id:
                 raise SharedRuntimeError("Coordinator changed during acquisition")
@@ -281,12 +288,39 @@ class Client:
             self._cancel_acquire_if_needed(data["request_id"], data["broker_id"])
             raise
         finally:
+            stop_progress.set()
             if remove_cancel_callback is not None:
                 remove_cancel_callback()
             with self.lock:
                 self.pending.pop(data["request_id"], None)
                 self._pending_acquires.pop(data["request_id"], None)
         return ticket, reply
+
+    PROGRESS_POLL_SECONDS = 2.0
+
+    def _report_acquire_progress(self, request_id, broker_id, callback, stop):
+        """While ``/v1/acquire`` blocks, tell ``callback`` what the broker says it is doing.
+
+        Polls the read-only status route (it never starts a coordinator) and hands over this
+        acquisition's own row - found by the digest only this client can compute - as a plain dict
+        with ``phase``, ``elapsed_s`` and ``phase_elapsed_s``. Best effort: a failed poll or a
+        failing callback never affects the acquisition."""
+        digest = acquisition_digest(broker_id, self.client_id, request_id)
+        while not stop.wait(self.PROGRESS_POLL_SECONDS):
+            try:
+                status = self._request("/v1/status", timeout=3)
+            except SharedRuntimeError:
+                continue
+            if not isinstance(status, dict) or status.get("broker_id") != broker_id:
+                return  # another broker incarnation: this acquisition is fenced and ends on its own
+            rows = [*(status.get("pending_acquisitions") or ()), *(status.get("queued_acquisitions") or ())]
+            row = next((item for item in rows if isinstance(item, dict) and item.get("acq") == digest), None)
+            if row is None or stop.is_set():
+                continue
+            try:
+                callback({key: row.get(key) for key in ("phase", "elapsed_s", "phase_elapsed_s", "kind", "profile_id", "blocked_by")})
+            except Exception:
+                log.debug("Acquisition progress callback failed", exc_info=True)
 
     def _cancel(self, request_id, *, broker_id=None, client_id=None, client_pid=None):
         cancel_broker_id = self.broker_id if broker_id is None else broker_id
@@ -379,9 +413,14 @@ class Client:
                     pass
 
     def validate(self, profile_id, snapshot_id, force_restart=False):
+        from src.llm.openai_compatible_local_profiles import STRATA_HY4_MODEL_ID
+
         self.connect()
+        # Hy4's first validation in this coordinator reads all three pinned shards.
+        timeout = 3660 if profile_id == STRATA_HY4_MODEL_ID else 180
         return self._request("/v1/validate", {"client_id": self.client_id, "client_pid": self.pid,
-                             "profile_id": profile_id, "snapshot_id": snapshot_id, "force_restart": force_restart})
+                             "profile_id": profile_id, "snapshot_id": snapshot_id, "force_restart": force_restart},
+                             timeout=timeout)
 
     def verify_ticket(self, ticket):
         """Verify one locally owned lease against the current broker epoch.

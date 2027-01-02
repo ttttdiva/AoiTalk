@@ -28,5 +28,6 @@ async def expand_docs_hits(service, nodes, *, actor_id, scope_ids=None, turn_pro
     return {
         "schema": "docs_retrieval.v1", "hit_ids": [str(node.id) for node in nodes], "evidence": evidence,
         "coverage_complete": False,
+        "coverage_note": "検索上位の局所的な候補を返しました。ほかにも候補があり得ます。同じ語で探し直すのではなく候補を読んでください。",
         "usage": "Local evidence only; continue docs_read on anchors/cursors or docs_overview for corpus coverage",
     }

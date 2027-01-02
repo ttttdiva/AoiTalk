@@ -21,6 +21,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
 import { FieldControl } from "./field-control";
+import { DocsCardGrid, type CardDensity } from "./docs-card-grid";
 import { fieldDraftToPayload, fieldValueToDraft } from "./docs-utils";
 import type {
   DocsField,
@@ -116,6 +117,7 @@ export function SearchNodeResults({
   context = "zoom",
   documentExpanded = false,
   onSetView,
+  onSetCardDensity,
   onSetSort,
   onSetQuery,
   onOpenNode,
@@ -136,6 +138,7 @@ export function SearchNodeResults({
   context?: "document" | "zoom";
   documentExpanded?: boolean;
   onSetView: (view: SearchView) => void;
+  onSetCardDensity?: (density: CardDensity) => void;
   onSetSort?: (sort: SearchSort) => void;
   onSetQuery?: (query: Record<string, unknown>) => void;
   onOpenNode: (nodeId: string) => void;
@@ -294,6 +297,14 @@ export function SearchNodeResults({
     [limit, node.id, resultNodes],
   );
   const view = searchView(node);
+  const [localDensity, setLocalDensity] = useState<{ id: string; value: CardDensity } | null>(null);
+  const density: CardDensity = localDensity?.id === node.id ? localDensity.value : (node.view_json?.card_density === "large" ? "large" : "compact");
+  const changeDensity = (next: CardDensity) => {
+    setLocalDensity({ id: node.id, value: next });
+    if (onSetCardDensity) { onSetCardDensity(next); return; }
+    void apiFetch(`/api/docs/nodes/${node.id}`, { method: "PATCH", body: JSON.stringify({ view_json: { ...node.view_json, card_density: next } }) })
+      .catch((error) => { setLocalDensity(null); toast.error(error instanceof Error ? error.message : "密度を保存できませんでした"); });
+  };
   const sort = searchSort(node);
   const tagObjectsFor = (nodeId: string) =>
     Array.from(tagSetByNode.get(nodeId) ?? [])
@@ -813,31 +824,9 @@ export function SearchNodeResults({
         <CalendarMonthGrid results={results} dateFor={dateFor} onOpenNode={onOpenNode} />
       ) : null}
       {view === "cards" ? (
-        <VirtualizedSearchList
-          items={results}
-          estimateSize={90}
-          className="grid gap-2 md:grid-cols-2"
-          renderItem={(item) => {
-            const taskId = virtualTaskId(item);
-            if (taskId) {
-              return (
-                 <div className="min-h-20 rounded-md border border-border bg-card p-3 text-left text-xs">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="truncate font-medium">{displayTitleFor(item)}</div>
-                    {noteButton(item)}
-                  </div>
-                  <div className="mt-2 line-clamp-2 text-muted-foreground">{item.description || item.body_text}</div>
-                </div>
-              );
-            }
-            return (
-               <button type="button" onClick={() => onOpenNode(item.id)} className="min-h-20 rounded-md border border-border bg-card p-3 text-left text-xs transition-colors hover:border-primary/50 hover:bg-muted/50">
-                <div className="truncate font-medium">{displayTitleFor(item)}</div>
-                <div className="mt-2 line-clamp-2 text-muted-foreground">{item.description || item.body_text}</div>
-              </button>
-            );
-          }}
-        />
+        <DocsCardGrid nodes={results} fields={fields} values={resultFieldValues} tagsFor={tagObjectsFor}
+          titleFor={displayTitleFor} apiFetch={apiFetch} onOpenNode={onOpenNode} density={density} onDensityChange={changeDensity}
+          renderExtra={(item) => virtualTaskId(item) ? noteButton(item) : null} />
       ) : null}
       {nextCursor ? (
         <Button type="button" variant="ghost" size="sm" className="mt-2 h-7 text-xs" disabled={loading} onClick={() => void loadMore()}>

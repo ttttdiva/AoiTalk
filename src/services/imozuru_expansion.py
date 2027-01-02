@@ -139,6 +139,9 @@ class _Fetched:
     status_code: int = 0
     headers: dict[str, str] = field(default_factory=dict)
     error: str = ""
+    fetched_at: str = ""
+    backend: str = ""
+    content_digest: str = ""
 
 
 def _cfg(config: Any, key: str, default: Any) -> Any:
@@ -374,6 +377,9 @@ def _normalize_fetch(value: Any, requested_url: str) -> _Fetched:
             status_code=int(get("status_code") or 0),
             headers={str(k).lower(): str(v) for k, v in dict(headers or {}).items()},
             error=str(get("error") or ""),
+            fetched_at=str(get("fetched_at") or ""),
+            backend=str(get("backend") or get("provider") or ""),
+            content_digest=str(get("content_digest") or ""),
         )
     return _Fetched(
         requested_url=requested_url,
@@ -393,6 +399,9 @@ def _normalize_fetch(value: Any, requested_url: str) -> _Fetched:
             for k, v in dict(getattr(value, "response_headers", {}) or {}).items()
         },
         error=str(getattr(value, "error", "") or ""),
+        fetched_at=str(getattr(value, "fetched_at", "") or ""),
+        backend=str(getattr(value, "backend", "") or getattr(value, "provider", "") or ""),
+        content_digest=str(getattr(value, "content_digest", "") or ""),
     )
 
 
@@ -495,8 +504,10 @@ class ImozuruExpansion:
         url_ingest_service: Any | None = None,
         openalex_limiter: OpenAlexRateLimiter | None = None,
         clock: Callable[[], float] | None = None,
+        acquisition_tool_name: str = "web_search",
     ) -> None:
         self.config = config
+        self.acquisition_tool_name = acquisition_tool_name
         self.privacy_gateway = privacy_gateway or OutboundPrivacyGateway(config)
         self.checkpoint = checkpoint
         self.max_hops = max(0, min(int(max_hops if max_hops is not None else _cfg(config, "max_hops", DEFAULT_MAX_HOPS)), 2))
@@ -724,6 +735,7 @@ class ImozuruExpansion:
                 max_total_bytes=self.max_bytes,
                 timeout_seconds=min(25.0, self.max_seconds),
                 checkpoint=self._checkpoint,
+                acquisition_tool_name=self.acquisition_tool_name,
             )
         except TypeError:
             # Keep compatibility with a narrow embedding double while retaining
@@ -1273,6 +1285,13 @@ class ImozuruExpansion:
         raw = dict(getattr(source, "raw", {}) or {})
         raw.setdefault("search_snippet", _clip(getattr(source, "snippet", ""), MAX_SNIPPET_CHARS))
         raw["acquisition_status"] = "retrieved" if fetched.success else fetched.status
+        raw["acquired_url"] = fetched.final_url
+        if fetched.fetched_at:
+            raw["fetched_at"] = _clip(fetched.fetched_at, 64)
+        if fetched.backend:
+            raw["acquisition_backend"] = _clip(fetched.backend, 64)
+        if fetched.content_digest:
+            raw["content_digest"] = _clip(fetched.content_digest, 64)
         if fetched.success and fetched.body:
             raw["acquired_excerpt"] = _clip(fetched.body)
         if fetched.author:
@@ -1354,6 +1373,13 @@ class ImozuruExpansion:
         if metadata_excerpt:
             raw["metadata_excerpt"] = _clip(metadata_excerpt, MAX_SNIPPET_CHARS)
         if fetched is not None:
+            raw["acquired_url"] = fetched.final_url
+            if fetched.fetched_at:
+                raw["fetched_at"] = _clip(fetched.fetched_at, 64)
+            if fetched.backend:
+                raw["acquisition_backend"] = _clip(fetched.backend, 64)
+            if fetched.content_digest:
+                raw["content_digest"] = _clip(fetched.content_digest, 64)
             if fetched.author:
                 raw["citation_author"] = _clip(fetched.author, 300)
             if fetched.published_at:

@@ -6,9 +6,10 @@ Windows環境専用の最適化ユーティリティ
 import os
 import platform
 import psutil
+import socket
 import threading
 import asyncio
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any, List, Tuple
 from pathlib import Path
 import yaml
 import logging
@@ -293,6 +294,40 @@ class WindowsOptimization:
         """
         return self._applied_optimizations.copy()
     
+    def _postgres_tcp_endpoint(self) -> Optional[Tuple[str, int]]:
+        """POSTGRES_HOST/PORT を返す。ポートが整数でなければ TCP 確認を諦める。"""
+        host = os.getenv("POSTGRES_HOST", "127.0.0.1")
+        raw_port = os.getenv("POSTGRES_PORT", "5432")
+        try:
+            port = int(raw_port)
+        except (TypeError, ValueError):
+            return None
+        return host, port
+
+    def _postgres_tcp_is_accepting(self, timeout: float = 2.0) -> bool:
+        """ホスト:ポートへ短い TCP connect を試し、受け入れていれば True。
+
+        接続文字列はログに出さない。失敗・例外は False（従来の sc/net start へ）。
+        """
+        endpoint = self._postgres_tcp_endpoint()
+        if endpoint is None:
+            return False
+
+        host, port = endpoint
+        sock = None
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.settimeout(timeout)
+            return sock.connect_ex((host, port)) == 0
+        except Exception:
+            return False
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+
     def ensure_postgresql_running(self) -> bool:
         """PostgreSQLサービスが起動していることを確認し、必要に応じて起動する
         
@@ -300,6 +335,18 @@ class WindowsOptimization:
             bool: True if service is running or started successfully
         """
         if not self.is_windows:
+            return True
+
+        # ポートが開いていればサービス名と実プロセスが違っても起動不要。
+        if self._postgres_tcp_is_accepting():
+            endpoint = self._postgres_tcp_endpoint()
+            if endpoint is not None:
+                host, port = endpoint
+                logger.info(
+                    "PostgreSQL is accepting connections on %s:%s; skipping Windows service start",
+                    host,
+                    port,
+                )
             return True
             
         try:
@@ -355,35 +402,26 @@ class WindowsOptimization:
                 )
                 self._applied_optimizations.append("postgresql_service_start")
 
+                if self._postgres_tcp_endpoint() is None:
+                    return True
+
                 # PostgreSQLが接続可能になるまで待機
                 logger.info(
                     "Waiting for PostgreSQL to accept connections",
                 )
                 import time
-                import socket
-                
-                postgres_host = os.getenv('POSTGRES_HOST', '127.0.0.1')
-                postgres_port = int(os.getenv('POSTGRES_PORT', '5432'))
-                
+
                 max_wait = 30  # 最大30秒待機
                 wait_interval = 1
                 waited = 0
                 
                 while waited < max_wait:
-                    try:
-                        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                        sock.settimeout(2)
-                        result = sock.connect_ex((postgres_host, postgres_port))
-                        sock.close()
-
-                        if result == 0:
-                            logger.info(
-                                "PostgreSQL accepted connections after %ss",
-                                waited,
-                            )
-                            return True
-                    except Exception:
-                        pass
+                    if self._postgres_tcp_is_accepting():
+                        logger.info(
+                            "PostgreSQL accepted connections after %ss",
+                            waited,
+                        )
+                        return True
                     
                     time.sleep(wait_interval)
                     waited += wait_interval

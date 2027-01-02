@@ -1,23 +1,28 @@
 import type { LlmModelCatalogResponse } from "@/lib/chat-api";
 import { defaultModeForOptions } from "@/components/settings/llm-model-section-types";
 import type { SessionMainRoute } from "@/lib/chat-llm-settings";
+import { hasRouteBilling, routeBillingSuffix } from "@/lib/model-role-billing";
 
+/** `billing: "paid"` is the 従量課金 route of OpenAI / OpenRouter; the free route has no billing key. */
 export type RouteFragment = {
   provider?: string;
   model?: string;
   effort?: string;
+  billing?: "paid";
 };
 
 export type ResolvedUnderlyingRoute = {
   provider: string;
   model: string;
   effort: string;
+  billing?: "paid";
 };
 
 type NullableRouteFields = {
   provider?: string | null;
   model?: string | null;
   effort?: string | null;
+  billing?: string | null;
 };
 
 const STRICT_RUNTIME_PROVIDERS = new Set([
@@ -30,11 +35,18 @@ export function normalizeRouteFragment(
   route: SessionMainRoute | RouteFragment | NullableRouteFields | null | undefined,
 ): RouteFragment {
   const raw = route ?? {};
+  const provider = typeof raw.provider === "string" ? raw.provider.trim().toLowerCase() : "";
   return {
-    provider: typeof raw.provider === "string" ? raw.provider.trim().toLowerCase() : "",
+    provider,
     model: typeof raw.model === "string" ? raw.model.trim() : "",
     effort: typeof raw.effort === "string" ? raw.effort.trim() : "",
+    // Only OpenAI / OpenRouter have a paid route; the free route carries no billing key.
+    ...(raw.billing === "paid" && hasRouteBilling(provider) ? { billing: "paid" as const } : {}),
   };
+}
+
+function billingField(route: RouteFragment): { billing?: "paid" } {
+  return route.billing === "paid" ? { billing: "paid" } : {};
 }
 
 export function getModelEffortOptionsFromCatalog(
@@ -120,8 +132,10 @@ function resolveRouteFromAuthoritativeSources(
       provider: routeFromSettings.provider,
       model: routeFromSettings.model,
       // Keep the authoritative source atomic.  An explicit provider/model
-      // route must not inherit an effort value from an older effective route.
+      // route must not inherit an effort value (or its free/paid kind) from
+      // an older effective route.
       effort: routeFromSettings.effort || "",
+      ...billingField(routeFromSettings),
     };
   }
   if (effectiveMain.provider && effectiveMain.model) {
@@ -129,6 +143,7 @@ function resolveRouteFromAuthoritativeSources(
       provider: effectiveMain.provider,
       model: effectiveMain.model,
       effort: effectiveMain.effort || "",
+      ...billingField(effectiveMain),
     };
   }
   if (
@@ -187,7 +202,7 @@ export function resolveGenerationReadyRoute(
   return resolveRouteFromAuthoritativeSources(context);
 }
 
-/** Display and update handlers share this resolver so new-chat last-used fallbacks stay aligned. */
+/** Display and update handlers share this resolver so the new-chat effective (おまかせ) fallbacks stay aligned. */
 export function resolveUnderlyingRoute(context: UnderlyingRouteContext): ResolvedUnderlyingRoute {
   const route = resolveDisplayedRoute(context);
   // Keep the legacy helper's effort contract for update handlers. Displayed
@@ -220,6 +235,28 @@ export function formatRouteLabel(provider: string, model: string): string {
   if (!provider) return model;
   if (!model) return provider;
   return `${provider} / ${model}`;
+}
+
+type RouteLabelProvider = { id: string; label?: string; models?: { id: string; label?: string }[]; chat_models?: { id: string; label?: string }[] };
+
+/** 「提供元の名前 · モデルの名前」: the catalog's display names when it has them, the ids otherwise. */
+export function formatRouteDisplayLabel(provider: string, model: string, providers?: readonly RouteLabelProvider[] | null): string {
+  if (!provider && !model) return "";
+  const entry = providers?.find((item) => item.id.trim().toLowerCase() === provider.trim().toLowerCase());
+  const providerName = entry?.label?.trim() || provider;
+  const modelEntry = [...(entry?.chat_models ?? []), ...(entry?.models ?? [])].find((item) => item.id === model);
+  const modelName = modelEntry?.label?.trim() || model;
+  return [providerName, modelName].filter(Boolean).join(" · ");
+}
+
+/** `provider / model` plus 「（無料枠）」「（従量課金）」 for OpenAI / OpenRouter routes. */
+export function formatRouteLabelWithBilling(route: {
+  provider: string;
+  model: string;
+  billing?: "paid";
+}, providers?: readonly RouteLabelProvider[] | null): string {
+  const label = providers ? formatRouteDisplayLabel(route.provider, route.model, providers) : formatRouteLabel(route.provider, route.model);
+  return label ? `${label}${routeBillingSuffix(route)}` : "";
 }
 
 export function resolveEffortForModel(

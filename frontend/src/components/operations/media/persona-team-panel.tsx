@@ -6,14 +6,13 @@ import { Button } from "@/components/ui/button";
 import { useOptionalRuntimeContext } from "@/contexts/runtime-context";
 import { personaWorkspaceApi } from "@/lib/persona-workspace-api";
 import type { PersonaWorkspaceScope } from "@/lib/persona-workspace-model";
-import { PersonaDelegationsPanel } from "./persona-delegations-panel";
 
 const roles: Record<string, string> = { operator: "運用", strategist: "戦略", researcher: "調査", creator: "制作", analyst: "分析", publisher: "公開" };
 
 export function PersonaTeamPanel({ scope }: { scope: PersonaWorkspaceScope }) {
   const runtime = useOptionalRuntimeContext();
   const features = runtime?.runtimeFeatures?.application_features;
-  const enabled = features?.virtual_company === true && features?.autonomous_agent_runtime === true;
+  const enabled = features?.autonomous_agent_runtime === true;
   const team = useSWR(enabled ? ["persona-team", scope.personaId, scope.projectId, scope.ownerUserId] : null,
     () => personaWorkspaceApi.team(scope.projectId), { shouldRetryOnError: false, revalidateOnFocus: false });
   const agents = team.data?.agents?.filter(agent => agent.persona_assignments?.some(a => a.persona_id === scope.personaId && a.state === "active")) ?? [];
@@ -37,6 +36,5 @@ export function PersonaTeamPanel({ scope }: { scope: PersonaWorkspaceScope }) {
           <p className="mt-1 text-xs text-muted-foreground">{item.agent || "担当未設定"} · {item.state}{item.execution_summary?.current_phase ? ` · ${item.execution_summary.current_phase}` : ""}</p>
         </article>) : <p className="text-sm text-muted-foreground">このProjectの実行中の仕事はありません。</p>}</div>
       </div>}
-    {enabled && team.data && !team.error && <PersonaDelegationsPanel key={`${scope.ownerUserId}:${scope.projectId}:${scope.personaId}`} scope={scope} assignedIds={agents.map(a => a.id)} />}
   </section>;
 }

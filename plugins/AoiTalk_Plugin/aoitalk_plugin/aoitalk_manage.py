@@ -43,8 +43,9 @@ HTTPX_EXCEPTION_CATEGORIES = {
 MIN_DOC_PAGE_CHARS = 4096
 MAX_DOC_PAGE_CHARS = 32000
 MAX_RESPONSE_BYTES = aoitalk.MAX_RESPONSE_BYTES
+# Docs search can scan a large library; keep the longer deadline scoped to this read.
+DOCS_SEARCH_TIMEOUT = httpx.Timeout(25.0, connect=5.0, write=5.0, pool=5.0)
 SERVER_CODE_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
-SECRET_KEY_RE = re.compile(r"(?i)(?:^|_)(?:password|secret|api_key|private_key|root_path|access_policy)$")
 KNOWLEDGE_PRIVATE_KEYS = frozenset({"root_path", "token", "access_policy"})
 DOCS_READ_VIEWS = frozenset({"document", "record", "outline"})
 KNOWLEDGE_READ_VIEWS = frozenset({"body", "outline"})
@@ -58,6 +59,7 @@ MESSAGES = {
     "endpoint_unavailable": "AoiTalkの専用Plugin APIが利用できません。旧CRUDへは切り替えていません。",
     "invalid_response": "AoiTalkの応答が契約に合いません。完了・cursor進行として扱いません。",
     "connection_error": "AoiTalkへ接続できません。送信結果が不明な場合は同じoperation_idと同じ引数で照合してください。",
+    "request_timeout": "AoiTalk APIの応答がタイムアウトしました。読み取りは再試行できます。更新操作は同じoperation_idで結果を照合してください。",
     "rate_limited": "AoiTalkがリクエストを制限しています。Retry-Afterを確認してください。",
     "server_error": "AoiTalk APIがエラーを返しました。応答の構造化errorを確認してください。",
 }
@@ -234,8 +236,6 @@ def _safe_data(value: Any, settings: aoitalk.Settings, *, knowledge: bool = Fals
             lowered = name.casefold()
             if knowledge and lowered in KNOWLEDGE_PRIVATE_KEYS:
                 continue
-            if SECRET_KEY_RE.search(name):
-                continue
             safe[name] = _safe_data(item, settings, knowledge=knowledge, depth=depth + 1)
         return safe
     if isinstance(value, list):
@@ -311,7 +311,8 @@ class ManageClient(aoitalk.Client):
                 category = "HTTPError" if isinstance(exc, httpx.HTTPError) else "OSError"
             logger.warning("HTTP request failed: exception=%s elapsed=%.3fs",
                            category, time.monotonic() - started)
-            raise ManageError("connection_error", uncertain=is_mutation) from None
+            code = "request_timeout" if isinstance(exc, httpx.TimeoutException) else "connection_error"
+            raise ManageError(code, uncertain=is_mutation) from None
 
         if 300 <= status < 400:
             raise ManageError("configuration_error", status)
@@ -613,7 +614,7 @@ async def aoitalk_tasks_list(
     due_before: str | None = None,
     updated_before: str | None = None,
 ) -> dict[str, Any]:
-    """List one SQL-bounded compact Task page; continue with next_offset while has_more is true."""
+    """List one SQL-bounded compact Task page; continue with next_offset while has_more is true. For recurring tasks, use effective_status; waiting_next_occurrence is not unfinished work."""
     try:
         count = _limit(limit, 1, 100, "limit")
         page_offset = _nonnegative_int(offset, "offset")
@@ -661,13 +662,16 @@ async def aoitalk_task_read(
     ] = "task",
     limit: int = 50,
     offset: int = 0,
-    max_chars: int = 4000,
+    max_chars: int | None = None,
     fingerprint: str | None = None,
 ) -> dict[str, Any]:
-    """Read one bounded Task section; defaults to the task summary.
+    """Read one Task section; defaults to the task summary.
 
+    Description and metadata return the full text by default: pages are
+    followed automatically, so callers never append to a truncated read.
+    Pass `max_chars` explicitly to read one bounded page instead, and check
+    `has_more` / `next_offset` / `fingerprint` before continuing.
     Pass `task.updated_at` unchanged as `expected_updated_at` for the next mutation.
-    Reuse text-section fingerprints when continuing description or metadata pages.
     """
     state = {"task_id": task_id}
     try:
@@ -682,7 +686,8 @@ async def aoitalk_task_read(
         page_offset = _nonnegative_int(offset, "offset")
         if section_name not in {"description", "metadata"} and page_offset > 10000:
             raise ManageError("invalid_input", detail="offset must be at most 10000 for this section")
-        page_chars = _limit(max_chars, 1, 20000, "max_chars")
+        full_text = max_chars is None and section_name in {"description", "metadata"}
+        page_chars = _limit(20000 if full_text else (4000 if max_chars is None else max_chars), 1, 20000, "max_chars")
         params: dict[str, Any] = {
             "section": section_name,
             "limit": page_limit,
@@ -703,6 +708,25 @@ async def aoitalk_task_read(
             _, data, _ = await client.call("GET", f"/api/tasks/{normalized}", params=params)
             if not isinstance(data, dict):
                 raise ManageError("invalid_response")
+            if full_text:
+                # Follow every page so a default read is never truncated.
+                content = data.get("content")
+                while data.get("has_more") is True:
+                    if not isinstance(content, str) or not isinstance(data.get("next_offset"), int) \
+                            or not isinstance(data.get("fingerprint"), str):
+                        raise ManageError("invalid_response")
+                    page_params = {**params, "offset": data["next_offset"],
+                                   "fingerprint": data["fingerprint"]}
+                    _, page, _ = await client.call(
+                        "GET", f"/api/tasks/{normalized}", params=page_params)
+                    if not isinstance(page, dict) or not isinstance(page.get("content"), str):
+                        raise ManageError("invalid_response")
+                    content += page["content"]
+                    data = page
+                if isinstance(content, str):
+                    data = {**data, "content": content, "offset": page_offset,
+                            "next_offset": None, "has_more": False,
+                            "total_chars": len(content)}
             result = {"ok": True, **data, "task_id": normalized}
             if data.get("has_more") is True and isinstance(data.get("items"), list):
                 result.setdefault("next_offset", offset + len(data["items"]))
@@ -831,7 +855,7 @@ async def aoitalk_docs_search(
     limit: int = 20,
     project: str | None = None,
 ) -> dict[str, Any]:
-    """Search Docs and return ID/title candidates only, with a maximum limit of 50 and no generated excerpts."""
+    """Search database-backed AoiTalk Docs (KnowledgeNode), never repository files, and return ID/title candidates only, with a maximum limit of 50 and no generated excerpts."""
     try:
         term = _text(query, "query", 500)
         count = _limit(limit, 1, 50, "limit")
@@ -839,7 +863,9 @@ async def aoitalk_docs_search(
         if project:
             params["project"] = _text(project, "project", 120)
         async def read(client: ManageClient):
-            _, data, headers = await client.call("GET", "/api/docs/search", params=params)
+            _, data, headers = await client.call(
+                "GET", "/api/docs/search", params=params, timeout=DOCS_SEARCH_TIMEOUT,
+            )
             raw_items = data if isinstance(data, list) else next(
                 (data.get(key) for key in ("items", "results", "nodes", "candidates")
                  if isinstance(data.get(key), list)), None
@@ -874,7 +900,7 @@ async def aoitalk_docs_read(
     depth: int = 8,
     page_chars: int = 12000,
 ) -> dict[str, Any]:
-    """Read one bounded Docs projection page using the strict protocol DTO."""
+    """Read one bounded database-backed AoiTalk Docs projection page (not a repository file) using the strict protocol DTO."""
     try:
         root = _uuid_text(root_id, "root_id")
         project = _uuid_text(project_id, "project_id") if project_id is not None else None
@@ -905,7 +931,7 @@ async def aoitalk_docs_prepare_edit(
     depth: int = 8,
     page_chars: int = 12000,
 ) -> dict[str, Any]:
-    """Read one Docs edit page using the strict protocol DTO."""
+    """Read one database-backed AoiTalk Docs edit page using the strict protocol DTO; repository files are not Docs."""
     try:
         root = _uuid_text(root_id, "root_id")
         project = _uuid_text(project_id, "project_id") if project_id is not None else None
@@ -938,7 +964,7 @@ async def aoitalk_docs_mutate(
     changeset: DocsChangesetPayload,
     project_id: str | None = None,
 ) -> dict[str, Any]:
-    """Apply one typed Docs changeset; retries reuse all exact request fields."""
+    """Apply one typed changeset to database-backed AoiTalk Docs, not repository files; retries reuse all exact request fields."""
     attempted = False
     try:
         root = _uuid_text(root_id, "root_id")
@@ -977,7 +1003,11 @@ async def aoitalk_knowledge_search(
     extension: str | None = None,
     path_prefix: str | None = None,
 ) -> dict[str, Any]:
-    """Search Knowledge through the strict plugin search DTO without cursor fields."""
+    """Search Knowledge through the strict plugin search DTO without cursor fields.
+
+    Unfiltered searches may also return `related_records`: matching records kept outside Docs,
+    each with a link to open it and to its original.
+    """
     try:
         term = _text(query, "query", 2000, allow_empty=True)
         count = _limit(limit, 1, 50, "limit")
@@ -1043,7 +1073,10 @@ async def aoitalk_knowledge_read(
         return _page_error(exc)
 
 
+from .external_work import aoitalk_external_work_report
+
 TOOLS = [
+    aoitalk_external_work_report,
     aoitalk_catalog,
     aoitalk_tasks_list,
     aoitalk_task_read,

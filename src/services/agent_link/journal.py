@@ -8,6 +8,8 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+from src.runtime_paths import HOME_ROOT
+from ...utils import sqlite_connection
 import stat
 import uuid
 from dataclasses import dataclass
@@ -23,7 +25,7 @@ _SENSITIVE_MARKER = re.compile(
     r"(?:token|secret|credential|password|cookie|authorization|bearer|api[_-]?key|url|uri|path|prompt|body|text|nonce)",
     re.IGNORECASE,
 )
-_BASELINE_KEYS = frozenset({"seq", "entry_id", "body_sha256"})
+_BASELINE_KEYS = frozenset({"seq", "entry_id", "body_sha256", "marker_sha256", "sent_at_ms"})
 _PROOF_KEYS = frozenset({"settlement_hash", "settlement_target", "settlement_outcome", "settled_at_ms"})
 _REMOTE_ID_KEYS = frozenset({"message_id", "request_id", "root_id", "entry_id"}) | _PROOF_KEYS
 
@@ -33,7 +35,7 @@ def valid_settlement(record: "JournalRecord", proof: Mapping[str, object]) -> bo
         record.channel is Channel.GROK_BOT
         and proof.get("settlement_hash") == record.nonce_sha256
         and proof.get("settlement_target") == record.thread_ref
-        and proof.get("settlement_outcome") in ("success", "cancelled", "error")
+        and proof.get("settlement_outcome") in ("success", "transcript", "cancelled", "error")
         and type(proof.get("settled_at_ms")) is int
         and proof["settled_at_ms"] > 0
     )
@@ -116,7 +118,7 @@ def _safe_mapping(
             and _IDENTIFIER_RE.fullmatch(item)
             and not _SENSITIVE_MARKER.search(item)
         ):
-            if key == "body_sha256" and not re.fullmatch(r"[0-9a-f]{64}", item):
+            if key in {"body_sha256", "marker_sha256"} and not re.fullmatch(r"[0-9a-f]{64}", item):
                 raise ValueError("journal metadata is invalid")
             if nonce and item == nonce:
                 raise ValueError("journal metadata is invalid")
@@ -153,7 +155,7 @@ class SQLiteAgentLinkJournal:
         workspace_root: Path | None = None,
     ) -> None:
         if workspace_root is None:
-            workspace_root = Path(__file__).resolve().parents[3]
+            workspace_root = HOME_ROOT
         if not isinstance(workspace_root, Path):
             raise TypeError("workspace_root must be a pathlib.Path")
         try:
@@ -200,7 +202,7 @@ class SQLiteAgentLinkJournal:
 
     def _connect(self) -> sqlite3.Connection:
         try:
-            connection = sqlite3.connect(
+            connection = sqlite_connection.connect(
                 os.fspath(self.path), timeout=5.0, isolation_level=None
             )
             connection.row_factory = sqlite3.Row
@@ -232,6 +234,9 @@ class SQLiteAgentLinkJournal:
                 )
                 """
             )
+            connection.execute("DELETE FROM turns WHERE channel='muse'")
+            connection.execute("DROP TABLE IF EXISTS agent_link_threads")
+            connection.execute("DROP TABLE IF EXISTS muse_chat_thread_epochs")
             columns = {
                 str(row["name"])
                 for row in connection.execute("PRAGMA table_info(turns)").fetchall()
@@ -461,13 +466,13 @@ class SQLiteAgentLinkJournal:
                 or set(proof) != _PROOF_KEYS):
             return False
         outcome = proof["settlement_outcome"]
-        if phase not in {Phase.REPLIED, Phase.FAILED} or (phase is Phase.REPLIED) != (outcome == "success"):
+        if phase not in {Phase.REPLIED, Phase.FAILED} or (phase is Phase.REPLIED) != (outcome in {"success", "transcript"}):
             return False
         if record.phase is Phase.REPLIED:
             # A valid prior success is immutable. An absent or corrupt proof can
             # be replaced only by a newly validated proof under the CAS below.
             if (valid_settlement(record, record.remote_ids)
-                    and record.remote_ids.get("settlement_outcome") == "success"):
+                    and record.remote_ids.get("settlement_outcome") in {"success", "transcript"}):
                 return False
         elif record.phase not in {Phase.SENT, Phase.UNCERTAIN}:
             return False

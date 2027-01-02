@@ -92,7 +92,7 @@ async function main() {
   // sees the same configuration as the running Next server.
   const { decryptDocsNodeBodyJson, decryptDocsNodeBodyText } = await import("@/lib/server/docs-node-writer");
   const { isExplicitBlankParagraph } = await import("@/lib/docs-block-model");
-  const sql = postgres(connectionString(), { max: 1 });
+  const sql = postgres(connectionString(), { max: 1, connection: { jit: "off" } });
   try {
     const rows = await sql<Row[]>`
     select

@@ -1,5 +1,5 @@
 """ブロードキャスト・メッセージ追加・各種コールバック設定・LLM クライアント/モード・
-外部 LLM 許可・キャラクター切り替え・音声ステータス関連の Mixin。
+外部 LLM 許可・担当の切り替え・音声ステータス関連の Mixin。
 
 server.py から移設。ロジックは一切変更していない。
 """
@@ -7,13 +7,194 @@ server.py から移設。ロジックは一切変更していない。
 from ..server_shared import *  # noqa: F401,F403
 from ...tools.external_llm_permission import get_permission_request_scope
 from ...features import Features
+from ...persona_slot import current as persona
 from ...services.agent_run_service import get_current_agent_run_id
+from collections import OrderedDict, deque
 from collections.abc import Mapping
+import time
+import json
 from uuid import uuid4
+
+
+_STREAM_EPOCH = str(uuid4())
+_STREAM_MAX_EVENTS = 20_000
+_STREAM_MAX_TOTAL = 100_000
+_STREAM_MAX_AGE = 15 * 60
+_STREAM_MAX_EVENT_BYTES = 256 * 1024
+_STREAM_MAX_SESSION_BYTES = 8 * 1024 * 1024
+_STREAM_MAX_TOTAL_BYTES = 256 * 1024 * 1024
+_STREAM_PRUNE_INTERVAL = 30
+
+
+class _SessionReplay:
+    """Owner-loop confined sequence and bounded replay history."""
+
+    def __init__(self):
+        self.heads = {}
+        # The epoch is per session: once an idle session's head is evicted its
+        # numbering restarts at 1, so a cursor from before the eviction must
+        # never look valid against the recreated sequence.
+        self.epochs = {}
+        self._epoch_counter = 0
+        self.sessions = OrderedDict()
+        self.total = 0
+        self.total_bytes = 0
+        self.session_bytes = {}
+        self.head_updated = {}
+        self.snapshots = OrderedDict()
+        self.snapshot_ended = {}
+        self.last_prune = 0
+
+    def _epoch(self, session_id, now):
+        epoch = self.epochs.get(session_id)
+        if epoch is None:
+            self._epoch_counter += 1
+            epoch = self.epochs[session_id] = f"{_STREAM_EPOCH}:{self._epoch_counter}"
+            self.heads.setdefault(session_id, 0)
+            self.head_updated[session_id] = now
+        return epoch
+
+    def _drop_oldest(self, key):
+        events = self.sessions[key]
+        _, _, size = events.popleft()
+        self.total -= 1
+        self.total_bytes -= size
+        self.session_bytes[key] -= size
+        if not events:
+            del self.sessions[key]
+            del self.session_bytes[key]
+
+    def _prune(self, now):
+        self.last_prune = now
+        for key, events in list(self.sessions.items()):
+            while events and now - events[0][0] > _STREAM_MAX_AGE:
+                self._drop_oldest(key)
+        for key, ended_at in list(self.snapshot_ended.items()):
+            if now - ended_at > _STREAM_MAX_AGE:
+                self.snapshot_ended.pop(key, None)
+                self.snapshots.pop(key, None)
+        active_sessions = {key[0] for key in self.snapshots}
+        for key, updated in list(self.head_updated.items()):
+            if (now - updated > _STREAM_MAX_AGE and key not in active_sessions
+                    and key not in self.sessions):
+                self.head_updated.pop(key, None)
+                self.heads.pop(key, None)
+                self.epochs.pop(key, None)
+
+    def record(self, session_id, message):
+        now = time.monotonic()
+        if now - self.last_prune >= _STREAM_PRUNE_INTERVAL:
+            self._prune(now)
+        epoch = self._epoch(session_id, now)
+        sequence = self.heads.get(session_id, 0) + 1
+        self.heads[session_id] = sequence
+        self.head_updated[session_id] = now
+        result = {**message, "stream_epoch": epoch, "session_seq": sequence}
+        size = len(json.dumps(result, ensure_ascii=False, default=str).encode("utf-8"))
+        buffered = result
+        if size > _STREAM_MAX_EVENT_BYTES:
+            buffered = {"session_seq": sequence, "_unreplayable": True}
+            size = len(json.dumps(buffered).encode("utf-8"))
+        events = self.sessions.setdefault(session_id, deque())
+        events.append((now, buffered, size))
+        self.total += 1
+        self.total_bytes += size
+        self.session_bytes[session_id] = self.session_bytes.get(session_id, 0) + size
+        kind = result.get("type")
+        nested = result.get("data") if isinstance(result.get("data"), dict) else {}
+        run_id = result.get("agent_run_id") or nested.get("agent_run_id")
+        key = (session_id, str(run_id)) if run_id else None
+        prior = self.snapshots.get(key)
+        prior = dict(prior) if prior else None
+        if kind == "stream_start" and key:
+            prior = {"agent_run_id": run_id, "response_content": ""}
+            self.snapshot_ended.pop(key, None)
+        elif kind == "stream_token" and key:
+            self.snapshot_ended.pop(key, None)
+            if not prior:
+                prior = {"agent_run_id": run_id, "response_content": ""}
+        elif not prior and key and kind in {"stream_token", "stream_end", "response"}:
+            prior = {"agent_run_id": run_id, "response_content": ""}
+        if prior is not None:
+            content = result.get("content", nested.get("content"))
+            if kind == "stream_token" and isinstance(content, str):
+                prior["response_content"] += content
+            elif kind in {"stream_end", "response"} and isinstance(content, str) and content:
+                prior["response_content"] = content
+            prior = {**prior, "stream_epoch": epoch, "session_seq": sequence}
+            self.snapshots[key] = prior
+            self.snapshots.move_to_end(key)
+            if kind in {"stream_end", "response"}:
+                self.snapshot_ended[key] = now
+            while len(self.snapshots) > 10_000 and self.snapshot_ended:
+                oldest = next(iter(self.snapshot_ended))
+                self.snapshots.pop(oldest, None)
+                self.snapshot_ended.pop(oldest, None)
+        while (session_id in self.sessions and
+               (len(events) > _STREAM_MAX_EVENTS or
+                self.session_bytes[session_id] > _STREAM_MAX_SESSION_BYTES)):
+            self._drop_oldest(session_id)
+        while self.sessions and (self.total > _STREAM_MAX_TOTAL or self.total_bytes > _STREAM_MAX_TOTAL_BYTES):
+            oldest = min(self.sessions, key=lambda item: self.sessions[item][0][0])
+            self._drop_oldest(oldest)
+        return result
+
+    def snapshot(self, session_id):
+        self._prune(time.monotonic())
+        values = {run: dict(value) for (session, run), value in self.snapshots.items()
+                  if session == str(session_id)}
+        return values or None
+
+    def resume(self, session_id, epoch, sequence):
+        now = time.monotonic()
+        self._prune(now)
+        current_epoch = self._epoch(session_id, now)
+        head = self.heads.get(session_id, 0)
+        replay = []
+        if epoch is None and sequence is None:
+            status = "fresh"
+        else:
+            try:
+                seq = int(sequence)
+                valid = seq >= 0 and str(seq) == str(sequence)
+            except (ValueError, TypeError):
+                valid = False
+                seq = -1
+            events = self.sessions.get(session_id, ())
+            first = events[0][1]["session_seq"] if events else head + 1
+            if (epoch == current_epoch and valid
+                    and first - 1 <= seq <= head):
+                status = "replayed"
+                replay = [event for _, event, _ in events if event["session_seq"] > seq]
+                if any(event.get("_unreplayable") for event in replay):
+                    status = "reset"
+                    replay = []
+            else:
+                status = "reset"
+        return [{"type": "stream_resume", "session_id": session_id,
+                 "stream_epoch": current_epoch, "session_seq": head,
+                 "status": status, "replayed": len(replay)}, *replay]
 
 
 class MessagingMixin:
     """WebChatServer のメッセージング/ライフサイクル系メソッド群。"""
+
+    def _session_replay(self):
+        store = getattr(self, "_session_replay_store", None)
+        if store is None:
+            store = self._session_replay_store = _SessionReplay()
+        return store
+
+    def _stream_resume_messages(self, session_id, epoch, sequence):
+        return MessagingMixin._session_replay(self).resume(str(session_id), epoch, sequence)
+
+    async def _broadcast_session_event(self, message, session_id):
+        if not session_id:
+            await self.manager.broadcast(message)
+            return
+        await self.manager.broadcast(
+            message, prepare=lambda event: MessagingMixin._session_replay(self).record(str(session_id), event)
+        )
 
     async def _handle_clear_chat(
         self,
@@ -52,6 +233,7 @@ class MessagingMixin:
 
             # Set broadcast callback
             async def broadcast_permission_request(message: dict):
+                if (desk := getattr(self, "_aoidots_desk", None)) and await desk.confirm_permission(message): return
                 permission_user_id, permission_session_id = (
                     get_permission_request_scope()
                 )
@@ -280,6 +462,7 @@ class MessagingMixin:
             contract_version=data.get("contract_version"),
             review_nonce=data.get("review_nonce"),
             binding_digest=data.get("binding_digest"),
+            review_edits=data.get("review_edits"),
             scope=data.get("scope", "once"),
             requester_user_id=requester_user_id,
             requester_session_id=requester_session_id,
@@ -323,7 +506,9 @@ class MessagingMixin:
                 )
             from ...llm.manager import create_llm_client
 
-            self.set_llm_client(create_llm_client(self.config))
+            from ...llm.route_billing import apply_route_billing, apply_main_route_billing
+            from ...services.model_roles_service import resolve_execution_main_route
+            self.set_llm_client(create_llm_client(apply_main_route_billing(self.config, resolve_execution_main_route(self.config))))
         elif (
             self._llm_client
             and hasattr(self._llm_client, "set_llm_mode")
@@ -384,7 +569,7 @@ class MessagingMixin:
                 event_type,
             )
             return
-        self._update_generation_status_from_stream_event(event_type, data)
+        event_enrichments = self._update_generation_status_from_stream_event(event_type, data)
         sequence_key = f"{session_id or 'global'}:{agent_run_id or 'runless'}"
         sequence_store = getattr(self, "_websocket_event_sequences", None)
         if sequence_store is None:
@@ -398,6 +583,9 @@ class MessagingMixin:
         # durable deduplication key and a monotonic ordering hint per session/run.
         from ...memory.models.conversations import public_message_metadata
         payload = public_message_metadata(dict(event_data))
+        if event_enrichments:
+            for key, value in event_enrichments.items():
+                payload.setdefault(key, value)
         nested_data = payload.get("data")
         nested_record = nested_data if isinstance(nested_data, dict) else {}
         if session_id and not payload.get("session_id"):
@@ -438,7 +626,18 @@ class MessagingMixin:
             payload.pop("user_id", None)
             await self.manager.broadcast({"type": event_type, **payload}, user_id=owner)
         else:
-            await self.manager.broadcast({"type": event_type, **payload})
+            await MessagingMixin._broadcast_session_event(self, {"type": event_type, **payload}, session_id)
+        if (
+            event_type == "ai_state"
+            and agent_run_id
+            and str(payload.get("state") or "") in {"completed", "failed", "cancelled"}
+        ):
+            # Lets the scheduler's end-of-callback announcement skip runs whose
+            # terminal ai_state was already sent by a specific path.
+            announced = self.__dict__.setdefault("_terminal_ai_state_run_ids", {})
+            announced[str(agent_run_id)] = True
+            while len(announced) > 1024:
+                announced.pop(next(iter(announced)))
 
     async def _broadcast_new_message(self, entry: dict):
         """Broadcast a message envelope with a stable additive event identity."""
@@ -447,12 +646,14 @@ class MessagingMixin:
         event_id = payload.get("event_id")
         if not event_id:
             event_id = f"new_message:{session_id}:{uuid4()}"
-        await self.manager.broadcast(
+        await MessagingMixin._broadcast_session_event(
+            self,
             {
                 "type": "new_message",
                 "data": payload,
                 "event_id": str(event_id),
-            }
+            },
+            payload.get("session_id"),
         )
 
     async def add_assistant_message(
@@ -549,24 +750,24 @@ class MessagingMixin:
         """Set callback for retiring session-scoped response-model clients."""
         self.on_session_llm_route_change = callback
 
-    def _configure_heartbeat_execution(self) -> None:
-        """Install the single durable Heartbeat callback and broadcasters."""
+    def _configure_project_steward(self) -> None:
+        """Install the Project Steward callback and broadcaster."""
 
-        runner = getattr(self, "_heartbeat_runner", None)
+        runner = getattr(self, "_project_steward_worker", None)
         if runner is None:
             return
 
         try:
             from ...services.project_steward_service import (
-                HeartbeatExecutionDispatcher,
+                ProjectStewardDispatcher,
             )
 
-            dispatcher = HeartbeatExecutionDispatcher(
+            dispatcher = ProjectStewardDispatcher(
                 config=self.config,
                 broadcaster=self.manager.broadcast,
             )
 
-            async def _heartbeat_admin_notify(
+            async def _steward_admin_notify(
                 message: Dict[str, Any],
             ) -> None:
                 await self.manager.broadcast(
@@ -574,48 +775,23 @@ class MessagingMixin:
                     admin_only=True,
                 )
 
-            async def _heartbeat_execute(
-                heartbeat_definition: Any,
+            async def _steward_execute(
+                schedule: Any,
                 scope: Dict[str, Any],
             ) -> Mapping[str, Any]:
-                # Heartbeat is a wake/cursor mechanism.  It may materialize
-                # newly discovered durable work, but never claims or executes
-                # an AgentWorkItem inside the heartbeat transaction.
-                coordinator = getattr(self, "_agent_work_coordinator", None)
-                if coordinator is not None and Features.autonomous_agent_runtime():
-                    materialized = await coordinator.discover_and_materialize(
-                        project_id=scope.get("project_id"),
-                    )
-                    # In autonomous mode Heartbeat is a wake/cursor source,
-                    # not an LLM executor.  The coordinator owns claims and
-                    # long-running AgentRuns; returning a bounded success
-                    # lets Heartbeat advance its cursor after materialization.
-                    return {
-                        "status": "ok",
-                        "work_items_materialized": len(materialized),
-                        "cursor_json": {
-                            **(
-                                dict(scope.get("cursor_json"))
-                                if isinstance(scope.get("cursor_json"), Mapping)
-                                else {}
-                            ),
-                            "last_materialized_count": len(materialized),
-                        },
-                    }
-                return await dispatcher.execute(heartbeat_definition, scope)
+                return await dispatcher.execute(schedule, scope)
 
-            runner.set_execute_callback(_heartbeat_execute)
-            runner.set_broadcast_fn(self.manager.broadcast)
-            runner.set_admin_notify_fn(_heartbeat_admin_notify)
-            self._heartbeat_execution_dispatcher = dispatcher
+            runner.set_execute_callback(_steward_execute)
+            runner.set_admin_notify_fn(_steward_admin_notify)
+            self._project_steward_dispatcher = dispatcher
         except Exception:
             # Runner itself already treats a missing callback as
             # executor_unavailable and retains its durable cursor.
             logger.exception(
-                "Heartbeat execution dispatcher initialization failed"
+                "Project Steward dispatcher initialization failed"
             )
             runner.set_execute_callback(None)
-            self._heartbeat_execution_dispatcher = None
+            self._project_steward_dispatcher = None
 
     def set_llm_client(self, llm_client):
         """Set LLM client reference for mode management
@@ -631,41 +807,30 @@ class MessagingMixin:
             except Exception as exc:
                 logger.exception("LLM client change callback failed: %s", exc)
 
-        # Compatibility/status only. Heartbeat execution itself always uses
-        # fresh Project Automation clients through the dispatcher installed
-        # by _configure_heartbeat_execution().
-        if self._heartbeat_runner:
-            self._heartbeat_runner.set_llm_client(llm_client)
-
-            async def _heartbeat_admin_notify(message: Dict[str, Any]) -> None:
-                await self.manager.broadcast(message, admin_only=True)
-
-            self._heartbeat_runner.set_broadcast_fn(self.manager.broadcast)
-            self._heartbeat_runner.set_admin_notify_fn(_heartbeat_admin_notify)
     def _register_character_switch_callback(self):
-        """キャラクター切り替え通知を登録"""
+        """担当の切り替え通知を登録"""
         try:
             # Retain the exact manager/callback pair so the composition root
             # can unregister this server on lifespan teardown.  Resolving a
             # fresh manager in cleanup would make ownership ambiguous for
             # test/runtime instances that replace the singleton.
-            character_manager = CharacterSwitchManager()
+            character_manager = persona().switch_manager()
             callback = self._on_character_switch
             character_manager.register_callback(callback)
             self._character_switch_manager = character_manager
             self._character_switch_callback = callback
             self._character_switch_callback_registered = True
-            logger.info("WebChatServer: キャラクター切り替えコールバックを登録しました")
+            logger.info("WebChatServer: 担当の切り替えコールバックを登録しました")
         except Exception as e:
             self._character_switch_callback_registered = False
             logger.error(
-                f"WebChatServer: キャラクター切り替えコールバック登録エラー: {e}"
+                f"WebChatServer: 担当の切り替えコールバック登録エラー: {e}"
             )
     def _on_character_switch(self, character_name: str, yaml_filename: str):
-        """キャラクター切り替え時のコールバック"""
+        """担当の切り替え時のコールバック"""
         try:
             logger.info(
-                f"WebChatServer: キャラクター切り替えを受信 - {self.character_name} -> {character_name}"
+                f"WebChatServer: 担当の切り替えを受信 - {self.character_name} -> {character_name}"
             )
             old_character = self.character_name
             self.character_name = character_name
@@ -695,11 +860,11 @@ class MessagingMixin:
                     )
 
             logger.info(
-                f"WebChatServer: キャラクター名を更新しました - {character_name}"
+                f"WebChatServer: 担当の名前を更新しました - {character_name}"
             )
 
         except Exception as e:
-            logger.error(f"WebChatServer: キャラクター切り替え処理エラー: {e}")
+            logger.error(f"WebChatServer: 担当の切り替え処理エラー: {e}")
 
     def set_voice_recognition_ready(self, ready: bool):
         """Set voice recognition ready state"""

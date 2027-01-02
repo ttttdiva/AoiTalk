@@ -39,6 +39,7 @@ import { workspaceHref } from "@/lib/persona-workspace-model";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { PlatformAccountPanel } from "@/components/operations/media/platform-account-panel";
+import { describeSettingsSaveError } from "@/components/settings/settings-connection";
 
 const PLATFORMS: readonly MediaPlatform[] = [
   "x",
@@ -209,10 +210,7 @@ function safeUploadLabel(fileName: string): string {
 }
 
 function readableError(error: unknown): string {
-  if (error instanceof Error && error.message) {
-    return error.message;
-  }
-  return "Persona APIでエラーが発生しました";
+  return describeSettingsSaveError(error, "Persona APIでエラーが発生しました");
 }
 
 function splitPillars(value: string): string[] {
@@ -345,7 +343,7 @@ function ErrorNotice({ error }: { error: unknown }) {
   return (
     <div
       role="alert"
-      className="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive"
+      className="break-words rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive"
     >
       {readableError(error)}
     </div>
@@ -405,7 +403,7 @@ function CharacterFormPanel({
       />
     );
     return (
-      <div key={key} className="space-y-1.5">
+      <div key={key} className="min-w-0 space-y-1.5">
         <label htmlFor={id} className="flex items-center gap-1.5 text-xs font-medium">
           {label}
           {dirtyFields.has(key) ? <span className="text-primary" aria-label="未保存">●</span> : null}
@@ -424,7 +422,7 @@ function CharacterFormPanel({
       ? "media-character-pillars"
       : `media-character-${key.replaceAll("_", "-")}`;
     return (
-      <div key={key} className="space-y-1.5">
+      <div key={key} className="min-w-0 space-y-1.5">
         <label htmlFor={id} className="flex items-center gap-1.5 text-xs font-medium">
           {label}
           {dirtyFields.has(key) ? <span className="text-primary" aria-label="未保存">●</span> : null}
@@ -447,7 +445,7 @@ function CharacterFormPanel({
   ) => {
     const id = `media-character-${key.replaceAll("_", "-")}`;
     return (
-      <div key={key} className="space-y-1.5">
+      <div key={key} className="min-w-0 space-y-1.5">
         <label htmlFor={id} className="flex items-center gap-1.5 text-xs font-medium">
           {label}
           {dirtyFields.has(key) ? <span className="text-primary" aria-label="未保存">●</span> : null}
@@ -482,18 +480,18 @@ function CharacterFormPanel({
       </CardHeader>
 
       <CardContent className="pt-4">
-        <form className="space-y-3" aria-label="Character form" data-testid="character-form" onSubmit={onSubmit}>
-          <fieldset disabled={saving} className="space-y-3">
+        <form className="@container space-y-3" aria-label="Character form" data-testid="character-form" onSubmit={onSubmit}>
+          <fieldset disabled={saving} className="min-w-0 space-y-3">
           <details open className="rounded-md border border-border/70 px-3 py-2">
             <summary className="cursor-pointer text-xs font-semibold">基本情報</summary>
             <div className="mt-3 space-y-3">
               {textField("display_name", "表示名", { maxLength: 120 })}
               {textField("summary", "概要", { multiline: true, maxLength: 4000 })}
-              <div className="grid gap-3 sm:grid-cols-2">
+              <div className="grid gap-3 @md:grid-cols-2">
                 {textField("voice", "文体・話し方", { multiline: true, maxLength: 4000 })}
                 {textField("audience", "想定読者", { multiline: true, maxLength: 4000 })}
               </div>
-              <div className="grid gap-3 sm:grid-cols-2">
+              <div className="grid gap-3 @md:grid-cols-2">
                 {textField("niche", "Niche", { multiline: true, maxLength: 1000 })}
                 {textField("positioning", "Positioning", { multiline: true, maxLength: 2000 })}
               </div>
@@ -504,7 +502,7 @@ function CharacterFormPanel({
           <details className="rounded-md border border-border/70 px-3 py-2">
             <summary className="cursor-pointer text-xs font-semibold">発信設定</summary>
             <div className="mt-3 space-y-3">
-              <fieldset className="space-y-2">
+              <fieldset className="min-w-0 space-y-2">
                 <legend className="flex items-center gap-1.5 text-xs font-medium">
                   プラットフォーム
                   {dirtyFields.has("platforms") ? <span className="text-primary" aria-label="未保存">●</span> : null}
@@ -522,11 +520,11 @@ function CharacterFormPanel({
                   ))}
                 </div>
               </fieldset>
-              <div className="grid gap-3 sm:grid-cols-2">
+              <div className="grid gap-3 @md:grid-cols-2">
                 {listField("content_pillars", "コンテンツ軸", 4)}
                 {listField("public_aliases", "Public aliases")}
               </div>
-              <div className="grid gap-3 sm:grid-cols-2">
+              <div className="grid gap-3 @md:grid-cols-2">
                 {listField("allowed_subjects", "Allowed subjects")}
                 {listField("prohibited_subjects", "Prohibited subjects")}
               </div>
@@ -537,18 +535,18 @@ function CharacterFormPanel({
           <details className="rounded-md border border-border/70 px-3 py-2">
             <summary className="cursor-pointer text-xs font-semibold">ポリシー・ローカライズ</summary>
             <div className="mt-3 space-y-3">
-              <div className="grid gap-3 sm:grid-cols-2">
+              <div className="grid gap-3 @md:grid-cols-2">
                 {textField("adult_policy", "Adult policy")}
                 {textField("sensitive_policy", "Sensitive policy")}
                 {textField("ip_policy", "IP policy")}
                 {textField("disclosure_policy", "Disclosure policy")}
               </div>
-              <div className="grid gap-3 sm:grid-cols-2">
+              <div className="grid gap-3 @md:grid-cols-2">
                 {textField("default_language", "Default language")}
                 {textField("locale", "Locale")}
                 {textField("timezone", "Timezone")}
               </div>
-              <div className="grid gap-3 sm:grid-cols-2">
+              <div className="grid gap-3 @md:grid-cols-2">
                 {jsonField("visual_identity", "Visual identity (JSON)")}
                 {jsonField("monetization_policy", "Monetization policy (JSON)")}
                 {jsonField("research_policy", "Research policy (JSON)")}
@@ -774,7 +772,7 @@ export function MediaPersonaPanel({ personaId }: { personaId: string }) {
 
       <ErrorNotice error={error} />
       {conflict ? (
-        <div role="alert" data-testid="character-conflict" className="rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs">
+        <div role="alert" data-testid="character-conflict" className="break-words rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs">
           サーバー側でRevisionが更新されました。最新値を読み込みましたが、未保存の変更（{conflict.dirtyFields.join(", ")}）は保持しています。内容を確認して保存してください。
         </div>
       ) : null}
@@ -805,7 +803,7 @@ export function MediaPersonaPanel({ personaId }: { personaId: string }) {
                 <ul className="mt-3 space-y-1.5">
                   {resources.map((resource) => (
                     <li key={resource.id} data-testid={`character-resource-${resource.id}`} className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border/60 px-2.5 py-2 text-xs">
-                      <span className="font-medium">{resource.label || resource.resource_kind}</span>
+                      <span className="min-w-0 break-all font-medium">{resource.label || resource.resource_kind}</span>
                       <span className="rounded-full border border-border bg-muted/40 px-2 py-0.5 text-[10px]">{resource.resource_kind}</span>
                     </li>
                   ))}

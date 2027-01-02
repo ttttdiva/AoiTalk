@@ -1,6 +1,34 @@
 "use client";
 
 import { AppSelect } from "@/components/ui/app-select";
+import { modelsUsableFor, type ModelPurpose } from "@/lib/model-purpose";
+import { pickerGroups, providerPickerModels, unsavableReason } from "@/lib/model-picker";
+import { effortLabel } from "@/lib/effort-labels";
+import { useProviderBilling } from "@/hooks/use-provider-billing";
+import { useFreeTeamBillingContext } from "@/hooks/use-free-team-billing-context";
+import type { BillingContext, ProviderBilling } from "@/lib/model-role-billing";
+
+function SaveRow({ label, busy, reason, onSave }: { label: string; busy: boolean; reason: string | null; onSave: () => void }) {
+  return (
+    <div className="space-y-1">
+      <Button size="sm" onClick={onSave} disabled={busy || reason !== null}>{busy ? "保存中..." : label}</Button>
+      {reason && <p className="text-xs text-muted-foreground" role="status">{reason}</p>}
+    </div>
+  );
+}
+
+/** The provider list of a select plus the saved provider when the list leaves it out (so it shows its label, not the raw id). */
+function withCurrentProvider<T extends { id: string; label: string }>(list: T[], current: string, all: T[]): T[] {
+  if (!current || current === "inherit" || list.some((item) => item.id === current)) return list;
+  const hit = all.find((item) => item.id === current);
+  return hit ? [...list, hit] : list;
+}
+
+/** The models of one provider that are valid for one use, as picker groups. */
+function modelGroups(provider: { id: string; label?: string; models: { id: string; label?: string; media?: { image?: boolean; audio?: boolean } }[] } | undefined, purpose: ModelPurpose, options: { permissions: ProviderBilling | null; context: BillingContext | null }) {
+  return provider ? pickerGroups(providerPickerModels(provider, modelsUsableFor(provider.models, purpose), options)) : [];
+}
+import { SearchableSelect } from "@/components/ui/searchable-select";
 
 import { useState, type Dispatch, type SetStateAction } from "react";
 import { ChevronDown, ChevronUp } from "lucide-react";
@@ -19,8 +47,8 @@ import {
   type ModelClassDraft,
 } from "./llm-model-section-types";
 
-type ClassDraftMap = Record<"vision" | "audio" | "video" | "clip_ingest", ModelClassDraft>;
-type MediaRoutingSaveScope = "vision" | "audio" | "video" | "clip_ingest";
+type ClassDraftMap = Record<"vision" | "audio" | "video" | "clip_ingest" | "clip_ingest_strong", ModelClassDraft>;
+type MediaRoutingSaveScope = "vision" | "audio" | "video" | "clip_ingest" | "clip_ingest_strong";
 
 const PROVIDER_WIDE_EFFORT_OPTIONS = new Set(["codex-cli", "claude-cli"]);
 
@@ -84,6 +112,17 @@ export function LlmMediaModelTabs({
   const [videoAdvancedOpen, setVideoAdvancedOpen] = useState(false);
   const videoDraft = classDrafts.video;
   const clipIngestDraft = classDrafts.clip_ingest;
+  // 一覧の取得に失敗したときは空のカタログが渡される。そのときは区分も出さず、保存もさせない。
+  const catalogLoaded = catalog.providers.length > 0;
+  const { permissions: providerPermissions } = useProviderBilling();
+  const billingContext = useFreeTeamBillingContext();
+  const pickerOptions = { permissions: providerPermissions, context: billingContext };
+  const strongIngestDraft = classDrafts.clip_ingest_strong;
+  const strongIngestProvider = catalog.providers.find((item) => item.id === strongIngestDraft.provider);
+  const strongIngestInherit = strongIngestDraft.inherit ?? true;
+  const strongIngestEffortOptions = clipIngestReasoningEffortOptions(strongIngestProvider, strongIngestDraft.customModel.trim() || strongIngestDraft.model);
+  const showStrongIngestEffort = !strongIngestInherit && strongIngestEffortOptions.length > 0;
+  const strongIngestProviders = clipIngestProviders;
   const clipIngestInherit = clipIngestDraft.inherit ?? true;
   const clipIngestModelId =
     clipIngestDraft.customModel.trim() || clipIngestDraft.model;
@@ -118,8 +157,8 @@ export function LlmMediaModelTabs({
             既定では言語モデルを使います。対応しないモデルの場合のみ、画像対応モデルを指定してください。
           </HelpPopover>
         </div>
-        <div className="grid gap-3 md:grid-cols-2">
-          <div className="space-y-1">
+        <div className="grid min-w-0 grid-cols-1 gap-3 md:grid-cols-2">
+          <div className="min-w-0 space-y-1">
             <Label className="text-xs">プロバイダー</Label>
             <AppSelect
               value={classDrafts.vision.inherit ? "inherit" : classDrafts.vision.provider}
@@ -136,21 +175,21 @@ export function LlmMediaModelTabs({
               className="h-8 w-full rounded-lg border border-input bg-transparent px-2.5 text-sm outline-none dark:bg-input/30"
             >
               <option value="inherit">言語モデルと同じ</option>
-              {mediaProviders("image").map((item) => (
+              {withCurrentProvider(mediaProviders("image"), classDrafts.vision.provider, catalog.providers).map((item) => (
                 <option key={item.id} value={item.id}>{item.label}</option>
               ))}
             </AppSelect>
           </div>
-          <div className="space-y-1">
+          <div className="min-w-0 space-y-1">
             <Label className="text-xs">モデル</Label>
-            <AppSelect
+            <SearchableSelect
+              aria-label="画像認識のモデル"
               value={classDrafts.vision.model}
-              onChange={(event) => setClassDrafts((current) => ({ ...current, vision: { ...current.vision, model: event.target.value, customModel: "" } }))}
+              onValueChange={(value) => setClassDrafts((current) => ({ ...current, vision: { ...current.vision, model: value, customModel: "" } }))}
               disabled={savingRouting || classDrafts.vision.inherit}
-              className="h-8 w-full rounded-lg border border-input bg-transparent px-2.5 text-sm outline-none dark:bg-input/30"
-            >
-              {(visionProvider?.models ?? []).filter((item) => item.media?.image).map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}
-            </AppSelect>
+              className="w-full"
+              groups={modelGroups(visionProvider, "vision", pickerOptions)}
+            />
           </div>
         </div>
         {classDrafts.vision.inherit && (
@@ -175,18 +214,18 @@ export function LlmMediaModelTabs({
             <option value="auto">自動</option><option value="always">常に認識モデルを使用</option><option value="off">無効</option>
           </AppSelect>
         </div>
-        <div><Button size="sm" onClick={() => void saveRoutingSettings("vision")} disabled={savingRouting}>{savingRouting ? "保存中..." : "画像認識設定を保存"}</Button></div>
+        <SaveRow label="画像認識設定を保存" busy={savingRouting} reason={unsavableReason(classDrafts.vision, catalogLoaded)} onSave={() => void saveRoutingSettings("vision")} />
       </TabsContent>
 
       <TabsContent value="audio" className="mt-3 space-y-3">
         <div className="inline-flex items-center gap-1 text-xs font-medium">
           音声認識
           <HelpPopover label="音声認識">
-            音声対応が確認できるモデルだけを選べます。ローカルSTTは設定済みの実モデル名を表示します。
+            音声対応が確認できるモデルだけを選べます。ローカルの音声認識は設定済みの実モデル名を表示します。
           </HelpPopover>
         </div>
-        <div className="grid gap-3 md:grid-cols-2">
-          <div className="space-y-1">
+        <div className="grid min-w-0 grid-cols-1 gap-3 md:grid-cols-2">
+          <div className="min-w-0 space-y-1">
             <Label className="text-xs">プロバイダー</Label>
             <AppSelect
               value={audioSource}
@@ -203,24 +242,22 @@ export function LlmMediaModelTabs({
               disabled={savingRouting}
               className="h-8 w-full rounded-lg border border-input bg-transparent px-2.5 text-sm outline-none dark:bg-input/30"
             >
-              <option value="local-stt">ローカルSTT</option>
+              <option value="local-stt">ローカルの音声認識</option>
               <option value="inherit">言語モデルと同じ</option>
               {mediaProviders("audio").map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}
               <option value="off">無効</option>
             </AppSelect>
           </div>
-          <div className="space-y-1">
+          <div className="min-w-0 space-y-1">
             <Label className="text-xs">モデル</Label>
             {audioSource === "local-stt" ? (
               <div className="flex h-8 items-center rounded-lg border border-input px-2.5 text-sm">{speechEngine} / {speechModel}</div>
             ) : (
-              <AppSelect value={classDrafts.audio.model} onChange={(event) => setClassDrafts((current) => ({ ...current, audio: { ...current.audio, model: event.target.value, customModel: "" } }))} disabled={savingRouting || audioSource === "inherit" || audioSource === "off"} className="h-8 w-full rounded-lg border border-input bg-transparent px-2.5 text-sm outline-none dark:bg-input/30">
-                {(audioProvider?.models ?? []).filter((item) => item.media?.audio).map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}
-              </AppSelect>
+              <SearchableSelect aria-label="音声認識のモデル" value={classDrafts.audio.model} onValueChange={(value) => setClassDrafts((current) => ({ ...current, audio: { ...current.audio, model: value, customModel: "" } }))} disabled={savingRouting || audioSource === "inherit" || audioSource === "off"} className="w-full" groups={modelGroups(audioProvider, "audio", pickerOptions)} />
             )}
           </div>
         </div>
-        <div><Button size="sm" onClick={() => void saveRoutingSettings("audio")} disabled={savingRouting}>{savingRouting ? "保存中..." : "音声認識設定を保存"}</Button></div>
+        <SaveRow label="音声認識設定を保存" busy={savingRouting} reason={audioSource === "inherit" || audioSource === "off" || audioSource === "local-stt" ? null : unsavableReason(classDrafts.audio, catalogLoaded)} onSave={() => void saveRoutingSettings("audio")} />
       </TabsContent>
 
       <TabsContent value="video" className="mt-3 space-y-3">
@@ -230,8 +267,8 @@ export function LlmMediaModelTabs({
             Microsoft Mage-VLをSGLangのOpenAI互換サーバーとして使います。動画は保存済みパスから等間隔フレームを抽出し、1回の認識リクエストにまとめて送信します。
           </HelpPopover>
         </div>
-        <div className="grid gap-3 md:grid-cols-2">
-          <div className="space-y-1">
+        <div className="grid min-w-0 grid-cols-1 gap-3 md:grid-cols-2">
+          <div className="min-w-0 space-y-1">
             <Label className="text-xs">動画認識</Label>
             <AppSelect
               value={videoMode}
@@ -243,15 +280,15 @@ export function LlmMediaModelTabs({
               <option value="off">無効</option>
             </AppSelect>
           </div>
-          <div className="space-y-1">
+          <div className="min-w-0 space-y-1">
             <Label className="text-xs">プロバイダー</Label>
             <div className="flex h-8 items-center rounded-lg border border-input px-2.5 text-sm">
               mage_vl（Microsoft Mage-VL）
             </div>
           </div>
         </div>
-        <div className="grid gap-3 md:grid-cols-2">
-          <div className="space-y-1">
+        <div className="grid min-w-0 grid-cols-1 gap-3 md:grid-cols-2">
+          <div className="min-w-0 space-y-1">
             <Label className="text-xs">モデルID</Label>
             <Input
               value={videoDraft.customModel || videoDraft.model || mageVl.model || "microsoft/Mage-VL"}
@@ -263,8 +300,8 @@ export function LlmMediaModelTabs({
               className="h-8"
             />
           </div>
-          <div className="space-y-1">
-            <Label className="text-xs">SGLang Base URL</Label>
+          <div className="min-w-0 space-y-1">
+            <Label className="text-xs">SGLang の接続先 URL（Base URL）</Label>
             <Input
               value={videoDraft.baseUrl || mageVl.base_url || ""}
               onChange={(event) => setClassDrafts((current) => ({ ...current, video: { ...current.video, baseUrl: event.target.value } }))}
@@ -274,7 +311,7 @@ export function LlmMediaModelTabs({
             />
           </div>
         </div>
-        <div className="space-y-1">
+        <div className="min-w-0 space-y-1">
           <Label className="text-xs">APIキー（任意・空欄ならdummy）</Label>
           <Input
             type="password"
@@ -299,10 +336,10 @@ export function LlmMediaModelTabs({
           aria-controls="video-runtime-advanced"
         >
           {videoAdvancedOpen ? <ChevronUp className="mr-1 size-3" /> : <ChevronDown className="mr-1 size-3" />}
-          Runtime Configuration / Advanced
+          実行環境の詳細設定
         </Button>
         {videoAdvancedOpen && <div id="video-runtime-advanced" className="space-y-3 rounded-md border bg-muted/35 p-3">
-        <div className="grid gap-3 md:grid-cols-2">
+        <div className="grid min-w-0 grid-cols-1 gap-3 md:grid-cols-2">
           <div className="flex items-center gap-2">
             <Checkbox id="mage-vl-managed" checked={mageVl.managed !== false} onCheckedChange={(checked) => setMageVl((current) => ({ ...current, managed: checked === true }))} disabled={savingRouting} />
             <Label htmlFor="mage-vl-managed" className="cursor-pointer text-xs font-normal">AoiTalkがSGLangを管理</Label>
@@ -313,24 +350,24 @@ export function LlmMediaModelTabs({
           </div>
         </div>
         <div className="grid gap-3 md:grid-cols-4">
-          <div className="space-y-1">
+          <div className="min-w-0 space-y-1">
             <Label className="text-xs">フレーム数</Label>
             <Input type="number" min={1} max={128} value={mageVl.num_frames ?? 32} onChange={(event) => setMageVl((current) => ({ ...current, num_frames: Number(event.target.value) }))} disabled={savingRouting} className="h-8" />
           </div>
-          <div className="space-y-1">
+          <div className="min-w-0 space-y-1">
             <Label className="text-xs">最大動画サイズ（bytes）</Label>
             <Input type="number" min={1} value={mageVl.max_video_bytes ?? 52428800} onChange={(event) => setMageVl((current) => ({ ...current, max_video_bytes: Number(event.target.value) }))} disabled={savingRouting} className="h-8" />
           </div>
-          <div className="space-y-1">
+          <div className="min-w-0 space-y-1">
             <Label className="text-xs">最大長（秒）</Label>
             <Input type="number" min={0} value={mageVl.max_video_duration_seconds ?? 300} onChange={(event) => setMageVl((current) => ({ ...current, max_video_duration_seconds: Number(event.target.value) }))} disabled={savingRouting} className="h-8" />
           </div>
-          <div className="space-y-1">
+          <div className="min-w-0 space-y-1">
             <Label className="text-xs">起動待ち（秒）</Label>
             <Input type="number" min={1} value={mageVl.startup_timeout_seconds ?? 300} onChange={(event) => setMageVl((current) => ({ ...current, startup_timeout_seconds: Number(event.target.value) }))} disabled={savingRouting} className="h-8" />
           </div>
         </div>
-        <div className="space-y-1">
+        <div className="min-w-0 space-y-1">
           <Label className="text-xs">外部SGLangを使う場合の起動コマンド（任意）</Label>
           <Input
             value={mageVl.server_command ?? ""}
@@ -349,13 +386,13 @@ export function LlmMediaModelTabs({
 
       <TabsContent value="clip_ingest" className="mt-3 space-y-3">
         <div className="inline-flex items-center gap-1 text-xs font-medium">
-          クリップ取り込み
+          サイト解析（軽量）
           <HelpPopover label="クリップ取り込み">
             Docsへの保存計画の生成に使うモデルです。既定では言語モデルを使います。
           </HelpPopover>
         </div>
-        <div className="grid gap-3 md:grid-cols-2">
-          <div className="space-y-1">
+        <div className="grid min-w-0 grid-cols-1 gap-3 md:grid-cols-2">
+          <div className="min-w-0 space-y-1">
             <Label className="text-xs">プロバイダー</Label>
             <AppSelect
               value={clipIngestInherit ? "inherit" : clipIngestDraft.provider}
@@ -392,17 +429,17 @@ export function LlmMediaModelTabs({
               className="h-8 w-full rounded-lg border border-input bg-transparent px-2.5 text-sm outline-none dark:bg-input/30"
             >
               <option value="inherit">言語モデルと同じ</option>
-              {clipIngestProviders.map((item) => (
+              {withCurrentProvider(clipIngestProviders, clipIngestDraft.provider, catalog.providers).map((item) => (
                 <option key={item.id} value={item.id}>{item.label}</option>
               ))}
             </AppSelect>
           </div>
-          <div className="space-y-1">
+          <div className="min-w-0 space-y-1">
             <Label className="text-xs">モデル</Label>
-            <AppSelect
+            <SearchableSelect
+              aria-label="クリップ取り込みのモデル"
               value={clipIngestDraft.customModel.trim() || clipIngestDraft.model}
-              onChange={(event) => {
-                const nextModel = event.target.value;
+              onValueChange={(nextModel) => {
                 const effortOptions = clipIngestReasoningEffortOptions(
                   clipIngestProvider,
                   nextModel,
@@ -423,29 +460,122 @@ export function LlmMediaModelTabs({
                 }));
               }}
               disabled={savingRouting || clipIngestInherit}
-              className="h-8 w-full rounded-lg border border-input bg-transparent px-2.5 text-sm outline-none dark:bg-input/30"
-            >
-              {clipIngestDraft.customModel.trim() && !(clipIngestProvider?.models ?? []).some((item) => item.id === clipIngestDraft.customModel.trim()) && (
-                <option value={clipIngestDraft.customModel.trim()}>{clipIngestDraft.customModel.trim()}</option>
-              )}
-              {(clipIngestProvider?.models ?? []).map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}
-            </AppSelect>
+              className="w-full"
+              groups={modelGroups(clipIngestProvider, "clip_ingest", pickerOptions)}
+            />
           </div>
         </div>
         {showClipIngestEffort && (
           <div className="max-w-xs space-y-1">
-            <Label className="text-xs">Effort</Label>
+            <Label className="text-xs">推論の強さ</Label>
             <AppSelect
               value={clipIngestDraft.mode || "medium"}
               onChange={(event) => setClassDrafts((current) => ({ ...current, clip_ingest: { ...current.clip_ingest, mode: event.target.value } }))}
               disabled={savingRouting}
               className="h-8 w-full rounded-lg border border-input bg-transparent px-2.5 text-sm outline-none dark:bg-input/30"
             >
-              {clipIngestEffortOptions.map((item) => <option key={item} value={item}>{item}</option>)}
+              {clipIngestEffortOptions.map((item) => <option key={item} value={item}>{effortLabel(item)}</option>)}
             </AppSelect>
           </div>
         )}
-        <div><Button size="sm" onClick={() => void saveRoutingSettings("clip_ingest")} disabled={savingRouting}>{savingRouting ? "保存中..." : "クリップ取り込み設定を保存"}</Button></div>
+        <SaveRow label="クリップ取り込み設定を保存" busy={savingRouting} reason={unsavableReason({ ...clipIngestDraft, inherit: clipIngestInherit }, catalogLoaded)} onSave={() => void saveRoutingSettings("clip_ingest")} />
+      </TabsContent>
+
+      <TabsContent value="clip_ingest_strong" className="mt-3 space-y-3">
+        <div className="inline-flex items-center gap-1 text-xs font-medium">
+          サイト解析（高精度）
+          <HelpPopover label="サイト解析（高精度）">
+            Docsへの保存計画の生成に使うモデルです。既定では言語モデルを使います。
+          </HelpPopover>
+        </div>
+        <div className="grid min-w-0 grid-cols-1 gap-3 md:grid-cols-2">
+          <div className="min-w-0 space-y-1">
+            <Label className="text-xs">プロバイダー</Label>
+            <AppSelect
+              value={strongIngestInherit ? "inherit" : strongIngestDraft.provider}
+              onChange={(event) => {
+                const nextProvider = event.target.value;
+                if (nextProvider === "inherit") {
+                  setClassDrafts((current) => ({ ...current, clip_ingest_strong: { ...current.clip_ingest_strong, inherit: true, provider: "", model: "", customModel: "" } }));
+                  return;
+                }
+                const nextProviderCatalog = catalog.providers.find((item) => item.id === nextProvider);
+                const selection = providerSelection(nextProviderCatalog);
+                const selectedModelId = selection.customModel || selection.model;
+                const effortOptions = clipIngestReasoningEffortOptions(
+                  nextProviderCatalog,
+                  selectedModelId,
+                );
+                setClassDrafts((current) => ({
+                  ...current,
+                  clip_ingest_strong: {
+                    ...current.clip_ingest_strong,
+                    inherit: false,
+                    provider: nextProvider,
+                    ...selection,
+                    mode: effortOptions.length
+                      ? defaultModeForOptions(
+                        effortOptions,
+                        current.clip_ingest_strong.mode || "medium",
+                      )
+                      : "",
+                  },
+                }));
+              }}
+              disabled={savingRouting}
+              className="h-8 w-full rounded-lg border border-input bg-transparent px-2.5 text-sm outline-none dark:bg-input/30"
+            >
+              <option value="inherit">軽量と同じ</option>
+              {withCurrentProvider(strongIngestProviders, strongIngestDraft.provider, catalog.providers).map((item) => (
+                <option key={item.id} value={item.id}>{item.label}</option>
+              ))}
+            </AppSelect>
+          </div>
+          <div className="min-w-0 space-y-1">
+            <Label className="text-xs">モデル</Label>
+            <SearchableSelect
+              aria-label="強い取り込みのモデル"
+              value={strongIngestDraft.customModel.trim() || strongIngestDraft.model}
+              onValueChange={(nextModel) => {
+                const effortOptions = clipIngestReasoningEffortOptions(
+                  strongIngestProvider,
+                  nextModel,
+                );
+                setClassDrafts((current) => ({
+                  ...current,
+                  clip_ingest_strong: {
+                    ...current.clip_ingest_strong,
+                    model: nextModel,
+                    customModel: "",
+                    mode: effortOptions.length
+                      ? defaultModeForOptions(
+                        effortOptions,
+                        current.clip_ingest_strong.mode || "medium",
+                      )
+                      : "",
+                  },
+                }));
+              }}
+              disabled={savingRouting || strongIngestInherit}
+              className="w-full"
+              groups={modelGroups(strongIngestProvider, "clip_ingest", pickerOptions)}
+            />
+          </div>
+        </div>
+        {showStrongIngestEffort && (
+          <div className="max-w-xs space-y-1">
+            <Label className="text-xs">推論の強さ</Label>
+            <AppSelect
+              value={strongIngestDraft.mode || "medium"}
+              onChange={(event) => setClassDrafts((current) => ({ ...current, clip_ingest_strong: { ...current.clip_ingest_strong, mode: event.target.value } }))}
+              disabled={savingRouting}
+              className="h-8 w-full rounded-lg border border-input bg-transparent px-2.5 text-sm outline-none dark:bg-input/30"
+            >
+              {strongIngestEffortOptions.map((item) => <option key={item} value={item}>{effortLabel(item)}</option>)}
+            </AppSelect>
+          </div>
+        )}
+        <SaveRow label="サイト解析（高精度）設定を保存" busy={savingRouting} reason={unsavableReason({ ...strongIngestDraft, inherit: strongIngestInherit }, catalogLoaded)} onSave={() => void saveRoutingSettings("clip_ingest_strong")} />
       </TabsContent>
     </>
   );

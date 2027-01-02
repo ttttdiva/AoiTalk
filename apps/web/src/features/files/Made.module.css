@@ -1,0 +1,61 @@
+.page {
+  container-type: inline-size;
+  overflow: auto;
+  padding: 0 clamp(12px, 3vw, 36px) 16px;
+  font-size: var(--text-body);
+}
+.page > * { max-width: 56rem; margin-inline: auto; }
+.filters, .row { display: flex; align-items: center; gap: 12px; }
+.filters {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 1;
+  padding-block: 16px;
+  background: var(--background);
+}
+.filters > span, .row > span:first-child, .row time, .caption small, .missing {
+  font-size: var(--text-support);
+  color: var(--muted-foreground);
+}
+.filters > span { margin-inline-start: auto; white-space: nowrap; }
+.images {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 154px), 1fr));
+  gap: 12px;
+  padding-block-end: 16px;
+}
+.images button, button.row {
+  text-align: left;
+  min-width: 0;
+  width: 100%;
+  content-visibility: auto;
+  scroll-margin-block-start: 76px;
+}
+.images button { display: grid; grid-template-columns: minmax(0,1fr); gap: 6px; padding: 4px; }
+.images img, .missing {
+  aspect-ratio: 4 / 3;
+  width: 100%;
+  object-fit: contain;
+  background: var(--muted);
+  border-radius: var(--radius);
+}
+.missing { display: grid; place-items: center; white-space: normal; }
+button.row { min-height:44px; padding:8px 16px; border-radius: 0; border-bottom: var(--shell-divider); contain-intrinsic-block-size: auto 60px; }
+.row > span:first-child { width: 5em; flex: none; }
+.row time { width: 5em; text-align: end; }
+.row time, .row > span { font-variant-numeric: tabular-nums; }
+.caption { display: grid; flex: 1; gap: 2px; min-width: 0; }
+.caption > * { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.caption strong { font-weight: 600; font-size: var(--text-body); }
+@container (max-width: 510px) {
+  .filters, .row { gap: 6px; }
+  .filters > button { flex: 1; }
+  .filters > button:first-of-type { flex: 1.5; }
+  .images { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 6px; }
+  button.row { display: grid; grid-template-columns: auto 1fr auto; gap: 4px 10px; }
+  .row > span:first-child { width: auto; }
+  .row time { grid-column: 3; grid-row: 1; }
+  .row > span:not(.caption) { font-size: var(--text-support); }
+  .row .caption { grid-row: 2; grid-column: 1 / -1; }
+  .row .caption small { white-space: normal; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow-wrap: anywhere; }
+}

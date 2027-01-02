@@ -1,8 +1,7 @@
 """Offline-safe Muse CLI remote-agent execution boundary.
 
-This module intentionally stops at the provider boundary.  The common
-ExecutionProfile catalog, role builder, and durable AgentWork/session stores
-are owned by another workstream and are not imported here.  Callers inject
+This module intentionally stops at the provider boundary.  The Job engine and
+executor layer own routing and durable state; they are not imported here.  Callers inject
 small ports for credential resolution, the provider state root, and the
 side-thread binding store.
 
@@ -16,23 +15,28 @@ assistant response, and an explicit terminal event.
 from __future__ import annotations
 
 import asyncio
+from contextvars import ContextVar
 import hashlib
 import inspect
 import json
 import logging
 import os
+import sys
 import re
 import subprocess
 import time
 import uuid
-from collections import Counter
+from functools import wraps
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Protocol, TypeAlias
 
+from src.runtime_paths import HOME_ROOT
 from ..utils.subprocess_env import build_aoitalk_subprocess_env
+from .shared_resources.muse import muse_section
 from .muse_cli_diagnostics import (
+    CONNECT_STAGES,
     build_cause,
     classify_cli_stderr,
     closed_exception_type,
@@ -42,23 +46,20 @@ from .muse_cli_diagnostics import (
     sanitize_stderr_tail,
 )
 
-try:  # The module is useful in isolated fixture imports as well.
-    from .agent_work_runtime import ExecutionOutcome
-except Exception:  # pragma: no cover - only used by minimal import harnesses.
-    @dataclass
-    class ExecutionOutcome:  # type: ignore[no-redef]
-        classification: str = "succeeded"
-        success: bool | None = None
-        result_summary: str | None = None
-        error_code: str | None = None
-        error_message: str | None = None
-        domain_ref: str | None = None
-        domain_status: str | None = None
-        result: Mapping[str, Any] | None = None
-        evidence: Sequence[Mapping[str, Any]] = ()
-        usage: Mapping[str, Any] | None = None
-        retry_after_seconds: float | None = None
-        metadata: Mapping[str, Any] = field(default_factory=dict)
+@dataclass
+class ExecutionOutcome:
+    classification: str = "succeeded"
+    success: bool | None = None
+    result_summary: str | None = None
+    error_code: str | None = None
+    error_message: str | None = None
+    domain_ref: str | None = None
+    domain_status: str | None = None
+    result: Mapping[str, Any] | None = None
+    evidence: Sequence[Mapping[str, Any]] = ()
+    usage: Mapping[str, Any] | None = None
+    retry_after_seconds: float | None = None
+    metadata: Mapping[str, Any] = field(default_factory=dict)
 
 
 logger = logging.getLogger(__name__)
@@ -72,17 +73,25 @@ MUSE_ADAPTER_KEY = "remote_agent_turn"
 REMOTE_AGENT_DELEGATE = "remote_agent_delegate"
 
 MAX_MUSE_TEXT_CHARS = 24_000
-# Baseline history is read before the irreversible send boundary. Only a small
-# set of closed-vocabulary transient curl transport failures may retry here.
-_BASELINE_HISTORY_RETRY_BACKOFF_SECONDS = (0.1, 0.25)
-_RETRYABLE_HISTORY_CURL_CODES = frozenset({5, 6, 7, 28, 52, 55, 56})
-_RETRYABLE_HISTORY_ERROR_CODES = frozenset({"remote_gateway_error", "cli_process_failed", "remote_timeout"})
 # Keep provider input and recovered output limits independent: send input still
 # has to fit the pinned Muse CLI/Windows argv contract, while terminal history
 # replies can contain bounded source artifacts larger than a prompt.
 MAX_MUSE_OUTPUT_CHARS = 128_000
 MAX_WINDOWS_ARG_CHARS = 32_000
+# The pinned muse-cli v0.3.2 has no text limit of its own, but its transport
+# does: ``muse_cli/gateway.py`` serialises the chat.stream params with
+# ``json.dumps(body).encode()`` (ASCII escaping, so one non-ASCII BMP character
+# costs six bytes) and ``_send_envelope`` sends them as one
+# ``NoiseTransportFrame(total_chunks=1)``.  ``noise/connection.py`` refuses to
+# encrypt more than ``MAX_MESSAGE_LEN = 65535`` bytes.  The binding input limit
+# is therefore the encoded byte size of the text, not its character count.
+MAX_MUSE_SEND_FRAME_BYTES = 65_535
+# Protobuf envelopes, request path and headers, node/session identifiers and
+# the remaining chat.stream params share the same frame with the text.
+_MUSE_SEND_FRAME_RESERVE_BYTES = 4_096
+MAX_MUSE_SEND_TEXT_BYTES = MAX_MUSE_SEND_FRAME_BYTES - _MUSE_SEND_FRAME_RESERVE_BYTES
 MAX_HISTORY_EVENTS = 4_096
+_HISTORY_OPTIONS = ("--limit", "200", "--raw")
 MAX_ROLE_TEXT_CHARS = 16_000
 MAX_WAIT_SECONDS = 600
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$", re.IGNORECASE)
@@ -175,6 +184,8 @@ class MuseErrorCode:
     CREDENTIAL_UNAVAILABLE = "credential_unavailable"
     REMOTE_TARGET_DISABLED = "remote_target_disabled"
     REMOTE_AUTHENTICATION_FAILED = "remote_authentication_failed"
+    REMOTE_VM_UNAVAILABLE = "remote_vm_unavailable"
+    RATE_LIMITED = "remote_rate_limited"
     REMOTE_VM_UNBOUND = "remote_vm_unbound"
     REMOTE_CAPABILITY_REQUIRED = "remote_capability_required"
     REMOTE_LOCAL_CAPABILITY = "remote_local_capability_rejected"
@@ -230,7 +241,7 @@ class MuseProviderDescriptor:
     native_persona_replacement: bool = False
     managed_role_delivery: str = "first_turn_user_prefix"
     role_adherence_guaranteed: bool = False
-    supported_operations: tuple[str, ...] = ("session-start", "send", "history")
+    supported_operations: tuple[str, ...] = ("session-start", "send", "history", "status", "wake")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -405,6 +416,7 @@ class MuseBinding:
     # journal update. It never contains the provider nonce itself.
     last_acknowledged_nonce_hash: str | None = None
     last_acknowledged_run_id: str | None = None
+    previous_turn_nonces: tuple[str, ...] = ()
 
     def normalized(self) -> "MuseBinding":
         owner = _bounded_identifier(self.owner_id)
@@ -417,6 +429,11 @@ class MuseBinding:
         revision = _bounded_identifier(self.role_revision_id) if self.role_revision_id else None
         digest = _safe_hash(self.role_context_sha256) if self.role_context_sha256 else None
         nonce = str(self.current_turn_nonce or "").strip() or None
+        previous_nonces: list[str] = []
+        for item in (self.previous_turn_nonces or ()):
+            candidate = str(item or "").strip()
+            if candidate and candidate != nonce and candidate not in previous_nonces:
+                previous_nonces.append(candidate)
         agent_id = _bounded_identifier(self.agent_id) if self.agent_id else None
         binding_revision_id = _bounded_identifier(self.revision_id) if self.revision_id else None
         target_key = _bounded_identifier(self.remote_target_key) if self.remote_target_key else None
@@ -454,6 +471,7 @@ class MuseBinding:
             role_context_sha256=digest,
             turn_count=count,
             current_turn_nonce=nonce,
+            previous_turn_nonces=tuple(previous_nonces),
             safe_to_send=bool(self.safe_to_send),
             state=_bounded_identifier(self.state) or "bound",
             agent_id=agent_id,
@@ -499,16 +517,7 @@ class MuseSendReceipt:
 class MuseHistorySnapshot:
     events: tuple[Mapping[str, Any], ...]
     cursor: str | None = None
-
-    @property
-    def max_sequence(self) -> int | None:
-        values = [_event_sequence(item) for item in self.events]
-        values = [value for value in values if value is not None]
-        return max(values) if values else None
-
-    @property
-    def signatures(self) -> tuple[str, ...]:
-        return tuple(_event_signature(item) for item in self.events)
+    vm_was_sleeping: bool = False
 
 
 class MuseBindingStore(Protocol):
@@ -573,11 +582,41 @@ class _TurnRuntime:
     cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
     task: asyncio.Task[Any] | None = None
     process_started: bool = False
+    suspended: bool = False
     confirmed_turns: dict[str, tuple[str, str]] = field(default_factory=dict)
+
+
+def managed_muse_cli_executable() -> str | None:
+    """The muse-cli AoiTalk installs for itself (never one inside the repository)."""
+    if sys.platform == "win32":
+        root = os.environ.get("LOCALAPPDATA", "")
+        parts = ("Scripts", "muse-cli.exe")
+    elif sys.platform == "darwin":
+        root = str(Path.home() / "Library" / "Application Support")
+        parts = ("bin", "muse-cli")
+    else:
+        root = os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local" / "share"))
+        parts = ("bin", "muse-cli")
+    if not root or not Path(root).is_absolute():
+        return None
+    executable = Path(root) / "AoiTalk" / "runtimes" / "muse-cli" / MUSE_CLI_VERSION / "venv"
+    executable = executable.joinpath(*parts).resolve()
+    if executable.is_relative_to(HOME_ROOT):
+        return None
+    return str(executable)
+
+
+_adapter_admitted = ContextVar("muse_adapter_admitted", default=False)
+_remote_cli_called = ContextVar("muse_remote_cli_called", default=None)
+_admitted_section: ContextVar[tuple[Any, Mapping[str, Any]] | None] = ContextVar(
+    "muse_admitted_section", default=None
+)
 
 
 class MuseRemoteClient:
     """Shell-free client for the narrow, version-pinned Muse CLI surface."""
+
+    _awake_roots: dict[tuple[str, str], float] = {}
 
     def __init__(
         self,
@@ -587,6 +626,7 @@ class MuseRemoteClient:
         process_runner: ProcessRunner | None = None,
         max_text_chars: int = MAX_MUSE_TEXT_CHARS,
         max_argv_chars: int = MAX_WINDOWS_ARG_CHARS,
+        max_text_bytes: int = MAX_MUSE_SEND_TEXT_BYTES,
         verify_contract: bool = True,
     ) -> None:
         self.executable = str(executable or MUSE_CLI_EXECUTABLE)
@@ -594,6 +634,7 @@ class MuseRemoteClient:
         self.process_runner = process_runner or _default_process_runner
         self.max_text_chars = max(1, int(max_text_chars))
         self.max_argv_chars = max(1024, int(max_argv_chars))
+        self.max_text_bytes = max(1, int(max_text_bytes))
         self.verify_contract = bool(verify_contract)
         self._validated_roots: set[str] = set()
 
@@ -614,7 +655,7 @@ class MuseRemoteClient:
         root_help = help_result.stdout.casefold()
         # The v0.3.2 root parser advertises subcommands only.  The options
         # used by this adapter live on the corresponding subcommand parsers.
-        if any(token not in root_help for token in ("session-start", "send", "history")):
+        if any(token not in root_help for token in ("session-start", "send", "history", "status", "wake")):
             raise MuseContractError()
         if any(token in root_help for token in ("--thread", "--raw", "--wait")):
             raise MuseContractError()
@@ -633,8 +674,17 @@ class MuseRemoteClient:
 
     async def session_start(self, *, state_root: Path | str, timeout_seconds: float = 30.0) -> MuseSessionStart:
         root = _validate_state_root(state_root)
-        await self._ensure_contract(root)
-        result = await self._invoke([self.executable, "session-start"], root, timeout_seconds)
+        try:
+            result = await self._invoke([self.executable, "session-start"], root, timeout_seconds)
+        except MuseProcessError as exc:
+            # A rejected WebSocket upgrade precedes session.start. Recover
+            # only this boundary, never a lost creation reply or a sent turn.
+            cause = exc.diagnostics or {}
+            if (cause.get("stage") != "ws_connect" or cause.get("curl_code") != 22
+                    or cause.get("http_status") not in {502, 503, 504}):
+                raise
+            await self.ensure_vm_awake(root, force=True)
+            result = await self._invoke([self.executable, "session-start"], root, timeout_seconds)
         try:
             payload = _parse_json_payload(result.stdout, allow_empty=False)
             thread = _find_string(payload, ("session_id", "sessionId", "id"))
@@ -661,7 +711,6 @@ class MuseRemoteClient:
             state_root=state_root,
             wait_seconds=wait_seconds,
         )
-        await self._ensure_contract(root)
         result = await self._invoke(
             argv,
             root,
@@ -669,14 +718,8 @@ class MuseRemoteClient:
             map_errors=False,
             stderr_prompt=text,
         )
-        if result.timed_out or result.returncode == 4:
-            raise _annotate(MuseTimeoutError(), command=command_label(argv), result=result)
-        if result.returncode == 2:
-            raise _annotate(MuseAuthorizationError(), command=command_label(argv), result=result)
-        if result.returncode == 3:
-            raise _annotate(MuseGatewayError(), command=command_label(argv), result=result)
-        if result.returncode not in (0, None):
-            raise _annotate(MuseProcessError(), command=command_label(argv), result=result)
+        if result.timed_out or result.returncode not in (0, None):
+            raise _error_from_process(result)
         # The provider may emit {"sent": true}; that is retained only as an
         # internal process fact.  It is never surfaced as an ACK/completion.
         if result.stdout.strip():
@@ -707,6 +750,8 @@ class MuseRemoteClient:
             raise MuseInputError("thread_binding_missing")
         if not value or len(value) > self.max_text_chars:
             raise MuseInputError(MuseErrorCode.INPUT_TOO_LONG if value else MuseErrorCode.INPUT_MISSING)
+        if muse_text_wire_bytes(value) > self.max_text_bytes:
+            raise MuseInputError(MuseErrorCode.INPUT_TOO_LONG)
         try:
             wait = max(0, min(int(float(wait_seconds)), MAX_WAIT_SECONDS))
         except (TypeError, ValueError):
@@ -722,8 +767,9 @@ class MuseRemoteClient:
         if not thread:
             raise MuseInputError("thread_binding_missing")
         root = _validate_state_root(state_root)
-        await self._ensure_contract(root)
-        argv = [self.executable, "history", "--thread", thread, "--raw"]
+        # The CLI default (10) can evict the nonce-bearing user message
+        # before a long tool turn emits its terminal marker.
+        argv = [self.executable, "history", "--thread", thread, *_HISTORY_OPTIONS]
         result = await self._invoke(argv, root, timeout_seconds)
         try:
             payload = _parse_json_payload(result.stdout, allow_empty=False)
@@ -763,6 +809,49 @@ class MuseRemoteClient:
             "turn_status": "not_evaluated",
         }
 
+    async def ensure_vm_awake(self, state_root: Path | str, *, force: bool = False) -> bool:
+        root = _validate_state_root(state_root)
+        await self._ensure_contract(root)
+        key = (_path_key(root), self.executable)
+        if not force and key in self._awake_roots and time.monotonic() - self._awake_roots[key] < 60:
+            return False
+        started = time.monotonic()
+
+        async def probe(command: str, timeout: float = 40.0) -> MuseProcessResult:
+            try:
+                return await self._invoke([self.executable, command], root, timeout, map_errors=False)
+            except MuseError:
+                return MuseProcessResult(argv=(self.executable, command), returncode=1)
+
+        result = await probe("status")
+        if result.returncode == 0 and not result.timed_out:
+            self._awake_roots[key] = time.monotonic()
+            return False
+        if result.stdout == "auth":
+            raise MuseAuthorizationError()
+        if result.stdout == "sleeping":
+            wake = await probe("wake")
+            if wake.stdout == "auth":
+                raise MuseAuthorizationError()
+            deadline = time.monotonic() + 180
+            for _ in range(18):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                await asyncio.sleep(min(10, remaining))
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                result = await probe("status", min(40, remaining))
+                if result.returncode == 0 and not result.timed_out:
+                    self._awake_roots[key] = time.monotonic()
+                    logger.info("Muse の VM を起こしました（%d 秒）", round(time.monotonic() - started))
+                    return True
+                if result.stdout == "auth":
+                    raise MuseAuthorizationError()
+        logger.warning("Muse の VM が起動しませんでした")
+        raise MuseGatewayError(MuseErrorCode.REMOTE_VM_UNAVAILABLE)
+
     async def _ensure_contract(self, root: Path) -> None:
         if self.verify_contract:
             await self.validate_contract(root)
@@ -796,6 +885,11 @@ class MuseRemoteClient:
         timeout: float,
         stderr_prompt: str | None = None,
     ) -> MuseProcessResult:
+        if self.process_runner is _default_process_runner and not _adapter_admitted.get():
+            raise RuntimeError("Muse CLI requires adapter admission")
+        cli_called = _remote_cli_called.get()
+        if cli_called is not None:
+            cli_called[0] = True
         environment = _child_environment(root)
         _prove_dedicated_home(root, environment)
         started = time.monotonic()
@@ -823,6 +917,18 @@ class MuseRemoteClient:
                 MuseProcessError(MuseErrorCode.CLI_UNAVAILABLE), command=command, started=started,
                 cause_type=closed_exception_type(type(exc).__name__),
             ) from None
+        if len(argv) == 2 and argv[1] in {"status", "wake"}:
+            # Never retain probe output or its diagnostics: it can contain VM credentials.
+            if isinstance(value, MuseProcessResult):
+                output = value.stdout + "\n" + value.stderr
+                code, timed_out = value.returncode, value.timed_out
+            elif isinstance(value, Mapping):
+                output = str(value.get("stdout") or "") + "\n" + str(value.get("stderr") or "")
+                code, timed_out = _int_or_none(value.get("returncode")), value.get("timed_out") is True
+            else:
+                raise MuseProcessError()
+            return MuseProcessResult(argv=tuple(argv), returncode=code, timed_out=timed_out,
+                                     stdout=_vm_probe_signal(output, code))
         if isinstance(value, MuseProcessResult):
             diagnostics = value.diagnostics
             if diagnostics is None:
@@ -852,6 +958,105 @@ class MuseRemoteClient:
         raise MuseProcessError()
 
 
+def _admitted_muse_method(kind: str):
+    def decorate(method):
+        @wraps(method)
+        async def wrapped(self, *args, **kwargs):
+            admitted_event = kwargs.pop("_admitted_event", None)
+            on_admitted = kwargs.pop("_on_admitted", None)
+            after_refresh = kwargs.pop("_after_auth_refresh", False)
+            claim = args[0] if args else kwargs.get("claim")
+            admission_kwargs = self._admission_identity(claim) if claim is not None and kind != "mapping" else {}
+            import inspect
+            try:
+                inspect.signature(self.admission).bind(**admission_kwargs)
+            except (TypeError, ValueError):
+                admission_kwargs = {}
+            if admission_kwargs and after_refresh and method.__name__ == "execute":
+                admission_kwargs["after_auth_refresh"] = True
+            async with self.admission(**admission_kwargs) as section:
+                if admitted_event is not None:
+                    admitted_event.set()
+                if on_admitted is not None:
+                    await on_admitted()
+                from .muse_remote_session_store import muse_target_is_current
+                if kind != "mapping" and not muse_target_is_current(
+                    self.target_resolver or self.credential_resolver
+                ):
+                    if getattr(section, "adopted", False):
+                        section.mark_uncertain()
+                    if kind == "ack":
+                        return False
+                    return self._outcome(
+                        "blocked", "muse_target_stale", turn_status="not_sent",
+                        send_attempted=False, safe_to_send=False, acceptance="not_attempted",
+                    )
+                if getattr(section, "adopted", False) and admission_kwargs:
+                    try:
+                        binding = await self._get_binding(self._binding_key(claim))
+                        nonce = binding.current_turn_nonce if binding else None
+                        if nonce:
+                            await section.checkpoint({**admission_kwargs["correlation"], "nonce": hashlib.sha256(nonce.encode()).hexdigest()})
+                    except MuseError:
+                        section.mark_uncertain()
+                        raise
+                token = _adapter_admitted.set(True)
+                cli_called = [False]
+                cli_token = _remote_cli_called.set(cli_called)
+                admitted_correlation = (
+                    admission_kwargs.get("correlation")
+                    if isinstance(admission_kwargs, Mapping)
+                    else None
+                )
+                section_token = (
+                    _admitted_section.set((section, admitted_correlation))
+                    if hasattr(section, "checkpoint") and isinstance(admitted_correlation, Mapping)
+                    else None
+                )
+                try:
+                    if getattr(section, "adopted", False) and method.__name__ == "send_pinned_turn":
+                        section.mark_uncertain()
+                        return self._outcome("uncertain", MuseErrorCode.SEND_RESPONSE_UNCORRELATED,
+                            turn_status="uncertain", send_attempted=True, safe_to_send=False,
+                            acceptance="acceptance_unconfirmed", history_reconciled=False)
+                    if getattr(section, "adopted", False) and method.__name__ == "execute":
+                        authority = kwargs.get("current_authority", kwargs.get("current_agent_authority", kwargs.get("authority", kwargs.get("run"))))
+                        outcome = await type(self).reconcile.__wrapped__(
+                            self,
+                            claim,
+                            current_authority=authority,
+                            completion_marker=kwargs.get("completion_marker"),
+                        )
+                    else:
+                        outcome = await method(self, *args, **kwargs)
+                    if kind == "outcome" and hasattr(section, "mark_uncertain"):
+                        result = outcome.result if isinstance(outcome.result, Mapping) else {}
+                        metadata = outcome.metadata if isinstance(outcome.metadata, Mapping) else {}
+                        unsent = result.get("send_attempted") is False and result.get("acceptance") == "not_attempted" and result.get("turn_status") == "not_sent"
+                        no_remote_call = result.get("send_attempted") is False and not cli_called[0]
+                        confirmed = outcome.classification == "succeeded" and (metadata.get("history_reconciled") is True or result.get("acceptance") == "acceptance_confirmed")
+                        if not (confirmed or ((unsent or no_remote_call) and not getattr(section, "adopted", False))):
+                            section.mark_uncertain()
+                            if admission_kwargs and hasattr(section, "checkpoint"):
+                                try:
+                                    binding = await self._get_binding(self._binding_key(claim))
+                                    nonce = binding.current_turn_nonce if binding else None
+                                    if nonce:
+                                        await section.checkpoint({**admission_kwargs["correlation"], "nonce": hashlib.sha256(nonce.encode()).hexdigest()})
+                                except (MuseError, ValueError):
+                                    pass
+                    elif kind == "ack" and hasattr(section, "mark_uncertain") and not outcome:
+                        section.mark_uncertain()
+                    return outcome
+                finally:
+                    if section_token is not None:
+                        _admitted_section.reset(section_token)
+                    _remote_cli_called.reset(cli_token)
+                    _adapter_admitted.reset(token)
+        return wrapped
+    return decorate
+
+
 class MuseRemoteExecutionAdapter:
     """One remote Muse turn for the common AgentWork coordinator."""
 
@@ -866,6 +1071,7 @@ class MuseRemoteExecutionAdapter:
         self,
         *,
         client: MuseRemoteClient | None = None,
+        admission: Callable[[], Any] | None = None,
         credential_resolver: CredentialResolver | Any | None = None,
         state_root_resolver: StateRootResolver | Any | None = None,
         target_resolver: CredentialResolver | Any | None = None,
@@ -877,6 +1083,7 @@ class MuseRemoteExecutionAdapter:
         reconcile_timeout_seconds: float = 0.0,
         poll_interval_seconds: float = 0.0,
     ) -> None:
+        self.admission = admission if admission is not None else lambda **kw: muse_section(maintenance=False, **kw)
         self.client = client or MuseRemoteClient()
         self.credential_resolver = credential_resolver
         self.state_root_resolver = state_root_resolver
@@ -890,6 +1097,19 @@ class MuseRemoteExecutionAdapter:
         self._unsafe_keys: set[str] = set()
         self._settled: dict[str, ExecutionOutcome] = {}
         self._work_binding_keys: dict[str, str] = {}
+
+    def _admission_identity(self, claim: Any) -> dict[str, Any]:
+        from .shared_resources.boundary import _context
+        import json
+        context = _context.get()
+        if context is None or "job_id" not in context[0]:
+            return {}
+        values = context[0]
+        identity = {key: values.get(key) for key in ("owner_user_id", "job_id", "step_id", "plan_generation")}
+        identity["binding"] = self._binding_key(claim)
+        digest = hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        channel = hashlib.sha256(identity["binding"].encode()).hexdigest()
+        return {"operation_id": "muse:" + digest, "correlation": {"identity": digest, "channel": channel}}
 
     def required_capabilities(self, claim: Any) -> tuple[str, ...]:
         del claim
@@ -911,6 +1131,7 @@ class MuseRemoteExecutionAdapter:
             "effort": None,
         }
 
+    @_admitted_muse_method("outcome")
     async def execute(
         self,
         claim: Any,
@@ -922,38 +1143,35 @@ class MuseRemoteExecutionAdapter:
         authority: Any | None = None,
         current_authority: Any | None = None,
         current_agent_authority: Any | None = None,
+        completion_marker: str | None = None,
         **_: Any,
     ) -> ExecutionOutcome:
         del coordinator, session, run_id
         work_id = _bounded_identifier(_claim_value(claim, "work_item_id", "")) or uuid.uuid4().hex
         current_authority = current_authority if current_authority is not None else current_agent_authority if current_agent_authority is not None else authority if authority is not None else run
-        previous = self._settled.get(work_id)
-        if previous is not None:
-            # A settled result is only a local memoization.  A durable nonce
-            # or create intent always wins over that memo so a fresh adapter
-            # instance can perform read-only recovery.
-            binding = None
-            if self.binding_store is not None:
-                try:
-                    binding = await self._get_binding(self._binding_key(claim))
-                except MuseError:
-                    binding = None
-            if binding is None or not _binding_needs_recovery(binding):
-                return previous
         runtime = _TurnRuntime(binding_key=self._binding_key(claim))
+        if work_id in self._active or self._work_binding_keys.get(work_id, runtime.binding_key) != runtime.binding_key:
+            return self._outcome("blocked", MuseErrorCode.THREAD_BINDING_UNSAFE, turn_status="blocked",
+                                 send_attempted=None, safe_to_send=False, acceptance="acceptance_unconfirmed")
         self._work_binding_keys[work_id] = runtime.binding_key
         runtime.task = asyncio.current_task()
         self._active[work_id] = runtime
         try:
-            outcome = await self._execute_one(claim, runtime, authority=current_authority)
+            outcome = await self._execute_one(
+                claim,
+                runtime,
+                authority=current_authority,
+                completion_marker=completion_marker,
+            )
             if outcome.classification == "succeeded":
                 self._settled[work_id] = outcome
             return outcome
         except asyncio.CancelledError:
-            await self._mark_unsafe(runtime.binding_key, reason=MuseErrorCode.SEND_CANCELLED_LOCAL)
+            if not runtime.suspended:
+                await self._mark_unsafe(runtime.binding_key, reason=MuseErrorCode.SEND_CANCELLED_LOCAL)
             return self._outcome(
                 "cancelled",
-                MuseErrorCode.SEND_CANCELLED_LOCAL,
+                "send_suspended" if runtime.suspended else MuseErrorCode.SEND_CANCELLED_LOCAL,
                 turn_status="local_stopped",
                 send_attempted=runtime.process_started,
                 safe_to_send=False,
@@ -972,18 +1190,44 @@ class MuseRemoteExecutionAdapter:
             current = asyncio.current_task()
             if runtime.task is not None and runtime.task is not current and not runtime.task.done():
                 runtime.task.cancel()
+                # Let the owning turn persist its cancellation fence and release
+                # admission; never wait indefinitely for a stuck provider.
+                await asyncio.wait({runtime.task}, timeout=1.0)
         binding_key = await self._cancel_binding_key(key, runtime)
-        self._unsafe_keys.add(binding_key)
-        await self._mark_unsafe(binding_key, reason=MuseErrorCode.SEND_CANCELLED_LOCAL)
-        return {
-            "status": "local_stopped",
-            "remote_status": "remote_unconfirmed",
-            "safe_to_send": False,
-            "remote_cancel_called": False,
-            "execution_target": MUSE_EXECUTION_TARGET,
-            "local_filesystem": False,
-            "sandbox": "remote_uncontrolled",
-        }
+        admission_kwargs = self._admission_identity({"work_item_id": key, "metadata": {"remote_target_key": binding_key}})
+        if admission_kwargs and runtime is None and key not in self._work_binding_keys:
+            from .shared_resources.muse import pending_job_admission
+            admission_kwargs = await pending_job_admission() or admission_kwargs
+        import inspect
+        try:
+            inspect.signature(self.admission).bind(**admission_kwargs)
+        except (TypeError, ValueError):
+            admission_kwargs = {}
+        async with self.admission(**admission_kwargs) as section:
+            if getattr(section, "adopted", False):
+                section.mark_uncertain()
+            self._unsafe_keys.add(binding_key)
+            await self._mark_unsafe(binding_key, reason=MuseErrorCode.SEND_CANCELLED_LOCAL)
+            return {
+                "status": "local_stopped",
+                "remote_status": "remote_unconfirmed",
+                "safe_to_send": False,
+                "remote_cancel_called": False,
+                "execution_target": MUSE_EXECUTION_TARGET,
+                "local_filesystem": False,
+                "sandbox": "remote_uncontrolled",
+            }
+
+    async def suspend(self, work_item_id: str) -> Mapping[str, Any]:
+        key = _bounded_identifier(work_item_id) or ""
+        runtime = self._active.get(key)
+        if runtime is not None:
+            runtime.suspended = True
+            runtime.cancel_event.set()
+            if runtime.task is not None and runtime.task is not asyncio.current_task() and not runtime.task.done():
+                runtime.task.cancel()
+                await asyncio.wait({runtime.task}, timeout=1.0)
+        return {"status": "local_suspended", "safe_to_send": False}
 
     def begin_tool_loop(self, claim: Any) -> _TurnRuntime:
         """Register one cancellable owner-bound loop across all its rounds."""
@@ -1010,6 +1254,7 @@ class MuseRemoteExecutionAdapter:
     def tool_loop_should_cancel(runtime: _TurnRuntime) -> bool:
         return runtime.cancel_event.is_set()
 
+    @_admitted_muse_method("outcome")
     async def execute_tool_loop_round(
         self,
         claim: Any,
@@ -1110,6 +1355,7 @@ class MuseRemoteExecutionAdapter:
         self._remember_confirmed_turn(runtime, nonce, outcome)
         return outcome
 
+    @_admitted_muse_method("outcome")
     async def reconcile_tool_loop_round(
         self,
         claim: Any,
@@ -1158,6 +1404,7 @@ class MuseRemoteExecutionAdapter:
         self._remember_confirmed_turn(runtime, nonce, outcome)
         return outcome
 
+    @_admitted_muse_method("ack")
     async def acknowledge_tool_loop_round(
         self,
         claim: Any,
@@ -1214,6 +1461,7 @@ class MuseRemoteExecutionAdapter:
             binding,
             current_turn_nonce=None,
             current_run_id=None,
+            previous_turn_nonces=(),
             turn_count=binding.turn_count + 1,
             safe_to_send=True,
             state="bound",
@@ -1299,6 +1547,7 @@ class MuseRemoteExecutionAdapter:
                             return candidate
         return work_item_id
 
+    @_admitted_muse_method("mapping")
     async def dispose_thread(self, binding_key: str) -> Mapping[str, Any]:
         """Explicitly forget a poisoned binding; this never deletes a remote session."""
 
@@ -1319,6 +1568,152 @@ class MuseRemoteExecutionAdapter:
             "sandbox": "remote_uncontrolled",
         }
 
+    @_admitted_muse_method("outcome")
+    async def follow_up(self, claim: Any, *, current_authority: Any | None = None, text: str) -> ExecutionOutcome:
+        validation = self._validate_claim(claim, authority=current_authority)
+        if validation is not None:
+            return validation
+        role = self._role_context(_claim_metadata(claim))
+        try:
+            context = await self._resolve_context(claim, authority=current_authority)
+            binding_key = self._binding_key(claim)
+            binding = await self._get_binding(binding_key)
+        except MuseError as exc:
+            return self._outcome("blocked", exc.code, turn_status="not_sent", send_attempted=False, safe_to_send=False, acceptance="not_attempted")
+        if (binding is None or not binding.current_turn_nonce
+                or binding.state not in {_TURN_ATTEMPTED, "unsafe"}
+                or _binding_blocks_recovery(binding, claim)
+                or _binding_mismatch(binding, context, role)):
+            return self._outcome("blocked", MuseErrorCode.THREAD_BINDING_UNSAFE, turn_status="not_sent", send_attempted=False, safe_to_send=False, acceptance="not_attempted", reconciliation_diagnostic="follow_up_ineligible")
+        nonce = str(uuid.uuid4())
+        previous_nonce_for_text = binding.previous_turn_nonces[0] if binding.previous_turn_nonces else binding.current_turn_nonce
+        prior_nonces = tuple(
+            dict.fromkeys(
+                [item for item in (*binding.previous_turn_nonces, binding.current_turn_nonce) if item]
+            )
+        )
+        try:
+            body = _compose_turn_text(text.replace("{previous_nonce}", previous_nonce_for_text), nonce=nonce, role=role, first_turn=False)
+            body = await self._protect_outbound(body, nonce=nonce)
+            self._preflight_send(body, thread_id=binding.thread_id, state_root=context.state_root, wait_seconds=0)
+            binding = replace(
+                binding,
+                current_turn_nonce=nonce,
+                previous_turn_nonces=prior_nonces,
+                state=_TURN_PINNED,
+                safe_to_send=False,
+                unsafe_reason=None,
+                unsafe_cause=None,
+            )
+            await self._persist_binding(binding_key, binding)
+            active_section = _admitted_section.get()
+            if active_section is not None:
+                section, base_correlation = active_section
+                checkpoint_fn = getattr(section, "checkpoint", None)
+                if callable(checkpoint_fn):
+                    checkpoint_payload = {
+                        **base_correlation,
+                        "nonce": hashlib.sha256(nonce.encode("utf-8")).hexdigest(),
+                    }
+                    try:
+                        params = inspect.signature(checkpoint_fn).parameters
+                    except (TypeError, ValueError):
+                        params = {}
+                    if "allow_nonce_update" in params or any(
+                        param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
+                    ):
+                        await checkpoint_fn(checkpoint_payload, allow_nonce_update=True)
+                    else:
+                        await checkpoint_fn(checkpoint_payload)
+        except MuseInputError as exc:
+            return self._outcome("blocked", exc.code, turn_status="not_sent", send_attempted=False, safe_to_send=True, acceptance="not_attempted")
+        except MuseError as exc:
+            if exc.code in {MuseErrorCode.OUTBOUND_GATE_REQUIRED, MuseErrorCode.OUTBOUND_GATE_DENIED}:
+                return self._outcome("blocked", exc.code, turn_status="not_sent", send_attempted=False, safe_to_send=True, acceptance="not_attempted")
+            self._unsafe_keys.add(binding_key)
+            return self._outcome("uncertain", MuseErrorCode.BINDING_PERSIST_FAILED, turn_status="uncertain", send_attempted=False, safe_to_send=False, acceptance="acceptance_unconfirmed")
+        except Exception:
+            self._unsafe_keys.add(binding_key)
+            return self._outcome("uncertain", MuseErrorCode.BINDING_PERSIST_FAILED, turn_status="uncertain", send_attempted=False, safe_to_send=False, acceptance="acceptance_unconfirmed")
+        try:
+            attempted_binding = replace(binding, state=_TURN_ATTEMPTED, safe_to_send=False)
+            await self._persist_binding(binding_key, attempted_binding)
+            binding = attempted_binding
+        except Exception:
+            self._unsafe_keys.add(binding_key)
+            await self._mark_unsafe(binding_key, reason=MuseErrorCode.BINDING_PERSIST_FAILED)
+            return self._outcome("uncertain", MuseErrorCode.BINDING_PERSIST_FAILED, turn_status="uncertain", send_attempted=False, safe_to_send=False, acceptance="acceptance_unconfirmed", role_delivery=_role_receipt(binding))
+        try:
+            await self.client.send(body, thread_id=binding.thread_id, state_root=context.state_root, wait_seconds=0)
+        except MuseError as exc:
+            cause = _cause_from_exception(exc)
+            diagnostic = _cli_failure_diagnostic_from_exception(exc, send_ordinal=1)
+            self._unsafe_keys.add(binding_key)
+            await self._mark_unsafe(binding_key, reason=exc.code, cause=cause)
+            return self._outcome("blocked" if isinstance(exc, MuseAuthorizationError) else "uncertain", exc.code, turn_status="uncertain", send_attempted=True, safe_to_send=False, acceptance="acceptance_unconfirmed", cause=cause, cli_failure_diagnostic=diagnostic)
+        except Exception as exc:
+            cause = _cause_from_exception(exc)
+            self._unsafe_keys.add(binding_key)
+            await self._mark_unsafe(binding_key, reason=MuseErrorCode.SEND_ACCEPTANCE_UNCONFIRMED, cause=cause)
+            return self._outcome("uncertain", MuseErrorCode.SEND_ACCEPTANCE_UNCONFIRMED, turn_status="uncertain", send_attempted=True, safe_to_send=False, acceptance="acceptance_unconfirmed", cause=cause)
+        return self._outcome("uncertain", MuseErrorCode.SEND_RESPONSE_UNCORRELATED, turn_status="uncertain", send_attempted=True, safe_to_send=False, acceptance="acceptance_unconfirmed", role_delivery=_role_receipt(binding), history_reconciled=False, reconciliation_diagnostic="follow_up_sent")
+
+    @_admitted_muse_method("outcome")
+    async def send_pinned_turn(self, claim: Any, *, current_authority: Any | None = None) -> ExecutionOutcome:
+        """Only a durable pre-send pin permits dispatch. Missing history never proves non-delivery."""
+        validation = self._validate_claim(claim, authority=current_authority)
+        if validation is not None:
+            return validation
+        role = self._role_context(_claim_metadata(claim))
+        try:
+            context = await self._resolve_context(claim, authority=current_authority)
+            binding_key = self._binding_key(claim)
+            binding = await self._get_binding(binding_key)
+        except MuseError as exc:
+            return self._outcome("blocked", exc.code, turn_status="not_sent", send_attempted=False, safe_to_send=False, acceptance="not_attempted")
+        if (binding is None or not binding.current_turn_nonce
+                or binding.previous_turn_nonces
+                or binding.state != _TURN_PINNED
+                or _binding_blocks_recovery(binding, claim) or _binding_mismatch(binding, context, role)
+                or binding.thread_id.startswith(_PENDING_THREAD_PREFIX)):
+            return self._outcome("blocked", MuseErrorCode.THREAD_BINDING_UNSAFE, turn_status="not_sent", send_attempted=False, safe_to_send=False, acceptance="not_attempted", reconciliation_diagnostic="pinned_send_ineligible")
+        try:
+            history = await self.client.history(thread_id=binding.thread_id, state_root=context.state_root)
+        except MuseError as exc:
+            return self._outcome("uncertain", exc.code, turn_status="uncertain", send_attempted=True, safe_to_send=False, acceptance="acceptance_unconfirmed", history_reconciled=False, reconciliation_diagnostic="history_unavailable")
+        if any(_user_turn_matches(event, binding.current_turn_nonce) for event in history.events):
+            return await self._reconcile_binding(claim, binding_key=binding_key, binding=binding, context=context)
+        try:
+            body = _compose_turn_text(_input_text(_claim_metadata(claim)), nonce=binding.current_turn_nonce, role=role, first_turn=binding.turn_count == 0)
+            body = await self._protect_outbound(body, nonce=binding.current_turn_nonce, claim=claim)
+            self._preflight_send(body, thread_id=binding.thread_id, state_root=context.state_root, wait_seconds=0)
+        except MuseInputError as exc:
+            return self._outcome("blocked", exc.code, turn_status="not_sent", send_attempted=False, safe_to_send=True, acceptance="not_attempted")
+        except MuseError as exc:
+            return self._outcome("blocked", exc.code, turn_status="not_sent", send_attempted=False, safe_to_send=True, acceptance="not_attempted")
+        try:
+            binding = replace(binding, state=_TURN_ATTEMPTED, safe_to_send=False, unsafe_reason=None, unsafe_cause=None)
+            await self._persist_binding(binding_key, binding)
+        except Exception:
+            self._unsafe_keys.add(binding_key)
+            await self._mark_unsafe(binding_key, reason=MuseErrorCode.BINDING_PERSIST_FAILED)
+            return self._outcome("uncertain", MuseErrorCode.BINDING_PERSIST_FAILED, turn_status="uncertain", send_attempted=False, safe_to_send=False, acceptance="acceptance_unconfirmed", role_delivery=_role_receipt(binding))
+        try:
+            await self.client.send(body, thread_id=binding.thread_id, state_root=context.state_root, wait_seconds=0)
+        except MuseError as exc:
+            cause = _cause_from_exception(exc)
+            diagnostic = _cli_failure_diagnostic_from_exception(exc, send_ordinal=1)
+            self._unsafe_keys.add(binding_key)
+            await self._mark_unsafe(binding_key, reason=exc.code, cause=cause)
+            return self._outcome("blocked" if isinstance(exc, MuseAuthorizationError) else "uncertain", exc.code, turn_status="uncertain", send_attempted=True, safe_to_send=False, acceptance="acceptance_unconfirmed", cause=cause, cli_failure_diagnostic=diagnostic)
+        except Exception as exc:
+            cause = _cause_from_exception(exc)
+            self._unsafe_keys.add(binding_key)
+            await self._mark_unsafe(binding_key, reason=MuseErrorCode.SEND_ACCEPTANCE_UNCONFIRMED, cause=cause)
+            return self._outcome("uncertain", MuseErrorCode.SEND_ACCEPTANCE_UNCONFIRMED, turn_status="uncertain", send_attempted=True, safe_to_send=False, acceptance="acceptance_unconfirmed", cause=cause)
+        return self._outcome("uncertain", MuseErrorCode.SEND_RESPONSE_UNCORRELATED, turn_status="uncertain", send_attempted=True, safe_to_send=False, acceptance="acceptance_unconfirmed", role_delivery=_role_receipt(binding), history_reconciled=False, reconciliation_diagnostic="pinned_turn_sent")
+
+    @_admitted_muse_method("outcome")
     async def reconcile(
         self,
         claim: Any,
@@ -1329,6 +1724,9 @@ class MuseRemoteExecutionAdapter:
         run: Any | None = None,
         preserve_binding: bool = False,
         expected_turn_nonce: str | None = None,
+        completion_marker: str | None = None,
+        accept_without_marker: bool = False,
+        expected_unmarked_text: str | None = None,
     ) -> ExecutionOutcome:
         """Read-only recovery for an existing nonce; never resends.
 
@@ -1398,6 +1796,9 @@ class MuseRemoteExecutionAdapter:
                 binding=binding,
                 context=context,
                 preserve_binding=preserve_binding,
+                completion_marker=completion_marker,
+                accept_without_marker=accept_without_marker,
+                expected_unmarked_text=expected_unmarked_text,
             )
         except MuseError as exc:
             attempted: bool | None = False
@@ -1445,6 +1846,16 @@ class MuseRemoteExecutionAdapter:
                 reconciliation_diagnostic="history_unavailable",
             )
 
+    async def _recover_sleeping_vm(self, context: MuseCredentialResolution) -> bool:
+        """Wake only while recovering an unconfirmed turn, never to admit a send."""
+        ensure_awake = getattr(self.client, "ensure_vm_awake", None)
+        if not callable(ensure_awake):
+            return False
+        try:
+            return bool(await ensure_awake(context.state_root))
+        except MuseError:
+            return False
+
     async def _reconcile_binding(
         self,
         claim: Any,
@@ -1453,6 +1864,9 @@ class MuseRemoteExecutionAdapter:
         binding: MuseBinding,
         context: MuseCredentialResolution,
         preserve_binding: bool = False,
+        completion_marker: str | None = None,
+        accept_without_marker: bool = False,
+        expected_unmarked_text: str | None = None,
     ) -> ExecutionOutcome:
         """Reconcile one persisted nonce using history only."""
 
@@ -1494,10 +1908,49 @@ class MuseRemoteExecutionAdapter:
                 safe_to_send=not attempted,
                 acceptance="acceptance_unconfirmed",
                 role_delivery=_role_receipt(binding),
+                cause=_cause_from_exception(exc),
                 history_reconciled=False,
                 reconciliation_diagnostic="history_unavailable",
             )
-        correlation = _correlate_history(history, MuseHistorySnapshot(events=()), binding.current_turn_nonce or "")
+        nonce = binding.current_turn_nonce or ""
+        candidate_nonces = list(
+            dict.fromkeys([item for item in (nonce, *reversed(binding.previous_turn_nonces)) if item])
+        )
+        matched_nonces = [
+            candidate
+            for candidate in candidate_nonces
+            if any(_user_turn_matches(event, candidate) for event in history.events)
+        ]
+        if not matched_nonces:
+            outcome = self._outcome("uncertain", MuseErrorCode.SEND_RESPONSE_UNCORRELATED, turn_status="uncertain", send_attempted=attempted, safe_to_send=False, acceptance="acceptance_unconfirmed", role_delivery=_role_receipt(binding), history_reconciled=False, reconciliation_diagnostic="turn_not_in_history")
+            woke = history.vm_was_sleeping or (attempted and await self._recover_sleeping_vm(context))
+            outcome.metadata = {**outcome.metadata, "vm_was_sleeping": woke}
+            return outcome
+        attempted = True
+        correlations = [
+            _correlate_history(
+                history,
+                candidate,
+                completion_marker=completion_marker,
+                accept_without_marker=accept_without_marker,
+                related_turn_nonces=tuple(candidate_nonces),
+                expected_unmarked_text=expected_unmarked_text,
+            )
+            for candidate in matched_nonces
+        ]
+        correlation = next(
+            (item for item in correlations if item.status == "confirmed"),
+            next(
+                (item for item in correlations if item.status == "awaiting_marker"),
+                correlations[0],
+            ),
+        )
+        if (correlation.status == "confirmed" and expected_unmarked_text is not None
+                and extract_completion_marker(correlation.assistant_text or "", completion_marker)[1].strip()
+                != expected_unmarked_text.strip()):
+            # A new final response may have arrived during independent verification.
+            # Keep its nonce for the ordinary history-only recovery path.
+            correlation = replace(correlation, status="awaiting_marker")
         if correlation.status == "confirmed":
             updated = (
                 binding
@@ -1505,6 +1958,7 @@ class MuseRemoteExecutionAdapter:
                 else replace(
                     binding,
                     current_turn_nonce=None,
+                    previous_turn_nonces=(),
                     current_run_id=None,
                     turn_count=binding.turn_count + 1,
                     safe_to_send=True,
@@ -1544,14 +1998,26 @@ class MuseRemoteExecutionAdapter:
                 role_delivery=_role_receipt(updated),
                 assistant_text=correlation.assistant_text,
                 assistant_message_id=correlation.assistant_message_id,
+                progress_messages=correlation.progress_messages,
                 history_reconciled=True,
                 reconciliation_diagnostic="confirmed",
             )
+            if (preserve_binding and binding.current_run_id and binding.current_turn_nonce
+                    and binding.owner_id and binding.agent_id and binding.revision_id and binding.remote_target_key):
+                from .muse_reconcile_receipt import make_receipt
+                outcome.metadata = {**outcome.metadata, "muse_reconcile_receipt": make_receipt(asdict(binding))}
             work_id = _bounded_identifier(_claim_value(claim, "work_item_id", ""))
             if work_id and not preserve_binding:
                 self._settled[work_id] = outcome
             return outcome
-        return self._outcome(
+        diagnostic = (
+            "awaiting_completion_marker"
+            if correlation.status == "awaiting_marker"
+            else "history_nonterminal"
+            if correlation.status == "nonterminal"
+            else "history_unconfirmed"
+        )
+        outcome = self._outcome(
             "uncertain",
             MuseErrorCode.SEND_RESPONSE_UNCORRELATED,
             turn_status="uncertain" if attempted else "not_sent",
@@ -1559,13 +2025,15 @@ class MuseRemoteExecutionAdapter:
             safe_to_send=False,
             acceptance="acceptance_unconfirmed",
             role_delivery=_role_receipt(binding),
+            progress_messages=correlation.progress_messages,
+            interim_assistant_text=correlation.assistant_text if correlation.status == "awaiting_marker" else None,
+            interim_assistant_message_id=correlation.assistant_message_id if correlation.status == "awaiting_marker" else None,
             history_reconciled=False,
-            reconciliation_diagnostic=(
-                "history_nonterminal"
-                if correlation.status == "nonterminal"
-                else "history_unconfirmed"
-            ),
+            reconciliation_diagnostic=diagnostic,
         )
+        woke = history.vm_was_sleeping or await self._recover_sleeping_vm(context)
+        outcome.metadata = {**outcome.metadata, "vm_was_sleeping": woke}
+        return outcome
 
     async def _execute_one(
         self,
@@ -1577,6 +2045,7 @@ class MuseRemoteExecutionAdapter:
         turn_nonce_override: str | None = None,
         preserve_binding_on_completion: bool = False,
         send_ordinal: int = 1,
+        completion_marker: str | None = None,
     ) -> ExecutionOutcome:
         validation = self._validate_claim(claim, authority=authority)
         if validation is not None:
@@ -1589,7 +2058,8 @@ class MuseRemoteExecutionAdapter:
         prompt = prompt_override if prompt_override is not None else _input_text(metadata)
         if not prompt:
             return self._outcome("blocked", MuseErrorCode.INPUT_MISSING, turn_status="not_sent", send_attempted=False, safe_to_send=True, acceptance="not_attempted")
-        if len(prompt) > int(getattr(self.client, "max_text_chars", MAX_MUSE_TEXT_CHARS)):
+        if (len(prompt) > int(getattr(self.client, "max_text_chars", MAX_MUSE_TEXT_CHARS))
+                or muse_text_wire_bytes(prompt) > int(getattr(self.client, "max_text_bytes", MAX_MUSE_SEND_TEXT_BYTES))):
             return self._outcome(
                 "blocked",
                 MuseErrorCode.INPUT_TOO_LONG,
@@ -1616,11 +2086,45 @@ class MuseRemoteExecutionAdapter:
             binding = await self._get_binding(binding_key)
         except MuseError as exc:
             return self._outcome("blocked", exc.code, turn_status="not_sent", send_attempted=False, safe_to_send=False, acceptance="not_attempted")
+        if turn_nonce_override is None and not (binding and _binding_needs_recovery(binding)):
+            # Memoized text belongs only to the authorized, durably acknowledged turn.
+            # A fresh process has no text, but must still fence a replay of that run.
+            previous = self._settled.get(_bounded_identifier(_claim_value(claim, "work_item_id", "")))
+            acknowledged = bool(binding and binding.last_acknowledged_run_id
+                                and binding.last_acknowledged_run_id == _claim_run_id(claim))
+            if previous is not None or acknowledged:
+                if previous is not None and acknowledged and not _binding_mismatch(binding, context, role):
+                    return previous
+                return self._outcome("blocked", MuseErrorCode.THREAD_BINDING_UNSAFE, turn_status="blocked",
+                                     send_attempted=True, safe_to_send=False, acceptance="acceptance_unconfirmed")
         if binding is not None and _binding_needs_recovery(binding):
             # A persisted nonce or create intent is authoritative across
             # adapter instances.  Recovery is history-only and must happen
             # before the in-process unsafe-key shortcut.
-            if binding.state == _THREAD_CREATE_PENDING or binding.thread_id.startswith(_PENDING_THREAD_PREFIX):
+            if (
+                binding.state == _THREAD_CREATE_PENDING
+                and binding.thread_id.startswith(_PENDING_THREAD_PREFIX)
+                and binding.current_turn_nonce is None
+                and binding.turn_count == 0
+                and binding.owner_id == context.owner_id
+                and binding.vm_id != context.vm_id
+            ):
+                # An abandoned create intent from a retired VM never created a thread on the
+                # current VM and never attempted a send; clear it so the current VM can start fresh.
+                try:
+                    await self._dispose_binding(binding_key)
+                except MuseError:
+                    return self._outcome(
+                        "uncertain",
+                        MuseErrorCode.THREAD_CREATE_UNCERTAIN,
+                        turn_status="uncertain",
+                        send_attempted=False,
+                        safe_to_send=False,
+                        acceptance="acceptance_unconfirmed",
+                    )
+                self._unsafe_keys.discard(binding_key)
+                binding = None
+            elif binding.state == _THREAD_CREATE_PENDING or binding.thread_id.startswith(_PENDING_THREAD_PREFIX):
                 return self._outcome(
                     "blocked" if binding.state == "unsafe" else "uncertain",
                     MuseErrorCode.THREAD_BINDING_UNSAFE if binding.state == "unsafe" else MuseErrorCode.THREAD_CREATE_UNCERTAIN,
@@ -1629,45 +2133,47 @@ class MuseRemoteExecutionAdapter:
                     safe_to_send=False,
                     acceptance="acceptance_unconfirmed",
                 )
-            if _binding_blocks_recovery(binding, claim):
-                return self._outcome(
-                    "blocked",
-                    MuseErrorCode.THREAD_BINDING_UNSAFE,
-                    turn_status="blocked",
-                    send_attempted=_attempted_for_recovery(binding),
-                    safe_to_send=False,
-                    acceptance="acceptance_unconfirmed",
-                    role_delivery=_role_receipt(binding),
+            else:
+                if _binding_blocks_recovery(binding, claim):
+                    return self._outcome(
+                        "blocked",
+                        MuseErrorCode.THREAD_BINDING_UNSAFE,
+                        turn_status="blocked",
+                        send_attempted=_attempted_for_recovery(binding),
+                        safe_to_send=False,
+                        acceptance="acceptance_unconfirmed",
+                        role_delivery=_role_receipt(binding),
+                    )
+                if (
+                    turn_nonce_override is not None
+                    and binding.current_turn_nonce != _bounded_identifier(turn_nonce_override)
+                ):
+                    return self._outcome(
+                        "uncertain",
+                        MuseErrorCode.SEND_RESPONSE_UNCORRELATED,
+                        turn_status="uncertain",
+                        send_attempted=_attempted_for_recovery(binding),
+                        safe_to_send=False,
+                        acceptance="acceptance_unconfirmed",
+                        role_delivery=_role_receipt(binding),
+                        history_reconciled=False,
+                        reconciliation_diagnostic="tool_loop_nonce_mismatch",
+                    )
+                # Resolve the server-owned identity again immediately before the
+                # recovery history read.  A credential, VM, node, or auth change
+                # between admission and recovery must never open the old thread.
+                current_context = await self._resolve_context(claim, authority=authority)
+                mismatch = _binding_mismatch(binding, current_context, role)
+                if mismatch:
+                    return self._outcome("blocked", mismatch, turn_status="uncertain", send_attempted=_attempted_for_recovery(binding), safe_to_send=False, acceptance="acceptance_unconfirmed", role_delivery=_role_receipt(binding))
+                return await self._reconcile_binding(
+                    claim,
+                    binding_key=binding_key,
+                    binding=binding,
+                    context=current_context,
+                    preserve_binding=preserve_binding_on_completion,
+                    completion_marker=completion_marker,
                 )
-            if (
-                turn_nonce_override is not None
-                and binding.current_turn_nonce != _bounded_identifier(turn_nonce_override)
-            ):
-                return self._outcome(
-                    "uncertain",
-                    MuseErrorCode.SEND_RESPONSE_UNCORRELATED,
-                    turn_status="uncertain",
-                    send_attempted=_attempted_for_recovery(binding),
-                    safe_to_send=False,
-                    acceptance="acceptance_unconfirmed",
-                    role_delivery=_role_receipt(binding),
-                    history_reconciled=False,
-                    reconciliation_diagnostic="tool_loop_nonce_mismatch",
-                )
-            # Resolve the server-owned identity again immediately before the
-            # recovery history read.  A credential, VM, node, or auth change
-            # between admission and recovery must never open the old thread.
-            current_context = await self._resolve_context(claim, authority=authority)
-            mismatch = _binding_mismatch(binding, current_context, role)
-            if mismatch:
-                return self._outcome("blocked", mismatch, turn_status="uncertain", send_attempted=_attempted_for_recovery(binding), safe_to_send=False, acceptance="acceptance_unconfirmed", role_delivery=_role_receipt(binding))
-            return await self._reconcile_binding(
-                claim,
-                binding_key=binding_key,
-                binding=binding,
-                context=current_context,
-                preserve_binding=preserve_binding_on_completion,
-            )
         if binding_key in self._unsafe_keys:
             return self._outcome("blocked", MuseErrorCode.THREAD_BINDING_UNSAFE, turn_status="blocked", send_attempted=False, safe_to_send=False, acceptance="not_attempted")
         if self.privacy_gateway is None:
@@ -1675,6 +2181,7 @@ class MuseRemoteExecutionAdapter:
             # integration must inject the server-owned privacy gateway; an
             # omitted gate fails closed before thread creation or send.
             return self._outcome("blocked", MuseErrorCode.OUTBOUND_GATE_REQUIRED, turn_status="not_sent", send_attempted=False, safe_to_send=True, acceptance="not_attempted")
+        created_intent = False
         try:
             if binding is None:
                 # Persist an opaque create intent before the provider can make
@@ -1701,6 +2208,7 @@ class MuseRemoteExecutionAdapter:
                 except MuseError:
                     self._unsafe_keys.add(binding_key)
                     return self._outcome("uncertain", MuseErrorCode.BINDING_PERSIST_FAILED, turn_status="uncertain", send_attempted=False, safe_to_send=False, acceptance="acceptance_unconfirmed")
+                created_intent = True
                 binding = create_intent
                 start = await self.client.session_start(state_root=context.state_root)
                 if start.vm_id and start.vm_id != context.vm_id:
@@ -1740,6 +2248,26 @@ class MuseRemoteExecutionAdapter:
                 self._unsafe_keys.add(binding_key)
                 await self._mark_unsafe(binding_key, reason=exc.code, cause=cause)
                 return self._outcome("uncertain", exc.code, turn_status="uncertain", send_attempted=False, safe_to_send=False, acceptance="acceptance_unconfirmed", cause=cause)
+            if created_intent and (
+                isinstance(exc, (MuseAuthorizationError, MuseContractError, MuseCredentialError, MuseInputError))
+                or exc.code in {MuseErrorCode.REMOTE_VM_UNAVAILABLE, MuseErrorCode.RATE_LIMITED}
+                or cause.get("stage") in CONNECT_STAGES
+            ):
+                # The provider rejected or never reached thread creation; clear the local
+                # create intent so a later retry after re-authentication, VM wake, or
+                # connect-stage failure can proceed safely.
+                try:
+                    await self._dispose_binding(binding_key)
+                except MuseError:
+                    self._unsafe_keys.add(binding_key)
+                    await self._mark_unsafe(binding_key, reason=exc.code, cause=cause)
+                    return self._outcome("uncertain", MuseErrorCode.THREAD_CREATE_UNCERTAIN, turn_status="uncertain", send_attempted=False, safe_to_send=False, acceptance="acceptance_unconfirmed", cause=cause)
+                classification = (
+                    "blocked"
+                    if isinstance(exc, (MuseAuthorizationError, MuseContractError, MuseCredentialError, MuseInputError))
+                    else "transient"
+                )
+                return self._outcome(classification, exc.code, turn_status="not_sent", send_attempted=False, safe_to_send=True, acceptance="not_attempted", cause=cause)
             if isinstance(exc, MuseTimeoutError) or exc.code in {
                 "remote_gateway_error",
                 "cli_process_failed",
@@ -1757,34 +2285,6 @@ class MuseRemoteExecutionAdapter:
             self._unsafe_keys.add(binding_key)
             await self._mark_unsafe(binding_key, reason=MuseErrorCode.THREAD_CREATE_UNCERTAIN, cause=cause)
             return self._outcome("uncertain", MuseErrorCode.THREAD_CREATE_UNCERTAIN, turn_status="uncertain", send_attempted=False, safe_to_send=False, acceptance="acceptance_unconfirmed", cause=cause)
-
-        try:
-            for attempt in range(len(_BASELINE_HISTORY_RETRY_BACKOFF_SECONDS) + 1):
-                try:
-                    baseline = await self.client.history(
-                        thread_id=binding.thread_id,
-                        state_root=context.state_root,
-                    )
-                    break
-                except MuseError as exc:
-                    if (
-                        attempt >= len(_BASELINE_HISTORY_RETRY_BACKOFF_SECONDS)
-                        or not _is_retryable_baseline_history_transport(exc)
-                    ):
-                        raise
-                    await asyncio.sleep(_BASELINE_HISTORY_RETRY_BACKOFF_SECONDS[attempt])
-        except MuseError as exc:
-            return self._outcome(
-                "transient", MuseErrorCode.BASELINE_HISTORY_UNAVAILABLE,
-                turn_status="not_sent", send_attempted=False, safe_to_send=True,
-                acceptance="not_attempted", cause=_cause_from_exception(exc),
-            )
-        except Exception as exc:
-            return self._outcome(
-                "transient", MuseErrorCode.BASELINE_HISTORY_UNAVAILABLE,
-                turn_status="not_sent", send_attempted=False, safe_to_send=True,
-                acceptance="not_attempted", cause=_cause_from_exception(exc),
-            )
 
         # Re-resolve the server-owned credential/target immediately before the
         # irreversible provider invocation.  A check made only at admission
@@ -1812,7 +2312,7 @@ class MuseRemoteExecutionAdapter:
             )
         try:
             body = _compose_turn_text(prompt, nonce=nonce, role=role, first_turn=binding.turn_count == 0)
-            body = await self._protect_outbound(body, nonce=nonce)
+            body = await self._protect_outbound(body, nonce=nonce, claim=claim)
             # The Win32 serialized command line check must happen before the
             # nonce becomes durable.  A local length rejection is therefore
             # still a clean, retryable not-sent result.
@@ -1827,6 +2327,7 @@ class MuseRemoteExecutionAdapter:
             binding = replace(
                 binding,
                 current_turn_nonce=nonce,
+                previous_turn_nonces=(),
                 current_run_id=_claim_run_id(claim),
                 state=_TURN_PINNED,
                 safe_to_send=False,
@@ -1887,8 +2388,12 @@ class MuseRemoteExecutionAdapter:
 
         deadline = time.monotonic() + self.reconcile_timeout_seconds
         history_cause: dict[str, Any] | None = None
+        last_awaiting: _Correlation | None = None
+        last_vm_was_sleeping = False
         while True:
             if runtime.cancel_event.is_set():
+                if runtime.suspended:
+                    return self._outcome("cancelled", "send_suspended", turn_status="local_stopped", send_attempted=True, safe_to_send=False, acceptance="acceptance_unconfirmed", role_delivery=_role_receipt(binding))
                 self._unsafe_keys.add(binding_key)
                 await self._mark_unsafe(binding_key, reason=MuseErrorCode.SEND_CANCELLED_LOCAL)
                 return self._outcome("cancelled", MuseErrorCode.SEND_CANCELLED_LOCAL, turn_status="local_stopped", send_attempted=True, safe_to_send=False, acceptance="acceptance_unconfirmed", role_delivery=_role_receipt(binding))
@@ -1901,13 +2406,19 @@ class MuseRemoteExecutionAdapter:
                 history_cause = _cause_from_exception(exc)
                 current = None
             if current is not None:
-                correlation = _correlate_history(current, baseline, nonce)
+                last_vm_was_sleeping = current.vm_was_sleeping
+                correlation = _correlate_history(
+                    current,
+                    nonce,
+                    completion_marker=completion_marker,
+                )
                 if correlation.status == "confirmed":
                     confirmed = binding
                     if not preserve_binding_on_completion:
                         confirmed = replace(
                             binding,
                             current_turn_nonce=None,
+                            previous_turn_nonces=(),
                             current_run_id=None,
                             turn_count=binding.turn_count + 1,
                             safe_to_send=True,
@@ -1931,7 +2442,10 @@ class MuseRemoteExecutionAdapter:
                         role_delivery=_role_receipt(confirmed),
                         assistant_text=correlation.assistant_text,
                         assistant_message_id=correlation.assistant_message_id,
+                        progress_messages=correlation.progress_messages,
                     )
+                if correlation.status == "awaiting_marker":
+                    last_awaiting = correlation
             if time.monotonic() >= deadline:
                 break
             try:
@@ -1940,6 +2454,24 @@ class MuseRemoteExecutionAdapter:
                 pass
         self._unsafe_keys.add(binding_key)
         await self._mark_unsafe(binding_key, reason=MuseErrorCode.SEND_ACCEPTANCE_UNCONFIRMED)
+        if last_awaiting is not None:
+            outcome = self._outcome(
+                "uncertain",
+                MuseErrorCode.SEND_RESPONSE_UNCORRELATED,
+                turn_status="uncertain",
+                send_attempted=True,
+                safe_to_send=False,
+                acceptance="acceptance_unconfirmed",
+                role_delivery=_role_receipt(binding),
+                progress_messages=last_awaiting.progress_messages,
+                interim_assistant_text=last_awaiting.assistant_text,
+                interim_assistant_message_id=last_awaiting.assistant_message_id,
+                cause=history_cause,
+                history_reconciled=False,
+                reconciliation_diagnostic="awaiting_completion_marker",
+            )
+            outcome.metadata = {**outcome.metadata, "vm_was_sleeping": last_vm_was_sleeping}
+            return outcome
         return self._outcome(
             "uncertain", MuseErrorCode.SEND_RESPONSE_UNCORRELATED,
             turn_status="uncertain", send_attempted=True, safe_to_send=False,
@@ -1961,12 +2493,36 @@ class MuseRemoteExecutionAdapter:
             raise MuseInputError() from None
         executable = str(getattr(self.client, "executable", MUSE_CLI_EXECUTABLE) or MUSE_CLI_EXECUTABLE)
         max_argv_chars = int(getattr(self.client, "max_argv_chars", MAX_WINDOWS_ARG_CHARS))
+        if muse_text_wire_bytes(str(body)) > int(getattr(self.client, "max_text_bytes", MAX_MUSE_SEND_TEXT_BYTES)):
+            raise MuseInputError(MuseErrorCode.INPUT_TOO_LONG)
         argv = [executable, "send", str(body), "--thread", _bounded_identifier(thread_id), "--wait", str(wait)]
         _validate_allowed_argv(argv)
         _validate_argv_length(argv, max_argv_chars)
 
-    async def _protect_outbound(self, body: str, *, nonce: str) -> str:
-        """Run one injected privacy decision for the exact Muse payload."""
+    async def _protect_outbound(self, body: str, *, nonce: str, claim: Any = None) -> str:
+        """Protect the prompt, then deliver only a verified ephemeral Job credential."""
+        metadata = _claim_metadata(claim)
+        token = metadata.get("job_gateway_token")
+        placeholder = "[AoiTalk temporary Job authorization " + uuid.uuid4().hex + "]"
+        authorization = None
+        if token is not None:
+            from src.jobs.executors.remote_worker_gateway import active_job_token
+
+            def active():
+                return active_job_token(
+                    token, attempt_id=_claim_run_id(claim) or "", executor="muse",
+                    owner_user_id=str(metadata.get("owner_id") or ""),
+                )
+
+            if not isinstance(token, str) or not active():
+                raise MuseError(MuseErrorCode.OUTBOUND_GATE_DENIED)
+            authorization = "Authorization: Bearer " + token
+            if body.count(authorization) != 1 or body.count(token) != 1:
+                raise MuseError(MuseErrorCode.OUTBOUND_GATE_DENIED)
+            # As for the other remote workers, the controller-generated,
+            # short-lived capability is separate from ordinary prompt data.
+            # Every other character is still subject to the privacy policy.
+            body = body.replace(authorization, placeholder)
 
         gateway = self.privacy_gateway
         callback = gateway if callable(gateway) else getattr(gateway, "protect", None) if gateway is not None else None
@@ -1997,6 +2553,10 @@ class MuseRemoteExecutionAdapter:
                 outbound = value.get("final_payload", value.get("payload"))
         if not isinstance(outbound, str) or not outbound or nonce not in outbound:
             raise MuseError(MuseErrorCode.OUTBOUND_GATE_DENIED)
+        if authorization is not None:
+            if outbound.count(placeholder) != 1 or not active():
+                raise MuseError(MuseErrorCode.OUTBOUND_GATE_DENIED)
+            outbound = outbound.replace(placeholder, authorization)
         return outbound
 
     def _validate_claim(self, claim: Any, *, authority: Any | None = None) -> ExecutionOutcome | None:
@@ -2256,7 +2816,8 @@ class MuseRemoteExecutionAdapter:
             await _store_call(self.binding_store, ("persist_binding", "save", "put"), key, binding.normalized())
         except MuseError:
             raise
-        except Exception:
+        except Exception as exc:
+            logger.warning("Muse binding persist failed: exception_type=%s", type(exc).__name__)
             raise MuseError(MuseErrorCode.BINDING_PERSIST_FAILED) from None
 
     async def _mark_unsafe(self, key: str, *, reason: str, cause: Mapping[str, Any] | None = None) -> None:
@@ -2268,6 +2829,16 @@ class MuseRemoteExecutionAdapter:
             await _store_call(self.binding_store, ("mark_unsafe", "mark_unusable"), key, reason=reason, cause=cause)
         except Exception:
             logger.debug("Muse binding safety mark failed")
+
+    async def _dispose_binding(self, key: str) -> None:
+        if self.binding_store is None:
+            raise MuseError(MuseErrorCode.BINDING_STORE_UNAVAILABLE)
+        try:
+            await _store_call(self.binding_store, ("dispose",), key)
+        except MuseError:
+            raise
+        except Exception:
+            raise MuseError(MuseErrorCode.BINDING_PERSIST_FAILED) from None
 
     @staticmethod
     def _outcome(
@@ -2281,6 +2852,9 @@ class MuseRemoteExecutionAdapter:
         role_delivery: Mapping[str, Any] | None = None,
         assistant_text: str | None = None,
         assistant_message_id: str | None = None,
+        progress_messages: Sequence[tuple[str | None, str]] = (),
+        interim_assistant_text: str | None = None,
+        interim_assistant_message_id: str | None = None,
         cause: Mapping[str, Any] | None = None,
         cli_failure_diagnostic: Mapping[str, Any] | None = None,
         history_reconciled: bool | None = None,
@@ -2323,6 +2897,19 @@ class MuseRemoteExecutionAdapter:
                 safe_result["assistant_text_original_length"] = original_length
             if isinstance(assistant_message_id, str) and assistant_message_id:
                 safe_result["assistant_message_id"] = assistant_message_id[:256]
+        elif isinstance(interim_assistant_text, str) and interim_assistant_text:
+            safe_result["interim_assistant_text"] = interim_assistant_text[:MAX_MUSE_OUTPUT_CHARS]
+            if isinstance(interim_assistant_message_id, str) and interim_assistant_message_id:
+                safe_result["interim_assistant_message_id"] = interim_assistant_message_id[:256]
+        if progress_messages:
+            safe_result["progress_messages"] = [
+                {
+                    "message_id": (mid[:256] if isinstance(mid, str) and mid else None),
+                    "text": str(txt)[:MAX_MUSE_OUTPUT_CHARS],
+                }
+                for mid, txt in list(progress_messages)[-32:]
+                if isinstance(txt, str) and txt.strip()
+            ]
         metadata = {
             "provider": MUSE_PROVIDER,
             "adapter_key": MUSE_ADAPTER_KEY,
@@ -2354,9 +2941,10 @@ class MuseRemoteExecutionAdapter:
             )
         return ExecutionOutcome(
             classification=classification,
-            success=classification == "succeeded",
             result_summary=("Muse remote turn completed" if classification == "succeeded" else "Muse remote turn requires reconciliation" if classification == "uncertain" else "Muse remote turn was not sent"),
             error_code=_safe_code(error_code) if error_code else None,
+            error_message=("Muse の VM が起動しませんでした。しばらくしてからやり直してください。"
+                           if error_code == MuseErrorCode.REMOTE_VM_UNAVAILABLE else None),
             result=safe_result,
             evidence=({"kind": "muse_delivery", "status": _safe_code(turn_status)},),
             metadata=metadata,
@@ -2372,6 +2960,63 @@ class _Correlation:
     status: str
     assistant_text: str | None = None
     assistant_message_id: str | None = None
+    progress_messages: tuple[tuple[str | None, str], ...] = ()
+
+
+_ANY_COMPLETION_MARKER_RE = re.compile(r"\[\[AOITALK_DONE:[0-9a-f]{32}\]\]")
+
+
+def strip_any_completion_marker(text: str) -> str:
+    """Strip a trailing AoiTalk completion marker when recovering without a saved marker."""
+    value = str(text or "")
+    match = None
+    for candidate in _ANY_COMPLETION_MARKER_RE.finditer(value):
+        match = candidate
+    if match is None:
+        return value
+    matched, cleaned = extract_completion_marker(value, match.group(0))
+    return cleaned if matched else value
+
+
+def extract_completion_marker(text: str, marker: str | None) -> tuple[bool, str]:
+    """Return ``(matched, cleaned_text)`` when ``marker`` terminates ``text``.
+
+    Only a completion marker on the last non-empty line counts as completion,
+    so quoting the marker inside an in-progress acknowledgement cannot close
+    the attempt early.
+    """
+    value = str(text or "")
+    if not marker or marker not in value:
+        return False, value
+    lines = value.splitlines()
+    last_idx = None
+    for index in range(len(lines) - 1, -1, -1):
+        if lines[index].strip():
+            last_idx = index
+            break
+    if last_idx is None:
+        return False, value
+    last_line = lines[last_idx].strip()
+    stripped_last = last_line.strip("`\"' ")
+    if stripped_last == marker:
+        return True, "\n".join(lines[:last_idx]).strip()
+    if stripped_last.endswith(marker):
+        pos = last_line.rfind(marker)
+        before = last_line[:pos].rstrip(" `\"'")
+        prefix_lines = lines[:last_idx] + ([before] if before else [])
+        return True, "\n".join(prefix_lines).strip()
+    return False, value
+
+
+def _vm_probe_signal(output: str, returncode: int | None) -> str:
+    folded = output.casefold()
+    if folded.strip() == "auth" or "auth error" in folded or re.search(r"\b401\b", folded) or returncode == 2:
+        return "auth"
+    if (folded.strip() == "sleeping"
+            or re.search(r"refused websocket upgrade[^\n]*\b(?:502|503|504)\b", folded)
+            or "vm unavailable" in folded or "vm_resolution_issue" in folded):
+        return "sleeping"
+    return ""
 
 
 async def _default_process_runner(
@@ -2416,6 +3061,9 @@ async def _default_process_runner(
             tuple(argv), process.returncode, "", "", True, int((time.monotonic() - started) * 1000),
             classify_cli_stderr("", timed_out=True),
         )
+    if len(argv) == 2 and argv[1] in {"status", "wake"}:
+        output = stdout.decode("utf-8", errors="replace") + "\n" + stderr.decode("utf-8", errors="replace")
+        return MuseProcessResult(tuple(argv), process.returncode, _vm_probe_signal(output, process.returncode))
     return MuseProcessResult(
         tuple(argv),
         process.returncode,
@@ -2496,11 +3144,11 @@ def _validate_allowed_argv(argv: Sequence[str]) -> None:
         return
     if len(argv) == 3 and argv[2] == "--help" and command in {"session-start", "history", "send"}:
         return
-    if command == "session-start" and len(argv) == 2:
+    if command in {"session-start", "status", "wake"} and len(argv) == 2:
         return
     if command == "send" and len(argv) == 7 and argv[3] == "--thread" and argv[5] == "--wait":
         return
-    if command == "history" and len(argv) == 5 and argv[2] == "--thread" and argv[4] == "--raw":
+    if command == "history" and len(argv) >= 4 and argv[2] == "--thread" and tuple(argv[4:]) == _HISTORY_OPTIONS:
         return
     raise MuseInputError("unsupported_cli_route")
 
@@ -2554,8 +3202,12 @@ def _annotate(
 def _error_from_process(result: MuseProcessResult) -> MuseError:
     if result.timed_out or result.returncode == 4:
         error: MuseError = MuseTimeoutError()
+    elif any((result.diagnostics or {}).get(key) == 429 for key in ("gateway_status", "http_status")):
+        error = MuseGatewayError(MuseErrorCode.RATE_LIMITED)
     elif result.returncode == 2:
         error = MuseAuthorizationError()
+    elif (result.diagnostics or {}).get("stderr_class") == "vm_unavailable":
+        error = MuseGatewayError(MuseErrorCode.REMOTE_VM_UNAVAILABLE)
     elif result.returncode == 3:
         error = MuseGatewayError()
     elif result.returncode in (None, 127):
@@ -2574,22 +3226,6 @@ def _cause_from_exception(exc: BaseException) -> dict[str, Any]:
             timed_out=exc.timed_out, diagnostics=exc.diagnostics, cause_type=exc.cause_type,
         )
     return build_cause(cause_code="unhandled_exception", cause_type=type(exc).__name__)
-
-
-def _is_retryable_baseline_history_transport(exc: MuseError) -> bool:
-    """Retry only known transient curl transport failures from read-only history."""
-
-    if isinstance(exc, MuseAuthorizationError) or exc.code not in _RETRYABLE_HISTORY_ERROR_CODES:
-        return False
-    diagnostics = exc.diagnostics
-    if not isinstance(diagnostics, Mapping):
-        return False
-    if diagnostics.get("stderr_class") != "python_exception":
-        return False
-    if diagnostics.get("http_status") is not None or diagnostics.get("gateway_status") is not None:
-        return False
-    curl_code = diagnostics.get("curl_code")
-    return type(curl_code) is int and curl_code in _RETRYABLE_HISTORY_CURL_CODES
 
 
 def _cli_failure_diagnostic_from_exception(
@@ -2651,50 +3287,35 @@ def _extract_history_events(payload: Any) -> list[Mapping[str, Any]]:
     return [dict(item) for item in value[:MAX_HISTORY_EVENTS]]
 
 
-def _event_signature(event: Mapping[str, Any]) -> str:
-    try:
-        raw = json.dumps(event, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
-    except Exception:
-        raw = repr(sorted((str(key), str(value)) for key, value in event.items()))
-    return hashlib.sha256(raw.encode("utf-8", errors="replace")).hexdigest()
-
-
-def _event_sequence(event: Mapping[str, Any]) -> int | None:
-    for key in ("seq", "sequence", "event_seq", "index"):
-        value = event.get(key)
-        try:
-            if value is not None:
-                return int(value)
-        except (TypeError, ValueError):
-            continue
-    return None
-
-
-def _events_after_baseline(current: MuseHistorySnapshot, baseline: MuseHistorySnapshot) -> tuple[Mapping[str, Any], ...]:
-    if baseline.max_sequence is not None and any(_event_sequence(item) is not None for item in current.events):
-        # Once the provider supplies a durable sequence, unsequenced entries
-        # cannot be safely placed after the baseline.  Dropping them avoids
-        # treating an old/proactive event as this turn's response.
-        return tuple(item for item in current.events if _event_sequence(item) is not None and int(_event_sequence(item) or -1) > baseline.max_sequence)
-    remaining = Counter(baseline.signatures)
-    selected: list[Mapping[str, Any]] = []
-    for event in current.events:
-        signature = _event_signature(event)
-        if remaining.get(signature, 0):
-            remaining[signature] -= 1
-        else:
-            selected.append(event)
-    return tuple(selected)
-
-
-def _correlate_history(current: MuseHistorySnapshot, baseline: MuseHistorySnapshot, nonce: str) -> _Correlation:
-    events = _events_after_baseline(current, baseline)
-    user_indexes = [index for index, event in enumerate(events) if _event_is_user(event) and _event_contains(event, nonce)]
+def _correlate_history(
+    current: MuseHistorySnapshot,
+    nonce: str,
+    *,
+    completion_marker: str | None = None,
+    accept_without_marker: bool = False,
+    related_turn_nonces: tuple[str, ...] = (),
+    expected_unmarked_text: str | None = None,
+) -> _Correlation:
+    # A fresh persisted nonce anchors the turn even when earlier turns remain
+    # in the thread. A second user event or ambiguous reply still fails closed.
+    events = current.events
+    user_indexes = [index for index, event in enumerate(events) if _user_turn_matches(event, nonce)]
     if len(user_indexes) != 1:
         return _Correlation("uncertain")
     user_index = user_indexes[0]
     user = events[user_index]
     user_id = _event_id(user)
+    if completion_marker:
+        return _correlate_history_with_marker(
+            events,
+            user_index=user_index,
+            user_id=user_id,
+            nonce=nonce,
+            completion_marker=completion_marker,
+            accept_without_marker=accept_without_marker,
+            related_turn_nonces=related_turn_nonces,
+            expected_unmarked_text=expected_unmarked_text,
+        )
     competing = False
     ambiguous_assistant = False
     nonterminal_assistant = False
@@ -2718,7 +3339,7 @@ def _correlate_history(current: MuseHistorySnapshot, baseline: MuseHistorySnapsh
             event,
             user_id=user_id,
             nonce=nonce,
-        ):
+        ) and not _assistant_replies_own_execution(event):
             ambiguous_assistant = True
             continue
         text = _event_text(event)
@@ -2754,6 +3375,90 @@ def _correlate_history(current: MuseHistorySnapshot, baseline: MuseHistorySnapsh
     )
 
 
+def _correlate_history_with_marker(
+    events: tuple[Mapping[str, Any], ...],
+    *,
+    user_index: int,
+    user_id: str | None,
+    nonce: str,
+    completion_marker: str,
+    accept_without_marker: bool = False,
+    related_turn_nonces: tuple[str, ...] = (),
+    expected_unmarked_text: str | None = None,
+) -> _Correlation:
+    competing = False
+    nonterminal_assistant = False
+    seen_assistant_ids: set[str] = set()
+    marked_candidates: list[tuple[int, str, str | None]] = []
+    progress_candidates: list[tuple[int, str, str | None]] = []
+    for index in range(user_index + 1, len(events)):
+        event = events[index]
+        if _event_is_user(event):
+            competing = not any(_user_turn_matches(event, known) for known in related_turn_nonces if known != nonce)
+            break
+        if not _event_is_assistant(event):
+            continue
+        text = _event_text(event)
+        has_marker = bool(text and extract_completion_marker(text, completion_marker)[0])
+        if _event_is_proactive(event):
+            continue
+        reply_to = _event_reply_to(event)
+        if (
+            reply_to
+            and not _assistant_targets_user(event, user_id=user_id, nonce=nonce)
+            and not _assistant_replies_own_execution(event)
+            and reply_to not in seen_assistant_ids
+        ):
+            continue
+        if not text:
+            continue
+        if not _assistant_is_terminal(event):
+            status = _assistant_status(event)
+            if status in {None, "nonterminal"}:
+                nonterminal_assistant = True
+            continue
+        message_id = _event_id(event)
+        if message_id:
+            seen_assistant_ids.add(message_id)
+        if has_marker:
+            marked_candidates.append((index, text, message_id))
+        else:
+            progress_candidates.append((index, text, message_id))
+    if competing:
+        return _Correlation("uncertain")
+    if marked_candidates:
+        final_index, assistant_text, assistant_message_id = marked_candidates[-1]
+        progress = tuple((mid, txt) for idx, txt, mid in progress_candidates if idx < final_index)
+        return _Correlation(
+            "confirmed",
+            assistant_text=assistant_text,
+            assistant_message_id=assistant_message_id,
+            progress_messages=progress,
+        )
+    if (accept_without_marker and progress_candidates and not nonterminal_assistant
+            and (expected_unmarked_text is None or progress_candidates[-1][1].strip() == expected_unmarked_text.strip())):
+        final_index, assistant_text, assistant_message_id = progress_candidates[-1]
+        progress = tuple((mid, txt) for idx, txt, mid in progress_candidates if idx < final_index)
+        return _Correlation(
+            "confirmed",
+            assistant_text=assistant_text,
+            assistant_message_id=assistant_message_id,
+            progress_messages=progress,
+        )
+    if progress_candidates:
+        _last_index, last_text, last_id = progress_candidates[-1]
+        progress = tuple((mid, txt) for _idx, txt, mid in progress_candidates)
+        return _Correlation(
+            "awaiting_marker",
+            assistant_text=last_text,
+            assistant_message_id=last_id,
+            progress_messages=progress,
+        )
+    if nonterminal_assistant:
+        return _Correlation("nonterminal")
+    return _Correlation("uncertain")
+
+
 def _assistant_targets_user(event: Mapping[str, Any], *, user_id: str | None, nonce: str) -> bool:
     """Return true only for an assistant with an explicit turn relation."""
 
@@ -2763,6 +3468,18 @@ def _assistant_targets_user(event: Mapping[str, Any], *, user_id: str | None, no
     # Some Muse payloads carry the nonce in a turn object instead of exposing
     # a reply_to field.  That remains defensible because the nonce is unique.
     return bool(nonce and _event_contains(event, nonce))
+
+
+def _assistant_replies_own_execution(event: Mapping[str, Any]) -> bool:
+    reply_to = _event_reply_to(event)
+    if not reply_to:
+        return False
+    metadata = _event_payload(event).get("metadata")
+    if isinstance(metadata, Mapping):
+        execution_id = metadata.get("root_message_execution_id")
+        if isinstance(execution_id, str) and execution_id == reply_to:
+            return True
+    return _event_id(event) == f"assistant-msg-{reply_to}"
 
 
 def _event_is_user(event: Mapping[str, Any]) -> bool:
@@ -2903,6 +3620,26 @@ def _event_target_references(event: Mapping[str, Any]) -> set[str]:
     return values
 
 
+def _user_turn_matches(event: Mapping[str, Any], nonce: str) -> bool:
+    """Match the envelope, not a quoted nonce in a report-recovery request."""
+    if not nonce or not _event_is_user(event):
+        return False
+    text = _event_text(event).lstrip()
+    if text.startswith("[AoiTalk managed role context]"):
+        _, separator, text = text.partition("[/AoiTalk managed role context]")
+        if not separator:
+            return False
+        text = text.lstrip()
+    match = re.match(r"\[aoitalk-turn:([^\]\r\n]+)\]", text)
+    if match:
+        return match.group(1) == nonce
+    # Historical provider records without the envelope retain their old
+    # correlation behavior; a quoted envelope is never a new turn.
+    if "[aoitalk-turn:" in text:
+        return False
+    return _event_contains(event, nonce)
+
+
 def _event_contains(value: Any, needle: str) -> bool:
     if isinstance(value, str):
         return needle in value
@@ -2927,9 +3664,59 @@ def _compose_turn_text(prompt: str, *, nonce: str, role: ManagedRoleContext | No
             + prefix
         )
     value = f"{prefix}\n{prompt}"
-    if len(value) > MAX_MUSE_TEXT_CHARS:
+    if len(value) > MAX_MUSE_TEXT_CHARS or muse_text_wire_bytes(value) > MAX_MUSE_SEND_TEXT_BYTES:
         raise MuseInputError(MuseErrorCode.INPUT_TOO_LONG)
     return value
+
+
+def muse_text_wire_bytes(text: str) -> int:
+    """Bytes the pinned muse-cli puts in its single send frame for ``text``.
+
+    Mirrors ``json.dumps(body).encode()`` in muse_cli/gateway.py: the default
+    ASCII escaping turns each non-ASCII BMP character into ``\\uXXXX`` (six
+    bytes) and each astral character into a surrogate pair (twelve bytes).
+    """
+
+    return len(json.dumps(str(text)).encode("ascii"))
+
+
+_FIT_NONCE_PLACEHOLDER = "0" * 36  # str(uuid.uuid4())
+_FIT_THREAD_PLACEHOLDER = "t" * 256  # longest _bounded_identifier
+
+
+def muse_send_limits(client: Any | None = None) -> tuple[int, int, int, str]:
+    """Return the effective (chars, frame text bytes, argv units, executable)."""
+
+    max_chars = min(MAX_MUSE_TEXT_CHARS, int(getattr(client, "max_text_chars", MAX_MUSE_TEXT_CHARS)))
+    max_bytes = min(MAX_MUSE_SEND_TEXT_BYTES, int(getattr(client, "max_text_bytes", MAX_MUSE_SEND_TEXT_BYTES)))
+    max_argv = int(getattr(client, "max_argv_chars", MAX_WINDOWS_ARG_CHARS))
+    executable = str(getattr(client, "executable", MUSE_CLI_EXECUTABLE) or MUSE_CLI_EXECUTABLE)
+    return max_chars, max_bytes, max_argv, executable
+
+
+def muse_prompt_fits(prompt: str, client: Any | None = None) -> bool:
+    """Side-effect-free check that a raw-role job prompt fits every send limit.
+
+    Mirrors :meth:`MuseRemoteExecutionAdapter.execute`: the turn nonce prefix,
+    the character limit, the JSON-escaped frame bytes and the serialized
+    Win32 command line, with the longest nonce and thread identifier.
+    """
+
+    max_chars, max_bytes, max_argv, executable = muse_send_limits(client)
+    text = str(prompt or "")
+    if not text or len(text) > max_chars or muse_text_wire_bytes(text) > max_bytes:
+        return False
+    try:
+        body = _compose_turn_text(text, nonce=_FIT_NONCE_PLACEHOLDER, role=None, first_turn=False)
+        if len(body) > max_chars or muse_text_wire_bytes(body) > max_bytes:
+            return False
+        _validate_argv_length(
+            [executable, "send", body, "--thread", _FIT_THREAD_PLACEHOLDER, "--wait", str(MAX_WAIT_SECONDS)],
+            max_argv,
+        )
+    except MuseInputError:
+        return False
+    return True
 
 
 def _role_receipt(binding: MuseBinding) -> dict[str, Any]:
@@ -3273,6 +4060,13 @@ __all__ = [
     "MuseTimeoutError",
     "MuseTurnStatus",
     "MAX_MUSE_OUTPUT_CHARS",
+    "MAX_MUSE_SEND_FRAME_BYTES",
+    "MAX_MUSE_SEND_TEXT_BYTES",
+    "extract_completion_marker",
+    "strip_any_completion_marker",
+    "muse_prompt_fits",
+    "muse_send_limits",
+    "muse_text_wire_bytes",
     "MuseExecutionAdapter",
     "MUSE_ADAPTER_KEY",
     "MUSE_CLI_VERSION",

@@ -18,7 +18,7 @@ class DiscordSession(BaseSession):
             user: Discordユーザー
             guild: Discordギルド（サーバー）
             channel: Discord音声チャンネル
-            character: 使用するキャラクター名
+            character: 使用する担当の名前
             session_id: セッションID（オプション）
         """
         # ユーザーIDを含むセッションIDを生成

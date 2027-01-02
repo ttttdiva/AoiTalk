@@ -19,6 +19,10 @@ from embedding_identity import (
     MODEL_ID,
     MODEL_REVISION,
 )
+from embedding_memory_limit import (
+    commit_limit_from_environment,
+    limit_current_process_commit,
+)
 from embedding_text import (
     embedding_request_diagnostics,
     escape_text_only_media_placeholders,
@@ -26,9 +30,19 @@ from embedding_text import (
 )
 
 MAX_REQUEST_BYTES = 128 * 1024 * 1024
-# Fixed at import from the real worker path; tests may replace this
-# constant with a fake repository root inside the OS temp area.
-_REPO_ROOT = Path(__file__).resolve().parents[2]
+# Whatever a caller sends, one request must not be able to exhaust the machine.  The tokenizer
+# has no length limit of its own (model_max_length is 1e30) and attention memory grows with the
+# square of the sequence: one ~120,000-token Task description committed ~195 GB on 2026-11-15.
+# Texts are cut by characters first (cheap, bounds tokenization), then by the model to
+# MAX_SEQUENCE_TOKENS; the batch is sized so that no batch holds more than MAX_BATCH_TOKENS.
+MAX_SEQUENCE_TOKENS = 8192
+MAX_TEXT_CHARS = 65_536
+MAX_BATCH_TOKENS = 8192
+# This standalone worker has its own interpreter. Resolve the same storage
+# boundary as the host without searching the process working directory.
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from src.runtime_paths import HOME_ROOT as _REPO_ROOT
 model = None
 model_settings = None
 
@@ -103,6 +117,9 @@ def initialize(settings):
     if model.get_sentence_embedding_dimension() != DIMENSION:
         model = None
         raise RuntimeError("embedding_dimension_mismatch")
+    configured = getattr(model, "max_seq_length", None)
+    if not isinstance(configured, int) or configured > MAX_SEQUENCE_TOKENS:
+        model.max_seq_length = MAX_SEQUENCE_TOKENS
     model_settings = settings
     model._aoitalk_device = device
     model._aoitalk_precision = str(dtype)
@@ -156,6 +173,64 @@ def unpack_media(item, temporary, *, query=False):
 
 
 QUERY_PROCESSING = {"text": {"truncation": False}, "video": {"fps": 1, "max_frames": 32}}
+
+
+def cut_texts(inputs):
+    """Cut every text to MAX_TEXT_CHARS; return the texts and how many were cut."""
+    cut = 0
+    bounded = []
+    for value in inputs:
+        if isinstance(value, str) and len(value) > MAX_TEXT_CHARS:
+            value = value[:MAX_TEXT_CHARS]
+            cut += 1
+        bounded.append(value)
+    return bounded, cut
+
+
+def safe_batch_size(requested, texts):
+    """The largest batch (<= requested) whose longest text keeps the batch within MAX_BATCH_TOKENS."""
+    longest = max((len(text) for text in texts), default=0)
+    estimated_tokens = min(MAX_SEQUENCE_TOKENS, max(1, longest // 2))
+    return max(1, min(requested, MAX_BATCH_TOKENS // estimated_tokens))
+
+
+def longest_token_count(texts):
+    """Token count (before the model's cut) of the longest text; None when unavailable."""
+    tokenizer = getattr(model, "tokenizer", None)
+    if tokenizer is None or not texts:
+        return None
+    try:
+        longest = max(texts, key=len)
+        # verbose=False: the library would otherwise warn on stderr about every over-length text.
+        return len(tokenizer(longest, add_special_tokens=True, truncation=False, verbose=False)["input_ids"])
+    except Exception:
+        return None
+
+
+def request_input_summary(request, *, cut=0, tokens=None):
+    """Counts only (no text): how many texts, the longest, how many were cut, its tokens."""
+    inputs = request.get("inputs") if isinstance(request, dict) else None
+    texts = [value for value in inputs if isinstance(value, str)] if isinstance(inputs, list) else []
+    return {
+        "texts": len(texts),
+        "max_chars": max((len(text) for text in texts), default=0),
+        "cut": cut,
+        "max_tokens": tokens,
+        "max_sequence_tokens": MAX_SEQUENCE_TOKENS,
+    }
+
+
+def is_allocation_failure(exc):
+    """The worker ran out of the memory it is allowed (commit limit, or the machine's)."""
+    if isinstance(exc, MemoryError):
+        return True
+    if not isinstance(exc, RuntimeError):
+        return False
+    text = str(exc).lower()
+    return any(
+        marker in text
+        for marker in ("not enough memory", "out of memory", "defaultcpuallocator", "cannot allocate")
+    )
 
 
 def validate_query(inputs, maximum):
@@ -233,8 +308,16 @@ def execute(request):
             raise ValueError("invalid_text_request")
         else:
             inputs = [escape_text_only_media_placeholders(item) for item in inputs]
+        texts_only = [value for value in inputs if isinstance(value, str)]
+        inputs, cut = cut_texts(inputs)
+        summary = request_input_summary(
+            {"inputs": inputs}, cut=cut, tokens=longest_token_count(texts_only)
+        )
         options = dict(
-            batch_size=max(1, min(32, int(request.get("batch_size", 8)))),
+            batch_size=safe_batch_size(
+                max(1, min(32, int(request.get("batch_size", 8)))),
+                [value for value in inputs if isinstance(value, str)],
+            ),
             show_progress_bar=False,
             convert_to_numpy=True,
             normalize_embeddings=True,
@@ -266,10 +349,21 @@ def execute(request):
             "vectors": vectors.tolist(),
             "inference_seconds": time.perf_counter() - started,
             "metrics": metrics(),
+            "input_summary": summary,
         }
 
 
 def main():
+    limit = commit_limit_from_environment()
+    if limit_current_process_commit(limit):
+        print(f"embedding worker commit limit: {limit} bytes", file=sys.stderr, flush=True)
+    elif limit:
+        print(
+            f"embedding worker commit limit NOT applied (requested {limit} bytes; "
+            "Windows Job Objects only)",
+            file=sys.stderr,
+            flush=True,
+        )
     while True:
         line = sys.stdin.buffer.readline(MAX_REQUEST_BYTES + 1)
         if not line:
@@ -314,13 +408,26 @@ def main():
                 diagnostics["special_token_counts"]["image"] > 0
                 and diagnostics["image_count"] == 0
             )
+            # Running out of the allowed memory is a property of this request, not of the
+            # worker: answer "input too large" and keep the loaded model.
+            allocation_failure = (
+                isinstance(request, dict)
+                and request.get("op") in {"encode", "validate_query"}
+                and is_allocation_failure(exc)
+            )
+            if allocation_failure:
+                import gc
+
+                gc.collect()
             response = {
                 "request_id": request_id,
                 "identity": EMBEDDING_FINGERPRINT,
                 "ok": False,
-                "error_category": "request" if is_request_input_error else "worker",
+                "error_category": "request" if is_request_input_error or allocation_failure else "worker",
                 "error_code": (
-                    "textual_multimodal_placeholder_without_image"
+                    "embedding_input_too_large"
+                    if allocation_failure
+                    else "textual_multimodal_placeholder_without_image"
                     if is_request_input_error and has_unpaired_image_placeholder
                     else "embedding_input_rejected"
                     if is_request_input_error
@@ -328,6 +435,7 @@ def main():
                 ),
                 "error_type": type(exc).__name__,
                 "diagnostics": diagnostics,
+                "input_summary": request_input_summary(request),
             }
         PROTOCOL_OUTPUT.write(json.dumps(response, separators=(",", ":")) + "\n")
         PROTOCOL_OUTPUT.flush()

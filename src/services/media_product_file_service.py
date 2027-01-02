@@ -32,7 +32,7 @@ from .operations_service import (
     canonical_json,
 )
 from .storage_files import _etag
-from .media_asset_storage import open_asset
+from .pinned_storage import open_asset
 from .storage_io import StorageError, storage_io
 
 

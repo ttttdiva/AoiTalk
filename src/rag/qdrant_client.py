@@ -17,6 +17,7 @@ from typing import List, Dict, Any, Optional
 from dataclasses import dataclass
 
 try:
+    import httpx
     from qdrant_client import QdrantClient
     from qdrant_client.http import models
     from qdrant_client.http.models import Distance, VectorParams, PointStruct
@@ -84,6 +85,65 @@ def _drvfs_optimizer_config(config: QdrantConfig):
     if not QDRANT_AVAILABLE or not _uses_drvfs_managed_storage(config):
         return None
     return models.OptimizersConfigDiff(max_optimization_threads=0)
+
+
+# qdrant-client turns HTTP keep-alive off for ``localhost``/``127.0.0.1``
+# (``max_keepalive_connections=0``), so each REST call opens a TCP connection
+# and closes it actively, leaving one client-side TIME_WAIT socket per call.
+# A Docs reconcile issues thousands of calls; on Windows that exhausted the
+# ephemeral port range (``WinError 10048``).  The local Qdrant HTTP server
+# drops idle connections after about 5 seconds, so pooled connections expire
+# well before that instead of racing the server's close.
+SERVER_KEEPALIVE_EXPIRY_SECONDS = 2.0
+SERVER_MAX_KEEPALIVE_CONNECTIONS = 16
+
+
+def server_connection_limits() -> "httpx.Limits":
+    """Keep-alive pool for a Qdrant server, including a loopback one."""
+    return httpx.Limits(
+        max_connections=None,
+        max_keepalive_connections=SERVER_MAX_KEEPALIVE_CONNECTIONS,
+        keepalive_expiry=SERVER_KEEPALIVE_EXPIRY_SECONDS,
+    )
+
+
+class SharedQdrantServerClient:
+    """One process-wide REST client, and so one connection pool, per server.
+
+    Every server-mode index (Docs, Knowledge, Task, memory, Files) shares it
+    and never closes it. Construction may contact the server, so async callers
+    build it in an executor thread.
+    """
+
+    _clients: Dict[tuple, 'QdrantClient'] = {}
+    _lock = threading.Lock()
+
+    @classmethod
+    def get_client(cls, host: str, port: int, api_key: Optional[str] = None) -> 'QdrantClient':
+        if not QDRANT_AVAILABLE:
+            raise RuntimeError("qdrant-client not installed")
+        # A blank key means no key; qdrant-client would otherwise speak TLS.
+        if isinstance(api_key, str):
+            api_key = api_key.strip() or None
+        key = (str(host), int(port), api_key)
+        with cls._lock:
+            client = cls._clients.get(key)
+            if client is None:
+                client = QdrantClient(
+                    host=host, port=port, api_key=api_key, limits=server_connection_limits()
+                )
+                cls._clients[key] = client
+            return client
+
+    @classmethod
+    def close_all(cls) -> None:
+        with cls._lock:
+            clients, cls._clients = list(cls._clients.values()), {}
+        for client in clients:
+            try:
+                client.close()
+            except Exception:
+                pass
 
 
 class SharedQdrantClient:
@@ -154,8 +214,8 @@ class SharedQdrantClient:
                 from ..utils import qdrant_readiness
 
                 qdrant_readiness.wait_ready(0)
-                client = QdrantClient(
-                    host=config.host, port=config.port, api_key=config.api_key
+                client = SharedQdrantServerClient.get_client(
+                    config.host, config.port, config.api_key
                 )
             collections = client.get_collections()
             result = []
@@ -170,8 +230,6 @@ class SharedQdrantClient:
                     })
                 except Exception:
                     result.append({"name": c.name, "points_count": 0, "status": "unknown"})
-            if not config.local_path:
-                client.close()
             return result
         except Exception as e:
             logger.error(f"Failed to list collections: {e}")
@@ -265,10 +323,8 @@ class QdrantManager:
 
                 qdrant_readiness.wait_ready()
                 logger.info(f"Connecting to Qdrant server: {self.config.host}:{self.config.port}")
-                self.client = QdrantClient(
-                    host=self.config.host,
-                    port=self.config.port,
-                    api_key=self.config.api_key
+                self.client = SharedQdrantServerClient.get_client(
+                    self.config.host, self.config.port, self.config.api_key
                 )
                 self._is_local_mode = False
             
@@ -788,15 +844,9 @@ class QdrantManager:
             return {}
 
     def close(self):
-        """Close the Qdrant client connection.
+        """Release this manager without closing the process-wide client.
 
-        In local mode the client is shared via SharedQdrantClient,
-        so we only mark ourselves as uninitialised without closing it.
+        Local mode shares SharedQdrantClient and server mode shares
+        SharedQdrantServerClient; other managers may still use either.
         """
-        if self._is_local_mode:
-            # Don't close shared client – other managers may still use it
-            self._initialized = False
-        elif self.client is not None:
-            self.client.close()
-            self._initialized = False
-            logger.info("Qdrant connection closed")
+        self._initialized = False

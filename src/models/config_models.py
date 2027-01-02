@@ -18,9 +18,15 @@ class LLMConfig(BaseModel):
     model_config = ConfigDict(extra="allow")
 
 
+_DEFAULT_TTS_ENGINE = ""
+# edition:personal begin voice
+_DEFAULT_TTS_ENGINE = "voicevox"
+# edition:personal end voice
+
+
 class TTSConfig(BaseModel):
     """Configuration for TTS engines"""
-    engine: str = Field(default="voicevox", description="TTS engine name")
+    engine: str = Field(default=_DEFAULT_TTS_ENGINE, description="TTS engine name")
     speaker_id: int = Field(default=3, ge=0, description="Speaker ID")
     speed: float = Field(default=1.0, ge=0.1, le=3.0, description="Speech speed")
     pitch: float = Field(default=0.0, ge=-1.0, le=1.0, description="Pitch adjustment")
@@ -73,7 +79,7 @@ class SearchConfig(BaseModel):
 
 class BaseConfig(BaseModel):
     """Base configuration model"""
-    default_character: str = Field(default="ずんだもん", description="Default character")
+    default_character: str = Field(default="", description="Default character")
     debug: bool = Field(default=False, description="Debug mode")
 
     # Sub-configurations

@@ -1,8 +1,10 @@
 """Closed, purpose-specific Bridge browser command contracts."""
 
+from .sites import BROWSER_COMMANDS
+
 GENERAL_BROWSER_COMMANDS = frozenset({
     "resolve_tab", "observe", "act", "navigate", "back", "scroll", "verify",
-    "crowdworks_inspect", "end_run",
+    "end_run", *BROWSER_COMMANDS,
 })
 MEDIA_PREPARATION_COMMANDS = frozenset({
     "media_prepare_capabilities", "media_prepare_context", "media_prepare_readiness",

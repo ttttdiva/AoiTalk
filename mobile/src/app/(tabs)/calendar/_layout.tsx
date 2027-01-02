@@ -9,6 +9,7 @@ export default function CalendarLayout() {
       }}
     >
       <Stack.Screen name="index" options={{ headerShown: false }} />
+      <Stack.Screen name="[taskId]" options={{ headerShown: false }} />
     </Stack>
   );
 }

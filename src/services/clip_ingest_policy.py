@@ -12,6 +12,8 @@ from ..memory.models import KnowledgeNode, DocsLibrary
 
 
 FILM_ROOT_SYSTEM_KEY = "foam_source_grounded_v1:root.Film"
+INBOX_NODE_TITLES = frozenset({"inbox", "クリップ受付箱"})
+INBOX_SYSTEM_KEY_MARKERS = frozenset({"inbox", "clip_inbox", "clip_intake_inbox", "personal_clip_inbox"})
 _MAX_ANCESTRY_HOPS = 64
 
 
@@ -22,8 +24,42 @@ def _as_uuid(value: Any) -> UUID | None:
         return None
 
 
-async def is_film_docs_node(session: Any, node: KnowledgeNode) -> bool:
-    """node自身・root_page・親階層のいずれかがFilmルートなら拒否する。"""
+def _is_inbox_title(value: Any) -> bool:
+    text = " ".join(str(value or "").split()).casefold()
+    return bool(text) and text in INBOX_NODE_TITLES
+
+
+def _is_inbox_system_key(value: Any) -> bool:
+    key = str(value or "").strip().casefold()
+    if not key:
+        return False
+    if key in INBOX_SYSTEM_KEY_MARKERS:
+        return True
+    return key.endswith((".inbox", ":inbox", "/inbox"))
+
+
+def is_inbox_target_entry(raw: Any) -> bool:
+    """設定辞書のlabel・breadcrumb・system_keyがInbox/クリップ受付箱を指すか判定する。"""
+
+    if not isinstance(raw, dict):
+        return False
+    if _is_inbox_title(raw.get("label")) or _is_inbox_title(raw.get("title")):
+        return True
+    if _is_inbox_system_key(raw.get("node_system_key")) or _is_inbox_system_key(raw.get("system_key")):
+        return True
+    breadcrumb = raw.get("breadcrumb")
+    if isinstance(breadcrumb, (list, tuple)):
+        if any(_is_inbox_title(part) for part in breadcrumb):
+            return True
+    return False
+
+
+async def _matches_docs_ancestry(
+    session: Any,
+    node: KnowledgeNode,
+    predicate: Any,
+) -> bool:
+    """node自身・root_page・親階層を走査し、predicate一致または検証不能時にTrueを返す。"""
 
     pending: list[KnowledgeNode] = [node]
     seen: set[UUID] = set()
@@ -32,7 +68,7 @@ async def is_film_docs_node(session: Any, node: KnowledgeNode) -> bool:
         if current.id in seen:
             continue
         seen.add(current.id)
-        if getattr(current, "system_key", None) == FILM_ROOT_SYSTEM_KEY:
+        if predicate(current):
             return True
         related_ids = {
             related_id
@@ -47,8 +83,29 @@ async def is_film_docs_node(session: Any, node: KnowledgeNode) -> bool:
             if related is None or related.docs_library_id != node.docs_library_id:
                 return True
             pending.append(related)
-    # 階層上限へ達して判定し切れない場合は、誤許可せずFilm同様に拒否する。
+    # 階層上限へ達して判定し切れない場合は安全側に倒して拒否する。
     return bool(pending)
+
+
+async def is_inbox_docs_node(session: Any, node: KnowledgeNode) -> bool:
+    """node自身・root_page・親階層のいずれかがInbox/クリップ受付箱なら拒否する。"""
+
+    return await _matches_docs_ancestry(
+        session,
+        node,
+        lambda current: _is_inbox_title(getattr(current, "title", None))
+        or _is_inbox_system_key(getattr(current, "system_key", None)),
+    )
+
+
+async def is_film_docs_node(session: Any, node: KnowledgeNode) -> bool:
+    """node自身・root_page・親階層のいずれかがFilmルートなら拒否する。"""
+
+    return await _matches_docs_ancestry(
+        session,
+        node,
+        lambda current: getattr(current, "system_key", None) == FILM_ROOT_SYSTEM_KEY,
+    )
 
 
 async def _resolve_target_node(
@@ -78,7 +135,7 @@ async def filter_film_clip_ingest_targets(
     user_id: UUID,
     raw_targets: Any,
 ) -> Any:
-    """設定配列から、DB上でFilm配下に属する取り込み先だけを除去する。"""
+    """設定配列から、Film配下・Inbox/クリップ受付箱・アーカイブ済みの取り込み先を除去し、fallbackを無効化する。"""
 
     if not isinstance(raw_targets, list):
         return raw_targets
@@ -88,17 +145,25 @@ async def filter_film_clip_ingest_targets(
         )
     )
     docs_library_id = workspace_result.scalar_one_or_none()
-    if docs_library_id is None:
-        return raw_targets
 
     allowed: list[Any] = []
     for raw in raw_targets:
         if not isinstance(raw, dict):
             allowed.append(raw)
             continue
-        node = await _resolve_target_node(session, docs_library_id, raw)
-        if node is not None and await is_film_docs_node(session, node):
+        if is_inbox_target_entry(raw):
             continue
+        if docs_library_id is not None:
+            node = await _resolve_target_node(session, docs_library_id, raw)
+            if node is not None:
+                if getattr(node, "archived_at", None) is not None:
+                    continue
+                if await is_film_docs_node(session, node):
+                    continue
+                if await is_inbox_docs_node(session, node):
+                    continue
+        if raw.get("fallback"):
+            raw = {**raw, "fallback": False}
         allowed.append(raw)
     return allowed
 
@@ -108,7 +173,7 @@ async def sanitize_clip_ingest_settings(
     user_id: UUID,
     settings: dict[str, Any],
 ) -> dict[str, Any]:
-    """設定保存前にFilm配下のクリップ取り込み先をサーバー側で除去する。"""
+    """設定保存前にFilm配下および廃止済み取り込み先をサーバー側で除去する。"""
 
     sanitized = deepcopy(settings)
     clip_ingest = sanitized.get("clip_ingest")

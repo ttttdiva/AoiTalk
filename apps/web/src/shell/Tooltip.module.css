@@ -1,0 +1,33 @@
+.tooltip {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  padding: 5px 9px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--foreground);
+  color: var(--background);
+  box-shadow: var(--menu-shadow);
+  font-size: var(--text-support);
+  font-weight: 500;
+  line-height: 1.4;
+  white-space: pre-line;
+  max-width: min(22rem, calc(100vw - 16px));
+  overflow-wrap: anywhere;
+  pointer-events: none;
+  z-index: 100;
+  opacity: 0;
+  transform: translateY(2px);
+  transition: opacity var(--motion-quick), transform var(--motion-quick);
+}
+
+.tooltip[data-open='true'] {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tooltip {
+    transition: none;
+  }
+}

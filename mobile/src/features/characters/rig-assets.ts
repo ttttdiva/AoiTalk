@@ -7,6 +7,7 @@ import {getBaseUrl,isApiConnectionError,getCredentialIdentityRevision} from '../
 import {sendWithTransportAuth} from '../../lib/transport-auth';
 import {cacheProtectedMediaResource} from '../../lib/media-cache';
 import {assertRigScope,rigCacheRoot,rigPath,rigRequest,type RigScope} from './rig-api';
+import {readCachedJson} from './rig-cache';
 export type RigManifest={schema_version:number;model_format:string;model_format_version:number;runtime:{abi:number;version:string;core_ref?:string;requires?:string[]};provenance?:{commit?:string;core_ref?:string};model:string;preview:string;settings:string|null;profile:RuntimeProfile;capabilities:Record<string,unknown>;files:{path:string;size:number;sha256:string}[]};
 export function validateRigManifest(value:unknown):RigManifest{
  const m=value as RigManifest;if(!m||m.schema_version!==1||m.model_format!=='seethrough-rig'||m.model_format_version!==1||m.runtime?.abi!==1||!['0.1.0','0.2.0','0.3.0','0.4.0'].includes(m.runtime.version))throw new Error('このモデルのランタイム形式は未対応です');
@@ -23,7 +24,7 @@ export async function loadRigAssets(scope:RigScope,character:string,revision:str
  await assertRigScope(scope,signal);const root=await rigCacheRoot(scope),directory=root+encodeURIComponent(character)+'/'+encodeURIComponent(revision)+'/',manifestPath=directory+'manifest.json',path=rigPath(character)+'/assets/'+encodeURIComponent(revision);
  await FileSystem.makeDirectoryAsync(directory,{intermediates:true});let manifest:RigManifest;
  try{manifest=validateRigManifest(await rigRequest(scope,path+'/manifest.json',{signal}));await FileSystem.writeAsStringAsync(manifestPath,JSON.stringify(manifest));}
- catch(error){if(!isApiConnectionError(error))throw error;await assertRigScope(scope,signal);manifest=validateRigManifest(JSON.parse(await FileSystem.readAsStringAsync(manifestPath)));}
+ catch(error){if(!isApiConnectionError(error))throw error;await assertRigScope(scope,signal);manifest=validateRigManifest(await readCachedJson(manifestPath));}
  await assertRigScope(scope,signal);
  // Resolve routing only for network acquisition; cached playback also works offline.
  let remote:string|null=null;const assetBase='https://rig-assets.invalid/'+encodeURIComponent(revision);

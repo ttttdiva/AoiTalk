@@ -10,6 +10,7 @@ from __future__ import annotations
 from contextlib import asynccontextmanager
 from pathlib import Path
 import sqlite3
+from ..utils import sqlite_connection
 from types import SimpleNamespace
 
 from sqlalchemy import event, select, text
@@ -137,7 +138,7 @@ class ShadowCheckpoint:
             pass
         if marker.is_symlink() or not marker.is_file():
             raise RuntimeError("Shadow target store binding is invalid")
-        with sqlite3.connect(marker, timeout=30) as db:
+        with sqlite_connection.connect(marker, timeout=30) as db:
             # Atomic across independent manifests/processes: only one exact
             # actor/generation/source/identity may claim this destination.
             db.execute("BEGIN IMMEDIATE")
@@ -166,7 +167,7 @@ class ShadowCheckpoint:
         if path is None or Path(path).resolve() != self.target_path:
             raise RuntimeError("Shadow adapter destination differs from its bound target store")
         marker = self.target_path / self.target_marker_name
-        with sqlite3.connect(marker.as_uri() + "?mode=ro", uri=True, timeout=30) as db:
+        with sqlite_connection.connect(marker.as_uri() + "?mode=ro", uri=True, timeout=30) as db:
             previous = db.execute("SELECT generation,target_path,actor,source_binding,identity FROM shadow_target_binding").fetchone()
         if previous != self.values:
             raise RuntimeError("Shadow target store binding changed")
@@ -241,6 +242,11 @@ async def _knowledge_rows(session, source_id):
 
 class KnowledgeShadowIndex(KnowledgeIndexService):
     """Canonical Knowledge batching, with detached projected metadata only."""
+
+    def _index_writes_enabled(self) -> bool:
+        # Shadow writes target the explicitly selected isolated local index and
+        # must not resolve the live application's mutable configuration.
+        return True
 
     def __init__(self, config, checkpoint):
         checkpoint.assert_destination(config.qdrant.local_path)

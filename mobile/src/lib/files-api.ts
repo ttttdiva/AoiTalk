@@ -87,6 +87,11 @@ type ExplorerListPayload = {
   }>;
 };
 
+type ExplorerSavePayload = {
+  success?: boolean;
+  error?: string;
+};
+
 type ExplorerContentPayload = {
   success: boolean;
   content?: string;
@@ -169,6 +174,25 @@ function getLocalRootUri(_scope: FilesScope = "user"): string {
     throw new Error("ローカルファイル用ディレクトリを取得できません");
   }
   return `${baseDir}${LOCAL_ROOT_DIR}/`;
+}
+
+export function resolveLocalFilesFolderPath(input: string): string {
+  const root = getLocalRootUri();
+  const directory = getLocalDirectoryPrefix(input);
+  const isUri = /^[a-z][a-z\d+.-]*:/i.test(input);
+  if (isUri && !directory.startsWith(root)) {
+    throw new Error("ローカルのユーザー領域内のパスを指定してください。");
+  }
+  const relative = isUri ? directory.slice(root.length) : input;
+  let path = root;
+  for (const segment of relative.split("/").filter(Boolean)) {
+    const name = isUri ? decodeURIComponent(segment) : segment;
+    if (name === "." || name === ".." || /[\/\\\0]/.test(name)) {
+      throw new Error("ローカルのフォルダーパスが不正です。");
+    }
+    path = joinLocalEncodedUri(path, name, true);
+  }
+  return path;
 }
 
 function joinLocalUri(
@@ -479,7 +503,10 @@ async function listLocalDirectory(
 }> {
   const rootUri = await ensureLocalWorkspace(scope);
   const currentPath = path || rootUri;
-  const children = new Directory(currentPath).list();
+  const directory = new Directory(currentPath);
+  // Android Directory.list() also returns [] for a missing directory.
+  if (!directory.exists) throw new Error("指定したフォルダーが見つかりません。");
+  const children = directory.list();
   const parentPath = getLocalParentDirectory(currentPath);
 
   // Directory.list() は種類を含む一覧を一度のnative呼び出しで返す。
@@ -562,18 +589,27 @@ async function readLocalTextFile(path: string): Promise<string> {
   return FileSystem.readAsStringAsync(path);
 }
 
+let textReadSequence = 0;
+
 async function readServerTextFile(path: string): Promise<string> {
+  // The mobile/WAN route may traverse HTTP caches. Never reuse an old
+  // representation of a mutable file, including after a successful save.
   const payload = await fetchApi<ExplorerContentPayload>(
-    `/api/explorer/content?path=${encodeURIComponent(path)}`,
+    `/api/explorer/content?path=${encodeURIComponent(path)}&_read=${Date.now()}-${++textReadSequence}`,
+    { headers: { "Cache-Control": "no-cache, no-store", Pragma: "no-cache" } },
+    30_000,
   );
-  if (!payload.success) {
-    throw new Error(payload.error || "ファイル読み込みに失敗しました");
+  if (payload?.success !== true || typeof payload.content !== "string") {
+    throw new Error(payload?.error || "ファイル読み込みに失敗しました");
   }
-  return payload.content || "";
+  return payload.content;
 }
 
 async function saveLocalTextFile(path: string, content: string): Promise<void> {
   await FileSystem.writeAsStringAsync(path, content);
+  if (await FileSystem.readAsStringAsync(path) !== content) {
+    throw new Error("端末への保存内容を確認できませんでした。編集内容を保持しています。");
+  }
 }
 
 async function saveServerProjectTextFile(
@@ -593,12 +629,15 @@ async function saveServerProjectTextFile(
   try {
     // The canonical project upload endpoint replaces an existing file, so it
     // provides the overwrite semantics required by the text editor.
-    await projectApi.uploadFile(
+    const result = await projectApi.uploadFile(
       projectPath.projectId,
       { uri: tempUri, name: filename, mimeType: "text/plain" },
       directory,
       true,
     );
+    if (result?.success !== true) {
+      throw new Error("プロジェクトファイルの保存を確認できませんでした。");
+    }
   } finally {
     await FileSystem.deleteAsync(tempUri, { idempotent: true }).catch(() => {});
   }
@@ -611,12 +650,29 @@ async function saveServerTextFile(
   const projectPath = resolveProjectMutationPath(path, "保存");
   if (projectPath) {
     await saveServerProjectTextFile(projectPath, content);
-    return;
+  } else {
+    const result = await fetchApi<ExplorerSavePayload>("/api/explorer/save", {
+      method: "PUT",
+      body: JSON.stringify({ path, content, encoding: "utf-8" }),
+    }, 30_000);
+    if (result?.success !== true) {
+      throw new Error(result?.error || "サーバーのファイル保存を確認できませんでした。");
+    }
   }
-  await fetchApi("/api/explorer/save", {
-    method: "PUT",
-    body: JSON.stringify({ path, content, encoding: "utf-8" }),
+
+  // HTTP success alone is not proof that the requested file contains the
+  // edited text. Verify against a fresh server read before closing the editor.
+  // The legacy Windows explorer writer translates LF to CRLF, and the reader
+  // strips an initial UTF-8 BOM; accept only those documented transformations.
+  const actual = await readServerTextFile(path).catch(() => {
+    throw new Error("保存後のサーバー確認に失敗しました。編集内容は保持しています。再試行してください。");
   });
+  const expected = content.replace(/^\uFEFF/, "");
+  if (actual !== expected &&
+      (projectPath || actual !== expected.replace(/\n/g, "\r\n"))) {
+    throw new Error("サーバーの保存内容が編集内容と一致しません。編集内容は保持しています。");
+  }
+  clearFilesApiCaches();
 }
 
 async function createLocalTextFile(

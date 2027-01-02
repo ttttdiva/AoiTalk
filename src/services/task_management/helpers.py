@@ -12,7 +12,7 @@ from uuid import UUID, uuid4
 import httpx
 from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import joinedload, selectinload
 
 from ...memory.models import (
     NotificationDelivery,
@@ -40,6 +40,7 @@ from ...memory.models import (
 )
 from ...memory.project_repository import ProjectRepository
 from ...task_time import DEFAULT_TASK_TIMEZONE, normalize_task_timezone
+from ..database_retention import cap_activity_payload
 from ..project_color_service import extract_project_color
 from ..project_permissions import normalize_project_member_permissions
 from ..task_reference_service import attach_agent_run_source_reference
@@ -373,19 +374,20 @@ class HelperMixin:
         *,
         populate_existing: bool = False,
         include_deleted: bool = False,
+        include_activities: bool = True,
     ) -> Task:
         statement = (
             select(Task)
             .options(
-                selectinload(Task.project).selectinload(Project.space),
-                selectinload(Task.assignees).selectinload(TaskAssignee.user),
-                selectinload(Task.comments).selectinload(TaskComment.user),
-                selectinload(Task.activities).selectinload(TaskActivity.user),
-                selectinload(Task.recurrence_rule),
+                joinedload(Task.project).joinedload(Project.space),
+                selectinload(Task.assignees).joinedload(TaskAssignee.user),
+                selectinload(Task.comments).joinedload(TaskComment.user),
+                *([selectinload(Task.activities).joinedload(TaskActivity.user)] if include_activities else []),
+                joinedload(Task.recurrence_rule),
                 selectinload(Task.occurrences),
-                selectinload(Task.time_entries).selectinload(TimeEntry.user),
-                selectinload(Task.time_entries).selectinload(TimeEntry.occurrence),
-                selectinload(Task.task_tags).selectinload(TaskTag.tag),
+                selectinload(Task.time_entries).joinedload(TimeEntry.user),
+                selectinload(Task.time_entries).joinedload(TimeEntry.occurrence),
+                selectinload(Task.task_tags).joinedload(TaskTag.tag),
             )
             .where(Task.id == task_id)
         )
@@ -851,7 +853,7 @@ class HelperMixin:
             task_id=task_id,
             user_id=user_id,
             activity_type=activity_type,
-            payload=payload or {},
+            payload=cap_activity_payload(payload or {}),
             created_at=created_at or datetime.utcnow(),
         )
         session.add(activity)

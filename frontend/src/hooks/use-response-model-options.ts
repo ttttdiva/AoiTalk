@@ -2,6 +2,7 @@
 
 import { useMemo } from "react";
 import useSWR from "swr";
+import { FREE_CLOUD_KEYED_PROVIDERS } from "@/lib/free-cloud-providers";
 import type { UserSettings } from "@/lib/user-settings";
 import {
   getLlmModelCatalog,
@@ -28,7 +29,7 @@ export type SavedResponseModelTarget = {
   model?: string | null;
 };
 
-const API_KEY_REQUIRED_PROVIDERS = new Set(["openai", "gemini", "openrouter", "deepseek", "deepinfra", "kimi"]);
+const API_KEY_REQUIRED_PROVIDERS = new Set(["openai", "gemini", "openrouter", "deepseek", "deepinfra", "kimi", "hiapi", "opencode-go", "mistral", ...FREE_CLOUD_KEYED_PROVIDERS]);
 const STRICT_RUNTIME_PROVIDERS = new Set(["openai_compatible_local", "ollama", "sglang"]);
 
 function modelLabel(

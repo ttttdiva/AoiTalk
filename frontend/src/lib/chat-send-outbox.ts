@@ -3,6 +3,7 @@
 import type { ChatAppContextSelection } from "@/components/chat/app-context-picker";
 import type { ChatCommandCapability } from "@/lib/chat-commands";
 import type { MentionItem } from "@/components/chat/mention-menu";
+import type { JobQuestionReply } from "@/lib/job-question-reply";
 import { getPersistentStore } from "@/lib/persistent-cache";
 
 /**
@@ -29,18 +30,22 @@ export type ChatSendOutboxRecord = {
   userId: string;
   clientMessageId: string;
   sessionId: string;
+  /** User row saved during session creation, before generation was dispatched. */
+  persistedUserMessageId?: string;
+  awaitingInitialDispatch?: boolean;
   content: string;
   mentions: MentionItem[];
   commandCapabilities: ChatCommandCapability[];
   generationProfile?: string;
   /** True when the composer explicitly changed the profile for this send. */
   generationProfileChangedByUser?: boolean;
-  /** Proves that this stable idempotency row was created for an explicit DOTS route. */
-  dotsDialogue?: boolean;
   includeProjectContext?: boolean;
   projectId?: string | null;
   appContext?: ChatAppContextSelection | null;
   toolsRequired?: boolean;
+  freeModelsOnly?: boolean;
+  /** Explicit reply to a delegated Job's question; kept so a retry still answers it. */
+  jobQuestionReply?: JobQuestionReply;
   attachments: ChatSendAttachmentMetadata[];
   /** File objects are persisted in IndexedDB when structured clone supports them. */
   files?: File[];
@@ -140,12 +145,18 @@ function parseRecord(value: unknown): ChatSendOutboxRecord | null {
       typeof value.generationProfileChangedByUser === "boolean"
         ? value.generationProfileChangedByUser
         : undefined,
-    dotsDialogue:
-      typeof value.dotsDialogue === "boolean" ? value.dotsDialogue : undefined,
     includeProjectContext: typeof value.includeProjectContext === "boolean" ? value.includeProjectContext : undefined,
     projectId: typeof value.projectId === "string" || value.projectId === null ? value.projectId : undefined,
     appContext: isRecord(value.appContext) ? value.appContext as unknown as ChatAppContextSelection : value.appContext === null ? null : undefined,
     toolsRequired: typeof value.toolsRequired === "boolean" ? value.toolsRequired : undefined,
+    freeModelsOnly: value.freeModelsOnly === true ? true : undefined,
+    ...(isRecord(value.jobQuestionReply) && typeof value.jobQuestionReply.job_id === "string" && value.jobQuestionReply.job_id
+      ? { jobQuestionReply: {
+          job_id: value.jobQuestionReply.job_id,
+          ...(typeof value.jobQuestionReply.step_id === "string" && value.jobQuestionReply.step_id
+            ? { step_id: value.jobQuestionReply.step_id } : {}),
+        } }
+      : {}),
     attachments,
     files: Array.isArray(value.files) ? value.files.filter((file): file is File => typeof File !== "undefined" && file instanceof File) : undefined,
     status: value.status,
@@ -216,11 +227,12 @@ export function createChatSendOutboxRecord(input: {
   commandCapabilities?: ChatCommandCapability[];
   generationProfile?: string;
   generationProfileChangedByUser?: boolean;
-  dotsDialogue?: boolean;
   includeProjectContext?: boolean;
   projectId?: string | null;
   appContext?: ChatAppContextSelection | null;
   toolsRequired?: boolean;
+  freeModelsOnly?: boolean;
+  jobQuestionReply?: JobQuestionReply;
 }): ChatSendOutboxRecord {
   const now = Date.now();
   const files = input.files?.length ? [...input.files] : undefined;
@@ -234,11 +246,12 @@ export function createChatSendOutboxRecord(input: {
     commandCapabilities: [...(input.commandCapabilities ?? [])],
     generationProfile: input.generationProfile,
     generationProfileChangedByUser: input.generationProfileChangedByUser,
-    dotsDialogue: input.dotsDialogue,
     includeProjectContext: input.includeProjectContext,
     projectId: input.projectId,
     appContext: input.appContext ?? null,
     toolsRequired: input.toolsRequired,
+    freeModelsOnly: input.freeModelsOnly,
+    ...(input.jobQuestionReply ? { jobQuestionReply: input.jobQuestionReply } : {}),
     attachments: files?.map(toMetadata) ?? [],
     files,
     status: "pending",

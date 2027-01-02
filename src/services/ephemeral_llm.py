@@ -29,11 +29,18 @@ EPHEMERAL_PROVIDER_EXCEPTION_CLASS_CODES = frozenset({
     "APITimeoutError", "APIConnectionError", "APIError", "APIStatusError",
     "AuthenticationError", "AttributeError", "BadRequestError", "CancelledError",
     "ConnectError", "ConnectTimeout", "GenerationCancelled", "HTTPStatusError",
-    "FreeTeamUnavailableError", "InternalServerError", "KeyError", "NetworkError", "OpenAIError",
+    "InternalServerError", "KeyError", "NetworkError", "OpenAIError",
     "PermissionDeniedError", "PoolTimeout", "RateLimitError", "ReadError", "other",
-    "ReadTimeout", "RemoteProtocolError", "RuntimeError", "TimeoutError",
+    "ReadTimeout", "RemoteProtocolError", "RoutePreflightFailure", "RuntimeError", "TimeoutError",
     "TimeoutException", "TypeError", "ValueError", "WriteError", "WriteTimeout",
 })
+# edition:personal begin free-team
+EPHEMERAL_PROVIDER_EXCEPTION_CLASS_CODES |= {
+    "FreeTeamUnavailableError",
+    "FreeTeamQuotaExhausted",
+    "RequestBudgetInsufficient",
+}
+# edition:personal end free-team
 EPHEMERAL_PROVIDER_FAILURE_STAGES = frozenset({"before_request", "request", "response_parse"})
 
 
@@ -80,6 +87,7 @@ def safe_ephemeral_exception_source(exc: BaseException | None) -> str:
     return safe_ephemeral_exception_source_name(f"{filename}:{tb.tb_lineno}")
 
 
+# edition:personal begin free-team
 def _safe_free_team_reason_code(exc: BaseException) -> str:
     """Keep only a bounded lowercase reason token; never expose exception text."""
 
@@ -90,6 +98,24 @@ def _safe_free_team_reason_code(exc: BaseException) -> str:
     if len(reason) > 48 or not re.fullmatch(r"[a-z][a-z0-9_]{0,47}", reason):
         return "unavailable"
     return reason
+# edition:personal end free-team
+
+
+def _failure_log_level() -> int:
+    """A route sweep expects a refusal and reports its own summary line.
+
+    Keep the detail available in debug mode, but do not raise one warning per
+    attempted route: the caller that walks the routes owns that summary.
+    """
+
+    try:
+        from .turn_context import get_turn_context
+
+        if getattr(get_turn_context(), "route_sweep", False):
+            return logging.DEBUG
+    except Exception:
+        pass
+    return logging.WARNING
 
 
 class EphemeralGenerationStopped(RuntimeError):
@@ -107,8 +133,17 @@ class EphemeralGenerationFailure(RuntimeError):
     _CODES = frozenset({
         "http_402", "http_429", "http_5xx", "connection_error", "provider_exception", "unsupported_client",
         "quota_exhausted", "rate_limited", "truncated_length", "incomplete_output",
-        "empty_response", "cancelled", "timeout", "free_team_budget_insufficient", "free_team_unavailable",
+        "empty_response", "cancelled", "timeout",
+        # Trusted preflight refusals (agent_route_fallback_policy) keep their own
+        # code so a caller can rest the route instead of retrying it.
+        "provider_unavailable", "model_unavailable",
     })
+    #: Codes accepted by shape, for extensions that mint their own failure codes.
+    _DYNAMIC_CODE: str | None = None
+    # edition:personal begin free-team
+    _CODES |= {"free_team_budget_insufficient", "free_team_unavailable"}
+    _DYNAMIC_CODE = r"free_team_[a-z][a-z0-9_]{0,47}"
+    # edition:personal end free-team
 
     def __init__(
         self,
@@ -122,13 +157,14 @@ class EphemeralGenerationFailure(RuntimeError):
         exception_source: str | None = None,
     ) -> None:
         self.category = category if category in self._CATEGORIES else "provider_unavailable"
-        is_dynamic_free_team_code = (
-            isinstance(code, str)
-            and re.fullmatch(r"free_team_[a-z][a-z0-9_]{0,47}", code) is not None
+        is_dynamic_code = (
+            self._DYNAMIC_CODE is not None
+            and isinstance(code, str)
+            and re.fullmatch(self._DYNAMIC_CODE, code) is not None
         )
         self.code = (
             code
-            if isinstance(code, str) and (code in self._CODES or is_dynamic_free_team_code)
+            if isinstance(code, str) and (code in self._CODES or is_dynamic_code)
             else "provider_exception"
         )
         self.response_char_count = max(0, min(int(response_char_count), 1_000_000))
@@ -157,7 +193,12 @@ def _fixed_failure(
 ) -> EphemeralGenerationFailure:
     exception_class = safe_ephemeral_exception_class(exc)
     exception_source = safe_ephemeral_exception_source(exc)
-    if exception_class == "FreeTeamUnavailableError":
+    # edition:personal begin free-team
+    if exception_class in {
+        "FreeTeamUnavailableError",
+        "FreeTeamQuotaExhausted",
+        "RequestBudgetInsufficient",
+    }:
         reason = _safe_free_team_reason_code(exc)
         provider_code = (
             reason if reason.startswith("free_team_") else f"free_team_{reason}"
@@ -167,6 +208,22 @@ def _fixed_failure(
             provider_code,
             exception_class=exception_class,
             stage=stage,
+            exception_source=exception_source,
+        )
+    # edition:personal end free-team
+    from .agent_route_fallback_policy import RoutePreflightFailure
+    if isinstance(exc, RoutePreflightFailure):
+        # A trusted boundary refused before sending anything. Its code is the
+        # reason the route is unusable, so keep it instead of collapsing every
+        # refusal into provider_exception: callers rest exhausted routes by code.
+        code = exc.code if isinstance(exc.code, str) else "provider_exception"
+        if code == "connect_timeout":
+            return EphemeralGenerationFailure(
+                "timeout", "timeout", exception_class=exception_class, stage=stage,
+                exception_source=exception_source,
+            )
+        return EphemeralGenerationFailure(
+            "provider_unavailable", code, exception_class=exception_class, stage=stage,
             exception_source=exception_source,
         )
     if isinstance(exc, ModelOutputIncompleteError):
@@ -301,11 +358,17 @@ async def _invoke_ephemeral_method(
     prompt: str,
     *,
     system_prompt: str,
+    max_output_tokens: int | None = None,
     stage: list[str] | None = None,
+    image: Any = None,
 ) -> Optional[str]:
-    kwargs = {}
+    kwargs: dict[str, Any] = {}
+    if image is not None:
+        kwargs["image_data"] = image
     if _method_accepts_keyword(method, "system_prompt"):
         kwargs["system_prompt"] = system_prompt
+    if max_output_tokens is not None and _method_accepts_keyword(method, "max_tokens"):
+        kwargs["max_tokens"] = max(1, int(max_output_tokens))
 
     if stage is not None:
         stage[0] = "before_request"
@@ -326,9 +389,11 @@ async def generate_ephemeral_text_with_llm_client(
     system_prompt: Optional[str] = None,
     timeout_seconds: Optional[float] = 20.0,
     provenance: Optional[dict[str, Any]] = None,
+    max_output_tokens: int | None = None,
     max_requests: int | None = None,
     track_request_count: bool = False,
     raise_on_error: bool = False,
+    image: Any = None,
 ) -> Optional[str]:
     """生成するが、通常の会話履歴へ入力・出力を保存しない。
 
@@ -356,7 +421,7 @@ async def generate_ephemeral_text_with_llm_client(
         nonlocal status
         for method_name in _EPHEMERAL_METHOD_NAMES:
             method = _get_explicit_method(llm_client, method_name)
-            if method is None:
+            if method is None or image is not None and not _method_accepts_keyword(method, "image_data"):
                 continue
             try:
                 current_stage[0] = "before_request"
@@ -365,7 +430,9 @@ async def generate_ephemeral_text_with_llm_client(
                     method,
                     prompt,
                     system_prompt=effective_system_prompt,
+                    max_output_tokens=max_output_tokens,
                     stage=current_stage,
+                    image=image,
                 )
                 budget.checkpoint()
                 status = "completed" if value else "empty"
@@ -385,8 +452,9 @@ async def generate_ephemeral_text_with_llm_client(
                 status = "failed"
                 if raise_on_error:
                     failure = _fixed_failure(exc, stage=current_stage[0])
-                    logger.warning(
-                        "履歴非保存LLM呼び出しに失敗しました method=%s code=%s exception_class=%s stage=%s source=%s",
+                    logger.log(
+                        _failure_log_level(),
+                        "履歴非保存LLM呼び出しに失敗しました method=%s failure_code=%s exception_class=%s stage=%s source=%s",
                         method_name,
                         failure.code,
                         failure.exception_class,
@@ -396,7 +464,7 @@ async def generate_ephemeral_text_with_llm_client(
                     raise failure from None
                 failure = _fixed_failure(exc, stage=current_stage[0])
                 logger.warning(
-                    "履歴非保存LLM呼び出しに失敗しました method=%s code=%s exception_class=%s stage=%s source=%s",
+                    "履歴非保存LLM呼び出しに失敗しました method=%s failure_code=%s exception_class=%s stage=%s source=%s",
                     method_name,
                     failure.code,
                     failure.exception_class,
@@ -443,8 +511,9 @@ async def generate_ephemeral_text_with_llm_client(
         status = "failed"
         failure = _fixed_failure(exc, stage=current_stage[0])
         if raise_on_error:
-            logger.warning(
-                "履歴非保存LLM呼び出しに失敗しました code=%s exception_class=%s stage=%s source=%s",
+            logger.log(
+                _failure_log_level(),
+                "履歴非保存LLM呼び出しに失敗しました failure_code=%s exception_class=%s stage=%s source=%s",
                 failure.code,
                 failure.exception_class,
                 failure.stage,
@@ -452,7 +521,7 @@ async def generate_ephemeral_text_with_llm_client(
             )
             raise failure from None
         logger.warning(
-            "履歴非保存LLM呼び出しに失敗しました code=%s exception_class=%s stage=%s source=%s",
+            "履歴非保存LLM呼び出しに失敗しました failure_code=%s exception_class=%s stage=%s source=%s",
             failure.code,
             failure.exception_class,
             failure.stage,

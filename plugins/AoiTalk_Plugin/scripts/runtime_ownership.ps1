@@ -114,12 +114,9 @@ function Assert-OwnIdentity {
         [string](Get-ObjectValue $identity "profile") -ne $script:ProfileName) {
         throw "AoiTalk runtime ownership mismatch: marker does not match this 41 checkout, entry, alias, and profile; runtime was left untouched."
     }
-    $markerTunnelId = [string](Get-ObjectValue $identity "tunnel_id")
-    if (-not [string]::IsNullOrWhiteSpace($markerTunnelId) -and
-        -not [string]::IsNullOrWhiteSpace([string]$script:TunnelId) -and
-        $markerTunnelId -ne [string]$script:TunnelId) {
-        throw "AoiTalk runtime ownership mismatch: identity marker is bound to another tunnel ID; runtime was left untouched."
-    }
+    # The plugin .env is the sole source of truth for the tunnel ID. A legacy
+    # tunnel_id in the identity marker is ignored here and stripped on startup;
+    # ownership is proven by repo/entry/alias/profile, not by a copied ID.
 }
 
 function Assert-StatusOwnership($Status, [switch]$CheckTunnelId, [switch]$RequireTunnelId) {
@@ -150,23 +147,26 @@ function Assert-StatusOwnership($Status, [switch]$CheckTunnelId, [switch]$Requir
         }
     }
 
+    # Tunnel ID is intentionally not an ownership criterion: the .env value is
+    # authoritative and a stale ID in tunnel-client state is rebound by
+    # `runtimes connect` instead of blocking startup. Callers that need to know
+    # whether the running runtime already uses the .env ID use
+    # Test-StatusTunnelIdMatches. -CheckTunnelId/-RequireTunnelId are retained
+    # for call-site compatibility and no longer throw on a stale copy.
+}
+
+function Test-StatusTunnelIdMatches($Status) {
     $expectedTunnelId = [string]$script:TunnelId
-    if (($CheckTunnelId -or $RequireTunnelId) -and -not [string]::IsNullOrWhiteSpace($expectedTunnelId)) {
-        $actualTunnelId = Get-ObjectValue $Status "tunnel_id"
-        if ([string]::IsNullOrWhiteSpace([string]$actualTunnelId)) {
-            if ($RequireTunnelId) {
-                throw "AoiTalk runtime ownership mismatch: tunnel-client status has no verifiable tunnel_id; runtime was left untouched."
-            }
-        } elseif ([string]$actualTunnelId -ne $expectedTunnelId) {
-            throw "AoiTalk runtime ownership mismatch: tunnel-client status tunnel_id does not match the configured AoiTalk tunnel; runtime was left untouched."
-        }
-        if (Test-ObjectHasProperty $process "tunnel_id") {
-            $processTunnelId = Get-ObjectValue $process "tunnel_id"
-            if ([string]$processTunnelId -ne $expectedTunnelId) {
-                throw "AoiTalk runtime ownership mismatch: tunnel-client process.tunnel_id does not match the configured AoiTalk tunnel; runtime was left untouched."
-            }
-        }
+    if ([string]::IsNullOrWhiteSpace($expectedTunnelId)) { return $false }
+    $actualTunnelId = Get-ObjectValue $Status "tunnel_id"
+    if ([string]$actualTunnelId -ne $expectedTunnelId) { return $false }
+    $process = Get-ObjectValue $Status "process"
+    if (Test-ObjectHasProperty $process "tunnel_id") {
+        $processTunnelId = Get-ObjectValue $process "tunnel_id"
+        if (-not [string]::IsNullOrWhiteSpace([string]$processTunnelId) -and
+            [string]$processTunnelId -ne $expectedTunnelId) { return $false }
     }
+    return $true
 }
 
 function Get-ClientAliasEntries($List) {
@@ -208,13 +208,8 @@ function Assert-ListedAliasOwnership($List) {
             throw "AoiTalk runtime ownership mismatch: tunnel-client alias registry assigns '$script:RuntimeAlias' to another profile; runtime was left untouched."
         }
         Assert-ReportedProfilePath $entry "profile_path" "alias registry"
-        $expectedTunnelId = [string]$script:TunnelId
-        $listedTunnelId = Get-ObjectValue $entry "tunnel_id"
-        if (-not [string]::IsNullOrWhiteSpace($expectedTunnelId) -and
-            -not [string]::IsNullOrWhiteSpace([string]$listedTunnelId) -and
-            [string]$listedTunnelId -ne $expectedTunnelId) {
-            throw "AoiTalk runtime ownership mismatch: tunnel-client alias registry tunnel_id does not match the configured AoiTalk tunnel; runtime was left untouched."
-        }
+        # A stale tunnel_id in the alias registry is rebound from .env by
+        # `runtimes connect`; it does not block ownership verification.
     }
     return ($entries.Count -gt 0)
 }

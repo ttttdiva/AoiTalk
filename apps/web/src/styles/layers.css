@@ -1,0 +1,154 @@
+.login .login-feedback {
+  min-block-size: 2lh;
+  font-size: var(--text-support);
+  display: grid;
+  align-items: center;
+  margin-block: -10px;
+}
+.login input[aria-invalid=true] { border-color: var(--destructive); }
+
+[data-layer=menu] {
+  max-inline-size: calc(100vw - 16px);
+  max-block-size: calc(100dvh - 16px);
+  overscroll-behavior: contain;
+}
+dialog[data-layer=menu] {
+  color: var(--foreground);
+  background-color: var(--background);
+  border: 1px solid var(--border);
+  border-radius: var(--menu-radius, 10px);
+  box-shadow: var(--menu-shadow, 0 8px 28px rgb(0 0 0 / 18%));
+}
+[data-layer=menu] :is(button,[role=option]):focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: -2px;
+}
+[data-layer=menu] :is(button:enabled,[role=option]):hover {
+  background-color: color-mix(in srgb, var(--foreground) 7%, var(--background));
+}
+[data-layer=menu] :is([aria-checked=true],[aria-selected=true]) {
+  color: var(--accent-foreground);
+  background-color: var(--accent);
+}
+[data-layer][data-leaving], [data-layer][data-leaving] *,
+[data-layer][data-leaving]::backdrop { pointer-events: none; }
+[data-layer=menu][data-leaving]::backdrop { background: transparent; }
+
+@media (prefers-reduced-motion: no-preference) {
+  /* Menus, popovers and pickers: fade in and drop from the anchor; fade out a little faster. */
+  [data-layer=menu]:not([data-leaving]) {
+    animation: enter-menu var(--motion-enter) var(--ease-enter);
+  }
+  [data-layer=menu][data-dropdown-side=right]:not([data-leaving]) {
+    animation: enter-side-menu var(--motion-slide) var(--ease-enter);
+  }
+  /* Kept apart: an older engine without :popover-open drops only this rule. */
+  :popover-open:not([data-layer],[data-combo-popup],dialog) {
+    animation: enter-menu var(--motion-enter) var(--ease-enter);
+  }
+  dialog[data-layer=menu]:not([data-leaving]) {
+    transition: opacity var(--motion-quick) var(--ease-exit), display var(--motion-quick) allow-discrete;
+  }
+  dialog[data-layer=menu]:not([open]) { animation: none; pointer-events: none; }
+  details[data-dropdown][open] > summary + :is(div,form),
+  details[open] > summary[aria-label] + div,
+  [role=listbox]:not(dialog *, [data-layer] *, [data-combo-popup] *, [popover] *) {
+    animation: enter-menu var(--motion-enter) var(--ease-enter);
+  }
+  @supports selector(details::details-content) {
+    details[data-dropdown]::details-content,
+    details:has(> summary[aria-label] + div)::details-content {
+      display: block;
+      transition: content-visibility var(--motion-quick) allow-discrete;
+    }
+    details[data-dropdown]:not([open]) > summary + :is(div,form),
+    details:not([open]) > summary[aria-label] + div {
+      transition: opacity var(--motion-quick) var(--ease-exit), translate var(--motion-quick) var(--ease-exit);
+      opacity: 0;
+      translate: 0 calc(-1 * var(--motion-rise));
+      pointer-events: none;
+    }
+  }
+  /* Sections that open inside a page grow and fade in, and shrink a little faster. */
+  @supports (interpolate-size: allow-keywords) {
+    details:not([data-dropdown], :has(> summary[aria-label] + div)) { interpolate-size: allow-keywords; }
+    details:not([data-dropdown], :has(> summary[aria-label] + div))::details-content {
+      block-size: 0;
+      overflow: clip;
+      opacity: 0;
+      transition: block-size var(--motion-quick) var(--ease-exit), opacity var(--motion-quick) var(--ease-exit),
+        content-visibility var(--motion-quick) allow-discrete;
+    }
+    details[open]:not([data-dropdown], :has(> summary[aria-label] + div))::details-content {
+      block-size: auto;
+      opacity: 1;
+      transition-duration: var(--motion-enter);
+      transition-timing-function: var(--ease-enter);
+    }
+  }
+  /* Dialogs: fade in and rise; the backdrop fades with them. */
+  dialog[data-layer=modal]:not([data-leaving]) {
+    transition: opacity var(--motion-enter) var(--ease-enter), translate var(--motion-enter) var(--ease-enter),
+      display var(--motion-enter) allow-discrete, overlay var(--motion-enter) allow-discrete;
+  }
+  dialog[data-layer=modal]::backdrop {
+    transition: opacity var(--motion-enter) var(--ease-enter),
+      display var(--motion-enter) allow-discrete, overlay var(--motion-enter) allow-discrete;
+  }
+  dialog[data-layer=modal]:not([open],[data-leaving]), dialog[data-layer=menu]:not([open],[data-leaving]),
+  dialog[data-layer=modal]:not([open],[data-leaving])::backdrop { opacity: 0; }
+  /* A dialog that stays mounted closes like the others: quicker, and sinking back. */
+  dialog[data-layer=modal]:not([open],[data-leaving]) { translate: 0 var(--motion-rise); }
+  dialog[data-layer=modal]:not([open],[data-leaving]),
+  dialog[data-layer=modal]:not([open],[data-leaving])::backdrop {
+    transition-duration: var(--motion-quick);
+    transition-timing-function: var(--ease-exit);
+  }
+  dialog[data-layer=modal][data-leaving]::backdrop { animation: fade-backdrop var(--motion-quick) var(--ease-exit) forwards; }
+  @starting-style {
+    [data-layer=modal]:not([data-leaving],[data-continued]) { opacity: 0; translate: 0 var(--motion-rise); }
+    dialog[data-layer=modal]:not([data-leaving],[data-continued])::backdrop { opacity: 0; }
+  }
+  @supports (appearance: base-select) {
+    select:not([multiple],[size])::picker(select) {
+      transition: opacity var(--motion-enter) var(--ease-enter), translate var(--motion-enter) var(--ease-enter),
+        display var(--motion-enter) allow-discrete, overlay var(--motion-enter) allow-discrete;
+    }
+    select:not([multiple],[size]):not(:open)::picker(select) { opacity: 0; translate: 0 calc(-1 * var(--motion-rise)); }
+    @starting-style {
+      select:not([multiple],[size]):open::picker(select) { opacity: 0; translate: 0 calc(-1 * var(--motion-rise)); }
+    }
+  }
+  [role=alert], [data-motion=enter] {
+    animation: enter-rise var(--motion-enter) var(--ease-enter);
+  }
+  [data-motion=reveal] {
+    animation: enter-fade var(--motion-enter) var(--ease-enter);
+  }
+  [data-motion=spin] {
+    animation: motion-spin var(--motion-turn) infinite;
+  }
+  [data-motion=pulse] {
+    animation: motion-pulse var(--motion-pulse) infinite;
+  }
+}
+@keyframes fade-backdrop { to { opacity: 0; } }
+@keyframes enter-menu { from { opacity: 0; translate: 0 calc(-1 * var(--motion-rise)); } }
+@keyframes enter-side-menu { from { opacity: 0; translate: calc(-2 * var(--motion-rise)) 0; } }
+@keyframes enter-rise { from { opacity: 0; translate: 0 var(--motion-rise); } }
+@keyframes enter-fade { from { opacity: 0; } }
+@keyframes motion-spin { to { transform: rotate(360deg); } }
+@keyframes motion-pulse {
+  0%, 100% { opacity: .5; }
+  50% { opacity: .95; }
+}
+@keyframes motion-bounce {
+  0%, 80%, 100% { transform: translateY(0); opacity: .45; }
+  40% { transform: translateY(calc(-1 * var(--motion-rise))); opacity: 1; }
+}
+@keyframes motion-stripes { to { background-position: 28px 0, 0 0; } }
+@keyframes motion-progress {
+  from { transform: translateX(-55%); }
+  to { transform: translateX(215%); }
+}
+@keyframes motion-draw { to { stroke-dashoffset: 0; } }

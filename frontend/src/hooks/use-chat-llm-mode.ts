@@ -1,5 +1,6 @@
 "use client";
 
+import { effortLabel, isNamedEffort } from "@/lib/effort-labels";
 import { useCallback, useEffect, useRef } from "react";
 import useSWR from "swr";
 import { getLlmMode, setLlmMode, type LlmMode } from "@/lib/chat-api";
@@ -172,7 +173,7 @@ export function useChatLlmMode() {
         const result = await setLlmMode(nextMode);
         await mutate(normalizeLlmMode(result), { revalidate: false });
         toast.success(
-          `LLM mode: ${result.labels?.[result.mode] ?? result.mode}`,
+          `推論の強さを変更しました: ${isNamedEffort(result.mode) ? effortLabel(result.mode) : (result.labels?.[result.mode] ?? result.mode)}`,
         );
       } catch (err) {
         console.error("LLMモード切り替えに失敗:", err);

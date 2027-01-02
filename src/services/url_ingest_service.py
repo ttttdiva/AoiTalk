@@ -1,7 +1,7 @@
 """再利用可能なURL直接取得サービス。
 
 検索結果の推測と、元URLから取得できた事実を混同しないため、URLごとに
-直接取得結果を独立して返す。X は公開API群、GitHubとHugging Faceは
+直接取得結果を独立して返す。GitHubとHugging Faceは
 リポジトリAPIとREADMEを優先して試す。Civitaiのモデルページは公開REST APIを使う。
 """
 
@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import asyncio
 import errno
-import html
 import http.client
 import ipaddress
 import inspect
@@ -31,7 +30,8 @@ import certifi
 import httpx
 from bs4 import BeautifulSoup
 
-from .deep_research_service import DeepResearchSearchClient, DeepResearchSource
+from .. import feature_modules
+from .deep_research_service import DeepResearchSearchClient
 from .outbound_privacy_service import (
     EgressDescriptor,
     ExternalProviderBlocked,
@@ -39,15 +39,8 @@ from .outbound_privacy_service import (
     PrivacyError,
     get_privacy_policy_context,
 )
-from .yahoo_realtime_search_service import canonicalize_x_url, x_status_id
-from .x_cookie_service import (
-    XCookieResolution,
-    load_global_x_cookie,
-    resolve_x_cookie,
-)
 
 
-_X_HOSTS = {"x.com", "www.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com"}
 _GITHUB_HOSTS = {"github.com", "www.github.com"}
 _HUGGING_FACE_HOSTS = {"huggingface.co", "www.huggingface.co"}
 _CIVITAI_HOSTS = {
@@ -84,6 +77,7 @@ class UrlFetchResult:
     thread_context: list[str] = field(default_factory=list)
     external_links: list[str] = field(default_factory=list)
     media_descriptions: list[str] = field(default_factory=list)
+    preview_images: list[dict[str, Any]] = field(default_factory=list)
     # JSON is kept as a parsed, bounded response for public metadata callers.
     # ``body`` remains the textual excerpt used by the historical clip path.
     json_data: Any = None
@@ -91,6 +85,11 @@ class UrlFetchResult:
     response_headers: dict[str, str] = field(default_factory=dict)
     error: str = ""
     acquisition_status: str = "fetch_failed"
+    fetched_at: str = ""
+    backend: str = ""
+    markdown: str = ""
+    content_digest: str = ""
+    quality: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.success:
@@ -106,6 +105,20 @@ class _ByteBudgetExceeded(ValueError):
 
 class _TransportCancelled(Exception):
     """Raised inside the synchronous pinned transport after ``cancel()``."""
+
+
+class _IdleConnectionClosed(ConnectionResetError):
+    """A previously idle connection dropped before giving response headers."""
+
+
+def _public_http_response(response: httpx.Response) -> bool:
+    headers = response.headers
+    directives = {part.partition("=")[0].strip().lower() for part in headers.get("cache-control", "").split(",")}
+    vary = {part.strip().lower() for part in headers.get("vary", "").split(",")}
+    return not ("set-cookie" in headers or "set-cookie2" in headers
+                or directives & {"private", "no-store", "no-cache"}
+                or vary & {"*", "cookie", "authorization"}
+                or response.url.query)
 
 
 def _consume_transport_task(task: asyncio.Task[Any]) -> None:
@@ -182,26 +195,45 @@ class _ByteBudget:
                 self.used = max(0, self.used - unused)
 
 
-class UrlIngestService:
+class _SpecialSources:
+    """個別の取得元を足す差し込み口。登録が無ければ汎用の取得だけを使う。"""
+
+    async def _request_credential(self, session: Any, user_id: UUID, urls) -> Any:
+        """この依頼の間だけ使う認証情報。"""
+        return None
+
+    async def _fetch_special(
+        self, client: httpx.AsyncClient, url: str, *,
+        user_id: UUID | None, session: Any, credential: Any,
+    ) -> UrlFetchResult | None:
+        """専用の読み方がある URL の結果。扱わない URL は ``None``。"""
+        return None
+
+
+class UrlIngestService(*feature_modules.url_ingest_mixins(), _SpecialSources):
     def __init__(
         self,
         *,
         timeout_seconds: float = 25.0,
         max_body_chars: int = 60_000,
         max_total_bytes: int | None = None,
+        max_response_bytes: int = 8 * 1024 * 1024,
         checkpoint: Callable[..., Any] | None = None,
         config: Any = None,
         privacy_gateway: OutboundPrivacyGateway | None = None,
         yahoo_search_client: DeepResearchSearchClient | None = None,
         session_context: Mapping[str, Any] | None = None,
         project_metadata: Mapping[str, Any] | None = None,
+        acquisition_tool_name: str = "web_search",
     ):
         self.timeout = httpx.Timeout(timeout_seconds, connect=8.0)
         self.max_body_chars = max_body_chars
         self.max_total_bytes = None if max_total_bytes is None else max(0, int(max_total_bytes))
+        self.max_response_bytes = max(0, int(max_response_bytes))
         self._byte_budget = _ByteBudget(self.max_total_bytes)
         self.checkpoint = checkpoint
         self.config = config
+        self.acquisition_tool_name = acquisition_tool_name
         self.session_context = (
             dict(session_context) if isinstance(session_context, Mapping) else None
         )
@@ -235,6 +267,7 @@ class UrlIngestService:
         self._cancel_event = threading.Event()
         self._active_connections_lock = threading.RLock()
         self._active_connections: set[Any] = set()
+        self._pinned_connection_pool = None
 
     def cancel(self) -> None:
         """Abort in-flight pinned requests and prevent new transport work."""
@@ -371,14 +404,12 @@ class UrlIngestService:
                 # Preserve the simple call shape used by direct callers and
                 # older test doubles.
                 return await asyncio.gather(*(self._fetch_one(client, url) for url in urls))
-            x_cookie = None
-            if user_id is not None and session is not None and any(
-                (urlsplit(url).hostname or "").casefold() in _X_HOSTS for url in urls
-            ):
+            credential = None
+            if user_id is not None and session is not None:
                 # One request-scoped DB lookup is shared by all URL tasks;
                 # AsyncSession must not be used concurrently by each gather
                 # branch.
-                x_cookie = await resolve_x_cookie(session, user_id)
+                credential = await self._request_credential(session, user_id, urls)
             return await asyncio.gather(
                 *(
                     self._fetch_one(
@@ -386,7 +417,7 @@ class UrlIngestService:
                         url,
                         user_id=user_id,
                         session=session,
-                        x_cookie=x_cookie,
+                        credential=credential,
                     )
                     for url in urls
                 )
@@ -399,19 +430,16 @@ class UrlIngestService:
         *,
         user_id: UUID | None = None,
         session: Any = None,
-        x_cookie: XCookieResolution | None = None,
+        credential: Any = None,
     ) -> UrlFetchResult:
         host = urlsplit(url).hostname or ""
         try:
             await self._assert_public_url(url)
-            if host.casefold() in _X_HOSTS:
-                return await self._fetch_x(
-                    client,
-                    url,
-                    user_id=user_id,
-                    session=session,
-                    x_cookie=x_cookie,
-                )
+            special = await self._fetch_special(
+                client, url, user_id=user_id, session=session, credential=credential
+            )
+            if special is not None:
+                return special
             if host.casefold() in _GITHUB_HOSTS:
                 github = await self._fetch_github(client, url)
                 if github.success:
@@ -497,7 +525,152 @@ class UrlIngestService:
             "fetch_failed": "本文の取得に失敗しました",
         }.get(status, "本文の取得に失敗しました")
 
+    def _uses_custom_transport(self) -> bool:
+        """True when a caller/test subclassed or monkeypatched the low-level transport."""
+        return (
+            "_safe_get" in self.__dict__
+            or type(self)._safe_get is not UrlIngestService._safe_get
+            or UrlIngestService._pinned_request is not _DEFAULT_PINNED_REQUEST
+            or UrlIngestService._resolve_public_url is not _DEFAULT_RESOLVE_PUBLIC_URL
+        )
+
+    def _shared_ledger_adapter(self):
+        if self.max_total_bytes is None:
+            return None
+        budget = self._byte_budget
+
+        class _LedgerAdapter:
+            def __init__(self, wire_budget):
+                self.wire_budget = wire_budget
+
+            async def consume(self, _kind, _amount=1):
+                return self.wire_budget.remaining
+
+        return _LedgerAdapter(budget)
+
+    @staticmethod
+    def _status_from_acquisition_reason(reason: str | None) -> str:
+        mapping = {
+            "http_401": "auth_required",
+            "http_403": "access_denied",
+            "http_404": "deleted",
+            "http_410": "deleted",
+            "http_429": "rate_limited",
+            "policy_denied": "privacy_blocked",
+            "authority_revoked": "privacy_blocked",
+            "ssrf_blocked": "ssrf_blocked",
+            "size_cap_exceeded": "byte_budget_exhausted",
+            "budget_exceeded": "byte_budget_exhausted",
+            "unsupported_format": "unsupported_content",
+            "unsupported_scanned": "unsupported_content",
+            "document_unreadable": "unsupported_content",
+            "low_quality": "inaccessible",
+            "empty_body": "empty_body",
+            "timeout": "network_error",
+            "deadline_exceeded": "network_error",
+            "connection_reset": "network_error",
+            "network_error": "network_error",
+            "parse_error": "parse_failed",
+        }
+        return mapping.get(str(reason or "").casefold(), "fetch_failed")
+
+    def _extract_html_with_acquisition(self, html_text: str, url: str) -> tuple[str, str, list[str], str]:
+        """Extract clean body text, markdown, and links using web_acquisition."""
+        try:
+            from .web_acquisition.extractors import ScraplingExtractor, http_extract
+            from .web_acquisition.models import AcquireOptions
+            from .web_acquisition.sanitizer import sanitize
+
+            cleaned = sanitize(html_text, url)
+            options = AcquireOptions(main_content_only=True)
+            extraction = None
+            try:
+                extraction = ScraplingExtractor().extract(cleaned, url, options, allow_adaptive=False)
+            except Exception:
+                extraction = None
+            if extraction is None or not extraction.text.strip():
+                extraction = http_extract(cleaned, url, options)
+            return (
+                extraction.text or "",
+                extraction.markdown or "",
+                list(extraction.links or []),
+                extraction.title or "",
+            )
+        except Exception:
+            return "", "", [], ""
+
+    async def _acquire_via_shared_service(
+        self,
+        url: str,
+        *,
+        max_body_chars: int | None = None,
+    ):
+        from .web_acquisition.integration import acquire_document
+
+        # Checkpoint must still run when configured (e.g. Imozuru cancellation).
+        if self.checkpoint is not None:
+            result = self.checkpoint("before_acquire")
+            if inspect.isawaitable(result):
+                await result
+
+        timeout = float(getattr(self.timeout, "read", None) or 25.0)
+        return await acquire_document(
+            url,
+            config=self.config,
+            privacy_gateway=self._privacy_gateway,
+            timeout_seconds=timeout,
+            ledger=self._shared_ledger_adapter(),
+            allow_dynamic_fallback=True,
+            tool_name=self.acquisition_tool_name,
+        )
+
     async def _fetch_html(self, client: httpx.AsyncClient, url: str) -> UrlFetchResult:
+        if not self._uses_custom_transport():
+            try:
+                doc = await self._acquire_via_shared_service(url, max_body_chars=self.max_body_chars)
+                if doc.ok and len((doc.text or "").strip()) >= 80:
+                    meta = doc.metadata if isinstance(doc.metadata, dict) else {}
+                    preview_images = []
+                    if doc.sanitized_html:
+                        soup = BeautifulSoup(doc.sanitized_html, "html.parser")
+                        for attr, name in (("property", "og:image"), *feature_modules.card_meta_keys("image")):
+                            image = self._meta(soup, attr, name)
+                            if image:
+                                preview_images.append({"url": urljoin(doc.final_url or url, image), "kind": name})
+                    return UrlFetchResult(
+                        requested_url=url,
+                        final_url=doc.final_url or url,
+                        success=True,
+                        provider=doc.backend or "web_acquisition",
+                        title=doc.title or str(meta.get("title") or ""),
+                        og_title=str(meta.get("og:title") or doc.title or ""),
+                        og_description=str(meta.get("og:description") or meta.get("description") or ""),
+                        preview_images=preview_images,
+                        body=(doc.text or "")[: self.max_body_chars],
+                        markdown=(doc.markdown or "")[: self.max_body_chars],
+                        external_links=list(doc.links or [])[:100],
+                        status_code=int(doc.status) if str(doc.status).isdigit() else 200,
+                        fetched_at=doc.fetched_at.isoformat() if doc.fetched_at else "",
+                        backend=doc.backend or "",
+                        content_digest=doc.content_digest or "",
+                        quality=dict(doc.quality or {}),
+                    )
+                if doc.failure_reason in {"policy_denied", "authority_revoked"}:
+                    raise PrivacyError("外部送信がプライバシーポリシーで拒否されました")
+                if doc.failure_reason == "ssrf_blocked":
+                    raise ValueError("公開IPアドレスを解決できません")
+                if doc.failure_reason in {"size_cap_exceeded", "budget_exceeded"}:
+                    raise _ByteBudgetExceeded("取得全体のサイズ上限に達しました")
+                if doc.failure_reason == "unsupported_format":
+                    raise ValueError(f"本文として扱えないContent-Typeです: {doc.media_type or '不明'}")
+                raise ValueError("本文を必要な水準で取得できませんでした")
+            except (ExternalProviderBlocked, PrivacyError, _ByteBudgetExceeded, asyncio.CancelledError):
+                raise
+            except ValueError:
+                raise
+            except Exception as exc:
+                raise ValueError("本文の取得に失敗しました") from exc
+
         response = await self._safe_get(client, url)
         response.raise_for_status()
         content_type = response.headers.get("content-type", "")
@@ -507,11 +680,24 @@ class UrlIngestService:
         title = soup.title.get_text(" ", strip=True) if soup.title else ""
         og_title = self._meta(soup, "property", "og:title")
         og_description = self._meta(soup, "property", "og:description")
-        for tag in soup(["script", "style", "noscript", "svg"]):
-            tag.decompose()
-        main = soup.find("article") or soup.find("main") or soup.body or soup
-        body = re.sub(r"\n{3,}", "\n\n", main.get_text("\n", strip=True))[: self.max_body_chars]
+        preview_images = []
+        for attr, name in (("property", "og:image"), *feature_modules.card_meta_keys("image")):
+            image = self._meta(soup, attr, name)
+            if image:
+                preview_images.append({"url": urljoin(str(response.url), image), "kind": name})
         links = self._external_links(soup, str(response.url))
+        acq_body, acq_md, acq_links, acq_title = self._extract_html_with_acquisition(response.text, str(response.url))
+        if acq_body:
+            body = acq_body[: self.max_body_chars]
+            title = title or acq_title
+            for link in acq_links:
+                if link not in links:
+                    links.append(link)
+        else:
+            for tag in soup(["script", "style", "noscript", "svg"]):
+                tag.decompose()
+            main = soup.find("article") or soup.find("main") or soup.body or soup
+            body = re.sub(r"\n{3,}", "\n\n", main.get_text("\n", strip=True))[: self.max_body_chars]
         if len(body.strip()) < 80:
             raise ValueError("本文を必要な水準で取得できませんでした")
         return UrlFetchResult(
@@ -521,9 +707,57 @@ class UrlIngestService:
             title=title,
             og_title=og_title,
             og_description=og_description,
+            preview_images=preview_images,
             body=body,
-            external_links=links,
+            markdown=acq_md[: self.max_body_chars] if acq_md else "",
+            external_links=links[:100],
+            backend="scrapling" if acq_body else "http",
         )
+
+    def _public_shell_check(self, soup: BeautifulSoup, title: str, body: str) -> bool:
+        shell_text = f"{title}\n{body}".casefold()
+        normalized_title = re.sub(r"\s+", " ", title).strip().casefold()
+        title_shell = bool(
+            re.fullmatch(
+                r"(?:login|required sign in|sign in|log in|access denied|captcha|verify you are human|cloudflare(?: challenge)?|paywall|ログイン|認証してください)(?:\s*[-|:].*)?",
+                normalized_title,
+            )
+        )
+        body_length = len(body.strip())
+        short_shell_markers = (
+            "sign in",
+            "log in",
+            "login",
+            "captcha",
+            "access denied",
+            "verify you are human",
+            "enable javascript",
+            "paywall",
+            "cloudflare",
+            "ログイン",
+            "認証してください",
+        )
+        has_auth_form = False
+        for form in soup.find_all("form"):
+            form_text = form.get_text(" ", strip=True).casefold()
+            form_action = str(form.get("action") or "").casefold()
+            input_types = {
+                str(node.get("type") or "text").casefold()
+                for node in form.find_all("input")
+            }
+            if (
+                {"password", "email"} & input_types
+                or "login" in form_action
+                or "sign-in" in form_action
+                or any(marker in form_text for marker in ("sign in", "log in", "login", "captcha", "ログイン"))
+            ):
+                has_auth_form = True
+                break
+        short_shell = body_length < 200 and any(
+            marker in shell_text for marker in short_shell_markers
+        )
+        form_shell = has_auth_form and body_length < 600
+        return title_shell or short_shell or form_shell or body_length < 80
 
     async def fetch_public(
         self,
@@ -549,6 +783,113 @@ class UrlIngestService:
                 error="URLが空です",
                 acquisition_status="fetch_failed",
             )
+        requested_kind = str(kind or "auto").strip().lower()
+        if requested_kind not in {"auto", "html", "json"}:
+            return UrlFetchResult(
+                requested_url=requested_url,
+                final_url=requested_url,
+                error=self._status_message("fetch_failed"),
+                acquisition_status="fetch_failed",
+            )
+
+        if requested_kind in {"auto", "html"} and not self._uses_custom_transport():
+            try:
+                doc = await self._acquire_via_shared_service(requested_url, max_body_chars=max_body_chars)
+                media_lower = (doc.media_type or "").casefold()
+                if requested_kind == "auto" and doc.failure_reason == "unsupported_format" and "json" in media_lower:
+                    pass  # Fall through to strict JSON transport below.
+                else:
+                    final_url = doc.final_url or requested_url
+                    status_code = int(doc.status) if str(doc.status).isdigit() else 0
+                    meta = doc.metadata if isinstance(doc.metadata, dict) else {}
+                    title = str(doc.title or meta.get("title") or "")
+                    og_title = str(meta.get("og:title") or title)
+                    og_description = str(meta.get("og:description") or meta.get("description") or "")
+                    author = str(meta.get("author") or meta.get("citation_author") or "")
+                    published_at = str(
+                        meta.get("article:published_time")
+                        or meta.get("citation_publication_date")
+                        or meta.get("date")
+                        or ""
+                    )
+                    links = list(doc.links or [])
+                    is_shell = False
+                    if doc.sanitized_html:
+                        soup = BeautifulSoup(doc.sanitized_html, "html.parser")
+                        doi_url = self._citation_doi_url(self._meta(soup, "name", "citation_doi"))
+                        if doi_url and doi_url not in links:
+                            links.insert(0, doi_url)
+                        for link in self._public_link_hints(soup, final_url):
+                            if link not in links:
+                                links.append(link)
+                            if len(links) >= 100:
+                                break
+                        is_shell = self._public_shell_check(soup, title, doc.text or "")
+                    body = (doc.text or "")[: max_body_chars or self.max_body_chars]
+                    if not doc.ok or is_shell or len(body.strip()) < 80:
+                        acq_status = (
+                            self._status_from_acquisition_reason(doc.failure_reason)
+                            if doc.failure_reason
+                            else ("inaccessible" if body.strip() else "empty_body")
+                        )
+                        return UrlFetchResult(
+                            requested_url=requested_url,
+                            final_url=final_url,
+                            provider=doc.backend or "web_acquisition",
+                            title=title,
+                            og_title=og_title,
+                            og_description=og_description,
+                            body="",
+                            author=author,
+                            published_at=published_at,
+                            external_links=links[:100],
+                            status_code=status_code,
+                            error=self._status_message(acq_status),
+                            acquisition_status=acq_status,
+                            fetched_at=doc.fetched_at.isoformat() if doc.fetched_at else "",
+                            backend=doc.backend or "",
+                            content_digest=doc.content_digest or "",
+                            quality=dict(doc.quality or {}),
+                        )
+                    return UrlFetchResult(
+                        requested_url=requested_url,
+                        final_url=final_url,
+                        success=True,
+                        provider=doc.backend or "web_acquisition",
+                        title=title,
+                        og_title=og_title,
+                        og_description=og_description,
+                        body=body,
+                        markdown=(doc.markdown or "")[: max_body_chars or self.max_body_chars],
+                        author=author,
+                        published_at=published_at,
+                        external_links=links[:100],
+                        status_code=status_code,
+                        acquisition_status="success",
+                        fetched_at=doc.fetched_at.isoformat() if doc.fetched_at else "",
+                        backend=doc.backend or "",
+                        content_digest=doc.content_digest or "",
+                        quality=dict(doc.quality or {}),
+                    )
+            except (ExternalProviderBlocked, PrivacyError):
+                raise
+            except asyncio.CancelledError:
+                self.cancel()
+                raise
+            except Exception as exc:
+                from .web_acquisition.policy import classify_failure
+
+                reason = classify_failure(exc)
+                if reason.value in {"policy_denied", "authority_revoked"}:
+                    raise PrivacyError(str(exc)) from exc
+                acq_status = self._status_from_acquisition_reason(reason.value)
+                return UrlFetchResult(
+                    requested_url=requested_url,
+                    final_url=requested_url,
+                    error=self._status_message(acq_status),
+                    acquisition_status=acq_status,
+                )
+
         # ``_safe_get`` uses the pinned transport and privacy gateway and does
         # not depend on the AsyncClient instance.  A tiny client object keeps
         # the call shape compatible with older embedding/test doubles.
@@ -643,7 +984,7 @@ class UrlIngestService:
                     ("name", "author"),
                     ("name", "citation_author"),
                     ("property", "article:author"),
-                    ("name", "twitter:creator"),
+                    *feature_modules.card_meta_keys("author"),
                 ):
                     author = self._meta(soup, attr, key)
                     if author:
@@ -669,54 +1010,22 @@ class UrlIngestService:
                         links.append(link)
                     if len(links) >= 100:
                         break
-                for tag in soup(["script", "style", "noscript", "svg"]):
-                    tag.decompose()
-                main = soup.find("article") or soup.find("main") or soup.body or soup
-                body = re.sub(r"\n{3,}", "\n\n", main.get_text("\n", strip=True))
-                body = body[: max_body_chars or self.max_body_chars]
-                shell_text = f"{title}\n{body}".casefold()
-                normalized_title = re.sub(r"\s+", " ", title).strip().casefold()
-                title_shell = bool(
-                    re.fullmatch(
-                        r"(?:login|required sign in|sign in|log in|access denied|captcha|verify you are human|cloudflare(?: challenge)?|paywall|ログイン|認証してください)(?:\s*[-|:].*)?",
-                        normalized_title,
-                    )
-                )
-                body_length = len(body.strip())
-                short_shell_markers = (
-                    "sign in",
-                    "log in",
-                    "login",
-                    "captcha",
-                    "access denied",
-                    "verify you are human",
-                    "enable javascript",
-                    "paywall",
-                    "cloudflare",
-                    "ログイン",
-                    "認証してください",
-                )
-                has_auth_form = False
-                for form in soup.find_all("form"):
-                    form_text = form.get_text(" ", strip=True).casefold()
-                    form_action = str(form.get("action") or "").casefold()
-                    input_types = {
-                        str(node.get("type") or "text").casefold()
-                        for node in form.find_all("input")
-                    }
-                    if (
-                        {"password", "email"} & input_types
-                        or "login" in form_action
-                        or "sign-in" in form_action
-                        or any(marker in form_text for marker in ("sign in", "log in", "login", "captcha", "ログイン"))
-                    ):
-                        has_auth_form = True
-                        break
-                short_shell = body_length < 200 and any(
-                    marker in shell_text for marker in short_shell_markers
-                )
-                form_shell = has_auth_form and body_length < 600
-                if title_shell or short_shell or form_shell or body_length < 80:
+                acq_body, acq_md, acq_links, acq_title = self._extract_html_with_acquisition(text, final_url)
+                if acq_body:
+                    body = acq_body[: max_body_chars or self.max_body_chars]
+                    title = title or acq_title
+                    for link in acq_links:
+                        if link not in links:
+                            links.append(link)
+                        if len(links) >= 100:
+                            break
+                else:
+                    for tag in soup(["script", "style", "noscript", "svg"]):
+                        tag.decompose()
+                    main = soup.find("article") or soup.find("main") or soup.body or soup
+                    body = re.sub(r"\n{3,}", "\n\n", main.get_text("\n", strip=True))
+                    body = body[: max_body_chars or self.max_body_chars]
+                if self._public_shell_check(soup, title, body):
                     return UrlFetchResult(
                         requested_url=requested_url,
                         final_url=final_url,
@@ -727,7 +1036,7 @@ class UrlIngestService:
                         body="",
                         author=author,
                         published_at=published_at,
-                        external_links=links,
+                        external_links=links[:100],
                         status_code=status_code,
                         response_headers=response_headers,
                         error="公開本文を確認できないページです",
@@ -742,12 +1051,14 @@ class UrlIngestService:
                     og_title=og_title,
                     og_description=og_description,
                     body=body,
+                    markdown=acq_md[: max_body_chars or self.max_body_chars] if acq_md else "",
                     author=author,
                     published_at=published_at,
-                    external_links=links,
+                    external_links=links[:100],
                     status_code=status_code,
                     response_headers=response_headers,
                     acquisition_status="success" if len(body.strip()) >= 80 else "inaccessible",
+                    backend="scrapling" if acq_body else "http",
                 )
             except (ExternalProviderBlocked, PrivacyError):
                 raise
@@ -970,7 +1281,9 @@ class UrlIngestService:
                 "creator": author or None,
                 "tags": model.get("tags"),
                 "baseModels": model.get("baseModels"),
+                # edition:personal begin nsfw
                 "nsfw": model.get("nsfw"),
+                # edition:personal end nsfw
                 "allowCommercialUse": model.get("allowCommercialUse"),
                 "allowDerivatives": model.get("allowDerivatives"),
                 "stats": self._civitai_stats(model.get("stats")),
@@ -1001,6 +1314,11 @@ class UrlIngestService:
             title=title,
             og_title=title,
             og_description=description[:400],
+            preview_images=[
+                {"url": str(image["url"]), "kind": "civitai", "metadata": image.get("meta") or {}}
+                for image in ((version or {}).get("images") or [])
+                if isinstance(image, dict) and image.get("url") and image.get("type", "image") == "image"
+            ][:4] if isinstance(version, dict) else [],
             body=body[: self.max_body_chars],
             author=author,
             published_at=str(
@@ -1241,10 +1559,14 @@ class UrlIngestService:
         address: str,
         *,
         max_bytes: int | None = None,
+        max_response_bytes: int | None = None,
+        method: str = "GET",
+        cookie_header: str | None = None,
         reservation: _ByteBudgetReservation | None = None,
         cancel_event: threading.Event | None = None,
         active_connections: set[Any] | None = None,
         active_connections_lock: threading.RLock | None = None,
+        connection_pool: Any = None,
     ) -> httpx.Response:
         """Issue one DNS-pinned GET and account every received byte.
 
@@ -1263,6 +1585,12 @@ class UrlIngestService:
 
         actual_read = 0
         connection: Any = None
+        borrowed = False
+        headers_received = False
+        reusable = False
+        pool_key = None
+        if connection_pool is not None and method == "GET" and not (cookie_header or parts.query):
+            pool_key = (parts.scheme, parts.netloc, address)
 
         def is_cancelled() -> bool:
             return bool(cancel_event is not None and cancel_event.is_set())
@@ -1301,10 +1629,10 @@ class UrlIngestService:
                 UrlIngestService._abort_connection(conn)
                 raise _TransportCancelled("URL取得がキャンセルされました")
 
-        def pinned_connect(conn: Any, *, use_tls: bool) -> None:
+        def pinned_connect(conn: Any) -> None:
             if is_cancelled():
                 raise _TransportCancelled("URL取得がキャンセルされました")
-            tls_context = conn._context if use_tls else None
+            tls_context = UrlIngestService._verified_ssl_context() if parts.scheme == "https" else None
             ip = ipaddress.ip_address(address.split("%", 1)[0])
             family = socket.AF_INET6 if ip.version == 6 else socket.AF_INET
             sock = socket.socket(family, socket.SOCK_STREAM)
@@ -1361,7 +1689,7 @@ class UrlIngestService:
                 sock.settimeout(25)
                 if is_cancelled():
                     raise _TransportCancelled("URL取得がキャンセルされました")
-                if use_tls:
+                if tls_context is not None:
                     if active_connections_lock is None:
                         if is_cancelled():
                             raise _TransportCancelled("URL取得がキャンセルされました")
@@ -1449,47 +1777,45 @@ class UrlIngestService:
                 raise
 
         try:
-            if parts.scheme == "https":
-                class PinnedHttpsConnection(http.client.HTTPSConnection):
-                    def connect(self):
-                        pinned_connect(self, use_tls=True)
+            if cookie_header and (parts.scheme != "https" or method not in {"GET", "HEAD"}):
+                raise ValueError("policy_denied")
+            class PinnedConnection(http.client.HTTPConnection):
+                def connect(self):
+                    pinned_connect(self)
 
-                    def send(self, data):
-                        pinned_send(self, data)
+                def send(self, data):
+                    pinned_send(self, data)
 
-                connection = PinnedHttpsConnection(
-                    host,
-                    port=port,
-                    timeout=25,
-                    context=UrlIngestService._verified_ssl_context(),
-                )
-            else:
-                class PinnedHttpConnection(http.client.HTTPConnection):
-                    def connect(self):
-                        pinned_connect(self, use_tls=False)
-
-                    def send(self, data):
-                        pinned_send(self, data)
-
-                connection = PinnedHttpConnection(address, port=port, timeout=25)
+            connection = PinnedConnection(host, port=port, timeout=25)
             UrlIngestService._register_connection(
                 connection,
                 active_connections=active_connections,
                 active_connections_lock=active_connections_lock,
                 cancel_event=cancel_event,
             )
+            if pool_key is not None:
+                pooled_socket = connection_pool.take(pool_key)
+                if pooled_socket is not None:
+                    attach_connected_socket(connection, pooled_socket)
+                    borrowed = True
             if cancel_event is not None and cancel_event.is_set():
                 raise _TransportCancelled("URL取得がキャンセルされました")
-            connection.putrequest("GET", path, skip_host=True, skip_accept_encoding=True)
-            connection.putheader("Host", host if parts.port is None else f"{host}:{parts.port}")
+            connection.putrequest(method, path, skip_host=True, skip_accept_encoding=True)
+            authority = f"[{host}]" if ":" in host else host
+            connection.putheader("Host", authority if parts.port is None else f"{authority}:{parts.port}")
             connection.putheader("User-Agent", "Mozilla/5.0 (compatible; AoiTalkClip/1.0)")
             connection.putheader("Accept-Language", "ja,en;q=0.8")
             connection.putheader("Accept-Encoding", "identity")
+            if cookie_header:
+                connection.putheader("Cookie", cookie_header)
             connection.endheaders()
             if cancel_event is not None and cancel_event.is_set():
                 raise _TransportCancelled("URL取得がキャンセルされました")
             raw = connection.getresponse()
-            response_limit = 8 * 1024 * 1024
+            headers_received = True
+            response_limit = (
+                8 * 1024 * 1024 if max_response_bytes is None else max(0, int(max_response_bytes))
+            )
             if max_bytes is None:
                 read_limit = response_limit + 1
                 exact_cap_requires_length = False
@@ -1500,6 +1826,19 @@ class UrlIngestService:
                 # instance budget is larger than the per-response cap.
                 read_limit = response_limit + 1 if budget_limit > response_limit else budget_limit
                 exact_cap_requires_length = budget_limit <= response_limit
+
+            getheader = getattr(raw, "getheader", None)
+            content_length_header = getheader("Content-Length") if callable(getheader) else None
+            content_length: int | None = None
+            if method != "HEAD" and content_length_header not in (None, ""):
+                try:
+                    content_length = int(str(content_length_header))
+                except (TypeError, ValueError) as exc:
+                    raise ValueError("取得本文のサイズ情報が不正です") from exc
+                if content_length < 0:
+                    raise ValueError("取得本文のサイズ情報が不正です")
+                if content_length > response_limit:
+                    raise ValueError("取得本文がサイズ上限を超えました")
 
             chunks: list[bytes] = []
             remaining = read_limit
@@ -1527,20 +1866,14 @@ class UrlIngestService:
                     # make the loop read beyond the reservation.
                     remaining = max(0, remaining)
             content = b"".join(chunks)
-            content_length_header = raw.getheader("Content-Length")
-            content_encoding = str(raw.getheader("Content-Encoding") or "").strip().casefold()
+            content_encoding = (
+                str((getheader("Content-Encoding") if callable(getheader) else "") or "")
+                .strip()
+                .casefold()
+            )
             if max_bytes is not None and content_encoding not in {"", "identity"}:
                 raise ValueError("圧縮された取得本文は扱えません")
-            content_length: int | None = None
-            if content_length_header not in (None, ""):
-                try:
-                    content_length = int(str(content_length_header))
-                except (TypeError, ValueError) as exc:
-                    raise ValueError("取得本文のサイズ情報が不正です") from exc
-                if content_length < 0:
-                    raise ValueError("取得本文のサイズ情報が不正です")
-                if content_length > response_limit:
-                    raise ValueError("取得本文がサイズ上限を超えました")
+            if content_length is not None:
                 if actual_read < content_length:
                     raise ValueError("取得本文が不完全です")
                 if actual_read > content_length:
@@ -1553,14 +1886,28 @@ class UrlIngestService:
                 if content_length is None:
                     raise ValueError("取得本文がサイズ上限を超えた可能性があります")
             url = parts.geturl()
-            return httpx.Response(
-                raw.status, headers=dict(raw.getheaders()), content=content,
-                request=httpx.Request("GET", url),
+            response = httpx.Response(
+                raw.status, headers=raw.getheaders(), content=content,
+                request=httpx.Request(method, url),
             )
+            if pool_key is not None:
+                reusable = UrlIngestService._can_reuse_pinned_connection(raw) and _public_http_response(response)
+            return response
+        except ConnectionError as exc:
+            if borrowed and not headers_received and not is_cancelled():
+                raise _IdleConnectionClosed("idle connection closed before response headers") from exc
+            raise
         finally:
             if reservation is not None:
                 reservation.settle(actual_read)
             if connection is not None:
+                if reusable and active_connections_lock is not None:
+                    with active_connections_lock:
+                        if not is_cancelled() and connection.sock is not None:
+                            idle_socket = connection.sock
+                            connection.sock = None
+                            connection._aoi_transport_sock = None
+                            connection_pool.put(pool_key, idle_socket)
                 UrlIngestService._unregister_connection(
                     connection,
                     active_connections=active_connections,
@@ -1568,7 +1915,22 @@ class UrlIngestService:
                 )
                 UrlIngestService._abort_connection(connection)
 
-    async def _safe_get(self, client: httpx.AsyncClient, url: str) -> httpx.Response:
+    @staticmethod
+    def _can_reuse_pinned_connection(raw: http.client.HTTPResponse) -> bool:
+        if raw.will_close or not raw.isclosed() or not 200 <= raw.status < 400:
+            return False
+        if raw.status in {204, 205, 304}:
+            return False
+        headers = raw.headers
+        lengths = headers.get_all("Content-Length", [])
+        encodings = headers.get_all("Transfer-Encoding", [])
+        if encodings:
+            return not lengths and len(encodings) == 1 and encodings[0].strip().lower() == "chunked"
+        return len(lengths) == 1
+
+    async def _safe_get(
+        self, client: httpx.AsyncClient, url: str, *, method: str = "GET", cookie_header_for=None,
+    ) -> httpx.Response:
         """各redirect先を接続前に検証し、SSRFを防ぐ。
 
         The low-level pinned request is still a real external egress, so each
@@ -1576,31 +1938,39 @@ class UrlIngestService:
         httpx (which is configured with ``follow_redirects=False``); every hop
         is revalidated and reviewed independently.
         """
+        if method not in {"GET", "HEAD"}:
+            raise ValueError("policy_denied")
         current = url
         visited: set[str] = set()
-        for _ in range(8):
+        retrying = False
+        retried = False
+        public_redirects = True
+        while retrying or len(visited) < 8:
             if self._cancel_event.is_set():
                 raise asyncio.CancelledError
             await self._run_checkpoint("url_http_hop")
             # Redirect cycles are bounded as an explicit condition, rather
             # than spending all eight hops on the same two destinations.
             current_key = UrlIngestService._canonical_public_url(current)
-            if current_key in visited:
-                raise ValueError("リダイレクト循環を検出しました")
-            visited.add(current_key)
+            if not retrying:
+                if current_key in visited:
+                    raise ValueError("リダイレクト循環を検出しました")
+                visited.add(current_key)
             ensure_allowed = getattr(self._privacy_gateway, "ensure_provider_allowed", None)
             if callable(ensure_allowed):
                 ensure_allowed("url_ingest", base_url=current)
             reservation: _ByteBudgetReservation | None = None
             max_bytes: int | None = None
+            response_cap = self.max_response_bytes
             if self.max_total_bytes is not None:
                 # Reserve before starting the worker thread.  The per-response
-                # cap is still 8 MiB; a small remaining total budget narrows
+                # cap defaults to 8 MiB; a small remaining total budget narrows
                 # the read to the remaining capacity.
-                reservation = self._byte_budget.reserve(8 * 1024 * 1024 + 1)
+                reservation = self._byte_budget.reserve(response_cap + 1)
                 max_bytes = reservation.reserved
             try:
                 parts, address = await self._resolve_public_url(current)
+                cookie_header = await cookie_header_for(parts.geturl()) if cookie_header_for is not None else None
             except BaseException:
                 if reservation is not None:
                     reservation.settle(0)
@@ -1627,10 +1997,14 @@ class UrlIngestService:
                     accepts_kwargs = True
                 optional = {
                     "max_bytes": max_bytes,
+                    "max_response_bytes": response_cap,
+                    "method": method,
+                    "cookie_header": cookie_header,
                     "reservation": reservation,
                     "cancel_event": self._cancel_event,
                     "active_connections": self._active_connections,
                     "active_connections_lock": self._active_connections_lock,
+                    "connection_pool": self._pinned_connection_pool if public_redirects and not retrying else None,
                 }
                 for name, value in optional.items():
                     if accepts_kwargs or name in parameters:
@@ -1658,7 +2032,7 @@ class UrlIngestService:
                     {},
                     provider="url_ingest",
                     descriptor=EgressDescriptor(
-                        action="url.http.get",
+                        action="url.http." + method.lower(),
                         transport="http.client",
                         destination=current,
                         provider="url_ingest",
@@ -1682,12 +2056,22 @@ class UrlIngestService:
                 # reader by itself.  Close the registered connection before
                 # propagating cancellation so the worker exits promptly.
                 self.cancel()
+                if reservation is not None and not request_started.is_set():
+                    reservation.settle(0)
                 raise
+            except _IdleConnectionClosed:
+                if retried:
+                    raise
+                # Repeat DNS, authority and budget checks before a fresh socket
+                # is allowed to send the read request again.
+                retrying = retried = True
+                continue
             except Exception:
                 if reservation is not None and not request_started.is_set():
                     reservation.settle(0)
                 raise
             else:
+                retrying = False
                 if reservation is not None:
                     actual = len(getattr(response, "content", b"") or b"")
                     reservation.settle(actual)
@@ -1695,10 +2079,12 @@ class UrlIngestService:
                 raise asyncio.CancelledError
             if response.is_redirect:
                 location = response.headers.get("location")
-                if not location:
-                    return response
-                current = urljoin(current, location)
-                continue
+                if location:
+                    public_redirects = public_redirects and _public_http_response(response)
+                    current = urljoin(current, location)
+                    continue
+            if not public_redirects:
+                response.extensions["aoi_private_redirect"] = True
             return response
         raise ValueError("リダイレクト回数が上限を超えました")
 
@@ -1744,436 +2130,6 @@ class UrlIngestService:
             netloc=netloc,
             fragment="",
         ).geturl()
-
-    @staticmethod
-    def _canonical_x_url(url: str) -> str:
-        """Return the shared service's credential-free X URL form."""
-
-        canonical = canonicalize_x_url(url)
-        if not canonical or not x_status_id(canonical):
-            raise ValueError("X投稿IDをURLから判別できません")
-        return canonical
-
-    async def _fetch_x_from_yahoo(
-        self,
-        client: httpx.AsyncClient,
-        *,
-        requested_url: str,
-        canonical_url: str,
-        tweet_id: str,
-    ) -> UrlFetchResult | None:
-        """Fetch one exact status from the shared Yahoo realtime boundary."""
-
-        base_url = self._yahoo_search_client._yahoo_realtime_url()
-        # URL ingestion has no caller-supplied config in the historical API,
-        # but still participates in the same local_only policy boundary.
-        self._privacy_gateway.ensure_provider_allowed(
-            "yahoo_realtime",
-            base_url=base_url,
-        )
-        search = getattr(self._yahoo_search_client, "search_yahoo_realtime", None)
-        if not callable(search):
-            search = getattr(self._yahoo_search_client, "_search_yahoo_realtime", None)
-        if not callable(search):
-            return None
-        result = await search(client, canonical_url, limit=10)
-        # DeepResearchSearchClient returns citation sources; accept a shared
-        # result envelope/list as well so this remains test-double friendly.
-        if hasattr(result, "posts"):
-            candidates = list(getattr(result, "posts", ()) or ())
-            status = str(getattr(result, "status", "success") or "success")
-            if status in {"blocked", "privacy_blocked"}:
-                raise ExternalProviderBlocked("Yahoo realtime search was blocked")
-        elif isinstance(result, dict):
-            candidates = result.get("posts") or result.get("results") or []
-            status = str(result.get("status") or "success")
-            if status in {"blocked", "privacy_blocked"}:
-                raise ExternalProviderBlocked("Yahoo realtime search was blocked")
-        else:
-            candidates = list(result or ())
-        for item in candidates:
-            if isinstance(item, DeepResearchSource):
-                source_url = item.url
-                title = item.title
-                body = item.snippet
-                author = str(item.raw.get("author") or "")
-                published = str(item.published_at or item.raw.get("published_at") or "")
-                raw = item.raw
-            elif isinstance(item, dict):
-                source_url = str(item.get("url") or item.get("canonical_url") or "")
-                title = str(item.get("title") or "")
-                body = str(item.get("text") or item.get("body") or item.get("snippet") or "")
-                author = str(
-                    item.get("author")
-                    or item.get("author_name")
-                    or item.get("author_handle")
-                    or ""
-                )
-                published = str(item.get("published_at") or item.get("created_at") or "")
-                raw = item
-            else:
-                source_url = str(getattr(item, "url", "") or getattr(item, "canonical_url", "") or "")
-                title = str(getattr(item, "title", "") or "")
-                body = str(
-                    getattr(item, "text", "")
-                    or getattr(item, "body", "")
-                    or getattr(item, "snippet", "")
-                    or ""
-                )
-                author = str(
-                    getattr(item, "author", "")
-                    or getattr(item, "author_name", "")
-                    or getattr(item, "author_handle", "")
-                    or ""
-                )
-                published = str(getattr(item, "published_at", "") or "")
-                raw = getattr(item, "raw", {}) or {}
-            # Yahoo can return neighboring statuses.  Only the exact numeric
-            # status ID is acceptable; no title/text similarity fallback.
-            if x_status_id(source_url) != tweet_id:
-                continue
-            body = re.sub(r"\s+", " ", body or "").strip()
-            if not body:
-                continue
-            return UrlFetchResult(
-                requested_url=requested_url,
-                final_url=canonical_url,
-                success=True,
-                provider="yahoo_realtime",
-                title=title or f"X投稿 {tweet_id}",
-                body=body[: self.max_body_chars],
-                author=author,
-                published_at=published,
-                error="",
-            )
-        return None
-
-    async def _fetch_x(
-        self,
-        client: httpx.AsyncClient,
-        url: str,
-        *,
-        user_id: UUID | None = None,
-        session: Any = None,
-        x_cookie: XCookieResolution | None = None,
-    ) -> UrlFetchResult:
-        canonical_url = self._canonical_x_url(url)
-        tweet_id = x_status_id(canonical_url) or ""
-        observed_statuses: list[str] = []
-        # Yahoo realtime is the first, shared public boundary for X posts.  A
-        # neighboring result must never be accepted: _fetch_x_from_yahoo
-        # compares the exact numeric status ID before constructing success.
-        try:
-            yahoo_result = await self._fetch_x_from_yahoo(
-                client,
-                requested_url=url,
-                canonical_url=canonical_url,
-                tweet_id=tweet_id,
-            )
-            if yahoo_result is not None:
-                return yahoo_result
-            observed_statuses.append("empty_body")
-        except (ExternalProviderBlocked, PrivacyError):
-            # local_only/review failures are a privacy boundary, not a reason
-            # to silently fall through to other external X providers.
-            raise
-        except Exception as exc:
-            observed_statuses.append(self._status_from_exception(exc))
-        # 公開syndicationは本文・投稿者・日時・引用・mediaを構造化して返す。
-        try:
-            response = await self._privacy_get(
-                client,
-                "https://cdn.syndication.twimg.com/tweet-result",
-                params={"id": tweet_id, "lang": "ja"},
-                action="x.syndication.get",
-                source_kind="x_syndication",
-            )
-            response.raise_for_status()
-            data = response.json()
-            text = str(data.get("text") or "").strip()
-            if text:
-                user = data.get("user") if isinstance(data.get("user"), dict) else {}
-                quoted = data.get("quoted_tweet") if isinstance(data.get("quoted_tweet"), dict) else {}
-                media = data.get("mediaDetails") if isinstance(data.get("mediaDetails"), list) else []
-                return UrlFetchResult(
-                    requested_url=url,
-                    final_url=url,
-                    success=True,
-                    provider="x_syndication",
-                    title=f"X投稿 by {user.get('name') or user.get('screen_name') or 'unknown'}",
-                    body=text,
-                    author=str(user.get("name") or user.get("screen_name") or ""),
-                    published_at=str(data.get("created_at") or ""),
-                    quoted_post=str(quoted.get("text") or ""),
-                    external_links=[str(item.get("expanded_url")) for item in data.get("entities", {}).get("urls", []) if isinstance(item, dict) and item.get("expanded_url")],
-                    media_descriptions=[str(item.get("ext_alt_text") or item.get("type") or "") for item in media if isinstance(item, dict)],
-                )
-            observed_statuses.append(self._x_payload_status(data))
-        except Exception as exc:
-            observed_statuses.append(self._status_from_exception(exc))
-        # oEmbedは認証不要の別経路。本文を含むblockquoteだけを成功とする。
-        try:
-            response = await self._privacy_get(
-                client,
-                "https://publish.twitter.com/oembed",
-                params={"url": url, "omit_script": "true"},
-                action="x.oembed.get",
-                source_kind="x_oembed",
-            )
-            response.raise_for_status()
-            data = response.json()
-            soup = BeautifulSoup(html.unescape(str(data.get("html") or "")), "html.parser")
-            paragraph = soup.find("p")
-            text = paragraph.get_text(" ", strip=True) if paragraph else ""
-            if text:
-                return UrlFetchResult(
-                    requested_url=url, final_url=url, success=True, provider="x_oembed",
-                    title=f"X投稿 by {data.get('author_name') or 'unknown'}", body=text,
-                    author=str(data.get("author_name") or ""),
-                )
-            observed_statuses.append("empty_body")
-        except Exception as exc:
-            observed_statuses.append(self._status_from_exception(exc))
-
-        # 明示設定されたBearerがある場合だけ公式APIを試す。tokenや失敗例外は結果へ含めない。
-        bearer = os.getenv("X_BEARER_TOKEN") or os.getenv("TWITTER_BEARER_TOKEN")
-        if bearer:
-            try:
-                response = await self._privacy_get(
-                    client,
-                    f"https://api.x.com/2/tweets/{tweet_id}",
-                    params={
-                        "tweet.fields": "created_at,author_id,conversation_id,in_reply_to_user_id,entities,attachments,referenced_tweets",
-                        "expansions": "author_id,attachments.media_keys,referenced_tweets.id",
-                        "user.fields": "name,username",
-                        "media.fields": "alt_text,type,url,preview_image_url",
-                    },
-                    headers={**self.headers, "Authorization": f"Bearer {bearer}"},
-                    action="x.api.tweet.get",
-                    source_kind="x_api",
-                )
-                if bool(getattr(response, "is_redirect", False)) or int(
-                    getattr(response, "status_code", 200) or 200
-                ) in range(300, 400):
-                    observed_statuses.append("access_denied")
-                    raise RuntimeError("redirect rejected")
-                response.raise_for_status()
-                payload = response.json()
-                api_result = await self._x_api_result(
-                    client,
-                    url=url,
-                    tweet_id=tweet_id,
-                    payload=payload,
-                    bearer=bearer,
-                )
-                if api_result is not None:
-                    return api_result
-                observed_statuses.append(self._x_payload_status(payload))
-            except Exception as exc:
-                observed_statuses.append(self._status_from_exception(exc))
-
-        # Cookieは取得層だけで使う。認証済み呼び出しでは所有ユーザーの個人
-        # credential/tombstone を先に解決し、行が存在しない場合だけ明示設定の
-        # operator-managed shared fallback を許可する。
-        if x_cookie is not None:
-            resolution = x_cookie
-            cookies = dict(resolution.cookies) if resolution.configured else {}
-            csrf_token = cookies.get("ct0", "")
-        elif session is not None and user_id is not None:
-            resolution = await resolve_x_cookie(session, user_id)
-            cookies = dict(resolution.cookies)
-            csrf_token = cookies.get("ct0", "")
-        else:
-            cookies, csrf_token = self._load_x_cookie_secret()
-        if cookies:
-            try:
-                response = await self._privacy_get(
-                    client,
-                    url,
-                    cookies=cookies,
-                    headers={
-                        **self.headers,
-                        "x-csrf-token": csrf_token,
-                        "x-twitter-auth-type": "OAuth2Session",
-                        "x-twitter-active-user": "yes",
-                    },
-                    action="x.authenticated_html.get",
-                    source_kind="x_authenticated_html",
-                )
-                if bool(getattr(response, "is_redirect", False)) or int(
-                    getattr(response, "status_code", 200) or 200
-                ) in range(300, 400):
-                    observed_statuses.append("access_denied")
-                    response = None
-                if response is None:
-                    raise RuntimeError("redirect rejected")
-                response.raise_for_status()
-                cookie_result = self._x_authenticated_html_result(url, response.text)
-                if cookie_result is not None:
-                    return cookie_result
-                observed_statuses.append(self._x_html_status(response.text))
-            except Exception as exc:
-                observed_statuses.append(self._status_from_exception(exc))
-
-        final_status = self._most_specific_x_status(observed_statuses)
-        return UrlFetchResult(
-            requested_url=url,
-            final_url=url,
-            provider="x",
-            error=self._status_message(final_status),
-            acquisition_status=final_status,
-        )
-
-    async def _x_api_result(
-        self,
-        client: httpx.AsyncClient,
-        *,
-        url: str,
-        tweet_id: str,
-        payload: dict[str, Any],
-        bearer: str,
-    ) -> UrlFetchResult | None:
-        data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
-        text = str(data.get("text") or "").strip()
-        if not text:
-            return None
-        includes = payload.get("includes") if isinstance(payload.get("includes"), dict) else {}
-        users = includes.get("users") if isinstance(includes.get("users"), list) else []
-        media = includes.get("media") if isinstance(includes.get("media"), list) else []
-        author = users[0] if users and isinstance(users[0], dict) else {}
-        entities = data.get("entities") if isinstance(data.get("entities"), dict) else {}
-        thread_context: list[str] = []
-        conversation_id = str(data.get("conversation_id") or "")
-        username = str(author.get("username") or "")
-        if conversation_id and username:
-            try:
-                thread_response = await self._privacy_get(
-                    client,
-                    "https://api.x.com/2/tweets/search/recent",
-                    params={
-                        "query": f"conversation_id:{conversation_id} from:{username}",
-                        "max_results": "20",
-                        "tweet.fields": "created_at,referenced_tweets",
-                    },
-                    headers={**self.headers, "Authorization": f"Bearer {bearer}"},
-                    action="x.api.thread.search",
-                    source_kind="x_api",
-                )
-                if not bool(getattr(thread_response, "is_redirect", False)) and int(
-                    getattr(thread_response, "status_code", 200) or 200
-                ) not in range(300, 400) and thread_response.is_success:
-                    thread_payload = thread_response.json()
-                    thread_context = [
-                        str(tweet.get("text") or "")
-                        for tweet in thread_payload.get("data", [])
-                        if isinstance(tweet, dict)
-                        and str(tweet.get("id")) != tweet_id
-                        and tweet.get("text")
-                    ]
-            except Exception:
-                thread_context = []
-        return UrlFetchResult(
-            requested_url=url,
-            final_url=url,
-            success=True,
-            provider="x_api_v2",
-            title=f"X投稿 by {author.get('name') or author.get('username') or 'unknown'}",
-            body=text,
-            author=str(author.get("name") or author.get("username") or ""),
-            published_at=str(data.get("created_at") or ""),
-            quoted_post="\n".join(
-                str(item.get("text") or "")
-                for item in includes.get("tweets", [])
-                if isinstance(item, dict)
-            ),
-            thread_context=thread_context,
-            external_links=[
-                str(item.get("expanded_url"))
-                for item in entities.get("urls", [])
-                if isinstance(item, dict) and item.get("expanded_url")
-            ],
-            media_descriptions=[
-                str(item.get("alt_text") or item.get("type") or "")
-                for item in media
-                if isinstance(item, dict)
-            ],
-        )
-
-    @staticmethod
-    def _x_payload_status(payload: Any) -> str:
-        text = json.dumps(payload, ensure_ascii=False).casefold() if isinstance(payload, (dict, list)) else str(payload).casefold()
-        if any(token in text for token in ("age-restricted", "age restricted", "sensitive content", "possibly_sensitive", "センシティブ", "年齢制限")):
-            return "restricted"
-        if any(token in text for token in ("protected", "private account", "非公開")):
-            return "private"
-        if any(token in text for token in ("login", "authorization", "authenticate", "認証")):
-            return "auth_required"
-        if any(token in text for token in ("not found", "deleted", "does not exist", "削除")):
-            return "deleted"
-        return "empty_body"
-
-    @staticmethod
-    def _x_html_status(value: str) -> str:
-        text = str(value or "").casefold()
-        if any(token in text for token in ("age-restricted", "age restricted", "sensitive content", "sensitive media", "センシティブ", "年齢制限")):
-            return "restricted"
-        if any(token in text for token in ("this account’s posts are protected", "these posts are protected", "非公開")):
-            return "private"
-        if any(token in text for token in ("log in to x", "sign in to x", "ログイン")):
-            return "auth_required"
-        if any(token in text for token in ("this post is unavailable", "doesn’t exist", "deleted", "削除")):
-            return "deleted"
-        return "empty_body"
-
-    @classmethod
-    def _most_specific_x_status(cls, statuses: list[str]) -> str:
-        priority = (
-            "private",
-            "restricted",
-            "auth_required",
-            "access_denied",
-            "rate_limited",
-            "deleted",
-            "network_error",
-            "empty_body",
-            "fetch_failed",
-        )
-        return next((status for status in priority if status in statuses), "fetch_failed")
-
-    @staticmethod
-    def _load_x_cookie_secret() -> tuple[dict[str, str], str]:
-        resolution = load_global_x_cookie()
-        if not resolution.configured:
-            return {}, ""
-        cookies = dict(resolution.cookies)
-        return cookies, cookies.get("ct0", "")
-
-    @classmethod
-    def _x_authenticated_html_result(
-        cls,
-        url: str,
-        value: str,
-    ) -> UrlFetchResult | None:
-        soup = BeautifulSoup(str(value or ""), "html.parser")
-        description = ""
-        for attr, key in (("property", "og:description"), ("name", "twitter:description")):
-            node = soup.find("meta", attrs={attr: key})
-            candidate = str(node.get("content") or "").strip() if node else ""
-            if candidate:
-                description = candidate
-                break
-        if not description or cls._x_html_status(description) != "empty_body":
-            return None
-        title_node = soup.find("meta", attrs={"property": "og:title"})
-        title = str(title_node.get("content") or "").strip() if title_node else "X投稿"
-        return UrlFetchResult(
-            requested_url=url,
-            final_url=url,
-            success=True,
-            provider="x_authenticated_html",
-            title=title or "X投稿",
-            body=description,
-        )
 
     @staticmethod
     def _meta(soup: BeautifulSoup, attr: str, value: str) -> str:
@@ -2254,3 +2210,7 @@ class UrlIngestService:
                 if len(hints) >= 32:
                     break
         return hints
+
+
+_DEFAULT_PINNED_REQUEST = UrlIngestService._pinned_request
+_DEFAULT_RESOLVE_PUBLIC_URL = UrlIngestService._resolve_public_url

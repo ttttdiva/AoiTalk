@@ -29,7 +29,7 @@ from typing import Callable, Mapping
 
 from ..shared_local_runtime import registry
 from ..shared_local_runtime.backend import is_managed
-from src.runtime_release_contract import persistent_path
+from src.runtime_paths import HOME_ROOT
 from .gpu_admission import Conflict
 from .gpu_admission_driver import GpuAdmissionDriver
 from .gpu_trial_adapter import CooperativeGpuBackend, FileTrialStateStore, RuntimeEmbeddingPort
@@ -47,10 +47,7 @@ ENV_INDICES = "AOITALK_GPU_TRIAL_GPU_INDICES"
 ENV_SMI = "AOITALK_GPU_TRIAL_NVIDIA_SMI"
 NOT_CONFIGURED = "not_configured"
 
-DEFAULT_STATE_PATH = persistent_path(
-    "data/gpu_admission/trial-state.json",
-    Path(__file__).resolve().parents[2],
-)
+DEFAULT_STATE_PATH = HOME_ROOT / "data/gpu_admission/trial-state.json"
 MEBIBYTE = 1024 * 1024
 
 
@@ -131,9 +128,9 @@ def build_gpu_trial_runtime(config, environ: Mapping[str, str] | None = None, *,
     smi = str(environ.get(ENV_SMI, "")).strip()
 
     def api_key() -> str:
-        from .strata_runtime import strata_api_key
+        from .strata_runtime import strata_api_key, strata_base_url
 
-        return strata_api_key(config)
+        return strata_api_key(config, strata_base_url(config, model=profile))
 
     def snapshot() -> str:
         from .. import service_manager as core

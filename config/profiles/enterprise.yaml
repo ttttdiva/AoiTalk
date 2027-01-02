@@ -9,8 +9,10 @@ description: 企業利用向けのコード保守特化プロファイル
 features:
   voice_input: false      # マイク入力（無効）
   tts_output: false       # 音声読み上げ（無効）
+  # edition:personal begin voice
   discord_bot: false      # Discord Bot（無効）
+  # edition:personal end voice
   crawler_status: false   # クローラーステータス監視（無効）
-  entertainment: false    # Spotify/YouTube等（無効）
+  entertainment: false    # 娯楽系の連携（無効）
   code_agent: true        # コード保守エージェント（有効）
   remote_server_view: false  # 外部AoiTalkサーバー接続・閲覧（無効/逆方向接続の禁止）

@@ -243,12 +243,14 @@ def _create_agents() -> None:
             "idempotency_key",
             name="uq_agents_idempotency_key",
         ),
+        # edition:personal begin character
         sa.ForeignKeyConstraint(
             ["character_id"],
             ["characters.id"],
             name="fk_agents_character_id",
             ondelete="SET NULL",
         ),
+        # edition:personal end character
         sa.ForeignKeyConstraint(
             ["created_by"],
             ["users.id"],
@@ -740,12 +742,14 @@ def _create_persona_operator_assignments() -> None:
             name="fk_persona_operator_assignments_agent_id",
             ondelete="CASCADE",
         ),
+        # edition:personal begin sns
         sa.ForeignKeyConstraint(
             ["persona_id"],
             ["media_personas.id"],
             name="fk_persona_operator_assignments_persona_id",
             ondelete="CASCADE",
         ),
+        # edition:personal end sns
         sa.ForeignKeyConstraint(
             ["assigned_by"],
             ["users.id"],

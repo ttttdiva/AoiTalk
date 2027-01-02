@@ -49,6 +49,12 @@ def _cursor(fingerprint, offset):
     return base64.urlsafe_b64encode(_json([SCHEMA, fingerprint, offset]).encode()).decode().rstrip("=")
 
 
+class DocsCursorInvalid(ValueError):
+    safe_code = "docs_cursor_invalid"
+    safe_hint = "cursor は、直前の同じ対象・同じ見方の結果の next_cursor を、そのまま渡してください。無ければ cursor を外して読み直してください。"
+    safe_system_failure = False
+
+
 def _offset(cursor, fingerprint, size):
     if cursor == "":
         return 0
@@ -63,7 +69,7 @@ def _offset(cursor, fingerprint, size):
             raise ValueError()
         return offset
     except (ValueError, TypeError, UnicodeError) as exc:
-        raise ValueError("Docs read cursor is invalid or the document/scope changed; restart the read") from exc
+        raise DocsCursorInvalid("Docs read cursor is invalid or the document/scope changed; restart the read") from exc
 
 
 async def build_docs_read_projection(
@@ -406,12 +412,15 @@ async def build_docs_read_projection(
             append(node.id, "field", service._format_field_value(field, value),
                    field_id=str(field.id), name=field.name, field_type=field.field_type)
         if readable_task:
+            state = await service._bound_task_state(task)
+            recurrence = service._recurring_task_metadata(state)
             for key, attr in TASK_FIELD_TO_TASK_UPDATE.items():
                 field = definitions.get(key)
-                value = getattr(task, attr, None)
+                value = state.status if attr == "status" else getattr(task, attr, None)
                 if field is not None and value is not None:
                     append(node.id, "field", value.isoformat() if hasattr(value, "isoformat") else str(value),
-                           field_id=str(field.id), name=field.name, field_type=field.field_type, source="task")
+                           field_id=str(field.id), name=field.name, field_type=field.field_type, source="task",
+                           **(recurrence if attr == "status" else {}))
     binding = {
         "schema": SCHEMA, "actor": str(user_id), "root": str(root.id), "depth": depth,
         "turn_project": str(turn_project_id),
@@ -447,6 +456,7 @@ async def build_docs_read_projection(
         "read_fingerprint": fingerprint, "fingerprint_is_write_revision": False,
         "consistency": "live_read",
         "coverage_complete": not reasons, "coverage_reasons": sorted(reasons),
+        **({"coverage_note": "読めた範囲の内容は確定しています。同じ条件で読み直しても未対応形式や動的クエリは解消しません。node_limit・depth_limit は対象を絞るか子ノードを読んでください。has_more が真なら next_cursor で続きを読めます。"} if reasons else {}),
         "coverage": "authorized containment, descriptions, typed content, bookmarks, tags and fields",
         "excluded_relations": ["placements", "backlinks", "edges", "attachments"],
         "projected_nodes": len(selected), "depth": depth, "max_nodes": MAX_NODES,

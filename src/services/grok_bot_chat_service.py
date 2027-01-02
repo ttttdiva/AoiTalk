@@ -10,8 +10,8 @@ This module owns:
 * bounded, owner-only recovery of correlated replies that arrive after the
   Chat turn stopped waiting (see :mod:`src.services.grok_bot_chat_recovery`).
 
-The transport exposes no remote session creation, thread continuation
-(``sendPrompt`` has no ``rootId``), remote terminal state or remote cancel.
+The transport exposes no remote session creation, thread continuation,
+remote terminal state or remote cancel.
 Every send therefore opens its own correlated root on the bound target and the
 receipts label remote terminal/cancel as ``unsupported``.  Reconcile returns
 the currently visible correlated reply texts (no reply ids, no final marker),
@@ -25,6 +25,8 @@ import hashlib
 import json
 import re
 import sqlite3
+from src.runtime_paths import HOME_ROOT
+from ..utils import sqlite_connection
 import threading
 import time
 import uuid
@@ -40,7 +42,8 @@ CONFIG_KEY = "grok_bot_chat"
 OPERATION_PREFIX = "aoichat"
 REMOTE_TERMINAL = "unsupported"
 REMOTE_CANCEL = "unsupported"
-MAX_PROMPT_BYTES = 24 * 1024
+# 2026-11-18: Grok Bot transport で 32 / 64 / 128 / 256 KiB の送受信に成功。
+MAX_PROMPT_BYTES = 192 * 1024
 MAX_CONTEXT_TURNS = 6
 # A Grok turn may remain queued remotely for a long time.  Keep the durable
 # receipt and native journal alive for the same window used by history
@@ -60,6 +63,10 @@ STATE_REJECTED = "rejected"
 STATE_FAILED = "failed"
 STATE_MISROUTED = "misrouted"
 STATE_CANCELLED_LOCAL = "cancelled_local"
+# A turn still waiting for any reply when its recovery window ended.  It is
+# final: nothing reconciles it again and its receipt records the reason.
+STATE_EXPIRED = "expired"
+RECOVERY_WINDOW_EXPIRED = "RECOVERY_WINDOW_EXPIRED"
 COMPLETION_PENDING = "pending"
 COMPLETION_UNKNOWN = "unknown"
 COMPLETION_EMPTY = "empty"
@@ -87,6 +94,10 @@ COMPLETION_STATUSES = frozenset(
     }
 )
 OPEN_STATES = frozenset({STATE_PENDING, STATE_SENT, STATE_UNCERTAIN, STATE_REPLY_OBSERVED})
+# Open turns that have not observed any reply text.  Past the recovery window
+# they become ``expired``; turns with reply text are settled through delivery
+# or a dead letter instead, so their text is never hidden by a state change.
+WAITING_STATES = (STATE_PENDING, STATE_SENT, STATE_UNCERTAIN)
 # History recovery only looks at turns that may still gain a correlated reply.
 # Local cancel, rejection, failure and misrouting stay final.
 RECOVERABLE_STATES = frozenset(
@@ -219,6 +230,21 @@ class GrokBotRecoveredReply:
         return str(uuid.uuid5(_RECOVERY_NAMESPACE, f"{self.operation_id}:{self.delivery_key}"))
 
 
+def is_chat_session_id(chat_id: Any) -> bool:
+    """Whether a receipt Chat id can name an AoiTalk Chat (sessions are UUIDs).
+
+    Receipts written by other callers (remote consumers, ad-hoc development
+    sends) carry external ids such as ``consumer-…`` or ``synthetic-…``; no
+    AoiTalk Chat exists for them, so their replies are never placed in one.
+    """
+
+    try:
+        uuid.UUID(str(chat_id))
+    except (TypeError, ValueError, AttributeError):
+        return False
+    return True
+
+
 def _valid_identifier(value: Any) -> bool:
     return (
         isinstance(value, str)
@@ -230,7 +256,7 @@ def _valid_identifier(value: Any) -> bool:
 
 def _default_receipt_store_path() -> Path:
     return (
-        Path(__file__).resolve().parents[2]
+        HOME_ROOT
         / "data"
         / "grok_bot_chat"
         / "receipts.sqlite3"
@@ -582,6 +608,54 @@ _SCHEMA = (
     )
     """,
     "CREATE INDEX IF NOT EXISTS operations_chat ON operations (chat_id, created_at)",
+    # Reply fragments the history recovery could not place in the owner's Chat
+    # (for example the receipt turn points at a row of another session).  They
+    # are kept outside the 14-day recovery window and are never deleted here.
+    """
+    CREATE TABLE IF NOT EXISTS undeliverable_fragments (
+        operation_id TEXT NOT NULL,
+        fragment_sha256 TEXT NOT NULL,
+        owner_id TEXT NOT NULL,
+        chat_id TEXT NOT NULL,
+        turn_key TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 1,
+        first_seen_at REAL NOT NULL,
+        last_seen_at REAL NOT NULL,
+        resolved_at REAL,
+        resolution TEXT,
+        PRIMARY KEY (operation_id, fragment_sha256)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS undeliverable_fragments_chat ON undeliverable_fragments (chat_id, resolved_at)",
+)
+UNDELIVERABLE_REASONS = frozenset({
+    "turn_row_other_session",
+    "turn_row_missing",
+    "turn_mapping_ambiguous",
+    "turn_parent_missing",
+    "reply_content_empty",
+    # 14-day recovery window passed with the reply still undelivered, and the
+    # last placement attempt could not save it.
+    "recovery_window_expired",
+    # The receipt Chat id does not name a live AoiTalk Chat of this owner.  For
+    # a Chat session id (missing, deleted or another owner's session) the dead
+    # letter stays open.  For an external, non-session id the fragment is
+    # closed at once as ``not_applicable``: there never was a Chat to place it.
+    "chat_not_session",
+    # A re-recovery found no receipt operation, or no stored text for the
+    # dead-lettered digest, to place.
+    "operation_missing",
+    "fragment_missing",
+})
+# A dead letter leaves the open set as ``delivered`` (the recovery path),
+# ``redelivered`` (an explicit re-recovery), ``dismissed`` (an owner decision
+# that carries a recorded note of at most this many characters) or
+# ``not_applicable`` (an external, non-Chat receipt: nothing to place).
+DEAD_LETTER_NOTE_MAX_CHARS = 500
+DEAD_LETTER_NOT_APPLICABLE = "not_applicable"
+EXTERNAL_CHAT_NOTE = (
+    "AoiTalkのChatではない外部Chat IDの受信記録のため配置対象外（本文は受信記録に保持）"
 )
 # Columns added after the first receipt schema; older files gain them in place.
 _ADDED_OPERATION_COLUMNS = (
@@ -595,7 +669,15 @@ _ADDED_OPERATION_COLUMNS = (
     ("request_message_id", "TEXT"),
     ("request_id", "TEXT"),
     ("root_id", "TEXT"),
+    # Set once the 14-day recovery window has passed and the operation's last
+    # delivery attempt (or "nothing left to deliver") has been settled.
+    ("expiry_settled_at", "REAL"),
 )
+_ADDED_UNDELIVERABLE_COLUMNS = (
+    # Why the owner dismissed a dead letter; NULL for delivery resolutions.
+    ("resolution_note", "TEXT"),
+)
+_WAITING_STATES_SQL = ", ".join(f"'{state}'" for state in WAITING_STATES)
 
 
 def _json_list(value: Any) -> list[str]:
@@ -624,7 +706,7 @@ class GrokBotReceiptStore:
 
     def _connect(self) -> sqlite3.Connection:
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        connection = sqlite3.connect(str(self._path), timeout=10)
+        connection = sqlite_connection.connect(str(self._path), timeout=10)
         connection.row_factory = sqlite3.Row
         for statement in _SCHEMA:
             connection.execute(statement)
@@ -632,6 +714,22 @@ class GrokBotReceiptStore:
         for name, declaration in _ADDED_OPERATION_COLUMNS:
             if name not in columns:
                 connection.execute(f"ALTER TABLE operations ADD COLUMN {name} {declaration}")
+        # Only unsettled rows are indexed, so the window-expiry sweep touches the
+        # few operations that expired since the previous sweep, never every row.
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS operations_expiry_pending ON operations (created_at)"
+            " WHERE expiry_settled_at IS NULL"
+        )
+        # Turns still waiting for a reply; the window-end sweep terminates them
+        # through this index without reading delivered or final turns.
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS operations_waiting ON operations (created_at)"
+            f" WHERE state IN ({_WAITING_STATES_SQL})"
+        )
+        letter_columns = {row[1] for row in connection.execute("PRAGMA table_info(undeliverable_fragments)")}
+        for name, declaration in _ADDED_UNDELIVERABLE_COLUMNS:
+            if name not in letter_columns:
+                connection.execute(f"ALTER TABLE undeliverable_fragments ADD COLUMN {name} {declaration}")
         return connection
 
     @contextmanager
@@ -710,6 +808,9 @@ class GrokBotReceiptStore:
         with self._lock, self._session() as db:
             if fields:
                 assignments = ", ".join(f"{name} = ?" for name in fields)
+                if fields.keys() & {"state", "reply_text", "reply_fragments"}:
+                    # A changed reply is new work for the window-expiry sweep.
+                    assignments += ", expiry_settled_at = NULL"
                 db.execute(
                     f"UPDATE operations SET {assignments}, updated_at = ? WHERE operation_id = ?",
                     (*fields.values(), self._clock(), operation_id),
@@ -740,42 +841,410 @@ class GrokBotReceiptStore:
             ).fetchall()
         return [dict(row) for row in rows]
 
-    def list_recoverable_chats(
-        self, *, since: float, limit: int = 1000
+    def record_undeliverable(
+        self,
+        *,
+        owner_id: str,
+        chat_id: str,
+        operation_id: str,
+        turn_key: str,
+        fragment_shas: Any,
+        reason: str,
+    ) -> int:
+        """Persist unplaceable fragments as dead letters; returns newly recorded ones."""
+
+        if reason not in UNDELIVERABLE_REASONS:
+            raise ValueError("unsupported undeliverable reason")
+        digests = [item for item in dict.fromkeys(fragment_shas or ()) if isinstance(item, str) and item]
+        now = self._clock()
+        created = 0
+        with self._lock, self._session() as db:
+            for digest in digests:
+                cursor = db.execute(
+                    "INSERT OR IGNORE INTO undeliverable_fragments (operation_id, fragment_sha256, owner_id,"
+                    " chat_id, turn_key, reason, attempts, first_seen_at, last_seen_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)",
+                    (operation_id, digest, owner_id, chat_id, turn_key, reason, now, now),
+                )
+                if cursor.rowcount:
+                    created += 1
+                    continue
+                db.execute(
+                    "UPDATE undeliverable_fragments SET attempts = attempts + 1, last_seen_at = ?, reason = ?,"
+                    " resolved_at = NULL, resolution = NULL, resolution_note = NULL"
+                    " WHERE operation_id = ? AND fragment_sha256 = ? AND owner_id = ? AND chat_id = ?",
+                    (now, reason, operation_id, digest, owner_id, chat_id),
+                )
+        return created
+
+    def resolve_undeliverable(self, operation_id: str, fragment_shas: Any, resolution: str) -> int:
+        digests = [item for item in dict.fromkeys(fragment_shas or ()) if isinstance(item, str) and item]
+        if not digests:
+            return 0
+        marks = ", ".join("?" for _ in digests)
+        with self._lock, self._session() as db:
+            cursor = db.execute(
+                "UPDATE undeliverable_fragments SET resolved_at = ?, resolution = ?"
+                f" WHERE operation_id = ? AND resolved_at IS NULL AND fragment_sha256 IN ({marks})",
+                (self._clock(), str(resolution)[:64], operation_id, *digests),
+            )
+        return int(cursor.rowcount or 0)
+
+    def dismiss_undeliverable(
+        self,
+        *,
+        owner_id: str,
+        note: str,
+        chat_id: str | None = None,
+        operation_id: str | None = None,
+        fragment_shas: Any = None,
+        reason: str | None = None,
+    ) -> int:
+        """Resolve this owner's open dead letters as ``dismissed`` with a note.
+
+        Only rows of ``owner_id`` are touched; the optional filters narrow the
+        set further.  The receipt text is kept, so a later recovery can still
+        reopen a fragment.  Returns the number of dead letters resolved.
+        """
+
+        text = " ".join(str(note or "").split())[:DEAD_LETTER_NOTE_MAX_CHARS]
+        if not owner_id or not text:
+            raise ValueError("dead letter dismissal needs an owner and a note")
+        clauses, values = self._letter_filters(
+            owner_id=owner_id, chat_id=chat_id, operation_id=operation_id,
+            fragment_shas=fragment_shas, reason=reason,
+        )
+        if clauses is None:
+            return 0
+        with self._lock, self._session() as db:
+            cursor = db.execute(
+                "UPDATE undeliverable_fragments SET resolved_at = ?, resolution = 'dismissed', resolution_note = ?"
+                f" WHERE resolved_at IS NULL AND {' AND '.join(clauses)}",
+                (self._clock(), text, *values),
+            )
+        return int(cursor.rowcount or 0)
+
+    @staticmethod
+    def _letter_filters(
+        *,
+        owner_id: str | None = None,
+        chat_id: str | None = None,
+        operation_id: str | None = None,
+        fragment_shas: Any = None,
+        reason: str | None = None,
+    ) -> tuple[list[str] | None, list[Any]]:
+        clauses: list[str] = ["1 = 1"]
+        values: list[Any] = []
+        for column, value in (("owner_id", owner_id), ("chat_id", chat_id),
+                              ("operation_id", operation_id), ("reason", reason)):
+            if value is not None:
+                clauses.append(f"{column} = ?")
+                values.append(value)
+        if fragment_shas is not None:
+            digests = [item for item in dict.fromkeys(fragment_shas) if isinstance(item, str) and item]
+            if not digests:
+                return None, []
+            clauses.append(f"fragment_sha256 IN ({', '.join('?' for _ in digests)})")
+            values.extend(digests)
+        return clauses, values
+
+    def list_undeliverable(
+        self,
+        *,
+        owner_id: str | None = None,
+        chat_id: str | None = None,
+        include_resolved: bool = False,
+        operation_id: str | None = None,
+        reason: str | None = None,
     ) -> list[dict[str, Any]]:
-        """List Chat bindings with recent open/replayable receipt rows."""
+        clauses, values = [], []
+        for column, value in (("owner_id", owner_id), ("chat_id", chat_id),
+                              ("operation_id", operation_id), ("reason", reason)):
+            if value is not None:
+                clauses.append(f"{column} = ?")
+                values.append(value)
+        if not include_resolved:
+            clauses.append("resolved_at IS NULL")
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._lock, self._session() as db:
+            rows = db.execute(
+                f"SELECT * FROM undeliverable_fragments{where} ORDER BY first_seen_at, operation_id", values
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def count_undeliverable(self) -> int:
+        with self._lock, self._session() as db:
+            row = db.execute(
+                "SELECT COUNT(*) FROM undeliverable_fragments WHERE resolved_at IS NULL"
+            ).fetchone()
+        return int(row[0] or 0)
+
+    def list_recoverable_chats(
+        self, *, since: float, limit: int = 1000, after_chat_id: str = ""
+    ) -> list[dict[str, Any]]:
+        """Return bounded, eligible Chat summaries after a stable cursor."""
 
         if type(limit) is not int or not 1 <= limit <= 1000:
             raise ValueError("recovery limit is invalid")
         states = sorted(RECOVERABLE_STATES)
         placeholders = ",".join("?" for _ in states)
+
+        def has_undelivered(fragments: Any, reply: Any, delivered: Any) -> bool:
+            record = {"reply_fragments": fragments, "reply_text": reply}
+            seen = set(_json_list(delivered))
+            return any(_sha256(item) not in seen for item in _record_fragments(record))
+
         with self._lock, self._session() as db:
+            db.create_function("recovery_has_undelivered", 3, has_undelivered)
+            # Aggregate in SQLite and return at most one fixed-size row per
+            # Chat. Filter delivered replies before applying the Chat limit.
             rows = db.execute(
                 "SELECT c.chat_id, c.owner_id, c.target_identity, c.generation, "
-                "o.state, o.reply_fragments, o.reply_text, o.delivered_fragments "
+                "MAX(o.created_at) AS newest_created_at, "
+                "MAX(o.rowid) AS newest_operation_rowid "
                 "FROM chats c JOIN operations o ON o.chat_id = c.chat_id "
-                f"WHERE o.created_at >= ? AND o.state IN ({placeholders}) "
-                "ORDER BY c.created_at, c.chat_id, o.created_at LIMIT ?",
-                (float(since), *states, limit),
+                f"WHERE c.chat_id > ? AND o.created_at >= ? AND o.state IN ({placeholders}) "
+                "AND o.owner_id = c.owner_id AND o.target_identity = c.target_identity "
+                "AND o.generation = c.generation "
+                "AND (o.state NOT IN (?, ?) OR "
+                "recovery_has_undelivered(o.reply_fragments, o.reply_text, o.delivered_fragments)) "
+                "GROUP BY c.chat_id ORDER BY c.chat_id LIMIT ?",
+                (after_chat_id, float(since), *states, STATE_REPLY_OBSERVED, STATE_REPLIED, limit),
             ).fetchall()
-        result: dict[str, dict[str, Any]] = {}
-        for row in rows:
-            record = dict(row)
-            state = record.get("state")
-            if state in {STATE_REPLY_OBSERVED, STATE_REPLIED}:
+        return [dict(row) for row in rows]
+
+    def list_expired_undelivered(self, *, cutoff: float, limit: int = 100) -> list[dict[str, Any]]:
+        """Return window-expired replies that still hold undelivered fragments.
+
+        ``cutoff`` is ``now - RECOVERY_WINDOW_SECONDS``.  Operations created before
+        it that are not settled yet are examined once: those with nothing left to
+        deliver are marked settled here and never scanned again, so each sweep reads
+        only what expired since the previous one.  The returned operations stay
+        unsettled until :meth:`settle_expired_operation` records the final outcome.
+        """
+
+        if type(limit) is not int or not 1 <= limit <= 1000:
+            raise ValueError("expiry limit is invalid")
+        reply_states = (STATE_REPLY_OBSERVED, STATE_REPLIED)
+        pending: list[dict[str, Any]] = []
+        nothing_to_deliver: list[tuple[float, str]] = []
+        now = self._clock()
+        with self._lock, self._session() as db:
+            rows = db.execute(
+                "SELECT * FROM operations WHERE expiry_settled_at IS NULL AND created_at < ?"
+                " ORDER BY created_at, rowid LIMIT ?",
+                (float(cutoff), limit),
+            ).fetchall()
+            for row in rows:
+                record = dict(row)
                 delivered = set(_json_list(record.get("delivered_fragments")))
-                fragments = _record_fragments(record)
-                if not any(_sha256(item) not in delivered for item in fragments):
+                if record["state"] in reply_states and any(
+                    _sha256(item) not in delivered for item in _record_fragments(record)
+                ):
+                    pending.append(record)
+                else:
+                    nothing_to_deliver.append((now, record["operation_id"]))
+            if nothing_to_deliver:
+                db.executemany(
+                    "UPDATE operations SET expiry_settled_at = ?"
+                    " WHERE operation_id = ? AND expiry_settled_at IS NULL",
+                    nothing_to_deliver,
+                )
+        return pending
+
+    def settle_expired_operation(self, operation_id: str, *, dead_letter_reason: str | None = None) -> int:
+        """Finish one window-expired operation; returns newly dead-lettered fragments.
+
+        With ``dead_letter_reason`` the operation's undelivered fragments are first
+        recorded as dead letters (a fragment that already has an open dead letter
+        keeps its more specific reason).  The receipt text is never deleted, and the
+        operation can be delivered later by an on-demand Chat history read.
+        """
+
+        created = 0
+        with self._lock:
+            record = self.get_operation(operation_id)
+            if record is None:
+                return 0
+            if dead_letter_reason is not None:
+                delivered = set(_json_list(record.get("delivered_fragments")))
+                undelivered = [
+                    digest for digest in (_sha256(item) for item in _record_fragments(record))
+                    if digest not in delivered
+                ]
+                open_letters = {
+                    row["fragment_sha256"]
+                    for row in self.list_undeliverable(owner_id=record["owner_id"], chat_id=record["chat_id"])
+                    if row["operation_id"] == operation_id
+                }
+                missing = [digest for digest in undelivered if digest not in open_letters]
+                if missing:
+                    created = self.record_undeliverable(
+                        owner_id=record["owner_id"],
+                        chat_id=record["chat_id"],
+                        operation_id=operation_id,
+                        turn_key=record["turn_key"],
+                        fragment_shas=missing,
+                        reason=dead_letter_reason,
+                    )
+            with self._session() as db:
+                db.execute(
+                    "UPDATE operations SET expiry_settled_at = ?"
+                    " WHERE operation_id = ? AND expiry_settled_at IS NULL",
+                    (self._clock(), operation_id),
+                )
+        return created
+
+    def settle_external_operation(self, operation_id: str) -> int:
+        """Finish one window-expired operation of an external, non-Chat receipt.
+
+        Its undelivered fragments are recorded already closed as
+        ``not_applicable`` (reason ``chat_not_session``) so the trace is kept
+        but nothing counts as an open dead letter; the receipt text is kept.
+        Returns the number of fragments closed this way.
+        """
+
+        now = self._clock()
+        with self._lock, self._session() as db:
+            row = db.execute(
+                "SELECT * FROM operations WHERE operation_id = ?", (operation_id,)
+            ).fetchone()
+            if row is None:
+                return 0
+            record = dict(row)
+            delivered = set(_json_list(record.get("delivered_fragments")))
+            digests = [
+                digest for digest in dict.fromkeys(_sha256(item) for item in _record_fragments(record))
+                if digest not in delivered
+            ]
+            closed = 0
+            for digest in digests:
+                cursor = db.execute(
+                    "INSERT OR IGNORE INTO undeliverable_fragments (operation_id, fragment_sha256, owner_id,"
+                    " chat_id, turn_key, reason, attempts, first_seen_at, last_seen_at, resolved_at,"
+                    " resolution, resolution_note)"
+                    " VALUES (?, ?, ?, ?, ?, 'chat_not_session', 1, ?, ?, ?, ?, ?)",
+                    (operation_id, digest, record["owner_id"], record["chat_id"], record["turn_key"],
+                     now, now, now, DEAD_LETTER_NOT_APPLICABLE, EXTERNAL_CHAT_NOTE),
+                )
+                if not cursor.rowcount:
+                    cursor = db.execute(
+                        "UPDATE undeliverable_fragments SET reason = 'chat_not_session', resolved_at = ?,"
+                        " resolution = ?, resolution_note = ?"
+                        " WHERE operation_id = ? AND fragment_sha256 = ? AND resolved_at IS NULL",
+                        (now, DEAD_LETTER_NOT_APPLICABLE, EXTERNAL_CHAT_NOTE, operation_id, digest),
+                    )
+                closed += int(cursor.rowcount or 0)
+            db.execute(
+                "UPDATE operations SET expiry_settled_at = ?"
+                " WHERE operation_id = ? AND expiry_settled_at IS NULL",
+                (now, operation_id),
+            )
+        return closed
+
+    def close_external_dead_letters(
+        self, *, owner_id: str | None = None, operation_id: str | None = None
+    ) -> int:
+        """Close open dead letters whose receipt Chat id is not an AoiTalk Chat.
+
+        Such fragments were never placeable, so they are resolved as
+        ``not_applicable`` with a fixed note instead of staying open.  Dead
+        letters of Chat session ids are left untouched.  Idempotent; returns the
+        number of dead letters closed.
+        """
+
+        now = self._clock()
+        with self._lock, self._session() as db:
+            clauses, values = ["resolved_at IS NULL"], []
+            for column, value in (("owner_id", owner_id), ("operation_id", operation_id)):
+                if value is not None:
+                    clauses.append(f"{column} = ?")
+                    values.append(value)
+            rows = db.execute(
+                "SELECT DISTINCT chat_id FROM undeliverable_fragments WHERE " + " AND ".join(clauses),
+                values,
+            ).fetchall()
+            closed = 0
+            for (chat_id,) in rows:
+                if is_chat_session_id(chat_id):
                     continue
-            result[str(record["chat_id"])] = {
-                "chat_id": str(record["chat_id"]),
-                "owner_id": str(record["owner_id"]),
-                "target_identity": str(record["target_identity"]),
-                "generation": int(record["generation"]),
-            }
-            if len(result) >= limit:
-                break
-        return list(result.values())
+                cursor = db.execute(
+                    "UPDATE undeliverable_fragments SET resolved_at = ?, resolution = ?, resolution_note = ?"
+                    " WHERE chat_id = ? AND " + " AND ".join(clauses),
+                    (now, DEAD_LETTER_NOT_APPLICABLE, EXTERNAL_CHAT_NOTE, chat_id, *values),
+                )
+                closed += int(cursor.rowcount or 0)
+        return closed
+
+    def expire_waiting_operations(self, *, cutoff: float, limit: int = 100) -> list[dict[str, Any]]:
+        """Terminate turns still waiting for a reply when their window ended.
+
+        ``cutoff`` is ``now - RECOVERY_WINDOW_SECONDS``.  A pending, sent or
+        uncertain turn created before it becomes ``expired`` with
+        ``RECOVERY_WINDOW_EXPIRED`` as its recorded reason and is marked
+        settled, so neither the recovery scan nor a history read reconciles
+        it again.  Turns that observed reply text are left to the delivery /
+        dead-letter settlement.  Returns the terminated receipts (bounded by
+        ``limit``; a larger backlog continues on the next sweep).
+        """
+
+        if type(limit) is not int or not 1 <= limit <= 1000:
+            raise ValueError("expiry limit is invalid")
+        now = self._clock()
+        with self._lock, self._session() as db:
+            rows = db.execute(
+                "SELECT operation_id FROM operations"
+                f" WHERE state IN ({_WAITING_STATES_SQL}) AND created_at < ?"
+                " ORDER BY created_at LIMIT ?",
+                (float(cutoff), limit),
+            ).fetchall()
+            expired: list[dict[str, Any]] = []
+            for row in rows:
+                cursor = db.execute(
+                    "UPDATE operations SET state = ?, error_code = ?, completion_status = ?,"
+                    " expiry_settled_at = COALESCE(expiry_settled_at, ?), updated_at = ?"
+                    f" WHERE operation_id = ? AND state IN ({_WAITING_STATES_SQL})",
+                    (STATE_EXPIRED, RECOVERY_WINDOW_EXPIRED, COMPLETION_UNKNOWN, now, now,
+                     row["operation_id"]),
+                )
+                if cursor.rowcount:
+                    updated = db.execute(
+                        "SELECT * FROM operations WHERE operation_id = ?", (row["operation_id"],)
+                    ).fetchone()
+                    expired.append(dict(updated))
+        return expired
+
+    def record_delivered(
+        self, operation_id: str, *, owner_id: str, chat_id: str, fragment_shas: Any
+    ) -> dict[str, Any] | None:
+        """Add fragment digests of this owner's Chat operation to its delivered set.
+
+        Digests that are not fragments of the operation are ignored.  Returns
+        the updated receipt, or ``None`` when the operation is not this
+        owner's in this Chat.
+        """
+
+        with self._lock, self._session() as db:
+            row = db.execute(
+                "SELECT * FROM operations WHERE operation_id = ? AND owner_id = ? AND chat_id = ?",
+                (operation_id, owner_id, chat_id),
+            ).fetchone()
+            if row is None:
+                return None
+            record = dict(row)
+            known = {_sha256(item) for item in _record_fragments(record)}
+            delivered = _json_list(record.get("delivered_fragments"))
+            for digest in fragment_shas or ():
+                if isinstance(digest, str) and digest in known and digest not in delivered:
+                    delivered.append(digest)
+            db.execute(
+                "UPDATE operations SET delivered_fragments = ?, updated_at = ? WHERE operation_id = ?",
+                (json.dumps(delivered), self._clock(), operation_id),
+            )
+            updated = db.execute(
+                "SELECT * FROM operations WHERE operation_id = ?", (operation_id,)
+            ).fetchone()
+        return dict(updated)
 
 
 # --- service --------------------------------------------------------------------
@@ -1691,10 +2160,10 @@ class GrokBotChatService:
     ) -> dict[str, Any]:
         """Record that these fragments are now persisted in the Chat history."""
 
-        record = self._owned_operation(owner_id, chat_id, operation_id)
-        known = {_sha256(item) for item in _record_fragments(record)}
-        delivered = _json_list(record.get("delivered_fragments"))
-        for digest in fragment_shas or ():
-            if isinstance(digest, str) and digest in known and digest not in delivered:
-                delivered.append(digest)
-        return self.store.update_operation(operation_id, delivered_fragments=json.dumps(delivered))
+        self._owned_operation(owner_id, chat_id, operation_id)
+        record = self.store.record_delivered(
+            operation_id, owner_id=owner_id, chat_id=chat_id, fragment_shas=fragment_shas
+        )
+        if record is None:
+            raise GrokBotChatError("OPERATION_NOT_FOUND", "このChatの送信記録が見つかりません。")
+        return record

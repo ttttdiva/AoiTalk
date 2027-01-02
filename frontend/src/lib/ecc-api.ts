@@ -170,40 +170,6 @@ type TokenUsageDashboardResponse = Partial<
   weekly_trend?: TokenUsageSummary["daily_trend"];
 };
 
-export interface SkillCategory {
-  id: string;
-  name: string;
-  display_name: string;
-  description: string;
-  icon: string;
-  color: string;
-  sort_order: number;
-}
-
-export interface SkillPreset {
-  id: string;
-  name: string;
-  display_name: string;
-  description: string;
-  category: string;
-  prompt_template: string;
-  trigger_mode: string;
-  is_builtin: boolean;
-  install_count: number;
-}
-
-export interface SkillChain {
-  id: string;
-  name: string;
-  display_name: string;
-  description: string;
-  steps: Array<{
-    skill_name: string;
-    input_mapping?: Record<string, string>;
-    on_error?: string;
-  }>;
-}
-
 export interface MCPServer {
   name: string;
   command: string;
@@ -241,9 +207,10 @@ const TIMEOUT_MS = 10000;
 async function fetchWithTimeout<T>(
   url: string,
   options?: RequestInit,
+  timeoutMs = TIMEOUT_MS,
 ): Promise<T> {
   const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), TIMEOUT_MS);
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetch(url, {
       ...options,
@@ -284,6 +251,10 @@ function patch<T>(path: string, body: unknown): Promise<T> {
     method: "PATCH",
     body: JSON.stringify(body),
   });
+}
+
+function put<T>(path: string, body: unknown): Promise<T> {
+  return fetchWithTimeout<T>(`${API_BASE}${path}`, { method: "PUT", body: JSON.stringify(body) });
 }
 
 function del<T>(path: string): Promise<T> {
@@ -449,38 +420,6 @@ export const usageApi = {
   getFreeTier: () => get<FreeTierResponse>("/usage/free-tier"),
 };
 
-// ─── Skill Extensions ────────────────────────────────────────────────
-
-export const skillExtApi = {
-  listCategories: () => get<SkillCategory[]>("/skills/categories"),
-
-  createCategory: (data: Partial<SkillCategory>) =>
-    post<SkillCategory>("/skills/categories", data),
-
-  listPresets: (category?: string) => {
-    const params = category ? `?category=${encodeURIComponent(category)}` : "";
-    return get<SkillPreset[]>(`/skills/presets${params}`);
-  },
-
-  installPreset: (presetId: string) =>
-    post<{ success: boolean }>(`/skills/presets/${presetId}/install`),
-
-  listChains: () => get<SkillChain[]>("/skills/chains"),
-
-  createChain: (data: Partial<SkillChain>) =>
-    post<SkillChain>("/skills/chains", data),
-
-  updateChain: (id: string, data: Partial<SkillChain>) =>
-    patch<SkillChain>(`/skills/chains/${id}`, data),
-
-  deleteChain: (id: string) => del<void>(`/skills/chains/${id}`),
-
-  executeChain: (id: string) =>
-    post<{ success: boolean; results: unknown[] }>(
-      `/skills/chains/${id}/execute`,
-    ),
-};
-
 // ─── MCP ─────────────────────────────────────────────────────────────
 
 export const mcpApi = {
@@ -600,7 +539,6 @@ export interface ScopedMemoryOverviewSection {
 
 export interface ScopedMemoryOverview {
   active_count: number;
-  candidate_count: number;
   last_dreamed_at?: string | null;
   backfill_complete: boolean;
   backfill_pending: boolean;
@@ -649,7 +587,44 @@ function memoryQuery(options: ScopedMemoryListOptions = {}): string {
   return query ? `?${query}` : "";
 }
 
+export type MemoryMaintenanceSettings = {
+  enabled: boolean;
+  interval_hours: number;
+  stale_days: number;
+  low_importance_max: number;
+  grace_days: number;
+  closed_task_days: number;
+  agent_memory_keep: number;
+  agent_memory_max_days: number;
+};
+
+export type MemoryMaintenanceSummary = {
+  users: number;
+  forgotten: Record<"expired" | "superseded" | "duplicate" | "scope_closed" | "stale", number>;
+  carried_over: number;
+  purged: number;
+  agent_memories_deleted: number;
+  errors: number;
+  dry_run: boolean;
+};
+
+export type MemoryMaintenanceResponse = {
+  settings: MemoryMaintenanceSettings;
+  last_run: { started_at: string; finished_at: string | null; trigger: string; dry_run: boolean; summary: MemoryMaintenanceSummary | null } | null;
+  pending: { id: string; excerpt: string; reason: string; forgotten_at: string; purge_at: string; restorable: boolean }[];
+};
+
 export const memoryApi = {
+  getMaintenance: () => get<MemoryMaintenanceResponse>("/memories/maintenance"),
+  updateMaintenance: (settings: MemoryMaintenanceSettings) =>
+    put<{ settings: MemoryMaintenanceSettings }>("/memories/maintenance", settings),
+  runMaintenance: (dry_run = false) =>
+    fetchWithTimeout<MemoryMaintenanceSummary>(`${API_BASE}/memories/maintenance/run`, {
+      method: "POST", body: JSON.stringify({ dry_run }),
+    }, 600000),
+  restoreMaintenance: (id: string) =>
+    post<unknown>(`/memories/maintenance/restore/${encodeURIComponent(id)}`),
+
   get: (id: string) => get<{ success: boolean; memory: ScopedMemory }>(`/memories/${encodeURIComponent(id)}`),
   list: (options?: ScopedMemoryListOptions) =>
     get<{ success: boolean; memories: ScopedMemory[] }>(
@@ -665,6 +640,7 @@ export const memoryApi = {
     session_id?: string;
     memory_type?: string;
     title?: string;
+    structured_data?: JsonObject;
     source_ref?: string;
     evidence_refs?: JsonObject[];
     evidence_span?: JsonObject;
@@ -684,12 +660,6 @@ export const memoryApi = {
     ),
 
   deleteAll: () => del<{ success: boolean; forgotten: number }>("/memories/all"),
-
-  approve: (id: string, version: number, reason?: string) =>
-    post<ScopedMemoryMutation>(`/memories/${id}/approve`, { version, reason }),
-
-  reject: (id: string, version: number, reason?: string) =>
-    post<ScopedMemoryMutation>(`/memories/${id}/reject`, { version, reason }),
 
   moveScope: (
     id: string,

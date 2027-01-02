@@ -5,7 +5,9 @@ from __future__ import annotations
 import logging
 from typing import Any, Callable
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from src.api.operations import Operations, Depends
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
 from ...services import generated_media_service
 from ...services.generated_media_storage import get_media_root, media_relative_path
 from ...services.storage_io import StorageError, storage_io
@@ -24,8 +26,8 @@ logger = logging.getLogger(__name__)
 def build_generated_media_router(
     enforce_cookie_auth: Callable[..., Any],
     get_user_id: Callable[..., Any],
-) -> APIRouter:
-    router = APIRouter(tags=["generated-media"])
+) -> Operations:
+    router = Operations(tags=["generated-media"])
     require_auth = cookie_auth_dependency(enforce_cookie_auth)
 
     @router.get("/api/generated-media/{media_id}")

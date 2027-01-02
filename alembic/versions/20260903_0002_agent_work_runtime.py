@@ -204,9 +204,11 @@ def _create_work_items() -> None:
         sa.ForeignKeyConstraint(
             ["task_id"], ["tasks.id"], name="fk_agent_work_items_task_id", ondelete="SET NULL"
         ),
+        # edition:personal begin sns
         sa.ForeignKeyConstraint(
             ["persona_id"], ["media_personas.id"], name="fk_agent_work_items_persona_id", ondelete="SET NULL"
         ),
+        # edition:personal end sns
         sa.ForeignKeyConstraint(
             ["app_id"], ["apps.id"], name="fk_agent_work_items_app_id", ondelete="SET NULL"
         ),

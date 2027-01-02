@@ -12,6 +12,8 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { TaskRowDatePicker } from "@/components/tasks/task-row-date-picker";
+import { TaskExecutionBadge } from "@/components/tasks/task-execution-view";
+import type { ExecutionSummary } from "@/lib/jobs-api";
 import { TaskProposalIndicators } from "@/components/tasks/task-proposal-card";
 import {
   TaskStatusMenuItems,
@@ -41,6 +43,7 @@ import type { UndoEntry } from "@/components/tasks/hooks/use-task-undo";
  */
 export function SubtaskRow({
   sub,
+  execution,
   parentTask,
   projectTab,
   draggingIds,
@@ -77,6 +80,7 @@ export function SubtaskRow({
   pendingProposalCount = 0,
 }: {
   sub: Task;
+  execution?: ExecutionSummary;
   parentTask: Task;
   projectTab: string;
   draggingIds: string[];
@@ -302,6 +306,7 @@ export function SubtaskRow({
           >
             {sub.title}
           </span>
+          <TaskExecutionBadge execution={execution} />
           <TaskProposalIndicators count={pendingProposalCount} />
           {sub.has_recurrence && (
             <span

@@ -1,0 +1,21 @@
+.alert, .notice, .info { font-size: var(--text-support); overflow-wrap: anywhere; padding: 10px 14px; }
+.alert { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; color: var(--destructive); }
+.alert button { color: var(--foreground); }
+.info { color: var(--muted-foreground); }
+.notice { color: var(--accent-foreground); background: var(--accent); }
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: var(--text-label);
+  line-height: 1.5;
+  font-weight: 550;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.badge::before { content: ''; width: 7px; height: 7px; border-radius: 50%; background: currentColor; flex: none; }
+.positive { color: var(--primary); }
+.problem { color: var(--destructive); }
+.neutral, .ended { color: var(--muted-foreground); }
+.neutral::before { background: none; border: 1.5px solid currentColor; }
+.ended::before { border-radius: 2px; }

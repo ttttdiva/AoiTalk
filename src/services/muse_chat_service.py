@@ -11,10 +11,9 @@ Delivery reuses the existing Muse remote stack unchanged:
   is the service's deterministic ``uuid5(owner, "muse-chat:v1:<chat>")`` so a
   Chat can never address another Chat's or an unknown Muse session;
 * the existing remote-target resolver, credential/identity re-checks, privacy
-  gateway, nonce correlation and durable Run/Work rows (``send`` with
-  ``muse_tool_loop_opt_in=False``);
+  gateway, nonce correlation and durable cards;
 * ``send_key = "muse-chat:v1:<turn>"`` makes a retried Chat turn idempotent:
-  the same key replays the same Run and is never sent twice.
+  the same key replays the same card and is never sent twice.
 
 The foreground request performs one immediate state check and returns a
 deterministic waiting receipt when Muse has not finished; nothing is resent and
@@ -25,15 +24,17 @@ lands later is recovered read-only from the side session by
 
 from __future__ import annotations
 
+from .recovery_diagnostic import RecoveryStage, mark_stage
+
 import asyncio
+import hashlib
 import inspect
 import logging
-import threading
 import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, Awaitable, Callable, Mapping, Protocol
+from typing import Any, Awaitable, Callable, Collection, Mapping, Protocol
 
 logger = logging.getLogger(__name__)
 
@@ -43,36 +44,13 @@ SIDE_SESSION_KEY_PREFIX = "muse-chat:v1:"
 SEND_KEY_PREFIX = "muse-chat:v1:"
 SIDE_SESSION_TITLE = "Muse Chat"
 # A Muse turn may remain queued remotely for a long time.  Keep the durable
-# native receipt alive for the same window used by history recovery so a
+# receipt alive for the same window used by history recovery so a
 # process restart cannot make a still-valid late reply unrecoverable after the
 # old thirty-minute default expires.
 RECOVERY_WINDOW = timedelta(days=14)
 MAX_RECOVERY_REPLIES = 3
 RECOVERY_REQUEST_TIMEOUT_SECONDS = 8.0
-RECOVERY_MIN_INTERVAL_SECONDS = 15.0
 REPLY_NAMESPACE = uuid.UUID("0e7e7c7a-4d55-5b6f-9c1d-6d7573656368")
-_REMOTE_RECONCILE_ATTEMPTS: dict[str, float] = {}
-_REMOTE_RECONCILE_ATTEMPTS_LOCK = threading.Lock()
-_REMOTE_RECONCILE_DIAGNOSTICS = frozenset(
-    {
-        "confirmed",
-        "history_unavailable",
-        "history_nonterminal",
-        "history_unconfirmed",
-        "binding_mismatch",
-        "authority_unavailable",
-        "binding_persist_failed",
-        "recovery_state_ineligible",
-        "no_pending_nonce",
-        "tool_loop_metadata_mismatch",
-        "tool_loop_recovery_required",
-        "settlement_unavailable",
-        "settlement_conflict",
-        "reconcile_throttled",
-        "reconcile_unavailable",
-        "reconcile_unconfirmed",
-    }
-)
 
 STATE_REPLIED = "replied"
 STATE_PENDING = "pending"
@@ -106,7 +84,6 @@ class MuseChatError(RuntimeError):
 class MuseChatSettings:
     agent_id: str
     allowed_owner_ids: frozenset[str]
-    native_link: bool = False
     # Optional exact AgentRevision pin supplied by the server-owned remote
     # target.  When omitted, the CLI session admission resolves the active
     # revision for ``agent_id`` and validates its v2 ``chat`` route.
@@ -128,7 +105,7 @@ class MuseChatTurnResult:
     run_id: str | None
     side_session_id: str
     text: str | None = None
-    created: bool = True
+    created: bool | None = None
 
 
 # -- configuration -----------------------------------------------------------
@@ -214,11 +191,6 @@ def resolve_muse_chat_settings(
 
     if config is None:
         return None, MuseChatProblem("CONFIG_MISSING", "設定を読み込めません。")
-    native_link = _config_value(config, "muse_chat.native_link", False)
-    if not isinstance(native_link, bool):
-        return None, MuseChatProblem(
-            "NATIVE_LINK_INVALID", "設定 muse_chat.native_link はbooleanで指定してください。"
-        )
     if _enterprise(config):
         return None, MuseChatProblem("ENTERPRISE_DISABLED", "Enterprise構成ではMuse Chatを利用できません。")
     if not _truthy(_config_value(config, "cli_development_sessions.enabled", False)):
@@ -274,7 +246,6 @@ def resolve_muse_chat_settings(
         agent_id=chat_agent,
         allowed_owner_ids=owners,
         agent_revision_id=revision_id,
-        native_link=native_link,
     ), None
 
 
@@ -324,7 +295,7 @@ def late_reply_message_id(side_sid: str, run_id: str) -> str:
 
 def _status_to_state(status: str) -> str:
     status = str(status or "").lower()
-    if status == "completed":
+    if status in {"completed", "succeeded"}:
         return STATE_REPLIED
     if status in {"queued", "running"}:
         return STATE_PENDING
@@ -333,30 +304,6 @@ def _status_to_state(status: str) -> str:
     if status == "failed":
         return STATE_FAILED
     return STATE_UNCERTAIN
-
-
-def _claim_remote_reconcile_attempt(run_id: str, *, now: float | None = None) -> bool:
-    """Apply the 15-second per-run history-reconcile interval in this process."""
-
-    current = time.monotonic() if now is None else float(now)
-    with _REMOTE_RECONCILE_ATTEMPTS_LOCK:
-        last = _REMOTE_RECONCILE_ATTEMPTS.get(run_id)
-        if last is not None and current - last < RECOVERY_MIN_INTERVAL_SECONDS:
-            return False
-        _REMOTE_RECONCILE_ATTEMPTS[run_id] = current
-        if len(_REMOTE_RECONCILE_ATTEMPTS) > 1024:
-            cutoff = current - RECOVERY_WINDOW.total_seconds()
-            for stale_id, attempted_at in tuple(_REMOTE_RECONCILE_ATTEMPTS.items()):
-                if attempted_at < cutoff:
-                    _REMOTE_RECONCILE_ATTEMPTS.pop(stale_id, None)
-            excess = len(_REMOTE_RECONCILE_ATTEMPTS) - 1024
-            if excess > 0:
-                oldest = sorted(
-                    _REMOTE_RECONCILE_ATTEMPTS.items(), key=lambda item: item[1]
-                )[:excess]
-                for stale_id, _attempted_at in oldest:
-                    _REMOTE_RECONCILE_ATTEMPTS.pop(stale_id, None)
-        return True
 
 
 # -- side-session port -------------------------------------------------------------
@@ -374,7 +321,7 @@ class SideSessionPort(Protocol):
         agent_revision_id: str | None = None,
     ) -> str: ...
 
-    async def send(self, *, side_sid: str, owner_id: str, content: str, send_key: str) -> tuple[str, bool]: ...
+    async def send(self, *, side_sid: str, owner_id: str, content: str, send_key: str) -> tuple[str, bool | None]: ...
 
     async def run_state(self, *, side_sid: str, owner_id: str, run_id: str) -> tuple[str, str | None]: ...
 
@@ -386,7 +333,8 @@ class SideSessionPort(Protocol):
 class CLISideSessionPort:
     """Production port over :class:`CLIDevelopmentSessionService` (DB-backed)."""
 
-    def __init__(self, config: Any, *, service: Any | None = None) -> None:
+    def __init__(self, config: Any, *, service: Any | None = None, chat_id: str | None = None) -> None:
+        self.chat_id = chat_id
         if service is None:
             from .cli_development_sessions import CLIDevelopmentSessionService
 
@@ -432,178 +380,162 @@ class CLISideSessionPort:
         agent_id: str,
         agent_revision_id: str | None = None,
     ) -> str:
+        from .agent_storage import agent_path, agent_roots
+        from .cli_development_sessions import CLIDevelopmentSessionConflict
+
         role = await self._owner_role(owner_id)
+        sid = side_session_id(owner_id, chat_id)
+        workspace = agent_path("muse", sid)
+        workspace.mkdir(parents=True, exist_ok=True)
         request = {
             "owner_id": owner_id,
             "agent_id": agent_id,
             "provider": PROVIDER_ID,
             "idempotency_key": side_session_idempotency_key(chat_id),
+            "working_directory": str(workspace),
             "actor_role": role,
             "title": SIDE_SESSION_TITLE,
             "role_context_mode": "raw",
         }
         if agent_revision_id is not None:
             request["agent_revision_id"] = agent_revision_id
-        projection = await self.service.create_session(request)
+        try:
+            projection = await self.service.create_session(request)
+        except CLIDevelopmentSessionConflict as exc:
+            # Remote Muse uses the cwd string in its original create receipt.
+            # Replay that exact request after relocation without recreating the
+            # old directory or weakening the service's fingerprint check.
+            legacy = agent_roots("muse")[1] / sid
+            if exc.code != "session_idempotency_conflict" or workspace == legacy:
+                raise
+            projection = await self.service.create_session({**request, "working_directory": str(legacy)})
         return str(projection.get("session_id") or "")
 
-    async def send(self, *, side_sid: str, owner_id: str, content: str, send_key: str) -> tuple[str, bool]:
+    async def send(self, *, side_sid: str, owner_id: str, content: str, send_key: str) -> tuple[str, bool | None]:
         receipt = await self.service.send(
             side_sid,
             {
                 "owner_id": owner_id,
                 "content": content,
                 "send_key": send_key,
-                "muse_tool_loop_opt_in": False,
             },
         )
-        return str(receipt.get("run_id") or ""), bool(receipt.get("created"))
+        created = receipt.get("created")
+        return str(receipt.get("card_id") or ""), created if isinstance(created, bool) else None
 
     async def run_state(self, *, side_sid: str, owner_id: str, run_id: str) -> tuple[str, str | None]:
-        from ..memory.models import AgentRun, AgentWorkItem, ConversationMessage, ConversationSession
-        from .cli_development_sessions import REMOTE_SESSION_SOURCE_TYPE
+        from ..memory.models import ConversationSession, KanbanCard
+        from .cli_session_cards import SOURCE
 
         db = await self.service._session()
         try:
             row = await db.get(ConversationSession, uuid.UUID(side_sid))
-            run = await db.get(AgentRun, uuid.UUID(run_id))
-            if (
-                row is None
-                or run is None
-                or str(row.user_id) != owner_id
-                or str(run.session_id) != side_sid
-                or str(run.user_id or "") != owner_id
-                or str(run.run_type or "") != REMOTE_SESSION_SOURCE_TYPE
-            ):
-                return STATE_UNCERTAIN, None
-            work = await db.get(AgentWorkItem, run.work_item_id) if run.work_item_id else None
-            state = _status_to_state(self.service._status_from_rows(self.service._context(row), run, work))
-            if state != STATE_REPLIED:
-                return state, None
-            result = run.result if isinstance(run.result, Mapping) else {}
-            message_id = str(result.get("assistant_message_id") or "")
-            message = await db.get(ConversationMessage, uuid.UUID(message_id)) if message_id else None
-            metadata = getattr(message, "message_metadata", None)
-            if (
-                message is None
-                or str(message.session_id) != side_sid
-                or str(message.role or "") != "assistant"
-                or not isinstance(metadata, Mapping)
-                or str(metadata.get("run_id") or "") != run_id
-                or not isinstance(message.content, str)
-            ):
-                return STATE_UNCERTAIN, None
-            return STATE_REPLIED, message.content
+            card = await db.get(KanbanCard, uuid.UUID(run_id))
         except (ValueError, TypeError):
             return STATE_UNCERTAIN, None
         finally:
             await self.service._close(db)
+        if (row is None or row.deleted_at is not None or str(row.user_id) != owner_id or card is None
+                or str(card.owner_id) != owner_id or (card.source, card.source_ref) != (SOURCE, side_sid)):
+            return STATE_UNCERTAIN, None
+        if card.status == "done":
+            return (STATE_REPLIED, card.summary) if card.summary else (STATE_UNCERTAIN, None)
+        return _status_to_state("failed" if card.status == "blocked" else card.status), None
 
     async def recent_replies(
         self, *, side_sid: str, owner_id: str, since: datetime, limit: int
     ) -> list[tuple[str, str, str]]:
         from sqlalchemy import desc, select
+        from ..memory.models import ConversationMessage, ConversationSession, KanbanCard
 
-        from ..memory.models import AgentRun
-        from .cli_development_sessions import REMOTE_SESSION_SOURCE_TYPE
-        from .muse_remote_execution import MuseErrorCode
-
-        # AgentRun.created_at is a timezone-naive DateTime storing UTC. Keep
-        # the public caller contract timezone-aware, but bind UTC-naive values
-        # to this column so PostgreSQL does not compare timestamptz with
-        # timestamp without time zone.
+        if not self.chat_id or side_session_id(owner_id, self.chat_id) != side_sid:
+            return []
         if since.tzinfo is not None and since.utcoffset() is not None:
             since = since.astimezone(timezone.utc).replace(tzinfo=None)
-
         db = await self.service._session()
         try:
-            runs = (
-                (
-                    await db.execute(
-                        select(AgentRun)
-                        .where(
-                            AgentRun.session_id == uuid.UUID(side_sid),
-                            AgentRun.user_id == owner_id,
-                            AgentRun.run_type == REMOTE_SESSION_SOURCE_TYPE,
-                            AgentRun.created_at >= since,
-                        )
-                        .order_by(desc(AgentRun.created_at))
-                        .limit(max(1, limit * 3))
-                    )
-                )
-                .scalars()
-                .all()
-            )
-            candidates = [
-                (
-                    str(run.id),
-                    str(run.client_message_id or ""),
-                    str(run.status or ""),
-                    str(run.error or ""),
-                )
-                for run in runs
-            ]
+            chat = await db.get(ConversationSession, uuid.UUID(self.chat_id))
+            side = await db.get(ConversationSession, uuid.UUID(side_sid))
+            if (chat is None or side is None or chat.deleted_at is not None
+                    or side.deleted_at is not None or str(chat.user_id) != owner_id
+                    or str(side.user_id) != owner_id):
+                return []
+            messages = (await db.execute(select(ConversationMessage.id).where(
+                ConversationMessage.session_id == uuid.UUID(self.chat_id),
+                ConversationMessage.role == "assistant",
+                ConversationMessage.created_at >= since,
+            ))).scalars().all()
+            turns = {
+                "cli:" + hashlib.sha256((side_sid + "\0" + turn_send_key(str(message_id))).encode()).hexdigest(): str(message_id)
+                for message_id in messages
+            }
+            if not turns:
+                return []
+            cards = (await db.scalars(select(KanbanCard).where(
+                KanbanCard.owner_id == uuid.UUID(owner_id), KanbanCard.source_ref == side_sid,
+                KanbanCard.created_at >= since, KanbanCard.key.in_(list(turns)),
+            ).order_by(desc(KanbanCard.created_at)).limit(max(1, limit * 3)))).all()
+            candidates = [(str(card.id), turns[card.key]) for card in cards]
+        except (ValueError, TypeError):
+            return []
         finally:
             await self.service._close(db)
-
-        # A normal Chat send may have ended as failed/uncertain locally even
-        # though Muse later committed a terminal reply. Ask the existing
-        # strict reconnect reconciler to inspect provider history once for the
-        # most recent eligible Muse Chat turn. It independently verifies the
-        # nonce, owner, run/work, binding, and terminal events before settling;
-        # this path never invokes send/execute or requeues work.
-        uncertain_errors = {
-            str(MuseErrorCode.SEND_RESPONSE_UNCORRELATED),
-            "cli_process_failed",
-        }
-        reconcile_candidate = next(
-            (
-                (run_id, error_code)
-                for run_id, send_key, status, error_code in candidates
-                if turn_key_from_send_key(send_key) is not None
-                and status == "failed"
-                and error_code in uncertain_errors
-            ),
-            None,
-        )
-        if reconcile_candidate is not None:
-            reconcile = getattr(
-                self.service, "_reconcile_remote_history_on_reconnect", None
-            )
-            run_id, _error_code = reconcile_candidate
-            if not callable(reconcile):
-                diagnostic = "reconcile_unavailable"
-            elif not _claim_remote_reconcile_attempt(run_id):
-                diagnostic = "reconcile_throttled"
-            else:
-                try:
-                    outcome = await reconcile(side_sid, owner_id=owner_id)
-                    raw_diagnostic = (
-                        outcome.get("reconciliation_diagnostic")
-                        if isinstance(outcome, Mapping)
-                        else None
-                    )
-                    diagnostic = (
-                        str(raw_diagnostic)
-                        if str(raw_diagnostic or "")
-                        in _REMOTE_RECONCILE_DIAGNOSTICS
-                        else "reconcile_unconfirmed"
-                    )
-                except Exception:
-                    diagnostic = "reconcile_unavailable"
-            logger.info("Muse Chat remote history reconciliation: %s", diagnostic)
-
-        replies: list[tuple[str, str, str]] = []
-        for run_id, send_key, _status, _error_code in candidates:
-            turn = turn_key_from_send_key(send_key)
-            if turn is None:
-                continue
-            state, text = await self.run_state(side_sid=side_sid, owner_id=owner_id, run_id=run_id)
+        replies = []
+        for card_id, turn in candidates:
+            state, text = await self.run_state(side_sid=side_sid, owner_id=owner_id, run_id=card_id)
             if state == STATE_REPLIED and text:
-                replies.append((run_id, turn, text))
-            if len(replies) >= limit:
-                break
+                replies.append((card_id, turn, text))
+                if len(replies) >= limit:
+                    break
         return replies
+
+
+@dataclass(frozen=True)
+class PendingMuseChatTurn:
+    owner_id: str
+    chat_id: str
+    card_id: str
+    created_at: float
+    terminal: bool
+
+
+async def pending_muse_chat_turns(
+    config: Any, *, now: datetime, exclude: Collection[str] = (),
+    service: Any | None = None, limit: int = 1000,
+) -> list[PendingMuseChatTurn]:
+    from sqlalchemy import select
+    from ..memory.models import AgentRun, KanbanCard
+    from .aoidots_kanban import ENDED
+    from .cli_session_cards import SOURCE
+
+    settings, _ = resolve_muse_chat_settings(config)
+    if settings is None:
+        return []
+    if service is None:
+        from .cli_development_sessions import CLIDevelopmentSessionService
+        service = CLIDevelopmentSessionService(config=config)
+    since = now - RECOVERY_WINDOW
+    if since.tzinfo is not None and since.utcoffset() is not None:
+        since = since.astimezone(timezone.utc).replace(tzinfo=None)
+    db = await service._session()
+    try:
+        runs = (await db.execute(select(AgentRun.user_id, AgentRun.session_id).where(
+            AgentRun.provider == PROVIDER_ID, AgentRun.model == MODEL_ID,
+            AgentRun.created_at >= since, AgentRun.session_id.is_not(None),
+        ).distinct())).all()
+        sides = {side_session_id(str(owner), str(chat)): (str(owner), str(chat))
+                 for owner, chat in runs if settings.owner_allowed(str(owner))}
+        if not sides:
+            return []
+        cards = (await db.scalars(select(KanbanCard).where(
+            KanbanCard.source == SOURCE, KanbanCard.source_ref.in_(sides), KanbanCard.created_at >= since,
+            KanbanCard.id.not_in([uuid.UUID(item) for item in exclude]),
+        ).order_by(KanbanCard.created_at).limit(limit))).all()
+        return [PendingMuseChatTurn(owner, chat, str(card.id), card.created_at.replace(tzinfo=timezone.utc).timestamp(),
+                                    card.status in (*ENDED, "blocked"))
+                for card in cards for owner, chat in [sides[card.source_ref]] if str(card.owner_id) == owner]
+    finally:
+        await service._close(db)
 
 
 # -- service -------------------------------------------------------------------------
@@ -647,6 +579,16 @@ class MuseChatService:
         return expected
 
     async def send_turn(
+        self, owner_id: str, chat_id: str, turn_key: str, text: str, *,
+        cancel_event: Any | None = None,
+    ) -> MuseChatTurnResult:
+        admission = getattr(self.port, "turn_admission", None)
+        if admission is None:
+            return await self._send_turn(owner_id, chat_id, turn_key, text, cancel_event=cancel_event)
+        async with admission():
+            return await self._send_turn(owner_id, chat_id, turn_key, text, cancel_event=cancel_event)
+
+    async def _send_turn(
         self,
         owner_id: str,
         chat_id: str,
@@ -672,7 +614,7 @@ class MuseChatService:
         if not run_id:
             return MuseChatTurnResult(STATE_UNCERTAIN, None, side_sid, created=created)
         # The Chat request is deliberately a send-and-return boundary.  A
-        # foreground request must never hold the websocket open for the whole
+        # foreground request must never wait for the whole
         # remote generation window: the durable row and the recovery worker
         # own the later observation.  One immediate read is still useful for a
         # very fast reply, but it is the only state check made by this turn.
@@ -860,7 +802,7 @@ async def _close_side_session_port(port: Any) -> None:
     except (KeyboardInterrupt, SystemExit):
         raise
     except BaseException:
-        # Closing the native socket is best-effort and must not affect history.
+        # Closing the side session port is best-effort and must not affect history.
         pass
 
 
@@ -890,15 +832,12 @@ async def recover_muse_chat_history(
     side_sid = side_session_id(owner_id, chat_id)
     if port_factory is not None:
         port = port_factory(config)
-    elif settings.native_link:
-        from .muse_native_port import NativeMuseSidePort
-
-        port = NativeMuseSidePort(config)
     else:
-        port = CLISideSessionPort(config)
+        port = CLISideSessionPort(config, chat_id=chat_id)
     try:
         since = (now or datetime.now(timezone.utc)) - RECOVERY_WINDOW
         try:
+            mark_stage(RecoveryStage.OBSERVATION)
             replies = await asyncio.wait_for(
                 port.recent_replies(
                     side_sid=side_sid,
@@ -917,6 +856,7 @@ async def recover_muse_chat_history(
         inserted = 0
         for run_id, turn_key, text in replies:
             try:
+                mark_stage(RecoveryStage.DELIVERY_SAVE)
                 persisted = await _persist_late_reply(
                     repository, chat_id, side_sid, run_id, turn_key, text
                 )
@@ -925,7 +865,9 @@ async def recover_muse_chat_history(
                 acknowledge = getattr(port, "acknowledge_recovered_reply", None)
                 if callable(acknowledge):
                     late_id = late_reply_message_id(side_sid, run_id)
+                    mark_stage(RecoveryStage.DELIVERY_SAVE)
                     already_saved = await _message_or_none(repository, late_id) is not None
+                    mark_stage(RecoveryStage.DELIVERY_SAVE)
                     pending_row = await _message_or_none(repository, turn_key)
                     from .agent_run_service import sanitize_assistant_display_text
 
@@ -936,6 +878,7 @@ async def recover_muse_chat_history(
                         and str(getattr(pending_row, "content", "") or "") == expected_content
                     )
                     if persisted or already_saved or delivered_in_turn:
+                        mark_stage(RecoveryStage.DELIVERY_SAVE)
                         await acknowledge(
                             side_sid=side_sid, owner_id=owner_id, run_id=run_id
                         )
@@ -947,6 +890,7 @@ async def recover_muse_chat_history(
                 )
         return inserted
     finally:
+        mark_stage(RecoveryStage.CLOSE)
         await _close_side_session_port(port)
 
 
@@ -965,6 +909,8 @@ __all__ = [
     "MuseChatSettings",
     "MuseChatTurnResult",
     "MuseChatUnavailable",
+    "PendingMuseChatTurn",
+    "pending_muse_chat_turns",
     "late_reply_message_id",
     "muse_chat_catalog_status",
     "recover_muse_chat_history",

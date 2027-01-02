@@ -5,8 +5,10 @@ from __future__ import annotations
 import logging
 from typing import Any, Callable, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import JSONResponse
+from src.api.operations import Operations, Depends, Query
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import JSONResponse
 
 from ...services.worldbook_service import (
     EntryNotFoundError,
@@ -34,10 +36,10 @@ from .schemas import (
 logger = logging.getLogger(__name__)
 
 
-def build_worldbook_router(require_auth: Callable[..., Any]) -> APIRouter:
+def build_worldbook_router(require_auth: Callable[..., Any]) -> Operations:
     """ワールドブックの APIRouter を構築する。"""
 
-    worldbook_router = APIRouter(
+    worldbook_router = Operations(
         prefix="/api/worldbooks",
         tags=["worldbooks"],
     )

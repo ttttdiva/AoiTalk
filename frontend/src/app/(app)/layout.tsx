@@ -11,7 +11,6 @@ import { GlobalCreateTask } from "@/components/layout/global-create-task";
 import { AudioPlayerBar } from "@/components/layout/audio-player-bar";
 import { ShortcutsHelpDialog } from "@/components/layout/shortcuts-help-dialog";
 import { GlobalAdminRestart } from "@/components/layout/global-admin-restart";
-import { RestartDrainIndicator } from "@/components/layout/restart-drain-indicator";
 import { GlobalMemoPad } from "@/components/layout/global-memo-pad";
 import { HomeTodayOverlay } from "@/components/layout/home-today-overlay";
 import { TaskCompletionUndoProvider } from "@/components/tasks/task-completion-undo-provider";
@@ -30,6 +29,7 @@ import { SwrGlobalProvider } from "@/components/providers/swr-global-provider";
 import { getSession } from "@/lib/auth";
 import { PetProvider } from "@/components/pets/pet-provider";
 import { PetOverlay } from "@/components/pets/pet-overlay";
+import { OnboardingGuideOverlay } from "@/components/onboarding/onboarding-guide-overlay";
 
 export default async function AppLayout({
   children,
@@ -69,12 +69,15 @@ export default async function AppLayout({
                             <GlobalCreateTask />
                             <ShortcutsHelpDialog />
                             <GlobalAdminRestart />
-                            <RestartDrainIndicator />
                             <GlobalMemoPad />
                             <DailyCaptureDialog />
                             <HomeTodayOverlay />
                             <AudioPlayerBar />
                             <PetOverlay />
+                            <OnboardingGuideOverlay
+                              userId={userId}
+                              passwordResetRequired={Boolean(user?.isPasswordResetRequired)}
+                            />
                             <TaskCompletionUndoProvider />
                           </DocsClipIngestProvider>
                         </DocsCommandProvider>

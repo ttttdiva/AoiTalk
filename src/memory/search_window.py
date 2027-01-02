@@ -1,14 +1,14 @@
 """Explicit event-time windows for past-conversation retrieval.
 
 SQL conversation timestamps are naive UTC. Calendar words use AOITALK_TIMEZONE
-(Asia/Tokyo by default), not a fact's update time or the server OS timezone.
+or, when unset, the server's local timezone.
 """
 
 from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-import os
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from ..utils.datetime_utils import resolve_timezone
 
 
 @dataclass(frozen=True)
@@ -52,22 +52,15 @@ def conversation_search_window(
         raise ValueError(
             "time_range must be all, today, recent, week, month, this_week, or this_month"
         )
-    zone_name = str(
-        timezone_name or os.getenv("AOITALK_TIMEZONE") or "Asia/Tokyo"
-    ).strip()
-    try:
-        zone = ZoneInfo(zone_name)
-    except (ValueError, ZoneInfoNotFoundError) as exc:
-        raise ValueError(
-            "Invalid AOITALK_TIMEZONE; configure an IANA timezone such as Asia/Tokyo"
-        ) from exc
-    if name == "all":
-        return ConversationSearchWindow(name, zone_name)
+    zone = resolve_timezone(timezone_name)
     instant = now or datetime.now(timezone.utc)
     if instant.tzinfo is None:
         instant = instant.replace(tzinfo=timezone.utc)
     end = instant.astimezone(timezone.utc)
     local = end.astimezone(zone)
+    zone_name = str(zone) if zone is not None else (local.tzname() or "local time")
+    if name == "all":
+        return ConversationSearchWindow(name, zone_name)
     midnight = local.replace(hour=0, minute=0, second=0, microsecond=0)
     if name == "today":
         start = midnight
@@ -77,6 +70,9 @@ def conversation_search_window(
         start = midnight.replace(day=1)
     else:
         start = end - timedelta(days=30 if name == "month" else 7)
+    if zone is None and name in {"today", "this_week", "this_month"}:
+        # Resolve the OS offset at the boundary, which may differ across DST.
+        start = start.replace(tzinfo=None).astimezone()
     return ConversationSearchWindow(
         name, zone_name, start.astimezone(timezone.utc), end
     )

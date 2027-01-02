@@ -28,6 +28,8 @@ import {
 import { docsLibraries } from "@/lib/server/docs-library-schema";
 import {
   DEFAULT_DOCS_SUPERTAGS,
+  PROJECT_HUB_TITLES,
+  PROJECT_LIST_TITLE,
   normalizeDocsFieldType,
   normalizeDocsNodeType,
 } from "@/lib/docs-model";
@@ -259,7 +261,7 @@ const HOME_TEMPLATE: Array<{
     blockType: "heading_2",
   },
   {
-    title: "案件一覧",
+    title: PROJECT_LIST_TITLE,
     nodeType: "search",
     queryJson: {
       ...HOME_QUERY_DEFAULTS.projects,
@@ -349,8 +351,8 @@ export function docsNodeVisibleOrBridge(docsLibraryId: unknown) {
           docs_library_id,
           ARRAY[id]::uuid[] AS visited_path,
           0 AS depth
-        FROM knowledge_nodes
-        WHERE parent_id = ${knowledgeNodes.id}
+        FROM knowledge_nodes AS seed
+        WHERE seed.parent_id = ${knowledgeNodes.id}
           AND docs_library_id = ${docsLibraryId}
         UNION ALL
         SELECT
@@ -385,7 +387,46 @@ export function docsNodeVisibleOrBridge(docsLibraryId: unknown) {
   )`;
 }
 
-function isDirectDocsNodeRenderable(node: typeof knowledgeNodes.$inferSelect) {
+export function docsNodeNotLegacyEmailBlank(docsLibraryId: string) {
+  return sql<boolean>`NOT (
+    ${knowledgeNodes.title} = '（空行）'
+    AND EXISTS (
+      WITH RECURSIVE email_ancestors AS (
+        SELECT
+          id,
+          parent_id,
+          system_key,
+          docs_library_id,
+          ARRAY[id]::uuid[] AS visited_path,
+          0 AS depth
+        FROM knowledge_nodes AS seed
+        WHERE seed.id = ${knowledgeNodes.id}
+          AND docs_library_id = ${docsLibraryId}
+        UNION ALL
+        SELECT
+          parent.id,
+          parent.parent_id,
+          parent.system_key,
+          parent.docs_library_id,
+          child.visited_path || ARRAY[parent.id]::uuid[],
+          child.depth + 1
+        FROM knowledge_nodes AS parent
+        INNER JOIN email_ancestors AS child ON parent.id = child.parent_id
+        WHERE parent.docs_library_id = ${docsLibraryId}
+          AND child.depth < 512
+          AND NOT parent.id = ANY(child.visited_path)
+      )
+      SELECT 1 FROM email_ancestors WHERE system_key LIKE 'project_mail:%'
+    )
+  )`;
+}
+
+type DocsAclNode = Pick<typeof knowledgeNodes.$inferSelect,
+  "id" | "docsLibraryId" | "parentId" | "rootPageId" | "projectId" | "systemKey"
+  | "archivedAt" | "title" | "nodeType" | "isExplicitBlank"
+> & { bodyJson?: unknown };
+
+function isDirectDocsNodeRenderable(node: DocsAclNode) {
   // Identity/system-keyed rows stay addressable for stale cleanup.  Ordinary
   // empty rows require the authoritative discriminator; legacy payloads may
   // fall back to the strict decrypted marker for compatibility.
@@ -497,8 +538,12 @@ export function serializeWorkspace(
 /** Stable API DTO name for the physical workspace row. */
 export const serializeDocsLibrary = serializeWorkspace;
 
+type SerializableNode = Omit<typeof knowledgeNodes.$inferSelect, "bodyText" | "appId"> & {
+  bodyText?: string;
+};
+
 function serializeNodeWithOptions(
-  row: typeof knowledgeNodes.$inferSelect,
+  row: SerializableNode,
   options: { includeBody: boolean },
 ) {
   const includeBody = options.includeBody;
@@ -515,7 +560,7 @@ function serializeNodeWithOptions(
           && row.parentId == null
           && (row.rootPageId == null || row.rootPageId === row.id)
           && row.isExplicitBlank !== true
-          && String(row.title ?? "").trim() === "案件情報"
+          && PROJECT_HUB_TITLES.includes(String(row.title ?? "").trim())
           ? "protected"
           : "unresolved",
         canonical: true,
@@ -524,7 +569,7 @@ function serializeNodeWithOptions(
           && row.parentId == null
           && (row.rootPageId == null || row.rootPageId === row.id)
           && row.isExplicitBlank !== true
-          && String(row.title ?? "").trim() === "案件情報",
+          && PROJECT_HUB_TITLES.includes(String(row.title ?? "").trim()),
         pointer_valid: false,
       }
     : systemKey.startsWith("project_information:")
@@ -593,6 +638,7 @@ export function serializeSupertag(
     id: row.id,
     docs_library_id: row.docsLibraryId,
     parent_supertag_id: row.parentSupertagId,
+    definition_role: row.definitionRole ?? "label",
     name: row.name,
     base_type: row.baseType ?? "note",
     description: row.description,
@@ -758,6 +804,11 @@ export function serializeAttachment(
     file_path: row.filePath,
     mime_type: row.mimeType,
     size_bytes: row.sizeBytes,
+    sort_order: row.sortOrder,
+    media_kind: row.mediaKind,
+    width: row.width,
+    height: row.height,
+    duration_ms: row.durationMs,
     metadata: row.attachmentMetadata ?? {},
     created_by: row.createdBy,
     created_at: serializeDate(row.createdAt),
@@ -1187,6 +1238,78 @@ export async function syncKnowledgeNodeReferenceEdges(
   );
 }
 
+// 最小化で外した model_benchmark の旧フィールド。既存ライブラリでは
+// 値が無いものだけ削除し、値があるものはリンクとpinを外して保持する。
+const RETIRED_MODEL_BENCHMARK_FIELD_KEYS = new Set([
+  "model_benchmark_model_id",
+  "model_benchmark_kind",
+  "model_benchmark_environment",
+  "model_benchmark_conditions",
+  "model_benchmark_notes",
+]);
+const OLD_MODEL_BENCHMARK_PINNED_NAMES = new Set(["モデル名", "生成速度 (tok/s)", "応答完了時間 (秒)", "計測日時"]);
+
+async function pruneRetiredModelBenchmarkFields(
+  tx: DocsDb,
+  targetTag: { id: string; pinnedFieldIds: unknown; aiInstructions: string | null; configJson: unknown },
+  spec: (typeof DEFAULT_DOCS_SUPERTAGS)[number],
+  fields: { id: string; name: string; systemKey: string | null }[],
+) {
+  const retired = fields.filter((field) => field.systemKey && RETIRED_MODEL_BENCHMARK_FIELD_KEYS.has(field.systemKey));
+  const mergedConfig = {
+    ...((targetTag.configJson as Record<string, unknown> | null) ?? {}),
+    ...(spec.configJson ?? {}),
+  };
+  const configChanged = JSON.stringify(targetTag.configJson ?? {}) !== JSON.stringify(mergedConfig);
+  const instructionsChanged = targetTag.aiInstructions !== (spec.aiInstructions ?? null);
+  if (retired.length === 0) {
+    if (configChanged || instructionsChanged) {
+      await tx
+        .update(knowledgeSupertags)
+        .set({ configJson: mergedConfig, aiInstructions: spec.aiInstructions ?? null, updatedAt: new Date() })
+        .where(eq(knowledgeSupertags.id, targetTag.id));
+    }
+    return;
+  }
+  const retiredIds = retired.map((field) => field.id);
+  const valued = await tx
+    .select({ fieldId: knowledgeFieldValues.fieldId })
+    .from(knowledgeFieldValues)
+    .where(inArray(knowledgeFieldValues.fieldId, retiredIds));
+  const valuedIds = new Set(valued.map((row) => row.fieldId));
+  const nameById = new Map(fields.map((field) => [field.id, field.name]));
+  const pinned = Array.isArray(targetTag.pinnedFieldIds) ? (targetTag.pinnedFieldIds as string[]) : [];
+  const pinnedNames = new Set(pinned.map((id) => nameById.get(id)));
+  const nextPinned =
+    pinnedNames.size === OLD_MODEL_BENCHMARK_PINNED_NAMES.size &&
+    [...OLD_MODEL_BENCHMARK_PINNED_NAMES].every((name) => pinnedNames.has(name))
+      ? spec.pinnedFieldKeys
+          .map((name) => fields.find((field) => field.name === name)?.id)
+          .filter((id): id is string => !!id)
+      : pinned.filter((id) => !retiredIds.includes(id));
+  await tx
+    .delete(knowledgeSupertagFields)
+    .where(
+      and(
+        eq(knowledgeSupertagFields.supertagId, targetTag.id),
+        inArray(knowledgeSupertagFields.fieldId, retiredIds),
+      ),
+    );
+  const emptyIds = retiredIds.filter((id) => !valuedIds.has(id));
+  if (emptyIds.length > 0) {
+    await tx.delete(knowledgeFields).where(inArray(knowledgeFields.id, emptyIds));
+  }
+  await tx
+    .update(knowledgeSupertags)
+    .set({
+      pinnedFieldIds: nextPinned,
+      configJson: mergedConfig,
+      aiInstructions: spec.aiInstructions ?? null,
+      updatedAt: new Date(),
+    })
+    .where(eq(knowledgeSupertags.id, targetTag.id));
+}
+
 async function seedDefaultDocsWorkspace(
   tx: DocsDb,
   docsLibraryId: string,
@@ -1210,6 +1333,7 @@ async function seedDefaultDocsWorkspace(
     // systemKey だけが system 所有の証拠。同名の利用者作成タグは採用も上書きもしない。
     let targetTag = tag.systemKey ? tagsBySystemKey.get(tag.systemKey) : tagsByName.get(tag.name);
     const created = !targetTag;
+    if (!created && (tag.systemKey === "card" || tag.systemKey === "generation_prompt")) continue;
     if (!targetTag) {
       let createdName = tag.name;
       if (tagsByName.has(createdName)) {
@@ -1221,8 +1345,11 @@ async function seedDefaultDocsWorkspace(
         .insert(knowledgeSupertags)
         .values({
           docsLibraryId,
-          parentSupertagId: null,
+          parentSupertagId: tag.parentSystemKey ? tagsBySystemKey.get(tag.parentSystemKey)?.id ?? null : null,
           systemKey: tag.systemKey ?? null,
+          definitionRole: ["album", "contact", "contact_account", "contact_interaction", "ledger_entry", "ledger_budget"].includes(tag.systemKey ?? "")
+            ? "app_record"
+            : tag.systemKey ? "record_schema" : "label",
           name: createdName,
           baseType: tag.baseType,
           description: tag.description,
@@ -1280,11 +1407,15 @@ async function seedDefaultDocsWorkspace(
         .select({ id: knowledgeFields.id, name: knowledgeFields.name, systemKey: knowledgeFields.systemKey })
         .from(knowledgeFields)
         .where(eq(knowledgeFields.supertagId, targetTag.id));
-      if (refreshedFields.length > 0) {
+      const linkFields =
+        tag.systemKey === "model_benchmark"
+          ? refreshedFields.filter((field) => tag.fields.some((spec) => spec.name === field.name))
+          : refreshedFields;
+      if (linkFields.length > 0) {
         await tx
           .insert(knowledgeSupertagFields)
           .values(
-            refreshedFields.map((field, index) => ({
+            linkFields.map((field, index) => ({
               supertagId: targetTag.id,
               fieldId: field.id,
               sortOrder: index,
@@ -1304,6 +1435,9 @@ async function seedDefaultDocsWorkspace(
           .update(knowledgeSupertags)
           .set({ pinnedFieldIds: pinnedIds, updatedAt: new Date() })
           .where(eq(knowledgeSupertags.id, targetTag.id));
+      }
+      if (tag.systemKey === "model_benchmark" && !created) {
+        await pruneRetiredModelBenchmarkFields(tx, targetTag, tag, refreshedFields);
       }
     }
   }
@@ -1484,7 +1618,9 @@ async function seedDefaultDocsWorkspace(
         ),
       );
     for (const migration of HOME_QUERY_MIGRATIONS) {
-      const node = existingSearchNodes.find((item) => item.title === migration.title);
+      const node = existingSearchNodes.find((item) =>
+        item.title === migration.title || (migration.title === "案件一覧" && item.title === PROJECT_LIST_TITLE),
+      );
       // 旧テンプレートのデフォルト値と完全一致するときだけ補正する。ユーザー編集値は保持する。
       if (!node || !jsonObjectsEqual(node.queryJson, migration.legacyQuery)) continue;
       const updated = await updateDocsNode(tx, node.id, {
@@ -1824,43 +1960,67 @@ export async function getDocsNodeAccessMap(
   }
   if (rows.length === 0) return accessByNodeId;
 
-  // Normalize the joined rows once at the ACL boundary so every decision
-  // below is made from docsLibraryId/libraryType and cannot accidentally grant
-  // across a library.
-  rows = (
-    rows as Array<{
-      node?: Record<string, unknown> | null;
-      workspace?: Record<string, unknown> | null;
-    }>
-  ).flatMap((row) => {
-    const rawNode = row.node;
-    const rawWorkspace = row.workspace;
-    const docsLibraryId = rawNode?.docsLibraryId;
-    if (
-      !rawNode ||
-      !rawWorkspace ||
-      typeof rawNode.id !== "string" ||
-      typeof docsLibraryId !== "string" ||
-      typeof rawWorkspace.id !== "string" ||
-      docsLibraryId !== rawWorkspace.id
-    ) {
-      return [];
-    }
-    return [{
-      node: {
-        ...rawNode,
-        docsLibraryId,
-      } as typeof knowledgeNodes.$inferSelect,
-      workspace: {
-        ...rawWorkspace,
-        libraryType: rawWorkspace.libraryType,
-      } as typeof docsLibraries.$inferSelect,
-    }];
-  });
+  return resolveDocsAccess(rows, user, options);
+}
 
-  const candidateRows = options.includeArchived === false
-    ? rows.filter((row) => !row.node.archivedAt)
-    : rows;
+// Tree navigation and field references only need ACL columns. Keep this
+// projection separate from the full access map used by editors and writes.
+export async function getDocsChildAccessMap(
+  nodeIds: readonly string[],
+  user: SessionUser,
+  purpose: "tree" | "reference",
+  includeArchived = false,
+) {
+  const ids = Array.from(new Set(nodeIds.filter(Boolean)));
+  const rows = await Promise.all(chunkDocsAclIds(ids).map((chunk) =>
+    db.select({
+      node: {
+        id: knowledgeNodes.id,
+        docsLibraryId: knowledgeNodes.docsLibraryId,
+        parentId: knowledgeNodes.parentId,
+        rootPageId: knowledgeNodes.rootPageId,
+        projectId: knowledgeNodes.projectId,
+        systemKey: knowledgeNodes.systemKey,
+        archivedAt: knowledgeNodes.archivedAt,
+        title: knowledgeNodes.title,
+        nodeType: knowledgeNodes.nodeType,
+        isExplicitBlank: knowledgeNodes.isExplicitBlank,
+      },
+      workspace: {
+        id: docsLibraries.id,
+        ownerUserId: docsLibraries.ownerUserId,
+        libraryType: docsLibraries.libraryType,
+      },
+    })
+      .from(knowledgeNodes)
+      .innerJoin(docsLibraries, eq(knowledgeNodes.docsLibraryId, docsLibraries.id))
+      .where(and(
+        inArray(knowledgeNodes.id, chunk),
+        purpose === "tree" ? docsNodeVisibleOrBridge(knowledgeNodes.docsLibraryId) : undefined,
+      )),
+  )).catch(() => []);
+  return resolveDocsAccess(rows.flat(), user, { includeArchived, purpose });
+}
+
+async function resolveDocsAccess<
+  Node extends DocsAclNode,
+  Workspace extends Pick<typeof docsLibraries.$inferSelect, "id" | "ownerUserId" | "libraryType">,
+>(
+  rows: Array<{ node: Node; workspace: Workspace }>,
+  user: SessionUser,
+  options: { includeArchived?: boolean; purpose?: "tree" | "reference" },
+) {
+  const accessByNodeId = new Map<string, {
+    node: Node;
+    workspace: Workspace;
+    permission: DocsNodeAccess["permission"];
+  }>();
+  const candidateRows = rows.filter(({ node, workspace }) =>
+    typeof node?.id === "string" &&
+    typeof workspace?.id === "string" &&
+    node.docsLibraryId === workspace.id &&
+    (options.includeArchived !== false || !node.archivedAt),
+  );
   if (candidateRows.length === 0) return accessByNodeId;
 
   // Resolve owner-controlled rows before touching any ancestor/child query.
@@ -1870,12 +2030,21 @@ export async function getDocsNodeAccessMap(
   const ownerProjectRows: typeof candidateRows = [];
   const candidateRowsForAcl: typeof candidateRows = [];
   for (const row of candidateRows) {
-    if (!isDirectDocsNodeRenderable(row.node)) continue;
+    // Only the tree query has already checked the SQL bridge predicate.
+    // A bridge still needs the same project/share grant as any other node.
+    if (options.purpose !== "tree" && !isDirectDocsNodeRenderable(row.node)) continue;
     if (row.workspace.ownerUserId !== user.id) {
       candidateRowsForAcl.push(row);
       continue;
     }
-    if (row.node.systemKey?.trim() === "project_information_root" || !row.node.projectId) {
+    // The children endpoint previously used the single-node resolver,
+    // which lets the owner inspect stale project-information identities.
+    const systemKey = row.node.systemKey?.trim();
+    if (
+      systemKey === "project_information_root"
+      || (options.purpose && systemKey?.startsWith("project_information:"))
+      || !row.node.projectId
+    ) {
       accessByNodeId.set(row.node.id, {
         node: row.node,
         workspace: row.workspace,
@@ -2075,7 +2244,7 @@ export async function getDocsNodeAccessMap(
                 AND project_information_hub.parent_id IS NULL
                 AND (project_information_hub.root_page_id IS NULL
                      OR project_information_hub.root_page_id = project_information_hub.id)
-                AND project_information_hub.title = '案件情報'
+                AND project_information_hub.title IN ('プロジェクト', '案件情報')
                 AND project_information_hub.archived_at IS NULL
             )`,
           ),
@@ -2097,6 +2266,8 @@ export async function getDocsNodeAccessMap(
     // repair such metadata.
     if (systemKey === "project_information_root") {
       if (
+        row.workspace.libraryType === "personal" &&
+        PROJECT_HUB_TITLES.includes(row.node.title?.trim() ?? "") &&
         !row.node.projectId &&
         !row.node.parentId &&
         row.node.rootPageId === row.node.id &&
@@ -2181,7 +2352,7 @@ type DocsAclAncestorCandidate = {
  * returned row is checked against the child library before it is added to a
  * path, so a malformed cross-library edge cannot widen a share.
  */
-async function getDocsAncestorPaths(
+export async function getDocsAncestorPaths(
   candidates: readonly DocsAclAncestorCandidate[],
 ): Promise<Map<string, string[]>> {
   const paths = new Map<string, string[]>();
@@ -2406,7 +2577,7 @@ export async function getDocsNodeAccess(
       node.projectId ||
       node.parentId ||
       node.rootPageId !== node.id ||
-      (node.title?.trim() ?? "") !== "案件情報"
+      !PROJECT_HUB_TITLES.includes(node.title?.trim() ?? "")
     ) {
       return null;
     }
@@ -2481,7 +2652,7 @@ export async function getDocsNodeAccess(
           isNull(knowledgeNodes.parentId),
           or(isNull(knowledgeNodes.rootPageId), eq(knowledgeNodes.rootPageId, node.parentId)),
           isNull(knowledgeNodes.archivedAt),
-          eq(knowledgeNodes.title, "案件情報"),
+          inArray(knowledgeNodes.title, PROJECT_HUB_TITLES),
         ),
       )
       .limit(1);
@@ -2607,6 +2778,16 @@ export async function requireDocsNode(
   return { node: access.node, workspace: access.workspace };
 }
 
+// Splitting a paragraph creates a sibling under its structural parent,
+// even when the outline hoists the paragraph through a legacy blank.
+export async function getWritableDocsParent(parentId: string, user: SessionUser) {
+  const direct = await requireDocsNode(parentId, user, "write");
+  if (direct) return direct;
+  const bridge = (await getDocsChildAccessMap([parentId], user, "tree")).get(parentId);
+  if (!bridge || bridge.permission === "read" || isDirectDocsNodeRenderable(bridge.node)) return null;
+  return bridge;
+}
+
 export async function requireDocsSupertag(
   supertagId: string,
   docsLibraryId: string,
@@ -2661,37 +2842,7 @@ export async function getKnowledgeNodeChildMetadata(
       ? or(isNull(knowledgeNodes.projectId), inArray(knowledgeNodes.projectId, accessibleProjectIds))
       : isNull(knowledgeNodes.projectId);
   const nodeVisibleOrBridge = docsNodeVisibleOrBridge(docsLibraryId);
-  const notLegacyEmailBlank = sql<boolean>`NOT (
-    ${knowledgeNodes.title} = '（空行）'
-    AND EXISTS (
-      WITH RECURSIVE email_ancestors AS (
-        SELECT
-          id,
-          parent_id,
-          system_key,
-          docs_library_id,
-          ARRAY[id]::uuid[] AS visited_path,
-          0 AS depth
-        FROM knowledge_nodes
-        WHERE id = ${knowledgeNodes.id}
-          AND docs_library_id = ${docsLibraryId}
-        UNION ALL
-        SELECT
-          parent.id,
-          parent.parent_id,
-          parent.system_key,
-          parent.docs_library_id,
-          child.visited_path || ARRAY[parent.id]::uuid[],
-          child.depth + 1
-        FROM knowledge_nodes AS parent
-        INNER JOIN email_ancestors AS child ON parent.id = child.parent_id
-        WHERE parent.docs_library_id = ${docsLibraryId}
-          AND child.depth < 512
-          AND NOT parent.id = ANY(child.visited_path)
-      )
-      SELECT 1 FROM email_ancestors WHERE system_key LIKE 'project_mail:%'
-    )
-  )`;
+  const notLegacyEmailBlank = docsNodeNotLegacyEmailBlank(docsLibraryId);
   const [childRows, placementRows] = await Promise.all([
     db
       .select({ id: knowledgeNodes.id, parentId: knowledgeNodes.parentId })
@@ -2735,11 +2886,11 @@ export async function getKnowledgeNodeChildMetadata(
     // no longer scans an entire Personal Library; it evaluates owner/project
     // candidates locally and fetches only hub children/ancestor closure rows.
     const fetchedAccessMap = missingIds.length
-      ? await getDocsNodeAccessMap(missingIds, user)
+      ? await getDocsChildAccessMap(missingIds, user, "tree", includeArchived)
       : new Map<string, DocsNodeAccess>();
     visibleChildIds = new Set(
       candidateChildIds.filter(
-        (id) => candidateAccessMap.has(id) || fetchedAccessMap.has(id),
+        (id) => candidateAccessMap.has(id) || fetchedAccessMap.get(id)?.workspace.id === docsLibraryId,
       ),
     );
   }
@@ -2774,7 +2925,7 @@ export async function getKnowledgeNodeChildMetadata(
   };
 }
 
-export function serializeNode(row: typeof knowledgeNodes.$inferSelect) {
+export function serializeNode(row: SerializableNode) {
   return serializeNodeWithOptions(row, { includeBody: true });
 }
 
@@ -4139,6 +4290,21 @@ export async function upsertKnowledgeSearchIndex(
     });
 }
 
+/** Add new option values under a row lock so concurrent writes cannot lose choices. */
+export async function ensureFieldOptionValues(client: DocsDb, field: typeof knowledgeFields.$inferSelect, value: unknown) {
+  if (normalizeDocsFieldType(field.fieldType) !== "options") return;
+  const values = (Array.isArray(value) ? value : [value]).filter((v): v is string => typeof v === "string" && v.length > 0);
+  if (!values.length) return;
+  const [locked] = await client.select().from(knowledgeFields).where(eq(knowledgeFields.id, field.id)).for("update");
+  if (!locked) return;
+  const options = normalizeJsonObject(locked.optionsJson);
+  const existing = Array.isArray(options.values) ? options.values : [];
+  const merged = [...new Set([...existing, ...values])];
+  if (merged.length !== existing.length) {
+    await client.update(knowledgeFields).set({ optionsJson: { ...options, values: merged }, updatedAt: new Date() }).where(eq(knowledgeFields.id, field.id));
+  }
+}
+
 export function normalizeFieldValueInput(
   field: typeof knowledgeFields.$inferSelect,
   value: unknown,
@@ -4188,7 +4354,7 @@ export function normalizeFieldValueInput(
   if (fieldType === "options") {
     return {
       ...base,
-      valueText: typeof value === "string" ? value : String(value),
+      valueText: Array.isArray(value) ? value.join("; ") : String(value),
     };
   }
 

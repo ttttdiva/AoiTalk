@@ -1,0 +1,13 @@
+.layout { display: grid; gap: 10px; container: drama / inline-size; }
+.layout progress { display: block; margin-top: 6px; width: 100%; height: .5rem; accent-color: var(--primary); }
+.actions, .heading, .playback { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.heading { justify-content: space-between; font-size: var(--text-item); font-variant-numeric: tabular-nums; }
+.editor, .fields { display: grid; align-content: start; gap: 10px; min-width: 0; }
+.fields { border: 0; margin: 0; padding: 0; }
+.fields legend { padding: 8px 0 4px; font-size: var(--text-support); font-weight: 650; color: var(--muted-foreground); }
+.consent { display: inline-flex; align-items: center; gap: 8px; font-size: var(--text-support); cursor: pointer; }
+.assets { margin: 0; padding: 0; list-style: none; }
+.assets li { padding-block: 10px; border-bottom: 1px solid var(--border); }
+.assets p { margin-block: 6px 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.playback { position: sticky; inset-block-start: 0; z-index: 1; padding: 10px; background: var(--muted); border-radius: var(--radius); }
+.playback audio { flex: 1 1 14rem; min-width: 0; height: 32px; }

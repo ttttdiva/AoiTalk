@@ -22,9 +22,11 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from ..tools.core import (
+    SAFE_CODE_RE,
     ToolArgumentValidationError,
     ToolPolicyDeniedError,
     argument_correlation,
+    classify_tool_exception,
     safe_authority_denial,
     safe_argument_rejection,
 )
@@ -43,6 +45,7 @@ from .generation_cancellation import (
     PlanningInteractionTerminated,
 )
 from .generation_error import (
+    GenerationErrorKind,
     GenerationFailure,
     tool_failure_circuit_open_failure,
     tool_execution_blocked_failure,
@@ -91,6 +94,56 @@ def _follow_up_tool_choice(value: Any) -> Any:
     return value
 
 
+_CODED_ERROR_PREFIX_RE = re.compile(r"^error\s*\([a-z][a-z0-9_]{2,63}\):")
+_STATUS_TO_OUTCOME = {
+    "review_required": "review_required",
+    "needs_user_choice": "needs_user",
+    "needs_workspace": "needs_user",
+    "duplicate_candidates_found": "needs_user",
+    "needs_user": "needs_user",
+}
+
+
+def _extract_payload_error_code(payload: Mapping[str, Any]) -> str:
+    for key in ("error_code", "reason", "reason_code", "code"):
+        raw = payload.get(key)
+        if isinstance(raw, str):
+            candidate = raw.strip()
+            if SAFE_CODE_RE.fullmatch(candidate):
+                return candidate
+    return ""
+
+
+def _extract_structured_tool_outcome(
+    output: Any,
+    *,
+    success: bool,
+) -> tuple[str, str, bool]:
+    payload: Any = output
+    if not isinstance(payload, Mapping):
+        try:
+            payload = json.loads(str(output).strip())
+        except (TypeError, ValueError, json.JSONDecodeError):
+            payload = None
+    if not isinstance(payload, Mapping):
+        return ("", "", not success)
+    error_code = "" if success else _extract_payload_error_code(payload)
+    outcome = ""
+    raw_outcome = payload.get("outcome")
+    if isinstance(raw_outcome, str) and SAFE_CODE_RE.fullmatch(raw_outcome.strip()):
+        outcome = raw_outcome.strip()
+    else:
+        raw_status = payload.get("status")
+        if isinstance(raw_status, str):
+            outcome = _STATUS_TO_OUTCOME.get(raw_status.strip(), "")
+    raw_sf = payload.get("system_failure")
+    if isinstance(raw_sf, bool):
+        system_failure = raw_sf
+    else:
+        system_failure = not success
+    return (error_code, outcome, system_failure)
+
+
 def tool_output_indicates_success(output: Any) -> tuple[bool, str]:
     """Interpret structured tool failures instead of treating every return as success."""
     text = str(output).strip()
@@ -101,9 +154,18 @@ def tool_output_indicates_success(output: Any) -> tuple[bool, str]:
         except (TypeError, ValueError, json.JSONDecodeError):
             payload = None
     if isinstance(payload, Mapping) and payload.get("success") is False:
-        return False, str(payload.get("error") or "tool reported failure")
+        raw_error = payload.get("error")
+        if isinstance(raw_error, str) and raw_error.strip():
+            return False, raw_error.strip()
+        code = _extract_payload_error_code(payload)
+        if code:
+            return False, f"tool_failed:{code}"
+        return False, "tool reported failure"
     lowered = text.casefold()
-    if lowered.startswith(("error:", "tool execution error:", "tool not found")):
+    if (
+        lowered.startswith(("error:", "tool execution error:", "tool not found"))
+        or bool(_CODED_ERROR_PREFIX_RE.match(lowered))
+    ):
         return False, text
     return True, ""
 
@@ -152,10 +214,12 @@ def _is_command_tool_name(value: Any) -> bool:
     return str(value or "").rsplit(".", 1)[-1].strip().lower() in _COMMAND_TOOL_NAMES
 
 
-def _tool_result_output(tool_name: str, result: Any) -> str:
-    """Keep command failures structured so exit evidence reaches the model."""
+def _tool_result_output(tool_name: str, result: Any, *, structured_output: bool = False) -> str:
+    """Serialize structured responses for scoped consumers and command evidence."""
 
-    if _is_command_tool_name(tool_name) and isinstance(result, Mapping):
+    if structured_output and isinstance(result, Mapping):
+        return json.dumps(dict(result), ensure_ascii=False, allow_nan=False)
+    if (_is_command_tool_name(tool_name) or tool_name == "browser_agent") and isinstance(result, Mapping):
         try:
             return json.dumps(result, ensure_ascii=False, default=str)
         except (TypeError, ValueError):
@@ -362,12 +426,18 @@ def _bounded_tool_end_output(result: "UnifiedToolResult") -> str:
 
 
 def _redact_command_text(value: Any, *, limit: int = _COMMAND_RESULT_TEXT_LIMIT) -> str:
-    """Bound command streams before exposing them to a model-facing result."""
+    """Bound command streams before exposing them to a model-facing result.
+
+    Credentials are hidden only while masking is on; the length limit always applies.
+    """
 
     try:
-        from ..services.local_agent_tasks import SecretRedactor
+        from ..security.secret_redactor import SecretRedactor
+        from ..services.outbound_privacy_service import current_effective_privacy_mode
 
-        return SecretRedactor().text(value, limit)
+        return SecretRedactor().text(
+            value, limit, redact=current_effective_privacy_mode() == "protected"
+        )
     except Exception:
         # A missing redactor must never turn a command result into a secret
         # disclosure.  The structured exit code is retained separately.
@@ -420,8 +490,9 @@ def _command_nonzero_failure(value: Any) -> bool:
         return False
     if "finalization_published" in value and value.get("finalization_published") is False:
         return False
-    if value.get("error_code"):
-        return False
+    error_code = str(value.get("error_code") or "").strip()
+    if error_code:
+        return error_code == "command_nonzero_exit"
     error = str(value.get("error") or "").strip()
     match = re.fullmatch(r"Command exited with code (-?\d+)", error)
     if match:
@@ -490,7 +561,7 @@ def _stable_command_outcome(output: Any) -> str:
         payload = {}
     if not isinstance(payload, Mapping):
         payload = {}
-    text = "\n".join(str(payload.get(key) or "") for key in ("stdout", "stderr"))
+    text = "\n".join(str(payload.get(key) or "") for key in ("stdout", "stderr", "output"))
     failed = sorted(set(_FAILED_TEST_LINE_RE.findall(text)))
     if failed:
         body = "\n".join(failed)
@@ -536,6 +607,8 @@ def _observable_tool_arguments(
     normalized = dict(normalized or {})
     for name in getattr(definition, "hidden_argument_names", ()) or ():
         normalized.pop(str(name), None)
+    if str(tool_name or "").rsplit(".", 1)[-1].casefold() == "bm25_search":
+        return {}
     return normalized
 
 
@@ -582,6 +655,13 @@ def _safe_exception_code(exc: BaseException) -> str:
 
     code = getattr(exc, "safe_code", None)
     return code if isinstance(code, str) and _SAFE_EXCEPTION_CODE_RE.fullmatch(code) else ""
+
+
+def _safe_exception_hint(exc: BaseException) -> str:
+    """The fixed sentence an exception opts to show the model so it can correct the call (never tool content)."""
+
+    hint = getattr(exc, "safe_hint", None)
+    return hint if isinstance(hint, str) and 0 < len(hint) <= 300 else ""
 
 
 @dataclass(frozen=True)
@@ -651,6 +731,7 @@ class ToolNoProgressGuard:
         return tool_failure_circuit_open_failure(
             family=tool_failure_family(tool_name),
             signature=f"no_progress_command_exit_{digest}",
+            reason="command_nonzero_exit",
         )
 
     @staticmethod
@@ -875,6 +956,13 @@ class UnifiedToolResult:
     policy_denial: Mapping[str, str] | None = None
     # Safe authority decision projection for a framework-owned refusal.
     authority_denial: Mapping[str, Any] | None = None
+    # Classified failure code, non-failure/policy outcome, and system-fault flag.
+    error_code: str = ""
+    outcome: str = ""
+    system_failure: bool = True
+    progress_notice: str = ""
+    # Router-authored only after the exit/result consistency check.
+    command_exit_observed: bool = False
 
     @property
     def tool_end_argument_rejection(self) -> dict[str, str]:
@@ -904,6 +992,25 @@ class UnifiedToolResult:
 
     @property
     def model_output(self) -> str:
+        rendered = self._model_output()
+        return f"{rendered}\n{self.progress_notice}" if self.progress_notice else rendered
+
+    def _model_output(self) -> str:
+        if self.call.tool == "browser_agent" and not self.success:
+            from .generation_error import TOOL_FAILURE_REASON_MESSAGES, tool_failure_reason
+            from ..services.managed_browser import safe_browser_diagnostic
+
+            reason = tool_failure_reason(self)
+            if reason.startswith("browser_"):
+                try:
+                    payload = json.loads(self.output)
+                except (TypeError, ValueError):
+                    payload = None
+                return json.dumps({
+                    "success": False, "error_code": "browser_timeout" if reason == "browser_queue_timeout" else reason,
+                    "error": TOOL_FAILURE_REASON_MESSAGES[reason],
+                    **(safe_browser_diagnostic(payload) if isinstance(payload, dict) else {}),
+                }, ensure_ascii=False)
         if _is_command_tool_name(self.call.tool):
             try:
                 payload = json.loads(self.output)
@@ -929,10 +1036,39 @@ class UnifiedToolResult:
             return ("Error: " if not self.success else "") + fallback
         if self.success:
             return self.output
-        if self.call.tool == "delegate_plan":
-            from ..services.delegation_failure_projection import project_delegate_failure
-            return project_delegate_failure(self.output)
+        if self.call.tool == "bm25_search":
+            from ..services.bm25_diagnostics import bm25_safe_failure
+
+            try:
+                payload = json.loads(self.output)
+            except (TypeError, ValueError):
+                payload = None
+            if isinstance(payload, dict) and payload.get("success") is False:
+                diagnostic = bm25_safe_failure(payload.get("error_code"))
+                if diagnostic:
+                    return json.dumps({"success": False, **diagnostic}, ensure_ascii=True)
         detail = self._safe_failure_detail()
+        if self.error_code:
+            try:
+                structured = json.loads(self.output)
+            except (TypeError, ValueError, json.JSONDecodeError):
+                structured = None
+            if isinstance(structured, Mapping) and any(
+                key in structured for key in ("reason", "error_code", "message")
+            ):
+                err_text = str(self.error or "").strip()
+                if err_text and err_text not in {
+                    "tool reported failure",
+                    self.error_code,
+                    f"tool_failed:{self.error_code}",
+                }:
+                    summary = err_text + (f" ({detail})" if detail and detail not in err_text else "")
+                else:
+                    summary = (
+                        detail
+                        or self.error_code
+                    )
+                return f"Error ({self.error_code}): {summary}"
         return f"Error: {self.error or self.output}" + (f" ({detail})" if detail else "")
 
     def _safe_failure_detail(self) -> str:
@@ -1086,6 +1222,42 @@ class UnifiedTurnLedger:
         with self._budget_lock:
             self.usage_unknown = True
 
+    def _confirmed_output_tokens(self) -> int | None:
+        """Count only confirmed output, including separately reported reasoning."""
+        if getattr(self, "usage_unknown", False):
+            return None
+        records = getattr(self, "usage_records", {})
+        total = 0
+        for usage in records.values():
+            if usage.get("output_tokens") is None:
+                return None
+            try:
+                amount = int(usage["output_tokens"])
+                if amount < 0:
+                    return None
+                if usage.get("output_includes_reasoning") is None:
+                    if (
+                        usage.get("reasoning_tokens")
+                        or usage.get("total_tokens_source") != "reported"
+                        or usage.get("input_tokens") is None
+                        or usage.get("total_tokens") is None
+                        or int(usage["total_tokens"]) != int(usage["input_tokens"]) + amount
+                    ):
+                        return None
+                if usage.get("output_includes_reasoning") is False:
+                    amount += int(usage.get("reasoning_tokens") or 0)
+                if (
+                    usage.get("total_tokens_source") == "reported"
+                    and usage.get("input_tokens") is not None
+                    and usage.get("total_tokens") is not None
+                    and int(usage["total_tokens"]) > int(usage["input_tokens"]) + amount
+                ):
+                    return None
+                total += amount
+            except (TypeError, ValueError, OverflowError):
+                return None
+        return total
+
     def reserve_provider_budget(
         self,
         tokens: int,
@@ -1118,8 +1290,7 @@ class UnifiedTurnLedger:
                         > int(total_tokens)):
                     return None
             if output_tokens is not None:
-                from .agent_runtime import dialogue_provider_observed_output
-                consumed_output = dialogue_provider_observed_output(self)
+                consumed_output = self._confirmed_output_tokens()
                 if (
                     consumed_output is None
                     or consumed_output + int(self.reserved_tokens or 0) + amount
@@ -1280,7 +1451,6 @@ class UnifiedTurnLedger:
                 self.usage["output_includes_reasoning"] = self.output_includes_reasoning
             if self.total_tokens_source is not None:
                 self.usage["total_tokens_source"] = self.total_tokens_source
-            self.usage_unknown = False
 
     def enrich_latest_usage_cost(self, cost_micros: int) -> None:
         """Attach a server-rate-derived cost to the latest receipt once."""
@@ -1334,8 +1504,12 @@ class RegistryToolRouter:
         failure_breaker: ToolFailureCircuitBreaker | None = None,
         no_progress_guard: ToolNoProgressGuard | None = None,
         provider_label: str = "",
+        structured_output: bool = False,
+        force_mutation_approval: bool = False,
+        run_budget: Any | None = None,
     ):
         self.registry = registry
+        self.local_budget = run_budget if getattr(run_budget, "local", False) else None
         self.log_prefix = log_prefix
         self.config = config
         # Route identity of the provider executing this turn.  It is supplied
@@ -1348,8 +1522,10 @@ class RegistryToolRouter:
         self.client = client
         self.user_input = user_input
         self.enforce_tool_policy = enforce_tool_policy
-        # The breaker is request/turn scoped. Delegate and delegate_worker are
-        # v2 tools, so activation no longer depends on retired Team config.
+        self.structured_output = structured_output
+        self.force_mutation_approval = force_mutation_approval
+        # The breaker is request/turn scoped. Delegate is a
+        # v2 tool, so activation no longer depends on retired Team config.
         if failure_breaker is not None:
             self.failure_breaker = failure_breaker
         else:
@@ -1411,16 +1587,66 @@ class RegistryToolRouter:
             executed=result.executed,
             synthetic=result.synthetic,
             authority_denial=result.authority_denial,
+            error_code=result.error_code,
+            outcome=result.outcome,
+            system_failure=result.system_failure,
         )
 
     @staticmethod
-    def _dialogue_tool_denial_is_recoverable(call: UnifiedToolCall) -> bool:
-        """An AoiDots coordination tool denied for this role is not a terminal block."""
+    def _job_tool_denial_is_recoverable(call: UnifiedToolCall) -> bool:
+        """A denied Job creation tool is not a terminal turn block."""
 
-        from .tool_policy import AGENT_DIALOGUE_COORDINATION_TOOL_NAMES
+        from .tool_policy import JOB_COORDINATION_TOOL_NAMES
 
         name = str(call.tool or "").rsplit(".", 1)[-1].strip().lower()
-        return name in AGENT_DIALOGUE_COORDINATION_TOOL_NAMES or name == "delegate"
+        return name in JOB_COORDINATION_TOOL_NAMES
+
+    @staticmethod
+    def _default_chat_agent_turn() -> bool:
+        """Whether this turn runs for the implicit default Chat Agent.
+
+        A Chat without an explicitly selected Agent still executes under the
+        owner's default Agent (Aoi).  The person did not choose an Agent, so an
+        authority refusal of one tool call must not fail the whole turn.
+        """
+
+        from ..services.turn_context import get_turn_context
+
+        from ..services.agent_authority_guard import _direct_human_turn
+
+        turn = get_turn_context()
+        return bool(getattr(turn, "default_chat_agent", False) or _direct_human_turn(turn))
+
+    @staticmethod
+    def _recoverable_authority_denial(
+        denied: UnifiedToolResult,
+        *,
+        tool_name: str,
+        reason: str,
+    ) -> UnifiedToolResult:
+        """Hand a refused (never executed) call back to the model, non-terminal.
+
+        Mirrors an ordinary tool-policy refusal: the model is told not to call
+        the tool again and to answer directly, and the turn keeps any text it
+        already produced instead of ending in a framework block.
+        """
+
+        detail = str(reason or "").strip() or "agent authority denied"
+        discoverable = (
+            "list_tasks or search_task_candidates" in detail
+            or "docs_read or docs_search" in detail
+        )
+        return replace(
+            denied,
+            output=(
+                f"Tool execution blocked `{tool_name}`: {detail}. "
+                + ("Follow the discovery step before retrying." if discoverable else
+                   f"Do not call `{tool_name}` again for this user request. "
+                   "Answer the user directly with the information already available.")
+            ),
+            error="",
+            blocked_reason=detail,
+        )
 
     @staticmethod
     def _framework_block_result(
@@ -1545,18 +1771,23 @@ class RegistryToolRouter:
             if not agent_execution_active:
                 return None
             observable_name = observable_tool_name(self.registry, call.tool)
-            return self._framework_block_result(
-                UnifiedToolResult(
-                    call=call,
-                    output=(
-                        f"Tool execution blocked `{observable_name}`: "
-                        "Agent authority could not be revalidated"
-                    ),
-                    success=False,
-                    error="agent_authority_unavailable",
+            unavailable = UnifiedToolResult(
+                call=call,
+                output=(
+                    f"Tool execution blocked `{observable_name}`: "
+                    "Agent authority could not be revalidated"
                 ),
-                source="agent_authority",
+                success=False,
+                error="agent_authority_unavailable",
+                executed=False,
             )
+            if self._default_chat_agent_turn():
+                return self._recoverable_authority_denial(
+                    unavailable,
+                    tool_name=observable_name,
+                    reason="Agent authority could not be revalidated",
+                )
+            return self._framework_block_result(unavailable, source="agent_authority")
         if decision.allowed:
             return None
         observable_name = observable_tool_name(self.registry, call.tool)
@@ -1575,14 +1806,40 @@ class RegistryToolRouter:
             output=f"Tool execution blocked `{observable_name}`: {decision.reason}",
             success=False,
             error="agent_authority_denied",
+            error_code=authority_denial["code"],
             executed=False,
             authority_denial=authority_denial,
         )
-        if self._dialogue_tool_denial_is_recoverable(call):
+        if self._job_tool_denial_is_recoverable(call):
             # The tool did not run.  A model that reaches for a coordination tool
             # outside its role gets the error back and can continue; the
             # tool-failure breaker still stops it if it keeps trying.
             return denied
+        if (
+            observable_name == "load_tool_pack"
+            and decision.reason_code in {"pack_unknown", "pack_not_allowed"}
+        ):
+            from .tool_packs import declared_tool_pack_ids
+
+            available = sorted(declared_tool_pack_ids(self._tool_definition(call)))
+            available_text = ", ".join(available) if available else "なし"
+            return self._recoverable_authority_denial(
+                denied,
+                tool_name=observable_name,
+                reason=(
+                    f"この pack は現在の担当では利用できません。"
+                    f"利用可能な pack: {available_text}。"
+                    "現在利用可能なツールだけで回答してください"
+                ),
+            )
+        if self._default_chat_agent_turn():
+            # No Agent was chosen for this Chat, so a refused call is not an
+            # Agent-authority incident: report it to the model and keep going.
+            return self._recoverable_authority_denial(
+                denied,
+                tool_name=observable_name,
+                reason=decision.reason,
+            )
         return self._framework_block_result(denied, source="agent_authority")
 
     async def _agent_authority_block_result_async(
@@ -1618,18 +1875,23 @@ class RegistryToolRouter:
             if not agent_execution_active:
                 return None
             observable_name = observable_tool_name(self.registry, call.tool)
-            return self._framework_block_result(
-                UnifiedToolResult(
-                    call=call,
-                    output=(
-                        f"Tool execution blocked `{observable_name}`: "
-                        "Agent authority could not be revalidated"
-                    ),
-                    success=False,
-                    error="agent_authority_unavailable",
+            unavailable = UnifiedToolResult(
+                call=call,
+                output=(
+                    f"Tool execution blocked `{observable_name}`: "
+                    "Agent authority could not be revalidated"
                 ),
-                source="agent_authority",
+                success=False,
+                error="agent_authority_unavailable",
+                executed=False,
             )
+            if self._default_chat_agent_turn():
+                return self._recoverable_authority_denial(
+                    unavailable,
+                    tool_name=observable_name,
+                    reason="Agent authority could not be revalidated",
+                )
+            return self._framework_block_result(unavailable, source="agent_authority")
         if decision.allowed:
             return None
         observable_name = observable_tool_name(self.registry, call.tool)
@@ -1648,14 +1910,40 @@ class RegistryToolRouter:
             output=f"Tool execution blocked `{observable_name}`: {decision.reason}",
             success=False,
             error="agent_authority_denied",
+            error_code=authority_denial["code"],
             executed=False,
             authority_denial=authority_denial,
         )
-        if self._dialogue_tool_denial_is_recoverable(call):
+        if self._job_tool_denial_is_recoverable(call):
             # The tool did not run.  A model that reaches for a coordination tool
             # outside its role gets the error back and can continue; the
             # tool-failure breaker still stops it if it keeps trying.
             return denied
+        if (
+            observable_name == "load_tool_pack"
+            and decision.reason_code in {"pack_unknown", "pack_not_allowed"}
+        ):
+            from .tool_packs import declared_tool_pack_ids
+
+            available = sorted(declared_tool_pack_ids(self._tool_definition(call)))
+            available_text = ", ".join(available) if available else "なし"
+            return self._recoverable_authority_denial(
+                denied,
+                tool_name=observable_name,
+                reason=(
+                    f"この pack は現在の担当では利用できません。"
+                    f"利用可能な pack: {available_text}。"
+                    "現在利用可能なツールだけで回答してください"
+                ),
+            )
+        if self._default_chat_agent_turn():
+            # No Agent was chosen for this Chat, so a refused call is not an
+            # Agent-authority incident: report it to the model and keep going.
+            return self._recoverable_authority_denial(
+                denied,
+                tool_name=observable_name,
+                reason=decision.reason,
+            )
         return self._framework_block_result(denied, source="agent_authority")
 
     def _breaker_block_result(self, call: UnifiedToolCall) -> UnifiedToolResult | None:
@@ -1765,6 +2053,7 @@ class RegistryToolRouter:
                 except (TypeError, ValueError, json.JSONDecodeError):
                     command_payload = None
                 if _command_nonzero_failure(command_payload):
+                    result = replace(result, command_exit_observed=True)
                     failure = {
                         "success": False,
                         **parsed,
@@ -1800,9 +2089,24 @@ class RegistryToolRouter:
             result.failure_group,
         )
         if terminal_validation_failure is not None:
+            from .generation_error import (
+                TOOL_FAILURE_REASON_MESSAGES,
+                tool_failure_reason,
+            )
+
+            reason = tool_failure_reason(result)
+            reason_message = TOOL_FAILURE_REASON_MESSAGES.get(reason)
+            if reason_message:
+                terminal_validation_failure = replace(
+                    terminal_validation_failure,
+                    user_message=terminal_validation_failure.user_message.replace(
+                        "失敗の原因を確認できませんでした。", ""
+                    )
+                    + reason_message,
+                )
             # The call did run: keep its real output/error/executed so the
             # receipt shows the actual cause.  The stop decision travels in
-            # ``generation_failure``/``status_message`` (like Hermes'
+            # ``generation_failure``/``status_message`` (like the runtime's
             # separate outcome vs. control), not by replacing the result.
             return replace(
                 result,
@@ -1831,11 +2135,14 @@ class RegistryToolRouter:
             observable_tool_name(self.registry, call.tool),
             signature,
         )
+        from .generation_error import tool_failure_reason
+
         generation_failure = tool_failure_circuit_open_failure(
             family=tool_failure_family(
                 observable_tool_name(self.registry, call.tool)
             ),
             signature=signature,
+            reason=tool_failure_reason(result),
         )
         # Keep the executed result (output/error/executed/synthetic) intact;
         # only the control decision is attached.
@@ -1926,14 +2233,23 @@ class RegistryToolRouter:
         return str(getattr(self.client, "provider_label", "") or "").strip().casefold()
 
     def _forced_approval_required(self, call: UnifiedToolCall, tool_def: Any) -> bool:
-        """Ordinary, unbound OpenRouter turns must approve every mutation.
+        """Require confirmation for scoped writes and ordinary OpenRouter mutations.
 
-        OpenRouter tools default to ON, so a provider-chosen write/command must
-        not ride the permissive default ``CONFIRM_DESTRUCTIVE`` policy.  Bound
-        Agent scopes, structured tasks and other providers keep their own rules.
+        With ``external_llm.auto_approve`` on in the personal edition OpenRouter
+        follows the same policy as every other provider.  Bound Agent scopes,
+        structured tasks and other providers keep their own rules.
         """
 
+        if self.force_mutation_approval:
+            from .tool_policy import tool_definition_is_mutating
+
+            return tool_definition_is_mutating(call.tool, tool_definition=tool_def)
         if self._provider_identity() != "openrouter":
+            return False
+        from ..tools.external_llm_permission import get_permission_manager
+
+        manager = get_permission_manager()
+        if manager is not None and manager.personal_auto_approve():
             return False
         from ..services.turn_context import get_turn_context
         from .tool_policy import (
@@ -1972,6 +2288,10 @@ class RegistryToolRouter:
             return None
         tool_def = registry_get(call.tool)
         if tool_def is None:
+            return None
+        from ..tools.external_llm_permission import in_owner_delegated_job
+
+        if in_owner_delegated_job():
             return None
         try:
             forced = self._forced_approval_required(call, tool_def)
@@ -2017,6 +2337,10 @@ class RegistryToolRouter:
             return None
         tool_def = registry_get(call.tool)
         if tool_def is None:
+            return None
+        from ..tools.external_llm_permission import in_owner_delegated_job
+
+        if in_owner_delegated_job():
             return None
         try:
             forced = self._forced_approval_required(call, tool_def)
@@ -2093,6 +2417,13 @@ class RegistryToolRouter:
             "retryable": False,
             "error": "Tool arguments were rejected by the server contract.",
         }
+        if call.tool == "docs_mutate":
+            missing = sorted(set(exc.argument_names) & {"target", "write_token", "operation_id", "changes_json"}) if exc.code == "tool_argument_missing" else []
+            payload["error"] = (
+                ("不足: " + ", ".join(missing) + "。" if missing else "引数の形式を確認してください。")
+                + ' docs_read(view="edit") の write_token と対象UUID、新しい operation_id UUID、'
+                + 'changes_json=\'{"intent":"revise_section","operations":[{"op":"update","node_id":"UUID","title":"題名"}]}\' を指定してください。単一ノードのアーカイブは docs_archive_node を使ってください。'
+            )
         logger.warning(
             "[%s] Tool argument validation rejected %s: code=%s",
             self.log_prefix,
@@ -2127,6 +2458,12 @@ class RegistryToolRouter:
                 error_code=exc.code,
             )
             if terminal_failure is not None:
+                terminal_failure = replace(
+                    terminal_failure,
+                    user_message=terminal_failure.user_message.replace(
+                        "失敗の原因を確認できませんでした。", "入力の形が合いませんでした。"
+                    ),
+                )
                 terminal_payload = {
                     "success": False,
                     "error_code": "circuit_open",
@@ -2208,6 +2545,78 @@ class RegistryToolRouter:
             None,
         )
 
+    def _claim_local_write(self, call: UnifiedToolCall) -> tuple[bytes | None, UnifiedToolResult | None]:
+        """Recheck policy first. Never redispatch a claimed write on continuation."""
+        if self.local_budget is None or not _tool_has_write_side_effect(self.registry, call.tool):
+            return None, None
+        # Some domain tools have a stronger idempotency key than a provider
+        # call id, which may be regenerated on a follow-up request.
+        operation = call.arguments.get("operation_id")
+        if isinstance(operation, str) and operation.strip():
+            key = ["operation", call.tool, operation]
+        elif call.call_id and call.call_id.strip():
+            key = ["call", call.call_id.strip()]
+        else:
+            return None, None
+        identity = hashlib.sha256(json.dumps(key).encode()).digest()
+        intent = hashlib.sha256(_tool_call_intent_fingerprint(call.tool, call.arguments).encode()).digest()
+        reason = self.local_budget.claim_write(identity, intent)
+        if not reason:
+            return identity, None
+        blocked = _synthetic_not_executed_result(self, call, reason=reason)
+        if reason == "reconciled_prior_success":
+            # Never replay a cached body across policy or context changes.
+            blocked = replace(blocked, success=True, error="",
+                              output='{"success":true,"executed":false,"already_completed":true}',
+                              status_message="同一の操作は実行済みです。再実行していません。")
+        return None, blocked
+
+    def _finish_dispatch(
+        self, call: UnifiedToolCall, result: UnifiedToolResult, identity: bytes | None,
+    ) -> UnifiedToolResult:
+        if result.success and self.no_progress_guard is not None:
+            if _is_file_mutation_tool_name(call.tool):
+                self.no_progress_guard.note_effect()
+            self.no_progress_guard.record_progress(
+                tool_name=call.tool, arguments=call.arguments, output=result.output,
+            )
+        if result.turn_terminal:
+            return result
+        if result.success and self.local_budget is not None:
+            from .read_stagnation import CHECKPOINT_NOTICE, NOTICE_AFTER_STALE_READS, STOP_AFTER_STALE_READS
+            from .generation_error import read_stagnation_failure
+
+            # Call IDs, durations and transport metadata are not observations.
+            output = result.output
+            if call.tool == "browser_agent":
+                try:
+                    page = json.loads(output)
+                except (TypeError, ValueError):
+                    page = None
+                if isinstance(page, Mapping):
+                    output = {k: page.get(k) for k in ("status", "completion_verified", "observation")}
+            if _is_command_tool_name(call.tool):
+                try:
+                    payload = json.loads(output)
+                except (TypeError, ValueError):
+                    payload = None
+                if isinstance(payload, Mapping):
+                    # A running process may legitimately be silent for many polls.
+                    if (call.tool.rsplit(".", 1)[-1] == "read_command_output"
+                            and payload.get("return_code") is None and not payload.get("output")):
+                        return result
+                    output = _stable_command_outcome(payload)
+            digest = hashlib.sha256(json.dumps(
+                [call.tool, call.arguments, output], sort_keys=True, default=str,
+            ).encode()).digest()
+            stale = self.local_budget.record_local_success(digest, identity)
+            if stale >= STOP_AFTER_STALE_READS:
+                failure = read_stagnation_failure(signature="repeated_tool_observation")
+                return replace(result, generation_failure=failure, status_message=failure.user_message)
+            if stale >= NOTICE_AFTER_STALE_READS:
+                return replace(result, progress_notice=CHECKPOINT_NOTICE)
+        return self._apply_failure_breaker(call, result)
+
     def execute(self, call: UnifiedToolCall) -> UnifiedToolResult:
         call, invalid = self._normalize_call_arguments(call)
         if invalid is not None:
@@ -2227,12 +2636,18 @@ class RegistryToolRouter:
         blocked = self._approval_block_result(call)
         if blocked is not None:
             return self._observable_result(blocked)
+        identity, blocked = self._claim_local_write(call)
+        if blocked is not None:
+            return blocked
 
         started = time.perf_counter()
         status_message = ""
         turn_terminal = False
         terminal_reason = ""
         failure_group = ""
+        error_code = ""
+        outcome = ""
+        system_failure = True
         try:
             from ..services.turn_context import (
                 reset_turn_context,
@@ -2241,6 +2656,8 @@ class RegistryToolRouter:
 
             tool_context_token = set_turn_tool_call_id(call.call_id)
             try:
+                from .frozen_candidate_transport import note_tool_start
+                note_tool_start(call.tool, self._tool_definition(call))
                 result = self.registry.execute(call.tool, **dict(call.arguments or {}))
             finally:
                 reset_turn_context(tool_context_token)
@@ -2253,9 +2670,15 @@ class RegistryToolRouter:
                 turn_terminal = bool(planning_projection["turn_terminal"])
                 terminal_reason = str(planning_projection["terminal_reason"])
                 failure_group = str(planning_projection["failure_group"])
+                error_code, outcome, system_failure = _extract_structured_tool_outcome(
+                    result, success=False
+                )
             else:
-                output = _tool_result_output(call.tool, result)
+                output = _tool_result_output(call.tool, result, structured_output=self.structured_output)
                 success, error = tool_output_indicates_success(result)
+                error_code, outcome, system_failure = _extract_structured_tool_outcome(
+                    result, success=success
+                )
         except (GenerationInterrupted, PlanningInteractionTerminated):
             # Generation control flow is not a tool failure.  Let the owning
             # response/terminal layer handle steering or terminal planning
@@ -2277,14 +2700,29 @@ class RegistryToolRouter:
             # Provider/tool exception text may contain credentials, URLs, or
             # document content.  Keep the result machine-readable and let the
             # failure breaker classify it without echoing raw text to logs.
-            safe_code = _safe_exception_code(exc)
-            output = (
-                "Tool not found: unavailable"
-                if self._tool_definition(call) is None
-                else "Tool execution failed."
-                if not safe_code
-                else f"Tool execution failed. (reason: {safe_code})"
-            )
+            if self._tool_definition(call) is None:
+                error_code = "tool_not_found"
+                system_failure = True
+                output = "Tool not found: unavailable"
+            else:
+                failure_info = classify_tool_exception(exc, tool_name=call.tool)
+                error_code = failure_info.code
+                system_failure = failure_info.system_failure
+                output = f"Tool execution failed. (reason: {error_code})"
+                hint = failure_info.hint or _safe_exception_hint(exc)
+                if hint:
+                    output = f"{output} {hint}"
+                if call.tool == "bm25_search":
+                    from ..services.bm25_diagnostics import bm25_safe_failure
+                    from ..services.bm25_scope import Bm25PermissionDenied
+
+                    diagnostic = (
+                        bm25_safe_failure(error_code)
+                        if isinstance(exc, Bm25PermissionDenied)
+                        else {}
+                    )
+                    if diagnostic:
+                        output = json.dumps({"success": False, **diagnostic}, ensure_ascii=True)
             success = False
             error = output
             logger.error(
@@ -2292,7 +2730,7 @@ class RegistryToolRouter:
                 self.log_prefix,
                 observable_tool_name(self.registry, call.tool),
                 type(exc).__name__,
-                safe_code or "-",
+                error_code or "-",
             )
 
         elapsed_ms = (time.perf_counter() - started) * 1000
@@ -2313,18 +2751,11 @@ class RegistryToolRouter:
             turn_terminal=turn_terminal,
             terminal_reason=terminal_reason,
             failure_group=failure_group,
+            error_code=error_code,
+            outcome=outcome,
+            system_failure=system_failure,
         )
-        if success and self.no_progress_guard is not None:
-            if _is_file_mutation_tool_name(call.tool):
-                self.no_progress_guard.note_effect()
-            self.no_progress_guard.record_progress(
-                tool_name=call.tool,
-                arguments=call.arguments,
-                output=result.output,
-            )
-        if result.turn_terminal:
-            return result
-        return self._apply_failure_breaker(call, result)
+        return self._finish_dispatch(call, result, identity)
 
     async def execute_async(self, call: UnifiedToolCall) -> UnifiedToolResult:
         call, invalid = self._normalize_call_arguments(call)
@@ -2345,12 +2776,18 @@ class RegistryToolRouter:
         blocked = await self._approval_block_result_async(call)
         if blocked is not None:
             return self._observable_result(blocked)
+        identity, blocked = self._claim_local_write(call)
+        if blocked is not None:
+            return blocked
 
         started = time.perf_counter()
         status_message = ""
         turn_terminal = False
         terminal_reason = ""
         failure_group = ""
+        error_code = ""
+        outcome = ""
+        system_failure = True
         try:
             from ..services.turn_context import (
                 reset_turn_context,
@@ -2359,6 +2796,8 @@ class RegistryToolRouter:
 
             tool_context_token = set_turn_tool_call_id(call.call_id)
             try:
+                from .frozen_candidate_transport import note_tool_start
+                note_tool_start(call.tool, self._tool_definition(call))
                 result = await self.registry.execute_async(
                     call.tool,
                     **dict(call.arguments or {}),
@@ -2374,9 +2813,15 @@ class RegistryToolRouter:
                 turn_terminal = bool(planning_projection["turn_terminal"])
                 terminal_reason = str(planning_projection["terminal_reason"])
                 failure_group = str(planning_projection["failure_group"])
+                error_code, outcome, system_failure = _extract_structured_tool_outcome(
+                    result, success=False
+                )
             else:
-                output = _tool_result_output(call.tool, result)
+                output = _tool_result_output(call.tool, result, structured_output=self.structured_output)
                 success, error = tool_output_indicates_success(result)
+                error_code, outcome, system_failure = _extract_structured_tool_outcome(
+                    result, success=success
+                )
         except (GenerationInterrupted, PlanningInteractionTerminated):
             # Keep generation control flow out of model-visible tool errors.
             raise
@@ -2395,14 +2840,29 @@ class RegistryToolRouter:
         except Exception as exc:
             # Do not write raw provider/tool exception text into logs or the
             # model-facing result object.
-            safe_code = _safe_exception_code(exc)
-            output = (
-                "Tool not found: unavailable"
-                if self._tool_definition(call) is None
-                else "Tool execution failed."
-                if not safe_code
-                else f"Tool execution failed. (reason: {safe_code})"
-            )
+            if self._tool_definition(call) is None:
+                error_code = "tool_not_found"
+                system_failure = True
+                output = "Tool not found: unavailable"
+            else:
+                failure_info = classify_tool_exception(exc, tool_name=call.tool)
+                error_code = failure_info.code
+                system_failure = failure_info.system_failure
+                output = f"Tool execution failed. (reason: {error_code})"
+                hint = failure_info.hint or _safe_exception_hint(exc)
+                if hint:
+                    output = f"{output} {hint}"
+                if call.tool == "bm25_search":
+                    from ..services.bm25_diagnostics import bm25_safe_failure
+                    from ..services.bm25_scope import Bm25PermissionDenied
+
+                    diagnostic = (
+                        bm25_safe_failure(error_code)
+                        if isinstance(exc, Bm25PermissionDenied)
+                        else {}
+                    )
+                    if diagnostic:
+                        output = json.dumps({"success": False, **diagnostic}, ensure_ascii=True)
             success = False
             error = output
             logger.error(
@@ -2410,7 +2870,7 @@ class RegistryToolRouter:
                 self.log_prefix,
                 observable_tool_name(self.registry, call.tool),
                 type(exc).__name__,
-                safe_code or "-",
+                error_code or "-",
             )
 
         elapsed_ms = (time.perf_counter() - started) * 1000
@@ -2431,18 +2891,11 @@ class RegistryToolRouter:
             turn_terminal=turn_terminal,
             terminal_reason=terminal_reason,
             failure_group=failure_group,
+            error_code=error_code,
+            outcome=outcome,
+            system_failure=system_failure,
         )
-        if success and self.no_progress_guard is not None:
-            if _is_file_mutation_tool_name(call.tool):
-                self.no_progress_guard.note_effect()
-            self.no_progress_guard.record_progress(
-                tool_name=call.tool,
-                arguments=call.arguments,
-                output=result.output,
-            )
-        if result.turn_terminal:
-            return result
-        return self._apply_failure_breaker(call, result)
+        return self._finish_dispatch(call, result, identity)
 
     def execute_many(self, calls: Sequence[UnifiedToolCall]) -> list[UnifiedToolResult]:
         # Keep execution ordered for compatibility.  ToolDefinition already
@@ -2929,7 +3382,7 @@ SUPPRESSED_TOOL_FINAL_ANSWER_INSTRUCTION = (
 # identical request can hide a worker transition and turn the final answer into
 # a stale snapshot. The ordinary round budget still bounds repeated polling.
 _NON_CACHEABLE_SUCCESSFUL_RECALL_TOOLS = frozenset(
-    {"get_agent_work_status"}
+    {"agent_activity"}
 )
 
 
@@ -3148,7 +3601,6 @@ def _plan_call_identity_fence(
     calls: Sequence[UnifiedToolCall],
     arg_errors: Sequence[str],
     dispatched_intents: dict[str, tuple[str, bool, str]],
-    identity_check: Callable[[str, str, dict[str, Any]], str | None] | None,
     registry: ToolRegistry | None = None,
     reconciled: dict[int, str] | None = None,
 ) -> list[str]:
@@ -3160,8 +3612,6 @@ def _plan_call_identity_fence(
     * the same id with a different intent than an earlier dispatch is rejected;
     * an identical re-delivery is left to the existing successful-recall
       suppression (mutations are never auto replayed there);
-    * the optional durable check (service receipt identity) can reject too, and
-      its failure fails closed.
     """
 
     fingerprints = [
@@ -3189,10 +3639,7 @@ def _plan_call_identity_fence(
             reasons.append("invalid_tool_arguments")
             continue
         if not call_id:
-            # Without a provider id nothing can bind this call to a durable
-            # identity. With a durable check active, fail closed instead of
-            # inventing an id; otherwise keep the id-less call unchanged.
-            reasons.append("missing_call_id" if identity_check is not None else "")
+            reasons.append("")
             continue
         if len(by_id[call_id]) > 1:
             reasons.append("call_id_conflict_in_batch")
@@ -3225,31 +3672,6 @@ def _plan_call_identity_fence(
                 continue
             batch_writes.add(call_id)
         reason = ""
-        if identity_check is not None:
-            try:
-                # Keep the verdict object: it may carry the stored result.
-                reason = (
-                    identity_check(call_id, call.tool, dict(call.arguments)) or ""
-                )
-            except Exception:  # noqa: BLE001 - never log/echo the cause
-                reason = "identity_check_failed"
-        if reason == "already_executed_same_intent":
-            # Proven same invocation that already succeeded durably. A
-            # read-only poll may refresh; a write is never replayed and is
-            # reconciled with the stored successful result.
-            if not _is_write(call.tool):
-                reason = ""
-            elif reconciled is not None and hasattr(reason, "result"):
-                reconciled[index] = str(reason.result or "")
-                reason = "reconciled_prior_success"
-            else:
-                reason = "duplicate_write_not_replayed"
-        elif reason in {
-            "executed_state_unproven",
-            "executed_failed_unreconciled",
-            "claim_pending_uncertain",
-        }:
-            reason = "duplicate_write_not_replayed" if _is_write(call.tool) else ""
         reasons.append(reason)
     return reasons
 
@@ -3278,8 +3700,6 @@ def run_openai_compatible_turn_loop(
     restore_tool_arguments: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     before_provider_call: Callable[[dict[str, Any]], bool] | None = None,
     after_provider_call: Callable[[Any | None], Any] | None = None,
-    tool_call_identity_check: Callable[[str, str, dict[str, Any]], str | None]
-    | None = None,
     provider_label: str = "",
 ) -> UnifiedTurnResult:
     """Run a Codex-style OpenAI-compatible tool loop.
@@ -3292,8 +3712,6 @@ def run_openai_compatible_turn_loop(
     # Turn-local fence: provider call id -> intent fingerprint of calls that
     # were actually dispatched. Never shared across turns, runs, or owners.
     dispatched_intents: dict[str, tuple[str, bool, str]] = {}
-    claim_hook = getattr(tool_call_identity_check, "claim", None)
-    settle_hook = getattr(tool_call_identity_check, "settle", None)
     # ``id(message)`` はオブジェクト解放後にアドレスが再利用されるため、
     # 別メッセージを無言でスキップしうる。round index をキーにして誤爆を避ける。
     emitted_thinking_rounds: set[int] = set()
@@ -3312,8 +3730,12 @@ def run_openai_compatible_turn_loop(
             round_index=round_index,
         )
 
+    from .agent_run_budget import get_agent_run_budget
+
+    run_budget = get_agent_run_budget(client, config=config)
     router = RegistryToolRouter(
         registry,
+        run_budget=run_budget,
         log_prefix=log_prefix,
         config=config,
         client=client,
@@ -3337,10 +3759,20 @@ def run_openai_compatible_turn_loop(
         logger.warning("within-turn context shaper unavailable", exc_info=True)
         context_shaper = WithinTurnContextShaper(enabled=False)
     reserved_tool_chars = tools_payload_chars(api_kwargs.get("tools"))
+    work_history = None
+    if context_shaper.enabled and router.local_budget is not None and run_budget.progress_window:
+        history_factory = getattr(client, "new_work_history", None)
+        if callable(history_factory):
+            work_history = history_factory(context_shaper.preserve_recent)
+
+    def _work_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if work_history is not None and run_budget.usage_state().get("local_input_replenished_tokens"):
+            return work_history.project(messages)
+        return messages
 
     def _shape_outgoing(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
         return context_shaper.shape_chat_messages(
-            messages,
+            _work_messages(messages),
             reserved_chars=reserved_tool_chars,
         )
 
@@ -3351,10 +3783,7 @@ def run_openai_compatible_turn_loop(
     from .agent_run_budget import (
         AgentRunBudgetStop,
         budget_failure_generation_failure,
-        get_agent_run_budget,
     )
-
-    run_budget = get_agent_run_budget(client, config=config)
     all_results = ledger.results
     display_results = list(all_results)
     terminal_failure: GenerationFailure | None = None
@@ -3413,6 +3842,53 @@ def run_openai_compatible_turn_loop(
             run_budget.count_unexecuted_tool_calls(len(current_tool_calls))
         return _budget_stop()
 
+    work_echo = getattr(client, "is_local_work_echo", None)
+
+    def _is_work_echo(text: str) -> bool:
+        return callable(work_echo) and work_echo(text) is True
+
+    def _finish_echo(rounds: int, *, retry: bool = True) -> UnifiedTurnResult:
+        # This branch terminates here. Never feed the reply to the dispatcher
+        # or add the rejected echo / a synthetic instruction to the transcript.
+        if retry and router.local_budget is not None and rounds < max_rounds:
+            payload = dict(api_kwargs, messages=_shape_outgoing(current_messages))
+            selectors = ("tools", "tool_choice", "functions", "function_call", "parallel_tool_calls")
+            for key in selectors:
+                payload.pop(key, None)
+            if isinstance(payload.get("extra_body"), dict):
+                payload["extra_body"] = {
+                    k: v for k, v in payload["extra_body"].items() if k not in selectors
+                }
+            payload["tool_choice"] = "none"
+            response = _create_provider_completion(payload)
+            if response is None:
+                return _budget_stop()
+            choices = getattr(response, "choices", None)
+            answer = getattr(choices[0], "message", None) if choices else None
+            if (answer is not None and not getattr(answer, "tool_calls", None)
+                    and not getattr(answer, "function_call", None)
+                    and not getattr(answer, "refusal", None)
+                    and getattr(choices[0], "finish_reason", None) in (None, "stop")):
+                text = openai_message_content(answer, message_content)
+                if text.strip() and not _is_work_echo(text) and not (
+                    final_response_check and final_response_check(text, all_results, rounds)
+                ):
+                    return UnifiedTurnResult(
+                        final_output=text, rounds=rounds, tool_results=display_results,
+                        audit_tool_results=list(all_results),
+                        messages=[*current_messages, serialize_openai_assistant_message(answer, registry=registry)],
+                    )
+        failure = GenerationFailure(
+            kind=GenerationErrorKind.OUTPUT_INCOMPLETE,
+            user_message="作業の完了を確認できませんでした。最終回答を取得できず、追加の操作は行っていません。",
+            technical_detail="local_work_final_output_invalid",
+        )
+        return UnifiedTurnResult(
+            final_output=failure.user_message, rounds=rounds, stopped_reason=failure.kind,
+            tool_results=display_results, audit_tool_results=list(all_results),
+            messages=list(current_messages), generation_failure=failure,
+        )
+
     def _restore_arguments_for_tool(
         callback: Callable[..., dict[str, Any]],
         tool_name: str,
@@ -3435,11 +3911,14 @@ def run_openai_compatible_turn_loop(
         except (TypeError, ValueError):
             return dict(arguments)
 
+    suppressed_rounds = 0
     for round_index in range(1, max_rounds + 1):
         # native_runtime と揃えて round は 0 始まりで配信する。
         emit_round = round_index - 1
         _emit_thinking_once(current_message, emit_round)
         if not current_tool_calls:
+            if _is_work_echo(current_content):
+                return _finish_echo(round_index - 1)
             continuation_prompt = (
                 final_response_check(current_content, all_results, round_index)
                 if final_response_check
@@ -3541,7 +4020,8 @@ def run_openai_compatible_turn_loop(
                 )
             )
         allowed_call_count = len(calls)
-        if run_budget is not None:
+        rolling = getattr(run_budget, "progress_window", False)
+        if run_budget is not None and not rolling:
             for call_index, _call in enumerate(calls):
                 if not run_budget.record_tool_call():
                     allowed_call_count = call_index
@@ -3555,7 +4035,6 @@ def run_openai_compatible_turn_loop(
             calls,
             call_arg_errors,
             dispatched_intents,
-            tool_call_identity_check,
             registry,
             reconciled_outputs,
         )
@@ -3641,6 +4120,11 @@ def run_openai_compatible_turn_loop(
             )
 
         for call_index, call in enumerate(calls):
+            # Batch identity was checked as a whole above. Charge rolling
+            # admission in execution order, like the native async runner.
+            if rolling and not run_budget.record_tool_call():
+                allowed_call_count = call_index
+                run_budget.count_unexecuted_tool_calls(len(calls) - call_index - 1)
             if call_index >= allowed_call_count:
                 terminal_failure = budget_failure_generation_failure(
                     run_budget.failure if run_budget is not None else None
@@ -3690,41 +4174,6 @@ def run_openai_compatible_turn_loop(
                 )
                 continue
 
-            claim_held = False
-            call_key = call.call_id.strip()
-            if (
-                claim_hook is not None
-                and call_key
-                and _tool_has_write_side_effect(router.registry, call.tool)
-            ):
-                # Reserve the run/call id for this exact intent before any
-                # effect. Only the claim owner may dispatch; everything else
-                # (conflict, pending/uncertain, executed failure) fails closed.
-                try:
-                    verdict = claim_hook(call_key, call.tool, dict(call.arguments))
-                except Exception:  # noqa: BLE001 - never echo the cause
-                    verdict = "identity_check_failed"
-                if verdict:
-                    if str(verdict) == "already_executed_same_intent" and hasattr(
-                        verdict, "result"
-                    ):
-                        _fence_call(
-                            call,
-                            call_index,
-                            "reconciled_prior_success",
-                            claim_result=str(verdict.result or ""),
-                        )
-                    elif str(verdict) in {
-                        "claim_pending_uncertain",
-                        "executed_failed_unreconciled",
-                        "executed_state_unproven",
-                    }:
-                        _fence_call(call, call_index, "duplicate_write_not_replayed")
-                    else:
-                        _fence_call(call, call_index, str(verdict))
-                    continue
-                claim_held = True
-
             operation_id = call.call_id.strip() or str(uuid.uuid4())
             observable_arguments = _observable_tool_arguments(
                 router.registry,
@@ -3751,25 +4200,8 @@ def run_openai_compatible_turn_loop(
                 run_budget.record_tool_outcome(
                     observable_name,
                     bool(result.success),
+                    result=result,
                 )
-            if claim_held and settle_hook is not None:
-                # Authoritative outcome is durable before the next call. A
-                # failed settlement leaves the claim pending (uncertain), so
-                # the same call is never replayed.
-                try:
-                    settle_hook(
-                        call_key,
-                        call.tool,
-                        dict(call.arguments),
-                        bool(result.executed),
-                        bool(result.success),
-                        result.output,
-                    )
-                except Exception:  # noqa: BLE001 - never echo the cause
-                    logger.warning(
-                        "[%s] Tool call settlement failed; claim left pending",
-                        log_prefix,
-                    )
             if result.executed and call.call_id.strip():
                 # Only dispatched calls bind an id; a validation-failed
                 # (never executed) call leaves its id free for a repair.
@@ -3813,6 +4245,12 @@ def run_openai_compatible_turn_loop(
                 tool_result_payload["authority_denial"] = (
                     result.tool_end_authority_denial
                 )
+            if result.error_code:
+                tool_result_payload["error_code"] = result.error_code
+            if result.outcome:
+                tool_result_payload["outcome"] = result.outcome
+            if result.system_failure is False and (not result.success or result.outcome):
+                tool_result_payload["system_failure"] = False
             tool_result_payload["tool_call_id"] = operation_id
             _emit_sync(
                 event_callback,
@@ -3847,6 +4285,8 @@ def run_openai_compatible_turn_loop(
                 # remaining provider call IDs in the transcript, but never
                 # execute them or add them to the execution ledger.
                 terminal_failure = result.generation_failure or run_circuit_failure
+                if rolling:
+                    run_budget.count_unexecuted_tool_calls(len(calls) - call_index - 1)
                 terminal_reason = (
                     result.terminal_reason
                     or (terminal_failure.kind if terminal_failure else "tool_terminal")
@@ -3920,7 +4360,23 @@ def run_openai_compatible_turn_loop(
                 generation_failure=terminal_failure,
             )
 
-        if suppressed_results and not results:
+        # Only whole, genuinely dispatched batches qualify. A successful
+        # recall may look identical on the wire but is absent from results.
+        if (work_history is not None and len(results) == len(calls)
+                and all(r.executed is True and r.success and not r.synthetic and not r.progress_notice
+                        for r in results)):
+            work_history.observe(current_messages, len(results))
+
+        if suppressed_results and len(suppressed_results) == len(model_results) and router.local_budget is not None:
+            # A replay can be the first request after a continuation. Keep
+            # tools available for a different step, without replaying this one.
+            suppressed_rounds += 1
+            current_messages[-1]["content"] += (
+                "\n[実行済み] 同じ操作を再送せず、この結果を使って次の手順に進んでください。"
+            )
+        else:
+            suppressed_rounds = 0
+        if suppressed_results and not results and (router.local_budget is None or suppressed_rounds > 1):
             final_kwargs = dict(api_kwargs)
             final_messages = [
                 *current_messages,
@@ -3929,7 +4385,7 @@ def run_openai_compatible_turn_loop(
                     "content": SUPPRESSED_TOOL_FINAL_ANSWER_INSTRUCTION,
                 },
             ]
-            final_kwargs["messages"] = final_messages
+            final_kwargs["messages"] = _work_messages(final_messages)
             final_kwargs.pop("tools", None)
             final_kwargs.pop("tool_choice", None)
             response = _create_provider_completion(final_kwargs)
@@ -3939,6 +4395,8 @@ def run_openai_compatible_turn_loop(
             final_content = openai_message_content(message, message_content)
             _emit_thinking_once(message, emit_round + 1)
             repeated_tool_calls = list(getattr(message, "tool_calls", None) or [])
+            if _is_work_echo(final_content):
+                return _finish_echo(round_index, retry=False)
             if repeated_tool_calls:
                 final_content = (
                     "The requested tool operation was already completed; "
@@ -3985,6 +4443,8 @@ def run_openai_compatible_turn_loop(
         if next_tool_calls:
             current_tool_calls = list(next_tool_calls)
             continue
+        if _is_work_echo(current_content):
+            return _finish_echo(round_index)
         continuation_prompt = (
             final_response_check(current_content, all_results, round_index)
             if final_response_check
@@ -4034,6 +4494,8 @@ def run_openai_compatible_turn_loop(
         )
 
     logger.warning("[%s] Unified turn loop exceeded max rounds", log_prefix)
+    if _is_work_echo(current_content):
+        return _finish_echo(max_rounds, retry=False)
     return UnifiedTurnResult(
         final_output=current_content or "",
         tool_results=display_results,
@@ -4317,6 +4779,7 @@ def run_cli_tool_call_loop(
                 run_budget.record_tool_outcome(
                     observable_name,
                     bool(result.success),
+                    result=result,
                 )
             if should_cancel and should_cancel():
                 return UnifiedTurnResult(
@@ -4359,6 +4822,21 @@ def run_cli_tool_call_loop(
                         **(
                             {"authority_denial": result.tool_end_authority_denial}
                             if result.tool_end_authority_denial
+                            else {}
+                        ),
+                        **(
+                            {"error_code": result.error_code}
+                            if result.error_code
+                            else {}
+                        ),
+                        **(
+                            {"outcome": result.outcome}
+                            if result.outcome
+                            else {}
+                        ),
+                        **(
+                            {"system_failure": False}
+                            if result.system_failure is False and (not result.success or result.outcome)
                             else {}
                         ),
                     },

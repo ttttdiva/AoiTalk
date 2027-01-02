@@ -287,7 +287,8 @@ def _summarize_tasks_for_progress(tasks: list[dict[str, Any]], limit: int) -> di
     return {
         "total": total,
         "closed": closed_count,
-        "active": max(0, total - closed_count),
+        "active": max(0, total - closed_count - by_status.get("waiting_next_occurrence", 0)),
+        "recurring_waiting": by_status.get("waiting_next_occurrence", 0),
         "completion_rate": round(closed_count / total, 3) if total else None,
         "by_status": by_status,
         "items": [
@@ -494,6 +495,18 @@ def build_wbs_tools() -> list:
                     user_id=user_id,
                     project_id=resolved_project_id,
                 )
+                if tasks:
+                    from sqlalchemy.orm import selectinload
+                    from ...memory.models import Task
+                    from ...services.task_management.effective_state import effective_states
+                    task_rows = (await session.execute(
+                        select(Task).options(selectinload(Task.recurrence_rule)).where(
+                            Task.id.in_([UUID(item["id"]) for item in tasks])
+                        )
+                    )).scalars().all()
+                    states = await effective_states(session, task_rows)
+                    for item in tasks:
+                        item["status"] = states[UUID(item["id"])].status
                 docs_result = await session.execute(
                     select(KnowledgeNode)
                     .where(

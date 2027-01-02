@@ -12,6 +12,7 @@ import {
 } from "react";
 import {
   chatApi,
+  type ConversationHistoryStatus,
   type ConversationListResponse,
   type ConversationSession,
 } from "@/lib/chat-api";
@@ -46,6 +47,15 @@ type ChatSessionContextValue = {
   ) => void;
   updateSessionTitle: (id: string, title: string) => void;
   bumpSession: (id: string) => void;
+  /**
+   * Reflect the open conversation's authoritative generation lifecycle in its
+   * history status immediately instead of waiting for the next list poll.
+   * `null` means the lifecycle currently makes no claim for that conversation.
+   */
+  reflectGenerationHistoryStatus: (
+    id: string,
+    status: ConversationHistoryStatus | null,
+  ) => void;
 };
 
 /** 会話履歴はProviderを正本にして全Workspace/Quick Panelから共有する。 */
@@ -148,6 +158,7 @@ export function ChatSessionProvider({ children }: { children: ReactNode }) {
   const appliedPageOneGenerationRef = useRef(0);
   const loadMoreCursorRef = useRef<string | null>(null);
   const sessionsRef = useRef<ConversationSession[]>([]);
+  const generatingSessionIdRef = useRef<string | null>(null);
   useClientLayoutEffect(() => {
     sessionsRef.current = sessions;
   }, [sessions]);
@@ -419,7 +430,21 @@ export function ChatSessionProvider({ children }: { children: ReactNode }) {
     };
   }, [fetchSessions]);
 
-  const upsertSession = useCallback((session: ConversationSession) => {
+  // The open conversation whose lifecycle says a generation is running. A full
+  // session snapshot requested before that run started (session hydration, a
+  // newly created conversation) still carries the older history status and
+  // must not turn the running icon off until the next list poll.
+  const keepGeneratingHistoryStatus = useCallback(
+    (session: ConversationSession): ConversationSession =>
+      generatingSessionIdRef.current === session.id &&
+      session.history_status !== "working"
+        ? { ...session, history_status: "working" }
+        : session,
+    [],
+  );
+
+  const upsertSession = useCallback((incoming: ConversationSession) => {
+    const session = keepGeneratingHistoryStatus(incoming);
     markSessionMutation(session.id, ["*"]);
     removedSessionIdsRef.current.delete(session.id);
     setSessions((prev) => {
@@ -427,9 +452,10 @@ export function ChatSessionProvider({ children }: { children: ReactNode }) {
       if (index < 0) return [session, ...prev];
       return prev.map((item) => (item.id === session.id ? session : item));
     });
-  }, [markSessionMutation]);
+  }, [keepGeneratingHistoryStatus, markSessionMutation]);
 
-  const addSession = useCallback((session: ConversationSession) => {
+  const addSession = useCallback((incoming: ConversationSession) => {
+    const session = keepGeneratingHistoryStatus(incoming);
     markSessionMutation(session.id, ["*"]);
     removedSessionIdsRef.current.delete(session.id);
     optimisticSessionIdsRef.current.add(session.id);
@@ -443,7 +469,7 @@ export function ChatSessionProvider({ children }: { children: ReactNode }) {
       session,
       ...prev.filter((item) => item.id !== session.id),
     ]);
-  }, [markSessionMutation]);
+  }, [keepGeneratingHistoryStatus, markSessionMutation]);
 
   const registerSession = useCallback(
     (
@@ -595,6 +621,37 @@ export function ChatSessionProvider({ children }: { children: ReactNode }) {
     [updateSession],
   );
 
+  const reflectGenerationHistoryStatus = useCallback(
+    (id: string, status: ConversationHistoryStatus | null) => {
+      // Only the open conversation reports here, so the latest call decides
+      // which conversation (if any) is generating.
+      generatingSessionIdRef.current = status === "working" ? id : null;
+      if (status === null) return;
+      setSessions((prev) => {
+        let changed = false;
+        const next = prev.map((session) => {
+          if (session.id !== id || session.history_status === status) {
+            return session;
+          }
+          // A terminal only settles the "working" state it ends; it must not
+          // replace a different server projection (e.g. needs_attention).
+          if (status !== "working" && session.history_status !== "working") {
+            return session;
+          }
+          changed = true;
+          return { ...session, history_status: status };
+        });
+        if (!changed) return prev;
+        // A list GET that started before this lifecycle transition carries the
+        // older projection; only responses requested afterwards may replace it.
+        markSessionMutation(id, ["history_status"]);
+        sessionsRef.current = next;
+        return next;
+      });
+    },
+    [markSessionMutation],
+  );
+
   const bumpSession = useCallback((id: string) => {
     setSessions((prev) => {
       const idx = prev.findIndex((s) => s.id === id);
@@ -630,6 +687,7 @@ export function ChatSessionProvider({ children }: { children: ReactNode }) {
         updateSession,
         updateSessionTitle,
         bumpSession,
+        reflectGenerationHistoryStatus,
       }}
     >
       {children}

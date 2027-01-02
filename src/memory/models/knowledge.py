@@ -7,8 +7,10 @@ from typing import Any, Dict
 from sqlalchemy import (
     Column,
     String,
+    CHAR,
     Text,
     Integer,
+    BigInteger,
     DateTime,
     Float,
     JSON,
@@ -709,7 +711,7 @@ class DocsCandidate(Base):
 
 
 class KnowledgeSupertag(Base):
-    """Tana Supertag相当の型定義。"""
+    """Docs タグとレコードの定義。既存の保存・同期契約に対応する。"""
 
     __tablename__ = "knowledge_supertags"
 
@@ -726,6 +728,7 @@ class KnowledgeSupertag(Base):
         nullable=True,
     )
     system_key = Column(Text)
+    definition_role = Column(String(32), nullable=False, default="label", server_default="label")
     name = Column(String(120), nullable=False)
     base_type = Column(String(40), default="note", nullable=False)
     description = Column(Text)
@@ -740,6 +743,7 @@ class KnowledgeSupertag(Base):
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
     __table_args__ = (
+        CheckConstraint("definition_role IN ('label', 'record_schema', 'app_record')", name="ck_knowledge_supertags_definition_role"),
         UniqueConstraint("docs_library_id", "name", name="uq_knowledge_supertag_name"),
         UniqueConstraint(
             "docs_library_id",
@@ -1349,13 +1353,33 @@ class KnowledgeAttachment(Base):
     file_name = Column(String(255), nullable=False)
     file_path = Column(Text, nullable=False)
     mime_type = Column(String(120))
-    size_bytes = Column(Integer)
+    size_bytes = Column(BigInteger)
+    sort_order = Column(Float)
+    media_kind = Column(String(16))
+    width = Column(Integer)
+    height = Column(Integer)
+    duration_ms = Column(Integer)
     attachment_metadata = Column(JSON, default=dict, nullable=False)
     created_by = Column(UUID(as_uuid=True), ForeignKey("users.id"))
     created_at = Column(DateTime, default=datetime.utcnow)
 
     __table_args__ = (Index("ix_knowledge_attachments_node", "node_id"),)
 
+
+
+class DocsClipIngestKey(Base):
+    __tablename__ = "docs_clip_ingest_keys"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    docs_library_id = Column(UUID(as_uuid=True), ForeignKey("docs_libraries.id", ondelete="CASCADE"), nullable=False)
+    topic_node_id = Column(UUID(as_uuid=True), ForeignKey("knowledge_nodes.id", ondelete="CASCADE"), nullable=False)
+    key_type = Column(String(16), nullable=False)
+    key_hash = Column(CHAR(64), nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    __table_args__ = (
+        UniqueConstraint("docs_library_id", "key_type", "key_hash", "topic_node_id", name="uq_docs_clip_ingest_keys"),
+        Index("ix_docs_clip_ingest_keys_lookup", "docs_library_id", "key_type", "key_hash"),
+    )
 
 class KnowledgeImportJob(Base):
     """汎用Docs Importのジョブ。"""

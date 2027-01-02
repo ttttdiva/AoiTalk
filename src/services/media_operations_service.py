@@ -118,25 +118,17 @@ _REVISION_CONTENT_FIELDS = (
     "audience",
     "platforms",
     "content_pillars",
-    "public_aliases",
-    "niche",
     "positioning",
-    "visual_identity",
     "creative_direction",
     "allowed_subjects",
     "prohibited_subjects",
-    "adult_policy",
     "sensitive_policy",
     "ip_policy",
     "disclosure_policy",
-    "monetization_policy",
     "kpi_objectives",
-    "default_language",
     "locale",
     "timezone",
     "research_policy",
-    "image_production_policy",
-    "video_production_policy",
 )
 
 _SENSITIVE_QUERY_EXACT = frozenset(
@@ -467,25 +459,17 @@ def _normalize_revision_input(
     audience: Any = None,
     platforms: Sequence[Any] | None = None,
     content_pillars: Sequence[Any] | None = None,
-    public_aliases: Sequence[Any] | None = None,
-    niche: Any = None,
     positioning: Any = None,
-    visual_identity: Any = None,
     creative_direction: Any = None,
     allowed_subjects: Sequence[Any] | None = None,
     prohibited_subjects: Sequence[Any] | None = None,
-    adult_policy: Any = None,
     sensitive_policy: Any = None,
     ip_policy: Any = None,
     disclosure_policy: Any = None,
-    monetization_policy: Any = None,
     kpi_objectives: Sequence[Any] | None = None,
-    default_language: Any = None,
     locale: Any = None,
     timezone: Any = None,
     research_policy: Any = None,
-    image_production_policy: Any = None,
-    video_production_policy: Any = None,
 ) -> dict[str, Any]:
     return {
         "display_name": _required_text(
@@ -500,25 +484,17 @@ def _normalize_revision_input(
         "content_pillars": _normalize_content_pillars(
             content_pillars
         ),
-        "public_aliases": _normalize_bounded_string_list(public_aliases, "public_aliases", maximum=20, item_length=120),
-        "niche": _optional_text(niche, "niche", 1000),
         "positioning": _optional_text(positioning, "positioning", 2000),
-        "visual_identity": _normalize_policy_object(visual_identity, "visual_identity"),
         "creative_direction": _optional_text(creative_direction, "creative_direction", 4000),
         "allowed_subjects": _normalize_bounded_string_list(allowed_subjects, "allowed_subjects", maximum=40, item_length=255),
         "prohibited_subjects": _normalize_bounded_string_list(prohibited_subjects, "prohibited_subjects", maximum=40, item_length=255),
-        "adult_policy": _optional_text(adult_policy, "adult_policy", 32),
         "sensitive_policy": _optional_text(sensitive_policy, "sensitive_policy", 32),
         "ip_policy": _optional_text(ip_policy, "ip_policy", 32),
         "disclosure_policy": _optional_text(disclosure_policy, "disclosure_policy", 32),
-        "monetization_policy": _normalize_policy_object(monetization_policy, "monetization_policy"),
         "kpi_objectives": _normalize_bounded_string_list(kpi_objectives, "kpi_objectives", maximum=20, item_length=255),
-        "default_language": _optional_text(default_language, "default_language", 16),
         "locale": _optional_text(locale, "locale", 64),
         "timezone": _optional_text(timezone, "timezone", 64),
         "research_policy": _normalize_policy_object(research_policy, "research_policy"),
-        "image_production_policy": _normalize_policy_object(image_production_policy, "image_production_policy"),
-        "video_production_policy": _normalize_policy_object(video_production_policy, "video_production_policy"),
     }
 
 
@@ -1271,25 +1247,17 @@ class MediaOperationsService:
             summary=content["summary"],
             voice=content["voice"],
             audience=content["audience"],
-            niche=content.get("niche"),
             positioning=content.get("positioning"),
-            visual_identity_json=dict(content.get("visual_identity") or {}),
             creative_direction=content.get("creative_direction"),
             allowed_subjects_json=list(content.get("allowed_subjects") or []),
             prohibited_subjects_json=list(content.get("prohibited_subjects") or []),
-            adult_policy=content.get("adult_policy"),
             sensitive_policy=content.get("sensitive_policy"),
             ip_policy=content.get("ip_policy"),
             disclosure_policy=content.get("disclosure_policy"),
-            monetization_policy_json=dict(content.get("monetization_policy") or {}),
             kpi_objectives_json=list(content.get("kpi_objectives") or []),
-            default_language=content.get("default_language"),
             locale=content.get("locale"),
             timezone=content.get("timezone"),
             research_policy_json=dict(content.get("research_policy") or {}),
-            image_production_policy_json=dict(content.get("image_production_policy") or {}),
-            video_production_policy_json=dict(content.get("video_production_policy") or {}),
-            public_aliases_json=list(content.get("public_aliases") or []),
             platform_x="x" in platforms,
             platform_pixiv="pixiv" in platforms,
             platform_dlsite="dlsite" in platforms,
@@ -1389,125 +1357,6 @@ class MediaOperationsService:
             ),
         }
 
-    async def get_persona_intake(
-        self,
-        session: Any | None = None,
-        actor: Any | None = None,
-        *,
-        project_id: UUID | str | None = None,
-    ) -> dict[str, Any]:
-        session = self._resolve_session(session)
-        if actor is None:
-            raise MediaOperationsValidationError(
-                "actor is required"
-            )
-
-        actor_id = _actor_id(actor)
-        project_uuid = _as_uuid(
-            project_id,
-            "project_id",
-            required=False,
-        )
-
-        if project_uuid is None:
-            conditions = [
-                PersonaIntakeSlot.project_id.is_(None),
-                PersonaIntakeSlot.owner_user_id
-                == actor_id,
-            ]
-        else:
-            await self._assert_access(
-                session,
-                actor,
-                project_id=project_uuid,
-                permission="read",
-            )
-            conditions = [
-                PersonaIntakeSlot.project_id
-                == project_uuid,
-            ]
-
-        slots = await self._scalars(
-            session,
-            select(PersonaIntakeSlot)
-            .where(*conditions)
-            .order_by(
-                PersonaIntakeSlot.slot.asc()
-            ),
-        )
-        by_number = {
-            int(slot.slot): slot
-            for slot in slots
-        }
-
-        persona_ids = [
-            slot.persona_id
-            for slot in slots
-        ]
-        personas = (
-            await self._scalars(
-                session,
-                select(Persona).where(
-                    Persona.id.in_(persona_ids)
-                ),
-            )
-            if persona_ids
-            else []
-        )
-
-        for persona in personas:
-            if project_uuid is None:
-                if (
-                    persona.project_id is not None
-                    or persona.owner_user_id
-                    != actor_id
-                ):
-                    raise MediaOperationsConflictError(
-                        "persona intake scope mismatch"
-                    )
-            elif persona.project_id != project_uuid:
-                raise MediaOperationsConflictError(
-                    "persona intake scope mismatch"
-                )
-
-        summaries = await self._summary_map(
-            session,
-            personas,
-        )
-
-        result_slots: list[dict[str, Any]] = []
-        for number in range(1, 10):
-            row = by_number.get(number)
-            if row is None:
-                result_slots.append(
-                    {
-                        "slot": number,
-                        "persona_id": None,
-                        "persona": None,
-                    }
-                )
-                continue
-            result_slots.append(
-                {
-                    "slot": number,
-                    "persona_id": str(
-                        row.persona_id
-                    ),
-                    "persona": summaries.get(
-                        row.persona_id
-                    ),
-                }
-            )
-
-        return {
-            "project_id": (
-                str(project_uuid)
-                if project_uuid is not None
-                else None
-            ),
-            "slots": result_slots,
-        }
-
     async def list_personas(
         self,
         session: Any | None = None,
@@ -1593,10 +1442,6 @@ class MediaOperationsService:
                             pattern,
                             escape="\\",
                         ),
-                        func.lower(PersonaRevision.niche).like(
-                            pattern,
-                            escape="\\",
-                        ),
                         func.lower(PersonaRevision.positioning).like(
                             pattern,
                             escape="\\",
@@ -1660,25 +1505,17 @@ class MediaOperationsService:
         audience: Any = None,
         platforms: Sequence[Any] | None = None,
         content_pillars: Sequence[Any] | None = None,
-        public_aliases: Sequence[Any] | None = None,
-        niche: Any = None,
         positioning: Any = None,
-        visual_identity: Any = None,
         creative_direction: Any = None,
         allowed_subjects: Sequence[Any] | None = None,
         prohibited_subjects: Sequence[Any] | None = None,
-        adult_policy: Any = None,
         sensitive_policy: Any = None,
         ip_policy: Any = None,
         disclosure_policy: Any = None,
-        monetization_policy: Any = None,
         kpi_objectives: Sequence[Any] | None = None,
-        default_language: Any = None,
         locale: Any = None,
         timezone: Any = None,
         research_policy: Any = None,
-        image_production_policy: Any = None,
-        video_production_policy: Any = None,
         state: Any = "draft",
         parent_brand_ref: Any = None,
         project_id: UUID | str | None = None,
@@ -1711,25 +1548,17 @@ class MediaOperationsService:
             audience=audience,
             platforms=platforms,
             content_pillars=content_pillars,
-            public_aliases=public_aliases,
-            niche=niche,
             positioning=positioning,
-            visual_identity=visual_identity,
             creative_direction=creative_direction,
             allowed_subjects=allowed_subjects,
             prohibited_subjects=prohibited_subjects,
-            adult_policy=adult_policy,
             sensitive_policy=sensitive_policy,
             ip_policy=ip_policy,
             disclosure_policy=disclosure_policy,
-            monetization_policy=monetization_policy,
             kpi_objectives=kpi_objectives,
-            default_language=default_language,
             locale=locale,
             timezone=timezone,
             research_policy=research_policy,
-            image_production_policy=image_production_policy,
-            video_production_policy=video_production_policy,
         )
         persona_state = _normalize_persona_state(state)
         parent_brand_value = _optional_text(parent_brand_ref, "parent_brand_ref", 164)
@@ -1895,78 +1724,6 @@ class MediaOperationsService:
             offset=offset,
             search=search,
             characters_only=True,
-        )
-
-    async def create_character(
-        self,
-        session: Any | None = None,
-        actor: Any | None = None,
-        *,
-        display_name: Any,
-        summary: Any = None,
-        voice: Any = None,
-        audience: Any = None,
-        platforms: Sequence[Any] | None = None,
-        content_pillars: Sequence[Any] | None = None,
-        public_aliases: Sequence[Any] | None = None,
-        niche: Any = None,
-        positioning: Any = None,
-        visual_identity: Any = None,
-        creative_direction: Any = None,
-        allowed_subjects: Sequence[Any] | None = None,
-        prohibited_subjects: Sequence[Any] | None = None,
-        adult_policy: Any = None,
-        sensitive_policy: Any = None,
-        ip_policy: Any = None,
-        disclosure_policy: Any = None,
-        monetization_policy: Any = None,
-        kpi_objectives: Sequence[Any] | None = None,
-        default_language: Any = None,
-        locale: Any = None,
-        timezone: Any = None,
-        research_policy: Any = None,
-        image_production_policy: Any = None,
-        video_production_policy: Any = None,
-        state: Any = "draft",
-        parent_brand_ref: Any = None,
-        project_id: UUID | str | None = None,
-        idempotency_key: Any,
-    ) -> dict[str, Any]:
-        """Create a Character without occupying one of the legacy slots."""
-
-        return await self.create_persona(
-            session,
-            actor,
-            intake_slot=None,
-            display_name=display_name,
-            summary=summary,
-            voice=voice,
-            audience=audience,
-            platforms=platforms,
-            content_pillars=content_pillars,
-            public_aliases=public_aliases,
-            niche=niche,
-            positioning=positioning,
-            visual_identity=visual_identity,
-            creative_direction=creative_direction,
-            allowed_subjects=allowed_subjects,
-            prohibited_subjects=prohibited_subjects,
-            adult_policy=adult_policy,
-            sensitive_policy=sensitive_policy,
-            ip_policy=ip_policy,
-            disclosure_policy=disclosure_policy,
-            monetization_policy=monetization_policy,
-            kpi_objectives=kpi_objectives,
-            default_language=default_language,
-            locale=locale,
-            timezone=timezone,
-            research_policy=research_policy,
-            image_production_policy=image_production_policy,
-            video_production_policy=video_production_policy,
-            state=state,
-            parent_brand_ref=parent_brand_ref,
-            project_id=project_id,
-            idempotency_key=idempotency_key,
         )
 
     async def get_character(
@@ -2156,190 +1913,6 @@ class MediaOperationsService:
             ) from exc
 
         return await self._detail_for_row(session, persona)
-
-    async def update_character(
-        self,
-        session: Any | None = None,
-        actor: Any | None = None,
-        character_id: UUID | str | None = None,
-        *,
-        expected_revision_id: Any,
-        expected_revision_version: Any,
-        expected_revision_content_hash: Any,
-        idempotency_key: Any,
-        **changes: Any,
-    ) -> dict[str, Any]:
-        """Compatibility PUT routed through the optimistic PATCH semantics."""
-
-        return await self.patch_character(
-            session,
-            actor,
-            character_id,
-            expected_revision_id=expected_revision_id,
-            expected_revision_version=expected_revision_version,
-            expected_revision_content_hash=expected_revision_content_hash,
-            idempotency_key=idempotency_key,
-            **changes,
-        )
-
-    async def append_persona_revision(
-        self,
-        session: Any | None = None,
-        actor: Any | None = None,
-        persona_id: UUID | str | None = None,
-        *,
-        display_name: Any,
-        summary: Any = None,
-        voice: Any = None,
-        audience: Any = None,
-        platforms: Sequence[Any] | None = None,
-        content_pillars: Sequence[Any] | None = None,
-        public_aliases: Sequence[Any] | None = None,
-        niche: Any = None,
-        positioning: Any = None,
-        visual_identity: Any = None,
-        creative_direction: Any = None,
-        allowed_subjects: Sequence[Any] | None = None,
-        prohibited_subjects: Sequence[Any] | None = None,
-        adult_policy: Any = None,
-        sensitive_policy: Any = None,
-        ip_policy: Any = None,
-        disclosure_policy: Any = None,
-        monetization_policy: Any = None,
-        kpi_objectives: Sequence[Any] | None = None,
-        default_language: Any = None,
-        locale: Any = None,
-        timezone: Any = None,
-        research_policy: Any = None,
-        image_production_policy: Any = None,
-        video_production_policy: Any = None,
-        idempotency_key: Any,
-    ) -> dict[str, Any]:
-        session = self._resolve_session(session)
-        if actor is None or persona_id is None:
-            raise MediaOperationsValidationError(
-                "actor and persona_id are required"
-            )
-
-        persona = await self._get_persona_row(
-            session,
-            persona_id,
-            for_update=True,
-        )
-        actor_id = await self._assert_entity_access(
-            session,
-            actor,
-            persona,
-            permission="write",
-        )
-        key = _idempotency_key(
-            idempotency_key
-        )
-        content = _normalize_revision_input(
-            display_name=display_name,
-            summary=summary,
-            voice=voice,
-            audience=audience,
-            platforms=platforms,
-            content_pillars=content_pillars,
-            public_aliases=public_aliases,
-            niche=niche,
-            positioning=positioning,
-            visual_identity=visual_identity,
-            creative_direction=creative_direction,
-            allowed_subjects=allowed_subjects,
-            prohibited_subjects=prohibited_subjects,
-            adult_policy=adult_policy,
-            sensitive_policy=sensitive_policy,
-            ip_policy=ip_policy,
-            disclosure_policy=disclosure_policy,
-            monetization_policy=monetization_policy,
-            kpi_objectives=kpi_objectives,
-            default_language=default_language,
-            locale=locale,
-            timezone=timezone,
-            research_policy=research_policy,
-            image_production_policy=image_production_policy,
-            video_production_policy=video_production_policy,
-        )
-        content_hash = sha256_json(content)
-
-        existing = (
-            await self._find_revision_by_idempotency(
-                session,
-                persona_id=persona.id,
-                idempotency_key=key,
-            )
-        )
-        if existing is not None:
-            if existing.content_hash != content_hash:
-                raise MediaOperationsConflictError(
-                    "idempotency key was already used "
-                    "with different revision content"
-                )
-            return existing.to_safe_dict()
-
-        current_version = await self._scalar(
-            session,
-            select(
-                func.max(
-                    PersonaRevision.version
-                )
-            ).where(
-                PersonaRevision.persona_id
-                == persona.id
-            ),
-        )
-        next_version = int(
-            current_version or 0
-        ) + 1
-        revision = self._build_revision(
-            persona=persona,
-            version=next_version,
-            content=content,
-            content_hash=content_hash,
-            created_by=actor_id,
-            idempotency_key=key,
-        )
-
-        try:
-            session.add(revision)
-            await self._flush_commit(session)
-        except IntegrityError as exc:
-            await self._rollback(session)
-
-            recovered_persona = (
-                await self._get_persona_row(
-                    session,
-                    persona_id,
-                )
-            )
-            await self._assert_entity_access(
-                session,
-                actor,
-                recovered_persona,
-                permission="write",
-            )
-            recovered = (
-                await self._find_revision_by_idempotency(
-                    session,
-                    persona_id=recovered_persona.id,
-                    idempotency_key=key,
-                )
-            )
-            if recovered is not None:
-                if recovered.content_hash == content_hash:
-                    return recovered.to_safe_dict()
-                raise MediaOperationsConflictError(
-                    "idempotency key was already used "
-                    "with different revision content"
-                ) from exc
-            raise MediaOperationsConflictError(
-                "persona revision changed concurrently; "
-                "retry with the same idempotency key"
-            ) from exc
-
-        return revision.to_safe_dict()
 
     async def attach_persona_resource(
         self,

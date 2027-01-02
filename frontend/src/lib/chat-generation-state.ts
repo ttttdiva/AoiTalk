@@ -1,4 +1,7 @@
-import type { ConversationGenerationStatus } from "@/lib/chat-api";
+import type {
+  ConversationGenerationStatus,
+  ConversationHistoryStatus,
+} from "@/lib/chat-api";
 
 export type GenerationPhase =
   | "idle"
@@ -32,6 +35,13 @@ export type GenerationLifecycle = {
   activeTool: string | null;
   assistantMessageId: string | null;
   awaitingPersistence: boolean;
+  /**
+   * The generation ended because its assistant reply was persisted, before
+   * the run's own terminal arrived.  A later failed/cancelled terminal for the
+   * same epoch may still correct the outcome (e.g. a budget failure recorded
+   * after the reply was saved).
+   */
+  terminalProvisional?: boolean;
 };
 
 export type GenerationTerminalNotification = {
@@ -110,6 +120,9 @@ export type ChatGenerationEvent =
       statusMessage?: string | null;
       assistantMessageId?: string | null;
       awaitingPersistence?: boolean;
+      durableRunTerminal?: boolean;
+      /** Derived from assistant persistence, not from the run terminal. */
+      provisional?: boolean;
     })
   | (GenerationEventBase & {
       type: "cancelled";
@@ -351,16 +364,57 @@ function transitionTerminal(
         event.type === "completed"
           ? (event.awaitingPersistence ?? !event.assistantMessageId)
           : false,
+      terminalProvisional: event.type === "completed" && event.provisional === true,
     },
   );
   const key = terminalKey(nextLifecycle);
   if (!key) return state;
+  if (state.terminalKeys.includes(key) && state.lifecycle.terminalProvisional) {
+    if (event.type !== "completed") {
+      // The run itself ended failed/cancelled after its reply was saved.
+      return {
+        ...state,
+        lifecycle: {
+          ...state.lifecycle,
+          phase: event.type,
+          agentRunId: state.lifecycle.agentRunId ?? nextLifecycle.agentRunId,
+          statusMessage: nextLifecycle.statusMessage,
+          awaitingPersistence: false,
+          terminalProvisional: false,
+        },
+        lastTerminal:
+          state.lastTerminal?.key === key
+            ? { ...state.lastTerminal, phase: event.type }
+            : state.lastTerminal,
+      };
+    }
+    if (!event.provisional) {
+      state = {
+        ...state,
+        lifecycle: { ...state.lifecycle, terminalProvisional: false },
+      };
+    }
+  }
   if (state.terminalKeys.includes(key)) {
     const boundAgentRunId = state.lifecycle.agentRunId ?? nextLifecycle.agentRunId;
-    if (boundAgentRunId === state.lifecycle.agentRunId) return state;
+    const assistantMessageId =
+      event.type === "completed" && state.lifecycle.phase === "completed"
+        ? event.assistantMessageId ?? state.lifecycle.assistantMessageId
+        : state.lifecycle.assistantMessageId;
+    if (
+      boundAgentRunId === state.lifecycle.agentRunId &&
+      assistantMessageId === state.lifecycle.assistantMessageId &&
+      !(event.type === "completed" && event.durableRunTerminal && state.lifecycle.awaitingPersistence)
+    ) return state;
     return {
       ...state,
-      lifecycle: { ...state.lifecycle, agentRunId: boundAgentRunId },
+      lifecycle: {
+        ...state.lifecycle,
+        agentRunId: boundAgentRunId,
+        assistantMessageId,
+        awaitingPersistence: assistantMessageId || (event.type === "completed" && event.durableRunTerminal)
+          ? false : state.lifecycle.awaitingPersistence,
+      },
       lastTerminal:
         state.lastTerminal?.key === key
           ? { ...state.lastTerminal, agentRunId: boundAgentRunId }
@@ -798,6 +852,43 @@ export function selectGenerationIsBusy(
     state.lifecycle.sessionId === sessionId &&
     ACTIVE_PHASES.has(state.lifecycle.phase)
   );
+}
+
+/** 終端phaseを、サーバーが次の一覧取得で返す履歴状態へ写す。 */
+const TERMINAL_HISTORY_STATUS = {
+  completed: "ready",
+  failed: "needs_attention",
+  cancelled: "idle",
+} as const satisfies Record<
+  GenerationTerminalNotification["phase"],
+  ConversationHistoryStatus
+>;
+
+/**
+ * 会話一覧の進行中アイコンへ反映する履歴状態。本文の「生成中」・停止ボタンと
+ * 同じ lifecycle（busy と、assistant 永続化/終端 ai_state による terminal）だけで
+ * 決め、別の判定を持たない。どちらでもなければ一覧のサーバー投影に任せる。
+ */
+export function selectGenerationHistoryStatus(
+  state: ChatGenerationState,
+  sessionId: string | null,
+): ConversationHistoryStatus | null {
+  if (!sessionId) return null;
+  if (selectGenerationIsBusy(state, sessionId)) return "working";
+  const terminal = state.lastTerminal;
+  if (
+    state.lifecycle.sessionId !== sessionId ||
+    terminal?.sessionId !== sessionId ||
+    state.lifecycle.phase !== terminal.phase
+  ) {
+    return null;
+  }
+  // 本文は確定したが Run がまだ決着していない（暫定の完了）間は、サーバーの
+  // 一覧も処理中を返す。決着（ai_state 等）が届いた時点で終端の状態へ移す。
+  if (terminal.phase === "completed" && state.lifecycle.terminalProvisional) {
+    return "working";
+  }
+  return TERMINAL_HISTORY_STATUS[terminal.phase];
 }
 
 export function selectGenerationIsStreaming(

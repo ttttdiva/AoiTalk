@@ -43,7 +43,7 @@ export async function mockPersonaWorkspace(page: Page, options: {
   await page.route("**/api/python-proxy/operations/command-center*", route => {
     const projectId = new URL(route.request().url()).searchParams.get("project_id");
     const index = Number(projectId?.replace("project-", ""));
-    return route.fulfill({ json: { agents: [{ id: `employee-${index}`, display_name: `${PERSONA_FIXTURE_NAMES[index]}の制作社員`, state: "active", job_title: "制作担当", persona_assignments: [{ persona_id: `persona-${index}`, assignment_role: "creator", state: "active" }] }], current_work: [{ id: `work-${index}`, project_id: projectId, task_title: "この人格の制作を進める", state: "running" }] } });
+    return route.fulfill({ json: { agents: [{ id: `agent-${index}`, display_name: `${PERSONA_FIXTURE_NAMES[index]}の制作社員`, state: "active", job_title: "制作担当", persona_assignments: [{ persona_id: `persona-${index}`, assignment_role: "creator", state: "active" }] }], current_work: [{ id: `work-${index}`, project_id: projectId, task_title: "この人格の制作を進める", state: "running" }] } });
   });
   await page.route("**/api/python-proxy/operations/media/**", async route => {
     const url = new URL(route.request().url());

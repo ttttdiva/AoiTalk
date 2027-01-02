@@ -12,6 +12,7 @@ import inspect
 import json
 import logging
 import os
+import re
 import time
 import uuid
 from dataclasses import dataclass, field, replace
@@ -22,7 +23,10 @@ from urllib.parse import urlsplit
 from urllib.request import getproxies, proxy_bypass
 
 import httpx
-from openai import APIConnectionError, AsyncOpenAI, DefaultAsyncHttpxClient
+from openai import (
+    APIConnectionError, APIStatusError, AsyncOpenAI, ContentFilterFinishReasonError,
+    DefaultAsyncHttpxClient, LengthFinishReasonError,
+)
 
 from ..tools.core import ToolDefinition, ensure_tool_definition, safe_argument_rejection
 from ..tools.registry import ToolRegistry
@@ -42,7 +46,6 @@ from .agentic_completion import (
     requested_deterministic_task_mutation_tools,
     simple_task_mutation_completion_state,
     SimpleTaskMutationCompletionState,
-    successful_empty_task_search,
 )
 from .context_budget import resolve_context_budget
 from .turn_context_shaping import WithinTurnContextShaper, tools_payload_chars
@@ -55,7 +58,8 @@ from .context_snapshot import (
     tool_components,
     without_text_from_last_role,
 )
-from .openrouter_provider_routing import merge_provider_options_into_extra_body
+from .openrouter_provider_routing import enforce_openrouter_zero_price, merge_provider_options_into_extra_body
+from .chat_stream_normalizer import ChatStreamNormalizer, normalize_outbound_message_roles
 from .turn_stream_events import thinking_text_from_message
 from .read_stagnation import current_read_stagnation_policy
 from .unified_turn_runtime import (
@@ -65,7 +69,15 @@ from .unified_turn_runtime import (
     current_tool_no_progress_guard,
     observable_tool_name,
 )
+from .call_observation import (
+    observe_attempt_finished,
+    observe_attempt_started,
+    observe_cooldown_waited,
+    observe_http_429,
+    observe_terminal,
+)
 from .generation_error import (
+    GenerationErrorKind,
     GenerationFailure,
     ModelOutputIncompleteError,
     classify_generation_error,
@@ -75,6 +87,7 @@ from .agent_run_budget import (
     AgentRunBudgetStop,
     budget_failure_generation_failure,
     get_agent_run_budget,
+    local_work_rounds,
 )
 from .provider_terminal import (
     FAILED_TERMINAL_STATES,
@@ -84,7 +97,6 @@ from .provider_terminal import (
     normalize_responses_terminal,
 )
 from .generation_cancellation import (
-    AgentDialogueInputPending,
     PlanningInteractionTerminated,
 )
 from ..services.runtime_policy_utils import ToolFailureCircuitBreaker
@@ -104,57 +116,6 @@ logger = logging.getLogger(__name__)
 StreamCallback = Callable[[str, dict[str, Any]], Awaitable[None]]
 
 
-def _attach_dialogue_pending_usage(
-    error: AgentDialogueInputPending,
-    usage_records: Iterable[dict[str, Any]],
-    tool_records: Iterable[Any] = (),
-) -> None:
-    """Carry provider receipts across the durable question control signal.
-
-    ``AgentDialogueInputPending`` intentionally aborts the native runner after
-    the question/Input transaction commits.  The normal ``NativeRunResult``
-    handoff is therefore unavailable, but the provider receipt collected
-    before the tool call remains authoritative.  Keep only normalized usage
-    records on the bounded control exception; prompt/provider payloads never
-    cross this seam.
-    """
-
-    records = [
-        dict(item)
-        for item in usage_records
-        if isinstance(item, dict)
-    ]
-    safe_tool_records: list[dict[str, Any]] = []
-    for item in tool_records:
-        tool_name = str(getattr(item, "tool", "") or "").strip()[:128]
-        if not tool_name:
-            continue
-        successful = bool(getattr(item, "successful", False))
-        safe_tool_records.append(
-            {
-                "tool": tool_name,
-                "tool_call_id": str(getattr(item, "tool_call_id", "") or "")[:128],
-                # Arguments/results may contain user or provider data.  The
-                # terminal audit still retains count/name/status correlation.
-                "arguments": {},
-                "result": "",
-                "successful": successful,
-                "executed": bool(getattr(item, "executed", True)),
-                "synthetic": bool(getattr(item, "synthetic", False)),
-                "error": None if successful else "tool_execution_failed",
-            }
-        )
-    if not records and not safe_tool_records:
-        return
-    try:
-        if records:
-            setattr(error, "_native_usage_records", records)
-        if safe_tool_records:
-            setattr(error, "_native_tool_records", safe_tool_records)
-    except Exception:
-        # The pause signal must remain the authoritative control flow even if
-        # a future exception implementation becomes attribute-restricted.
-        logger.debug("Unable to attach native usage to dialogue pause", exc_info=True)
 
 _NATIVE_TIMING_ID: ContextVar[str | None] = ContextVar(
     "aoitalk_native_timing_id",
@@ -237,21 +198,6 @@ def _help_turn_is_isolated() -> bool:
         return False
 
 
-def _simple_task_create_execution_allowed(
-    user_input: str | None,
-    records: list["ToolExecutionRecord"],
-) -> bool:
-    """Require a proven empty duplicate search before simple task creation."""
-
-    if not _simple_task_request_is_explicit(str(user_input or "")):
-        return True
-    if requested_deterministic_task_mutation_tools(user_input) != {"create_task"}:
-        return True
-    if _simple_task_has_unexpected_successful_mutation(records):
-        return False
-    return successful_empty_task_search(records) is True
-
-
 def _simple_task_unexpected_mutation_execution_blocked(
     user_input: str | None,
     tool_name: str,
@@ -306,7 +252,7 @@ def cloud_advisor_parent_scope(
     automatic-escalation assessment live in a task-local ContextVar owned by
     ``cloud_advisor_service``; they are never accepted as model tool
     arguments.  Invalid/missing values fail closed to Main-agent + an empty
-    semantic assessment.  Agent Team child denial remains enforced by the
+    semantic assessment.  child Job denial remains enforced by the
     service/tool-policy boundary.
 
     Callers that already bind the metadata through ``set_turn_context`` may
@@ -392,7 +338,11 @@ def _normalized_usage(
     *,
     provider: str = "",
     resolved_model: str | None = None,
+    require_wire_proof: bool = False,
 ) -> dict[str, Any] | None:
+    from .agent_run_budget import invalid_provider_output_usage, complete_provider_usage
+
+    invalid_output = invalid_provider_output_usage(usage, require_wire_proof=require_wire_proof)
     normalized = normalize_usage(
         usage, provider=provider, resolved_model=resolved_model
     )
@@ -413,6 +363,10 @@ def _normalized_usage(
         for key in ("input_tokens", "output_tokens", "cached_tokens")
         if normalized.get(key) is not None
     }
+    if complete_provider_usage(usage):
+        result["_complete_provider_usage"] = True
+    if invalid_output:
+        result["output_usage_invalid"] = True
     for key in (
         "reasoning_tokens",
         "cache_read_tokens",
@@ -428,7 +382,7 @@ def _normalized_usage(
         "metrics_source",
     ):
         raw_value = usage.get(key) if isinstance(usage, dict) else getattr(usage, key, None)
-        if key == "reasoning_tokens" and normalized.get(key):
+        if key == "reasoning_tokens" and normalized.get(key) is not None:
             # Reasoning may only be present in nested output details.
             result[key] = normalized[key]
         elif raw_value is not None and normalized.get(key) is not None:
@@ -503,9 +457,15 @@ class ToolExecutionRecord:
     # Server-authored schema-rejection provenance (fixed code and argument
     # digests only; see ``UnifiedToolResult.tool_end_argument_rejection``).
     argument_rejection: dict[str, str] | None = None
+    # Classified failure code, structured outcome, and system-fault flag.
+    error_code: str = ""
+    outcome: str = ""
+    system_failure: bool | None = None
 
     @property
     def successful(self) -> bool:
+        if self.error_code:
+            return False
         lowered = self.result.strip().lower()
         if lowered.startswith(("{", "[")):
             try:
@@ -528,6 +488,7 @@ class ToolExecutionRecord:
         return not (
             lowered.startswith("tool not found:")
             or lowered.startswith("error:")
+            or bool(re.match(r"^error\s*\([a-z][a-z0-9_]{2,63}\):", lowered))
             or lowered.startswith("tool execution error:")
         )
 
@@ -653,6 +614,66 @@ OPENAI_KEEPALIVE_EXPIRY_SECONDS = 1.0
 OPENAI_MAX_CONNECTIONS = 1000
 OPENAI_MAX_KEEPALIVE_CONNECTIONS = 100
 
+# A provider stream that goes silent must fail fast enough for the frozen
+# candidate fallback to answer instead. The SDK default read timeout is
+# 600 seconds, which left a stalled free route hanging for about five
+# minutes before OpenRouter reported its own upstream timeout. Reasoning
+# routes stream reasoning deltas, so the first chunk normally arrives long
+# before this bound; loopback (local model) endpoints are exempt because a
+# cold local model legitimately takes minutes to load.
+STREAM_FIRST_CHUNK_TIMEOUT_SECONDS = 60.0
+STREAM_IDLE_TIMEOUT_SECONDS = 60.0
+
+
+class StreamIdleTimeoutError(TimeoutError):
+    """The provider stream produced no chunk within its deadline."""
+
+    code = "provider_unavailable"
+
+
+def _resolve_stream_timeout(config: Any | None, key: str, default: float) -> float:
+    value: Any = None
+    if config is not None and hasattr(config, "get"):
+        try:
+            value = config.get(key, None)
+        except Exception:  # noqa: BLE001
+            value = None
+    try:
+        resolved = float(value) if value is not None else default
+    except (TypeError, ValueError):
+        return default
+    if resolved <= 0:
+        return 0.0
+    return min(max(resolved, 5.0), 600.0)
+
+
+async def _stream_with_deadlines(stream: Any, *, first_timeout: float, idle_timeout: float):
+    """Yield stream items, failing when the provider goes silent.
+
+    A timeout of 0 disables that deadline. Cancellation of the pending
+    ``__anext__`` closes the underlying HTTP response via the caller's
+    ``finally`` block.
+    """
+    iterator = stream.__aiter__()
+    deadline = first_timeout
+    waiting_for_first = True
+    while True:
+        try:
+            if deadline > 0:
+                item = await asyncio.wait_for(iterator.__anext__(), deadline)
+            else:
+                item = await iterator.__anext__()
+        except StopAsyncIteration:
+            return
+        except (asyncio.TimeoutError, TimeoutError) as exc:
+            which = "first chunk" if waiting_for_first else "next chunk"
+            raise StreamIdleTimeoutError(
+                f"provider stream timed out waiting for {which} ({deadline:.0f}s)"
+            ) from exc
+        waiting_for_first = False
+        deadline = idle_timeout
+        yield item
+
 
 def _resolve_max_tool_rounds(explicit: int | None, config: Any | None) -> int:
     """ツールループ上限を解決する。明示値 > 設定 > 既定値 の順。"""
@@ -690,7 +711,7 @@ def _new_native_turn_failure_breaker(
     """Create the one breaker shared by all routers in one native turn.
 
     Tool failure accounting belongs to the native turn boundary.  Delegate
-    and delegate_worker are ordinary v2 tools now, so the breaker must not be
+    is an ordinary v2 tool now, so the breaker must not be
     gated by the retired Team configuration section.
     """
 
@@ -940,7 +961,22 @@ def _observable_arguments_for_definition(
     # conversation id), not provider-visible or audit-visible fields.
     for name in getattr(definition, "hidden_argument_names", ()) or ():
         normalized.pop(str(name), None)
+    if str(getattr(definition, "name", "") or "").rsplit(".", 1)[-1].casefold() == "bm25_search":
+        return {}
     return normalized
+
+
+
+async def _begin_provider_request_without_blocking_loop(run_budget: Any, payload: dict[str, Any]) -> None:
+    """Keep synchronous reservation I/O off the async provider/HTTP event loop.
+
+    The existing ledger owns its lock, limits and lease fence. to_thread copies
+    ContextVars, and the sender still waits for admission before any API call.
+    """
+    if run_budget is not None and not await asyncio.to_thread(run_budget.begin_provider_request, payload):
+        failure = run_budget.failure
+        if failure is not None:
+            raise AgentRunBudgetStop(failure)
 
 
 class AgentTurnRunner:
@@ -961,6 +997,7 @@ class AgentTurnRunner:
         self.client = client
         self.provider_label = provider_label
         self.max_tool_rounds = _resolve_max_tool_rounds(max_tool_rounds, config)
+        self._default_tool_rounds = max_tool_rounds is None
         self.max_tool_result_chars = max_tool_result_chars
         self.config = config
         self.privacy_gateway = privacy_gateway or OutboundPrivacyGateway(
@@ -1157,6 +1194,20 @@ class AgentTurnRunner:
             current = current.__cause__
         return None
 
+    def _stream_deadlines(self) -> tuple[float, float]:
+        from .provider_rate_governor import is_loopback_endpoint
+
+        if is_loopback_endpoint(getattr(self.client, "base_url", "")):
+            return 0.0, 0.0
+        return (
+            _resolve_stream_timeout(
+                self.config, "llm.stream_first_chunk_timeout_seconds",
+                STREAM_FIRST_CHUNK_TIMEOUT_SECONDS),
+            _resolve_stream_timeout(
+                self.config, "llm.stream_idle_timeout_seconds",
+                STREAM_IDLE_TIMEOUT_SECONDS),
+        )
+
     def _single_attempt_client(self) -> Any:
         """Client whose SDK never retries a governed endpoint on its own.
 
@@ -1289,18 +1340,45 @@ class AgentTurnRunner:
         completed = False
         protocol_incomplete = False
         terminal_response: Any = None
-        client = self._single_attempt_client()
+        pending_text = ""
+
+        async def emit_text(text: str, *, final: bool = False) -> None:
+            # Keep a possible alias prefix until the next delta so aliases split
+            # across provider events are restored before reaching the user.
+            nonlocal pending_text
+            pending_text += text
+            aliases = tuple(getattr(self.privacy_gateway, "_alias_to_raw", {}))
+            retained = 0
+            if not final:
+                for alias in aliases:
+                    for size in range(1, min(len(alias) - 1, len(pending_text)) + 1):
+                        if pending_text.endswith(alias[:size]):
+                            retained = max(retained, size)
+            ready = pending_text[:-retained] if retained else pending_text
+            pending_text = pending_text[-retained:] if retained else ""
+            if ready:
+                restored = str(self.privacy_gateway.restore_aliases(ready))
+                await _emit(stream_callback, "stream_token", {"content": restored})
+        from .agent_run_budget import output_usage_client
+        client = output_usage_client(self._single_attempt_client(), get_agent_run_budget(self, config=self.config))
         try:
             async with client.responses.stream(**request_kwargs) as response_stream:
-                async for event in response_stream:
+                first_timeout, idle_timeout = self._stream_deadlines()
+                async for event in _stream_with_deadlines(
+                        response_stream, first_timeout=first_timeout, idle_timeout=idle_timeout):
                     events_received += 1
                     event_type = self._safe_responses_stream_event_type(event)
                     last_event_type = event_type
+                    if event_type == "response.output_text.delta":
+                        delta = getattr(event, "delta", "")
+                        if isinstance(delta, str) and delta:
+                            await emit_text(delta)
                     if event_type == "response.completed":
                         completed = True
                     elif event_type in {"response.incomplete", "response.failed"}:
                         terminal_response = getattr(event, "response", None)
 
+                await emit_text("", final=True)
                 if not completed and terminal_response is not None:
                     result = terminal_response
                 else:
@@ -1350,6 +1428,7 @@ class AgentTurnRunner:
     async def _execute_model_request(
         self, payload: dict[str, Any], *, allow_connection_retry: bool = True,
         transport_failure_callback: Any = None,
+        response_replay_safe: Any = None,
         **options: Any,
     ) -> Any:
         """Retry a request whose response never arrived, at most once.
@@ -1360,7 +1439,7 @@ class AgentTurnRunner:
         tokens and cannot repeat a tool.  One short network drop must not end
         the Run, even after earlier tools in the same turn.
         """
-        from ..services.free_team_service import openai_credential_identity
+        from .openai_admission import credential_identity as openai_credential_identity
         from .generation_budget import current_generation_budget
         from .agent_run_budget import get_agent_run_budget, is_http_429_error
         from .provider_rate_governor import (
@@ -1369,13 +1448,28 @@ class AgentTurnRunner:
         )
 
         from .frozen_candidate_transport import (
-            classify_frozen_transport_failure, current_frozen_transport,
+            classify_frozen_transport_failure, current_frozen_transport, quota_failure_code,
         )
 
         frozen_attempt = current_frozen_transport()
         first_frozen_request = frozen_attempt is not None and frozen_attempt.requests == 0
         if frozen_attempt is not None:
             frozen_attempt.requests += 1
+
+        def frozen_failure(error: BaseException, *, proven_single_transport: bool = False):
+            if frozen_attempt.chat and first_frozen_request and not frozen_attempt.side_effect_started:
+                # Ordinary complimentary Chat routes also reject exhausted
+                # allowances before send. Keep their fallback retry-safe.
+                from ..services.agent_route_fallback_policy import complimentary_sol_preflight_failure
+                if not callable(response_replay_safe) or response_replay_safe():
+                    preflight = complimentary_sol_preflight_failure(error)
+                    if preflight is not None:
+                        return preflight
+            return classify_frozen_transport_failure(
+                error, first_request=first_frozen_request,
+                proven_single_transport=proven_single_transport, chat=frozen_attempt.chat,
+                replay_safe=not frozen_attempt.side_effect_started,
+            )
 
         identity = openai_credential_identity(self.client, self.config)
         base_url = str(getattr(self.client, "base_url", "") or "")
@@ -1398,10 +1492,38 @@ class AgentTurnRunner:
             or "base_model:openai"
         )
         attempt_state: dict[str, Any] = {}
+        request_sends = [0]  # sends of THIS request so far: a send after the first is a re-send (observation only)
         run_budget = get_agent_run_budget(self, config=self.config)
 
         def settle_failed_attempt(error: BaseException, *, rejected_without_usage: bool = False) -> None:
             if run_budget is None:
+                return
+            cause = error
+            seen = set()
+            rejected = False
+            while cause is not None and id(cause) not in seen:
+                seen.add(id(cause))
+                quota_rejection = bool(quota_failure_code(cause))
+                # edition:personal begin free-team
+                quota_rejection = quota_rejection or (
+                    type(cause).__name__ == "FreeTeamUnavailableError"
+                    and str(cause).startswith("openai_provider_blocked:"))
+                # edition:personal end free-team
+                if quota_rejection:
+                    rejected = True
+                    break
+                cause = cause.__cause__
+            if rejected:
+                request_count_before = attempt_state.get("budget_request_count_before")
+                if (attempt_state.get("entered") and isinstance(request_count_before, int)
+                        and run_budget.request_count > request_count_before):
+                    reservation_key = image_attempt_state.get('reservation_key') if isinstance(image_attempt_state, dict) else None
+                    run_budget.record_provider_response(
+                        {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "cost_micros": 0},
+                        cost_reservation_key=reservation_key,
+                    )
+                    if isinstance(image_attempt_state, dict):
+                        image_attempt_state['begun'] = False
                 return
             if isinstance(image_attempt_state, dict) and image_attempt_state.get('begun'):
                 image_attempt_state['begun'] = False
@@ -1428,6 +1550,8 @@ class AgentTurnRunner:
                 try:
                     attempt_state["entered"] = True
                     attempt_state["started"] = time.monotonic()
+                    observe_attempt_started(resend=request_sends[0] > 0)
+                    request_sends[0] += 1
                     if attribution_identity is not None:
                         from ..services.provider_key_attribution_service import (
                             call_with_provider_key_attribution,
@@ -1444,6 +1568,7 @@ class AgentTurnRunner:
                     attempt_state["response_returned"] = True
                     return response
                 finally:
+                    observe_attempt_finished(returned=bool(attempt_state.get("response_returned")))
                     if lease is not None:
                         lease.release()
 
@@ -1465,7 +1590,12 @@ class AgentTurnRunner:
             attempt_started = time.monotonic()
             try:
                 if governed:
-                    await GOVERNOR.wait_cooldown_async(key, checkpoint)
+                    cooldown_started = time.monotonic()
+                    try:
+                        await GOVERNOR.wait_cooldown_async(key, checkpoint)
+                    finally:
+                        # also a wait that is cancelled or fails: the time already waited is on record
+                        observe_cooldown_waited(time.monotonic() - cooldown_started)
                 attempt_client = self._single_attempt_client()
                 attempt_state["sdk_max_retries"] = getattr(
                     attempt_client, "max_retries", None
@@ -1478,12 +1608,17 @@ class AgentTurnRunner:
                     if str(self.provider_label or "").lower() == "openai"
                     else None
                 )
-                return await self.privacy_gateway.execute(payload, **options,
+                counter = getattr(getattr(getattr(single_attempt_client, "responses", None), "input_tokens", None), "count", None)
+                counter_options = {"input_counter": counter} if callable(counter) else {}
+                response = await self.privacy_gateway.execute(payload, **options, **counter_options,
                     credential_identity=identity,
                     sdk_max_retries=getattr(single_attempt_client, "max_retries", None),
                     httpx_transport_retries=getattr(
                         single_attempt_client, "_aoitalk_httpx_transport_retries", None
                     ))
+                if frozen_attempt is not None:
+                    frozen_attempt.response_completed = True
+                return response
             except APIConnectionError as error:
                 cause = error.__cause__
                 connect_cause = self._connection_establishment_cause(error)
@@ -1514,7 +1649,7 @@ class AgentTurnRunner:
                 settle_failed_attempt(
                     error,
                     rejected_without_usage=(
-                        retry
+                        (retry and (run_budget is None or run_budget.output_token_limit is None))
                         or (
                             connect_cause is not None
                             and retry_contract
@@ -1553,10 +1688,7 @@ class AgentTurnRunner:
                     await transport_failure_callback(details)
                 if not retry:
                     if frozen_attempt is not None:
-                        failure = classify_frozen_transport_failure(
-                            error, first_request=first_frozen_request,
-                            proven_single_transport=retry_contract,
-                        )
+                        failure = frozen_failure(error, proven_single_transport=retry_contract)
                         if failure is not None:
                             raise failure from error
                     raise
@@ -1566,6 +1698,13 @@ class AgentTurnRunner:
                 await asyncio.sleep(0.5)
                 checkpoint()
             except Exception as error:
+                quota_code = quota_failure_code(error)
+                if quota_code and not isinstance(error, APIStatusError) and str(self.provider_label or "").casefold() == "openai":
+                    from ..services.openai_provider_circuit import trip_openai_provider_circuit
+                    trip_openai_provider_circuit(self.config, {"http_status": 200, "code": quota_code})
+                if callable(response_replay_safe) and not response_replay_safe():
+                    error._aoitalk_output_already_emitted = True
+                observe_http_429(error)  # every 429 that arrives, retried or not (observation only)
                 # Temporary 429 only: raised by the handshake, so no response
                 # output exists. The shared cooldown is waited at the loop top.
                 if budget_exhausted_after_429(error, prior_429):
@@ -1574,9 +1713,10 @@ class AgentTurnRunner:
                     raise
                 settle_failed_attempt(error)
                 if frozen_attempt is not None:
-                    failure = classify_frozen_transport_failure(
-                        error, first_request=first_frozen_request, proven_single_transport=False,
-                    )
+                    failure = frozen_failure(error)
+                    if (failure is not None and failure.code == "quota_exhausted"
+                            and callable(response_replay_safe) and not response_replay_safe()):
+                        failure = None
                     if failure is not None:
                         raise failure from error
                     raise
@@ -1816,7 +1956,8 @@ class AgentTurnRunner:
         terminal_status_message = ""
         context_shaper = self._within_turn_context_shaper("native.chat")
 
-        max_tool_rounds = 0 if tool_free else self.max_tool_rounds
+        max_tool_rounds = self._turn_tool_rounds(tool_free)
+        visible_chat_text = False
         for round_index in range(max_tool_rounds + 1):
             # A tool call can load a deferred pack.  Resolve the effective
             # registry and schemas again before the next provider request so
@@ -1924,11 +2065,16 @@ class AgentTurnRunner:
                 active_tools = approved_tools
                 tools_payload = _tool_specs(active_tools)
                 current_tool_choice = "required"
+            if round_index == 0:
+                validate_final = getattr(tools_provider, "_validate_final_tools", None)
+                if callable(validate_final):
+                    validate_final(active_tools)
             tool_registry = ToolRegistry()
             for tool in active_tools:
                 tool_registry.register(tool)
             tool_router = RegistryToolRouter(
                 tool_registry,
+                run_budget=get_agent_run_budget(self, config=self.config),
                 log_prefix=f"NativeAgentTurnRunner:{agent.name}",
                 config=self.config,
                 # A delegated specialist runs inside the parent task's
@@ -1996,6 +2142,7 @@ class AgentTurnRunner:
                 model=agent.model,
             )
             generation_started_at = time.monotonic()
+            first_token_at: float | None = None
             await emit_timing_event(
                 stream_callback,
                 "generation",
@@ -2008,26 +2155,25 @@ class AgentTurnRunner:
 
             image_cost_reservation = None
             image_attempt_state: dict[str, bool] = {}
+            streamed_chat_text = False
             async def send_chat_request(outbound_kwargs: dict[str, Any]) -> Any:
-                nonlocal image_cost_reservation
+                if self.provider_label == "openrouter":
+                    outbound_kwargs = dict(outbound_kwargs)
+                    outbound_kwargs["extra_body"] = enforce_openrouter_zero_price(outbound_kwargs.get("extra_body"), self.config, outbound_kwargs.get("model"))
+                nonlocal image_cost_reservation, streamed_chat_text, visible_chat_text
                 from .generation_budget import record_bounded_model_request
                 record_bounded_model_request(outbound_kwargs)
                 run_budget = get_agent_run_budget(self, config=self.config)
-                if run_budget is not None and not run_budget.begin_provider_request():
-                    failure = run_budget.failure
-                    if failure is not None:
-                        raise AgentRunBudgetStop(failure)
+                await _begin_provider_request_without_blocking_loop(run_budget, outbound_kwargs)
                 from .image_budget import current_image_cost_limit, current_image_price, quote_image_cost_micros
 
                 image_limit = current_image_cost_limit()
                 if image_limit is not None:
                     if run_budget is not None:
                         image_attempt_state['begun'] = True
-                    from ..services.free_team_service import (
-                        ComplimentaryImageCostExceeded, request_budget_estimate,
-                    )
+                    from .openai_admission import image_cost_exceeded, request_budget_estimate
                     if run_budget is None or image_limit <= 0:
-                        raise ComplimentaryImageCostExceeded()
+                        raise image_cost_exceeded()
                     estimate = request_budget_estimate(outbound_kwargs)
                     quote = quote_image_cost_micros(
                         current_image_price(), input_tokens=int(estimate['input_tokens']),
@@ -2037,15 +2183,118 @@ class AgentTurnRunner:
                     reservation_key = f"image-provider:{uuid.uuid4().hex}"
                     remaining = run_budget.reserve_delegation_cost_micros(reservation_key, quote)
                     if remaining is None:
-                        raise ComplimentaryImageCostExceeded()
+                        raise image_cost_exceeded()
                     image_cost_reservation = (run_budget, reservation_key)
+                    image_attempt_state['reservation_key'] = reservation_key
                 # The sender is intentionally nested inside the gateway
                 # transaction.  It can therefore receive only the final
                 # reviewed payload and cannot accidentally send ``kwargs``
                 # captured before redaction.
                 if image_limit is not None:
                     image_attempt_state['sent'] = True
-                return await self._single_attempt_client().chat.completions.create(**outbound_kwargs)
+                from .agent_run_budget import output_usage_client
+                client = output_usage_client(self._single_attempt_client(), run_budget)
+                create_method = client.chat.completions.create
+                if stream_callback is not None and image_limit is None and callable(create_method):
+                    pending = ""
+                    first_delta = True
+
+                    async def emit_delta(text: str, *, final: bool = False) -> None:
+                        nonlocal pending, first_delta, streamed_chat_text, visible_chat_text, first_token_at
+                        pending += text
+                        retained = 0
+                        if not final:
+                            for alias in getattr(self.privacy_gateway, "_alias_to_raw", {}):
+                                for size in range(1, min(len(alias) - 1, len(pending)) + 1):
+                                    if pending.endswith(alias[:size]):
+                                        retained = max(retained, size)
+                        ready = pending[:-retained] if retained else pending
+                        if ready and first_token_at is None:
+                            first_token_at = time.monotonic()
+                        pending = pending[-retained:] if retained else ""
+                        if ready:
+                            if first_delta and visible_chat_text:
+                                await _emit(stream_callback, "stream_start", {
+                                    "status": "provider_continuation",
+                                    "message": "応答を更新しています",
+                                })
+                            first_delta = False
+                            streamed_chat_text = True
+                            visible_chat_text = True
+                            await _emit(stream_callback, "stream_token", {
+                                "content": str(self.privacy_gateway.restore_aliases(ready)),
+                            })
+
+                    # The SDK's higher-level stream() requires strict function
+                    # schemas. Raw create(stream=True) supports ordinary tools.
+                    from openai.lib.streaming.chat._completions import ChatCompletionStreamState
+
+                    stream_kwargs = {**outbound_kwargs, "stream": True,
+                                     "stream_options": {"include_usage": True}}
+                    header_timeout, _ = self._stream_deadlines()
+
+                    async def open_stream() -> Any:
+                        # Bound the wait for response headers too; the SDK
+                        # default would otherwise hang for 600 seconds.
+                        if header_timeout <= 0:
+                            return await create_method(**stream_kwargs)
+                        try:
+                            return await asyncio.wait_for(
+                                create_method(**stream_kwargs), header_timeout + 30)
+                        except (asyncio.TimeoutError, TimeoutError) as exc:
+                            raise StreamIdleTimeoutError(
+                                "provider stream timed out waiting for response headers "
+                                f"({header_timeout + 30:.0f}s)"
+                            ) from exc
+
+                    try:
+                        response_stream = await open_stream()
+                    except Exception as exc:
+                        message = str(exc).lower()
+                        if not (_bad_request_status(exc) and "stream_options" in message
+                                and any(hint in message for hint in
+                                        ("unsupported", "not supported", "unknown", "unrecognized"))):
+                            raise
+                        stream_kwargs.pop("stream_options")
+                        response_stream = await open_stream()
+                    # Some provider adapters ignore the streaming flag and
+                    # return a completed response instead of an iterator.
+                    if not hasattr(response_stream, "__aiter__"):
+                        return response_stream
+                    state = ChatCompletionStreamState()
+                    # The SDK concatenates every string field of each delta.
+                    # Providers that repeat ``role`` or a tool call's id / name
+                    # in every chunk would otherwise yield ``assistantassistant``
+                    # and an unusable tool call on the next request.
+                    stream_normalizer = ChatStreamNormalizer()
+                    wire_usage = None
+                    first_timeout, idle_timeout = self._stream_deadlines()
+                    try:
+                        async for chunk in _stream_with_deadlines(
+                                response_stream, first_timeout=first_timeout, idle_timeout=idle_timeout):
+                            if chunk.usage is not None:
+                                wire_usage = chunk.usage
+                            for choice in chunk.choices:
+                                delta = getattr(choice.delta, "content", None)
+                                if isinstance(delta, str) and delta:
+                                    await emit_delta(delta)
+                            stream_normalizer.normalize_chunk(chunk)
+                            state.handle_chunk(chunk)
+                    finally:
+                        await response_stream.close()
+                    await emit_delta("", final=True)
+                    try:
+                        completion = state.get_final_completion()
+                    except (LengthFinishReasonError, ContentFilterFinishReasonError):
+                        # The SDK parser treats terminal truncation as an exception;
+                        # our terminal normalizer needs the accumulated response.
+                        completion = state.current_completion_snapshot
+                    # SDK parsing recreates usage and drops request-local proof
+                    # attributes. Preserve the verified wire receipt itself.
+                    if wire_usage is not None:
+                        completion.usage = wire_usage
+                    return completion
+                return await client.chat.completions.create(**outbound_kwargs)
 
             async def record_transport_failure(details: dict[str, Any]) -> None:
                 await emit_timing_event(
@@ -2096,9 +2345,17 @@ class AgentTurnRunner:
                 )
                 if not tool_records and not usage_records:
                     raise
+                classified = classify_generation_error(
+                    error, provider=self.provider_label
+                )
+                user_message = (
+                    classified.user_message
+                    if classified.kind != GenerationErrorKind.UNKNOWN
+                    else "モデルの応答が正常に完了しなかったため、自動処理を停止しました。途中の結果と保存状態を確認してください。"
+                )
                 failure = replace(
-                    classify_generation_error(error),
-                    user_message="モデルの応答が正常に完了しなかったため、自動処理を停止しました。途中の結果と保存状態を確認してください。",
+                    classified,
+                    user_message=user_message,
                     interruption_reason=_bounded_interruption_reason(error),
                 )
                 provider_terminal = interrupted_terminal("chat.completions")
@@ -2116,10 +2373,12 @@ class AgentTurnRunner:
                     provider_terminal=provider_terminal,
                     provider_failure=extract_provider_failure(error),
                 )
+            run_budget = get_agent_run_budget(self, config=self.config)
             usage = _normalized_usage(
                 getattr(response, "usage", None),
                 provider=self.provider_label,
                 resolved_model=getattr(response, "model", None),
+                require_wire_proof=run_budget is not None and run_budget.output_token_limit is not None,
             )
             from .image_budget import current_image_price, normalize_openai_image_response
 
@@ -2140,6 +2399,11 @@ class AgentTurnRunner:
                 else None
             )
             if usage:
+                usage["duration_ms"] = max(
+                    0, int((time.monotonic() - generation_started_at) * 1000))
+                if first_token_at is not None:
+                    usage["ttft_ms"] = max(
+                        0, int((first_token_at - generation_started_at) * 1000))
                 usage_records.append(usage)
                 if request_snapshot is not None:
                     context_snapshots[-1] = reconcile_snapshot(
@@ -2180,6 +2444,11 @@ class AgentTurnRunner:
                 **_timing_request_stats(kwargs.get("messages")),
             )
             provider_terminal = normalize_chat_terminal(response)
+            observe_terminal(
+                finish_reason=provider_terminal.get("finish_reason"),
+                usage=usage,
+                model=getattr(response, "model", None),
+            )
             choice = response.choices[0]
             message = choice.message
             if provider_terminal["state"] == "continuation" and not getattr(message, "tool_calls", None):
@@ -2319,7 +2588,13 @@ class AgentTurnRunner:
                     return partial_result
                 if content:
                     content = str(self.privacy_gateway.restore_aliases(content))
-                    await _emit(stream_callback, "stream_token", {"content": content})
+                    if not streamed_chat_text:
+                        if visible_chat_text:
+                            await _emit(stream_callback, "stream_start", {
+                                "status": "provider_continuation", "message": "応答を更新しています",
+                            })
+                        await _emit(stream_callback, "stream_token", {"content": content})
+                        visible_chat_text = True
                 await _emit(
                     stream_callback, "stream_end",
                     {"content": content, "provider_terminal": provider_terminal},
@@ -2483,8 +2758,13 @@ class AgentTurnRunner:
                 tool_executed = False
                 tool_synthetic = False
                 tool_argument_rejection: dict[str, str] = {}
+                tool_authority_denial: dict[str, Any] = {}
+                tool_error_code = ""
+                tool_outcome = ""
+                tool_system_failure: bool | None = None
                 if parse_error:
                     result_text = f"Error: invalid JSON arguments: {parse_error}"
+                    tool_error_code = "invalid_json"
                     if no_progress_guard is not None:
                         tool_generation_failure = no_progress_guard.observe_failure(
                             tool_name=observable_name,
@@ -2509,43 +2789,20 @@ class AgentTurnRunner:
                         ensure_ascii=False,
                     )
                     execution_error = "unexpected_task_mutation"
-                elif (
-                    tool_name == "create_task"
-                    and not _simple_task_create_execution_allowed(
-                        plain_user_input,
-                        tool_records,
-                    )
-                ):
-                    hard_stop = True
-                    result_text = json.dumps(
-                        {
-                            "success": False,
-                            "error_code": "duplicate_search_required",
-                            "error": (
-                                "create_task requires a successful, unambiguous "
-                                "empty search_task_candidates result first"
-                            ),
-                        },
-                        ensure_ascii=False,
-                    )
-                    execution_error = "duplicate_search_required"
+                    tool_error_code = "unexpected_task_mutation"
                 else:
                     if approved_directive is None:
                         args = self.privacy_gateway.restore_tool_arguments(
                             args,
                             tool_name=tool_name,
                         )
-                    try:
-                        tool_result = await tool_router.execute_async(
-                            UnifiedToolCall(
-                                tool=tool_name,
-                                arguments=args,
-                                call_id=call_id,
-                            )
+                    tool_result = await tool_router.execute_async(
+                        UnifiedToolCall(
+                            tool=tool_name,
+                            arguments=args,
+                            call_id=call_id,
                         )
-                    except AgentDialogueInputPending as exc:
-                        _attach_dialogue_pending_usage(exc, usage_records, tool_records)
-                        raise
+                    )
                     result_text = tool_result.model_output
                     execution_success = tool_result.success
                     execution_error = tool_result.error or ""
@@ -2554,9 +2811,16 @@ class AgentTurnRunner:
                     tool_turn_terminal = tool_result.turn_terminal
                     tool_executed = tool_result.executed
                     tool_synthetic = tool_result.synthetic
+                    tool_error_code = str(getattr(tool_result, "error_code", "") or "")
+                    if not execution_success and tool_error_code == "unexpected_tool_error":
+                        tool_error_code = "tool_execution_failed"
+                    tool_outcome = str(getattr(tool_result, "outcome", "") or "")
+                    raw_sf = getattr(tool_result, "system_failure", None)
+                    tool_system_failure = raw_sf if isinstance(raw_sf, bool) else None
                     tool_argument_rejection = safe_argument_rejection(
                         getattr(tool_result, "tool_end_argument_rejection", None)
                     )
+                    tool_authority_denial = tool_result.tool_end_authority_denial
                     if tool_turn_terminal:
                         terminal_reason = tool_result.terminal_reason
                         terminal_status_message = tool_result.status_message
@@ -2564,6 +2828,7 @@ class AgentTurnRunner:
                         run_budget.record_tool_outcome(
                             observable_name,
                             bool(execution_success),
+                            result=tool_result,
                         )
                         circuit_failure = run_budget.failure
                         if (
@@ -2619,6 +2884,9 @@ class AgentTurnRunner:
                         executed=tool_executed,
                         synthetic=tool_synthetic,
                         argument_rejection=tool_argument_rejection or None,
+                        error_code=tool_error_code,
+                        outcome=tool_outcome,
+                        system_failure=tool_system_failure,
                     )
                 )
                 if tool_name == "create_task" and _simple_task_request_is_explicit(
@@ -2667,8 +2935,29 @@ class AgentTurnRunner:
                             ),
                             "tool_call_id": call_id,
                             **(
+                                {"authority_denial": tool_authority_denial}
+                                if tool_authority_denial
+                                else {}
+                            ),
+                            **(
                                 {"argument_rejection": tool_argument_rejection}
                                 if tool_argument_rejection
+                                else {}
+                            ),
+                            **(
+                                {"error_code": tool_error_code}
+                                if tool_error_code
+                                else {}
+                            ),
+                            **(
+                                {"outcome": tool_outcome}
+                                if tool_outcome
+                                else {}
+                            ),
+                            **(
+                                {"system_failure": False}
+                                if tool_system_failure is False
+                                and (not execution_success or tool_outcome)
                                 else {}
                             ),
                         },
@@ -2691,7 +2980,7 @@ class AgentTurnRunner:
                     tool_call_id=call_id,
                     round=round_index,
                     success=execution_success,
-                    error_code=execution_error or None,
+                    error_code=tool_error_code or execution_error or None,
                 )
                 if tool_generation_failure is not None or tool_turn_terminal:
                     # The breaker owns this terminal decision. Preserve every
@@ -2968,6 +3257,13 @@ class AgentTurnRunner:
             tool_result_completion_check=tool_result_completion_check,
         )
 
+    def _turn_tool_rounds(self, tool_free: bool) -> int:
+        if tool_free:
+            return 0
+        if self._default_tool_rounds and self.max_tool_rounds == DEFAULT_MAX_TOOL_ROUNDS:
+            return local_work_rounds(self, self.max_tool_rounds)
+        return self.max_tool_rounds
+
     async def _run_core_responses(
         self,
         agent: AgentDefinition,
@@ -3205,8 +3501,13 @@ class AgentTurnRunner:
                 )
                 return None
 
+        streamed_text = False
+        visible_streamed_text = False
+
         async def create_response(request_kwargs: dict[str, Any]) -> Any:
             """Responses API を呼ぶ。summary 非対応モデルだけ 1 回だけ外して再試行する。"""
+            nonlocal streamed_text
+            streamed_text = False
             base_url = str(getattr(self.client, "base_url", "") or "")
             descriptor = self._model_egress_descriptor(
                 transport="openai.responses",
@@ -3217,27 +3518,58 @@ class AgentTurnRunner:
                 from .generation_budget import record_bounded_model_request
                 record_bounded_model_request(outbound_kwargs)
                 run_budget = get_agent_run_budget(self, config=self.config)
-                if run_budget is not None and not run_budget.begin_provider_request():
-                    failure = run_budget.failure
-                    if failure is not None:
-                        raise AgentRunBudgetStop(failure)
+                await _begin_provider_request_without_blocking_loop(run_budget, outbound_kwargs)
                 # Keep the provider sender inside the privacy transaction so
                 # approval/redaction is applied to the exact request sent.
-                if tool_records and self._should_stream_responses_tool_followup(
+                if (tool_records or stream_callback is not None) and self._should_stream_responses_tool_followup(
                     base_url
                 ):
-                    return await self._stream_responses_tool_followup(
+                    first_delta = True
+
+                    async def forward_stream(kind: str, payload: dict[str, Any]) -> None:
+                        nonlocal streamed_text, visible_streamed_text, first_delta, first_token_at
+                        if kind == "stream_token":
+                            if first_token_at is None:
+                                first_token_at = time.monotonic()
+                            if first_delta and visible_streamed_text:
+                                await _emit(stream_callback, "stream_start", {
+                                    "status": "provider_continuation",
+                                    "message": "応答を更新しています",
+                                })
+                            first_delta = False
+                            streamed_text = True
+                            visible_streamed_text = True
+                        await _emit(stream_callback, kind, payload)
+
+                    response = await self._stream_responses_tool_followup(
                         outbound_kwargs,
-                        stream_callback=stream_callback,
+                        stream_callback=forward_stream,
                         model=agent.model,
                         round_index=round_index,
                     )
-                return await self._single_attempt_client().responses.create(**outbound_kwargs)
+                else:
+                    from .agent_run_budget import output_usage_client
+                    client = output_usage_client(self._single_attempt_client(), run_budget)
+                    response = await client.responses.create(**outbound_kwargs)
+                if _responses_item_get(response, "status") == "failed":
+                    from .frozen_candidate_transport import ResponseFailureError, quota_failure_code
+                    error = ResponseFailureError(_responses_item_get(response, "error"))
+                    quota_code = quota_failure_code(error)
+                    if quota_code:
+                        from .frozen_candidate_transport import current_frozen_transport
+                        attempt = current_frozen_transport()
+                        if str(self.provider_label or "").casefold() == "openai":
+                            from ..services.openai_provider_circuit import trip_openai_provider_circuit
+                            trip_openai_provider_circuit(self.config, {"http_status": 200, "code": quota_code})
+                        if attempt is not None and attempt.chat and not visible_streamed_text and not tool_records:
+                            raise error
+                return response
 
             try:
                 return await self._execute_model_request(
                     request_kwargs,
                     allow_connection_retry=not bool(tool_records),
+                    response_replay_safe=lambda: not visible_streamed_text and not tool_records,
                     provider=self.provider_label,
                     descriptor=descriptor,
                     sender=send_response_request,
@@ -3262,6 +3594,7 @@ class AgentTurnRunner:
                 return await self._execute_model_request(
                     retry_kwargs,
                     allow_connection_retry=not bool(tool_records),
+                    response_replay_safe=lambda: not visible_streamed_text and not tool_records,
                     provider=self.provider_label,
                     descriptor=descriptor,
                     sender=send_response_request,
@@ -3270,7 +3603,7 @@ class AgentTurnRunner:
                     model=agent.model,
                 )
 
-        max_tool_rounds = 0 if tool_free else self.max_tool_rounds
+        max_tool_rounds = self._turn_tool_rounds(tool_free)
         for round_index in range(max_tool_rounds + 1):
             # See the chat-completions path above.  Keep the provider payload
             # and execution registry in lockstep with the session's current
@@ -3391,11 +3724,16 @@ class AgentTurnRunner:
                 active_tools = approved_tools
                 tools_payload = _responses_tool_specs(active_tools)
                 current_tool_choice = "required"
+            if round_index == 0:
+                validate_final = getattr(tools_provider, "_validate_final_tools", None)
+                if callable(validate_final):
+                    validate_final(active_tools)
             tool_registry = ToolRegistry()
             for tool in active_tools:
                 tool_registry.register(tool)
             tool_router = RegistryToolRouter(
                 tool_registry,
+                run_budget=get_agent_run_budget(self, config=self.config),
                 log_prefix=f"NativeAgentTurnRunner:{agent.name}",
                 config=self.config,
                 user_input=plain_user_input,
@@ -3432,6 +3770,13 @@ class AgentTurnRunner:
             if self.prompt_cache_retention:
                 kwargs["prompt_cache_retention"] = self.prompt_cache_retention
 
+            from ..aoidots.cache_policy import apply_responses_cache_policy
+
+            apply_responses_cache_policy(
+                kwargs, provider=self.provider_label,
+                base_url=str(getattr(self.client, "base_url", "") or ""),
+            )
+
             previous_response_id = self.provider_state.previous_response_id
             if (
                 self.conversation_state_mode == "provider-managed"
@@ -3455,6 +3800,7 @@ class AgentTurnRunner:
             if request_snapshot is not None:
                 context_snapshots.append(request_snapshot)
             generation_started_at = time.monotonic()
+            first_token_at: float | None = None
             await emit_timing_event(
                 stream_callback,
                 "generation",
@@ -3495,9 +3841,17 @@ class AgentTurnRunner:
                     )
                 if not tool_records and not usage_records:
                     raise error
+                classified = classify_generation_error(
+                    error, provider=self.provider_label
+                )
+                user_message = (
+                    classified.user_message
+                    if classified.kind != GenerationErrorKind.UNKNOWN
+                    else "モデルの応答が正常に完了しなかったため、自動処理を停止しました。途中の結果と保存状態を確認してください。"
+                )
                 failure = replace(
-                    classify_generation_error(error),
-                    user_message="モデルの応答が正常に完了しなかったため、自動処理を停止しました。途中の結果と保存状態を確認してください。",
+                    classified,
+                    user_message=user_message,
                     interruption_reason=_bounded_interruption_reason(error),
                 )
                 provider_terminal = interrupted_terminal("responses")
@@ -3567,18 +3921,32 @@ class AgentTurnRunner:
                     response = await create_response(retry_kwargs)
                 except Exception as retry_error:
                     return await _partial_result_after_provider_failure(retry_error)
+            run_budget = get_agent_run_budget(self, config=self.config)
             usage = _normalized_usage(
                 getattr(response, "usage", None),
                 provider=self.provider_label,
                 resolved_model=getattr(response, "model", None),
+                require_wire_proof=run_budget is not None and run_budget.output_token_limit is not None,
             )
             run_budget = get_agent_run_budget(self, config=self.config)
+            from .frozen_candidate_transport import ResponseFailureError, quota_failure_code
+            rejected_quota = (
+                _responses_item_get(response, "status") == "failed"
+                and quota_failure_code(ResponseFailureError(_responses_item_get(response, "error")))
+            )
+            budget_usage = ({"input_tokens": 0, "output_tokens": 0, "total_tokens": 0, "cost_micros": 0}
+                            if rejected_quota else usage)
             budget_failure = (
-                run_budget.record_provider_response(usage)
+                run_budget.record_provider_response(budget_usage)
                 if run_budget is not None
                 else None
             )
             if usage:
+                usage["duration_ms"] = max(
+                    0, int((time.monotonic() - generation_started_at) * 1000))
+                if first_token_at is not None:
+                    usage["ttft_ms"] = max(
+                        0, int((first_token_at - generation_started_at) * 1000))
                 usage_records.append(usage)
                 if request_snapshot is not None:
                     context_snapshots[-1] = reconcile_snapshot(
@@ -3758,7 +4126,13 @@ class AgentTurnRunner:
                     return partial_result
                 if content:
                     content = str(self.privacy_gateway.restore_aliases(content))
-                    await _emit(stream_callback, "stream_token", {"content": content})
+                    if not streamed_text:
+                        if visible_streamed_text:
+                            await _emit(stream_callback, "stream_start", {
+                                "status": "provider_continuation", "message": "応答を更新しています",
+                            })
+                        await _emit(stream_callback, "stream_token", {"content": content})
+                        visible_streamed_text = True
                 await _emit(
                     stream_callback, "stream_end",
                     {"content": content, "provider_terminal": provider_terminal},
@@ -3947,8 +4321,13 @@ class AgentTurnRunner:
                 tool_executed = False
                 tool_synthetic = False
                 tool_argument_rejection: dict[str, str] = {}
+                tool_authority_denial: dict[str, Any] = {}
+                tool_error_code = ""
+                tool_outcome = ""
+                tool_system_failure: bool | None = None
                 if parse_error:
                     result_text = f"Error: invalid JSON arguments: {parse_error}"
+                    tool_error_code = "invalid_json"
                     if no_progress_guard is not None:
                         tool_generation_failure = no_progress_guard.observe_failure(
                             tool_name=observable_name,
@@ -3973,43 +4352,20 @@ class AgentTurnRunner:
                         ensure_ascii=False,
                     )
                     execution_error = "unexpected_task_mutation"
-                elif (
-                    tool_name == "create_task"
-                    and not _simple_task_create_execution_allowed(
-                        plain_user_input,
-                        tool_records,
-                    )
-                ):
-                    hard_stop = True
-                    result_text = json.dumps(
-                        {
-                            "success": False,
-                            "error_code": "duplicate_search_required",
-                            "error": (
-                                "create_task requires a successful, unambiguous "
-                                "empty search_task_candidates result first"
-                            ),
-                        },
-                        ensure_ascii=False,
-                    )
-                    execution_error = "duplicate_search_required"
+                    tool_error_code = "unexpected_task_mutation"
                 else:
                     if approved_directive is None:
                         args = self.privacy_gateway.restore_tool_arguments(
                             args,
                             tool_name=tool_name,
                         )
-                    try:
-                        tool_result = await tool_router.execute_async(
-                            UnifiedToolCall(
-                                tool=tool_name,
-                                arguments=args,
-                                call_id=call_id,
-                            )
+                    tool_result = await tool_router.execute_async(
+                        UnifiedToolCall(
+                            tool=tool_name,
+                            arguments=args,
+                            call_id=call_id,
                         )
-                    except AgentDialogueInputPending as exc:
-                        _attach_dialogue_pending_usage(exc, usage_records, tool_records)
-                        raise
+                    )
                     result_text = tool_result.model_output
                     execution_success = tool_result.success
                     execution_error = tool_result.error or ""
@@ -4018,9 +4374,16 @@ class AgentTurnRunner:
                     tool_turn_terminal = tool_result.turn_terminal
                     tool_executed = tool_result.executed
                     tool_synthetic = tool_result.synthetic
+                    tool_error_code = str(getattr(tool_result, "error_code", "") or "")
+                    if not execution_success and tool_error_code == "unexpected_tool_error":
+                        tool_error_code = "tool_execution_failed"
+                    tool_outcome = str(getattr(tool_result, "outcome", "") or "")
+                    raw_sf = getattr(tool_result, "system_failure", None)
+                    tool_system_failure = raw_sf if isinstance(raw_sf, bool) else None
                     tool_argument_rejection = safe_argument_rejection(
                         getattr(tool_result, "tool_end_argument_rejection", None)
                     )
+                    tool_authority_denial = tool_result.tool_end_authority_denial
                     if tool_turn_terminal:
                         terminal_reason = tool_result.terminal_reason
                         terminal_status_message = tool_result.status_message
@@ -4028,6 +4391,7 @@ class AgentTurnRunner:
                         run_budget.record_tool_outcome(
                             observable_name,
                             bool(execution_success),
+                            result=tool_result,
                         )
                         circuit_failure = run_budget.failure
                         if (
@@ -4083,6 +4447,9 @@ class AgentTurnRunner:
                         executed=tool_executed,
                         synthetic=tool_synthetic,
                         argument_rejection=tool_argument_rejection or None,
+                        error_code=tool_error_code,
+                        outcome=tool_outcome,
+                        system_failure=tool_system_failure,
                     )
                 )
                 if tool_name == "create_task" and _simple_task_request_is_explicit(
@@ -4142,8 +4509,29 @@ class AgentTurnRunner:
                             ),
                             "tool_call_id": call_id,
                             **(
+                                {"authority_denial": tool_authority_denial}
+                                if tool_authority_denial
+                                else {}
+                            ),
+                            **(
                                 {"argument_rejection": tool_argument_rejection}
                                 if tool_argument_rejection
+                                else {}
+                            ),
+                            **(
+                                {"error_code": tool_error_code}
+                                if tool_error_code
+                                else {}
+                            ),
+                            **(
+                                {"outcome": tool_outcome}
+                                if tool_outcome
+                                else {}
+                            ),
+                            **(
+                                {"system_failure": False}
+                                if tool_system_failure is False
+                                and (not execution_success or tool_outcome)
                                 else {}
                             ),
                         },
@@ -4166,7 +4554,7 @@ class AgentTurnRunner:
                     tool_call_id=call_id,
                     round=round_index,
                     success=execution_success,
-                    error_code=execution_error or None,
+                    error_code=tool_error_code or execution_error or None,
                 )
 
                 if tool_generation_failure is not None or tool_turn_terminal:
@@ -4389,7 +4777,9 @@ class AgentTurnRunner:
             # The loop appends the final assistant item after the transport
             # call.  Copy the outer list so fake/real SDK request payloads are
             # not mutated after submission.
-            "messages": [dict(message) for message in messages],
+            "messages": normalize_outbound_message_roles(
+                [dict(message) for message in messages]
+            ),
         }
         if tools_payload:
             kwargs["tools"] = tools_payload
@@ -4397,16 +4787,20 @@ class AgentTurnRunner:
             kwargs["tool_choice"] = tool_choice
         max_output_tokens = self._configured_max_output_tokens()
         if max_output_tokens:
+            openai_completion_limit = True
+            # edition:personal begin free-team
             from ..services.free_team_service import complimentary_model_group
+            openai_completion_limit = complimentary_model_group(agent.model) is not None
+            # edition:personal end free-team
             token_key = (
                 "max_completion_tokens"
                 if (self.provider_label == "kimi" and agent.model == "kimi-k3") or (
-                    self.provider_label == "openai" and complimentary_model_group(agent.model) is not None
+                    self.provider_label == "openai" and openai_completion_limit
                 ) else "max_tokens"
             )
             kwargs[token_key] = max_output_tokens
         if self.config and hasattr(self.config, "get"):
-            extra_body = self.config.get("free_team.request_extra_body", None)
+            extra_body = self.config.get("openrouter.request_extra_body", None)
             if isinstance(extra_body, dict) and extra_body:
                 kwargs["extra_body"] = dict(extra_body)
         if self.provider_label == "openrouter":
@@ -4417,57 +4811,24 @@ class AgentTurnRunner:
             usage_option = dict(usage_option) if isinstance(usage_option, dict) else {}
             usage_option.setdefault("include", True)
             merged_extra_body["usage"] = usage_option
-            kwargs["extra_body"] = merge_provider_options_into_extra_body(
+            kwargs["extra_body"] = enforce_openrouter_zero_price(merge_provider_options_into_extra_body(
                 merged_extra_body,
                 self.config,
                 agent.model,
-            )
+            ), self.config, agent.model)
         if self.provider_label == "deepseek":
             reasoning = getattr(getattr(agent, "model_settings", None), "reasoning", None)
             effort = str(getattr(reasoning, "effort", "") or "").strip().lower()
-            agent_team_effort = str(
-                self.config.get("runtime.agent_team_effective_effort", "")
-                if self.config and hasattr(self.config, "get")
-                else ""
-            ).strip().lower()
-            agent_team_route = bool(
-                self.config
-                and hasattr(self.config, "get")
-                and str(self.config.get("runtime.agent_team_effort_policy", "") or "").strip()
-            )
-            if agent_team_route:
-                # The route resolver has already checked this value against
-                # the actual session Main model.  Empty means an unsupported
-                # explicit request was intentionally dropped; do not fall
-                # back to DeepSeek's global default.
-                effort = agent_team_effort
-            elif not effort and self.config and hasattr(self.config, "get"):
+            if not effort and self.config and hasattr(self.config, "get"):
                 effort = str(
                     self.config.get("deepseek.reasoning_effort", "high") or "high"
                 ).strip().lower()
             if effort and effort not in {"none", "high", "max"}:
-                effort = "" if agent_team_route else "high"
+                effort = "high"
             if "max_tokens" not in kwargs and "max_completion_tokens" not in kwargs:
-                configured_max = (
-                    self.config.get("runtime.target_max_output_tokens", 2048)
-                    if self.config and hasattr(self.config, "get")
-                    else 2048
-                )
-                kwargs["max_tokens"] = max(1, int(configured_max or 2048))
-            if agent_team_route and not effort:
-                # A caller/model preset may already have placed a provider
-                # effort in the request body.  An unsupported explicit Team
-                # value is fail-closed, so remove that stale value rather
-                # than allowing it to reach DeepSeek or resurrecting a mode
-                # from ``free_team.request_extra_body``.
-                kwargs.pop("reasoning_effort", None)
-                stale_extra_body = dict(kwargs.get("extra_body") or {})
-                stale_extra_body.pop("reasoning_effort", None)
-                stale_extra_body.pop("thinking", None)
-                if stale_extra_body:
-                    kwargs["extra_body"] = stale_extra_body
-                else:
-                    kwargs.pop("extra_body", None)
+                configured_max = self._configured_max_output_tokens()
+                if configured_max is not None:
+                    kwargs["max_tokens"] = configured_max
             if effort:
                 merged_extra_body = dict(kwargs.get("extra_body") or {})
                 merged_extra_body["thinking"] = {
@@ -4494,19 +4855,7 @@ class AgentTurnRunner:
             requested_effort = str(
                 getattr(reasoning, "effort", "") or ""
             ).strip().lower()
-            agent_team_effort = str(
-                self.config.get("runtime.agent_team_effective_effort", "")
-                if self.config and hasattr(self.config, "get")
-                else ""
-            ).strip().lower()
-            agent_team_route = bool(
-                self.config
-                and hasattr(self.config, "get")
-                and str(self.config.get("runtime.agent_team_effort_policy", "") or "").strip()
-            )
-            if agent_team_route:
-                requested_effort = agent_team_effort
-            elif not requested_effort and self.config and hasattr(self.config, "get"):
+            if not requested_effort and self.config and hasattr(self.config, "get"):
                 requested_effort = str(
                     self.config.get("deepinfra.reasoning_effort", "") or ""
                 ).strip().lower()
@@ -4516,29 +4865,17 @@ class AgentTurnRunner:
                 self.config,
                 agent.model,
                 requested_effort,
-                agent_team_route=agent_team_route,
             )
             if "max_tokens" not in kwargs and "max_completion_tokens" not in kwargs:
-                configured_max = (
-                    self.config.get("runtime.target_max_output_tokens", 2048)
-                    if self.config and hasattr(self.config, "get")
-                    else 2048
-                )
-                kwargs["max_tokens"] = max(1, int(configured_max or 2048))
-            if agent_team_route and not effort:
-                # Drop only the provider-specific effort key; unrelated
-                # request extras (for example prompt-cache metadata) remain
-                # intact for a valid API request.
-                stale_extra_body = dict(kwargs.get("extra_body") or {})
-                stale_extra_body.pop("reasoning_effort", None)
-                if stale_extra_body:
-                    kwargs["extra_body"] = stale_extra_body
-                else:
-                    kwargs.pop("extra_body", None)
+                configured_max = self._configured_max_output_tokens()
+                if configured_max is not None:
+                    kwargs["max_tokens"] = configured_max
             if effort:
                 merged_extra_body = dict(kwargs.get("extra_body") or {})
                 merged_extra_body["reasoning_effort"] = effort
-                if self.prompt_cache_key:
+                from ..aoidots.cache_policy import current_cache_scope
+                cache_scope = current_cache_scope()
+                if self.prompt_cache_key and cache_scope is None:
                     merged_extra_body["prompt_cache_key"] = self.prompt_cache_key
                 kwargs["extra_body"] = merged_extra_body
                 for key in (
@@ -4550,26 +4887,7 @@ class AgentTurnRunner:
                 ):
                     kwargs.pop(key, None)
         if self.provider_label == "kimi" and agent.model == "kimi-k3":
-            kimi_effort = "max"
-            team_effort_policy = str(
-                self.config.get("runtime.agent_team_effort_policy", "")
-                if self.config and hasattr(self.config, "get")
-                else ""
-            ).strip().lower()
-            if team_effort_policy in {"same", "lower", "explicit", "default"}:
-                requested = str(
-                    self.config.get("runtime.agent_team_effective_effort", "")
-                    if self.config and hasattr(self.config, "get")
-                    else ""
-                ).strip()
-                from ..services.llm_model_catalog import reasoning_effort_options_for_model
-
-                options = reasoning_effort_options_for_model("kimi", agent.model)
-                kimi_effort = requested if requested in options else ""
-            if kimi_effort:
-                kwargs["reasoning_effort"] = kimi_effort
-            else:
-                kwargs.pop("reasoning_effort", None)
+            kwargs["reasoning_effort"] = "max"
             kwargs.pop("extra_body", None)
             for key in (
                 "temperature",
@@ -4580,6 +4898,12 @@ class AgentTurnRunner:
                 "thinking",
             ):
                 kwargs.pop(key, None)
+        # edition:personal begin free-team
+        if self.provider_label == "hiapi":
+            from .hiapi_thinking import apply_hiapi_thinking
+
+            kwargs = apply_hiapi_thinking(kwargs, self.config, has_tools=bool(tools_payload))
+        # edition:personal end free-team
         if self.provider_label == "deepinfra":
             from .deepinfra import sanitize_chat_payload
 
@@ -4746,10 +5070,17 @@ def create_async_openai_client(
     default_headers: Optional[dict[str, str]] = None,
     http_client: Any | None = None,
     provider_key_attribution_enabled: bool = False,
+    reuse_connections: bool = True,
 ) -> AsyncOpenAI:
     # The privacy gateway owns retry/review semantics for every model
     # request.  Disable the SDK's implicit retries so a reviewed payload is
     # never replayed behind the gateway's back.
+    #
+    # ``reuse_connections=False`` keeps no idle connection after a response.
+    # A client driven through the synchronous ``chat()`` / ``stream_chat()``
+    # facade runs every call on its own short-lived event loop; a pooled
+    # connection created on a finished loop can never be driven again, so the
+    # next call's request body write stalls until the SDK timeout (10 minutes).
     owns_http_client = http_client is None
     if owns_http_client:
         # Use the SDK-supported client class so its timeout and redirect
@@ -4757,7 +5088,9 @@ def create_async_openai_client(
         http_client = DefaultAsyncHttpxClient(
             limits=httpx.Limits(
                 max_connections=OPENAI_MAX_CONNECTIONS,
-                max_keepalive_connections=OPENAI_MAX_KEEPALIVE_CONNECTIONS,
+                max_keepalive_connections=(
+                    OPENAI_MAX_KEEPALIVE_CONNECTIONS if reuse_connections else 0
+                ),
                 keepalive_expiry=OPENAI_KEEPALIVE_EXPIRY_SECONDS,
             )
         )
@@ -4829,12 +5162,19 @@ async def run_native_agent_once(
     cloud_advisor_origin: Any | None = None,
     cloud_advisor_assessment: Any | None = None,
 ) -> NativeRunResult:
+    transport_options = {}
+    # edition:personal begin free-team
+    if provider_label == "openrouter":
+        from .openrouter_budget import async_client
+        transport_options["http_client"] = async_client(config, agent.model, api_key)
+    # edition:personal end free-team
     runner = AgentTurnRunner(
         client=create_async_openai_client(
             api_key=api_key,
             base_url=base_url,
             default_headers=default_headers,
             provider_key_attribution_enabled=provider_label == "openai",
+            **transport_options,
         ),
         provider_label=provider_label,
         config=config,
@@ -4853,13 +5193,33 @@ async def run_native_agent_once(
     return await runner.run(agent, prompt, **run_kwargs)
 
 
+def native_tool_description(tool: ToolDefinition) -> str:
+    """Return the description sent with a native function schema."""
+    if tool.name != "web_search":
+        return tool.description
+    return (
+        f"{tool.description}\n"
+        "Prefer primary sources. Cite only URLs returned by tools with retrieved titles, "
+        "excerpts or page text that support the claim. A search hit does not mean the page was visited. "
+        "For current or today's facts, verify the exact subject, value and observation time "
+        "in the source. Distinguish observation time from retrieval or publication dates "
+        "and intraday quotes from closing prices. Background-only or empty results do not "
+        "verify current facts. If needed, refine the search or read the source with available "
+        "tools. Answer the question directly with the latest verified value, its timestamp "
+        "and sources. If evidence is incomplete, say what you could verify and what is missing. "
+        "If retrying a question yields no new evidence or the search engine is unavailable, "
+        "stop retrying that question. Explain the limit and report what you found. "
+        "Continue other investigations as needed."
+    )
+
+
 def _tool_specs(tools: Iterable[ToolDefinition]) -> list[dict[str, Any]]:
     return [
         {
             "type": "function",
             "function": {
                 "name": tool.name,
-                "description": tool.description,
+                "description": native_tool_description(tool),
                 "parameters": tool.to_json_schema(),
             },
         }
@@ -4917,6 +5277,8 @@ def _resolve_runtime_tools(
             )
             definitions = [ensure_tool_definition(tool) for tool in candidates]
             return [tool for tool in definitions if tool.name in allowed]
+    except PlanningInteractionTerminated:
+        raise
     except Exception:
         # A suppressed controller scope must not fall through to its static
         # tool list if the explicit bounded resolver is unavailable.
@@ -4930,6 +5292,8 @@ def _resolve_runtime_tools(
         return list(agent.tools)
     try:
         return [ensure_tool_definition(tool) for tool in tools_provider(agent)]
+    except PlanningInteractionTerminated:
+        raise
     except Exception:  # noqa: BLE001
         logger.warning("dynamic native tool resolution failed; using static tools", exc_info=True)
         return list(agent.tools)
@@ -4945,7 +5309,7 @@ def _responses_tool_specs(tools: Iterable[ToolDefinition]) -> list[dict[str, Any
         {
             "type": "function",
             "name": tool.name,
-            "description": tool.description,
+            "description": native_tool_description(tool),
             "parameters": tool.to_json_schema(),
             "strict": False,
         }
@@ -5324,7 +5688,9 @@ def _assistant_message_payload(
                 value = getattr(message, field_name, None)
                 if value is not None:
                     payload[field_name] = value
-    payload["role"] = str(payload.get("role") or getattr(message, "role", "assistant") or "assistant")
+    # A model response message is always the assistant's.  Never forward a
+    # provider-supplied (or stream-accumulated) role string as is.
+    payload["role"] = "assistant"
     payload["content"] = payload.get("content") or getattr(message, "content", "") or ""
     tool_calls = list(payload.get("tool_calls") or getattr(message, "tool_calls", None) or [])
     if tool_calls:

@@ -16,6 +16,7 @@ import math
 from pathlib import Path
 import pickle
 import sqlite3
+from ..utils import sqlite_connection
 import uuid
 
 import portalocker
@@ -235,7 +236,7 @@ class CandidateCheckpoint:
             pass
         if marker.is_symlink():
             raise RuntimeError("Candidate binding link refused")
-        with sqlite3.connect(marker) as db:
+        with sqlite_connection.connect(marker) as db:
             db.execute("BEGIN IMMEDIATE")
             tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             if tables and tables != {"candidate_generation"}:
@@ -696,13 +697,24 @@ class RuntimeCandidate:
     @staticmethod
     async def media_reader(session, ref):
         """Formal exclusions precede originals; authorized read failures fail coverage."""
-        from ..memory.models import (KnowledgeDocument, MeetingProcessingJob, GeneratedMedia,
-                                     GenerationOutput, MediaAssetRevision, TaskAttachment, KnowledgeAttachment)
+        from ..memory.models import (KnowledgeDocument, MeetingProcessingJob,
+                                     TaskAttachment, KnowledgeAttachment)
+        # edition:personal begin media
+        from ..memory.models import GeneratedMedia
+        # edition:personal end media
+        # edition:personal begin sns
+        from ..memory.models import GenerationOutput, MediaAssetRevision
+        # edition:personal end sns
         from ..services.storage_io import StorageError
         from ..services.clip_ingest_storage import ClipUploadError
         models_by_kind = {"task_attachment": TaskAttachment, "docs_attachment": KnowledgeAttachment,
-                          "knowledge_document": KnowledgeDocument, "meeting_audio": MeetingProcessingJob,
-                          "generated_media": GeneratedMedia, "generation_output": GenerationOutput}
+                          "knowledge_document": KnowledgeDocument, "meeting_audio": MeetingProcessingJob}
+        # edition:personal begin media
+        models_by_kind["generated_media"] = GeneratedMedia
+        # edition:personal end media
+        # edition:personal begin sns
+        models_by_kind["generation_output"] = GenerationOutput
+        # edition:personal end sns
         model = models_by_kind.get(ref.kind)
         if model is not None and await session.scalar(select(model.id).where(model.id == uuid.UUID(ref.id))) is None:
             return None, None, "canonical_source_deleted"
@@ -731,10 +743,13 @@ class RuntimeCandidate:
             status = await session.scalar(select(MeetingProcessingJob.status).where(MeetingProcessingJob.id == uuid.UUID(ref.id)))
             if status == "succeeded":
                 return None, None, "meeting_audio_discarded_after_success"
+        # edition:personal begin media
         if ref.kind == "generated_media":
             status = await session.scalar(select(GeneratedMedia.status).where(GeneratedMedia.id == uuid.UUID(ref.id)))
             if status != "succeeded":
                 return None, None, "generated_media_not_succeeded"
+        # edition:personal end media
+        # edition:personal begin sns
         if ref.kind == "generation_output":
             output = await session.scalar(select(GenerationOutput.id).where(GenerationOutput.id == uuid.UUID(ref.id)))
             if output is None:
@@ -742,6 +757,7 @@ class RuntimeCandidate:
             revision = await session.scalar(select(MediaAssetRevision.id).where(MediaAssetRevision.generation_output_id == uuid.UUID(ref.id)).limit(1))
             if revision is None:
                 return None, None, "generation_output_not_registered_as_managed_asset"
+        # edition:personal end sns
         cursor, failures = None, []
         # For chat, authorize the message independently of its attachment's
         # pathname. A namespace/path defect isn't an ACL revocation.
@@ -877,13 +893,20 @@ class RuntimeCandidate:
         return service
 
     async def media(self, session):
-        from ..memory.models import (GenerationOutput, GeneratedMedia, TaskAttachment, KnowledgeAttachment,
+        from ..memory.models import (TaskAttachment, KnowledgeAttachment,
                                      KnowledgeDocument, MeetingProcessingJob)
         service = await self._media_service()
-        specs = {"generation_output": GenerationOutput, "generated_media": GeneratedMedia,
-                 "task_attachment": TaskAttachment, "docs_attachment": KnowledgeAttachment,
+        specs = {"task_attachment": TaskAttachment, "docs_attachment": KnowledgeAttachment,
                  "knowledge_document": KnowledgeDocument, "meeting_audio": MeetingProcessingJob,
                  "chat_attachment": ConversationMessage}
+        # edition:personal begin media
+        from ..memory.models import GeneratedMedia
+        specs = {"generated_media": GeneratedMedia, **specs}
+        # edition:personal end media
+        # edition:personal begin sns
+        from ..memory.models import GenerationOutput
+        specs = {"generation_output": GenerationOutput, **specs}
+        # edition:personal end sns
         for kind, model in specs.items():
             cursor, current = None, set()
             while True:

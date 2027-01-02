@@ -243,6 +243,61 @@ describe(
       expect(new Headers(init.headers).get("idempotency-key")).toBe("youtube-channel-key");
     });
 
+    it("reads an account without a credential (200, null body) as null", async () => {
+      const fetchMock = vi.fn().mockResolvedValue(
+        new Response("null", { status: 200, headers: { "content-type": "application/json" } }),
+      );
+      vi.stubGlobal("fetch", fetchMock);
+
+      await expect(
+        mediaOperationsSetupApi.getPlatformCredential("account-id"),
+      ).resolves.toBeNull();
+      expect(fetchMock.mock.calls[0][0]).toBe(
+        "/api/python-proxy/operations/media/platform-accounts/account-id/credential",
+      );
+    });
+
+    it("returns the credential projection when one is registered", async () => {
+      const credential = { id: "credential-1", status: "verified" };
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockResolvedValue(
+          new Response(JSON.stringify(credential), { status: 200, headers: { "content-type": "application/json" } }),
+        ),
+      );
+
+      await expect(
+        mediaOperationsSetupApi.getPlatformCredential("account-id"),
+      ).resolves.toEqual(credential);
+    });
+
+    it("never turns an unreadable credential body into a confirmed absence", async () => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockResolvedValue(new Response("<html>", { status: 200, headers: { "content-type": "text/html" } })),
+      );
+
+      await expect(
+        mediaOperationsSetupApi.getPlatformCredential("account-id"),
+      ).rejects.toMatchObject({ status: 502 });
+    });
+
+    it("reports an unknown account as 404", async () => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn().mockResolvedValue(
+          new Response(JSON.stringify({ detail: "platform account not found" }), {
+            status: 404,
+            headers: { "content-type": "application/json" },
+          }),
+        ),
+      );
+
+      await expect(
+        mediaOperationsSetupApi.getPlatformCredential("account-id"),
+      ).rejects.toMatchObject({ status: 404 });
+    });
+
     it("does not retain provider error bodies or secret-looking details", async () => {
       const fetchMock = vi.fn().mockResolvedValue(
         new Response(

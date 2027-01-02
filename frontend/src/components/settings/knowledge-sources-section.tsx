@@ -4,14 +4,11 @@ import { useCallback, useRef, useState } from "react";
 import useSWR from "swr";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { Checkbox } from "@/components/ui/checkbox";
+import { SettingsDisclosure, SettingsToggleField } from "@/components/settings/settings-disclosure";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { useProject } from "@/contexts/project-context";
 import {
-  ChevronDown,
-  ChevronUp,
   ExternalLink,
   FileSearch,
   FolderPlus,
@@ -24,6 +21,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { toast } from "sonner";
+import { describeSettingsSaveError } from "@/components/settings/settings-connection";
 import { HelpPopover } from "@/components/ui/help-popover";
 
 type SourceStatus = "created" | "syncing" | "synced" | "error" | string;
@@ -80,7 +78,6 @@ const STATUS_LABELS: Record<string, { label: string; variant: "default" | "secon
 
 export function KnowledgeSourcesSection() {
   const { selectedProject, selectedProjectId } = useProject();
-  const [expanded, setExpanded] = useState(false);
   // ナレッジソース一覧と検索有効フラグ（サーバー状態）は SWR で管理。取得タイミングは
   // 従来どおり呼び出し側（展開/各操作後）で駆動するため自動 revalidation は無効化する。
   const { data: sources = [], mutate: mutateSources } = useSWR<KnowledgeSource[]>(
@@ -90,7 +87,7 @@ export function KnowledgeSourcesSection() {
         return (await pyFetch<{ sources: KnowledgeSource[] }>("/knowledge/sources"))
           .sources || [];
       } catch (error) {
-        toast.error(error instanceof Error ? error.message : "ナレッジソースを取得できませんでした");
+        toast.error("ナレッジソースを取得できませんでした");
         return [];
       }
     },
@@ -151,14 +148,15 @@ export function KnowledgeSourcesSection() {
     }
   }, [mutateSources]);
 
-  const handleExpand = useCallback(() => {
-    const next = !expanded;
-    setExpanded(next);
-    if (next) {
-      void mutateKnowledgeEnabled();
-      void fetchSources();
-    }
-  }, [expanded, mutateKnowledgeEnabled, fetchSources]);
+  const handleOpenChange = useCallback(
+    (next: boolean) => {
+      if (next) {
+        void mutateKnowledgeEnabled();
+        void fetchSources();
+      }
+    },
+    [mutateKnowledgeEnabled, fetchSources],
+  );
 
   const handleEnabledChange = useCallback(
     async (enabled: boolean) => {
@@ -175,7 +173,7 @@ export function KnowledgeSourcesSection() {
         });
         toast.success("Knowledge検索設定を保存しました");
       } catch (error) {
-        toast.error(error instanceof Error ? error.message : "設定を保存できませんでした");
+        toast.error(describeSettingsSaveError(error, "設定を保存できませんでした"));
         void mutateKnowledgeEnabled();
       } finally {
         setSavingEnabled(false);
@@ -201,7 +199,7 @@ export function KnowledgeSourcesSection() {
       await fetchSources();
       toast.success("プロジェクトWorkspaceをKnowledge Sourceに同期しました");
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "同期できませんでした");
+      toast.error(describeSettingsSaveError(error, "同期できませんでした"));
     } finally {
       setCreating(false);
     }
@@ -225,7 +223,7 @@ export function KnowledgeSourcesSection() {
         `GROWIに接続できました（ページ取得を確認: ${result.detail?.sample_count ?? 0}件）`,
       );
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "GROWIに接続できませんでした");
+      toast.error(describeSettingsSaveError(error, "GROWIに接続できませんでした"));
     } finally {
       setTestingGrowi(false);
     }
@@ -252,7 +250,7 @@ export function KnowledgeSourcesSection() {
       await fetchSources();
       toast.success("GROWIをナレッジソースに登録し、同期を開始しました");
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "GROWIを登録できませんでした");
+      toast.error(describeSettingsSaveError(error, "GROWIを登録できませんでした"));
     } finally {
       setCreatingGrowi(false);
     }
@@ -280,7 +278,7 @@ export function KnowledgeSourcesSection() {
         }
         await fetchSources();
       } catch (error) {
-        toast.error(error instanceof Error ? error.message : "処理に失敗しました");
+        toast.error(describeSettingsSaveError(error, "処理に失敗しました"));
       } finally {
         setBusySourceId(null);
       }
@@ -302,38 +300,30 @@ export function KnowledgeSourcesSection() {
       });
       setResults(data.results || []);
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "検索できませんでした");
+      toast.error("検索できませんでした。しばらくしてからもう一度お試しください");
     } finally {
       setSearching(false);
     }
   }, [query, selectedProjectId]);
 
   return (
-    <Card size="sm" className="rounded-md border-border dark:border-[#333335] bg-card dark:bg-[#1a1a1b] py-0" data-settings-surface="knowledge-sources">
-      <CardHeader className="cursor-pointer select-none border-b border-border dark:border-[#333335] px-3 py-3 transition-colors hover:bg-muted dark:bg-[#242426]" role="button" tabIndex={0} aria-expanded={expanded} data-settings-target-activation="knowledge-sources" onClick={handleExpand} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); handleExpand(); } }}>
-        <CardTitle className="flex items-center justify-between gap-3 text-sm">
-          <span className="flex min-w-0 items-center gap-2">
-            <FileSearch className="size-4" />
-            ナレッジソース
-            {sources.length > 0 && (
-              <Badge variant="secondary">{sources.length}</Badge>
-            )}
-          </span>
-          {expanded ? <ChevronUp className="size-4" /> : <ChevronDown className="size-4" />}
-        </CardTitle>
-      </CardHeader>
-
-      {expanded && (
-        <CardContent className="space-y-4 px-3 py-3">
+    <SettingsDisclosure
+      id="knowledge-sources"
+      targetId="knowledge-sources"
+      title="ナレッジソース"
+      icon={<FileSearch className="size-4" />}
+      summary={sources.length > 0 ? <Badge variant="secondary">{sources.length} 件</Badge> : null}
+      onOpenChange={handleOpenChange}
+      contentClassName="space-y-4"
+    >
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-border dark:border-[#333335] bg-muted/50 dark:bg-[#242426]/50 p-3">
-            <Label className="flex items-center gap-2 text-sm">
-              <Checkbox
-                checked={knowledgeEnabled}
-                disabled={savingEnabled}
-                onCheckedChange={(checked) => handleEnabledChange(checked === true)}
-              />
-              AgentのKnowledge検索を有効にする
-            </Label>
+            <SettingsToggleField
+              className="min-w-0 flex-1 sm:max-w-md"
+              label="AgentのKnowledge検索を有効にする"
+              checked={knowledgeEnabled}
+              disabled={savingEnabled}
+              onCheckedChange={(checked) => void handleEnabledChange(checked)}
+            />
             <div className="flex flex-wrap gap-2">
               <Button
                 size="sm"
@@ -534,9 +524,6 @@ export function KnowledgeSourcesSection() {
               })}
             </div>
           )}
-        </CardContent>
-      )}
-
-    </Card>
+    </SettingsDisclosure>
   );
 }

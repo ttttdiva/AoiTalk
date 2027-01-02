@@ -1,7 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
 import { addAuthCookie, mockAuthenticatedApis } from "./support/auth";
 import { mockPersonaWorkspace } from "./support/persona-workspace-fixture";
-import type { EmployeeAssignment } from "../src/lib/agent-employees-api";
+import type { AgentAssignment } from "../src/lib/agents-api";
 
 const agent = { id: "ceiling-employee", display_name: "広報社員", slug: "ceiling-employee", state: "draft" };
 const endpoint = `/api/python-proxy/agents/${agent.id}/persona-operator-assignments`;
@@ -16,7 +16,7 @@ for (const width of [1440, 390]) {
     await page.setViewportSize({ width, height: 900 });
     await addAuthCookie(page);
     await mockAuthenticatedApis(page); await mockPersonaWorkspace(page);
-    let rows: EmployeeAssignment[] = [{ id: "existing", persona_id: "persona-a", role: "researcher", state: "active", capability_ceiling: ["web_read"] }];
+    let rows: AgentAssignment[] = [{ id: "existing", persona_id: "persona-a", role: "researcher", state: "active", capability_ceiling: ["web_read"] }];
     const writes: { path: string; method: string; body: Record<string, unknown> | null }[] = [];
     const errors: string[] = [];
     let rejectNextEdit = false;

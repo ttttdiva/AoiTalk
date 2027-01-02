@@ -1,27 +1,23 @@
 """Bounded, cancellable retention housekeeping for first-party content.
 
-The Next.js application owns conversation/Docs cleanup.  This worker only
-handles the Python-side file trash and an optional canonical task-purge hook,
-when one is provided by the task lifecycle implementation.  Keeping the hook
-optional lets rolling deployments start safely before the task module exposes
-its purge helper.
+This worker owns the schedule and runs the canonical cleanup in process: the
+Python-side file trash, the canonical task purge through the hook the task
+lifecycle provides, and the chat/Docs retention sweep in
+:mod:`src.services.content_retention_cleanup`.  Keeping the task hook optional
+lets rolling deployments start safely before the task module exposes its purge
+helper.
 """
 
 from __future__ import annotations
 
 import asyncio
-import importlib
 import inspect
-import json
 import logging
 import os
-import urllib.error
-import urllib.request
 from contextlib import suppress
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping
 
-from ..api.public_base_path import with_public_base_path
 from ..tools.file_explorer.file_explorer_service import (
     get_trash_retention_days,
     purge_trash,
@@ -32,24 +28,6 @@ logger = logging.getLogger(__name__)
 DEFAULT_RETENTION_SWEEP_INTERVAL_SECONDS = 24 * 60 * 60
 DEFAULT_RETENTION_SWEEP_BATCH_SIZE = 100
 MAX_RETENTION_SWEEP_BATCH_SIZE = 10_000
-
-# Keep this list deliberately narrow.  It is a compatibility bridge for the
-# task worker being introduced alongside this worker, not a second task
-# deletion implementation and not a discovery mechanism for arbitrary code.
-_TASK_PURGE_HOOK_CANDIDATES: tuple[tuple[str, tuple[str, ...]], ...] = (
-    (
-        "src.services.task_management.tasks",
-        ("purge_expired_tasks", "purge_deleted_tasks"),
-    ),
-    (
-        "src.services.task_management_service",
-        ("purge_expired_tasks", "purge_deleted_tasks"),
-    ),
-    (
-        "src.services.task_retention",
-        ("purge_expired_tasks", "purge_deleted_tasks"),
-    ),
-)
 
 
 def _read_positive_int(
@@ -99,17 +77,8 @@ def _supported_kwargs(
 
 
 def resolve_task_purge_hook() -> Callable[..., Any] | None:
-    """Find the canonical Python task purge helper, if the app exposes one."""
+    """Return the canonical Python task purge helper."""
 
-    for module_name, attribute_names in _TASK_PURGE_HOOK_CANDIDATES:
-        try:
-            module = importlib.import_module(module_name)
-        except (ImportError, ModuleNotFoundError):
-            continue
-        for attribute_name in attribute_names:
-            hook = getattr(module, attribute_name, None)
-            if callable(hook):
-                return hook
     # The canonical purge implementation is a service mixin method, so expose
     # a small database-lifecycle adapter rather than attempting to duplicate
     # its SQL here.  This keeps the daily worker effective in the normal
@@ -123,8 +92,8 @@ async def purge_expired_tasks(
 ) -> dict[str, Any]:
     """Invoke the canonical TaskManagementService purge once.
 
-    Chat/Docs remain owned by Next.js; this adapter only opens a Python DB
-    session and delegates Task row cleanup to the service method.
+    Chat/Docs retention is owned by this runtime; this adapter only opens a
+    Python DB session and delegates Task row cleanup to the service method.
     """
 
     from ..memory.database import get_database_manager
@@ -220,7 +189,7 @@ class ContentRetentionWorker:
         failure in one is reported but cannot prevent the other from running.
         """
 
-        results: dict[str, Any] = {"trash": None, "tasks": None, "next": None}
+        results: dict[str, Any] = {"trash": None, "tasks": None, "content": None}
         try:
             results["trash"] = await asyncio.to_thread(
                 self._invoke_sync,
@@ -247,71 +216,56 @@ class ContentRetentionWorker:
             except Exception as exc:  # pragma: no cover - defensive runtime path
                 logger.warning("Pythonタスクの定期掃除に失敗しました: %s", exc)
         try:
-            results["next"] = await asyncio.to_thread(self._run_next_housekeeping)
+            results["content"] = await self._run_content_housekeeping()
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # pragma: no cover - defensive runtime path
-            logger.warning("Next.jsコンテンツ保持期間掃除に失敗しました: %s", exc)
+            logger.warning("コンテンツ保持期間掃除に失敗しました: %s", exc)
+        try:
+            from .upload_staging import cleanup_workspace_uploads
+            from ..api.routes.storage_root_routes import cleanup_storage_uploads
+
+            await asyncio.to_thread(cleanup_workspace_uploads)
+            await cleanup_storage_uploads()
+        except Exception as exc:
+            logger.warning("一時アップロードの掃除に失敗しました: %s", exc)
         return results
 
     @staticmethod
-    def _run_next_housekeeping() -> dict[str, Any] | None:
-        """Ask Next.js to run its canonical Chat/Docs cleanup once.
+    async def _run_content_housekeeping() -> dict[str, Any]:
+        """Run the canonical Chat/Docs retention sweep once, in process.
 
-        No request is made when the internal key is absent (for local
-        FastAPI-only or test processes).  The call is bounded and carries no
-        content; Next.js owns all SQL and audit writes for its domains.
+        The runtime owns the schedule, the SQL, and the content-deletion
+        ledger, so nothing is delegated to another application and no internal
+        HTTP endpoint has to exist.
         """
 
-        internal_key = os.environ.get("INTERNAL_API_KEY", "").strip()
-        if not internal_key:
-            return None
-        base_url = os.environ.get("NEXTJS_URL", "http://127.0.0.1:3002").rstrip("/")
-        path = with_public_base_path("/api/internal/content-retention")
-        url = f"{base_url}{path}"
-        request = urllib.request.Request(
-            url,
-            method="POST",
-            headers={
-                "x-internal-auth": internal_key,
-                "content-type": "application/json",
-            },
-            data=b"{}",
-        )
-        try:
-            with urllib.request.urlopen(request, timeout=10) as response:
-                payload = response.read().decode("utf-8")
-                ContentRetentionWorker._log_next_housekeeping_result(response.status, payload)
-                return {"status": response.status, "body": payload[:4096]}
-        except urllib.error.HTTPError as exc:
-            raise RuntimeError(f"Next.js retention endpoint returned {exc.code}") from exc
+        from .content_retention_cleanup import run_content_retention_cleanup
+
+        summary = await run_content_retention_cleanup()
+        ContentRetentionWorker._log_content_housekeeping_result(summary)
+        return summary
 
     @staticmethod
-    def _log_next_housekeeping_result(status: int, payload: str) -> None:
-        """Persist only the canonical counts, never response content or IDs."""
+    def _log_content_housekeeping_result(summary: Mapping[str, Any]) -> None:
+        """Persist only the canonical counts, never content or identifiers."""
 
-        try:
-            result = json.loads(payload)
-            conversations = result["conversations"]
-            counts = (
-                conversations["expiredSessionCount"],
-                conversations["deletedSessionCount"],
-                result["docs_purged"],
-            )
-            if status != 200 or any(type(count) is not int or count < 0 for count in counts):
-                raise ValueError("unexpected retention summary")
-        except (ValueError, TypeError, KeyError):
-            logger.warning(
-                "Next.jsコンテンツ保持期間掃除の成功応答を確認できませんでした: status=%s",
-                status,
-            )
+        conversations = summary.get("conversations")
+        if not isinstance(conversations, Mapping):
+            conversations = {}
+        counts = (
+            conversations.get("expired_session_count"),
+            conversations.get("deleted_session_count"),
+            summary.get("docs_purged"),
+        )
+        if any(type(count) is not int or count < 0 for count in counts):
+            logger.warning("コンテンツ保持期間掃除の結果を確認できませんでした")
             return
 
         logger.info(
-            "Next.jsコンテンツ保持期間掃除が完了しました: "
-            "completed_at_utc=%s status=%s expired_sessions=%d deleted_sessions=%d docs_purged=%d",
+            "コンテンツ保持期間掃除が完了しました: "
+            "completed_at_utc=%s expired_sessions=%d deleted_sessions=%d docs_purged=%d",
             datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
-            status,
             *counts,
         )
 

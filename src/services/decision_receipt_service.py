@@ -106,6 +106,14 @@ class DecisionReceipt:
     agreement: bool | None = None
     human_override: bool = False
     shadow_mode: bool = False
+    purpose: str = ""
+    provider_tried: tuple[str, ...] = ()
+    provider_used: str = ""
+    model: str = ""
+    attempts: tuple[Mapping[str, Any], ...] = ()
+    question_count: int = 0
+    min_confidence: float | None = None
+    mode: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         value = asdict(self)

@@ -23,7 +23,6 @@ _SENSITIVE_MARKER = re.compile(
 
 
 class Channel(StrEnum):
-    MUSE = "muse"
     GROK_BOT = "grok_bot"
 
 

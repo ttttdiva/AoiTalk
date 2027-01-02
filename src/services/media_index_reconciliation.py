@@ -16,15 +16,29 @@ from sqlalchemy import select, func, case, and_
 
 from ..knowledge.service import KNOWLEDGE_SOURCE_READ_PERMISSIONS
 from ..memory.models import (
-    ConversationMessage, ConversationSession, ConversationParticipant, DocsLibrary, GeneratedMedia, User,
-    GenerationOutput, KnowledgeAttachment, KnowledgeDocument, KnowledgeNode,
-    KnowledgeSource, KnowledgeSourcePermission, MediaAssetRevision, MeetingProcessingJob, Project, Task,
+    ConversationMessage, ConversationSession, ConversationParticipant, DocsLibrary, User,
+    KnowledgeAttachment, KnowledgeDocument, KnowledgeNode,
+    KnowledgeSource, KnowledgeSourcePermission, MeetingProcessingJob, Project, Task,
     TaskAttachment, ContextMemory, WorkspaceFileEntry,
 )
+# edition:personal begin media
+from ..memory.models import GeneratedMedia
+# edition:personal end media
+# edition:personal begin sns
+from ..memory.models import GenerationOutput, MediaAssetRevision
+# edition:personal end sns
 
-KINDS = ("generation_output", "generated_media", "chat_attachment", "task_attachment",
-         "docs_attachment", "knowledge_document", "meeting_audio", "conversation_message", "context_memory",
-         "workspace_file")
+KINDS = (
+    # edition:personal begin sns
+    "generation_output",
+    # edition:personal end sns
+    # edition:personal begin media
+    "generated_media",
+    # edition:personal end media
+    "chat_attachment", "task_attachment",
+    "docs_attachment", "knowledge_document", "meeting_audio", "conversation_message", "context_memory",
+    "workspace_file",
+)
 BATCH_SIZE = 100
 
 
@@ -99,17 +113,7 @@ async def canonical_media_page(session, checkpoint, *, batch_size=BATCH_SIZE):
     kind, cursor, _ = checkpoint
     if not 1 <= batch_size <= BATCH_SIZE:
         raise ValueError("Media reconciliation page must be bounded to 100 rows")
-    if kind == "generation_output":
-        m = GenerationOutput
-        revision = select(MediaAssetRevision.revision_hash).where(
-            MediaAssetRevision.generation_output_id == m.id).order_by(
-                MediaAssetRevision.created_at.desc(), MediaAssetRevision.id.desc()).limit(1).scalar_subquery()
-        stmt = select(m.id, m.owner_user_id, m.sha256, m.byte_binding_state, m.project_id, revision)
-    elif kind == "generated_media":
-        m = GeneratedMedia
-        stmt = select(m.id, m.owner_user_id, m.updated_at, m.status, m.relative_path,
-                      m.context_type, m.context_id, m.bind_type, m.bind_id, m.byte_size)
-    elif kind in {"chat_attachment", "conversation_message"}:
+    if kind in {"chat_attachment", "conversation_message"}:
         m = ConversationMessage
         stmt = select(m.id, ConversationSession.user_id, m.updated_at, m.deleted_at,
                       m.is_active_branch, m.message_metadata, ConversationSession.project_id,
@@ -117,6 +121,20 @@ async def canonical_media_page(session, checkpoint, *, batch_size=BATCH_SIZE):
                       ConversationSession.character_name).join(ConversationSession, m.session_id == ConversationSession.id)
         if kind == "chat_attachment":
             stmt = stmt.where(m.message_metadata['attachments'].as_string().is_not(None))
+    # edition:personal begin media
+    elif kind == "generated_media":
+        m = GeneratedMedia
+        stmt = select(m.id, m.owner_user_id, m.updated_at, m.status, m.relative_path,
+                      m.context_type, m.context_id, m.bind_type, m.bind_id, m.byte_size)
+    # edition:personal end media
+    # edition:personal begin sns
+    elif kind == "generation_output":
+        m = GenerationOutput
+        revision = select(MediaAssetRevision.revision_hash).where(
+            MediaAssetRevision.generation_output_id == m.id).order_by(
+                MediaAssetRevision.created_at.desc(), MediaAssetRevision.id.desc()).limit(1).scalar_subquery()
+        stmt = select(m.id, m.owner_user_id, m.sha256, m.byte_binding_state, m.project_id, revision)
+    # edition:personal end sns
     elif kind == "task_attachment":
         m = TaskAttachment
         stmt = select(m.id, func.coalesce(Project.owner_id, m.created_by), m.file_path,

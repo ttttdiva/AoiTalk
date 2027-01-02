@@ -151,6 +151,9 @@ class KnowledgeCaptureWorker:
         lease_seconds: float | None = None,
         worker_id: str | None = None,
     ) -> None:
+        # edition:personal begin free-team
+        self.day_server = None
+        # edition:personal end free-team
         self.db_manager = db_manager
         self.config = config
         configured_poll = poll_interval_seconds
@@ -473,67 +476,32 @@ class KnowledgeCaptureWorker:
             expected_version = _field(outcome, "candidate_version")
             if expected_version is None:
                 expected_version = _field(candidate, "version")
-            actor_id = _field(candidate, "trigger_user_id")
-
+            # edition:personal begin free-team
+            diary = None
+            # edition:personal end free-team
             if status == "needs_user":
-                question = _field(outcome, "question", {}) or {}
-                question = (
-                    question.to_dict()
-                    if callable(getattr(question, "to_dict", None))
-                    else question
-                )
-                question_text = _bounded_worker_text(
-                    _field(question, "message")
-                    or _field(question, "question")
-                    or _field(question, "text"),
-                    2000,
-                    "最終的な解決内容を確認してください。",
-                )
-                create_question = _target(
-                    candidate_module,
-                    ("create_question", "ask_question"),
-                )
-                if create_question is None:
-                    raise RuntimeError("Knowledge Capture question service unavailable")
-                created_question = await _invoke(
-                    create_question,
-                    {
-                        "session": session,
-                        "candidate_id": candidate_id,
-                        "question": question_text,
-                        "title": _bounded_worker_text(
-                            _field(question, "title"),
-                            240,
-                            "確認が必要です",
-                        ),
-                        "message": question_text,
-                        "options_json": _field(question, "options", []),
-                        "evidence_digest": _field(outcome, "evidence_digest")
-                        or _field(candidate, "evidence_digest"),
-                        "round_number": _field(question, "round_number"),
-                        "asked_by_user_id": actor_id,
-                        "expected_candidate_version": expected_version,
-                    },
-                )
-                candidate = await self._load_candidate_row(session, candidate_id)
-                question_id = _field(created_question, "id")
-                recipient_id = await self._recipient_for_candidate(session, candidate)
-                if recipient_id is not None and question_id is not None:
-                    from .task_management.notifications import (
-                        persist_knowledge_capture_notification,
-                    )
+                # Research and its evidence are already stored above. Never invent the missing facts.
+                from .knowledge_capture_candidate_service import transition_candidate
 
-                    await persist_knowledge_capture_notification(
-                        session,
-                        project_id=candidate.project_id,
-                        recipient_user_id=recipient_id,
-                        candidate_id=candidate.id,
-                        question_id=question_id,
-                        candidate_version=int(candidate.version or 1),
-                        notification_type="knowledge_capture_question",
-                        title="ナレッジ確認",
-                        message=question_text,
-                    )
+                candidate = await transition_candidate(
+                    session, candidate_id, "dismissed", expected_version=expected_version,
+                    lease_owner=self.worker_id, lease_token=_field(claim, "lease_token"),
+                )
+                # edition:personal begin free-team
+                recipient = await self._recipient_for_candidate(session, candidate)
+                if recipient and self.day_server is not None and candidate.seed_task_id:
+                    from .chats import day
+                    from src.memory.models import Task
+                    from src.memory.project_repository import ProjectRepository
+
+                    task = await session.get(Task, candidate.seed_task_id)
+                    if task and not task.deleted_at and task.project_id == candidate.project_id and await ProjectRepository.has_permission(
+                            session, candidate.project_id, recipient, "read"):
+                        row = await day.begin(session, recipient, f"capture:{candidate.id}:{expected_version}", "docs")
+                        if row is not None:
+                            diary = await day.complete(session, row, f"「{task.title}」の調査で確認できた内容を保存しました。",
+                                [{"kind": "task", "id": str(task.id), "label": task.title}])
+                # edition:personal end free-team
             elif status == "draft_ready":
                 transition = _target(candidate_module, ("transition_candidate",))
                 edit_candidate = _target(candidate_module, ("edit_candidate",))
@@ -637,7 +605,7 @@ class KnowledgeCaptureWorker:
                 validation_field = _field(outcome, "validation_error_field")
                 error_code = "capture_retryable_error"
                 error_message = _field(outcome, "reason")
-                if validation_code in {"malformed_json", "schema_validation_failed", "sensitive_output"}:
+                if validation_code in {"schema_validation_failed", "sensitive_output"}:
                     from .knowledge_capture_contract import ResolutionKnowledgeValidationError, safe_resolution_validation_diagnostic
 
                     safe_field = safe_resolution_validation_diagnostic(ResolutionKnowledgeValidationError("", field=validation_field))["field"]
@@ -664,7 +632,7 @@ class KnowledgeCaptureWorker:
                 transition = _target(candidate_module, ("transition_candidate",))
                 if transition is None:
                     raise RuntimeError("Knowledge Capture discard service unavailable")
-                await _invoke(
+                transitioned = await _invoke(
                     transition,
                     {
                         "session": session,
@@ -673,20 +641,35 @@ class KnowledgeCaptureWorker:
                         "expected_version": expected_version,
                         "lease_owner": self.worker_id,
                         "lease_token": _field(claim, "lease_token"),
-                        "error_code": "low_reuse_value",
+                        "error_code": _field(outcome, "discard_code") or "low_reuse_value",
                         "error_message": _bounded_worker_text(
-                            _field(outcome, "reason"),
-                            512,
+                            _field(outcome, "model_reason") or _field(outcome, "reason"),
+                            300,
                             "resolution is not reusable",
                         ),
                     },
                 )
+                if transitioned is not None:
+                    for field in ("reuse_score", "confidence"):
+                        value = _field(outcome, field)
+                        if value is not None:
+                            setattr(transitioned, field, value)
+            logger.info(
+                "Knowledge Capture candidate=%s result=%s reason=%s score=%s",
+                str(candidate_id)[:8], status,
+                _field(outcome, "discard_code") or "none",
+                _field(outcome, "reuse_score"),
+            )
             # Low-value/discarded outcomes intentionally do not create a
             # notification.  Candidate state remains owned by the domain
             # service until it exposes an explicit discard transition.
             commit = getattr(session, "commit", None)
             if callable(commit):
                 await commit()
+            # edition:personal begin free-team
+            if diary is not None:
+                await day.publish(self.day_server, recipient, diary)
+            # edition:personal end free-team
             return outcome
         except Exception:
             rollback = getattr(session, "rollback", None)

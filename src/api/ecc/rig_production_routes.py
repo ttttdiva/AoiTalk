@@ -1,11 +1,13 @@
 """Authenticated admin host settings, separate from character production ownership."""
-from fastapi import APIRouter, Depends, HTTPException, Request
+from src.api.operations import Operations, Depends
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
 
 from ...aoirig import production
 
 
 def build_rig_production_router(app_instance, require_auth):
-    router = APIRouter(prefix="/api/rig-production", tags=["rig-production"])
+    router = Operations(prefix="/api/rig-production", tags=["rig-production"])
 
     async def can_manage(request):
         checker = getattr(app_instance, "_is_admin_user", None)

@@ -57,7 +57,15 @@ export function normalizeTaskStatus(status: unknown): string {
     .trim()
     .toLowerCase();
   if (!normalized) return normalized;
-  if (normalized === "done") return CLOSED_TASK_STATUS;
+  // 完了の言い換え（API へ直接送られる値）も、保存する前に正規の「closed」へそろえる。
+  if (
+    normalized === "done" ||
+    normalized === "completed" ||
+    normalized === "complete" ||
+    normalized === "finished"
+  ) {
+    return CLOSED_TASK_STATUS;
+  }
   return normalized;
 }
 

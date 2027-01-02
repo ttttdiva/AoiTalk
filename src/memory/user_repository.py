@@ -44,10 +44,13 @@ async def _ensure_personal_docs_for_user(
         try:
             from sqlalchemy import inspect as sqlalchemy_inspect
 
+            # ``inspect()`` accepts an Engine/Connection, not an ORM Session;
+            # passing the Session raised NoInspectionAvailable and the hook
+            # fell through to the Docs lifecycle on a users-only fixture.
             has_docs_library = await session.run_sync(
-                lambda sync_session: sqlalchemy_inspect(sync_session).has_table(
-                    "docs_libraries"
-                )
+                lambda sync_session: sqlalchemy_inspect(
+                    sync_session.connection()
+                ).has_table("docs_libraries")
             )
         except Exception:
             # Do not weaken the PostgreSQL production path. If a SQLite
@@ -805,6 +808,7 @@ class UserRepository:
         clear_reset_flag: bool = True,
         *,
         commit: bool = True,
+        expected_session_version: int | None = None,
     ) -> bool:
         """Update user password
 
@@ -813,6 +817,7 @@ class UserRepository:
             user_id: User UUID
             new_password: New plain text password
             clear_reset_flag: Clear is_password_reset_required flag
+            expected_session_version: Guard a self-service change against concurrent revocation.
 
         Returns:
             bool: True if successful
@@ -842,12 +847,19 @@ class UserRepository:
         if clear_reset_flag:
             values["is_password_reset_required"] = False
 
+        predicates = [User.id == user_id, User.auth_source == "local"]
+        if expected_session_version is not None:
+            if type(expected_session_version) is not int or expected_session_version < 1:
+                raise ValueError("Invalid credential generation")
+            # Compare in the statement which rotates the generation. Two
+            # requests admitted with the same credential cannot both succeed.
+            predicates.extend((
+                User.session_version == expected_session_version,
+                User.is_active.is_(True),
+            ))
         result = await session.execute(
             update(User)
-            # Keep this write path local-only.  The database trigger is the
-            # final guard, while the predicate avoids even attempting a
-            # password mutation for an AD-owned account.
-            .where(and_(User.id == user_id, User.auth_source == "local"))
+            .where(and_(*predicates))
             .values(**values)
             .returning(User.id)
         )

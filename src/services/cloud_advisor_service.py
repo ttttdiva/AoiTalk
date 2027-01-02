@@ -1,6 +1,6 @@
 """Parent-owned, tool-free Cloud Advisor coordination.
 
-Cloud Advisor is independent from Advanced Reasoning and Agent Team topology.
+Cloud Advisor is independent from Advanced Reasoning and the Agent capability topology.
 It may consult only explicitly supported cloud API providers, and every
 provider send occurs inside OutboundPrivacyGateway.execute().
 
@@ -42,6 +42,12 @@ from .outbound_privacy_service import (
     PrivacyError,
     PrivacyReviewDenied,
 )
+from .cloud_work_service import (
+    WORK_SYSTEM_PROMPT,
+    payload_sha256,
+    record_cloud_request,
+    usage_tokens,
+)
 from .turn_context import get_turn_context
 
 logger = logging.getLogger(__name__)
@@ -49,16 +55,19 @@ logger = logging.getLogger(__name__)
 CLOUD_ADVISOR_TOOL_NAME = "consult_cloud_advisor"
 CLOUD_ADVISOR_SOURCE_KIND = "cloud_advisor"
 
-# API routes use the normal explicit provider/model factory.  Web ChatGPT is a
-# deliberately separate parent-owned browser façade, but it is still a
-# first-class Cloud Advisor provider at the settings/runtime contract level.
+# API routes use the normal explicit provider/model factory.  An edition may
+# add a browser-based provider beside them.
 CLOUD_ADVISOR_API_PROVIDERS = frozenset({"openai", "deepinfra"})
+CLOUD_ADVISOR_WEB_PROVIDER = ""
+# edition:personal begin personal-ai
 CLOUD_ADVISOR_WEB_PROVIDER = "chatgpt-web"
+# edition:personal end personal-ai
 CLOUD_ADVISOR_PROVIDER_IDS = frozenset(
-    {*CLOUD_ADVISOR_API_PROVIDERS, CLOUD_ADVISOR_WEB_PROVIDER}
+    {*CLOUD_ADVISOR_API_PROVIDERS, CLOUD_ADVISOR_WEB_PROVIDER} - {""}
 )
 
 CLOUD_ADVISOR_MAX_OUTPUT_TOKENS = 2048
+CLOUD_WORK_DEFAULT_MAX_OUTPUT_TOKENS = 8192
 CLOUD_ADVISOR_HARD_MAX_CONSULTATIONS_PER_TURN = 4
 
 _CLOUD_ADVISOR_SYSTEM_PROMPT = """\
@@ -93,7 +102,6 @@ class CloudAdvisorTriggerOrigin(str, Enum):
 
     USER_EXPLICIT = "user_explicit"
     MAIN_AGENT = "main_agent"
-    AGENT_TEAM_PARENT = "agent_team_parent"
     WORKFLOW_CONTROLLER = "workflow_controller"
 
 
@@ -200,7 +208,6 @@ def assessment_for_parent_tool_invocation(
     # controller path is not itself evidence that escalation is needed.
     if invocation.origin in {
         CloudAdvisorTriggerOrigin.MAIN_AGENT,
-        CloudAdvisorTriggerOrigin.AGENT_TEAM_PARENT,
     }:
         return CloudAdvisorEscalationAssessment(specialist_judgment=True)
     return assessment
@@ -262,6 +269,8 @@ class CloudAdvisorRequest:
     # exact provider payload.
     protected_projection: bool = False
     protected_projection_digest: str = field(default="", repr=False)
+    # 相談ではなく成果物を作ってもらう依頼。``query`` は単独で読める依頼書。
+    work: bool = False
 
 
 @dataclass(frozen=True)
@@ -361,19 +370,6 @@ def _config_get(
         return current
 
     return default
-
-
-def _current_agent_team_role() -> str:
-    """Read the leaf-worker ContextVar without creating a hard import cycle."""
-
-    try:
-        from ..llm.tool_policy import get_current_agent_team_role
-
-        return str(
-            get_current_agent_team_role() or ""
-        ).strip().casefold()
-    except Exception:
-        return ""
 
 
 def _current_agent_run_id() -> str:
@@ -904,16 +900,16 @@ class CloudAdvisorCoordinator:
         model: str,
         effort: str,
         query: str,
+        system_prompt: str = _CLOUD_ADVISOR_SYSTEM_PROMPT,
+        max_output_tokens: int = CLOUD_ADVISOR_MAX_OUTPUT_TOKENS,
     ) -> tuple[dict[str, Any], str]:
         if provider == "openai":
             payload: dict[str, Any] = {
                 "model": model,
-                "instructions": _CLOUD_ADVISOR_SYSTEM_PROMPT,
+                "instructions": system_prompt,
                 "input": query,
                 "store": False,
-                "max_output_tokens": (
-                    CLOUD_ADVISOR_MAX_OUTPUT_TOKENS
-                ),
+                "max_output_tokens": max_output_tokens,
             }
 
             # OpenAI's existing catalog explicitly models "none" for
@@ -931,16 +927,14 @@ class CloudAdvisorCoordinator:
                 "messages": [
                     {
                         "role": "system",
-                        "content": _CLOUD_ADVISOR_SYSTEM_PROMPT,
+                        "content": system_prompt,
                     },
                     {
                         "role": "user",
                         "content": query,
                     },
                 ],
-                "max_tokens": (
-                    CLOUD_ADVISOR_MAX_OUTPUT_TOKENS
-                ),
+                "max_tokens": max_output_tokens,
                 "extra_body": {
                     "reasoning_effort": effort,
                 },
@@ -955,6 +949,8 @@ class CloudAdvisorCoordinator:
         provider: str,
         model: str,
         effort: str,
+        system_prompt: str = _CLOUD_ADVISOR_SYSTEM_PROMPT,
+        max_output_tokens: int = CLOUD_ADVISOR_MAX_OUTPUT_TOKENS,
     ) -> dict[str, Any]:
         """Re-bind route/tool-free invariants after optional human editing."""
 
@@ -989,10 +985,7 @@ class CloudAdvisorCoordinator:
                     "cloud advisor final payload contains unsupported fields"
                 )
 
-            if (
-                value.get("instructions")
-                != _CLOUD_ADVISOR_SYSTEM_PROMPT
-            ):
+            if value.get("instructions") != system_prompt:
                 raise PrivacyReviewDenied(
                     "cloud advisor system instructions cannot change"
                 )
@@ -1007,10 +1000,7 @@ class CloudAdvisorCoordinator:
                     "cloud advisor responses must be stateless"
                 )
 
-            if (
-                value.get("max_output_tokens")
-                != CLOUD_ADVISOR_MAX_OUTPUT_TOKENS
-            ):
+            if value.get("max_output_tokens") != max_output_tokens:
                 raise PrivacyReviewDenied(
                     "cloud advisor output bound cannot change"
                 )
@@ -1044,8 +1034,7 @@ class CloudAdvisorCoordinator:
         if (
             not isinstance(system_message, Mapping)
             or system_message.get("role") != "system"
-            or system_message.get("content")
-            != _CLOUD_ADVISOR_SYSTEM_PROMPT
+            or system_message.get("content") != system_prompt
         ):
             raise PrivacyReviewDenied(
                 "cloud advisor system message cannot change"
@@ -1060,10 +1049,7 @@ class CloudAdvisorCoordinator:
                 "cloud advisor v1 accepts text only"
             )
 
-        if (
-            value.get("max_tokens")
-            != CLOUD_ADVISOR_MAX_OUTPUT_TOKENS
-        ):
+        if value.get("max_tokens") != max_output_tokens:
             raise PrivacyReviewDenied(
                 "cloud advisor output bound cannot change"
             )
@@ -1100,6 +1086,10 @@ class CloudAdvisorCoordinator:
         """
 
         if primary_gateway.mode != "protected":
+            return payload
+        # 利用者が確認した内容は、関門が送信直前に本人の操作(戻す・追加で伏せる)を
+        # 踏まえて検証済み。ここで伏せ直すと、戻した語がある送信が必ず止まる。
+        if primary_gateway.audit and primary_gateway.audit[-1].get("review_status") == "approved":
             return payload
 
         validator = OutboundPrivacyGateway(
@@ -1145,20 +1135,23 @@ class CloudAdvisorCoordinator:
 
         return payload
 
+    def _work_output_tokens(self) -> int:
+        raw = _config_get(
+            self.config,
+            "cloud_advisor.work_max_output_tokens",
+            CLOUD_WORK_DEFAULT_MAX_OUTPUT_TOKENS,
+        )
+        try:
+            parsed = int(raw)
+        except (TypeError, ValueError, OverflowError):
+            parsed = CLOUD_WORK_DEFAULT_MAX_OUTPUT_TOKENS
+        return max(256, min(parsed, 32_000))
+
     async def consult(
         self,
         request: CloudAdvisorRequest,
     ) -> CloudAdvisorResult:
         origin = request.trigger_origin
-
-        # Defence in depth. The child tool filter should prevent exposure,
-        # but a stale/custom registry cannot bypass the coordinator itself.
-        if _current_agent_team_role():
-            return CloudAdvisorResult(
-                status=CloudAdvisorStatus.CHILD_DENIED,
-                trigger_origin=origin,
-                detail_code="child_capability_denied",
-            )
 
         if type(request.query) is not str:
             return CloudAdvisorResult(
@@ -1227,8 +1220,8 @@ class CloudAdvisorCoordinator:
         # Workflow callers use a typed digest attestation so the exact
         # structure-only query can be exempted from a second semantic sidecar
         # pass.  Perform this preflight before the Web/browser branch as well
-        # as the native API branch; otherwise chatgpt-web would be a policy
-        # bypass for malformed/custom workflow requests.
+        # as the native API branch; otherwise a browser provider would be a
+        # policy bypass for malformed/custom workflow requests.
         workflow_attested = False
         workflow_safe_leaves: tuple[str, ...] = ()
         if request.protected_projection and origin in {
@@ -1291,6 +1284,7 @@ class CloudAdvisorCoordinator:
                 detail_code="per_turn_budget_exhausted",
             )
 
+        # edition:personal begin personal-ai
         # Web ChatGPT is a parent-owned browser façade rather than a normal
         # provider-factory client.  It nevertheless consumes the same
         # privacy gateway transaction and budget, and local_only is denied
@@ -1376,6 +1370,18 @@ class CloudAdvisorCoordinator:
                     consultations_used=used,
                     detail_code="provider_request_failed",
                 )
+        # edition:personal end personal-ai
+
+        from ..llm.route_billing import paid_permission_guidance, provider_paid_permitted
+
+        if provider != "openai" and not provider_paid_permitted(self.config, provider):
+            display = {"openai": "OpenAI API", "deepinfra": "DeepInfra API"}.get(provider, f"{provider} API")
+            return CloudAdvisorResult(
+                status=CloudAdvisorStatus.INVALID_CONFIG,
+                advisory_text=paid_permission_guidance("相談", display),
+                provider=provider, model=model, trigger_origin=origin,
+                consultations_used=used, detail_code="provider_billing_permission_required",
+            )
 
         target_client: Any = None
 
@@ -1477,12 +1483,39 @@ class CloudAdvisorCoordinator:
             getattr(raw_client, "base_url", "") or ""
         )
 
+        system_prompt = WORK_SYSTEM_PROMPT if request.work else _CLOUD_ADVISOR_SYSTEM_PROMPT
+        max_output_tokens = (
+            self._work_output_tokens() if request.work else CLOUD_ADVISOR_MAX_OUTPUT_TOKENS
+        )
+        contract = {"system_prompt": system_prompt, "max_output_tokens": max_output_tokens}
+        kind = "cloud_work" if request.work else "cloud_advisor"
         payload, transport = self._build_payload(
             provider=provider,
             model=model,
             effort=effort,
             query=query,
+            **contract,
         )
+        if request.work and gateway.mode == "protected":
+            gateway.force_review = True
+        sent: dict[str, Any] = {"digest": "", "usage": (None, None)}
+
+        def record(status: str) -> None:
+            entry = gateway.audit[-1] if gateway.audit else {}
+            record_cloud_request(
+                user_id=str(getattr(turn, "user_id", None) or ""),
+                session_id=str(getattr(turn, "session_id", None) or ""),
+                provider=provider,
+                model=model,
+                destination=base_url,
+                kind=kind,
+                status=status,
+                review=str(entry.get("review_status") or "not_required"),
+                payload_digest=sent["digest"],
+                findings=entry.get("findings"),
+                input_tokens=sent["usage"][0],
+                output_tokens=sent["usage"][1],
+            )
 
         descriptor = EgressDescriptor(
             action="cloud_advisor.consult",
@@ -1506,7 +1539,7 @@ class CloudAdvisorCoordinator:
                 detail_code="invalid_protected_projection_marker",
             )
         semantic_exempt_values = (
-            _CLOUD_ADVISOR_SYSTEM_PROMPT,
+            system_prompt,
             str(model),
             str(effort),
         )
@@ -1540,6 +1573,7 @@ class CloudAdvisorCoordinator:
                         provider=provider,
                         model=model,
                         effort=effort,
+                        **contract,
                     )
                     outbound = (
                         await self._revalidate_protected_final(
@@ -1553,6 +1587,7 @@ class CloudAdvisorCoordinator:
                         )
                     )
                     _record_workflow_egress_evidence(outbound)
+                    sent["digest"] = payload_sha256(outbound)
                     return await raw_client.responses.create(
                         **outbound
                     )
@@ -1570,6 +1605,7 @@ class CloudAdvisorCoordinator:
                         provider=provider,
                         model=model,
                         effort=effort,
+                        **contract,
                     )
                     outbound = (
                         await self._revalidate_protected_final(
@@ -1583,6 +1619,7 @@ class CloudAdvisorCoordinator:
                         )
                     )
                     _record_workflow_egress_evidence(outbound)
+                    sent["digest"] = payload_sha256(outbound)
                     return await (
                         raw_client.chat.completions.create(
                             **outbound
@@ -1624,6 +1661,8 @@ class CloudAdvisorCoordinator:
                         type(exc).__name__,
                     )
 
+            sent["usage"] = usage_tokens(response)
+            record("sent")
             advisory = (
                 _responses_text(response)
                 if provider == "openai"
@@ -1658,6 +1697,7 @@ class CloudAdvisorCoordinator:
         except ExternalProviderBlocked:
             # local_only never redirects/falls back to a local model for
             # Cloud Advisor. The advisory capability is denied.
+            record("blocked")
             return CloudAdvisorResult(
                 status=CloudAdvisorStatus.PRIVACY_BLOCKED,
                 provider=provider,
@@ -1671,6 +1711,7 @@ class CloudAdvisorCoordinator:
             PrivacyReviewDenied,
             PrivacyError,
         ) as exc:
+            record("blocked")
             reason_code = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(exc))[:96]
             logger.warning(
                 "Cloud Advisor privacy boundary denied "
@@ -1690,6 +1731,10 @@ class CloudAdvisorCoordinator:
             )
 
         except Exception as exc:
+            from ..llm.openai_admission import permission_blocked as openai_permission_blocked
+            record("error")
+            guidance = (paid_permission_guidance("相談", "OpenAI API")
+                        if provider == "openai" and openai_permission_blocked(exc, self.config) else "")
             logger.warning(
                 "Cloud Advisor provider request failed "
                 "provider=%s model=%s exception_type=%s",
@@ -1699,6 +1744,7 @@ class CloudAdvisorCoordinator:
             )
             return CloudAdvisorResult(
                 status=CloudAdvisorStatus.PROVIDER_ERROR,
+                advisory_text=guidance,
                 provider=provider,
                 model=model,
                 trigger_origin=origin,

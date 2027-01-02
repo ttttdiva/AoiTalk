@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>鳴花ヒメ・3D（112）</title>
+<link rel="icon" href="data:,">
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#f3eff6;font-family:"Yu Gothic UI","Hiragino Sans",sans-serif;color:#5b3a56}
+  canvas{display:block;touch-action:none;cursor:grab}
+  canvas:active{cursor:grabbing}
+  nav{position:fixed;left:8px;right:8px;bottom:14px;display:flex;flex-wrap:wrap;justify-content:center;gap:6px;pointer-events:none}
+  nav button{pointer-events:auto}
+  button{font:inherit;font-size:13px;padding:7px 13px;border:1px solid #d9bcd0;border-radius:99px;background:#fffafdd9;color:inherit;cursor:pointer}
+  select{font:inherit;font-size:13px;padding:6px 10px;border:1px solid #d9bcd0;border-radius:99px;background:#fffafdd9;color:inherit;pointer-events:auto;cursor:pointer}
+  button:hover,select:hover{border-color:#d2365c}
+  button.on{background:#d2365c;border-color:#d2365c;color:#fff}
+  button:focus-visible{outline:2px solid #2f6fd0;outline-offset:1px}
+  #msg{position:fixed;inset:0;display:grid;place-items:center;font-size:14px}
+  .ready #msg{display:none}
+  #caption{position:fixed;left:50%;transform:translateX(-50%);bottom:64px;max-width:85%;width:max-content;
+    background:#16203aed;color:white;padding:10px 20px;border-radius:20px;font-size:15px;pointer-events:none}
+  #caption:empty{display:none}
+</style>
+</head>
+<body>
+<canvas id="c" aria-label="鳴花ヒメに触れる。背景をドラッグすると回る"></canvas>
+<div id="msg">読み込み中…</div>
+<output id="caption" aria-live="polite"></output>
+<nav aria-label="見る角度">
+  <select id="life" aria-label="過ごし方"></select>
+  <select id="pose" aria-label="ポーズ"></select>
+  <button data-view="front">正面</button><button data-view="tq">斜め</button><button data-view="side">左側面</button><button data-view="right">右側面</button>
+  <button data-view="back">背面</button><button data-view="face">顔</button><button data-view="facetq">顔 斜め</button>
+  <button id="spin">自動回転</button><button id="light" class="on">光をカメラに追従</button>
+</nav>
+<script src="model.js"></script>
+<script type="module" src="engine.js"></script>
+<script src="home.js"></script>
+</body>
+</html>

@@ -1,12 +1,13 @@
 "use client";
 
-import { AppSelect } from "@/components/ui/app-select";
-import { useEffect, useState, type KeyboardEvent } from "react";
+import { ProviderMark } from "@/components/chat/chat-model-picker";
 
+
+import { AppSelect } from "@/components/ui/app-select";
+import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+
+import Link from "next/link";
 import {
-  Bot,
-  ChevronDown,
-  ChevronUp,
   Download,
   Loader2,
   RefreshCcw,
@@ -15,28 +16,48 @@ import {
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { HelpPopover } from "@/components/ui/help-popover";
 import { Separator } from "@/components/ui/separator";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { UNLOADED_REASON, pickerGroups, providerPickerModels } from "@/lib/model-picker";
+import { providerLabel } from "@/lib/provider-labels";
+import { modelsUsableFor } from "@/lib/model-purpose";
+import { useProviderBilling } from "@/hooks/use-provider-billing";
+import { useFreeTeamBillingContext } from "@/hooks/use-free-team-billing-context";
+import { SearchableSelect, type SearchableSelectGroup } from "@/components/ui/searchable-select";
+import {
+  SettingsCheckingPlaceholder,
+  SettingsConnectingPanel,
+  SettingsInlineNotice,
+  SettingsReconnectingNotice,
+  useSettingsBackendConnection,
+} from "./settings-connection";
+import { LlmModelHelp, LlmModelSummary, type LlmModelPageTab } from "./llm-model-summary";
 import { formatBytes } from "@/lib/utils";
 import { LlmMediaModelTabs } from "./llm-media-model-tabs";
 import { LlmProjectAutomationRouting } from "./llm-project-automation-routing";
 import { LlmModelGroupsPanel } from "./llm-model-groups-panel";
 import { LlmProviderVisibilitySettings } from "./llm-provider-visibility-settings";
+import { HiapiCampaignSettings } from "./hiapi-campaign-settings";
+import { FreeCloudSettings } from "./free-cloud-settings";
+import { isFreeCloudProvider } from "@/lib/free-cloud-providers";
 import { OpenRouterProviderRouting } from "./openrouter-provider-routing";
 import { FreeTeamSettingsPanel } from "./free-team-settings-panel";
+import { onFreeTeamDialogRequest } from "./free-team-dialog-request";
 import { LlmExternalPrivacySettings } from "./llm-external-privacy-settings";
 import { LlmCloudAdvisorSettings } from "./llm-cloud-advisor-settings";
+import { DecisionModelSettingsSection } from "./decision-model-settings-section";
 import { LlmModelRoles } from "./llm-model-roles";
 import { LlamaCppRuntimePanel } from "./llama-cpp-runtime-panel";
 import { StrataRuntimePanel } from "./strata-runtime-panel";
 import { ManagedLocalRuntimePanel } from "./managed-local-runtime-panel";
 import { EmbeddingRuntimePanel } from "./embedding-runtime-panel";
 import { useLlmModelSection } from "./llm-model-section-state";
+import { useRouter } from "next/navigation";
+import { agentCompositionHref } from "./agent-map/agent-map-links";
 import {
   hasDeploymentMetadata,
   resolveEffectiveModelId,
@@ -47,20 +68,42 @@ import {
   modelSummary,
   providerHint,
   providerSourceLabel,
+  type LlmModelCatalogResponse,
   llamaCppRuntimeProfileForModel,
-  managedLocalRuntimeForSelection,
+  managedLocalRuntimeForSelection, localRuntimePrepared,
   shouldShowLlamaCppRuntimePanel,
 } from "./llm-model-section-types";
 
 const CUSTOM_MODEL_OPTION = "__custom__";
+/** Local speech recognition engines by their display names. */
+const speechEngineName = (engine: string) => ({ whisper: "Whisper", "faster-whisper": "faster-whisper", faster_whisper: "faster-whisper", kotoba: "Kotoba-Whisper", reazonspeech: "ReazonSpeech" } as Record<string, string>)[engine] ?? engine;
+const EMPTY_CATALOG: LlmModelCatalogResponse = { current: { provider: "", model: "" }, providers: [] };
 
-type LlmSettingsSection = "roles" | "base" | "routing" | "privacy" | "cloud";
+type LlmSettingsSection = LlmModelPageTab | "cloud";
 
+/**
+ * The tab is kept in the address, one history entry per tab like the settings categories, so
+ * 戻る returns to the previous tab and a link (or a reload) opens the same tab.
+ */
+function rememberTab(section: LlmModelPageTab | "cloud") {
+  if (typeof window === "undefined" || section === "cloud") return;
+  const url = new URL(window.location.href);
+  if (section === "roles") url.searchParams.delete("tab");
+  else url.searchParams.set("tab", section);
+  if (url.href === window.location.href) return;
+  window.history.pushState(window.history.state, "", url);
+}
+
+/** 設定 › 言語モデル: the dedicated page (/settings/llm-model). */
 export function LlmModelSection({ isAdmin = true, initialSection = "roles" }: { isAdmin?: boolean; initialSection?: LlmSettingsSection } = {}) {
-  const [activeSection, setActiveSection] = useState<LlmSettingsSection>(initialSection);
+  const router = useRouter();
+  const connection = useSettingsBackendConnection();
+  const [requestedSection, setActiveSection] = useState<LlmSettingsSection>(initialSection);
+  // Free Team is only for administrators; anyone else sees モデル.
+  const activeSection: LlmSettingsSection = !isAdmin && requestedSection === "free-team" ? "roles" : requestedSection;
   const modelSection = useLlmModelSection();
   const {
-    expanded, setExpanded, catalog, provider, model, customModel, customPickedProvider, setCustomPickedProvider, loading, refreshing, saving,
+    setExpanded, catalog, provider, model, customModel, customPickedProvider, setCustomPickedProvider, loading, refreshing, saving,
     pulling, pullInput, setPullInput, task, deletingModel, modelSearch, setModelSearch, setModelPage,
     baseUrl, setBaseUrl, apiKey, setApiKey, reasoningEffort, setReasoningEffort,
     llamaCppDraft, setLlamaCppDraft, llamaCppError,
@@ -76,24 +119,65 @@ export function LlmModelSection({ isAdmin = true, initialSection = "roles" }: { 
     clipIngestProvider, clipIngestProviders,
     speechEngine, speechModel, audioSource, mediaProviders, filteredModels, totalModelPages,
     currentModelPage, modelPageStart, visibleModels, loadCatalog, handleModelChange,
-    handleCustomModelChange, handleCustomModelConfirm, handleProviderChange,
+    handleCustomModelChange, handleProviderChange,
     handleProviderSettingsSave, handleLlamaCppSettingsSave, startPull, percent, hasProviderSettings, showConnectionSettings,
-    showReasoningEffort, deleteOllamaModel, saveRoutingSettings, saveExternalPrivacySettings, engineChangeError,
+    showReasoningEffort, deleteOllamaModel, saveRoutingSettings, saveExternalPrivacySettings, connectionError,
     localRuntimeStatus, localRuntimeTask, localRuntimeLoading, localRuntimePreparing,
     startLocalRuntimePrepare, cancelLocalRuntimePrepare,
     cloudAdvisor, setCloudAdvisor, cloudAdvisorProviderIds,
-    saveCloudAdvisorSettings,
+    saveCloudAdvisorSettings, catalogError,
   } = modelSection;
 
+  // The 「Free Team 設定」 links (エージェント編成, the モデル tab) open the Free Team tab here.
+  useEffect(() => (isAdmin ? onFreeTeamDialogRequest(() => {
+    setActiveSection("free-team");
+    rememberTab("free-team");
+  }) : undefined), [isAdmin]);
+
+  // The tab row scrolls sideways on a phone: keep the selected tab in view (only the row scrolls, not the page),
+  // and fade the edge that has more tabs behind it so the row reads as scrollable.
+  const tabRowRef = useRef<HTMLDivElement | null>(null);
+  const [tabEdges, setTabEdges] = useState({ left: false, right: false });
+  const tabRowReady = Boolean(catalog) || catalogError?.kind === "load";
   useEffect(() => {
-    const handleTargetOpen = (event: Event) => {
-      if ((event as CustomEvent<string>).detail === "llm-model") {
-        setExpanded(true);
-      }
+    const row = tabRowRef.current;
+    if (!row) return;
+    const update = () => setTabEdges({ left: row.scrollLeft > 2, right: row.scrollLeft + row.clientWidth < row.scrollWidth - 2 });
+    const tab = row.querySelector<HTMLElement>(`[data-llm-page-tab="${activeSection}"]`);
+    if (tab) {
+      const left = tab.offsetLeft - row.offsetLeft;
+      const right = left + tab.offsetWidth;
+      if (left < row.scrollLeft + 8) row.scrollLeft = Math.max(0, left - 24);
+      else if (right > row.scrollLeft + row.clientWidth - 8) row.scrollLeft = right - row.clientWidth + 24;
+    }
+    update();
+    row.addEventListener("scroll", update, { passive: true });
+    window.addEventListener("resize", update);
+    return () => { row.removeEventListener("scroll", update); window.removeEventListener("resize", update); };
+  }, [activeSection, tabRowReady]);
+
+  // 戻る / 進む between tabs: follow the address.
+  useEffect(() => {
+    const syncTab = () => {
+      const tab = new URL(window.location.href).searchParams.get("tab");
+      const next: LlmSettingsSection = tab === "base" || tab === "routing" || tab === "privacy" || tab === "free-team" ? tab : "roles";
+      setActiveSection(next);
+      if (next === "routing") setModelTab((current) => (current === "language" ? "vision" : current));
+      else if (next === "base") setModelTab("language");
     };
-    window.addEventListener("settings:open-target", handleTargetOpen);
-    return () => window.removeEventListener("settings:open-target", handleTargetOpen);
-  }, [setExpanded]);
+    window.addEventListener("popstate", syncTab);
+    return () => window.removeEventListener("popstate", syncTab);
+  }, [setModelTab]);
+
+  // Opened straight on 認識・生成 (?tab=routing): start on its first use.
+  useEffect(() => {
+    if (initialSection === "routing") setModelTab((tab) => (tab === "language" ? "vision" : tab));
+  }, [initialSection, setModelTab]);
+
+  // The page reads its data once the server answers (the old row read it when opened).
+  useEffect(() => {
+    if (connection === "connected" || connection === "reconnecting") setExpanded(true);
+  }, [connection, setExpanded]);
 
   // 自由入力欄は「カスタム」選択時、または保存済みcustom IDがある場合だけ出す。
   const supportsCustomModel = selectedProvider?.supports_custom_model !== false;
@@ -105,6 +189,8 @@ export function LlmModelSection({ isAdmin = true, initialSection = "roles" }: { 
   const effectiveModel = resolveEffectiveModelId(catalog?.deployment);
   const effectiveLabel = [effectiveProvider, effectiveModel].filter(Boolean).join(" / ");
   const persistedLabel = [current?.provider, current?.model].filter(Boolean).join(" / ");
+  // 会話のモデル（main）。固定deploymentでは有効なrouteを示す。
+  const mainRouteLabel = effectiveLabel || persistedLabel;
   const deploymentHasMetadata = hasDeploymentMetadata(catalog?.deployment);
   const deploymentIsFixed = catalog?.deployment?.fixed === true && Boolean(effectiveProvider);
   // Child panels use the same filtered provider list as the main selector.  This
@@ -160,18 +246,23 @@ export function LlmModelSection({ isAdmin = true, initialSection = "roles" }: { 
       : null;
   const managedLocalRuntimeProfile = selectedModel?.runtime_profile ?? null;
   const sectionItems = [
-    { id: "roles" as const, label: "モデル", description: "役割ごとのモデルと順番" },
-    { id: "base" as const, label: "接続・ローカル", description: "Provider の接続とローカルモデル" },
-    { id: "privacy" as const, label: "Privacy & Advanced", description: "保護とRuntime" },
+    { id: "roles" as const, label: "モデル" },
+    { id: "base" as const, label: "接続・ローカル" },
+    { id: "routing" as const, label: "認識・生成" },
+    { id: "privacy" as const, label: "保護・実行環境" },
+    // Free Team is the administrators' own setting; it was a dialog too wide for its content.
+    ...(isAdmin ? [{ id: "free-team" as const, label: "Free Team" }] : []),
   ];
-  // Routing and Cloud Advisor are reached from a role's 詳細, not from the tab bar.
-  const openDetail = (target: { section: "routing"; tab: "vision" | "audio" | "video" | "clip_ingest" | "project_automation" } | { section: "cloud" } | { section: "base" }) => {
+  // Cloud Advisor is reached from a role's 詳細, not from the tab bar.
+  const openDetail = (target: { section: "routing"; tab: "vision" | "audio" | "video" | "clip_ingest" | "clip_ingest_strong" | "project_automation" } | { section: "cloud" } | { section: "base" }) => {
     setActiveSection(target.section);
+    rememberTab(target.section);
     setModelTab(target.section === "routing" ? target.tab : "language");
   };
 
   const openSection = (section: typeof activeSection) => {
     setActiveSection(section);
+    rememberTab(section);
     if (section === "base") setModelTab("language");
     if (section === "routing" && modelTab === "language") setModelTab("vision");
   };
@@ -190,58 +281,84 @@ export function LlmModelSection({ isAdmin = true, initialSection = "roles" }: { 
     window.requestAnimationFrame(() => document.getElementById(`llm-local-tab-${next}`)?.focus());
   };
 
+  // When only the model list failed, the page keeps its tabs and settings; the list-backed
+  // pickers are simply empty and the notice above them offers a reload.
+  const shownCatalog: LlmModelCatalogResponse | null = catalog ?? (catalogError?.kind === "load" ? EMPTY_CATALOG : null);
+  // Display names from the catalog for the 認識・生成 tiles (「OpenRouter · NVIDIA: Nemotron 3.5 Super VL」).
+  const providerName = (id: string | undefined) => providerLabel(id, shownCatalog?.providers);
+  const modelName = (providerId: string | undefined, modelId: string | undefined) => {
+    if (!modelId) return "";
+    const entry = shownCatalog?.providers.find((item) => item.id === providerId);
+    return [...(entry?.models ?? []), ...(entry?.chat_models ?? [])].find((item) => item.id === modelId)?.label || modelId;
+  };
+  // Without the model list the provider still has its name (static table); the model is shown as an id, marked so.
+  const routeName = (providerId: string | undefined, modelId: string | undefined) => !catalog ? [providerId ? providerName(providerId) : "", modelId ? `モデル ID ${modelId}` : ""].filter(Boolean).join(" · ") : [providerId ? providerName(providerId) : "", modelId ? modelName(providerId, modelId) : ""].filter(Boolean).join(" · ");
+  // 接続・ローカル, 認識・生成 and 保護・実行環境 change shared settings; モデル keeps its own read-only view.
+  const readOnly = !isAdmin && activeSection !== "roles";
+  const failedProviders = (catalog?.providers ?? []).filter((item) => typeof item.error === "string" && item.error.trim() !== "");
+  const { permissions: providerPermissions } = useProviderBilling();
+  const billingContext = useFreeTeamBillingContext();
+  const providerModels = selectedProvider?.models ?? [];
+  const modelGroups: SearchableSelectGroup[] = [
+    ...(!customInputVisible && pickerModelId && !providerModels.some((item) => item.id === pickerModelId)
+      ? [{ label: "現在の設定", options: [{ value: pickerModelId, label: pickerModelId }] }]
+      : []),
+    // この選択が保存するのは提供元の既定モデル（/llm/provider-settings の provider + model、課金の印は付かない）。
+    // なので無料の経路で送れるモデルだけを選べ、会話に使えないモデル（TTS・画像生成など）は出さない。
+    ...pickerGroups(providerPickerModels(selectedProvider ?? { id: provider }, modelsUsableFor(providerModels, "chat"), { permissions: providerPermissions, context: billingContext, note: (item) => modelSourceLabel(item as (typeof providerModels)[number]) })),
+    ...(supportsCustomModel ? [{ label: "そのほか", options: [{ value: CUSTOM_MODEL_OPTION, label: "カスタム（モデルIDを入力）" }] }] : []),
+  ];
+
   return (
-    <Card
-      size="sm"
+    <div
+      className="mx-auto flex w-full max-w-[1400px] flex-col gap-4 px-4 py-4 md:px-6"
       data-settings-surface="language-models"
-      data-settings-disclosure="true"
-      data-settings-target="llm-model"
-      className="rounded-md border-border dark:border-[#333335] bg-card dark:bg-[#1a1a1b] py-0"
+      data-llm-model-page
     >
-      <CardHeader
-        className="cursor-pointer select-none border-b border-border dark:border-[#333335] px-3 py-3 transition-colors hover:bg-muted dark:bg-[#242426]"
-        role="button"
-        tabIndex={0}
-        aria-expanded={expanded}
-        aria-controls="llm-model-content"
-        onClick={() => setExpanded((value) => !value)}
-        onKeyDown={(event) => {
-          if (event.key === "Enter" || event.key === " ") {
-            event.preventDefault();
-            setExpanded((value) => !value);
-          }
-        }}
-      >
-        <CardTitle className="flex items-center justify-between gap-3 text-sm">
-          <span className="flex min-w-0 items-center gap-2">
-            <Bot className="size-4" />
-            <span>言語モデル</span>
-            {current && (
-              <Badge variant="secondary" className="max-w-[260px] truncate">
-                {current.provider} / {current.model}
-              </Badge>
-            )}
-          </span>
-          {expanded ? (
-            <ChevronUp className="size-4 shrink-0" />
-          ) : (
-            <ChevronDown className="size-4 shrink-0" />
-          )}
-        </CardTitle>
-      </CardHeader>
-      {expanded && (
-        <CardContent id="llm-model-content" className="space-y-4 px-3 py-4">
+      <header className="flex flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-border pb-3 dark:border-[#333335]">
+        <Link
+          href="/settings#llm-model"
+          aria-label="設定に戻る"
+          className="inline-flex items-center rounded-[5px] px-1.5 py-0.5 text-xs text-muted-foreground no-underline hover:bg-muted hover:text-foreground"
+        >
+          ‹ 設定
+        </Link>
+        <h1 className="inline-flex shrink-0 items-center gap-1 text-lg font-semibold leading-normal">
+          言語モデル
+          <HelpPopover label="言語モデルについて"><LlmModelHelp /></HelpPopover>
+        </h1>
+        <LlmModelSummary catalog={catalog} loading={loading} error={!catalog && catalogError?.kind === "load"} withHelp />
+      </header>
+      {connection === "reconnecting" && <SettingsReconnectingNotice />}
+      {!catalog && connection === "checking" ? (
+        <SettingsCheckingPlaceholder />
+      ) : !catalog && connection === "connecting" ? (
+        <SettingsConnectingPanel />
+      ) : (
+        <div id="llm-model-content" className="space-y-4">
           {loading ? (
             <div className="flex items-center gap-2 text-sm text-muted-foreground">
               <Loader2 className="size-3 animate-spin" />
               取得中...
             </div>
-          ) : catalog ? (
+          ) : shownCatalog ? (
             <>
+              {!catalog && (
+                <SettingsInlineNotice
+                  tone="error"
+                  action={{ label: "再読み込み", onClick: () => void loadCatalog(false) }}
+                >
+                  モデルの一覧を読み込めませんでした。一覧が要る選択は、読み込み直すと使えます。
+                </SettingsInlineNotice>
+              )}
               <div
+                ref={tabRowRef}
                 role="tablist"
                 aria-label="言語モデル設定"
-                className="sticky top-0 z-10 grid grid-cols-2 gap-1 rounded-md border border-border bg-card/95 p-1 shadow-sm backdrop-blur md:grid-cols-4"
+                data-edge-left={tabEdges.left || undefined}
+                data-edge-right={tabEdges.right || undefined}
+                style={tabEdges.left || tabEdges.right ? { maskImage: `linear-gradient(to right, ${tabEdges.left ? "transparent, #000 28px" : "#000"}, ${tabEdges.right ? "#000 calc(100% - 28px), transparent" : "#000"})`, WebkitMaskImage: `linear-gradient(to right, ${tabEdges.left ? "transparent, #000 28px" : "#000"}, ${tabEdges.right ? "#000 calc(100% - 28px), transparent" : "#000"})` } : undefined}
+                className="relative flex gap-1 overflow-x-auto border-b border-border [scrollbar-width:none] dark:border-[#333335] [&::-webkit-scrollbar]:hidden"
               >
                 {sectionItems.map((item) => (
                   <button
@@ -254,14 +371,14 @@ export function LlmModelSection({ isAdmin = true, initialSection = "roles" }: { 
                     tabIndex={activeSection === item.id ? 0 : -1}
                     onClick={() => openSection(item.id)}
                     onKeyDown={(event) => handleSectionKeyDown(event, item.id)}
-                    className={`rounded-sm border-l-2 px-2.5 py-2 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                    data-llm-page-tab={item.id}
+                    className={`-mb-px shrink-0 whitespace-nowrap border-b-2 px-3 py-2 text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
                       activeSection === item.id
-                        ? "border-l-primary bg-primary/10 text-foreground"
-                        : "border-l-transparent text-muted-foreground hover:bg-muted hover:text-foreground"
+                        ? "border-b-primary font-semibold text-foreground"
+                        : "border-b-transparent text-muted-foreground hover:text-foreground"
                     }`}
                   >
-                    <span className="block text-xs font-medium">{item.label}</span>
-                    <span className="hidden text-[10px] text-muted-foreground sm:block">{item.description}</span>
+                    {item.label}
                   </button>
                 ))}
               </div>
@@ -272,6 +389,11 @@ export function LlmModelSection({ isAdmin = true, initialSection = "roles" }: { 
                 aria-labelledby={`llm-local-tab-${activeSection}`}
                 className="space-y-4"
               >
+              {readOnly && (
+                <p role="status" className="text-xs text-muted-foreground">変更は管理者だけができます。いまの設定を表示しています。</p>
+              )}
+              {/* Users who cannot change settings see the values; every control inside is disabled. */}
+              <fieldset disabled={readOnly} className="contents">
 
               {activeSection === "base" && deploymentHasMetadata && (
                 <div
@@ -287,14 +409,14 @@ export function LlmModelSection({ isAdmin = true, initialSection = "roles" }: { 
                     {effectiveLabel && (
                       <span className="font-medium">有効: {effectiveLabel}</span>
                     )}
-                    {catalog.deployment?.backend && (
+                    {shownCatalog.deployment?.backend && (
                       <span className="text-muted-foreground">
-                        backend: {catalog.deployment.backend}
+                        backend: {shownCatalog.deployment.backend}
                       </span>
                     )}
-                    {catalog.deployment?.transport && (
+                    {shownCatalog.deployment?.transport && (
                       <span className="text-muted-foreground">
-                        transport: {catalog.deployment.transport}
+                        transport: {shownCatalog.deployment.transport}
                       </span>
                     )}
                   </div>
@@ -303,52 +425,87 @@ export function LlmModelSection({ isAdmin = true, initialSection = "roles" }: { 
                       保存済み設定: {persistedLabel}（deploymentの有効設定とは異なります）
                     </p>
                   )}
-                  {catalog.deployment?.reason && (
-                    <p className="text-muted-foreground">理由: {catalog.deployment.reason}</p>
+                  {shownCatalog.deployment?.reason && (
+                    <p className="text-muted-foreground">理由: {shownCatalog.deployment.reason}</p>
                   )}
                 </div>
               )}
-              {activeSection === "base" && engineChangeError && (
+              {catalogError?.kind === "refresh" && (
+                <SettingsInlineNotice
+                  action={refreshing ? undefined : { label: "もう一度", onClick: () => void loadCatalog(true, catalogError.provider ?? provider) }}
+                >
+                  {(shownCatalog.providers.find((item) => item.id === catalogError.provider)?.label ?? catalogError.provider ?? "候補")} の候補を更新できませんでした（前回の一覧を表示しています）
+                </SettingsInlineNotice>
+              )}
+              {activeSection === "base" && failedProviders.length > 0 && (
+                <div className="space-y-1" data-llm-provider-failures>
+                  {failedProviders.map((item) => (
+                    <SettingsInlineNotice
+                      key={item.id}
+                      action={refreshing ? undefined : { label: "再取得", onClick: () => void loadCatalog(true, item.id) }}
+                    >
+                      {item.label || item.id} の候補を取得できませんでした（前回の一覧を表示しています）
+                    </SettingsInlineNotice>
+                  ))}
+                </div>
+              )}
+              {activeSection === "base" && connectionError && (
                 <p role="alert" className="rounded-md border border-destructive/40 bg-destructive/5 p-2 text-xs text-destructive">
-                  LLMエンジン変更に失敗しました: {engineChangeError}
+                  接続・ローカル設定の操作に失敗しました: {connectionError}
                 </p>
               )}
-              {activeSection === "roles" && <LlmModelRoles state={modelSection} onOpenDetail={openDetail} canManage={isAdmin} />}
-              {(activeSection === "routing" || activeSection === "cloud") && (
-                <Button type="button" variant="ghost" size="xs" onClick={() => openSection("roles")}>← 役割 → モデル へ戻る</Button>
+              {activeSection === "roles" && (
+                <>
+                  {isAdmin && <DecisionModelSettingsSection />}
+                  <LlmModelRoles state={modelSection} onOpenDetail={openDetail} canManage={isAdmin} />
+                </>
               )}
-              <Tabs value={modelTab} onValueChange={(value) => setModelTab(value as "language" | "vision" | "audio" | "video" | "clip_ingest" | "project_automation")}>
+              {activeSection === "cloud" && (
+                <Button type="button" variant="ghost" size="xs" onClick={() => openSection("roles")}>‹ モデル へ戻る</Button>
+              )}
+              <Tabs value={modelTab} onValueChange={(value) => setModelTab(value as "language" | "vision" | "audio" | "video" | "clip_ingest" | "clip_ingest_strong" | "project_automation")}>
                 {activeSection === "routing" && (
-                  <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-5" aria-label="用途別Routing一覧">
+                  <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-5" aria-label="用途別の経路の一覧">
                     {[
                       {
                         id: "vision" as const,
-                        label: "Image Recognition",
-                        route: imageMode === "off" ? "Off" : classDrafts.vision.inherit ? "Base Modelを継承" : `${classDrafts.vision.provider} / ${classDrafts.vision.customModel || classDrafts.vision.model}`,
+                        markProvider: imageMode !== "off" && !classDrafts.vision.inherit ? classDrafts.vision.provider : "",
+                        label: "画像認識",
+                        route: imageMode === "off" ? "使わない" : classDrafts.vision.inherit ? "基本モデルを継承" : routeName(classDrafts.vision.provider, classDrafts.vision.customModel || classDrafts.vision.model),
                       },
                       {
                         id: "audio" as const,
-                        label: "Audio Recognition",
-                        route: audioSource === "local-stt" ? `Local STT · ${speechEngine} / ${speechModel}` : audioSource === "inherit" ? "Base Modelを継承" : audioSource === "off" ? "Off" : `${classDrafts.audio.provider} / ${classDrafts.audio.customModel || classDrafts.audio.model}`,
+                        markProvider: audioSource !== "local-stt" && audioSource !== "inherit" && audioSource !== "off" ? classDrafts.audio.provider : "",
+                        label: "音声認識",
+                        route: audioSource === "local-stt" ? `ローカルの音声認識 · ${speechEngineName(speechEngine)} ${speechModel}` : audioSource === "inherit" ? "基本モデルを継承" : audioSource === "off" ? "使わない" : routeName(classDrafts.audio.provider, classDrafts.audio.customModel || classDrafts.audio.model),
                       },
                       {
                         id: "video" as const,
-                        label: "Video Recognition",
+                        markProvider: videoMode === "off" ? "" : classDrafts.video.provider,
+                        label: "動画認識",
                         route: videoMode === "off"
-                          ? "Route: Off"
-                          : `Route: Auto · Runtime: ${mageVl.enabled === false ? "Disabled" : "Enabled"} · ${classDrafts.video.customModel || classDrafts.video.model || mageVl.model}`,
+                          ? "使わない"
+                          : `自動 · 実行環境 ${mageVl.enabled === false ? "無効" : "有効"} · ${modelName(classDrafts.video.provider, classDrafts.video.customModel || classDrafts.video.model || mageVl.model)}`,
                       },
                       {
                         id: "clip_ingest" as const,
-                        label: "Clip Ingest",
-                        route: classDrafts.clip_ingest.inherit ? "Base Modelを継承" : `${classDrafts.clip_ingest.provider} / ${classDrafts.clip_ingest.customModel || classDrafts.clip_ingest.model}`,
+                        markProvider: !classDrafts.clip_ingest.inherit ? classDrafts.clip_ingest.provider : "",
+                        label: "サイト解析（軽量）",
+                        route: classDrafts.clip_ingest.inherit ? "基本モデルを継承" : routeName(classDrafts.clip_ingest.provider, classDrafts.clip_ingest.customModel || classDrafts.clip_ingest.model),
+                      },
+                      {
+                        id: "clip_ingest_strong" as const,
+                        markProvider: !classDrafts.clip_ingest_strong.inherit ? classDrafts.clip_ingest_strong.provider : "",
+                        label: "サイト解析（高精度）",
+                        route: classDrafts.clip_ingest_strong.inherit ? "軽量と同じ" : routeName(classDrafts.clip_ingest_strong.provider, classDrafts.clip_ingest_strong.customModel || classDrafts.clip_ingest_strong.model),
                       },
                       {
                         id: "project_automation" as const,
-                        label: "Project Automation",
+                        markProvider: !projectAutomationDraft.inherit ? projectAutomationDraft.provider : "",
+                        label: "Project 自動化",
                         route: projectAutomationDraft.inherit
-                          ? "Base Modelを継承"
-                          : `${projectAutomationDraft.provider || "未設定"} / ${projectAutomationDraft.customModel || projectAutomationDraft.model || "未設定"}`,
+                          ? "基本モデルを継承"
+                          : (projectAutomationDraft.provider ? routeName(projectAutomationDraft.provider, projectAutomationDraft.customModel || projectAutomationDraft.model) || "未設定" : "未設定"),
                       },
                     ].map((item) => (
                       <button
@@ -360,22 +517,23 @@ export function LlmModelSection({ isAdmin = true, initialSection = "roles" }: { 
                         className={`min-h-16 rounded-sm border border-l-2 px-3 py-2 text-left transition-colors ${modelTab === item.id ? "border-l-primary bg-primary/10" : "border-l-transparent bg-muted/35 hover:bg-muted"}`}
                       >
                         <span className="block text-xs font-medium">{item.label}</span>
-                        <span className="mt-1 block truncate text-[10px] text-muted-foreground">{item.route}</span>
+                        <span className="mt-1 block truncate text-[10px] text-muted-foreground">{item.markProvider && <ProviderMark id={item.markProvider} label={providerName(item.markProvider)} className="size-4 inline-grid align-middle mr-1" />}{item.route}</span>
                       </button>
                     ))}
                   </div>
                 )}
-                 <TabsList variant="line" className={`w-full justify-start gap-1 rounded-none border-b border-border p-0 ${activeSection === "privacy" || activeSection === "cloud" || activeSection === "roles" ? "hidden" : ""}`}>
+                 <TabsList variant="line" className={`w-full justify-start gap-1 rounded-none border-b border-border p-0 hidden`}>
                   {activeSection === "base" && <TabsTrigger value="language">基本モデル</TabsTrigger>}
                   {activeSection === "routing" && <TabsTrigger value="vision">画像認識</TabsTrigger>}
                   {activeSection === "routing" && <TabsTrigger value="audio">音声認識</TabsTrigger>}
                   {activeSection === "routing" && <TabsTrigger value="video">動画認識</TabsTrigger>}
-                  {activeSection === "routing" && <TabsTrigger value="clip_ingest">クリップ取り込み</TabsTrigger>}
-                  {activeSection === "routing" && <TabsTrigger value="project_automation">Project Automation</TabsTrigger>}
+                  {activeSection === "routing" && <TabsTrigger value="clip_ingest">サイト解析（軽量）</TabsTrigger>}
+                  {activeSection === "routing" && <TabsTrigger value="clip_ingest_strong">サイト解析（高精度）</TabsTrigger>}
+                  {activeSection === "routing" && <TabsTrigger value="project_automation">Project 自動化</TabsTrigger>}
                 </TabsList>
 
                 {activeSection === "routing" && <LlmMediaModelTabs
-                  catalog={selectionCatalog ?? catalog}
+                  catalog={selectionCatalog ?? shownCatalog}
                   classDrafts={classDrafts}
                   setClassDrafts={setClassDrafts}
                   savingRouting={savingRouting}
@@ -405,10 +563,27 @@ export function LlmModelSection({ isAdmin = true, initialSection = "roles" }: { 
                   />
                 )}
                 <TabsContent value="language" className={activeSection === "base" ? "mt-3 space-y-3" : "hidden"}>
-              <div className={modelTab === "language" ? "grid gap-3 md:grid-cols-[220px_1fr]" : "hidden"}>
-                <div className="space-y-1">
-                  <Label className="text-xs">プロバイダー</Label>
-                  <AppSelect
+              <div className="space-y-1">
+                <p className="text-sm">
+                  現在の会話のモデル: <span title={mainRouteLabel}>{(effectiveProvider || current?.provider) && <ProviderMark id={(effectiveProvider || current?.provider)!} label={providerName(effectiveProvider || current?.provider)} className="size-4 inline-grid align-middle mr-1" />}{(effectiveProvider || current?.provider) ? routeName(effectiveProvider || current?.provider, effectiveModel || current?.model) : "未取得"}</span>
+                  {isAdmin && (
+                    <button
+                      type="button"
+                      className="ml-2 border-0 bg-transparent p-0 text-xs text-primary underline"
+                      onClick={() => router.push(agentCompositionHref("chat"))}
+                    >
+                      （エージェント編成で変更 →）
+                    </button>
+                  )}
+                </p>
+              </div>
+              <div className="grid min-w-0 grid-cols-1 gap-3 md:grid-cols-[220px_1fr]">
+                <div className="min-w-0 space-y-1">
+                  <div className="inline-flex items-center gap-1">
+                    <Label className="text-xs">接続設定を見るプロバイダー</Label>
+                    <HelpPopover label="接続設定を見るプロバイダー">ここで選んでも会話のモデルは切り替わりません。選んだプロバイダー・モデルの接続とローカルruntimeだけを設定します。</HelpPopover>
+                  </div>
+                  <div className="flex items-center gap-1"><ProviderMark id={provider} label={providerName(provider)} className="size-4" /><AppSelect
                     aria-label="LLMプロバイダー"
                     value={provider}
                     onChange={(event) => handleProviderChange(event.target.value)}
@@ -420,34 +595,25 @@ export function LlmModelSection({ isAdmin = true, initialSection = "roles" }: { 
                         {item.label}
                       </option>
                     ))}
-                  </AppSelect>
+                  </AppSelect></div>
                 </div>
-                <div className="space-y-1">
+                <div className="min-w-0 space-y-1">
                   <Label className="text-xs">モデル</Label>
-                  <AppSelect
+                  <SearchableSelect
                     aria-label="LLMモデル"
                     value={customInputVisible ? CUSTOM_MODEL_OPTION : pickerModelId}
-                    onChange={(event) => {
-                      if (event.target.value === CUSTOM_MODEL_OPTION) {
+                    groups={modelGroups}
+                    onValueChange={(value) => {
+                      if (value === CUSTOM_MODEL_OPTION) {
                         setCustomPickedProvider(provider);
                         return;
                       }
                       setCustomPickedProvider(null);
-                      handleModelChange(event.target.value);
+                      handleModelChange(value);
                     }}
-                    disabled={saving}
-                    className="h-8 w-full rounded-lg border border-input bg-transparent px-2.5 text-sm outline-none focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/50 dark:bg-input/30"
-                  >
-                    {!customInputVisible && pickerModelId && !(selectedProvider?.models ?? []).some((item) => item.id === pickerModelId) && (
-                      <option value={pickerModelId}>{pickerModelId}</option>
-                    )}
-                    {(selectedProvider?.models ?? []).map((item) => (
-                      <option key={item.id} value={item.id}>
-                        {item.label}{modelSourceLabel(item) ? ` (${modelSourceLabel(item)})` : ""}
-                      </option>
-                    ))}
-                    {supportsCustomModel && <option value={CUSTOM_MODEL_OPTION}>カスタム（モデルIDを入力）</option>}
-                  </AppSelect>
+                    disabled={saving || !catalog}
+                    className="w-full"
+                  />
                 </div>
               </div>
 
@@ -477,10 +643,7 @@ export function LlmModelSection({ isAdmin = true, initialSection = "roles" }: { 
                   value={customModel}
                   onChange={(event) => handleCustomModelChange(event.target.value)}
                   onKeyDown={(event) => {
-                    if (event.key === "Enter") {
-                      event.preventDefault();
-                      handleCustomModelConfirm();
-                    }
+                    if (event.key === "Enter") event.preventDefault();
                   }}
                   placeholder="候補にないモデルIDを直接入力"
                   disabled={saving}
@@ -526,16 +689,23 @@ export function LlmModelSection({ isAdmin = true, initialSection = "roles" }: { 
                   onStart={startLocalRuntimePrepare}
                 />
               )}
+              {showManagedLocalRuntimePanel
+                && localRuntimePrepared(localRuntimeStatus)
+                && !(current?.provider === provider && current.model === selectedModelId) && (
+                  <p role="status" className="text-xs text-muted-foreground">
+                    準備できています。会話に使うには、エージェント編成でこのモデルを選びます。
+                  </p>
+                )}
                 </TabsContent>
               </Tabs>
 
               <div className={activeSection === "privacy" ? "space-y-4" : "hidden"} aria-hidden={activeSection !== "privacy"}>
-                  <div className="inline-flex items-center gap-1">
-                    <h3 className="text-sm font-medium">Privacy & Advanced</h3>
-                    <HelpPopover label="Privacy & Advanced">
-                      外部送信の保護、Provider表示、固有Routing、ローカルRuntimeを管理します。
+                  <p className="inline-flex items-center gap-1 text-xs text-muted-foreground">
+                    外部への送信の保護と、ローカルの実行環境です。
+                    <HelpPopover label="保護・実行環境について">
+                      外部への送信の保護、提供元の表示、提供元ごとの経路、ローカルの実行環境を管理します。
                     </HelpPopover>
-                  </div>
+                  </p>
                   {activeSection === "privacy" && <EmbeddingRuntimePanel isAdmin={isAdmin} />}
                   <LlmProviderVisibilitySettings
                     providers={catalog?.providers ?? []}
@@ -632,8 +802,11 @@ export function LlmModelSection({ isAdmin = true, initialSection = "roles" }: { 
                   />
               </div>
 
+              {activeSection === "free-team" && isAdmin && <FreeTeamSettingsPanel />}
+
               <div className={activeSection === "cloud" ? "block" : "hidden"} aria-hidden={activeSection !== "cloud"}>
                 <LlmCloudAdvisorSettings
+                  isAdmin={isAdmin}
                   value={cloudAdvisor}
                   onChange={setCloudAdvisor}
                   onSave={saveCloudAdvisorSettings}
@@ -655,11 +828,11 @@ export function LlmModelSection({ isAdmin = true, initialSection = "roles" }: { 
 
               <div className={activeSection === "base" ? "block" : "hidden"} aria-hidden={activeSection !== "base"}>
               <LlmModelGroupsPanel
-                catalog={selectionCatalog ?? catalog}
+                catalog={selectionCatalog ?? shownCatalog}
                 imageMode={imageMode}
                 setImageMode={setImageMode}
                 classDrafts={classDrafts}
-                setClassDrafts={setClassDrafts}
+                setClassDrafts={(update) => setClassDrafts((previous) => ({ ...previous, ...(typeof update === "function" ? update(previous) : update) }))}
                 savingRouting={savingRouting}
                 connection={{
                   selectedModelId,
@@ -675,9 +848,13 @@ export function LlmModelSection({ isAdmin = true, initialSection = "roles" }: { 
                   showConnectionSettings,
                   showReasoningEffort,
                   handleProviderSettingsSave,
+                  unsavableReason: catalog ? null : UNLOADED_REASON,
                 }}
               />
               </div>
+
+              {activeSection === "base" && provider === "hiapi" && <HiapiCampaignSettings isAdmin={isAdmin} />}
+              {activeSection === "base" && isFreeCloudProvider(provider) && <FreeCloudSettings provider={provider} isAdmin={isAdmin} />}
 
               {activeSection === "base" && <div className="flex flex-wrap items-center gap-2">
                 {selectedProvider?.selection_kind !== "routing_profile" && <Button
@@ -695,14 +872,9 @@ export function LlmModelSection({ isAdmin = true, initialSection = "roles" }: { 
                     保存中...
                   </span>
                 )}
-                {selectedProvider?.error && (
-                  <span className="text-xs text-amber-600">
-                    動的取得失敗: {selectedProvider.error}
-                  </span>
-                )}
                 {selectedProvider?.availability?.state === "standby" && (
                   <span className="text-xs text-muted-foreground" role="status">
-                    {selectedProvider.availability.message || "停止中（送信時に自動起動）"}
+                    {/[ぁ-んァ-ヶ一-龠]/.test(selectedProvider.availability.message ?? "") ? selectedProvider.availability.message : "停止中（送信時に自動起動）"}
                   </span>
                 )}
                 {selectedProvider && !selectedProvider.refreshed && (
@@ -754,7 +926,7 @@ export function LlmModelSection({ isAdmin = true, initialSection = "roles" }: { 
                         />
                       </div>
                       <div className="flex justify-between gap-3 text-xs text-muted-foreground">
-                        <span>{task.message || task.status}</span>
+                        <span>{task.error ? "ダウンロードできませんでした" : task.done ? "完了しました" : "ダウンロード中"}</span>
                         <span>
                           {percent}% {formatBytes(task.completed)} / {formatBytes(task.total)}
                         </span>
@@ -837,7 +1009,7 @@ export function LlmModelSection({ isAdmin = true, initialSection = "roles" }: { 
                           className="min-w-0 flex-1 text-left"
                         >
                           <div className="flex items-center justify-between gap-2">
-                            <p className="truncate text-xs font-medium">{item.label}</p>
+                            <p className="truncate text-xs font-medium"><ProviderMark id={provider} label={providerName(provider)} className="size-4 inline-grid align-middle mr-1" />{item.label}</p>
                             {modelSourceLabel(item) && (
                               <Badge
                                 variant={item.source === "pull-suggested" ? "secondary" : "default"}
@@ -859,8 +1031,8 @@ export function LlmModelSection({ isAdmin = true, initialSection = "roles" }: { 
                             className="size-8 shrink-0 text-muted-foreground hover:text-destructive"
                             onClick={() => void deleteOllamaModel(item.id)}
                             disabled={Boolean(deletingModel)}
-                            title={`Delete ${item.id}`}
-                            aria-label={`Delete ${item.id}`}
+                            title={`${item.id} を削除`}
+                            aria-label={`${item.id} を削除`}
                           >
                             {isDeleting ? (
                               <Loader2 className="size-3 animate-spin" />
@@ -877,6 +1049,7 @@ export function LlmModelSection({ isAdmin = true, initialSection = "roles" }: { 
 
               {activeSection === "base" && <Separator />}
 
+              </fieldset>
               </div>
               {sectionItems
                 .filter((item) => item.id !== activeSection)
@@ -890,13 +1063,21 @@ export function LlmModelSection({ isAdmin = true, initialSection = "roles" }: { 
                   />
                 ))}
             </>
+          ) : catalogError ? (
+            <SettingsInlineNotice
+              tone="error"
+              action={{ label: "再読み込み", onClick: () => void loadCatalog(false) }}
+            >
+              モデルの一覧を読み込めませんでした。少し待ってから読み込み直してください。
+            </SettingsInlineNotice>
           ) : (
-            <Button size="sm" variant="outline" onClick={() => loadCatalog(true)}>
-              取得
-            </Button>
+            <div className="flex items-center gap-2 text-sm text-muted-foreground">
+              <Loader2 className="size-3 animate-spin" />
+              取得中...
+            </div>
           )}
-        </CardContent>
+        </div>
       )}
-    </Card>
+    </div>
   );
 }

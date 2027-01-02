@@ -3,6 +3,7 @@
 ``create_all`` と ``stamp head`` の組み合わせは、既存テーブルを未管理の
 まま最新扱いにできるため使用しない。新規DBも既存DBも ``upgrade head``
 だけで処理し、migration履歴が壊れている場合は非ゼロ終了する。
+旧 Agent runtime の削除と未完了行の記録も Alembic migration で行う。
 """
 
 from __future__ import annotations
@@ -29,6 +30,7 @@ from sqlalchemy.engine import URL  # noqa: E402
 
 def _alembic_config(url: URL) -> Config:
     config = Config(str(ROOT / "alembic.ini"))
+    config.attributes["bound_database_url"] = True
     config.set_main_option("script_location", str(ROOT / "alembic"))
     # ConfigParser treats percent signs as interpolation markers. URL.create
     # correctly escapes credentials, therefore double the signs only for the
@@ -70,7 +72,6 @@ def main() -> int:
         print("[db-schema] alembic upgrade head")
         command.upgrade(config, "head")
         _verify_head(config, engine)
-        seed_default_character(engine)
         print("[db-schema] migration head verified")
         return 0
     except Exception as exc:
@@ -78,54 +79,6 @@ def main() -> int:
         return 1
     finally:
         engine.dispose()
-
-
-def seed_default_character(engine) -> None:
-    """既定の案件管理キャラクターがなければ投入する。"""
-    from sqlalchemy.orm import Session
-    from sqlalchemy import and_, or_, select
-    from src.models.ecc_models import Character
-
-    with Session(engine) as session:
-        if session.scalar(
-            select(Character).where(
-                or_(
-                    Character.slug == "project_manager",
-                    and_(
-                        Character.name == "案件管理アシスタント",
-                        Character.character_type == "assistant",
-                    ),
-                )
-            )
-        ):
-            return
-        session.add(
-            Character(
-                name="シビュラ",
-                slug="project_manager",
-                character_type="assistant",
-                system_prompt=(
-                    "通常チャットに答えつつ、ユーザーが案件・タスク・WBS・進捗・予定・台帳などの"
-                    "管理作業を求めた時だけ、AoiTalk の Project を案件の基準IDとして扱って支援する。\n"
-                    "日本語で簡潔、実務的、結論先出しで応答する。"
-                ),
-                greeting="案件まわり、確認する？",
-                invalid_content_reply="その内容は扱えない。別の形で整理しよう。",
-                fallback_reply="うまく整理できなかった。対象案件か、やりたい操作をもう少し具体的に教えて。",
-                goodbye_reply="また必要になったら呼んで。",
-                recognition_aliases=[
-                    "シビュラ",
-                    "案件管理",
-                    "案件管理アシスタント",
-                    "プロジェクト管理",
-                    "進行管理",
-                    "PM",
-                ],
-                is_enabled=True,
-            )
-        )
-        session.commit()
-        print("[db-schema] seeded default character: project_manager")
 
 
 if __name__ == "__main__":

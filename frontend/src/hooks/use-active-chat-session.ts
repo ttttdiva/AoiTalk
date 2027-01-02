@@ -14,6 +14,7 @@ import {
   groupChatSessionsByProject,
   sortChatSessions,
 } from "@/lib/chat-session-view";
+import { jobWorkSessionOf } from "@/lib/job-work-session";
 import {
   safeLocalStorageGetItem,
   safeLocalStorageRemoveItem,
@@ -78,9 +79,10 @@ export function useActiveChatSession({
       const savedView = safeLocalStorageGetItem("aoitalk-chat-history-view");
       const view = savedView === "project" ? "project" : "timeline";
       const projectNameById = new Map(allProjects.map((project) => [project.id, project.name]));
+      const historySessions = sessions.filter((session) => !jobWorkSessionOf(session));
       const ordered = view === "project"
-        ? flattenChatSessionGroups(groupChatSessionsByProject(sessions, projectNameById))
-        : sortChatSessions(sessions);
+        ? flattenChatSessionGroups(groupChatSessionsByProject(historySessions, projectNameById))
+        : sortChatSessions(historySessions);
       const nextId = getAdjacentChatSessionId(
         ordered,
         activeSessionIdRef.current,
@@ -94,18 +96,27 @@ export function useActiveChatSession({
     return () => window.removeEventListener("keydown", handleSessionShortcut);
   }, [allProjects, sessions]);
 
-  useEffect(() => {
+  // The route's `s` parameter drives the active session whenever it changes.
+  // This follows a prop, so it is adjusted during render (comparing with the
+  // previous value) instead of an effect.
+  const [syncedSearchParamSessionId, setSyncedSearchParamSessionId] = useState(
+    searchParamSessionId,
+  );
+  if (syncedSearchParamSessionId !== searchParamSessionId) {
+    setSyncedSearchParamSessionId(searchParamSessionId);
     setActiveSessionId(searchParamSessionId);
-  }, [searchParamSessionId]);
+  }
 
+  // A route-created session requested by the provider becomes active at once;
+  // the provider is told it was consumed after the commit.
+  if (requestedSessionId && activeSessionId !== requestedSessionId) {
+    setActiveSessionId(requestedSessionId);
+  }
   useEffect(() => {
     if (!requestedSessionId) return;
-    if (activeSessionId !== requestedSessionId) {
-      activeSessionIdRef.current = requestedSessionId;
-      setActiveSessionId(requestedSessionId);
-    }
+    activeSessionIdRef.current = requestedSessionId;
     onRequestedSessionConsumed?.();
-  }, [activeSessionId, onRequestedSessionConsumed, requestedSessionId]);
+  }, [onRequestedSessionConsumed, requestedSessionId]);
 
   useEffect(() => {
     const syncActiveSessionId = () => {

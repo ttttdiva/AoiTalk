@@ -62,9 +62,9 @@ export function LlmExternalPrivacySettings({ value, onChange, onSave, saving = f
             </AppSelect>
           </label>
           <label className="space-y-1 text-xs">
-            <Label>raw media</Label>
+            <Label>画像・音声などの元データ</Label>
             <AppSelect
-              aria-label="raw mediaの扱い"
+              aria-label="画像・音声などの元データの扱い"
               value={value.raw_media_policy ?? "block"}
               disabled={saving}
               onChange={(event) => update("raw_media_policy", event.target.value as ExternalModelPrivacySettings["raw_media_policy"])}
@@ -77,7 +77,7 @@ export function LlmExternalPrivacySettings({ value, onChange, onSave, saving = f
         </div>
         <label className="flex items-center gap-2 text-xs">
           <Checkbox checked={value.semantic_redaction_enabled !== false} disabled={saving} onCheckedChange={(checked) => update("semantic_redaction_enabled", checked === true)} />
-          意味ベースのマスキングを使う（trusted local sidecarのみ）
+          意味から判断して伏せ字にする（信頼したローカルの補助モデルだけで処理）
         </label>
         <label className="flex items-center gap-2 text-xs">
           <Checkbox checked={value.notify !== false} disabled={saving} onCheckedChange={(checked) => update("notify", checked === true)} />
@@ -85,9 +85,9 @@ export function LlmExternalPrivacySettings({ value, onChange, onSave, saving = f
         </label>
         <div className="grid gap-3 md:grid-cols-2">
           <label className="space-y-1 text-xs">
-            <Label>ローカルマスキングprovider</Label>
+            <Label>伏せ字に使うローカルのプロバイダー</Label>
             <AppSelect
-              aria-label="ローカルマスキングprovider"
+              aria-label="伏せ字に使うローカルのプロバイダー"
               value={value.local_provider ?? "openai_compatible_local"}
               disabled={saving}
               onChange={(event) => update("local_provider", event.target.value)}
@@ -95,23 +95,23 @@ export function LlmExternalPrivacySettings({ value, onChange, onSave, saving = f
             >
               <option value="ollama">Ollama</option>
               <option value="sglang">SGLang</option>
-              <option value="openai_compatible_local">OpenAI-compatible local</option>
+              <option value="openai_compatible_local">OpenAI 互換（ローカル）</option>
             </AppSelect>
           </label>
           <label className="space-y-1 text-xs">
-            <Label>ローカルマスキングモデル</Label>
+            <Label>伏せ字に使うローカルのモデル</Label>
             {localModelOptions.length > 0 ? (
               <AppSelect
-                aria-label="ローカルマスキングモデル"
+                aria-label="伏せ字に使うローカルのモデル"
                 value={value.local_model ?? ""}
                 disabled={saving}
                 onChange={(event) => update("local_model", event.target.value)}
                 className="h-8 w-full rounded-lg border border-input bg-transparent px-2 text-sm"
               >
-                <option value="">自動選択（provider設定）</option>
+                <option value="">自動選択（プロバイダーの設定に従う）</option>
                 {localModelOptions.map((option) => (
                   <option key={`${option.provider}:${option.id}`} value={option.id}>
-                    {option.label || option.id} ({option.provider})
+                    {option.label || option.id}
                   </option>
                 ))}
               </AppSelect>
@@ -120,7 +120,7 @@ export function LlmExternalPrivacySettings({ value, onChange, onSave, saving = f
             )}
           </label>
           <label className="space-y-1 text-xs">
-            <Label>追加でマスクする語句（カンマ区切り）</Label>
+            <Label>ほかに伏せ字にする語句（カンマ区切り）</Label>
             <Input value={(value.redaction_terms ?? []).join(", ")} disabled={saving} onChange={(event) => update("redaction_terms", event.target.value.split(",").map((item) => item.trim()).filter(Boolean))} className="h-8" />
           </label>
         </div>

@@ -1,6 +1,7 @@
 "use client";
 
 import type { Dispatch, SetStateAction } from "react";
+import { effortLabel } from "@/lib/effort-labels";
 import { Cloud, ShieldCheck, ShieldOff, Sparkles } from "lucide-react";
 
 import { AppSelect } from "@/components/ui/app-select";
@@ -23,6 +24,8 @@ type Props = {
   saving?: boolean;
   privacy?: ExternalModelPrivacySettings | null;
   providerOptions?: CloudAdvisorProviderOption[];
+  /** The masking-model notice is for administrators, who can fix it. */
+  isAdmin?: boolean;
   chatgptWeb?: {
     profile_dir?: string;
     response_timeout_seconds?: number;
@@ -30,15 +33,9 @@ type Props = {
   } | null;
 };
 
-const REASONING_EFFORTS = [
-  ["none", "None"],
-  ["minimal", "Minimal"],
-  ["low", "Low"],
-  ["medium", "Medium"],
-  ["high", "High"],
-  ["xhigh", "XHigh"],
-  ["max", "Max"],
-] as const;
+const REASONING_EFFORTS = (["none", "minimal", "low", "medium", "high", "xhigh", "max"] as const).map(
+  (id) => [id, effortLabel(id)] as const,
+);
 
 function privacyModeLabel(
   mode: ExternalModelPrivacySettings["mode"] | undefined,
@@ -80,6 +77,7 @@ export function LlmCloudAdvisorSettings({
   privacy,
   providerOptions = [],
   chatgptWeb,
+  isAdmin = true,
 }: Props) {
   const mode = value.mode ?? "disabled";
   const provider = value.provider ?? providerOptions[0]?.id ?? "openai";
@@ -258,7 +256,7 @@ export function LlmCloudAdvisorSettings({
             >
               <ShieldOff className="mt-0.5 size-3.5 shrink-0" />
               ローカル限定のためCloud
-              Advisorへの外部送信はfail-closedで拒否されます。モードを変更して保存するまで相談は実行されません。
+              Advisorへの外部送信は、安全のため拒否されます。モードを変更して保存するまで相談は実行されません。
             </p>
           ) : (
             <p className="flex items-start gap-2 text-[11px] text-muted-foreground">
@@ -268,14 +266,15 @@ export function LlmCloudAdvisorSettings({
               Privacy Gatewayで確認・マスキングされます。
             </p>
           )}
-          {semanticConfigIncomplete && !failClosed && (
+          {isAdmin && semanticConfigIncomplete && !failClosed && (
             <p
               role="alert"
               className="text-[11px] text-amber-700 dark:text-amber-400"
             >
-              専用のローカル意味マスキングモデルが未設定です。Protected送信は
-              fail-closedになります。Privacy &amp; Advancedでlocal provider/modelと
-              非推論プロファイルを設定してください。
+              機密情報を隠すための専用のローカルモデルがまだ設定されていません。
+              このままでは、保護が必要な内容は外部へ送られません。
+              「設定 › 言語モデル › 保護・実行環境」で、ローカルのモデルと
+              推論を使わない設定を選んでください。
             </p>
           )}
         </div>

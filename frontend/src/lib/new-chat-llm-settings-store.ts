@@ -5,6 +5,7 @@ import {
 } from "@/lib/chat-llm-settings";
 import { assertPendingHandoffApplied, buildHandoffSettingsPatch } from "@/lib/chat-session-route-handoff";
 import { hasExplicitSessionRoute } from "@/lib/chat-session-route";
+import { hasRouteBilling } from "@/lib/model-role-billing";
 import {
   CHAT_COMPOSER_DRAFT_MAX_AGE_MS,
   CHAT_COMPOSER_DRAFT_SCHEMA_VERSION,
@@ -114,8 +115,19 @@ function isSessionMainRoute(
   return (
     (route.provider === undefined || typeof route.provider === "string") &&
     (route.model === undefined || typeof route.model === "string") &&
-    (route.effort === undefined || typeof route.effort === "string")
+    (route.effort === undefined || typeof route.effort === "string") &&
+    (route.billing === undefined || typeof route.billing === "string")
   );
+}
+
+/** Only "paid" is a mark (and only on OpenAI / OpenRouter); anything else is the free route without the key. */
+function sanitizeRouteBilling(
+  route: NonNullable<SessionLlmSettings["main_route"]>,
+): NonNullable<SessionLlmSettings["main_route"]> {
+  const { billing, ...rest } = route;
+  return billing === "paid" && hasRouteBilling(route.provider)
+    ? { ...rest, billing: "paid" }
+    : rest;
 }
 
 function isComposerDraftActive(draft: ChatComposerDraft): boolean {
@@ -215,7 +227,9 @@ function parsePersistedSettings(value: unknown): SessionLlmSettings | null {
   }
 
   const settings: SessionLlmSettings = {
-    main_route: rawSettings.main_route ? { ...rawSettings.main_route } : {},
+    main_route: rawSettings.main_route
+      ? sanitizeRouteBilling({ ...rawSettings.main_route })
+      : {},
   };
   return settings;
 }
@@ -225,6 +239,26 @@ function hasMeaningfulPending(settings: SessionLlmSettings): boolean {
   return Boolean(route?.provider?.trim() || route?.model?.trim());
 }
 
+/**
+ * A patch that moves to another provider / model is the free route unless it says otherwise: the paid mark
+ * of the previous route must not follow it (the server merges the same way).
+ */
+function mergeMainRoute(
+  current: SessionLlmSettings["main_route"],
+  patch: NonNullable<SessionLlmSettings["main_route"]>,
+): NonNullable<SessionLlmSettings["main_route"]> {
+  const movesRoute =
+    ("provider" in patch && patch.provider !== current?.provider) ||
+    ("model" in patch && patch.model !== current?.model);
+  let base = current;
+  if (movesRoute && !("billing" in patch) && current?.billing) {
+    const { billing: previousBilling, ...rest } = current;
+    void previousBilling;
+    base = rest;
+  }
+  return { ...base, ...patch };
+}
+
 function mergeSettings(
   current: SessionLlmSettings,
   patch: Partial<SessionLlmSettings>,
@@ -232,7 +266,7 @@ function mergeSettings(
   const next: SessionLlmSettings = {
     main_route:
       patch.main_route !== undefined
-        ? { ...current.main_route, ...patch.main_route }
+        ? mergeMainRoute(current.main_route, patch.main_route)
         : current.main_route,
   };
   if (patch.legacy !== undefined) next.legacy = patch.legacy;
@@ -278,11 +312,8 @@ function loadSettingsFromStorage(scope: SettingsScope): void {
 
   bindDraftLifecycle(scope);
 
-  if (!isNewChatDraftActive(scope.userId)) {
-    removeStoredSettings(getStorageKey(scope.userId, scope.key));
-    return;
-  }
-
+  // 下書きが空でも、保存済みのモデル選択は再読み込みで復元する
+  // （モデルだけ選んで文章を書いていない新規会話でも消えない）。
   const storageKey = getStorageKey(scope.userId, scope.key);
   if (!storageKey) return;
 
@@ -315,13 +346,6 @@ function loadSettingsFromStorage(scope: SettingsScope): void {
 export function hydratePendingNewChatLlmSettings(userId?: string | null): void {
   const scope = getSettingsScope(NEW_CHAT_LLM_SETTINGS_KEY, userId);
   loadSettingsFromStorage(scope);
-  if (scope.userId && !isNewChatDraftActive(scope.userId)) {
-    const hadPending = pendingByScope.delete(scope.scopeKey);
-    removeStoredSettings(getStorageKey(scope.userId, scope.key));
-    if (hadPending) {
-      notify(scope.scopeKey);
-    }
-  }
 }
 
 export function getPendingNewChatLlmSettings(

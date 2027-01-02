@@ -18,6 +18,17 @@ import { memoryApi } from "../../../lib/memory-api";
 import { ScreenHeader } from "../../../components/screen-header";
 import type { ScopedMemory } from "../../../types/api";
 
+type PersonalFact = { category: string; field: string; value: string; observed_on: string };
+
+function readPersonalFact(memory: ScopedMemory): PersonalFact | undefined {
+  const fact = memory.structured_data?.personal_fact;
+  if (!fact || typeof fact !== "object" || Array.isArray(fact)) return undefined;
+  const data = fact as Record<string, unknown>;
+  if (typeof data.category !== "string" || typeof data.field !== "string" || typeof data.value !== "string") return undefined;
+  return { category: data.category, field: data.field, value: data.value,
+    observed_on: typeof data.observed_on === "string" ? data.observed_on : "" };
+}
+
 type EditingState = {
   mode: "create" | "edit";
   memory?: ScopedMemory;
@@ -39,6 +50,7 @@ export default function SettingsMemoryScreen() {
   const [editing, setEditing] = useState<EditingState | null>(null);
   const [draftContent, setDraftContent] = useState("");
   const [draftMemoryType, setDraftMemoryType] = useState("fact");
+  const [draftFact, setDraftFact] = useState<PersonalFact | undefined>();
 
   const activeCount = useMemo(
     () => memories.filter((memory) => memory.status === "active").length,
@@ -52,7 +64,7 @@ export default function SettingsMemoryScreen() {
     }
     setLoading(true);
     try {
-      setMemories(await memoryApi.list());
+      setMemories(await memoryApi.list({ scope: "user" }));
     } catch (error) {
       Alert.alert(
         "User Memory",
@@ -74,12 +86,14 @@ export default function SettingsMemoryScreen() {
   const openCreateDialog = useCallback(() => {
     setDraftContent("");
     setDraftMemoryType("fact");
+    setDraftFact(undefined);
     setEditing({ mode: "create" });
   }, []);
 
   const openEditDialog = useCallback((memory: ScopedMemory) => {
     setDraftContent(memory.content);
     setDraftMemoryType(memory.memory_type || "fact");
+    setDraftFact(readPersonalFact(memory));
     setEditing({ mode: "edit", memory });
   }, []);
 
@@ -89,9 +103,16 @@ export default function SettingsMemoryScreen() {
   }, [saving]);
 
   const saveMemory = useCallback(async () => {
-    const content = draftContent.trim();
-    const memoryType = draftMemoryType.trim() || "fact";
-    if (!content) {
+    const content = draftFact ? draftFact.category.trim() + " / " + draftFact.field.trim() + ": " + draftFact.value.trim() : draftContent.trim();
+    const memoryType = draftFact ? "fact" : draftMemoryType.trim() || "fact";
+    const structuredData = draftFact ? {
+      ...(editing?.memory?.structured_data ?? {}),
+      personal_fact: {
+        category: draftFact.category.trim(), field: draftFact.field.trim(), value: draftFact.value.trim(),
+        ...(draftFact.observed_on.trim() ? { observed_on: draftFact.observed_on.trim() } : {}),
+      },
+    } : undefined;
+    if (!content || (draftFact && !(draftFact.category.trim() && draftFact.field.trim() && draftFact.value.trim()))) {
       Alert.alert("User Memory", "メモリ内容を入力してください。");
       return;
     }
@@ -104,20 +125,18 @@ export default function SettingsMemoryScreen() {
           content,
           scope: "user",
           memoryType,
+          ...(structuredData ? { structuredData } : {}),
           status: "active",
         });
-        setMemories((prev) => [created, ...prev]);
+        setMemories((prev) => [created, ...prev.filter((item) => item.id !== created.id && !(created.dedupe_key && item.dedupe_key === created.dedupe_key))]);
       } else if (editing.memory) {
         const updated = await memoryApi.update(editing.memory.id, {
           version: editing.memory.version,
           content,
           memoryType,
+          ...(structuredData ? { structuredData } : {}),
         });
-        setMemories((prev) =>
-          prev.map((memory) =>
-            memory.id === updated.id ? updated : memory,
-          ),
-        );
+        setMemories((prev) => [updated, ...prev.filter((item) => item.id !== editing.memory?.id && item.id !== updated.id)]);
       }
       setEditing(null);
     } catch (error) {
@@ -128,7 +147,7 @@ export default function SettingsMemoryScreen() {
     } finally {
       setSaving(false);
     }
-  }, [draftMemoryType, draftContent, editing]);
+  }, [draftMemoryType, draftContent, draftFact, editing]);
 
   const deleteMemory = useCallback((memory: ScopedMemory) => {
     Alert.alert("User Memory", "このメモリを削除しますか？", [
@@ -243,7 +262,7 @@ export default function SettingsMemoryScreen() {
                           {memory.source_type || "manual"}
                         </Chip>
                         <Chip compact style={styles.metaChip} textStyle={styles.metaChipText}>
-                          {memory.memory_type || "fact"}
+                          {readPersonalFact(memory) ? "個人情報" : memory.memory_type || "fact"}
                         </Chip>
                         <Chip compact style={styles.metaChip} textStyle={styles.metaChipText}>
                           {memory.status}
@@ -305,6 +324,23 @@ export default function SettingsMemoryScreen() {
             {editing?.mode === "create" ? "メモリを追加" : "メモリを編集"}
           </Dialog.Title>
           <Dialog.Content>
+            {editing?.mode === "create" && <Button mode="outlined" onPress={() => setDraftFact(draftFact ? undefined : { category: "", field: "", value: "", observed_on: "" })}>
+              {draftFact ? "通常のメモリに切り替え" : "個人情報を登録"}
+            </Button>}
+            {draftFact ? <>
+              {([
+                ["category", "分類"], ["field", "項目"], ["value", "値"], ["observed_on", "確認日（YYYY-MM-DD、任意）"],
+              ] as const).map(([key, label]) => <TextInput
+                key={key}
+                label={label}
+                mode="outlined"
+                value={draftFact[key]}
+                disabled={editing?.mode === "edit" && (key === "category" || key === "field")}
+                onChangeText={(value) => setDraftFact({ ...draftFact, [key]: value })}
+                maxLength={key === "category" ? 48 : key === "field" ? 80 : key === "observed_on" ? 10 : 500}
+                style={styles.dialogInput}
+              />)}
+            </> : <>
             <Text style={styles.dialogLabel}>内容</Text>
             <TextInput
               mode="outlined"
@@ -327,6 +363,7 @@ export default function SettingsMemoryScreen() {
               activeOutlineColor="#7c3aed"
               textColor="#cdd6f4"
             />
+            </>}
           </Dialog.Content>
           <Dialog.Actions>
             <Button onPress={closeDialog} disabled={saving} textColor="#a6adc8">

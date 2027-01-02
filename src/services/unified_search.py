@@ -133,8 +133,14 @@ class _PartitionResolver(SearchSourceResolver):
         if not self.non_project or not allowed:
             return list(allowed)
         from ..memory.models import (ConversationMessage, ConversationSession, KnowledgeAttachment,
-            KnowledgeNode, KnowledgeDocument, GeneratedMedia, GenerationOutput, MeetingProcessingJob,
+            KnowledgeNode, KnowledgeDocument, MeetingProcessingJob,
             WorkspaceFileEntry)
+        # edition:personal begin media
+        from ..memory.models import GeneratedMedia
+        # edition:personal end media
+        # edition:personal begin sns
+        from ..memory.models import GenerationOutput
+        # edition:personal end sns
         from sqlalchemy import case
         from ..security.field_crypto import decrypt_json_value_if_needed
         kept = set()
@@ -147,10 +153,14 @@ class _PartitionResolver(SearchSourceResolver):
             "docs_attachment": (KnowledgeAttachment, KnowledgeAttachment.id, KnowledgeNode.project_id,
                 [(KnowledgeNode, KnowledgeNode.id == KnowledgeAttachment.node_id)]),
             "knowledge_document": (KnowledgeDocument, KnowledgeDocument.id, KnowledgeDocument.project_refs, []),
+            # edition:personal begin sns
             "generation_output": (GenerationOutput, GenerationOutput.id, GenerationOutput.project_id, []),
+            # edition:personal end sns
+            # edition:personal begin media
             "generated_media": (GeneratedMedia, GeneratedMedia.id, ConversationSession.project_id,
                 [(ConversationSession, and_(GeneratedMedia.context_type == "conversation",
                                             cast(ConversationSession.id, String) == GeneratedMedia.context_id))]),
+            # edition:personal end media
             "meeting_audio": (MeetingProcessingJob, MeetingProcessingJob.id, MeetingProcessingJob._request_json, []),
             # User Files belong to the personal partition, Project Files to theirs.
             "workspace_file": (WorkspaceFileEntry, WorkspaceFileEntry.id, case(
@@ -216,7 +226,7 @@ class UnifiedSearchService:
     @staticmethod
     def _resolver(session, context, *, project=None, space=None, non_project=False):
         return _PartitionResolver(session, SearchScope(uuid.UUID(str(context.user_id)), project, space),
-                                  non_project=non_project)
+                                  workspace_root=context.source_workspace_root, non_project=non_project)
 
     async def _partitions(self, plan, session, context):
         """Enumerate legal current partitions; bounded and fail explicitly."""

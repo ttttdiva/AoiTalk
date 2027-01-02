@@ -3,6 +3,7 @@ Service layer for conversation memory management
 """
 
 import asyncio
+import logging
 from typing import List, Optional, Dict, Any
 from .config import MemoryConfig
 from .repository import ConversationRepository
@@ -12,15 +13,76 @@ from .cross_session_memory import get_cross_session_memory
 from .search_window import ConversationSearchWindow, conversation_search_window
 from .search_errors import MemorySearchUnavailable
 
+logger = logging.getLogger(__name__)
+
 # Conversation semantic search is exclusively owned by CrossSessionMemoryService
 # and the shared EmbeddingGemma 2 + Qdrant RAG infrastructure.
+
+
+class _SummaryModels:
+    """会話のクライアントの前後に試すモデル。前は「用途別モデル」の要約、後は次の無料モデル。"""
+
+    def __init__(self, config: Any, prompt: str, check: Any, *, owner: Any, session_context: Any,
+                 project_metadata: Any) -> None:
+        self.config, self.prompt, self.check, self.owner = config, prompt, check, owner
+        self.session_context, self.project_metadata = session_context, project_metadata
+
+    async def selected(self) -> Optional[str]:
+        from ..services.model_fallback import ask_client, client_for_route, role_routes
+        from ..services.session_llm_generation import cleanup_ephemeral_llm_client
+
+        async def ask() -> Optional[str]:
+            for route in role_routes(self.config, "summarize"):
+                client = None
+                try:
+                    client = client_for_route(self.config, route)
+                    text = (await ask_client(client, self.prompt)).strip()
+                    self.check(text)
+                    logger.info("Memory summary completed via=summarize_role")
+                    return text
+                except Exception as error:
+                    logger.warning("Summarize role model failed (%s)", type(error).__name__)
+                finally:
+                    if client is not None:
+                        await cleanup_ephemeral_llm_client(client)
+            return None
+
+        return await self._in_privacy_scope(ask)
+
+    async def free(self) -> Optional[str]:
+        from ..services.model_fallback import NoModelAnswered, ask_free_models
+
+        async def ask() -> Optional[str]:
+            try:
+                text, _model = await ask_free_models(self.prompt, owner=self.owner, check=self.check)
+                logger.info("Memory summary completed via=free_models")
+                return text.strip()
+            except NoModelAnswered as error:
+                logger.warning("会話を要約できるモデルがありません: %s", error)
+                return None
+
+        return await self._in_privacy_scope(ask)
+
+    async def _in_privacy_scope(self, ask: Any) -> Optional[str]:
+        from ..llm.project_privacy import PROJECT_PRIVACY_UNRESOLVED
+        from ..services.outbound_privacy_service import reset_privacy_policy_context, set_privacy_policy_context
+
+        if self.config is None or self.project_metadata is PROJECT_PRIVACY_UNRESOLVED:
+            return None
+        token = set_privacy_policy_context(
+            session_context=self.session_context, project_metadata=self.project_metadata)
+        try:
+            return await ask()
+        finally:
+            reset_privacy_policy_context(token)
 
 
 class SummarizationService:
     """Service for conversation summarization"""
     
-    def __init__(self, config: MemoryConfig):
+    def __init__(self, config: MemoryConfig, app_config: Any = None):
         self.config = config
+        self.app_config = app_config
         # Keep the repository aware of whether semantic search is enabled.
         self.repository = ConversationRepository(enable_search=config.enable_search)
     
@@ -29,6 +91,11 @@ class SummarizationService:
         messages: List[ConversationMessage],
         llm_client=None,
         previous_summary: Optional[str] = None,
+        *,
+        app_config: Any = None,
+        owner_user_id: Optional[str] = None,
+        session_context: Any = None,
+        project_metadata: Any = None,
     ) -> Optional[str]:
         """Create summary from conversation messages
         
@@ -52,15 +119,111 @@ class SummarizationService:
                 "今回追加する会話:\n"
                 f"{new_conversation_text}"
             )
-        if len(messages) > 10:
-            summary = await self.create_progressive_summary(
-                messages,
-                llm_client,
-                previous_summary=previous_summary,
+        summary: Optional[str] = None
+        used_aux = False
+        effective_config = (
+            app_config
+            if app_config is not None
+            else (self.app_config if self.app_config is not None else getattr(llm_client, "config", None))
+        )
+        if effective_config is None:
+            # A web message is saved by a manager that knows no settings.
+            from ..services.model_fallback import running_config
+
+            effective_config = running_config()
+        if effective_config is not None:
+            from ..llm import aux_text
+            from ..services.outbound_privacy_service import PrivacyError, PrivacyReviewDenied
+
+            if await aux_text.should_use(
+                effective_config,
+                owner_user_id=owner_user_id,
+                llm_client=llm_client,
+                session_context=session_context,
+                project_metadata=project_metadata,
+            ):
+                max_tokens = max(1, int(getattr(self.config, "summary_max_tokens", 500) or 500))
+                summary_prompt = f"""以下の会話を簡潔に要約してください。重要な情報や話題を含めて、{max_tokens}トークン以内で要約してください。
+
+会話:
+{conversation_text}
+
+要約:"""
+                if not aux_text.within_gate(
+                    effective_config,
+                    system=None,
+                    user=summary_prompt,
+                    max_tokens=max_tokens,
+                ):
+                    logger.info(
+                        "Aux summary skipped because the estimate exceeds the gate"
+                    )
+                else:
+                    try:
+                        candidate = await aux_text.complete(
+                            effective_config,
+                            system=None,
+                            user=summary_prompt,
+                            max_tokens=max_tokens,
+                            timeout=60.0,
+                            privacy_direct_confirmed=True,
+                            session_context=session_context,
+                            project_metadata=project_metadata,
+                        )
+                        if candidate and candidate.strip():
+                            aux_validation = validate_generated_summary(
+                                candidate,
+                                source_text=conversation_text,
+                                previous_summary=previous_summary or "",
+                            )
+                            if aux_validation.accepted:
+                                summary = candidate.strip()
+                                used_aux = True
+                                logger.info("Memory summary completed via=%s", aux_text.LOG_NAME)
+                            else:
+                                logger.info(
+                                    "Aux summary rejected (%s); falling back to existing summarization",
+                                    aux_validation.reason,
+                                )
+                    except (PrivacyError, PrivacyReviewDenied):
+                        raise
+                    except Exception as exc:
+                        logger.warning(
+                            "Aux summary failed (%s); falling back to existing summarization",
+                            type(exc).__name__,
+                        )
+
+        def usable(text: Optional[str]) -> None:
+            checked = validate_generated_summary(
+                text, source_text=conversation_text, previous_summary=previous_summary or "",
             )
-        else:
-            # Generate summary using LLM
-            summary = await self._generate_summary_with_llm(conversation_text, llm_client)
+            if not checked.accepted:
+                raise ValueError(checked.reason)
+
+        models = _SummaryModels(
+            effective_config, self._summary_prompt(conversation_text), usable,
+            owner=owner_user_id, session_context=session_context, project_metadata=project_metadata,
+        )
+        if not used_aux:
+            summary = await models.selected()
+            used_aux = summary is not None
+        if not used_aux:
+            if llm_client is None:
+                summary = None
+            elif len(messages) > 10:
+                summary = await self.create_progressive_summary(
+                    messages,
+                    llm_client,
+                    previous_summary=previous_summary,
+                )
+            else:
+                # Generate summary using LLM
+                summary = await self._generate_summary_with_llm(conversation_text, llm_client)
+            try:
+                usable(summary)
+                logger.info("Memory summary completed via=existing_llm")
+            except ValueError:
+                summary = await models.free() or summary
 
         validation = validate_generated_summary(
             summary,
@@ -190,6 +353,14 @@ class SummarizationService:
         
         return "\n".join(lines)
     
+    def _summary_prompt(self, conversation_text: str) -> str:
+        return f"""以下の会話を簡潔に要約してください。重要な情報や話題を含めて、{self.config.summary_max_tokens}トークン以内で要約してください。
+
+会話:
+{conversation_text}
+
+要約:"""
+
     async def _generate_summary_with_llm(self, conversation_text: str, 
                                        llm_client = None) -> Optional[str]:
         """Generate summary using LLM client
@@ -204,12 +375,7 @@ class SummarizationService:
         if not llm_client:
             return None
         
-        prompt = f"""以下の会話を簡潔に要約してください。重要な情報や話題を含めて、{self.config.summary_max_tokens}トークン以内で要約してください。
-
-会話:
-{conversation_text}
-
-要約:"""
+        prompt = self._summary_prompt(conversation_text)
         
         try:
             # Try multiple times if summarization fails

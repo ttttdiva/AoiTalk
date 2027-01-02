@@ -9,6 +9,7 @@ resource type ごとの既存サービス/Repository を使って canonical bind
 
 from __future__ import annotations
 
+import logging
 import re
 import unicodedata
 from dataclasses import dataclass, field
@@ -18,11 +19,19 @@ from typing import Any, Mapping, Optional
 from uuid import UUID
 
 
+logger = logging.getLogger(__name__)
+
+
+def _log_resolution_error(kind: str, exc: Exception) -> None:
+    # Exception messages can contain resource IDs or user-supplied content.
+    logger.warning("Mention resolution failed: kind=%s exception=%s", kind, type(exc).__name__)
+
+
 MAX_MENTIONS = 32
 MAX_ID_LENGTH = 512
 MAX_NAME_LENGTH = 500
 SUPPORTED_MENTION_TYPES = frozenset(
-    {"file", "task", "project", "app", "docs", "chat_session"}
+    {"file", "task", "project", "app", "docs", "chat_session", "agent"}
 )
 _UUID_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-"
@@ -157,6 +166,7 @@ class MentionResolver:
         user_role: Optional[str] = None,
         is_admin: bool = False,
         include_project_context: Optional[bool] = None,
+        session_id: Optional[str] = None,
     ) -> MentionResolution:
         normalized = normalize_mentions(mentions)
         if not normalized:
@@ -210,6 +220,14 @@ class MentionResolver:
                     project_id=project_id,
                     include_project_context=include_project_context,
                     is_admin=is_admin,
+                )
+            elif kind == "agent":
+                item = await self._resolve_agent(
+                    raw_id,
+                    user_id=user_id,
+                    user_role=user_role,
+                    is_admin=is_admin,
+                    session_id=session_id,
                 )
             else:
                 item = _failure(kind, raw_id, "未対応の参照種別です")
@@ -289,6 +307,95 @@ class MentionResolver:
         )
         return "\n".join(lines)
 
+    async def _resolve_agent(
+        self,
+        raw_id: str,
+        *,
+        user_id: str,
+        user_role: Optional[str],
+        is_admin: bool,
+        session_id: Optional[str] = None,
+    ) -> CanonicalMention:
+        """Resolve an explicit ``@agent`` mention to its canonical Agent.
+
+        ``normalize_mentions`` keeps ``type=agent`` only for UUID ids, so
+        the fingerprint and the response-target selection now agree on the
+        same mention (contract §2).  Resolution itself is deliberately
+        narrow: the Agent must exist and be ``active``.  When the caller
+        passes the session, the Agent must also be a ``joined`` participant
+        of that session and the user must have session access; without a
+        session the check is existence + active state only, and the
+        selection (``conversation_response_target``) and execution pin
+        (``pin_group_turn_binding``) still enforce participation and
+        grants before any run is created.  The canonical display name is
+        a discovery label, never an instruction; the model reference
+        carries only the canonical id/name.
+        """
+
+        agent_uuid = _uuid(raw_id)
+        if agent_uuid is None:
+            return _failure("agent", raw_id, "Agent UUIDが不正です")
+        try:
+            from sqlalchemy import select
+
+            from ..memory.database import get_database_manager
+            from ..memory.models import Agent
+
+            db = get_database_manager()
+            session = await db.get_session()
+            try:
+                result = await session.execute(
+                    select(Agent).where(Agent.id == agent_uuid).limit(1)
+                )
+                agent = result.scalar_one_or_none()
+                if agent is None:
+                    return _failure("agent", raw_id, "Agentが見つかりません")
+                if str(getattr(agent, "state", "") or "") != "active":
+                    return _failure("agent", raw_id, "このAgentは利用できません")
+                if session_id:
+                    from ..memory.conversation_repository import (
+                        ConversationRepository,
+                    )
+
+                    repository = ConversationRepository(session)
+                    if not is_admin and user_role != "admin":
+                        if not await repository.user_has_session_access(
+                            str(session_id), user_id
+                        ):
+                            return _failure(
+                                "agent",
+                                raw_id,
+                                "このAgentを参照する権限がありません",
+                            )
+                    participants = await repository.get_session_participants(
+                        str(session_id)
+                    )
+                    joined = any(
+                        getattr(p, "participant_type", None) == "agent"
+                        and str(getattr(p, "participant_id", "") or "")
+                        == str(agent_uuid)
+                        and str(getattr(p, "status", "") or "") == "joined"
+                        for p in participants or []
+                    )
+                    if not joined:
+                        return _failure(
+                            "agent",
+                            raw_id,
+                            "このAgentはこのセッションの参加者ではありません",
+                        )
+                display_name = str(getattr(agent, "display_name", "") or "")
+                return CanonicalMention(
+                    kind="agent",
+                    id=str(agent.id),
+                    name=display_name,
+                    metadata={"title": display_name},
+                )
+            finally:
+                await session.close()
+        except Exception as exc:
+            _log_resolution_error("agent", exc)
+            return _failure("agent", raw_id, "Agentを安全に解決できませんでした")
+
     async def _resolve_chat_session(
         self,
         raw_id: str,
@@ -327,7 +434,8 @@ class MentionResolver:
                 name=title,
                 metadata=metadata,
             )
-        except Exception:
+        except Exception as exc:
+            _log_resolution_error("chat_session", exc)
             return _failure("chat_session", raw_id, "チャットセッションを安全に解決できませんでした")
 
     async def _resolve_task(
@@ -343,6 +451,7 @@ class MentionResolver:
             return _failure("task", raw_id, "タスクUUIDが不正です")
         try:
             from sqlalchemy import select
+            from sqlalchemy.orm import joinedload
 
             from ..memory.database import get_database_manager
             from ..memory.models import Task
@@ -352,7 +461,9 @@ class MentionResolver:
             session = await db.get_session()
             try:
                 result = await session.execute(
-                    select(Task).where(Task.id == task_uuid, Task.deleted_at.is_(None)).limit(1)
+                    select(Task).options(joinedload(Task.project)).where(
+                        Task.id == task_uuid, Task.deleted_at.is_(None)
+                    ).limit(1)
                 )
                 task = result.scalar_one_or_none()
                 if task is None:
@@ -380,6 +491,7 @@ class MentionResolver:
             finally:
                 await session.close()
         except Exception as exc:
+            _log_resolution_error("task", exc)
             # Permission failures and malformed principal IDs are intentionally
             # indistinguishable to the model (and to the client).
             if exc.__class__.__name__ == "TaskManagementError":
@@ -419,7 +531,8 @@ class MentionResolver:
                     "slug": str(context.get("slug") or ""),
                 },
             )
-        except Exception:
+        except Exception as exc:
+            _log_resolution_error("project", exc)
             return _failure("project", raw_id, "プロジェクトを安全に解決できませんでした")
 
     async def _resolve_app(
@@ -459,7 +572,8 @@ class MentionResolver:
                 name=name,
                 metadata=metadata,
             )
-        except Exception:
+        except Exception as exc:
+            _log_resolution_error("app", exc)
             return _failure("app", raw_id, "Appを安全に解決できませんでした")
 
     async def _resolve_file(
@@ -494,7 +608,8 @@ class MentionResolver:
                         str(project_id), user_id=user_id
                     ):
                         return _failure("file", raw_path, "このProjectのファイルを参照する権限がありません")
-                except Exception:
+                except Exception as exc:
+                    _log_resolution_error("file", exc)
                     return _failure("file", raw_path, "このProjectのファイルを参照する権限がありません")
         try:
             from ..tools.file_explorer import get_full_content
@@ -512,7 +627,8 @@ class MentionResolver:
                     "content": content,
                 },
             )
-        except Exception:
+        except Exception as exc:
+            _log_resolution_error("file", exc)
             return _failure("file", raw_path, "ファイルを安全に解決できませんでした")
 
     async def _resolve_docs(
@@ -570,6 +686,7 @@ class MentionResolver:
             finally:
                 await session.close()
         except Exception as exc:
+            _log_resolution_error("docs", exc)
             if exc.__class__.__name__ in {"TaskManagementError", "DocsAccessError"}:
                 return _failure("docs", raw_id, "このDocsを参照する権限がありません")
             return _failure("docs", raw_id, "Docsを安全に解決できませんでした")
@@ -583,6 +700,7 @@ async def resolve_mentions(
     user_role: Optional[str] = None,
     is_admin: bool = False,
     include_project_context: Optional[bool] = None,
+    session_id: Optional[str] = None,
 ) -> MentionResolution:
     """Convenience wrapper used by request boundaries."""
 
@@ -593,6 +711,7 @@ async def resolve_mentions(
         user_role=user_role,
         is_admin=is_admin,
         include_project_context=include_project_context,
+        session_id=session_id,
     )
 
 

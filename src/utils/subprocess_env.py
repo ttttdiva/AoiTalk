@@ -30,6 +30,10 @@ SUBPROCESS_ENV_ALLOWLIST = frozenset(
         "SYSTEMDRIVE",
         "SYSTEMROOT",
         "WINDIR",
+        # Without ProgramData, the NVIDIA driver creates an empty
+        # "NVIDIA Corporation\umdlogs" in the child's working directory as soon
+        # as anything in the tree (Chromium, Electron, ...) opens a D3D device.
+        "PROGRAMDATA",
         # Temporary files and locale/terminal behaviour used by common tools.
         "TEMP",
         "TMP",
@@ -45,6 +49,13 @@ SUBPROCESS_ENV_ALLOWLIST = frozenset(
     }
 )
 
+# Where the tools of the signed-in Windows user keep their own logins and settings (gh, ssh, git, npm). Without these a
+# command says "not logged in" on a PC that is.
+USER_PLACE_ENV_NAMES = (
+    "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "USERNAME", "APPDATA", "LOCALAPPDATA",
+    "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE",
+)
+
 # Known AoiTalk/host credentials are never copied through the generic child
 # environment helper, even when a caller accidentally passes a whole config
 # mapping as ``extra_env``.  A dedicated parent-owned provider path may still
@@ -53,11 +64,16 @@ SUBPROCESS_ENV_ALLOWLIST = frozenset(
 SUBPROCESS_SECRET_ENV_NAMES = frozenset(
     {
         "OPENAI_API_KEY",
+        # edition:personal begin personal-ai
+        "GPT_DOTS_SLACK_USER_TOKEN",
+        # edition:personal end personal-ai
         "OPENAI_ADMIN_KEY",
         "OPENAI_ADMIN_KEY_FILE",
         # Obsolete Free Team input remains sensitive during migration of old
         # environments; never forward it to a child process.
+        # edition:personal begin free-team
         "OPENAI_FREE_TEAM_API_KEY",
+        # edition:personal end free-team
         "ANTHROPIC_API_KEY",
         "GOOGLE_API_KEY",
         "DATABASE_URL",
@@ -71,7 +87,14 @@ SUBPROCESS_SECRET_ENV_NAMES = frozenset(
     }
 )
 SUBPROCESS_NEVER_ENV_NAMES = frozenset(
-    {"OPENAI_ADMIN_KEY", "OPENAI_ADMIN_KEY_FILE"}
+    {
+        "OPENAI_ADMIN_KEY",
+        "OPENAI_ADMIN_KEY_FILE",
+        # edition:personal begin personal-ai
+        "GPT_DOTS_SLACK_USER_TOKEN",
+        "GPT_DOTS_SLACK_USER_TOKEN_FILE",
+        # edition:personal end personal-ai
+    }
 )
 
 
@@ -274,6 +297,7 @@ def windows_batch_command(argv: Iterable[object]) -> str:
 __all__ = [
     "SUBPROCESS_ENV_ALLOWLIST",
     "SUBPROCESS_SECRET_ENV_NAMES",
+    "USER_PLACE_ENV_NAMES",
     "build_aoitalk_subprocess_env",
     "windows_batch_command",
 ]

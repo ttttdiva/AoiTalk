@@ -41,9 +41,16 @@ def select_build_roots(dist_root, work_root, onedir, no_install):
 HELPER_DESTINATION = "resources/agent-browser"
 EDGE_EXTENSION_DESTINATION = "resources/edge-browser-extension"
 EDGE_EXTENSION_FILES = frozenset({
-    "manifest.json", "background.js", "content.js", "media-prepare-youtube.js",
+    "manifest.json", "background.js", "content.js",
+    # edition:personal begin sns
+    "media-prepare-youtube.js",
+    # edition:personal end sns
+    # edition:personal begin personal-ai
+    "duet-browser.js",
+    # edition:personal end personal-ai
     "popup.html", "popup.js", "popup.css",
 })
+CUA_DRIVER_DESTINATION = "pc_bridge/vendor/cua_driver"
 PROFILE_DRIVER_DESTINATION = "resources/browser-profile-driver"
 PROFILE_DRIVER_FILES = frozenset({
     "driver.cjs", "dedicated-manifest.json", "jev-lib.cjs", "jev-provenance.json",
@@ -258,9 +265,43 @@ def validate_packaged_extension(executable: Path, *, onedir: bool = False, inclu
         actual = {name: archive.extract(entry) for name, entry in entries}
     if actual != originals:
         raise SystemExit("Packaged Edge extension bytes differ from current source")
-    print("[OK] Packaged Edge extension: exact source bytes for all 7 files", flush=True)
+    print(f"[OK] Packaged Edge extension: exact source bytes for all {len(EDGE_EXTENSION_FILES)} files", flush=True)
     if include_profile_driver:
         validate_packaged_profile_driver(executable, onedir=onedir)
+
+
+def cua_driver_arguments() -> list[str]:
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from pc_bridge.cua_backend import validate_vendored_bundle
+    source = ROOT / CUA_DRIVER_DESTINATION
+    validate_vendored_bundle(source)
+    return ["--add-data", str(source) + ";" + CUA_DRIVER_DESTINATION,
+            "--upx-exclude", "cua-driver.exe", "--upx-exclude", "cua-driver-uia.exe",
+            "--upx-exclude", "cua-cursor-theme.exe"]
+
+
+def validate_packaged_cua_driver(executable: Path, *, onedir: bool = False) -> None:
+    """Reject a missing or changed Cua runtime in the actual PC Bridge artifact."""
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from pc_bridge.cua_backend import validate_vendored_bundle, VENDORED_FILES
+    source = validate_vendored_bundle(ROOT / CUA_DRIVER_DESTINATION)
+    if onedir:
+        actual = validate_vendored_bundle(executable.parent / "_internal" / CUA_DRIVER_DESTINATION)
+        if any((actual / name).read_bytes() != (source / name).read_bytes() for name in VENDORED_FILES):
+            raise SystemExit("Packaged Cua Driver bytes differ from source")
+    else:
+        from PyInstaller.archive.readers import CArchiveReader
+        archive = CArchiveReader(str(executable))
+        prefix = CUA_DRIVER_DESTINATION + "/"
+        entries = [(name.replace("\\", "/")[len(prefix):], name)
+                   for name in archive.toc if name.replace("\\", "/").startswith(prefix)]
+        if len(entries) != len(VENDORED_FILES) or {name for name, _ in entries} != VENDORED_FILES:
+            raise SystemExit("Packaged Cua Driver inventory differs from source")
+        if any(archive.extract(entry) != (source / name).read_bytes() for name, entry in entries):
+            raise SystemExit("Packaged Cua Driver bytes differ from source")
+    print("[OK] Packaged Cua Driver: complete hash-pinned Windows runtime", flush=True)
 
 
 def validate_packaged_inventory(executable, manifest):
@@ -548,7 +589,9 @@ def main(argv=None):
         help="Trusted custom Windows helper bundle to validate and embed (build input only)",
     )
     args = parser.parse_args(argv)
-    if (args.require_distribution_notices or args.enterprise_legacy_brand or args.audit_distribution) and args.agent_browser_bundle is None:
+    # Enterprise は廃止した agent-browser helper を要求しない。helper は実行時に無効で、固定の
+    # build manifest には作成者の path が残り、会社版で落とす能力名も列挙している。
+    if (args.require_distribution_notices or args.audit_distribution) and args.agent_browser_bundle is None:
         raise SystemExit("PC Bridge distribution candidates require --agent-browser-bundle")
     if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,95}", args.name):
         raise SystemExit("Executable name must match [A-Za-z][A-Za-z0-9_.-]{0,95}")
@@ -623,6 +666,7 @@ def main(argv=None):
         "--add-data", str(ROOT / "resources/browser-profile-driver") + ";resources/browser-profile-driver",
         "--hidden-import", "win32crypt",
         "--add-data", str(ROOT / "resources/edge-browser-extension") + ";resources/edge-browser-extension",
+        *cua_driver_arguments(),
         *helper_arguments,
         *notice_arguments,
         str(ROOT / "scripts/pc_bridge_main.py"),
@@ -671,6 +715,7 @@ def main(argv=None):
         subprocess.run(command, cwd=ROOT, check=True)
     exe = dist_root / args.name / f"{args.name}.exe" if args.onedir else dist_root / f"{args.name}.exe"
     validate_packaged_extension(exe, onedir=args.onedir, include_profile_driver=True)
+    validate_packaged_cua_driver(exe, onedir=args.onedir)
     if args.require_distribution_notices:
         validate_packaged_inventory(exe, manifest)
     enterprise_sha = None
@@ -680,7 +725,21 @@ def main(argv=None):
         subprocess.run([str(exe), "--self-test"], cwd=work_root, check=True)
         subprocess.run([str(exe), "--verify-profile-driver"], cwd=work_root, check=True)
         if args.agent_browser_bundle is not None:
-            subprocess.run([str(exe), "--verify-browser-helper"], cwd=work_root, check=True)
+            # The former helper is retained as a hash-verified build input,
+            # not a runtime capability. Assert its explicit disabled response.
+            import json
+            retired = subprocess.run(
+                [str(exe), "--verify-browser-helper"], cwd=work_root,
+                check=False, capture_output=True, text=True, encoding="utf-8",
+            )
+            try:
+                status = json.loads(retired.stdout)
+            except (ValueError, TypeError):
+                status = None
+            if retired.returncode != 1 or status != {
+                "verified": False, "error": "agent_browser_helper_disabled",
+            }:
+                raise SystemExit("Unexpected retired browser helper runtime status")
     if args.distribution_notices is not None:
         # CLI checks are offline and run before installing the resulting EXE.
         # An existing export must never be overwritten by either code path.

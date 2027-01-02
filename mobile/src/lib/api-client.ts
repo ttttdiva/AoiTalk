@@ -25,6 +25,7 @@ import {
   mergeRequestAuthHeaders,
 } from './auth-headers';
 import { protectedFetch } from './protected-fetch';
+import { assertServerPowerAllows, isServerPowerHeldError } from './server-power/hold';
 import {
   GatewayReauthRequiredError,
   GATEWAY_STARTUP_TIMEOUT_MS,
@@ -482,6 +483,8 @@ export function isApiConnectionError(error: unknown): boolean {
   ) {
     return true;
   }
+  // このアプリから停止したサーバーはオフラインと同じ扱いにし、未送信の変更を保つ。
+  if (isServerPowerHeldError(error)) return true;
   if (isApiHttpError(error)) return false;
   if (isApiTimeoutError(error)) return false;
   if (!(error instanceof Error)) return false;
@@ -635,6 +638,8 @@ async function probeApiEndpoint(
   };
 
   try {
+    // 停止ホールド中は疎通確認も送らない（公開経路では確認要求も起動になる）。
+    await assertServerPowerAllows();
     const baseUrl = requireResolvedApiUrl(endpoint);
     const controller = new AbortController();
     abortCaller = () => controller.abort();
@@ -1022,6 +1027,7 @@ async function fetchApiInternal<T>(
   );
 
   try {
+    await awaitRequest(assertServerPowerAllows(), controller.signal);
     // Storage, network permission and route probing are part of this request's
     // wait budget. Race them without cancelling shared route/auth work.
     const tokenSnapshot = await awaitRequest(getTokenSnapshot(), controller.signal);
@@ -1422,6 +1428,11 @@ async function fetchApiInternal<T>(
 }
 
 /** Read-only request that cannot retry using a different authenticated owner. */
+/** Online request pinned to the owner and server that loaded the screen. */
+export async function fetchApiForAuthScopeAtServer<T>(authScope: string, serverFingerprint: string, path: string, options: RequestInit = {}): Promise<T> {
+  return fetchApiInternal<T>(path, options, API_TIMEOUT, 2, normalizeApiServerFingerprint(serverFingerprint), (response) => response.json() as Promise<T>, authScope);
+}
+
 export async function fetchApiReadForAuthScope<T>(
   authScope: string,
   path: string,
@@ -1465,6 +1476,17 @@ export async function fetchApi<T>(
   return fetchApiInternal(path, options, timeout, 2, null, undefined, null, lifecycle);
 }
 
+/** JSON response with HTTP metadata, preserving normal authentication and retries. */
+export async function fetchApiWithHeaders<T>(
+  path: string,
+  options: RequestInit = {},
+  timeout: number = API_TIMEOUT,
+): Promise<{ data: T; headers: Headers }> {
+  return fetchApiInternal(path, options, timeout, 2, null, async (response) => ({
+    data: await response.json() as T,
+    headers: response.headers,
+  }));
+}
 /** Durable mutation/read pinned to the configured server captured at intent. */
 export async function fetchApiAtServerFingerprint<T>(
   serverFingerprint: string,
@@ -1519,6 +1541,23 @@ export async function fetchApiBytes(
     timeout,
     2,
     null,
+    (response) => response.arrayBuffer(),
+  );
+}
+
+/** Binary response pinned to the configured server captured at intent. */
+export async function fetchApiBytesAtServerFingerprint(
+  serverFingerprint: string,
+  path: string,
+  options: RequestInit = {},
+  timeout: number = API_TIMEOUT,
+): Promise<ArrayBuffer> {
+  return fetchApiInternal(
+    path,
+    options,
+    timeout,
+    2,
+    normalizeApiServerFingerprint(serverFingerprint),
     (response) => response.arrayBuffer(),
   );
 }

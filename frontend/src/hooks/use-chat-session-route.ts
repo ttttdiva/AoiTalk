@@ -1,24 +1,25 @@
 "use client";
 
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { toast } from "sonner";
 import { useCurrentUserId } from "@/components/providers/swr-global-provider";
-import { useDotsDialogueAvailability } from "@/hooks/use-dots-dialogue-chat";
 import type { RuntimeContextValue } from "@/contexts/runtime-context";
 import type { LlmCatalogModelOption, LlmCatalogProvider } from "@/lib/chat-api";
 import {
-  DOTS_DIALOGUE_PROVIDER_ID,
-  DOTS_DIALOGUE_ROUTE_MODEL_ID,
-  beginDotsDialogueRouteReadiness,
-  markDotsDialogueRoutePending,
-  rememberDotsDialogueRoute,
-  type DotsDialogueRouteReadinessHandle,
-} from "@/lib/dots-dialogue-chat-route";
-import {
-  fetchNewChatLlmDefaultsAfterLastUsedFlush,
+  fetchNewChatLlmDefaults,
+  isEmptyNewChatLlmDefaults,
   fetchSessionLlmSettings,
-  recordLastUsedLlmRoute,
   saveSessionLlmSettings,
+  sessionSettingsRejectionMessage,
+  type AutoRoute,
   type SessionLlmSettings,
   type SessionLlmSettingsResponse,
   type SessionMainRoute,
@@ -28,10 +29,11 @@ import {
   filterVisibleProviders,
 } from "@/lib/llm-provider-visibility";
 import {
-  formatRouteLabel,
+  formatRouteLabelWithBilling,
   getModelEffortOptionsFromCatalog,
   hasExplicitSessionRoute,
   normalizeAlwaysThinkingRoute,
+  normalizeRouteFragment,
   resolveDisplayedEffort,
   resolveEffortForModel,
   resolveGenerationReadyRoute,
@@ -40,14 +42,22 @@ import {
 } from "@/lib/chat-session-route";
 import {
   getPendingNewChatLlmSettings,
+  getPendingNewChatLlmSettingsServerSnapshot,
   hydratePendingNewChatLlmSettings,
   setPendingNewChatLlmSettings,
+  subscribePendingNewChatLlmSettings,
 } from "@/lib/new-chat-llm-settings-store";
 import {
   awaitSessionLlmSettingsReady,
   enqueueSessionLlmSettingsSave,
 } from "@/lib/session-llm-settings-save-queue";
+import {
+  hasRouteBilling,
+  parseBillingModelValue,
+  routeBillingVariants,
+} from "@/lib/model-role-billing";
 import type { UserSettings } from "@/lib/user-settings";
+import { isChatUsableModel } from "@/lib/model-purpose";
 
 const STRICT_RUNTIME_PROVIDERS = new Set([
   "openai_compatible_local",
@@ -198,6 +208,7 @@ function toDisplayedMainRoute(
   if (route.model) next.model = route.model;
   const trimmedEffort = effort?.trim();
   if (trimmedEffort) next.effort = trimmedEffort;
+  if (route.billing === "paid") next.billing = "paid";
   return next;
 }
 
@@ -207,10 +218,11 @@ function toGenerationMainRoute(route: ResolvedUnderlyingRoute): SessionMainRoute
   if (route.model) next.model = route.model;
   const trimmedEffort = route.effort.trim();
   if (trimmedEffort) next.effort = trimmedEffort;
+  if (route.billing === "paid") next.billing = "paid";
   return next;
 }
 
-/** このタブの新規チャットが表示している解決済み route。別タブの last-used では変わらない。 */
+/** このタブの新規チャットが表示している解決済み route（選んだモデル、なければおまかせの先頭）。 */
 export function getDisplayedNewChatMainRoute(scopeKey?: string): SessionMainRoute | null {
   if (scopeKey !== undefined && newChatRouteSnapshotScopeKey !== scopeKey) {
     return null;
@@ -219,8 +231,9 @@ export function getDisplayedNewChatMainRoute(scopeKey?: string): SessionMainRout
 }
 
 /**
- * 新規チャットの generation に渡してよい authoritative route。
- * runtime current の provisional 表示はここへ昇格させない。
+ * 新規チャットの作成に渡す route: 利用者が新しい会話で選んだ 1 本だけ。
+ * 選んでいなければ null（おまかせ: 経路を送らずに作り、窓口の Agent の経路で答える）。
+ * 既定（effective_main）や runtime current の provisional 表示はここへ昇格させない。
  */
 export function getGenerationReadyNewChatMainRoute(scopeKey?: string): SessionMainRoute | null {
   if (scopeKey !== undefined && newChatRouteSnapshotScopeKey !== scopeKey) {
@@ -253,15 +266,13 @@ export function useSyncDisplayedNewChatMainRoute(
   // effect on every render.
   const routeProvider = route.provider;
   const routeModel = route.model;
+  const routeBilling = route.billing;
   const generationProvider = generationReadyRoute?.provider ?? "";
   const generationModel = generationReadyRoute?.model ?? "";
   const generationEffort = generationReadyRoute?.effort ?? "";
+  const generationBilling = generationReadyRoute?.billing;
   const snapshotScopeKey = scopeKey ?? "__legacy__";
-  const snapshotOwnerRef = useRef<symbol | null>(null);
-  if (snapshotOwnerRef.current === null) {
-    snapshotOwnerRef.current = Symbol("new-chat-route-snapshot");
-  }
-  const snapshotOwner = snapshotOwnerRef.current;
+  const [snapshotOwner] = useState(() => Symbol("new-chat-route-snapshot"));
   useLayoutEffect(() => {
     if (sessionId) {
       // Clear a committed new-chat snapshot as soon as this route scope moves
@@ -277,7 +288,12 @@ export function useSyncDisplayedNewChatMainRoute(
       return;
     }
     displayedNewChatMainRoute = toDisplayedMainRoute(
-      { provider: routeProvider, model: routeModel, effort: effort ?? "" },
+      {
+        provider: routeProvider,
+        model: routeModel,
+        effort: effort ?? "",
+        billing: routeBilling,
+      },
       effort,
     );
     generationReadyNewChatMainRoute = generationProvider && generationModel
@@ -285,6 +301,7 @@ export function useSyncDisplayedNewChatMainRoute(
           provider: generationProvider,
           model: generationModel,
           effort: generationEffort,
+          billing: generationBilling,
         })
       : null;
     newChatRouteSnapshotScopeKey = snapshotScopeKey;
@@ -301,10 +318,12 @@ export function useSyncDisplayedNewChatMainRoute(
     sessionId,
     routeProvider,
     routeModel,
+    routeBilling,
     effort,
     generationProvider,
     generationModel,
     generationEffort,
+    generationBilling,
     snapshotScopeKey,
     snapshotOwner,
   ]);
@@ -336,7 +355,6 @@ export function useChatSessionRoute({
   // from the DB-backed global catalog metadata below.
   void userSettings;
   const userId = useCurrentUserId();
-  const dotsDialogueAvailability = useDotsDialogueAvailability(sessionId, userId);
   const routeScopeKey = `${userId ?? "__anonymous__"}\u0000${sessionId ?? "__new_chat__"}`;
   const [desiredSettings, setDesiredSettings] = useState<SessionLlmSettings>(
     defaultSessionSettings(),
@@ -347,35 +365,38 @@ export function useChatSessionRoute({
   const [newChatEffectiveMain, setNewChatEffectiveMain] = useState<
     SessionLlmSettingsResponse["effective_main"] | null
   >(null);
+  // おまかせ: the agent's route the server reports while the conversation (or new chat) has no model of its own.
+  const [sessionAutoRoute, setSessionAutoRoute] = useState<AutoRoute | null>(null);
+  const [newChatAutoRoute, setNewChatAutoRoute] = useState<AutoRoute | null>(null);
   const [routeLoading, setRouteLoading] = useState(false);
+  // A failed read of the Chat's route (session settings / new-chat defaults) is shown, not hidden.
+  const [routeLoadFailed, setRouteLoadFailed] = useState(false);
+  const [routeReloadTick, setRouteReloadTick] = useState(0);
   const [resolvedRouteScopeKey, setResolvedRouteScopeKey] = useState<string | null>(null);
   const settingsRevisionRef = useRef(0);
   const desiredSettingsRef = useRef(desiredSettings);
-  const routeReadinessRef = useRef<DotsDialogueRouteReadinessHandle | null>(null);
-
-  useLayoutEffect(() => {
-    const readiness = beginDotsDialogueRouteReadiness(userId, sessionId);
-    routeReadinessRef.current = readiness;
-    return () => {
-      if (routeReadinessRef.current === readiness) {
-        routeReadinessRef.current = null;
-      }
-      readiness?.cancel();
-    };
-  }, [routeScopeKey, sessionId, userId]);
-
   // New-chat pending settings are synchronous (memory/localStorage) and must be
   // considered before the async defaults request. In particular, do not let a
   // previous session's desiredSettings become the new-chat route for one render.
+  // The pending store is external and observable: it re-renders this hook when
+  // it hydrates from storage or when a selection is saved, so the hook does not
+  // have to mirror it into its own state.
+  const pendingStoreSettings = useSyncExternalStore(
+    useCallback(
+      (listener: () => void) => subscribePendingNewChatLlmSettings(listener, userId),
+      [userId],
+    ),
+    () => getPendingNewChatLlmSettings(userId),
+    getPendingNewChatLlmSettingsServerSnapshot,
+  );
   const pendingSettings = sessionId
     ? defaultSessionSettings()
-    : getPendingNewChatLlmSettings(userId);
+    : pendingStoreSettings;
   const routeSettings = sessionId
     ? resolvedRouteScopeKey === routeScopeKey
       ? desiredSettings
       : defaultSessionSettings()
     : pendingSettings;
-  desiredSettingsRef.current = routeSettings;
   const scopedSessionEffectiveMain =
     sessionId && resolvedRouteScopeKey === routeScopeKey
       ? sessionEffectiveMain
@@ -384,28 +405,36 @@ export function useChatSessionRoute({
     !sessionId && resolvedRouteScopeKey === routeScopeKey
       ? newChatEffectiveMain
       : null;
+  const scopedAutoRoute =
+    resolvedRouteScopeKey === routeScopeKey
+      ? sessionId
+        ? sessionAutoRoute
+        : newChatAutoRoute
+      : null;
+
+  // Event handlers read the latest settings through this ref.
+  useLayoutEffect(() => {
+    desiredSettingsRef.current = routeSettings;
+  }, [routeSettings]);
 
   useEffect(() => {
     hydratePendingNewChatLlmSettings(userId);
   }, [userId]);
 
   useEffect(() => {
-    if (sessionId) return;
-    setDesiredSettings(cloneSettings(getPendingNewChatLlmSettings(userId)));
-  }, [sessionId, userId]);
-
-  useEffect(() => {
     let cancelled = false;
 
     const load = async () => {
       setRouteLoading(true);
+      setRouteLoadFailed(false);
       const loadSettingsRevision = settingsRevisionRef.current;
-      const readiness = routeReadinessRef.current;
       // An effective route is scoped to the current session/user. Clear the
       // previous response while the next one is in flight so it cannot become
       // generation authority during a session A/B or user switch.
       setSessionEffectiveMain(null);
       setNewChatEffectiveMain(null);
+      setSessionAutoRoute(null);
+      setNewChatAutoRoute(null);
       try {
         if (sessionId) {
           // A selector change persists asynchronously through the module-level
@@ -425,46 +454,25 @@ export function useChatSessionRoute({
             // A selector PUT started after this GET must remain authoritative;
             // never hydrate a stale route over its pending selection fence.
             if (settingsRevisionRef.current !== loadSettingsRevision) {
-              readiness?.settleHydration("cancelled");
               return;
             }
-            const persistedMainRoute = sessionEnvelope.settings.main_route;
-            const persistedDotsRoute =
-              normalizedProviderId(persistedMainRoute?.provider) ===
-                DOTS_DIALOGUE_PROVIDER_ID &&
-              normalizedProviderId(persistedMainRoute?.model) ===
-                DOTS_DIALOGUE_ROUTE_MODEL_ID;
-            markDotsDialogueRoutePending(userId, sessionId, false);
-            rememberDotsDialogueRoute(userId, sessionId, persistedDotsRoute);
             setDesiredSettings(cloneSettings(sessionEnvelope.settings));
             setSessionEffectiveMain(sessionEnvelope.effective_main ?? null);
+            setSessionAutoRoute(sessionEnvelope.auto_route ?? null);
             setNewChatEffectiveMain(null);
             setResolvedRouteScopeKey(routeScopeKey);
-            readiness?.settleHydration("ready");
           }
         } else {
-          const defaultsEnvelope = await fetchNewChatLlmDefaultsAfterLastUsedFlush(userId);
+          const defaultsEnvelope = await fetchNewChatLlmDefaults();
           if (cancelled) return;
+          // The read folds a failure into the empty envelope: say so instead of showing nothing.
+          if (isEmptyNewChatLlmDefaults(defaultsEnvelope)) setRouteLoadFailed(true);
 
           const pending = getPendingNewChatLlmSettings(userId);
-          const pendingDotsRoute =
-            normalizedProviderId(pending.main_route?.provider) ===
-              DOTS_DIALOGUE_PROVIDER_ID &&
-            normalizedProviderId(pending.main_route?.model) ===
-              DOTS_DIALOGUE_ROUTE_MODEL_ID;
-          const inheritedDotsRoute =
-            normalizedProviderId(defaultsEnvelope.effective_main?.provider) ===
-              DOTS_DIALOGUE_PROVIDER_ID;
           setDesiredSettings(cloneSettings(pending));
           setSessionEffectiveMain(null);
-          // An inherited GPT dots effective route is not an explicit draft
-          // selection. Keep the selector unselected until this owner chooses
-          // the dedicated provider in the current new-chat draft.
-          setNewChatEffectiveMain(
-            inheritedDotsRoute && !pendingDotsRoute
-              ? null
-              : defaultsEnvelope.effective_main ?? null,
-          );
+          setNewChatEffectiveMain(defaultsEnvelope.effective_main ?? null);
+          setNewChatAutoRoute(defaultsEnvelope.auto_route ?? null);
           setResolvedRouteScopeKey(routeScopeKey);
         }
       } catch {
@@ -472,6 +480,7 @@ export function useChatSessionRoute({
           !cancelled &&
           settingsRevisionRef.current === loadSettingsRevision
         ) {
+          setRouteLoadFailed(true);
           setDesiredSettings(
             sessionId
               ? defaultSessionSettings()
@@ -480,11 +489,6 @@ export function useChatSessionRoute({
           setSessionEffectiveMain(null);
           setNewChatEffectiveMain(null);
           setResolvedRouteScopeKey(routeScopeKey);
-          readiness?.settleHydration("failed");
-        } else if (settingsRevisionRef.current !== loadSettingsRevision) {
-          // A newer selector save owns the route now. Do not let a failed
-          // stale hydrate replace its settings or leave the send fence stuck.
-          readiness?.settleHydration("cancelled");
         }
       } finally {
         if (!cancelled) setRouteLoading(false);
@@ -495,7 +499,7 @@ export function useChatSessionRoute({
     return () => {
       cancelled = true;
     };
-  }, [routeScopeKey, sessionId, userId]);
+  }, [routeScopeKey, sessionId, userId, routeReloadTick]);
 
   const runtimeRouteProof = !sessionId
     ? getReadyRuntimeRouteProof(runtime)
@@ -542,21 +546,6 @@ export function useChatSessionRoute({
         .map((provider) => normalizedProviderId(provider.id))
         .filter((providerId): providerId is string => Boolean(providerId)),
     );
-    const dotsStatusProvider = chatStatusProviders.find(
-      (provider) => normalizedProviderId(provider.id) === "gpt-dots",
-    );
-    const dotsSessionSelectable = Boolean(
-      sessionId &&
-        dotsDialogueAvailability.selectable &&
-        dotsDialogueAvailability.conversationId === sessionId,
-    );
-    const dotsDraftSelectable = Boolean(
-      !sessionId &&
-        userId &&
-        dotsDialogueAvailability.selectable &&
-        dotsDialogueAvailability.state === "connection_ready",
-    );
-    const dotsSelectable = dotsSessionSelectable || dotsDraftSelectable;
     const runtimeByProvider = new Map<
       string,
       RuntimeContextValue["llmEngines"]
@@ -641,41 +630,6 @@ export function useChatSessionRoute({
         models: [],
         chat_models: uniqueModelOptions(options),
       });
-    }
-
-    if (dotsSelectable) {
-      const dotsProvider =
-        dotsStatusProvider ??
-        ({
-          id: DOTS_DIALOGUE_PROVIDER_ID,
-          label: "GPT dots",
-          models: [],
-          chat_models: [],
-        } satisfies LlmCatalogProvider);
-      const connectedDotsProvider: LlmCatalogProvider = {
-        ...dotsProvider,
-        available: true,
-        disabled: false,
-        unavailable: false,
-        availability: { state: "available", error: null, message: null },
-        models: [],
-        chat_models: [{ id: DOTS_DIALOGUE_ROUTE_MODEL_ID, label: "GPT dots" }],
-        available_models: [{ id: DOTS_DIALOGUE_ROUTE_MODEL_ID, label: "GPT dots" }],
-        chat_status: {
-          ...dotsProvider.chat_status,
-          state: "available",
-          label: "専用接続",
-          selectable: true,
-          message: dotsDialogueAvailability.message,
-          latest_request_id: dotsDialogueAvailability.latestRequestId ?? undefined,
-          latest_request_state: dotsDialogueAvailability.latestRequestState ?? undefined,
-        },
-      };
-      const dotsIndex = providers.findIndex(
-        (provider) => normalizedProviderId(provider.id) === "gpt-dots",
-      );
-      if (dotsIndex >= 0) providers[dotsIndex] = connectedDotsProvider;
-      else providers.push(connectedDotsProvider);
     }
 
     // The engine endpoint can legitimately succeed while the richer catalog
@@ -803,30 +757,8 @@ export function useChatSessionRoute({
           normalizedProviderId(authoritativeRouteProvider) ||
         (item.available !== false && item.disabled !== true),
     );
-    const unavailableChatStatuses = chatStatusProviders
-      .filter((provider) => normalizedProviderId(provider.id) !== "gpt-dots" || !dotsSelectable)
-      .map((provider) =>
-        normalizedProviderId(provider.id) === "gpt-dots"
-          ? {
-              ...provider,
-              chat_status: {
-                ...provider.chat_status,
-                state: dotsDialogueAvailability.state,
-                label: dotsDialogueAvailability.selectable ? "専用接続" : "利用不可",
-                selectable: false,
-                message: dotsDialogueAvailability.message,
-                ...(normalizedProviderId(provider.id) === "gpt-dots"
-                  ? {
-                      latest_request_id: dotsDialogueAvailability.latestRequestId ?? undefined,
-                      latest_request_state: dotsDialogueAvailability.latestRequestState ?? undefined,
-                    }
-                  : {}),
-              },
-            }
-          : provider,
-      );
     const visibleChatStatuses = filterVisibleProviders(
-      unavailableChatStatuses.filter(
+      chatStatusProviders.filter(
         (provider) => provider.chat_status?.selectable === false,
       ),
       runtime.llmCatalog?.provider_visibility,
@@ -843,16 +775,27 @@ export function useChatSessionRoute({
     runtime.llmDeployment,
     runtime.currentLlm,
     runtime.effectiveLlm,
-    dotsDialogueAvailability,
     sessionId,
     userId,
   ]);
 
+  // A new chat is created with the model the user picked for it, or with no route (おまかせ). The server's
+  // effective_main (the first of the agent's route) is shown, never sent.
+  const pickedNewChatRoute = normalizeRouteFragment(routeSettings.main_route);
+  const newChatCreateRoute =
+    !sessionId && pickedNewChatRoute.provider && pickedNewChatRoute.model
+      ? {
+          provider: pickedNewChatRoute.provider,
+          model: pickedNewChatRoute.model,
+          effort: pickedNewChatRoute.effort ?? "",
+          ...(pickedNewChatRoute.billing === "paid" ? { billing: "paid" as const } : {}),
+        }
+      : null;
   useSyncDisplayedNewChatMainRoute(
     sessionId,
     displayedRoute,
     effectiveEffort,
-    generationReadyRoute,
+    newChatCreateRoute,
     routeScopeKey,
   );
 
@@ -890,10 +833,11 @@ export function useChatSessionRoute({
       (item) =>
         normalizedProviderId(item.id) === normalizedProviderId(effectiveProvider),
     ) ?? null;
+  // 会話に使えないモデル（画像生成・音声・realtime 等）は選択肢に出さない。
   const providerModels = servedModelsForProvider(
     selectedProvider,
     runtime.llmEngines,
-  );
+  ).filter(isChatUsableModel);
   // ``effectiveModel`` is intentionally not prepended when it disappeared
   // from the runtime projection.  The persisted/session route remains
   // untouched for execution compatibility, while the selector exposes only
@@ -913,28 +857,40 @@ export function useChatSessionRoute({
     : hasExplicitSessionRoute(routeSettings.main_route);
 
   const persistDesiredSettings = useCallback(
-    async (nextSettings: SessionLlmSettings): Promise<SessionLlmSettingsResponse | null> => {
+    async (
+      nextSettings: SessionLlmSettings,
+      previousSettings?: SessionLlmSettings,
+    ): Promise<SessionLlmSettingsResponse | null> => {
       const snapshot = cloneSettings(nextSettings);
       const revision = settingsRevisionRef.current + 1;
       settingsRevisionRef.current = revision;
 
       if (sessionId) {
-        const readiness = routeReadinessRef.current;
-        const mutationToken = readiness?.beginMutation() ?? null;
-        try {
+          try {
           const saved = await enqueueSessionLlmSettingsSave(sessionId, () =>
             saveSessionLlmSettings(sessionId, snapshot),
           );
-          readiness?.settleMutation(mutationToken, "ready");
           if (settingsRevisionRef.current === revision) {
             setDesiredSettings(cloneSettings(saved.settings));
             setSessionEffectiveMain(saved.effective_main ?? null);
+            setSessionAutoRoute(saved.auto_route ?? null);
             setResolvedRouteScopeKey(routeScopeKey);
           }
           return saved;
         } catch (error) {
-          readiness?.settleMutation(mutationToken, "failed");
-          throw error;
+          // The server refused the route and said why (e.g. 従量課金が許可されていない): show it as is.
+          const reason = sessionSettingsRejectionMessage(error);
+          if (!reason) throw error;
+          toast.error(reason);
+          if (previousSettings && settingsRevisionRef.current === revision) {
+            // Show what the server still has. The queue keeps the refusal as its last error and would block
+            // the next send, so saving the kept route clears it.
+            setDesiredSettings(cloneSettings(previousSettings));
+            void enqueueSessionLlmSettingsSave(sessionId, () =>
+              saveSessionLlmSettings(sessionId, cloneSettings(previousSettings)),
+            ).catch(() => undefined);
+          }
+          return null;
         }
       }
 
@@ -943,24 +899,6 @@ export function useChatSessionRoute({
       if (settingsRevisionRef.current === revision) {
         setDesiredSettings(snapshot);
       }
-      // GPT dots is an owner-scoped pending draft route. Selecting it must
-      // not rewrite the account's inherited last-used route before a real
-      // Chat UUID exists; the handoff is persisted and verified after create.
-      if (
-        hasExplicitSessionRoute(snapshot.main_route) &&
-        normalizedProviderId(snapshot.main_route?.provider) !==
-          DOTS_DIALOGUE_PROVIDER_ID
-      ) {
-        const defaults = await recordLastUsedLlmRoute(snapshot.main_route, {
-          userId,
-        });
-        if (
-          settingsRevisionRef.current === revision &&
-          (defaults.effective_main?.provider || defaults.effective_main?.model)
-        ) {
-          setNewChatEffectiveMain(defaults.effective_main ?? null);
-        }
-      }
       return null;
     },
     [routeScopeKey, sessionId, userId],
@@ -968,9 +906,10 @@ export function useChatSessionRoute({
 
   const applyDesiredSettings = useCallback(
     (updater: (current: SessionLlmSettings) => SessionLlmSettings) => {
-      const next = cloneSettings(updater(cloneSettings(desiredSettingsRef.current)));
+      const previous = cloneSettings(desiredSettingsRef.current);
+      const next = cloneSettings(updater(cloneSettings(previous)));
       setDesiredSettings(next);
-      void persistDesiredSettings(next);
+      void persistDesiredSettings(next, previous);
       return next;
     },
     [persistDesiredSettings],
@@ -978,23 +917,6 @@ export function useChatSessionRoute({
 
   const updateProvider = useCallback(
     (nextProvider: string) => {
-      const providerId = normalizedProviderId(nextProvider);
-      if (
-        providerId === "gpt-dots" &&
-        (!userId ||
-          (sessionId
-            ? !dotsDialogueAvailability.selectable ||
-              dotsDialogueAvailability.conversationId !== sessionId
-            : !dotsDialogueAvailability.selectable ||
-              dotsDialogueAvailability.state !== "connection_ready"))
-      ) {
-        toast.error(
-          sessionId
-            ? "GPT dotsは承認済みの既存Chatで、有効なホスト購読がある場合だけ選択できます。"
-            : "GPT dotsは認証済みの新規Chat下書きで選択できます。",
-        );
-        return;
-      }
       const provider = catalogProviders.find(
         (item) =>
           normalizedProviderId(item.id) === normalizedProviderId(nextProvider),
@@ -1004,10 +926,18 @@ export function useChatSessionRoute({
         provider,
         runtime.llmEngines,
       );
-      const firstModel = availableModels[0]?.id ?? "";
+      // A new provider starts on the free route, so OpenAI / OpenRouter prefer a model that has one.
+      const hasFreeRoute = (modelId: string) =>
+        !hasRouteBilling(nextProvider) ||
+        routeBillingVariants(nextProvider, modelId).includes("free");
+      const firstModel =
+        availableModels.find((item) => hasFreeRoute(item.id))?.id ??
+        availableModels[0]?.id ??
+        "";
       const configuredModel = provider?.configured_model?.trim();
       const nextModel =
         configuredModel &&
+        hasFreeRoute(configuredModel) &&
         availableModels.some((item) => item.id === configuredModel)
           ? configuredModel
           : firstModel;
@@ -1039,119 +969,12 @@ export function useChatSessionRoute({
         return { main_route: mainRoute };
       };
 
-      if (providerId === "gpt-dots") {
-        if (!userId) return;
-        if (!sessionId) {
-          if (
-            !dotsDialogueAvailability.selectable ||
-            dotsDialogueAvailability.state !== "connection_ready"
-          ) {
-            toast.error("GPT dots接続を確認できないため、新規Chatでは選択できません。");
-            return;
-          }
-          applyDesiredSettings((current) =>
-            buildNextSettings(cloneSettings(current)),
-          );
-          const pending = getPendingNewChatLlmSettings(userId);
-          if (
-            normalizedProviderId(pending.main_route?.provider) !==
-              DOTS_DIALOGUE_PROVIDER_ID ||
-            normalizedProviderId(pending.main_route?.model) !==
-              DOTS_DIALOGUE_ROUTE_MODEL_ID
-          ) {
-            toast.error("GPT dotsの新規Chat選択を保存できませんでした。");
-            return;
-          }
-          return;
-        }
-        return (async () => {
-          const requestedRevision = settingsRevisionRef.current + 1;
-          // The backend gates DOTS sends on the persisted session route. Keep
-          // this route fenced while its PUT is in flight so a fast composer
-          // click cannot use the previous persisted route by accident.
-          markDotsDialogueRoutePending(
-            userId,
-            sessionId,
-            true,
-            requestedRevision,
-          );
-          rememberDotsDialogueRoute(userId, sessionId, false);
-          try {
-            const saved = await persistDesiredSettings(
-              buildNextSettings(cloneSettings(desiredSettingsRef.current)),
-            );
-            if (settingsRevisionRef.current !== requestedRevision) {
-              // A later non-DOTS settings save may supersede this PUT. Clear
-              // only this attempt's fence; a newer DOTS attempt owns its own
-              // revision and remains pending.
-              markDotsDialogueRoutePending(
-                userId,
-                sessionId,
-                false,
-                requestedRevision,
-              );
-              return;
-            }
-            const persistedProvider = normalizedProviderId(
-              saved?.settings.main_route?.provider,
-            );
-            const persistedModel = normalizedProviderId(
-              saved?.settings.main_route?.model,
-            );
-            if (
-              persistedProvider !== "gpt-dots" ||
-              persistedModel !== DOTS_DIALOGUE_ROUTE_MODEL_ID
-            ) {
-              markDotsDialogueRoutePending(
-                userId,
-                sessionId,
-                false,
-                requestedRevision,
-              );
-              rememberDotsDialogueRoute(userId, sessionId, false);
-              toast.error("GPT dotsのProvider設定を保存できなかったため、選択を反映しませんでした。");
-              return;
-            }
-            markDotsDialogueRoutePending(
-              userId,
-              sessionId,
-              false,
-              requestedRevision,
-            );
-            rememberDotsDialogueRoute(userId, sessionId, true);
-          } catch {
-            if (settingsRevisionRef.current !== requestedRevision) {
-              markDotsDialogueRoutePending(
-                userId,
-                sessionId,
-                false,
-                requestedRevision,
-              );
-              return;
-            }
-            markDotsDialogueRoutePending(
-              userId,
-              sessionId,
-              false,
-              requestedRevision,
-            );
-            rememberDotsDialogueRoute(userId, sessionId, false);
-            toast.error("GPT dotsのProvider設定を保存できなかったため、選択を反映しませんでした。");
-          }
-        })();
-      }
-
-      if (sessionId) {
-        markDotsDialogueRoutePending(userId, sessionId, false);
-        rememberDotsDialogueRoute(userId, sessionId, false);
-      }
       applyDesiredSettings((current) => buildNextSettings(current));
     },
     [
       applyDesiredSettings,
       catalogProviders,
-      dotsDialogueAvailability,
-      desiredSettingsRef,
+        desiredSettingsRef,
       persistDesiredSettings,
       runtime.llmCatalog,
       runtime.llmEngines,
@@ -1161,7 +984,10 @@ export function useChatSessionRoute({
   );
 
   const updateModel = useCallback(
-    (nextModel: string) => {
+    (nextValue: string) => {
+      // The Model select's value is `<model>` or, for the 従量課金 route, `<model>#paid`.
+      const { model: nextModel, billing: nextBilling } =
+        parseBillingModelValue(nextValue);
       applyDesiredSettings((current) => {
         const { provider } = resolveUnderlyingRoute({
           sessionId,
@@ -1198,6 +1024,10 @@ export function useChatSessionRoute({
         if (nextEffort) {
           mainRoute.effort = nextEffort;
         }
+        // Changing the model starts from the free route; only an explicit paid choice marks it.
+        if (nextBilling === "paid" && hasRouteBilling(provider)) {
+          mainRoute.billing = "paid";
+        }
         return { main_route: mainRoute };
       });
     },
@@ -1220,7 +1050,7 @@ export function useChatSessionRoute({
       if (!normalizedEffort) return;
 
       applyDesiredSettings((current) => {
-        const { provider, model } = resolveUnderlyingRoute({
+        const { provider, model, billing } = resolveUnderlyingRoute({
           sessionId,
           mainRoute: current.main_route,
           newChatEffectiveMain: scopedNewChatEffectiveMain,
@@ -1230,8 +1060,14 @@ export function useChatSessionRoute({
         });
         if (!provider || !model) return current;
 
+        // The effort belongs to the same route: keep its free / paid kind.
         return {
-          main_route: { provider, model, effort: normalizedEffort },
+          main_route: {
+            provider,
+            model,
+            effort: normalizedEffort,
+            ...(billing === "paid" ? { billing } : {}),
+          },
         };
       });
     },
@@ -1245,14 +1081,75 @@ export function useChatSessionRoute({
     ],
   );
 
+  /** The chat-usable models one provider serves (the same list the Model field shows for the selected provider). */
+  const modelOptionsForProvider = useCallback(
+    (providerId: string): LlmCatalogModelOption[] => {
+      const providerEntry = catalogProviders.find(
+        (item) => normalizedProviderId(item.id) === normalizedProviderId(providerId),
+      );
+      if (!providerEntry) return [];
+      return servedModelsForProvider(providerEntry, runtime.llmEngines).filter(isChatUsableModel);
+    },
+    [catalogProviders, runtime.llmEngines],
+  );
+
+  /**
+   * Picks provider, model and (optionally) effort in one save, as the model picker does: the provider is not
+   * saved on its own first. `value` is `<model>` or, for the 従量課金 route, `<model>#paid`. A provider that is
+   * not selectable or a model it does not serve is ignored, as in `updateModel`. Returns whether it was applied.
+   */
+  const selectRoute = useCallback(
+    (nextProvider: string, nextValue: string, nextEffort?: string): boolean => {
+      const { model: nextModel, billing: nextBilling } = parseBillingModelValue(nextValue);
+      const providerEntry = catalogProviders.find(
+        (item) => normalizedProviderId(item.id) === normalizedProviderId(nextProvider),
+      );
+      if (!providerEntry || providerEntry.chat_status?.selectable === false || !nextModel) return false;
+      if (!servedModelsForProvider(providerEntry, runtime.llmEngines).some((item) => item.id === nextModel)) return false;
+      applyDesiredSettings((current) => {
+        const effort = resolveEffortForModel(
+          runtime.llmCatalog,
+          providerEntry.id,
+          nextModel,
+          // おまかせ中は会話自身の effort が無いので、表示中の effort を引き継ぐ。
+          nextEffort?.trim() || current.main_route?.effort || effectiveEffort,
+        );
+        const mainRoute: NonNullable<SessionLlmSettings["main_route"]> = { provider: providerEntry.id, model: nextModel };
+        if (effort) mainRoute.effort = effort;
+        if (nextBilling === "paid" && hasRouteBilling(providerEntry.id)) mainRoute.billing = "paid";
+        return { main_route: mainRoute };
+      });
+      return true;
+    },
+    [applyDesiredSettings, catalogProviders, effectiveEffort, runtime.llmCatalog, runtime.llmEngines],
+  );
+
+  /**
+   * Back to おまかせ: the conversation drops its own model (`main_route: {}` is saved; the server then answers
+   * with the agent's route), and a new chat's pick is cleared.
+   */
+  const resetToAuto = useCallback(() => {
+    applyDesiredSettings(() => ({ main_route: {} }));
+  }, [applyDesiredSettings]);
+
   const flushPendingSave = useCallback(async () => {
     if (!sessionId) return;
     await awaitSessionLlmSettingsReady(sessionId);
   }, [sessionId]);
 
   const settingsLoading = routeLoading;
+  // おまかせ: no model of its own. Shown once the route is read (an unread or failed read is not おまかせ).
+  const isAutoRoute =
+    !hasExplicitSessionRoute(routeSettings.main_route) &&
+    resolvedRouteScopeKey === routeScopeKey &&
+    Boolean(
+      scopedAutoRoute ||
+        (sessionId
+          ? scopedSessionEffectiveMain?.provider && scopedSessionEffectiveMain?.model
+          : scopedNewChatEffectiveMain?.provider && scopedNewChatEffectiveMain?.model),
+    );
   const summaryLabel = underlyingProvider && underlyingModel
-    ? formatRouteLabel(underlyingProvider, underlyingModel)
+    ? formatRouteLabelWithBilling(displayedRoute, catalogProviders)
     : "";
 
   return {
@@ -1260,15 +1157,22 @@ export function useChatSessionRoute({
     effectiveProvider,
     effectiveModel,
     effectiveEffort,
+    effectiveBilling: displayedRoute.billing,
     effortOptions,
     modelOptions,
     modelDiscoveryError,
     hasSessionScopedRoute,
     sessionEffectiveMain: scopedSessionEffectiveMain,
     newChatEffectiveMain: scopedNewChatEffectiveMain,
+    /** The agent's route while the conversation has no model of its own; null without an agent route. */
+    autoRoute: scopedAutoRoute,
+    isAutoRoute,
+    resetToAuto,
     generationReadyRoute,
     isLoading: settingsLoading,
     routeLoading: settingsLoading,
+    routeLoadFailed,
+    reloadRoute: () => setRouteReloadTick((value) => value + 1),
     settingsLoading,
     providerDisabled: settingsLoading,
     // A provider can remain selected while its current model is stale or the
@@ -1278,12 +1182,15 @@ export function useChatSessionRoute({
     modelDisabled: settingsLoading || !effectiveProvider || modelOptions.length === 0,
     effortDisabled: settingsLoading || effortOptions.length === 0,
     summaryLabel,
-    desiredSettings,
+    // A new Chat's desired settings are the pending store itself.
+    desiredSettings: sessionId ? desiredSettings : pendingSettings,
     sessionSettings: sessionId ? desiredSettings : null,
     pendingSettings,
     updateProvider,
     updateModel,
     updateEffort,
+    modelOptionsForProvider,
+    selectRoute,
     flushPendingSave,
     persistSettings: persistDesiredSettings,
   };

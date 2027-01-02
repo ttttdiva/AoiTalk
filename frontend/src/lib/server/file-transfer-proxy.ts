@@ -438,6 +438,7 @@ function validateArchiveQueryShape(metaUrl: string, parsed: URL): void {
     "project_id",
     "include_paths",
     "latest_commit_only",
+    "fwrequest_runnable",
     "exclude_git",
     "exclude_dependencies",
     "exclude_runtime",
@@ -462,6 +463,7 @@ function validateArchiveQueryShape(metaUrl: string, parsed: URL): void {
   validateArchiveIncludePaths(singleQueryValue(parsed, "include_paths", false));
   for (const name of [
     "latest_commit_only",
+    "fwrequest_runnable",
     "exclude_git",
     "exclude_dependencies",
     "exclude_runtime",

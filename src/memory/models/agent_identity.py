@@ -87,6 +87,12 @@ _SECRET_MARKERS = (
 )
 
 
+def _masking_on() -> bool:
+    from src.services.outbound_privacy_service import current_effective_privacy_mode
+
+    return current_effective_privacy_mode() == "protected"
+
+
 def _safe_json(value: Any, default: Any) -> Any:
     """Bounded projection for JSON policy fields used in safe DTOs."""
 
@@ -103,7 +109,7 @@ def _safe_json(value: Any, default: Any) -> Any:
     if isinstance(value, (list, tuple, set, frozenset)):
         return [_safe_json(item, None) for item in list(value)[:128]]
     if isinstance(value, (str, int, float, bool)):
-        if isinstance(value, str):
+        if isinstance(value, str) and _masking_on():
             lowered = value.casefold()
             if any(
                 marker in lowered
@@ -119,9 +125,9 @@ def _safe_json(value: Any, default: Any) -> Any:
                     "cookie=",
                 )
             ):
-                return "[REDACTED]"
+                return REDACTION_MARKER
             if ("/" in value or "\\" in value) and len(value) > 160:
-                return "[REDACTED]"
+                return REDACTION_MARKER
         return value
     return None
 
@@ -153,7 +159,7 @@ def _safe_revision_v2_json(value: Any, default: Any) -> Any:
     if isinstance(value, (list, tuple, set, frozenset)):
         return [_safe_revision_v2_json(item, None) for item in list(value)[:128]]
     if isinstance(value, (str, int, float, bool)):
-        if isinstance(value, str):
+        if isinstance(value, str) and _masking_on():
             lowered = value.casefold()
             if any(
                 marker in lowered
@@ -169,9 +175,9 @@ def _safe_revision_v2_json(value: Any, default: Any) -> Any:
                     "cookie=",
                 )
             ):
-                return "[REDACTED]"
+                return REDACTION_MARKER
             if ("/" in value or "\\" in value) and len(value) > 160:
-                return "[REDACTED]"
+                return REDACTION_MARKER
         return value
     return None
 
@@ -182,6 +188,9 @@ _INSTRUCTION_PATH_FRAGMENT_RE = re.compile(
     r"|/(?:[^/\s,;]+/)*[^/\s,;]+|(?:\.\.?|~)/(?:[^/\s,;]+/)*[^/\s,;]+)"
     r"|(?<![\w])(?:[\w.-]+/)+[\w.-]+\.[a-z0-9]{1,8}\b"
 )
+
+
+REDACTION_MARKER = "[REDACTED]"
 
 
 def _safe_instruction(value: Any, *, limit: int = 1200) -> str:
@@ -195,12 +204,14 @@ def _safe_instruction(value: Any, *, limit: int = 1200) -> str:
     text = str(value or "")
     if not text:
         return ""
+    if not _masking_on():
+        return text
     lowered = text.casefold()
     if any(marker in lowered for marker in ("api_key", "apikey", "password", "secret", "token", "credential", "authorization:")):
-        return "[REDACTED]"
+        return REDACTION_MARKER
     if "/" in text or "\\" in text:
         # Paths and command snippets are not needed in a safe identity DTO.
-        return "[REDACTED]"
+        return REDACTION_MARKER
     return text[:limit]
 
 
@@ -210,13 +221,15 @@ def _safe_responsibility_summary(value: Any, *, limit: int = 1200) -> str:
     text = str(value or "")
     if not text:
         return ""
+    if not _masking_on():
+        return text
     lowered = text.casefold()
     if any(marker in lowered for marker in ("api_key", "apikey", "password", "secret", "token", "credential", "authorization:")):
-        return "[REDACTED]"
+        return REDACTION_MARKER
     if _INSTRUCTION_PATH_FRAGMENT_RE.search(text):
         # Keep the all-or-nothing path protection so quoted paths containing
         # spaces cannot leak through a partially redacted preview.
-        return "[REDACTED]"
+        return REDACTION_MARKER
     return text[:limit]
 
 
@@ -353,8 +366,13 @@ class Agent(Base):
     display_name = Column(String(160), nullable=False)
     slug = Column(String(100), nullable=True, unique=True, index=True)
     state = Column(String(16), nullable=False, default="draft", server_default="draft", index=True)
+    permission_controls_enabled = Column(Boolean, nullable=False, default=False, server_default=text("false"))
     character_id = Column(
-        UUID(as_uuid=True), ForeignKey("characters.id", ondelete="SET NULL"), nullable=True, index=True
+        UUID(as_uuid=True),
+        # edition:personal begin character
+        ForeignKey("characters.id", ondelete="SET NULL"),
+        # edition:personal end character
+        nullable=True, index=True
     )
     thumbnail_artifact_id = Column(
         UUID(as_uuid=True), ForeignKey("artifact_versions.id", ondelete="SET NULL"), nullable=True
@@ -420,6 +438,7 @@ class Agent(Base):
             "display_name": self.display_name,
             "slug": self.slug,
             "state": self.state,
+            "permission_controls_enabled": self.permission_controls_enabled,
             "character_id": _uuid(self.character_id),
             "thumbnail_artifact_id": _uuid(self.thumbnail_artifact_id),
             "create_hash": self.create_hash,
@@ -444,11 +463,6 @@ class AgentRevision(Base):
     mission = Column(Text, nullable=False, default="", server_default="")
     responsibility_summary = Column(Text, nullable=False, default="", server_default="")
     operational_instructions = Column(Text, nullable=False, default="", server_default="")
-    # Retired P5 topology pins are nullable on new revisions and retained only
-    # as historical data for old revisions and route displays.
-    agent_team_id = Column(String(100), nullable=True)
-    execution_profile_id = Column(String(100), nullable=True)
-    allowed_subagent_ids = Column(JSON, nullable=True, default=None)
     capability_ceiling_json = Column("capability_ceiling", JSON, nullable=False, default=list, server_default="[]")
     wake_policy_json = Column("wake_policy", JSON, nullable=False, default=dict, server_default="{}")
     budget_policy_json = Column("budget_policy", JSON, nullable=False, default=dict, server_default="{}")
@@ -475,22 +489,6 @@ class AgentRevision(Base):
     )
 
     @property
-    def team_id(self) -> str:
-        return self.agent_team_id
-
-    @team_id.setter
-    def team_id(self, value: str) -> None:
-        self.agent_team_id = value
-
-    @property
-    def execution_profile(self) -> str:
-        return self.execution_profile_id
-
-    @execution_profile.setter
-    def execution_profile(self, value: str) -> None:
-        self.execution_profile_id = value
-
-    @property
     def capability_ceiling(self) -> Any:
         return self.capability_ceiling_json
 
@@ -505,14 +503,6 @@ class AgentRevision(Base):
     @instructions.setter
     def instructions(self, value: str) -> None:
         self.operational_instructions = value
-
-    @property
-    def allowed_subagents(self) -> Any:
-        return self.allowed_subagent_ids
-
-    @allowed_subagents.setter
-    def allowed_subagents(self, value: Any) -> None:
-        self.allowed_subagent_ids = value
 
     @property
     def model_overrides_json(self) -> Any:
@@ -543,13 +533,6 @@ class AgentRevision(Base):
         self.idempotency_key = value
 
     def to_safe_dict(self) -> Dict[str, Any]:
-        legacy = {
-            "agent_team_id": self.agent_team_id,
-            "execution_profile_id": self.execution_profile_id,
-            "allowed_subagent_ids": list(_json(self.allowed_subagent_ids, []) or []),
-        }
-        if not any(value not in (None, "", []) for value in legacy.values()):
-            legacy = None
         return {
             "id": _uuid(self.id),
             "agent_id": _uuid(self.agent_id),
@@ -558,7 +541,6 @@ class AgentRevision(Base):
             "mission": _safe_instruction(self.mission),
             "responsibility_summary": _safe_responsibility_summary(self.responsibility_summary),
             "operational_instructions": _safe_instruction(self.operational_instructions),
-            "legacy": legacy,
             "capability_ceiling": list(_safe_json(self.capability_ceiling_json, []) or []),
             "wake_policy": _safe_json(self.wake_policy_json, {}),
             "budget_policy": _safe_json(self.budget_policy_json, {}),
@@ -825,7 +807,12 @@ class PersonaOperatorAssignment(Base):
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     agent_id = Column(UUID(as_uuid=True), ForeignKey("agents.id", ondelete="CASCADE"), nullable=False, index=True)
-    persona_id = Column(UUID(as_uuid=True), ForeignKey("media_personas.id", ondelete="CASCADE"), nullable=False, index=True)
+    persona_id = Column(
+        UUID(as_uuid=True),
+        # edition:personal begin sns
+        ForeignKey("media_personas.id", ondelete="CASCADE"),
+        # edition:personal end sns
+        nullable=False, index=True)
     role = Column(String(16), nullable=False, default="operator", server_default="operator")
     is_primary = Column(Boolean, nullable=False, default=False, server_default="false")
     capability_ceiling_json = Column("capability_ceiling", JSON, nullable=False, default=list, server_default="[]")

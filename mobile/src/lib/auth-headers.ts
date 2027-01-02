@@ -16,6 +16,7 @@ import {
 } from "./credential-target";
 import { nativeEd25519Verifier, nativeIdentityNonce } from "./native-identity";
 import { protectedFetch } from "./protected-fetch";
+import { assertServerPowerAllows } from "./server-power/hold";
 import {
   awaitGatewayServiceReady,
   getGatewayRequestHeaders,
@@ -52,6 +53,11 @@ export interface RequestAuthHeaderOptions {
   signal?: AbortSignal;
   /** Separate Gateway cold-start budget; ordinary HTTP timeout stays intact. */
   startupTimeoutMs?: number;
+  /**
+   * PCサーバーの停止操作専用。停止ホールドを通し、サービスの起動待ち（起動要求）を
+   * 行わない。呼び出し側が稼働中を確認してから指定する。
+   */
+  powerControl?: boolean;
 }
 function toHeaderRecord(headers: HeadersInit | undefined): Record<string, string> {
   const result: Record<string, string> = {};
@@ -139,7 +145,9 @@ async function assertTargetIdentity(
       return { status: response.status, json: () => response.json() };
     },
     gatewayHeaders: gateway
-      ? (probeTarget) => getGatewayProbeHeaders(probeTarget, options.gatewayServiceUrl)
+      ? (probeTarget) => options.powerControl
+        ? getGatewayProbeHeaders(probeTarget, options.gatewayServiceUrl, { powerControl: true })
+        : getGatewayProbeHeaders(probeTarget, options.gatewayServiceUrl)
       : undefined,
     revisionSnapshot: options.identityRevisionSnapshot
       ?? (options.identityRevision === undefined
@@ -213,9 +221,10 @@ export async function getRequestAuthHeaders(
   // A credential without a resolved, origin/prefix-bound target is unsafe.
   // Callers must resolve the route first and pass that exact URL.
   if (!target) return {};
+  if (!options.powerControl) await assertServerPowerAllows();
   const targetUrl = target instanceof URL ? new URL(target.href) : new URL(target);
   if (options.gateway ?? isGatewayTarget(targetUrl, options.gatewayServiceUrl)) {
-    if (typeof awaitGatewayServiceReady === "function") {
+    if (!options.powerControl && typeof awaitGatewayServiceReady === "function") {
       await awaitGatewayServiceReady(targetUrl, {
         signal: options.signal,
         timeoutMs: options.startupTimeoutMs,
@@ -225,9 +234,11 @@ export async function getRequestAuthHeaders(
       const routing = await getNetworkEndpointRoutingConfig();
       await assertTargetIdentity(targetUrl, routing, options);
     }
-    const gatewayHeaders = options.gatewayServiceUrl
-      ? getGatewayRequestHeaders(target, options.gatewayServiceUrl)
-      : getGatewayRequestHeaders(target);
+    const gatewayHeaders = options.powerControl
+      ? getGatewayRequestHeaders(target, options.gatewayServiceUrl, { powerControl: true })
+      : options.gatewayServiceUrl
+        ? getGatewayRequestHeaders(target, options.gatewayServiceUrl)
+        : getGatewayRequestHeaders(target);
     const resolvedGatewayHeaders = await gatewayHeaders;
     const revisionBeforeGateway = options.identityRevisionSnapshot
       ? await options.identityRevisionSnapshot()

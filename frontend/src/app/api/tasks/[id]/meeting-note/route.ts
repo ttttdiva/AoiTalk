@@ -290,6 +290,7 @@ export async function POST(
           .values({
             docsLibraryId: workspace.id,
             systemKey: "meeting_note",
+            definitionRole: "record_schema",
             name: "議事メモ",
             baseType: "meeting",
             icon: "notebook",

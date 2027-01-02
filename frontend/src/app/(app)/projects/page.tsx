@@ -9,6 +9,11 @@ import {
   useRef,
 } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
+import useSWR from "swr";
+import { useCurrentUserId } from "@/components/providers/swr-global-provider";
+import { repositoriesApi, REPOSITORIES_KEY } from "@/lib/apps-repositories-api";
+import { appsApiFetch } from "@/lib/apps-api";
+import type { components } from "@/lib/api-types.gen";
 import { Badge } from "@/components/ui/badge";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Button } from "@/components/ui/button";
@@ -38,12 +43,9 @@ import {
 } from "lucide-react";
 import { useProject } from "@/contexts/project-context";
 import { ProjectDashboard } from "@/components/project-dashboard";
-import { ProjectSituationDashboard } from "@/components/projects/project-situation-dashboard";
+import { ProjectExecutionDashboard } from "@/components/projects/project-execution-dashboard";
 import { ProjectInformationPanel } from "@/components/projects/project-information-panel";
-import { ProjectDocsCandidatesPanel } from "@/components/projects/ProjectDocsCandidatesPanel";
-import { ProjectKnowledgeCapturePanel } from "@/components/projects/project-knowledge-capture-panel";
 import { ProjectKnowledgeCaptureSettings } from "@/components/projects/project-knowledge-capture-settings";
-import { ProjectOverviewPanel } from "@/components/projects/project-overview-panel";
 import { ProjectManagementPanel } from "@/components/projects/project-management-panel";
 import { ProjectMembersPanel } from "@/components/projects/project-members-panel";
 import { ProjectMemoryPanel } from "@/components/projects/project-memory-panel";
@@ -145,6 +147,7 @@ type SelectedScope =
   | { type: "space"; id: string };
 
 export default function ProjectsPage() {
+  const currentUserId = useCurrentUserId();
   const confirm = useConfirm();
   const router = useRouter();
   const searchParams = useSearchParams();
@@ -215,6 +218,11 @@ export default function ProjectsPage() {
 
   // プロジェクト編集
   const [editingId, setEditingId] = useState<string | null>(null);
+  const editingOwner = projects.find((project) => project.id === editingId)?.owner_id;
+  const { data: repositories } = useSWR(
+    editingId && currentUserId && editingOwner === currentUserId ? REPOSITORIES_KEY : null,
+    repositoriesApi.list,
+  );
   const projectUpdateInFlightRef = useRef(false);
   const [projectUpdatePending, setProjectUpdatePending] = useState(false);
 
@@ -421,11 +429,23 @@ export default function ProjectsPage() {
     estimated_hours,
     space_id,
     metadata,
+    repository_id,
   }: ProjectUpdatePayload) => {
     if (projectUpdateInFlightRef.current) return;
     projectUpdateInFlightRef.current = true;
     setProjectUpdatePending(true);
+    let repositorySaved = false;
     try {
+      if (repository_id !== undefined) {
+        const body: components["schemas"]["UpdateProjectPayload"] = {
+          project_metadata: { repository_id },
+        };
+        await appsApiFetch(`/projects/${encodeURIComponent(id)}`, {
+          method: "PATCH",
+          body: JSON.stringify(body),
+        });
+        repositorySaved = true;
+      }
       await apiFetch(`/api/projects/${id}`, {
         method: "PATCH",
         body: JSON.stringify({
@@ -441,6 +461,13 @@ export default function ProjectsPage() {
       setEditingId((currentId) => (currentId === id ? null : currentId));
       await fetchAll();
       refreshProjects();
+    } catch (error) {
+      if (repositorySaved) {
+        await fetchAll();
+        refreshProjects();
+        throw new Error("リポジトリ設定は保存されましたが、その他の設定は保存できませんでした。内容を確認して再度保存してください。");
+      }
+      throw error;
     } finally {
       projectUpdateInFlightRef.current = false;
       setProjectUpdatePending(false);
@@ -598,6 +625,8 @@ export default function ProjectsPage() {
           key={project.id}
           project={project}
           spaces={spaces}
+          canEditRepository={!!currentUserId && project.owner_id === currentUserId}
+          repositories={repositories}
           onUpdated={handleProjectUpdated}
           onCancel={() => setEditingId(null)}
         />
@@ -731,6 +760,8 @@ export default function ProjectsPage() {
     );
   }, [
     editingId,
+    currentUserId,
+    repositories,
     fetchAll,
     handleDelete,
     handleProjectUpdated,
@@ -1325,10 +1356,10 @@ export default function ProjectsPage() {
             <div className="flex h-full min-h-0 min-w-0 flex-col">
               <div className="mb-2 flex shrink-0 flex-wrap items-end justify-between gap-2 border-b border-border pb-2">
                 <div className="min-w-0">
-                  <p className="text-[11px] font-medium uppercase tracking-[0.14em] text-muted-foreground">
-                    Projects / {selectedProject ? "Project" : "Space"}
+                  <p className="text-xs font-medium text-muted-foreground">
+                    {selectedProject ? (spaces.find(space => space.id === selectedProject.space_id)?.name ? "スペース: " + spaces.find(space => space.id === selectedProject.space_id)?.name + " / プロジェクト" : "プロジェクト") : "スペース"}
                   </p>
-                  <h1 className="mt-1 truncate text-2xl font-semibold tracking-tight">
+                  <h1 className="mt-1 truncate text-xl font-semibold tracking-tight">
                     {selectedProject?.name || selectedSpace?.name}
                   </h1>
                   {(selectedProject?.description || selectedSpace?.description) ? (
@@ -1392,7 +1423,7 @@ export default function ProjectsPage() {
                     onClick={() => setRightTab("knowledge")}
                   >
                     <Link2 className="size-3.5" />
-                    Knowledge
+                    Docs
                   </button>
                 )}
                 {selectedProject && (
@@ -1486,23 +1517,14 @@ export default function ProjectsPage() {
                     />
                   ) : selectedProject && !selectedProjectIsInbox ? (
                     <div className="min-w-0 w-full pb-3">
-                      <ProjectSituationDashboard
+                      <ProjectExecutionDashboard
+                        key={selectedProject.id}
                         projectId={selectedProject.id}
-                        projectName={selectedProject.name}
+                        name={selectedProject.name}
                         description={selectedProject.description}
-                        canWrite={selectedProjectCanWrite}
                         taskBrowseOnly={selectedProject.is_participating === false}
-                        canManageSettings={selectedProject.can_manage_settings === true}
-                        onOpenInformation={() => setRightTab("information")}
-                        metrics={<ProjectDashboard key={`tasks-${selectedProject.id}`} scope={selectedScope} compact taskBrowseOnly={selectedProject.is_participating === false} />}
-                      >
-                        <ProjectOverviewPanel
-                          key={`overview-${selectedProject.id}`}
-                          projectId={selectedProject.id}
-                          canManageSettings={selectedProject.can_manage_settings === true}
-                          onOpenMemory={() => setRightTab("memory")}
-                        />
-                      </ProjectSituationDashboard>
+                        onOpenKnowledge={() => setRightTab("knowledge")}
+                      />
                     </div>
                   ) : (
                     <ProjectDashboard scope={selectedScope} />
@@ -1515,16 +1537,7 @@ export default function ProjectsPage() {
                       project={selectedProject}
                       canManageSettings={selectedProject.can_manage_settings === true}
                     />
-                    <ProjectDocsCandidatesPanel
-                      key={selectedProject.id}
-                      projectId={selectedProject.id}
-                      canManageSettings={selectedProject.can_manage_settings === true}
-                    />
-                    <ProjectKnowledgeCapturePanel
-                      key={`knowledge-capture-${selectedProject.id}`}
-                      projectId={selectedProject.id}
-                      canManageSettings={selectedProject.can_manage_settings === true}
-                    />
+
                   </div>
                 </div>
               ) : rightTab === "knowledge" && selectedProject && !selectedProjectIsInbox ? (

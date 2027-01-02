@@ -13,14 +13,19 @@ shared OpenAPI contract, so neither Web nor Mobile types change.
 from __future__ import annotations
 
 import math
+import asyncio
 from typing import TYPE_CHECKING
 
-from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from src.api.operations import Depends, Application
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import Response
 from pydantic import BaseModel, Field, field_validator
 
 from ...services.gpu_admission import Conflict
 from ...services.gpu_admission_driver import BackendError
-from ...services.gpu_trial_lease_policy import HARD_MAX_LEASE_SECONDS
+from ...services.gpu_trial_lease_policy import HARD_MAX_LEASE_SECONDS, validate_lease_ttl_seconds
+from ...services.shared_resources.gpu_trial import GpuTrialGate, gpu_ledger_status
 from ..router_helpers import cookie_auth_dependency
 
 if TYPE_CHECKING:
@@ -55,7 +60,7 @@ class GpuLeaseLaunchRequest(GpuLeaseCancelRequest):
     """Same fence as a cancel; ``operation_id`` identifies this launch for idempotent replays."""
 
 
-def register_gpu_admission_routes(app: FastAPI, server: "WebChatServer") -> None:
+def register_gpu_admission_routes(app: Application, server: "WebChatServer") -> None:
     require_auth = cookie_auth_dependency(server._enforce_cookie_auth)
 
     async def require_admin(request: Request, _: None = Depends(require_auth)) -> None:
@@ -72,6 +77,8 @@ def register_gpu_admission_routes(app: FastAPI, server: "WebChatServer") -> None
     async def get_gpu_admission_status(response: Response, _: None = Depends(require_admin)):
         response.headers["Cache-Control"] = "no-store"
         snapshot = driver().snapshot()
+        runtime = server.get_shared_resource_runtime()
+        snapshot.update(await gpu_ledger_status(runtime))
         launcher = getattr(server, "_gpu_trial_launcher", None)
         # Observational only. The reason says *why* no backend is installed, so an absent
         # backend is never read as "configured and idle".
@@ -93,11 +100,52 @@ def register_gpu_admission_routes(app: FastAPI, server: "WebChatServer") -> None
             # never land in the next lease's state. Replays of an answered acquire still work.
             raise HTTPException(status_code=409, detail="gpu_driver_settling")
         try:
-            receipt = current.coordinator.acquire(payload.owner, payload.operation_id, payload.ttl_seconds)
+            validate_lease_ttl_seconds(payload.ttl_seconds, max_seconds=current.coordinator.max_ttl)
         except ValueError:
             raise HTTPException(status_code=422, detail="invalid_lease")
-        except Conflict as exc:
-            raise HTTPException(status_code=409, detail=str(exc))
+        gate = getattr(current, "shared_resource_gate", None)
+        if gate is None:
+            try:
+                gate = current.shared_resource_gate = GpuTrialGate(server.get_shared_resource_runtime())
+            except Exception:
+                raise HTTPException(status_code=503, detail="gpu_resources_unavailable")
+        async with gate.lock:
+            gate.pending = True
+            request = None
+            replay = current.coordinator.knows_operation(payload.owner, payload.operation_id)
+            try:
+                reservation = asyncio.create_task(gate.reserve(payload, current))
+                try:
+                    request = await asyncio.shield(reservation)
+                except asyncio.CancelledError:
+                    try:
+                        request = await reservation
+                        if not replay and request["state"] in ("held", "waiting"):
+                            await gate.discard_unstarted(request)
+                    finally:
+                        raise
+                if request["state"] == "waiting":
+                    raise HTTPException(status_code=409, detail="resource_waiting")
+                if request["state"] != "held" and not replay:
+                    raise HTTPException(status_code=409, detail="resource_unavailable")
+                if current.settling and not replay:
+                    await gate.discard_unstarted(request)
+                    raise HTTPException(status_code=409, detail="gpu_driver_settling")
+                receipt = current.coordinator.acquire(payload.owner, payload.operation_id, payload.ttl_seconds)
+                if request["state"] == "held" and not replay:
+                    gate.active = {"id": request["id"], "owner": request["owner"], "boot": receipt["boot"]}
+            except ValueError:
+                if request and request["state"] == "held" and not replay:
+                    await gate.discard_unstarted(request)
+                raise HTTPException(status_code=422, detail="invalid_lease")
+            except Conflict as exc:
+                if request and request["state"] == "held" and not replay:
+                    await gate.discard_unstarted(request)
+                raise HTTPException(status_code=409, detail=str(exc))
+            except (RuntimeError, KeyError):
+                raise HTTPException(status_code=503, detail="gpu_resources_unavailable")
+            finally:
+                gate.pending = False
         # The token is returned only to the caller holding this operation id.
         return {"owner": receipt["owner"], "operation_id": receipt["operation_id"],
                 "ttl_seconds": receipt["ttl"], "token": receipt["token"], "boot": receipt["boot"],

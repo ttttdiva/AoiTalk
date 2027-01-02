@@ -165,8 +165,6 @@ async def generate_image(prompt: str) -> str:
         if not api_key:
             return "エラー: Google APIキーが設定されていません。"
             
-        genai.configure(api_key=api_key)
-
         try:
             from ..config import Config
 
@@ -177,6 +175,12 @@ async def generate_image(prompt: str) -> str:
             # request.  The tool remains available once policy can be loaded.
             logger.warning("[ImageGeneration] privacy configuration unavailable: %s", exc)
             return "エラー: プライバシーポリシーを解決できないため画像生成を停止しました。"
+
+        from ..llm.route_billing import paid_permission_guidance, provider_paid_permitted
+
+        if not provider_paid_permitted(privacy_config, "gemini"):
+            return paid_permission_guidance("画像生成", "Gemini API")
+        genai.configure(api_key=api_key)
 
         try:
             from ..services.turn_context import get_turn_context

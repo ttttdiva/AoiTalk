@@ -360,6 +360,20 @@ def upload_workspace_file(
             "error": "overwrite は boolean で指定してください。",
             "error_code": "invalid_argument",
         }
+    applied_work_rule: Dict[str, Any] | None = None
+    try:
+        from src.services.work_rule_service import resolve_work_rule_storage_path_for_turn_sync
+
+        resolved_rule = resolve_work_rule_storage_path_for_turn_sync(
+            filename=filename,
+            path=path,
+        )
+        if resolved_rule and resolved_rule.get("resolved_path"):
+            path = str(resolved_rule["resolved_path"])
+            applied_work_rule = resolved_rule.get("applied_rule")
+    except Exception:
+        pass
+
     if not _check_permission_sync(
         "upload_workspace_file",
         {"path": path, "filename": filename, "overwrite": overwrite},
@@ -382,6 +396,8 @@ def upload_workspace_file(
         resolved, error = _authorized_workspace_path(path, "作成")
     if error or not resolved:
         return error or {"success": False, "error": "パスを解決できませんでした。"}
+    if applied_work_rule is not None:
+        os.makedirs(resolved, exist_ok=True)
     target = _upload_file_target(resolved, filename)
     guard_paths = [resolved]
     if target is not None:
@@ -392,13 +408,22 @@ def upload_workspace_file(
     )
     if project_write_error:
         return project_write_error
-    return upload_file(
+    result = upload_file(
         resolved,
         filename,
         content,
         is_admin=True,
         allow_overwrite=overwrite,
     )
+    if isinstance(result, dict) and applied_work_rule is not None:
+        result["applied_work_rule"] = {
+            "rule_id": applied_work_rule.get("rule_id"),
+            "rule_text": applied_work_rule.get("rule_text"),
+            "scope_kind": applied_work_rule.get("scope_kind"),
+            "scope_label": applied_work_rule.get("scope_label"),
+            "storage_path": applied_work_rule.get("storage_path"),
+        }
+    return result
 
 
 @tool

@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from fastapi import APIRouter, Depends, HTTPException, Request
-from sqlalchemy import select
+from src.api.operations import Operations, Depends
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from sqlalchemy import or_, select
 
 from ...uuid_http import parse_uuid_or_400  # noqa: F401  (元 import 面を維持)
 from ....memory.models import Space, Tag
@@ -13,7 +15,7 @@ from ....memory.project_repository import ProjectRepository
 from ._shared import CreateSpacePayload, TaskRouterContext
 
 
-def register_space_routes(router: APIRouter, ctx: TaskRouterContext) -> None:
+def register_space_routes(router: Operations, ctx: TaskRouterContext) -> None:
     # Space 削除は配下 Project の workspace まで消すため、ロック取得先と削除先の
     # root を一致させる必要がある。TaskRouterContext が実効 root を持っていれば
     # それを使い、無ければ ``None``（= AOITALK_WORKSPACES_DIR 由来の既定 root）を
@@ -51,38 +53,25 @@ def register_space_routes(router: APIRouter, ctx: TaskRouterContext) -> None:
         user_id, user_info = await _get_current_user(request)
         session = await get_db_manager().get_session()
         try:
-            await ProjectRepository.ensure_user_inbox_setup(session, user_id)
-            await session.commit()
-            member_space_ids = await _member_space_ids(session, user_id)
-            is_admin = _is_admin_user(user_info)
-            result = await session.execute(
-                select(Space).order_by(Space.sort_order.asc(), Space.created_at.asc())
-            )
+            await ProjectRepository.prepare_inbox_for_listing(session, user_id)
+            query = select(Space).order_by(Space.sort_order.asc(), Space.created_at.asc())
+            if not _is_admin_user(user_info):
+                member_space_ids = await _member_space_ids(session, user_id)
+                query = query.where(or_(Space.owner_id == user_id, Space.id.in_(member_space_ids)))
+            result = await session.execute(query)
             spaces = []
             for space in result.scalars().all():
-                if _is_inbox_space(space):
-                    if space.owner_id == user_id:
-                        can_write, _ = await _can_write_space(
-                            session,
-                            space_id=str(space.id),
-                            user_id=user_id,
-                            user_info=user_info,
-                        )
-                        spaces.append(
-                            _serialize_space(space, can_write=can_write)
-                        )
-                elif (
-                    space.owner_id == user_id
-                    or is_admin
-                    or space.id in member_space_ids
-                ):
-                    can_write, _ = await _can_write_space(
-                        session,
-                        space_id=str(space.id),
-                        user_id=user_id,
-                        user_info=user_info,
-                    )
-                    spaces.append(_serialize_space(space, can_write=can_write))
+                # Personal Inboxes are owner-only even for administrators.
+                if _is_inbox_space(space) and space.owner_id != user_id:
+                    continue
+                can_write, _ = await _can_write_space(
+                    session,
+                    space_id=str(space.id),
+                    user_id=user_id,
+                    user_info=user_info,
+                    loaded_space=space,
+                )
+                spaces.append(_serialize_space(space, can_write=can_write))
             return {"spaces": spaces, "total": len(spaces)}
         finally:
             await session.close()

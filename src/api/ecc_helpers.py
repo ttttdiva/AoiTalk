@@ -2,7 +2,8 @@ import uuid
 from datetime import datetime
 from typing import Any, Optional
 
-from fastapi import HTTPException, Request
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
 
 
 def ecc_cookie_auth_dependency(app_instance: Any):

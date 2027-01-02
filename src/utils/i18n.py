@@ -63,7 +63,7 @@ class I18nManager:
             # TTSエラー
             "tts_error": "音声合成エラー",
             "tts_engine_not_found": "TTSエンジンが見つかりません: {engine}",
-            "character_not_found": "キャラクターが見つかりません: {character}",
+            "character_not_found": "担当が見つかりません: {character}",
             "tts_synthesis_failed": "音声合成に失敗しました",
             
             # 音声認識エラー

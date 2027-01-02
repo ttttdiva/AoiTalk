@@ -114,7 +114,9 @@ _SECTION_HINTS: dict[str, tuple[str, ...]] = {
         "services",
         "mic",
         "tts",
+        # edition:personal begin voice
         "discord",
+        # edition:personal end voice
         "接続",
         "マイク",
         "音声",
@@ -129,7 +131,6 @@ _SECTION_HINTS: dict[str, tuple[str, ...]] = {
     "providers": (
         "base model",
         "routing",
-        "agent team",
         "privacy",
         "advanced",
         "cloud advisor",

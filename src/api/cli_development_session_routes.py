@@ -13,32 +13,32 @@ configuration, while mutating/read endpoints fail closed with ``409``.
 
 from __future__ import annotations
 
-import asyncio
 import inspect
-import logging
 import os
-import traceback
 from pathlib import Path
 from typing import Any, Callable, Literal, Mapping
 from uuid import UUID
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
-from fastapi.responses import JSONResponse
+from src.api.operations import Operations, Depends, Query
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 
 from ..services.cli_development_sessions import cli_development_policy
 
 
-logger = logging.getLogger(__name__)
-
-
 CLIProvider = Literal[
-    "antigravity-cli",
-    "claude-cli",
-    "codex-cli",
-    "grok-cli",
+    "antigravity-cli", "claude-cli", "codex-cli", "grok-cli",
+    # edition:personal begin personal-ai
     "muse-remote",
+    # edition:personal end personal-ai
 ]
+#: Providers that accept only a location hint instead of a local workspace.
+_LOCATION_ONLY_PROVIDERS: frozenset[str] = frozenset()
+# edition:personal begin personal-ai
+_LOCATION_ONLY_PROVIDERS = frozenset({"muse-remote"})
+# edition:personal end personal-ai
 PermissionMode = Literal["native_default", "standard", "accept_edits"]
 RoleContextMode = Literal["raw", "agent_role"]
 CLISessionStatus = Literal[
@@ -80,6 +80,7 @@ class CLIDevelopmentSessionCreateRequest(BaseModel):
                     },
                     "required": ["provider", "model", "working_directory"],
                 },
+                # edition:personal begin personal-ai
                 {
                     "title": "Muse remote session",
                     "properties": {"provider": {"const": "muse-remote"}},
@@ -87,13 +88,13 @@ class CLIDevelopmentSessionCreateRequest(BaseModel):
                     "not": {
                         "anyOf": [
                             {"required": ["model"]},
-                            {"required": ["working_directory"]},
                             {"required": ["effort"]},
                             {"required": ["permission_mode"]},
                             {"required": ["allowed_capabilities"]},
                         ]
                     },
                 },
+                # edition:personal end personal-ai
             ]
         },
     )
@@ -102,9 +103,7 @@ class CLIDevelopmentSessionCreateRequest(BaseModel):
     agent_revision_id: str | None = Field(default=None, min_length=36, max_length=36)
     project_id: str | None = Field(default=None, min_length=36, max_length=36)
     provider: CLIProvider
-    # Local providers require these fields at service admission.  Muse remote
-    # has no local model or filesystem knobs, so the transport leaves them
-    # absent and lets the provider-specific service branch validate the shape.
+    # Local providers pin a workspace, model and effort.
     model: str | None = Field(default=None, min_length=1, max_length=160)
     effort: str | None = Field(default=None, min_length=1, max_length=40)
     working_directory: str | None = Field(default=None, min_length=1, max_length=4096)
@@ -121,14 +120,13 @@ class CLIDevelopmentSessionCreateRequest(BaseModel):
     def validate_provider_shape(self) -> "CLIDevelopmentSessionCreateRequest":
         local_fields = {
             "model",
-            "working_directory",
             "effort",
             "permission_mode",
             "allowed_capabilities",
         }
-        if self.provider == "muse-remote":
+        if self.provider in _LOCATION_ONLY_PROVIDERS:
             if self.model_fields_set.intersection(local_fields):
-                raise ValueError("muse-remote forbids local execution fields")
+                raise ValueError(f"{self.provider} forbids local execution fields")
         elif self.model is None or self.working_directory is None:
             raise ValueError("local providers require model and working_directory")
         return self
@@ -146,9 +144,8 @@ class CLIDevelopmentSessionMessageRequest(BaseModel):
 
     message: str = Field(..., min_length=1, max_length=100_000)
     idempotency_key: str = Field(..., min_length=1, max_length=128)
-    # Explicit owner opt-in to the bounded, separately-authorized Muse local
+    # Explicit owner opt-in to the bounded, separately-authorized local
     # tool loop. This flag carries no tool/path/argv authority by itself.
-    muse_tool_loop_opt_in: StrictBool = False
 
 
 class CLIDevelopmentSessionCollectRequest(BaseModel):
@@ -212,9 +209,8 @@ class CLIDevelopmentSessionEvent(BaseModel):
     model_config = ConfigDict(extra="allow")
 
     event_id: str
-    source: Literal["run", "work"]
+    source: Literal["kanban"]
     run_id: str | None = None
-    work_item_id: str | None = None
     sequence: int
     session_sequence: int | None = None
     event_type: str
@@ -245,12 +241,11 @@ class CLIDevelopmentSessionSummary(BaseModel):
     delivery: dict[str, Any] | None = None
     status: CLISessionStatus = "ready"
     native_state: str | None = None
+    card_id: str | None = None
     run_id: str | None = None
-    work_item_id: str | None = None
     created: bool | None = None
     policy: dict[str, Any] | None = None
-    run: dict[str, Any] | None = None
-    work: dict[str, Any] | None = None
+    card: dict[str, Any] | None = None
 
 
 class CLIDevelopmentSessionEventPage(BaseModel):
@@ -290,8 +285,8 @@ class CLIDevelopmentSessionCollectItem(BaseModel):
     delivery: dict[str, Any] | None = None
     status: CLISessionStatus | None = None
     native_state: str | None = None
+    card_id: str | None = None
     run_id: str | None = None
-    work_item_id: str | None = None
     events: list[CLIDevelopmentSessionEvent] = Field(default_factory=list)
     next_cursor: str | None = None
     has_more: bool = False
@@ -360,15 +355,23 @@ class CLIDevelopmentSessionResponse(_CLIResponse):
     status: CLISessionStatus | None = None
     policy: dict[str, Any] | None = None
     native_state: str | None = None
+    card_id: str | None = None
     run_id: str | None = None
-    work_item_id: str | None = None
-    run: dict[str, Any] | None = None
-    work: dict[str, Any] | None = None
+    card: dict[str, Any] | None = None
     accepted: bool | None = None
     created: bool | None = None
 
 
+class MuseAgentCandidate(BaseModel):
+    agent_id: str
+    agent_revision_id: str
+    display_name: str
+
+
 class CLIDevelopmentSessionListResponse(_CLIResponse):
+    # edition:personal begin personal-ai
+    muse_agents: list[MuseAgentCandidate] | None = None
+    # edition:personal end personal-ai
     sessions: list[CLIDevelopmentSessionSummary] = Field(default_factory=list)
 
 
@@ -387,8 +390,8 @@ class CLIDevelopmentSessionEventsResponse(_CLIResponse):
 class CLIDevelopmentSessionActionResponse(_CLIResponse):
     session: CLIDevelopmentSessionSummary | None = None
     session_id: str | None = None
+    card_id: str | None = None
     run_id: str | None = None
-    work_item_id: str | None = None
     status: CLISessionStatus | None = None
     execution_target: str | None = None
     local_filesystem: bool | None = None
@@ -526,116 +529,6 @@ async def _invoke(service: Any, operation: str, **kwargs: Any) -> Any:
     return await _maybe(method(**kwargs))
 
 
-def _exception_type_name(exc: BaseException) -> str:
-    return f"{type(exc).__module__}.{type(exc).__name__}"[:160]
-
-
-async def _begin_remote_reconnect_receipt(
-    service: Any,
-    session_id: str,
-    owner_id: str,
-) -> str | None:
-    """Persist the started receipt before the 202 ack; never blocks the ack."""
-
-    method = getattr(service, "begin_remote_reconnect_receipt", None)
-    if not callable(method):
-        return None
-    try:
-        receipt = await _maybe(method(session_id, owner_id=owner_id))
-    except Exception as exc:
-        logger.error(
-            "CLI remote reconnect receipt start failed; exception_type=%s",
-            _exception_type_name(exc),
-        )
-        return None
-    attempt_id = receipt.get("attempt_id") if isinstance(receipt, Mapping) else None
-    return str(attempt_id) if attempt_id else None
-
-
-async def _complete_remote_reconnect_receipt(
-    service: Any,
-    session_id: str,
-    owner_id: str,
-    attempt_id: str | None,
-    outcome: str,
-    *,
-    result: Any = None,
-    error: BaseException | None = None,
-) -> None:
-    method = getattr(service, "complete_remote_reconnect_receipt", None)
-    if not attempt_id or not callable(method):
-        return
-    try:
-        await _maybe(
-            method(
-                session_id,
-                owner_id=owner_id,
-                attempt_id=attempt_id,
-                outcome=outcome,
-                result=result,
-                error=error,
-            )
-        )
-    except Exception as exc:
-        # The receipt stays ``started``; a persistence failure is never
-        # reported as a successful reconnect.
-        logger.error(
-            "CLI remote reconnect receipt completion failed; outcome=%s exception_type=%s",
-            outcome,
-            _exception_type_name(exc),
-        )
-
-
-async def _run_remote_reconnect_background(
-    service: Any,
-    session_id: str,
-    owner_id: str,
-    attempt_id: str | None = None,
-) -> None:
-    """Run slow provider-history reconciliation after the HTTP ack is sent.
-
-    The service result is recorded in the bounded reconnect receipt instead
-    of being discarded; the receipt is observation only.
-    """
-
-    try:
-        result = await _invoke(
-            service,
-            "reconnect",
-            session_id=session_id,
-            owner_id=owner_id,
-        )
-    except asyncio.CancelledError as exc:
-        await _complete_remote_reconnect_receipt(
-            service, session_id, owner_id, attempt_id, "cancelled", error=exc
-        )
-        raise
-    except Exception as exc:
-        frames = traceback.extract_tb(exc.__traceback__)
-        frame_summary = ",".join(
-            f"{Path(frame.filename).name}:{frame.lineno}:{frame.name}"
-            for frame in frames[-8:]
-        )
-        cause = exc.__cause__
-        logger.error(
-            "CLI remote reconnect background failed; exception_type=%s cause_type=%s frames=%s",
-            _exception_type_name(exc),
-            (
-                f"{type(cause).__module__}.{type(cause).__name__}"[:160]
-                if cause is not None
-                else "none"
-            ),
-            frame_summary[:1200],
-        )
-        await _complete_remote_reconnect_receipt(
-            service, session_id, owner_id, attempt_id, "failed", error=exc
-        )
-        return
-    await _complete_remote_reconnect_receipt(
-        service, session_id, owner_id, attempt_id, "completed", result=result
-    )
-
-
 def _as_mapping(value: Any) -> dict[str, Any]:
     if isinstance(value, BaseModel):
         value = value.model_dump(mode="json")
@@ -654,12 +547,6 @@ def _session_projection(value: Any) -> dict[str, Any]:
     if isinstance(nested, Mapping):
         for key, item in nested.items():
             payload.setdefault(key, item)
-    run = payload.get("run")
-    work = payload.get("work")
-    if payload.get("run_id") in (None, "") and isinstance(run, Mapping):
-        payload["run_id"] = run.get("id")
-    if payload.get("work_item_id") in (None, "") and isinstance(work, Mapping):
-        payload["work_item_id"] = work.get("id")
     return payload
 
 
@@ -682,9 +569,8 @@ _COLLECT_HEADER_FIELDS = (
     "delivery",
     "status",
     "native_state",
+    "card_id",
     "run_id",
-    "work_item_id",
-    "remote_reconnect",
 )
 
 
@@ -717,7 +603,7 @@ def _error_response(exc: BaseException) -> JSONResponse:
     if raw_status is None:
         raw_status = getattr(exc, "status_code", None)
     try:
-        status = int(raw_status)
+        status = int(raw_status) if raw_status is not None else 409
     except (TypeError, ValueError):
         status = 409
     if status < 400 or status > 599:
@@ -732,10 +618,10 @@ def create_cli_development_session_router(
     get_service: Callable[[], Any] | None = None,
     service: Any | None = None,
     get_config: Callable[[], Any] | None = None,
-) -> APIRouter:
+) -> Operations:
     """Build the authenticated CLI development session router."""
 
-    router = APIRouter(
+    router = Operations(
         prefix="/api/cli-sessions",
         tags=["cli-development-sessions"],
         dependencies=[Depends(require_admin)],
@@ -855,11 +741,20 @@ def create_cli_development_session_router(
         status: CLISessionStatus | None = Query(default=None),
     ) -> Any:
         try:
-            result = await _call("list", request, limit=limit, status=status)
+            owner = await _owner(request)
+            service = _require_service()
+            result = await _invoke(service, "list", owner_id=owner["owner_id"], limit=limit, status=status)
             payload = _as_mapping(result)
             payload.setdefault("success", True)
             if "sessions" not in payload and isinstance(result, list):
                 payload["sessions"] = result
+            # edition:personal begin personal-ai
+            discover = getattr(service, "list_muse_agents", None)
+            if callable(discover):
+                payload["muse_agents"] = await discover(
+                    owner_id=owner["owner_id"], actor_role=owner["owner_role"],
+                )
+            # edition:personal end personal-ai
             if isinstance(payload.get("sessions"), list):
                 payload["sessions"] = [_session_projection(item) for item in payload["sessions"]]
             return payload
@@ -965,101 +860,6 @@ def create_cli_development_session_router(
         except Exception as exc:
             return _error_response(exc)
 
-    async def _muse_scope_mutation(
-        session_id: str, request: Request, *,
-        approval: MuseScopeApprovalRequest | None = None, scope_id: str | None = None,
-    ) -> Any:
-        from ..services.cli_development_sessions import (
-            _assert_route, _binding_value,
-        )
-        from ..services.cli_session_work_adapter import muse_authorized_scope_identity
-        from ..services.muse_authorized_scope import MuseAuthorizedScopeError
-        from ..services.muse_authorized_scope_store import (
-            MuseAuthorizedScopeStore, MuseAuthorizedScopeStoreError,
-        )
-
-        owner = await _owner(request)
-        candidate = _require_service()
-        try:
-            sid = str(UUID(session_id))
-            if scope_id is not None:
-                scope_id = str(UUID(scope_id))
-        except ValueError:
-            raise MuseAuthorizedScopeStoreError("muse_scope_identifier_invalid", 422) from None
-        db = await candidate._session()
-        try:
-            row = await candidate._locked_owned_session_row(db, sid, owner["owner_id"])
-            context = candidate._context(row)
-            binding = await candidate._binding_for_row(db, row)
-            binding_id = str(_binding_value(binding, "binding_id") or "")
-            binding_hash = str(_binding_value(binding, "snapshot_hash") or "")
-            agent_id = str(_binding_value(binding, "agent_id") or "")
-            revision_id = str(_binding_value(binding, "agent_revision_id") or "")
-            if (
-                context.get("provider") != "muse-remote"
-                or context.get("admission_state") != "ready"
-                or str(_binding_value(binding, "session_id") or "") != sid
-                or str(row.agent_id or "") != agent_id
-                or context.get("agent_id") != agent_id
-                or context.get("agent_revision_id") != revision_id
-                or not binding_id or context.get("binding_id") != binding_id
-                or not binding_hash or context.get("binding_snapshot_hash") != binding_hash
-            ):
-                raise MuseAuthorizedScopeStoreError("muse_scope_binding_invalid")
-            candidate._assert_remote_admission(owner_id=owner["owner_id"], agent_id=agent_id)
-            route = _assert_route(binding, provider="muse-remote", model=None, effort=None)
-            if context.get("route") != route:
-                raise MuseAuthorizedScopeStoreError("muse_scope_binding_invalid")
-            identity = muse_authorized_scope_identity(
-                owner_id=owner["owner_id"], agent_id=agent_id, revision_id=revision_id,
-                binding_snapshot_hash=binding_hash,
-            )
-            if identity is None:
-                raise MuseAuthorizedScopeStoreError("muse_scope_binding_invalid")
-            store = MuseAuthorizedScopeStore()
-            if approval is not None:
-                result = await store.approve(
-                    db, identity=identity, session_id=sid, binding_id=binding_id,
-                    files=approval.files, pytest_target=approval.pytest_target,
-                    readonly=approval.readonly,
-                )
-            else:
-                result = await store.revoke(db, identity=identity, scope_id=scope_id)
-            await db.commit()
-            return {"success": True, **result}
-        except MuseAuthorizedScopeError:
-            await db.rollback()
-            raise MuseAuthorizedScopeStoreError("muse_scope_approval_invalid", 422) from None
-        except BaseException:
-            await db.rollback()
-            raise
-        finally:
-            await candidate._close(db)
-
-    @router.post("/{session_id}/muse-authorized-scopes", include_in_schema=False)
-    async def approve_muse_scope(
-        session_id: str, body: MuseScopeApprovalRequest, request: Request,
-    ) -> Any:
-        try:
-            return await _muse_scope_mutation(session_id, request, approval=body)
-        except Exception as exc:
-            if isinstance(exc, HTTPException) or getattr(exc, "code", None) is not None:
-                return _error_response(exc)
-            return _error_response(CLIDevelopmentSessionRouteError(
-                "muse_scope_store_unavailable", "Muse scope approval is unavailable", 503,
-            ))
-
-    @router.post("/{session_id}/muse-authorized-scopes/{scope_id}/revoke", include_in_schema=False)
-    async def revoke_muse_scope(session_id: str, scope_id: str, request: Request) -> Any:
-        try:
-            return await _muse_scope_mutation(session_id, request, scope_id=scope_id)
-        except Exception as exc:
-            if isinstance(exc, HTTPException) or getattr(exc, "code", None) is not None:
-                return _error_response(exc)
-            return _error_response(CLIDevelopmentSessionRouteError(
-                "muse_scope_store_unavailable", "Muse scope approval is unavailable", 503,
-            ))
-
     @router.post("/{session_id}/messages", status_code=202, response_model=CLIDevelopmentSessionResponse)
     async def send_cli_development_session_message(
         session_id: str,
@@ -1076,7 +876,6 @@ def create_cli_development_session_router(
                 request={
                     "content": body.message,
                     "send_key": body.idempotency_key,
-                    "muse_tool_loop_opt_in": body.muse_tool_loop_opt_in,
                 },
             )
             return JSONResponse(status_code=202, content={"success": True, "accepted": True, **_session_projection(result)})
@@ -1089,7 +888,7 @@ def create_cli_development_session_router(
     async def get_cli_development_session_events(
         session_id: str,
         request: Request,
-        after: str | None = Query(default=None, max_length=512),
+        after: str | None = Query(default=None, max_length=32768),
         limit: int = Query(default=100, ge=1, le=500),
     ) -> Any:
         try:
@@ -1114,21 +913,18 @@ def create_cli_development_session_router(
         try:
             current = await _call("get", request, session_id=session_id)
             current_mapping = _as_mapping(current)
-            run = current_mapping.get("run")
-            run_id = current_mapping.get("run_id")
-            if run_id in (None, "") and isinstance(run, Mapping):
-                run_id = run.get("id")
-            if not run_id:
+            card_id = current_mapping.get("card_id")
+            if not card_id:
                 raise CLIDevelopmentSessionRouteError(
-                    "run_not_available",
-                    "No active CLI session run is available for cancellation",
+                    "turn_not_available",
+                    "No CLI session turn is available for cancellation",
                     409,
                 )
             result = await _call(
                 "cancel",
                 request,
                 session_id=session_id,
-                run_id=str(run_id),
+                card_id=str(card_id),
             )
             return JSONResponse(status_code=202, content={"success": True, "accepted": True, **_as_mapping(result)})
         except (HTTPException, CLIDevelopmentSessionRouteError) as exc:
@@ -1136,53 +932,15 @@ def create_cli_development_session_router(
         except Exception as exc:
             return _error_response(exc)
 
+    # edition:personal begin personal-ai
     @router.post("/{session_id}/reconnect", status_code=202, response_model=CLIDevelopmentSessionActionResponse)
-    async def reconnect_cli_development_session(
-        session_id: str,
-        request: Request,
-        background_tasks: BackgroundTasks,
-    ) -> JSONResponse:
+    async def reconnect_cli_development_session(session_id: str, request: Request) -> JSONResponse:
         try:
-            current = _session_projection(
-                await _call("get", request, session_id=session_id)
-            )
-            if str(current.get("provider") or "").strip().casefold() == "muse-remote":
-                owner = await _owner(request)
-                service = _require_service()
-                canonical_session_id = str(current.get("session_id") or session_id)
-                # Durable "started" receipt before the ack; the background
-                # task settles the same attempt with its terminal outcome.
-                attempt_id = await _begin_remote_reconnect_receipt(
-                    service,
-                    canonical_session_id,
-                    owner["owner_id"],
-                )
-                background_tasks.add_task(
-                    _run_remote_reconnect_background,
-                    service,
-                    canonical_session_id,
-                    owner["owner_id"],
-                    attempt_id,
-                )
-                # The connector has a short request deadline, while Muse
-                # contract validation and history reads can take much longer.
-                # Acknowledging here lets the client safely check status while
-                # the same-run, history-only reconciliation finishes.
-                return JSONResponse(
-                    status_code=202,
-                    content={
-                        "success": True,
-                        "accepted": True,
-                        "session_id": canonical_session_id,
-                    },
-                    background=background_tasks,
-                )
             result = await _call("reconnect", request, session_id=session_id)
-            return JSONResponse(status_code=202, content={"success": True, "accepted": True, **_as_mapping(result)})
-        except (HTTPException, CLIDevelopmentSessionRouteError) as exc:
-            return _error_response(exc)
+            return JSONResponse(status_code=202, content={"success": True, **_as_mapping(result)})
         except Exception as exc:
             return _error_response(exc)
+    # edition:personal end personal-ai
 
     return router
 

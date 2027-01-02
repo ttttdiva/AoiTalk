@@ -8,6 +8,7 @@ import logging
 from typing import Any, Mapping
 
 from .manager import TTSManager
+from .drama3_config import DRAMA3_TTS_ENGINE_NAME
 from src.utils.logging_config import FILE_ONLY_LOG_EXTRA
 
 logger = logging.getLogger(__name__)
@@ -140,6 +141,13 @@ async def initialize_tts_engine(
             tts_manager.set_engine("gemini_tts")
             engine_initialized = True
 
+    elif normalized_engine == DRAMA3_TTS_ENGINE_NAME:
+        drama3_engine = await tts_manager.create_drama3_tts_engine()
+        if drama3_engine:
+            tts_manager.register_engine(DRAMA3_TTS_ENGINE_NAME, drama3_engine)
+            tts_manager.set_engine(DRAMA3_TTS_ENGINE_NAME)
+            engine_initialized = True
+
     if not engine_initialized:
         # No active exception exists here; the old traceback.print_exc()
         # emitted a misleading ``NoneType: None`` line directly to stdout.
@@ -164,17 +172,17 @@ async def resolve_character_config_async(
     character_name: str,
 ) -> dict[str, Any] | None:
     resolved = resolve_character_config(config, character_name)
-    if resolved:
-        return resolved
-    try:
-        from ..services.character_service import get_character_for_prompt
+    if not resolved:
+        try:
+            from ..services.character_service import get_character_for_prompt
 
-        db_character = await get_character_for_prompt(str(character_name))
-    except Exception:
-        return None
-    if not isinstance(db_character, Mapping):
-        return None
-    return TTSManager._db_character_to_voice_config(db_character, None)
+            db_character = await get_character_for_prompt(str(character_name))
+        except Exception:
+            return None
+        if not isinstance(db_character, Mapping):
+            return None
+        resolved = TTSManager._db_character_to_voice_config(db_character, None)
+    return await TTSManager.resolve_variant_voice(resolved)
 
 
 async def bootstrap_session_tts_manager(
@@ -205,6 +213,8 @@ async def bootstrap_session_tts_manager(
         preferred_engine=preferred_engine,
         character_config=resolved_config,
     )
+    if character_name != resolved_config.get("name"):
+        tts_manager.register_character(character_name, resolved_config)
     return tts_manager
 
 

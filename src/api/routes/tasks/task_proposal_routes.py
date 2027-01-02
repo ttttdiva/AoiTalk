@@ -7,7 +7,9 @@ import re
 from typing import Any, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from src.api.operations import Operations, Depends, Query
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
 from pydantic import AliasChoices, BaseModel, Field
 from sqlalchemy import select
 
@@ -412,7 +414,7 @@ def _raise_conflict(code: str, message: str) -> None:
     raise HTTPException(status_code=409, detail={"code": code, "message": message})
 
 
-def register_task_proposal_routes(router: APIRouter, ctx: TaskRouterContext) -> None:
+def register_task_proposal_routes(router: Operations, ctx: TaskRouterContext) -> None:
     """Register task-scoped reads and decisions over live PLAN_APPROVAL requests."""
 
     require_auth_dependency = ctx.require_auth_dependency

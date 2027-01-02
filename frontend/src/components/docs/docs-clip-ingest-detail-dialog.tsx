@@ -150,6 +150,10 @@ function normalizeResult(value: unknown): DocsClipIngestResult | null {
     failed_urls: failedUrls,
     used_urls: stringArray(record.used_urls ?? record.usedUrls),
     unconfirmed: stringArray(record.unconfirmed),
+    ...(typeof record.supertag === "string" ? { supertag: record.supertag } : {}),
+    ...(["light", "strong", "none"].includes(String(record.model_tier)) ? { model_tier: record.model_tier as NonNullable<DocsClipIngestResult["model_tier"]> } : {}),
+    ...(["jev", "d1-2b", "torchcast-decision-4b-v1.3", "folded", "none"].includes(String(record.decision_engine)) ? { decision_engine: record.decision_engine as NonNullable<DocsClipIngestResult["decision_engine"]> } : {}),
+    ...(typeof record.preview_used === "boolean" ? { preview_used: record.preview_used } : {}),
   };
 }
 
@@ -300,7 +304,7 @@ export function normalizeDocsClipIngestReceiptDetail(value: unknown): DocsClipIn
   const summary = summaryFromRecord(record);
   if (!record || !summary) return null;
   const source = normalizeSource(record);
-  const result = normalizeResult(record.result ?? record.ingest_result ?? record.ingestResult);
+  const result = normalizeResult(record.result ?? record.result_json ?? record.ingest_result ?? record.ingestResult);
   const sourceSha256 = nullableString(record, [
     "source_sha256",
     "sourceSha256",
@@ -365,7 +369,8 @@ export type DocsClipIngestDetailDialogProps = {
   receiptPicker?: DocsClipIngestReceiptSummary[] | null;
   onSelectReceipt?: (receipt: DocsClipIngestReceiptSummary) => void;
   onOpenChange: (open: boolean) => void;
-  onRetry?: (jobId: string) => void;
+  onRetry?: (jobId: string, quality?: "high") => void;
+  requestError?: string | null;
   onOpenNode: (nodeId: string) => void | Promise<void>;
 };
 
@@ -385,6 +390,7 @@ export function DocsClipIngestDetailDialog({
   onSelectReceipt,
   onOpenChange,
   onRetry,
+  requestError,
   onOpenNode,
 }: DocsClipIngestDetailDialogProps) {
   const pickerOpen = Boolean(receiptPicker && receiptPicker.length > 1 && !legacyJob && !receipt && !receiptLoading && !receiptError);
@@ -514,7 +520,7 @@ export function DocsClipIngestDetailDialog({
             ) : null}
             {receipt.result?.failed_urls.length ? (
               <div role="status" className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs">
-                <div className="font-medium">元URLの直接取得をWeb検索で補完しました</div>
+                <div className="font-medium">取得できなかったURL</div>
                 <ul className="mt-1 list-disc space-y-1 pl-5 text-muted-foreground">
                   {receipt.result.failed_urls.map((item, index) => <li key={`${item.url ?? "unknown"}-${index}`} className="break-all">{item.url || "URL不明"}{item.error ? `: ${item.error}` : ""}</li>)}
                 </ul>
@@ -529,7 +535,7 @@ export function DocsClipIngestDetailDialog({
           </div>
         ) : null}
 
-        {!receipt && legacyJob?.status === "success" && legacyJob.result ? (
+        {!receipt && !receiptLoading && !receiptError && legacyJob?.status === "success" && legacyJob.result ? (
           <div className="space-y-3 text-sm">
             <dl className="grid grid-cols-[max-content_1fr] gap-x-3 gap-y-1">
               <dt className="text-muted-foreground">保存先</dt><dd>{legacyJob.result.target_label}</dd>
@@ -538,7 +544,7 @@ export function DocsClipIngestDetailDialog({
             </dl>
             {legacyJob.result.failed_urls.length > 0 ? (
               <div role="status" className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs">
-                <div className="font-medium">元URLの直接取得をWeb検索で補完しました</div>
+                <div className="font-medium">取得できなかったURL</div>
                 <ul className="mt-1 list-disc space-y-1 pl-5 text-muted-foreground">{legacyJob.result.failed_urls.map((item, index) => <li key={`${item.url ?? "unknown"}-${index}`} className="break-all">{item.url || "URL不明"}{item.error ? `: ${item.error}` : ""}</li>)}</ul>
               </div>
             ) : null}
@@ -558,7 +564,17 @@ export function DocsClipIngestDetailDialog({
           </div>
         ) : null}
 
+        {result && (result.supertag || result.model_tier || result.decision_engine || result.preview_used !== undefined) ? (
+          <dl className="grid grid-cols-[max-content_1fr] gap-x-3 gap-y-1 text-sm">
+            {result.supertag ? <><dt>タグ</dt><dd>{result.supertag}</dd></> : null}
+            {result.model_tier ? <><dt>使用モデル層</dt><dd>{{ light: "軽量", strong: "高精度", none: "なし" }[result.model_tier]}</dd></> : null}
+            {result.decision_engine ? <><dt>判定方式</dt><dd>{{ jev: "Jev", "gemini-decision-2": "Gemini Decision 2", "d1-2b": "Liquid AI d1-2B", "torchcast-decision-4b-v1.3": "Torchcast Decision 4B", folded: "LLM単独", none: "なし" }[result.decision_engine]}</dd></> : null}
+            {result.preview_used !== undefined ? <><dt>プレビュー画像</dt><dd>{result.preview_used ? "使用" : "なし"}</dd></> : null}
+          </dl>
+        ) : null}
+        {requestError ? <div role="alert" className="text-sm text-destructive">{requestError}</div> : null}
         <DialogFooter>
+          {legacyJob && ["success", "failure", "interrupted"].includes(legacyJob.status) && onRetry ? <Button type="button" variant="outline" onClick={() => onRetry(legacyJob.id, "high")}>高精度で再取り込み</Button> : null}
           <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>閉じる</Button>
           {legacyJob && (legacyJob.status === "failure" || legacyJob.status === "interrupted" || legacyJob.status === "queued" || legacyJob.status === "running") && legacyJob.retryable !== false && onRetry ? (
             <Button type="button" disabled={legacyJob.status === "queued" || legacyJob.status === "running"} onClick={() => onRetry(legacyJob.id)}>

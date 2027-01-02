@@ -16,7 +16,9 @@ from collections.abc import Mapping
 from typing import Any, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from src.api.operations import Operations, Depends, Query
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ..services.knowledge_capture_evidence import (
@@ -134,6 +136,12 @@ class KnowledgeCaptureCandidateDTO(BaseModel):
     review_context: KnowledgeCaptureReviewContextDTO | None = None
     created_at: str | None = None
     updated_at: str | None = None
+
+
+class KnowledgeCaptureCandidateDetailDTO(KnowledgeCaptureCandidateDTO):
+    # Display capabilities only. Every mutation checks the current caller again.
+    can_write: bool = False
+    can_publish: bool = False
 
 
 class KnowledgeCaptureCandidateListResponse(BaseModel):
@@ -1059,10 +1067,10 @@ def create_knowledge_capture_router(
     require_auth_dependency: Any,
     *,
     config: Any = None,
-) -> APIRouter:
+) -> Operations:
     """Create the authenticated Knowledge Capture router."""
 
-    router = APIRouter(tags=["knowledge-capture"])
+    router = Operations(tags=["knowledge-capture"])
 
     async def actor(request: Request) -> tuple[dict[str, Any], UUID]:
         user_info = await get_user_from_request(request)
@@ -1072,6 +1080,12 @@ def create_knowledge_capture_router(
             user_id = _uuid(user_info.get("id"), "user_id")
         except ValueError as exc:
             raise HTTPException(status_code=401, detail="Not authenticated") from exc
+        # A notification tab can pin its intended actor across the review.
+        # This header confers no authority over a different browser session.
+        headers = getattr(request, "headers", None)
+        pinned = headers.getlist("x-aoitalk-push-owner") if headers is not None else []
+        if pinned and pinned != [str(user_id)]:
+            raise HTTPException(status_code=409, detail="認証状態が変わりました。通知を開き直してください。")
         return user_info, user_id
 
     async def session_factory() -> Any:
@@ -1259,7 +1273,7 @@ def create_knowledge_capture_router(
 
     @router.get(
         "/api/knowledge-capture/candidates/{candidate_id}",
-        response_model=KnowledgeCaptureCandidateDTO,
+        response_model=KnowledgeCaptureCandidateDetailDTO,
     )
     async def get_knowledge_capture_candidate(
         candidate_id: UUID,
@@ -1303,7 +1317,21 @@ def create_knowledge_capture_router(
             if result is None:
                 raise KnowledgeCaptureUnavailable("Knowledge Capture candidate unavailable")
             detail = _compact_candidate(result)
+            if detail["id"] != candidate_id or (
+                session is not None and detail["project_id"] != candidate_project_id
+            ):
+                raise HTTPException(status_code=404, detail="Knowledge Capture candidate not found")
             if session is not None:
+                from ..memory.project_repository import ProjectRepository
+
+                # Preserve the previous review UI's separate Docs publication gate.
+                # The domain adapter cannot grant either capability in its payload.
+                detail["can_write"] = await ProjectRepository.has_permission(
+                    session, project_id=candidate_project_id, user_id=user_id, permission="write"
+                )
+                detail["can_publish"] = detail["can_write"] and await ProjectRepository.has_permission(
+                    session, project_id=candidate_project_id, user_id=user_id, permission="manage_settings"
+                )
                 detail["review_context"] = await _build_review_context(
                     session,
                     candidate=preflight if preflight is not None else result,

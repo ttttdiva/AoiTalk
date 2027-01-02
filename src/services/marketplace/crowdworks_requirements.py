@@ -96,6 +96,34 @@ def _evidence_matches(value: dict[str, Any], brief_text: Any) -> bool:
     )
 
 
+# Applicant prerequisites are distinguished from the subject of the work.
+_PERSONAL_REQUIREMENT_RE = re.compile(
+    r"(?:応募条件|応募資格|必須条件)[^。\n]{0,40}(?:資格|免許|経験|在住|訪問)"
+    r"|(?:資格|免許)(?:(?:は|が|の)?(?:必須|必要|保有)|を(?:保有|お持ち))"
+    r"|(?:実務経験|実務の経験|居住|在住|訪問)[^。\n]{0,20}(?:必須|必要|保有|経験者限定|[0-9０-９]+年)"
+    r"|[0-9０-９]+年(?:以上|超|程度)?の[^。\n]{0,12}経験[^。\n]{0,20}(?:必須|必要|限ります|限定|方のみ応募可能)"
+    r"|(?:必須|保有)[^。\n]{0,10}(?:資格|免許|実務経験)"
+    r"|有資格者|(?:実務)?経験者限定|居住必須|本人経験|本人の経験|実体験"
+)
+_NEGATED_REQUIREMENT_RE = re.compile(
+    r"(?:資格|免許|実務経験|実務の経験|居住|在住|訪問)(?:は|が|も)?(?:不要|不問|必要(?:は|が)?(?:ない|ありません)|必須(?:では|じゃ)ない)"
+    r"|(?:資格|免許|実務経験)(?:は|が)?必須(?:では|じゃ)ありません"
+)
+
+
+def _unsafe_clarification(value: dict[str, Any]) -> bool:
+    """Do not turn explicit feasibility or personal prerequisites into questions."""
+    if value.get("severity") != "clarifiable":
+        return False
+    text = " ".join(str(value.get(key) or "") for key in ("item", "evidence"))
+    text = _NEGATED_REQUIREMENT_RE.sub("", text)
+    personal = _PERSONAL_REQUIREMENT_RE.search(text)
+    other_infeasible = (marker for marker in _REQUIREMENT_INFEASIBLE_MARKERS
+                        if not any(word in marker for word in ("資格", "免許")))
+    return (value.get("category") == "feasibility" or bool(personal)
+            or any(marker in text for marker in other_infeasible))
+
+
 def normalize_evaluation_requirement_findings(values: Any, brief_text: Any) -> list[dict[str, str]]:
     """Validate new model findings; malformed output never enters legacy fallback.
 
@@ -110,7 +138,7 @@ def normalize_evaluation_requirement_findings(values: Any, brief_text: Any) -> l
         valid = isinstance(value, dict) and _structured_valid(value)
         finding = value if isinstance(value, dict) else {}
         evidence = model_text(finding.get("evidence")) or "記載なし"
-        valid = valid and _evidence_matches(finding, brief_text)
+        valid = valid and _evidence_matches(finding, brief_text) and not _unsafe_clarification(finding)
         normalized.append({
             "item": _item_text(finding.get("item") if isinstance(value, dict) else value),
             "severity": finding["severity"] if valid else "invalid",
@@ -179,7 +207,7 @@ def classify_missing_requirements(values: Any, *, brief_text: Any = None) -> dic
         text = _item_text(value.get("item") if isinstance(value, dict) else value)
         categories = missing_requirement_categories([value])
         if isinstance(value, dict):
-            valid = _structured_valid(value) and _evidence_matches(value, brief_text)
+            valid = _structured_valid(value) and _evidence_matches(value, brief_text) and not _unsafe_clarification(value)
             severity = value["severity"] if valid else "blocking"
             if not valid:
                 result["invalid_count"] += 1

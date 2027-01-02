@@ -25,6 +25,7 @@ import json
 import logging
 import os
 import sqlite3
+from ..utils import sqlite_connection
 import time
 import traceback
 import uuid
@@ -597,7 +598,7 @@ class SQLiteMuseToolLoopJournal:
         self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.path), timeout=5.0, isolation_level=None)
+        conn = sqlite_connection.connect(str(self.path), timeout=5.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout=5000")
         return conn

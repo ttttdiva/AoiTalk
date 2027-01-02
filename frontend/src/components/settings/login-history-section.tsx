@@ -2,7 +2,7 @@
 
 import { useState, useCallback } from "react";
 import useSWR from "swr";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { SettingsDisclosure } from "./settings-disclosure";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import {
@@ -13,7 +13,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { History, ChevronDown, ChevronUp, Trash2, Loader2 } from "lucide-react";
+import { History, Trash2, Loader2 } from "lucide-react";
 import { useConfirm } from "@/hooks/use-confirm";
 
 interface LoginLog {
@@ -82,10 +82,13 @@ export function LoginHistorySection({ isAdmin }: { isAdmin: boolean }) {
     }
   }, [mutateLogs]);
 
-  const handleToggle = useCallback(() => {
-    if (!expanded && logs.length === 0) fetchLogs();
-    setExpanded((v) => !v);
-  }, [expanded, logs.length, fetchLogs]);
+  const handleOpenChange = useCallback(
+    (next: boolean) => {
+      if (next && logs.length === 0) fetchLogs();
+      setExpanded(next);
+    },
+    [logs.length, fetchLogs],
+  );
 
   const handleClear = useCallback(async () => {
     if (
@@ -123,40 +126,23 @@ export function LoginHistorySection({ isAdmin }: { isAdmin: boolean }) {
   if (!isAdmin) return null;
 
   return (
-    <Card size="sm" className="rounded-md border-border dark:border-[#333335] bg-card dark:bg-[#1a1a1b] py-0">
-      <CardHeader
-        className="cursor-pointer select-none"
-        role="button"
-        tabIndex={0}
-        aria-expanded={expanded}
-        data-settings-target-activation="login-history"
-        onClick={handleToggle}
-        onKeyDown={(event) => {
-          if (event.key === "Enter" || event.key === " ") {
-            event.preventDefault();
-            handleToggle();
-          }
-        }}
-      >
-        <CardTitle className="flex items-center justify-between text-sm">
-          <span className="flex items-center gap-2">
-            <History className="size-4" />
-            ログイン履歴
-            {totalCount > 0 && (
-              <Badge variant="secondary" className="text-[10px]">
-                {totalCount}件
-              </Badge>
-            )}
-          </span>
-          {expanded ? (
-            <ChevronUp className="size-4" />
-          ) : (
-            <ChevronDown className="size-4" />
-          )}
-        </CardTitle>
-      </CardHeader>
+    <SettingsDisclosure
+      title="ログイン履歴"
+      icon={<History className="size-4" />}
+      summary={
+        totalCount > 0 ? (
+          <Badge variant="secondary" className="text-[10px]">
+            {totalCount}件
+          </Badge>
+        ) : undefined
+      }
+      id="login-history"
+      targetId="login-history"
+      open={expanded}
+      onOpenChange={handleOpenChange}
+    >
       {expanded && (
-        <CardContent className="space-y-3">
+        <>
           {loading ? (
             <div className="flex items-center gap-2 text-sm text-muted-foreground">
               <Loader2 className="size-3 animate-spin" />
@@ -225,8 +211,8 @@ export function LoginHistorySection({ isAdmin }: { isAdmin: boolean }) {
               </div>
             </>
           )}
-        </CardContent>
+        </>
       )}
-    </Card>
+    </SettingsDisclosure>
   );
 }

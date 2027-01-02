@@ -100,7 +100,7 @@ class ProfileBrowserDriver:
         for name in ("tmp", "home"):
             (self._runtime_dir / name).mkdir()
         environment = {key: value for key, value in os.environ.items()
-                       if key.upper() in {"SYSTEMROOT", "WINDIR", "PROGRAMFILES", "PROGRAMFILES(X86)",
+                       if key.upper() in {"SYSTEMROOT", "WINDIR", "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)",
                                           "USERPROFILE", "LOCALAPPDATA", "APPDATA", "HOMEDRIVE", "HOMEPATH"}}
         environment.update(TEMP=str(self._runtime_dir / "tmp"), TMP=str(self._runtime_dir / "tmp"),
             TMPDIR=str(self._runtime_dir / "tmp"))

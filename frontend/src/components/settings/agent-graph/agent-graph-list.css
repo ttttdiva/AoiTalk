@@ -1,0 +1,10 @@
+.agent-map .ag-list .agl-heading { display: flex; align-items: center; gap: 4px; color: var(--agl-color); min-width: 0; }
+.agent-map .ag-list .agl-fold, .agent-map .ag-list .agl-team-name { border: 0; padding: 0; background: transparent; color: inherit; text-align: left; }
+.agent-map .ag-list .agl-team-name { overflow-wrap: anywhere; }
+.agent-map .ag-list .agl-children { margin-left: 14px; padding-left: 10px; border-left: 1px solid var(--agl-color); min-width: 0; }
+.agent-map .ag-list .agl-role { border: 1px solid var(--map-node-border); border-radius: 9px; padding: 0 5px; font-size: 10px; color: var(--agl-color); }
+.agent-map .ag-list .agl-reference { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; width: 100%; min-width: 0; margin-bottom: 6px; padding: 5px; border: 1px dashed var(--map-node-border); border-radius: 6px; background: transparent; color: var(--map-text); text-align: left; overflow-wrap: anywhere; }
+.agent-map .ag-list .agl-uses, .agent-map .ag-list .agl-empty { color: var(--map-muted); font-size: 12px; margin: 2px 0 8px; }
+.agent-map .ag-list .agl-more { margin-bottom: 8px; }
+.agent-map .ag-list .lv-card, .agent-map .ag-list .ag-chip { min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+.agent-map .ag-list .lv-card .row b { margin-right: auto; }

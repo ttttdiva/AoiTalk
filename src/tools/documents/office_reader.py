@@ -8,6 +8,7 @@ small ZIP bomb cannot expand into unbounded memory or disk work.
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import logging
@@ -19,14 +20,17 @@ import sys
 import threading
 import time
 import zipfile
+from collections.abc import Iterator
+from contextlib import closing
 from pathlib import Path, PurePosixPath
 from typing import Any, Dict
+
+from src.runtime_paths import SOURCE_ROOT
 
 logger = logging.getLogger(__name__)
 
 
-# These limits are deliberately below the 50 MiB upload limit while allowing
-# ordinary workbooks/presentations to contain large media and XML parts.
+# Bound archive expansion independently of the size of the uploaded file.
 OFFICE_ARCHIVE_MAX_MEMBERS = 10_000
 OFFICE_ARCHIVE_MAX_MEMBER_BYTES = 64 * 1024 * 1024
 OFFICE_ARCHIVE_MAX_TOTAL_UNCOMPRESSED_BYTES = 200 * 1024 * 1024
@@ -81,7 +85,7 @@ def _unsafe_zip_member_path(name: str) -> bool:
 
 
 def _preflight_zip_archive(
-    content: bytes,
+    content: bytes | Path,
     *,
     max_members: int | None = None,
     max_member_bytes: int | None = None,
@@ -95,7 +99,7 @@ def _preflight_zip_archive(
                        else max_total_bytes)
 
     try:
-        archive = zipfile.ZipFile(io.BytesIO(content))
+        archive = zipfile.ZipFile(content if isinstance(content, Path) else io.BytesIO(content))
     except (OSError, ValueError, zipfile.BadZipFile) as exc:
         raise OfficeSecurityError("Office ZIPコンテナを読み取れません") from exc
 
@@ -154,19 +158,84 @@ def _check_output_size(text_content: str) -> None:
         raise OfficeSizeLimitError(OFFICE_OUTPUT_LIMIT_ERROR)
 
 
-def _convert_office_in_process(content: bytes, filename: str) -> Dict[str, Any]:
+def _preview_parts(path: Path, extension: str) -> Iterator[str]:
+    """Read large documents incrementally, skipping embedded media."""
+    if extension == ".pdf":
+        from pdfminer.high_level import extract_pages
+        from pdfminer.layout import LTTextContainer
+
+        # MarkItDown's PDF converter copies the complete stream into a BytesIO.
+        with closing(extract_pages(path, caching=False)) as pages:
+            for page in pages:
+                for item in page:
+                    if isinstance(item, LTTextContainer):
+                        yield item.get_text()
+        return
+
+    if extension == ".xlsx":
+        from .xlsx_stream import iter_xlsx_text
+
+        yield from iter_xlsx_text(path)
+        return
+
+    from lxml import etree
+
+    with zipfile.ZipFile(path) as archive:
+        members = ["word/document.xml"]
+        if extension == ".pptx":
+            members = sorted(
+                (name for name in archive.namelist() if re.fullmatch(r"ppt/slides/slide[0-9]+\.xml", name)),
+                key=lambda name: int(Path(name).stem[5:]),
+            )
+        for member in members:
+            with archive.open(member) as stream:
+                for _, element in etree.iterparse(
+                    stream, events=("end",), resolve_entities=False, no_network=True, load_dtd=False,
+                ):
+                    tag = etree.QName(element).localname
+                    if tag == "t" and element.text:
+                        yield element.text
+                    elif tag in {"p", "br"}:
+                        yield "\n"
+                    element.clear()
+                    parent = element.getparent()
+                    while element.getprevious() is not None:
+                        del parent[0]
+
+
+def _convert_office_in_process(
+    content: bytes | Path, filename: str, *, offline=False, max_chars: int | None = None,
+) -> Dict[str, Any]:
     """Convert one document inside the dedicated conversion worker."""
 
     file_extension = Path(filename).suffix.lower()
     try:
-        from markitdown import MarkItDown
-
         if file_extension in ZIP_OFFICE_EXTENSIONS:
             _preflight_zip_archive(content)
+        if isinstance(content, Path) and max_chars is not None and content.stat().st_size > OFFICE_MAX_OUTPUT_BYTES:
+            # Keep the full Markdown converter for ordinary documents. For
+            # larger ones stop parsing as soon as the preview is complete.
+            preview = io.StringIO()
+            with closing(_preview_parts(content, file_extension)) as parts:
+                for part in parts:
+                    preview.write(part[:max_chars - preview.tell()])
+                    if preview.tell() >= max_chars:
+                        break
+            text_content = preview.getvalue()
+        else:
+            with (content.open("rb") if isinstance(content, Path) else io.BytesIO(content)) as stream:
+                if offline:
+                    from markitdown import StreamInfo
+                    from markitdown.converters import DocxConverter, PdfConverter, PptxConverter, XlsxConverter
 
-        md = MarkItDown()
-        result = md.convert_stream(io.BytesIO(content), file_extension=file_extension)
-        text_content = result.text_content if result else ""
+                    converter = {".docx": DocxConverter, ".pdf": PdfConverter, ".pptx": PptxConverter,
+                                 ".xlsx": XlsxConverter}[file_extension]
+                    result = converter().convert(stream, StreamInfo(extension=file_extension))
+                else:
+                    from markitdown import MarkItDown
+
+                    result = MarkItDown().convert_stream(stream, file_extension=file_extension)
+            text_content = result.text_content[:max_chars] if result and result.text_content else ""
         if not isinstance(text_content, str) or not text_content:
             return {
                 "success": False,
@@ -235,7 +304,7 @@ def _windows_process_options() -> Dict[str, Any]:
         "stderr": subprocess.DEVNULL,
         # ``python -m`` must resolve the package even when the API was
         # launched from a directory other than the repository root.
-        "cwd": str(Path(__file__).resolve().parents[3]),
+        "cwd": str(SOURCE_ROOT),
     }
     if os.name == "nt":
         startup_info = subprocess.STARTUPINFO()
@@ -277,18 +346,33 @@ def _terminate_and_reap(process: subprocess.Popen[bytes]) -> None:
             pass
 
 
-def _conversion_request(content: bytes, filename: str) -> bytes:
+def _conversion_request(content: bytes, filename: str, *, offline=False) -> bytes:
     """Build a length-delimited stdin request without exposing a source path."""
 
     header = json.dumps(
-        {"filename": filename, "size": len(content)},
+        {"filename": filename, "size": len(content), "offline": offline},
         ensure_ascii=False,
         separators=(",", ":"),
     ).encode("utf-8")
     return header + b"\n" + content
 
 
-def _run_office_conversion_subprocess(content: bytes, filename: str) -> Dict[str, Any]:
+class _ConversionCancellation:
+    def __init__(self):
+        self.event = threading.Event()
+        self.process = None
+
+    def cancel(self):
+        self.event.set()
+        process = self.process
+        if process is not None:
+            try:
+                process.kill()
+            except OSError:
+                pass
+
+
+def _run_office_conversion_subprocess(content: bytes, filename: str, *, control=None) -> Dict[str, Any]:
     """Run MarkItDown in one bounded, killable child process."""
 
     process: subprocess.Popen[bytes] | None = None
@@ -300,7 +384,11 @@ def _run_office_conversion_subprocess(content: bytes, filename: str) -> Dict[str
             [sys.executable, "-u", OFFICE_CONVERSION_WORKER_PATH],
             **_windows_process_options(),
         )
-        request = _conversion_request(content, filename)
+        if control is not None:
+            control.process = process
+            if control.event.is_set():
+                control.cancel()
+        request = _conversion_request(content, filename, offline=control is not None)
         remaining = max(0.0, deadline - time.monotonic())
 
         def _kill_at_deadline() -> None:
@@ -356,7 +444,7 @@ def _run_office_conversion_subprocess(content: bytes, filename: str) -> Dict[str
             _terminate_and_reap(process)
 
 
-def convert_office_bytes_to_markdown(content: bytes, filename: str) -> Dict[str, Any]:
+def convert_office_bytes_to_markdown(content: bytes, filename: str, *, _control=None) -> Dict[str, Any]:
     """Convert Office file bytes to Markdown with bounded process isolation."""
 
     try:
@@ -366,12 +454,22 @@ def convert_office_bytes_to_markdown(content: bytes, filename: str) -> Dict[str,
             # containers are rejected before a parser process is started.
             _preflight_zip_archive(content)
 
-        acquired = _OFFICE_CONVERSION_SLOT.acquire(
-            timeout=max(0.0, OFFICE_CONVERSION_TIMEOUT_SECONDS)
-        )
+        timeout = max(0.0, OFFICE_CONVERSION_TIMEOUT_SECONDS)
+        if _control is None:
+            acquired = _OFFICE_CONVERSION_SLOT.acquire(timeout=timeout)
+        else:
+            deadline = time.monotonic() + timeout
+            acquired = False
+            while not _control.event.is_set() and (left := deadline - time.monotonic()) > 0:
+                if acquired := _OFFICE_CONVERSION_SLOT.acquire(timeout=min(0.1, left)):
+                    break
         if not acquired:
             return {"success": False, "error": "ファイル変換が混雑しています"}
         try:
+            if _control is not None:
+                if _control.event.is_set():
+                    return {"success": False, "error": OFFICE_TIMEOUT_ERROR}
+                return _run_office_conversion_subprocess(content, filename, control=_control)
             return _run_office_conversion_subprocess(content, filename)
         finally:
             _OFFICE_CONVERSION_SLOT.release()
@@ -388,6 +486,19 @@ def convert_office_bytes_to_markdown(content: bytes, filename: str) -> Dict[str,
             "success": False,
             "error": "ファイル変換に失敗しました",
         }
+
+
+async def convert_web_document_to_markdown(content: bytes, filename: str) -> Dict[str, Any]:
+    """Convert fetched bytes in the offline worker and reap it on cancellation."""
+    control = _ConversionCancellation()
+    worker = asyncio.create_task(asyncio.to_thread(convert_office_bytes_to_markdown, content, filename,
+                                                   _control=control))
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        control.cancel()
+        await asyncio.shield(worker)
+        raise
 
 
 def convert_office_file_to_markdown(file_path: str) -> Dict[str, Any]:

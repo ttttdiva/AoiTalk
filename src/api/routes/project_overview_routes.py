@@ -8,7 +8,10 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from src.api.operations import Operations, Depends
+from starlette import status
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
 from pydantic import BaseModel, Field
 from sqlalchemy import or_, select
 
@@ -235,8 +238,8 @@ def create_project_overview_router(
     get_user_from_request,
     require_auth_dependency,
     get_config=None,
-) -> APIRouter:
-    router = APIRouter(
+) -> Operations:
+    router = Operations(
         prefix="/api/projects",
         tags=["project-overview"],
     )

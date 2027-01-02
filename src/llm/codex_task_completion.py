@@ -28,6 +28,11 @@ from typing import Any, Callable, Mapping
 
 logger = logging.getLogger(__name__)
 
+try:
+    from ..utils.subprocess_env import SUBPROCESS_SECRET_ENV_NAMES
+except ImportError:  # pragma: no cover - top-level module loading
+    from src.utils.subprocess_env import SUBPROCESS_SECRET_ENV_NAMES  # type: ignore
+
 
 class CodexTaskProtocolError(RuntimeError):
     def __init__(self, code: str, *, detail: Mapping[str, Any] | None = None):
@@ -92,9 +97,12 @@ _CODEX_ERROR_INFO_TURN_KINDS = frozenset({"review", "compact"})
 
 
 def _redact_server_error_text(value: Any) -> str:
-    """Drop provider-controlled free text from the durable diagnostic."""
+    """Keep the server's own words, bounded; credentials are hidden while masking is on."""
 
-    return "server reported an error"
+    from ..services.outbound_privacy_service import redact_secret_for_local_display
+
+    text = str(redact_secret_for_local_display(str(value or ""))).strip()
+    return text[:500] or "server reported an error"
 
 
 def _project_codex_error_info(value: Any) -> Any:
@@ -222,7 +230,9 @@ def _startup_args() -> list[str]:
     return args
 
 
-def _npm_native_binary(package: Path, machine: str) -> Path:
+def _npm_native_binary(
+    package: Path, machine: str, supported_versions: tuple[str, ...] = SUPPORTED_CODEX_VERSIONS,
+) -> Path:
     arch = {"AMD64": "x64", "x86_64": "x64", "ARM64": "arm64", "aarch64": "arm64"}.get(machine)
     triple = {"x64": "x86_64-pc-windows-msvc", "arm64": "aarch64-pc-windows-msvc"}.get(arch)
     if not triple:
@@ -233,7 +243,7 @@ def _npm_native_binary(package: Path, machine: str) -> Path:
             metadata = json.loads((candidate / "package.json").read_text(encoding="utf-8"))
             binary = candidate / "vendor" / triple / "bin" / "codex.exe"
             release = next(
-                (version for version in SUPPORTED_CODEX_VERSIONS
+                (version for version in supported_versions
                  if metadata.get("version") == version + "-win32-" + arch),
                 None,
             )
@@ -258,7 +268,9 @@ def _npm_native_binary(package: Path, machine: str) -> Path:
     raise CodexTaskProtocolError("codex_task_official_native_binary_not_found")
 
 
-def codex_app_server_command() -> list[str]:
+def codex_app_server_command(
+    *, supported_versions: tuple[str, ...] = SUPPORTED_CODEX_VERSIONS,
+) -> list[str]:
     """Resolve a trusted deployment executable without invoking a command shell."""
     configured = os.environ.get("CODEX_BIN", "codex").strip()
     executable = shutil.which(configured)
@@ -278,7 +290,7 @@ def codex_app_server_command() -> list[str]:
             raise CodexTaskProtocolError("codex_task_unsupported_windows_launcher")
         # Own the actual server PID so timeout/cancel cannot orphan a native
         # process behind an npm/Node wrapper.
-        return [str(_npm_native_binary(package, platform.machine())), *_startup_args()]
+        return [str(_npm_native_binary(package, platform.machine(), supported_versions)), *_startup_args()]
     return [str(path), *_startup_args()]
 
 
@@ -332,15 +344,14 @@ def _default_codex_home(environment: Mapping[str, str], platform_name: str | Non
     return Path(value) / ".codex"
 
 
-def isolated_process_environment() -> dict[str, str]:
-    """Check registration metadata, then restrict only this owned child.
+def verified_codex_home(environment: Mapping[str, str]) -> Path:
+    """Check Codex home and remote execution registration metadata only.
 
     Both supported releases prioritize environments.toml over EXEC_SERVER_URL=none.
     Any present or unreadable registry is unsupported; its contents are never
     read and it is never rewritten. Concurrent changes to Codex home by other
     host processes are outside this deployment precondition.
     """
-    environment = os.environ.copy()
     try:
         if "CODEX_HOME" in environment and not environment["CODEX_HOME"]:
             raise CodexTaskProtocolError("codex_task_home_metadata_unverified")
@@ -365,8 +376,20 @@ def isolated_process_environment() -> dict[str, str]:
         raise
     except (OSError, RuntimeError) as exc:
         raise CodexTaskProtocolError("codex_task_environment_registry_unverified") from exc
+    return home
+
+
+def isolated_process_environment() -> dict[str, str]:
+    """Check registration metadata, then restrict only this owned child."""
+    environment = os.environ.copy()
+    verified_codex_home(environment)
     for key in list(environment):
-        if key.upper() in _REMOTE_EXEC_KEYS:
+        normalized = key.upper()
+        if (
+            normalized in _REMOTE_EXEC_KEYS
+            or normalized in SUBPROCESS_SECRET_ENV_NAMES
+            or (normalized.startswith("OPENAI_") and "KEY" in normalized)
+        ):
             environment.pop(key)
     environment["CODEX_EXEC_SERVER_URL"] = "none"
     environment["CODEX_INTERNAL_APP_SERVER_REMOTE_CONTROL_DISABLED"] = "1"
@@ -374,21 +397,25 @@ def isolated_process_environment() -> dict[str, str]:
 
 
 class _ProcessTransport:
-    def __init__(self, command: list[str], cwd: Path, *, raw_bytes: bool = False, profile=None):
+    def __init__(self, command: list[str], cwd: Path, *, raw_bytes: bool = False, profile=None,
+                 environment: Mapping[str, str] | None = None):
         self._raw_bytes = raw_bytes
-        environment = profile.environment() if profile is not None else isolated_process_environment()
+        if environment is None:
+            environment = profile.environment() if profile is not None else isolated_process_environment()
+        elif profile is not None:
+            raise CodexTaskProtocolError("codex_task_conflicting_process_environments")
         self.process = subprocess.Popen(
             command, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, bufsize=0,
             start_new_session=os.name != "nt",
-            creationflags=(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | 0x00000004) if os.name == "nt" else 0,
+            creationflags=(getattr(subprocess, "CREATE_NO_WINDOW", 0) | 0x00000004) if os.name == "nt" else 0,
             env=environment,
         )
         self._job = None
         if os.name == "nt":
             try:
                 self._job = _WindowsProcessJob(self.process)
-                self._job.resume(self.process.pid)
+                self._job.resume()
             except Exception:
                 if self._job is not None:
                     self._job.close()
@@ -597,53 +624,20 @@ class _WindowsProcessJob:
             self.close()
             raise OSError(error, "codex_task_job_assignment_failed")
 
-    def resume(self, pid: int) -> None:
-        """Resume only this suspended process after Job membership is fixed."""
-        import ctypes
-        from ctypes import wintypes
+        self._child = process
 
-        class ThreadEntry(ctypes.Structure):
-            _fields_ = [("size", wintypes.DWORD), ("usage", wintypes.DWORD),
-                        ("thread_id", wintypes.DWORD), ("owner_pid", wintypes.DWORD),
-                        ("base_priority", wintypes.LONG), ("delta_priority", wintypes.LONG),
-                        ("flags", wintypes.DWORD)]
+    def resume(self) -> None:
+        """Resume the owned, suspended child without scanning every Windows thread."""
+        import psutil
 
-        self.kernel.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
-        self.kernel.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
-        self.kernel.Thread32First.argtypes = [wintypes.HANDLE, ctypes.POINTER(ThreadEntry)]
-        self.kernel.Thread32First.restype = wintypes.BOOL
-        self.kernel.Thread32Next.argtypes = self.kernel.Thread32First.argtypes
-        self.kernel.Thread32Next.restype = wintypes.BOOL
-        self.kernel.OpenThread.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-        self.kernel.OpenThread.restype = wintypes.HANDLE
-        self.kernel.ResumeThread.argtypes = [wintypes.HANDLE]
-        self.kernel.ResumeThread.restype = wintypes.DWORD
-        snapshot = self.kernel.CreateToolhelp32Snapshot(0x00000004, 0)
-        if not snapshot or snapshot == ctypes.c_void_p(-1).value:
-            raise OSError(ctypes.get_last_error(), "codex_task_thread_snapshot_failed")
-        resumed = 0
-        try:
-            entry = ThreadEntry()
-            entry.size = ctypes.sizeof(entry)
-            more = self.kernel.Thread32First(snapshot, ctypes.byref(entry))
-            while more:
-                if entry.owner_pid == pid:
-                    handle = self.kernel.OpenThread(0x0002, False, entry.thread_id)
-                    if not handle:
-                        raise OSError(ctypes.get_last_error(), "codex_task_thread_open_failed")
-                    try:
-                        previous = self.kernel.ResumeThread(handle)
-                        if previous == 0xFFFFFFFF:
-                            raise OSError(ctypes.get_last_error(), "codex_task_thread_resume_failed")
-                        if previous > 0:
-                            resumed += 1
-                    finally:
-                        self.kernel.CloseHandle(handle)
-                more = self.kernel.Thread32Next(snapshot, ctypes.byref(entry))
-        finally:
-            self.kernel.CloseHandle(snapshot)
-        if not resumed:
+        # Popen still holds the process handle. The child was created suspended
+        # and assigned to our kill-on-close job before it could spawn children.
+        if not self.handle or self._child.poll() is not None:
             raise CodexTaskProtocolError("codex_task_suspended_thread_not_found")
+        try:
+            psutil.Process(self._child.pid).resume()
+        except psutil.Error as exc:
+            raise CodexTaskProtocolError("codex_task_process_resume_failed") from exc
 
     def close(self):
         if self.handle:
@@ -667,6 +661,7 @@ class CodexTaskCompletionClient:
         project_id: Any = None,
         session_id: Any = None,
         usage_recorder: Callable[[Mapping[str, Any]], Any] | None = None,
+        before_submit: Callable[[float], None] | None = None,
     ):
         if not model or not effort:
             raise CodexTaskProtocolError("codex_task_requires_explicit_model_and_effort")
@@ -687,6 +682,7 @@ class CodexTaskCompletionClient:
         info = self._workspace.stat()
         self._workspace_identity = (info.st_dev, info.st_ino)
         self._cancelled, self._checkpoint_callback = cancelled, checkpoint
+        self._before_submit = before_submit
         self._instruction_review = instruction_review
         self._profile = profile
         if profile is not None:
@@ -732,6 +728,18 @@ class CodexTaskCompletionClient:
     @staticmethod
     def _message_content(message: Any) -> str:
         return str(getattr(message, "content", "") or "")
+
+    @staticmethod
+    def _supports_user_agent(value: Any) -> bool:
+        return is_supported_codex_user_agent(value)
+
+    _native_item_kind = staticmethod(_check_native_item)
+
+    def _verify_instruction_sources(self, sources: Any) -> None:
+        if self._instruction_review is not None:
+            self._instruction_review.verify_sources(sources)
+        elif sources != []:
+            raise CodexTaskProtocolError("codex_task_unreviewed_host_instructions")
 
     def describe(self) -> dict[str, Any]:
         return {"provider": "codex-cli", "model": self.model_name, "effort": self.effort,
@@ -907,6 +915,12 @@ class CodexTaskCompletionClient:
 
     def _send(self, value: dict[str, Any]) -> None:
         self._check()
+        if self._before_submit is not None and value.get("method") == "turn/start":
+            self._before_submit(self._deadline - time.monotonic())
+            if self._cancelled():
+                raise CodexTaskProtocolError("codex_task_cancelled")
+            if time.monotonic() >= self._deadline:
+                raise TimeoutError("codex_task_timeout")
         self._transport.send(value)
 
     def _rpc(self, method: str, params: dict[str, Any]) -> Any:
@@ -977,7 +991,7 @@ class CodexTaskCompletionClient:
                 raise CodexTaskProtocolError("codex_task_mismatched_item_owner")
             self._event_turn_id = event_turn
             item = params.get("item") or {}
-            kind = _check_native_item(item)
+            kind = self._native_item_kind(item)
             if kind == "agentMessage" and method == "item/completed" and item.get("phase") in (None, "final_answer"):
                 self._final_text = str(item.get("text") or "")
         elif method == "turn/completed":
@@ -993,7 +1007,7 @@ class CodexTaskCompletionClient:
             if self._awaiting or self._queued_calls:
                 raise CodexTaskProtocolError("codex_task_completed_with_pending_tools")
             for item in turn.get("items") or []:
-                kind = _check_native_item(item)
+                kind = self._native_item_kind(item)
                 if kind == "agentMessage" and item.get("phase") in (None, "final_answer"):
                     self._final_text = str(item.get("text") or "")
             if not self._final_text:
@@ -1068,7 +1082,7 @@ class CodexTaskCompletionClient:
                 "clientInfo": {"name": "aoitalk_operations", "title": "AoiTalk Operations", "version": "1"},
                 "capabilities": {"experimentalApi": True, "explicitGatewayOauth": True},
             })
-        if not is_supported_codex_user_agent(initialized.get("userAgent")):
+        if not self._supports_user_agent(initialized.get("userAgent")):
             raise CodexTaskProtocolError("codex_task_unverified_cli_version")
         if self._profile is not None and initialized.get("codexHome") != str(self._profile.home):
             raise CodexTaskProtocolError("codex_task_app_profile_home_mismatch")
@@ -1122,10 +1136,7 @@ class CodexTaskCompletionClient:
             raise CodexTaskProtocolError("codex_task_model_route_mismatch")
         if thread.get("environments") != [] or (started.get("sandbox") or {}).get("type") != "readOnly":
             raise CodexTaskProtocolError("codex_task_native_environment_not_disabled")
-        if self._instruction_review is not None:
-            self._instruction_review.verify_sources(started.get("instructionSources"))
-        elif started.get("instructionSources") != []:
-            raise CodexTaskProtocolError("codex_task_unreviewed_host_instructions")
+        self._verify_instruction_sources(started.get("instructionSources"))
         self._thread_id = thread.get("id")
         if not isinstance(self._thread_id, str) or not self._thread_id:
             raise CodexTaskProtocolError("codex_task_missing_thread_id")

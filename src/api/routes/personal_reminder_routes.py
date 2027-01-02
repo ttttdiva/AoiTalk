@@ -5,7 +5,10 @@ import inspect
 from typing import Any, Callable, Literal
 from uuid import UUID
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
+from src.api.operations import Depends, Application, Query
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from ...services.personal_ledger_service import LedgerError, user_action_actor
@@ -80,7 +83,7 @@ class ReminderListResponse(BaseModel):
 
 
 def register_personal_reminder_routes(
-    app: FastAPI, server, *, service: PersonalReminderService | None = None,
+    app: Application, server, *, service: PersonalReminderService | None = None,
     schema_ready: Callable[[], Any] | None = None,
     worker_ready: Callable[[], bool] | None = None,
 ) -> None:

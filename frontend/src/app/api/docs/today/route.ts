@@ -116,6 +116,7 @@ export async function GET(request: NextRequest) {
         .values({
           docsLibraryId: workspace.id,
           name: "Day",
+          definitionRole: "record_schema",
           baseType: "note",
           description: "Daily note",
           icon: "calendar-days",

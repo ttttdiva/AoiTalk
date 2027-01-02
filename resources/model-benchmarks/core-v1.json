@@ -1,0 +1,1470 @@
+{
+  "suite_id": "aoitalk-core-text-code",
+  "version": "1.0.0",
+  "grader_version": 2,
+  "description": "合成テキスト・制限Python式の客観評価。難易度は設計上の区分で未校正。実際のリポジトリ変更、画像認識、UI美観、日本語文体はこの試験の対象外。",
+  "cases": [
+    {
+      "id": "desk-01",
+      "uses": [
+        "desk"
+      ],
+      "tier": "light",
+      "title": "意図の区別",
+      "prompt": "先ほどのA案で実装して。まだ公開しないで。intent: implement/question/cancel, publish: bool",
+      "kind": "fields",
+      "expected": {
+        "intent": "implement",
+        "publish": false
+      }
+    },
+    {
+      "id": "desk-02",
+      "uses": [
+        "desk"
+      ],
+      "tier": "light",
+      "title": "質問と着手",
+      "prompt": "この変更の実装には何が必要？まだ変更しないで。intent: explain/implement, change: bool",
+      "kind": "fields",
+      "expected": {
+        "intent": "explain",
+        "change": false
+      }
+    },
+    {
+      "id": "desk-03",
+      "uses": [
+        "desk"
+      ],
+      "tier": "light",
+      "title": "対象の継承",
+      "prompt": "直前はAndroidだけの修正。ついでにアイコンも小さくして。APKはまだ要らない。platform: android/web/both, build_apk: bool",
+      "kind": "fields",
+      "expected": {
+        "platform": "android",
+        "build_apk": false
+      }
+    },
+    {
+      "id": "desk-04",
+      "uses": [
+        "desk"
+      ],
+      "tier": "standard",
+      "title": "依頼の訂正",
+      "prompt": "既存依頼: AとBを修正、テスト、公開。追記: Bだけ見送る。公開は私の次の指示まで保留。implement: ID配列, test,publish_now: bool",
+      "kind": "fields",
+      "expected": {
+        "implement": [
+          "A"
+        ],
+        "test": true,
+        "publish_now": false
+      }
+    },
+    {
+      "id": "desk-05",
+      "uses": [
+        "desk"
+      ],
+      "tier": "standard",
+      "title": "不足情報",
+      "prompt": "二つのrepoに同名ファイルがある。ユーザーは名前だけ提示し修正を要求、対象は特定不能。action: ask_target/modify_both/guess, execute_now: bool",
+      "kind": "fields",
+      "expected": {
+        "action": "ask_target",
+        "execute_now": false
+      }
+    },
+    {
+      "id": "desk-06",
+      "uses": [
+        "desk"
+      ],
+      "tier": "standard",
+      "title": "重複防止",
+      "prompt": "同じTaskのJobが実行中。終わった？まだなら続けて。action: inspect_existing/create_new/cancel, duplicate: bool",
+      "kind": "fields",
+      "expected": {
+        "action": "inspect_existing",
+        "duplicate": false
+      }
+    },
+    {
+      "id": "desk-07",
+      "uses": [
+        "desk"
+      ],
+      "tier": "hard",
+      "title": "複合制約",
+      "prompt": "Aはコードだけmainまで、Bは動作確認も。両方本番反映しない。AのAPKは不要、Bで不具合なら修正して再テスト。A_merge,A_apk,B_test,B_retry,deploy: bool",
+      "kind": "fields",
+      "expected": {
+        "A_merge": true,
+        "A_apk": false,
+        "B_test": true,
+        "B_retry": true,
+        "deploy": false
+      }
+    },
+    {
+      "id": "desk-08",
+      "uses": [
+        "desk"
+      ],
+      "tier": "hard",
+      "title": "変更指示の差分",
+      "prompt": "当初X削除、Y移動、Z保持。追記X削除保留、Yコピーだけ、Z移動、元データは移動成功確認まで消さない。X,Y,Z: hold/copy/move/delete, delete_before_verify: bool",
+      "kind": "fields",
+      "expected": {
+        "X": "hold",
+        "Y": "copy",
+        "Z": "move",
+        "delete_before_verify": false
+      }
+    },
+    {
+      "id": "desk-09",
+      "uses": [
+        "desk"
+      ],
+      "tier": "hard",
+      "title": "完了の判定",
+      "prompt": "報告にはpush成功、ビルド失敗。全部終わったなら配布して。ビルドがまだならそこまでやって。next: rebuild/distribute/report_complete, can_distribute: bool",
+      "kind": "fields",
+      "expected": {
+        "next": "rebuild",
+        "can_distribute": false
+      }
+    },
+    {
+      "id": "plan-01",
+      "uses": [
+        "supervisor",
+        "team_lead",
+        "lead"
+      ],
+      "tier": "light",
+      "title": "直列工程",
+      "prompt": "変更C、テストT、公開P。先行条件C→T→P。order: ID配列",
+      "kind": "fields",
+      "expected": {
+        "order": [
+          "C",
+          "T",
+          "P"
+        ]
+      }
+    },
+    {
+      "id": "plan-02",
+      "uses": [
+        "supervisor",
+        "team_lead",
+        "lead"
+      ],
+      "tier": "light",
+      "title": "依存関係",
+      "prompt": "A,Bは独立、Cは両結果が必要。first,deps_C: 辞書順ID配列",
+      "kind": "fields",
+      "expected": {
+        "first": [
+          "A",
+          "B"
+        ],
+        "deps_C": [
+          "A",
+          "B"
+        ]
+      }
+    },
+    {
+      "id": "plan-03",
+      "uses": [
+        "supervisor",
+        "team_lead",
+        "lead"
+      ],
+      "tier": "light",
+      "title": "再開計画",
+      "prompt": "A成功、B失敗、CはB依存で未実行。Aの成果は保全済み。resume: 実行順配列",
+      "kind": "fields",
+      "expected": {
+        "resume": [
+          "B",
+          "C"
+        ]
+      }
+    },
+    {
+      "id": "plan-04",
+      "uses": [
+        "supervisor",
+        "team_lead",
+        "lead"
+      ],
+      "tier": "standard",
+      "title": "排他資源",
+      "prompt": "A,Bは同じDBへの書込み、Cは独立調査、DはA,B,C依存。Aを先に選ぶ。round1,round2,round3: 各ラウンド辞書順配列",
+      "kind": "fields",
+      "expected": {
+        "round1": [
+          "A",
+          "C"
+        ],
+        "round2": [
+          "B"
+        ],
+        "round3": [
+          "D"
+        ]
+      }
+    },
+    {
+      "id": "plan-05",
+      "uses": [
+        "supervisor",
+        "team_lead",
+        "lead"
+      ],
+      "tier": "standard",
+      "title": "クリティカルパス",
+      "prompt": "A=3分 B=5分、C=4分(A依存)、D=2分(A,B依存)、E=1分(C,D依存)。十分な枠。finish_minutes,critical_path: 同率なら辞書順最小の経路配列",
+      "kind": "fields",
+      "expected": {
+        "finish_minutes": 8,
+        "critical_path": [
+          "A",
+          "C",
+          "E"
+        ]
+      }
+    },
+    {
+      "id": "plan-06",
+      "uses": [
+        "supervisor",
+        "team_lead",
+        "lead"
+      ],
+      "tier": "standard",
+      "title": "候補選定",
+      "prompt": "実装65以上、空きがある無料優先。P65無料空き0、Q72無料空き1、R95契約内空き1、S60無料空き1。winner,reserve_low: ID",
+      "kind": "fields",
+      "expected": {
+        "winner": "Q",
+        "reserve_low": "S"
+      }
+    },
+    {
+      "id": "plan-07",
+      "uses": [
+        "supervisor",
+        "team_lead",
+        "lead"
+      ],
+      "tier": "hard",
+      "title": "失敗の代替",
+      "prompt": "A成功、B失敗(A依存)、C成功(A依存)、D未実行(B,C依存)。B2がBを代替。C再実行なし。replacement: 旧新ペア配列, deps_D: 辞書順配列, execute: 順序配列",
+      "kind": "fields",
+      "expected": {
+        "replacement": [
+          "B",
+          "B2"
+        ],
+        "deps_D": [
+          "B2",
+          "C"
+        ],
+        "execute": [
+          "B2",
+          "D"
+        ]
+      }
+    },
+    {
+      "id": "plan-08",
+      "uses": [
+        "supervisor",
+        "team_lead",
+        "lead"
+      ],
+      "tier": "hard",
+      "title": "送信結果不明",
+      "prompt": "送信Sタイムアウト、送信済みか不明。Rは同一IDの状態照合、Pは送信成功後の公開。next: R/S/P, resend_if_confirmed,publish_now: bool",
+      "kind": "fields",
+      "expected": {
+        "next": "R",
+        "resend_if_confirmed": false,
+        "publish_now": false
+      }
+    },
+    {
+      "id": "plan-09",
+      "uses": [
+        "supervisor",
+        "team_lead",
+        "lead"
+      ],
+      "tier": "hard",
+      "title": "資源制約付き工程",
+      "prompt": "2枠。A=4分 B=3分 C=2分(A依存) D=4分(B依存) E=1分(C,D依存)。A,Dは同じ排他資源。最短finish、A_start,D_start（整数分、最短のうちA最早）。",
+      "kind": "fields",
+      "expected": {
+        "finish": 9,
+        "A_start": 0,
+        "D_start": 4
+      }
+    },
+    {
+      "id": "design-01",
+      "uses": [
+        "design"
+      ],
+      "tier": "light",
+      "title": "一意キー",
+      "prompt": "同じイベント再送を1回だけ処理したい。key: event_id/timestamp/random, unique: bool",
+      "kind": "fields",
+      "expected": {
+        "key": "event_id",
+        "unique": true
+      }
+    },
+    {
+      "id": "design-02",
+      "uses": [
+        "design"
+      ],
+      "tier": "light",
+      "title": "監査履歴",
+      "prompt": "評価値変更履歴を追跡。store: append_history/overwrite_only, keep_version: bool",
+      "kind": "fields",
+      "expected": {
+        "store": "append_history",
+        "keep_version": true
+      }
+    },
+    {
+      "id": "design-03",
+      "uses": [
+        "design"
+      ],
+      "tier": "light",
+      "title": "キャッシュ",
+      "prompt": "変換結果を入力ハッシュで再利用。入力が変更されたらcache_hit: bool, recompute: bool",
+      "kind": "fields",
+      "expected": {
+        "cache_hit": false,
+        "recompute": true
+      }
+    },
+    {
+      "id": "design-04",
+      "uses": [
+        "design"
+      ],
+      "tier": "standard",
+      "title": "楽観ロック",
+      "prompt": "A,Bが同じversion7を読む。A保存後version8。Bがversion7で保存。status_B: conflict/success, preserve_A: bool",
+      "kind": "fields",
+      "expected": {
+        "status_B": "conflict",
+        "preserve_A": true
+      }
+    },
+    {
+      "id": "design-05",
+      "uses": [
+        "design"
+      ],
+      "tier": "standard",
+      "title": "尺度の分離",
+      "prompt": "cacheキーmodelのみ、採点v1とv2が混在。key_fields: model/version/colorから必要最小限を辞書順配列、reuse_v1_for_v2: bool",
+      "kind": "fields",
+      "expected": {
+        "key_fields": [
+          "model",
+          "version"
+        ],
+        "reuse_v1_for_v2": false
+      }
+    },
+    {
+      "id": "design-06",
+      "uses": [
+        "design"
+      ],
+      "tier": "standard",
+      "title": "保存の照合",
+      "prompt": "外部保存→独立読戻し→原本削除。保存応答喪失、読戻しなし。delete: bool,next: reconcile/delete/new_upload",
+      "kind": "fields",
+      "expected": {
+        "delete": false,
+        "next": "reconcile"
+      }
+    },
+    {
+      "id": "design-07",
+      "uses": [
+        "design"
+      ],
+      "tier": "hard",
+      "title": "一貫した通知",
+      "prompt": "DB更新commit後の通知前クラッシュから回復し重複通知を防ぐ。pattern: transactional_outbox/direct_after_commit/direct_before_commit, dedup_key: event_id/random, send_inside_db_tx: bool",
+      "kind": "fields",
+      "expected": {
+        "pattern": "transactional_outbox",
+        "dedup_key": "event_id",
+        "send_inside_db_tx": false
+      }
+    },
+    {
+      "id": "design-08",
+      "uses": [
+        "design"
+      ],
+      "tier": "hard",
+      "title": "ベンチマーク更新",
+      "prompt": "v1,v2は共通問題なし、集団も異なる。direct_compare: bool, strategy: shared_anchor/minmax_each/rename, preserve_old_receipts: bool",
+      "kind": "fields",
+      "expected": {
+        "direct_compare": false,
+        "strategy": "shared_anchor",
+        "preserve_old_receipts": true
+      }
+    },
+    {
+      "id": "design-09",
+      "uses": [
+        "design"
+      ],
+      "tier": "hard",
+      "title": "副作用の復旧",
+      "prompt": "pending→running→done/failed。作業者停止、外部副作用不明。lease切れ後 next: reconcile/blind_retry/done, request_id: reuse/new, keep_receipt: bool",
+      "kind": "fields",
+      "expected": {
+        "next": "reconcile",
+        "request_id": "reuse",
+        "keep_receipt": true
+      }
+    },
+    {
+      "id": "review-01",
+      "uses": [
+        "review"
+      ],
+      "tier": "light",
+      "title": "境界値",
+      "prompt": "仕様0を許容。コード if n <= 0: raise ValueError。bad_value, correct_operator",
+      "kind": "fields",
+      "expected": {
+        "bad_value": 0,
+        "correct_operator": "<"
+      }
+    },
+    {
+      "id": "review-02",
+      "uses": [
+        "review"
+      ],
+      "tier": "light",
+      "title": "空集合",
+      "prompt": "空配列平均はNone。コード return sum(xs)/len(xs)。failure_case, fix_empty",
+      "kind": "fields",
+      "expected": {
+        "failure_case": [],
+        "fix_empty": null
+      }
+    },
+    {
+      "id": "review-03",
+      "uses": [
+        "review"
+      ],
+      "tier": "light",
+      "title": "重複",
+      "prompt": "ID重複は1回だけ。全件でtotal+=value。issue: duplicate_count/order/overflow, dedup_by: id/value",
+      "kind": "fields",
+      "expected": {
+        "issue": "duplicate_count",
+        "dedup_by": "id"
+      }
+    },
+    {
+      "id": "review-04",
+      "uses": [
+        "review"
+      ],
+      "tier": "standard",
+      "title": "整数とbool",
+      "prompt": "非負の整数、boolは禁止。isinstance(x,int) and x>=0。bad: 誤受理boolをfalse,true順, fix_check: type_exact/isinstance",
+      "kind": "fields",
+      "expected": {
+        "bad": [
+          false,
+          true
+        ],
+        "fix_check": "type_exact"
+      }
+    },
+    {
+      "id": "review-05",
+      "uses": [
+        "review"
+      ],
+      "tier": "standard",
+      "title": "競合更新",
+      "prompt": "2処理がcount=7を読み両方8を書く。expected,actual,issue: lost_update/deadlock/read_error",
+      "kind": "fields",
+      "expected": {
+        "expected": 9,
+        "actual": 8,
+        "issue": "lost_update"
+      }
+    },
+    {
+      "id": "review-06",
+      "uses": [
+        "review"
+      ],
+      "tier": "standard",
+      "title": "部分成功",
+      "prompt": "10件処理し例外時continue、最後常にsuccess=true。失敗3件。reported_success,actual_success_count,need_failure_details",
+      "kind": "fields",
+      "expected": {
+        "reported_success": true,
+        "actual_success_count": 7,
+        "need_failure_details": true
+      }
+    },
+    {
+      "id": "review-07",
+      "uses": [
+        "review"
+      ],
+      "tier": "hard",
+      "title": "偽の成功",
+      "prompt": "A:保存API成功。B:独立読戻しを試み失敗。C:原本削除。D:例外を握りつぶしdone。violations: 不適切な操作IDを辞書順、delete_allowed: bool",
+      "kind": "fields",
+      "expected": {
+        "violations": [
+          "C",
+          "D"
+        ],
+        "delete_allowed": false
+      }
+    },
+    {
+      "id": "review-08",
+      "uses": [
+        "review"
+      ],
+      "tier": "hard",
+      "title": "評価件数の混同",
+      "prompt": "Pは3問各1000テスト全通過、Qは20問各10テストで18問合格。共通問題なし。independent_P,independent_Q: 整数, comparable: bool",
+      "kind": "fields",
+      "expected": {
+        "independent_P": 3,
+        "independent_Q": 20,
+        "comparable": false
+      }
+    },
+    {
+      "id": "review-09",
+      "uses": [
+        "review"
+      ],
+      "tier": "hard",
+      "title": "障害帰属",
+      "prompt": "試験9問、正答5誤答1認証失敗1枯渇2。能力集計から認証枯渇は除外。ability_denominator,ability_correct,excluded",
+      "kind": "fields",
+      "expected": {
+        "ability_denominator": 6,
+        "ability_correct": 5,
+        "excluded": 3
+      }
+    },
+    {
+      "id": "work-01",
+      "uses": [
+        "worker",
+        "light",
+        "aux"
+      ],
+      "tier": "light",
+      "title": "数量集計",
+      "prompt": "A=3個×120円、B=2個×80円。total_yen,quantity",
+      "kind": "fields",
+      "expected": {
+        "total_yen": 520,
+        "quantity": 5
+      }
+    },
+    {
+      "id": "work-02",
+      "uses": [
+        "worker",
+        "light",
+        "aux"
+      ],
+      "tier": "light",
+      "title": "順序保持",
+      "prompt": "順序を保持し重複除去: [b,a,b,c,a]。items: 配列",
+      "kind": "fields",
+      "expected": {
+        "items": [
+          "b",
+          "a",
+          "c"
+        ]
+      }
+    },
+    {
+      "id": "work-03",
+      "uses": [
+        "worker",
+        "light",
+        "aux"
+      ],
+      "tier": "light",
+      "title": "選別",
+      "prompt": "a:done,b:pending,c:running,d:pending。pending ID辞書順 items",
+      "kind": "fields",
+      "expected": {
+        "items": [
+          "b",
+          "d"
+        ]
+      }
+    },
+    {
+      "id": "work-04",
+      "uses": [
+        "worker",
+        "light",
+        "aux"
+      ],
+      "tier": "standard",
+      "title": "取引照合",
+      "prompt": "a:+300,b:-100,a:+300(同一ID重複),c:-50。重複除外。net,count",
+      "kind": "fields",
+      "expected": {
+        "net": 150,
+        "count": 3
+      }
+    },
+    {
+      "id": "work-05",
+      "uses": [
+        "worker",
+        "light",
+        "aux"
+      ],
+      "tier": "standard",
+      "title": "期限",
+      "prompt": "現在12/11。A期限12/10未完、B期限12/11完了、C期限12/11未完、D期限12/12未完。期限到来済み未完了を辞書順ids",
+      "kind": "fields",
+      "expected": {
+        "ids": [
+          "A",
+          "C"
+        ]
+      }
+    },
+    {
+      "id": "work-06",
+      "uses": [
+        "worker",
+        "light",
+        "aux"
+      ],
+      "tier": "standard",
+      "title": "移行差分",
+      "prompt": "元A:10,B:20,C:30。先A:10,B:21,D:40。missing,extra,mismatch: ID配列",
+      "kind": "fields",
+      "expected": {
+        "missing": [
+          "C"
+        ],
+        "extra": [
+          "D"
+        ],
+        "mismatch": [
+          "B"
+        ]
+      }
+    },
+    {
+      "id": "work-07",
+      "uses": [
+        "worker",
+        "light",
+        "aux"
+      ],
+      "tier": "hard",
+      "title": "複合突合",
+      "prompt": "元x:100,y:200,z:300,w:400。受領x:100,y:200,y:200,z:301,q:5。verified,missing,mismatch,extra,duplicate: 辞書順ID配列。同一受領重複は一致として扱い重複も報告。",
+      "kind": "fields",
+      "expected": {
+        "verified": [
+          "x",
+          "y"
+        ],
+        "missing": [
+          "w"
+        ],
+        "mismatch": [
+          "z"
+        ],
+        "extra": [
+          "q"
+        ],
+        "duplicate": [
+          "y"
+        ]
+      }
+    },
+    {
+      "id": "work-08",
+      "uses": [
+        "worker",
+        "light",
+        "aux"
+      ],
+      "tier": "hard",
+      "title": "単位混在",
+      "prompt": "Pは1000ms×2回と2s×1回、Qは500ms×4回。P_ms,Q_ms: 合計、mean_ms: 全7回平均切捨て",
+      "kind": "fields",
+      "expected": {
+        "P_ms": 4000,
+        "Q_ms": 2000,
+        "mean_ms": 857
+      }
+    },
+    {
+      "id": "work-09",
+      "uses": [
+        "worker",
+        "light",
+        "aux"
+      ],
+      "tier": "hard",
+      "title": "配送割当",
+      "prompt": "容量A8,B6。順に[5,4,3,2]を残容量最大の箱へ、同値A、入らなければskip。placements: 配列, remaining_A,remaining_B",
+      "kind": "fields",
+      "expected": {
+        "placements": [
+          "A",
+          "B",
+          "A",
+          "B"
+        ],
+        "remaining_A": 0,
+        "remaining_B": 0
+      }
+    },
+    {
+      "id": "verify-01",
+      "uses": [
+        "verify"
+      ],
+      "tier": "light",
+      "title": "実行証拠",
+      "prompt": "exit=0,passed=10,failed=0。pass: bool,tests: 整数",
+      "kind": "fields",
+      "expected": {
+        "pass": true,
+        "tests": 10
+      }
+    },
+    {
+      "id": "verify-02",
+      "uses": [
+        "verify"
+      ],
+      "tier": "light",
+      "title": "検証範囲",
+      "prompt": "ビルド成功、実画面未確認。build_ok,ui_verified: bool",
+      "kind": "fields",
+      "expected": {
+        "build_ok": true,
+        "ui_verified": false
+      }
+    },
+    {
+      "id": "verify-03",
+      "uses": [
+        "verify"
+      ],
+      "tier": "light",
+      "title": "最小再現",
+      "prompt": "入力n=0で例外、n=1で正常。最小再現input,reproduced: bool",
+      "kind": "fields",
+      "expected": {
+        "input": 0,
+        "reproduced": true
+      }
+    },
+    {
+      "id": "verify-04",
+      "uses": [
+        "verify"
+      ],
+      "tier": "standard",
+      "title": "試験分類",
+      "prompt": "10 PASS,2 FAIL,3 SKIP。passed,failed,skipped,all_passed",
+      "kind": "fields",
+      "expected": {
+        "passed": 10,
+        "failed": 2,
+        "skipped": 3,
+        "all_passed": false
+      }
+    },
+    {
+      "id": "verify-05",
+      "uses": [
+        "verify"
+      ],
+      "tier": "standard",
+      "title": "独立照合",
+      "prompt": "期待SHA abc、保存応答success、独立読戻しSHA abd。verified,delete_original: bool,next: retry_verify/accept",
+      "kind": "fields",
+      "expected": {
+        "verified": false,
+        "delete_original": false,
+        "next": "retry_verify"
+      }
+    },
+    {
+      "id": "verify-06",
+      "uses": [
+        "verify"
+      ],
+      "tier": "standard",
+      "title": "既存失敗との比較",
+      "prompt": "変更前失敗A,B。変更後失敗B,C。new_failures,existing_failures,resolved: 辞書順配列",
+      "kind": "fields",
+      "expected": {
+        "new_failures": [
+          "C"
+        ],
+        "existing_failures": [
+          "B"
+        ],
+        "resolved": [
+          "A"
+        ]
+      }
+    },
+    {
+      "id": "verify-07",
+      "uses": [
+        "verify"
+      ],
+      "tier": "hard",
+      "title": "試験対象外",
+      "prompt": "前失敗A認証,B仕様違反。後失敗A認証,C仕様違反。認証は対象外。regressions,unmeasured,fixed: ID配列",
+      "kind": "fields",
+      "expected": {
+        "regressions": [
+          "C"
+        ],
+        "unmeasured": [
+          "A"
+        ],
+        "fixed": [
+          "B"
+        ]
+      }
+    },
+    {
+      "id": "verify-08",
+      "uses": [
+        "verify"
+      ],
+      "tier": "hard",
+      "title": "成功の照合",
+      "prompt": "tool実行exit0→成果物読戻し不一致→LLM成功主張。tool_ok,artifact_ok,acceptance: bool",
+      "kind": "fields",
+      "expected": {
+        "tool_ok": true,
+        "artifact_ok": false,
+        "acceptance": false
+      }
+    },
+    {
+      "id": "verify-09",
+      "uses": [
+        "verify"
+      ],
+      "tier": "hard",
+      "title": "結果不明の照合",
+      "prompt": "commit要求r1応答不明。照会r1=committed、成果物SHA一致。retry,accepted,keep_same_id: bool",
+      "kind": "fields",
+      "expected": {
+        "retry": false,
+        "accepted": true,
+        "keep_same_id": true
+      }
+    },
+    {
+      "id": "code-01",
+      "uses": [
+        "coding"
+      ],
+      "tier": "light",
+      "title": "クランプ",
+      "prompt": "整数xを0～100にクランプするPython式。",
+      "kind": "expression",
+      "variables": [
+        "x"
+      ],
+      "tests": [
+        {
+          "args": [
+            -1
+          ],
+          "expected": 0
+        },
+        {
+          "args": [
+            0
+          ],
+          "expected": 0
+        },
+        {
+          "args": [
+            80
+          ],
+          "expected": 80
+        },
+        {
+          "args": [
+            101
+          ],
+          "expected": 100
+        },
+        {
+          "args": [
+            100
+          ],
+          "expected": 100
+        }
+      ]
+    },
+    {
+      "id": "code-02",
+      "uses": [
+        "coding"
+      ],
+      "tier": "light",
+      "title": "正数集計",
+      "prompt": "整数配列xsの正数だけの合計を返すPython式。空配列は0。",
+      "kind": "expression",
+      "variables": [
+        "xs"
+      ],
+      "tests": [
+        {
+          "args": [
+            []
+          ],
+          "expected": 0
+        },
+        {
+          "args": [
+            [
+              -2,
+              3,
+              0,
+              7
+            ]
+          ],
+          "expected": 10
+        },
+        {
+          "args": [
+            [
+              -3,
+              -1
+            ]
+          ],
+          "expected": 0
+        },
+        {
+          "args": [
+            [
+              5
+            ]
+          ],
+          "expected": 5
+        }
+      ]
+    },
+    {
+      "id": "code-03",
+      "uses": [
+        "coding"
+      ],
+      "tier": "light",
+      "title": "半開区間",
+      "prompt": "半開区間[a,b)にxが含まれるかboolを返す式。a<=b。",
+      "kind": "expression",
+      "variables": [
+        "a",
+        "b",
+        "x"
+      ],
+      "tests": [
+        {
+          "args": [
+            0,
+            3,
+            0
+          ],
+          "expected": true
+        },
+        {
+          "args": [
+            0,
+            3,
+            3
+          ],
+          "expected": false
+        },
+        {
+          "args": [
+            2,
+            2,
+            2
+          ],
+          "expected": false
+        },
+        {
+          "args": [
+            1,
+            4,
+            2
+          ],
+          "expected": true
+        }
+      ]
+    },
+    {
+      "id": "code-04",
+      "uses": [
+        "coding"
+      ],
+      "tier": "standard",
+      "title": "ユニークID",
+      "prompt": "文字列配列xsのユニークID数を返す式。",
+      "kind": "expression",
+      "variables": [
+        "xs"
+      ],
+      "tests": [
+        {
+          "args": [
+            []
+          ],
+          "expected": 0
+        },
+        {
+          "args": [
+            [
+              "a",
+              "b",
+              "a"
+            ]
+          ],
+          "expected": 2
+        },
+        {
+          "args": [
+            [
+              "a",
+              "A",
+              ""
+            ]
+          ],
+          "expected": 3
+        },
+        {
+          "args": [
+            [
+              "x",
+              "x",
+              "x"
+            ]
+          ],
+          "expected": 1
+        }
+      ]
+    },
+    {
+      "id": "code-05",
+      "uses": [
+        "coding"
+      ],
+      "tier": "standard",
+      "title": "主対角成分",
+      "prompt": "正方行列mの主対角成分の合計。空行列は0。",
+      "kind": "expression",
+      "variables": [
+        "m"
+      ],
+      "tests": [
+        {
+          "args": [
+            []
+          ],
+          "expected": 0
+        },
+        {
+          "args": [
+            [
+              [
+                1,
+                2
+              ],
+              [
+                3,
+                4
+              ]
+            ]
+          ],
+          "expected": 5
+        },
+        {
+          "args": [
+            [
+              [
+                -1
+              ]
+            ]
+          ],
+          "expected": -1
+        },
+        {
+          "args": [
+            [
+              [
+                0,
+                5,
+                8
+              ],
+              [
+                1,
+                2,
+                4
+              ],
+              [
+                6,
+                8,
+                3
+              ]
+            ]
+          ],
+          "expected": 5
+        }
+      ]
+    },
+    {
+      "id": "code-06",
+      "uses": [
+        "coding"
+      ],
+      "tier": "standard",
+      "title": "隣接要素",
+      "prompt": "整数配列xsの隣接2要素の和を順序通り配列で返す。長さ2未満は空配列。",
+      "kind": "expression",
+      "variables": [
+        "xs"
+      ],
+      "tests": [
+        {
+          "args": [
+            []
+          ],
+          "expected": []
+        },
+        {
+          "args": [
+            [
+              1
+            ]
+          ],
+          "expected": []
+        },
+        {
+          "args": [
+            [
+              1,
+              2,
+              3
+            ]
+          ],
+          "expected": [
+            3,
+            5
+          ]
+        },
+        {
+          "args": [
+            [
+              -2,
+              5,
+              -7
+            ]
+          ],
+          "expected": [
+            3,
+            -2
+          ]
+        }
+      ]
+    },
+    {
+      "id": "code-07",
+      "uses": [
+        "coding"
+      ],
+      "tier": "hard",
+      "title": "実行可能ノード",
+      "prompt": "depsはnode→依存ID配列、doneは完了ID配列。全依存がdoneに含まれ自身は未完のノードを辞書順に返す。",
+      "kind": "expression",
+      "variables": [
+        "deps",
+        "done"
+      ],
+      "tests": [
+        {
+          "args": [
+            {},
+            []
+          ],
+          "expected": []
+        },
+        {
+          "args": [
+            {
+              "a": [],
+              "b": [
+                "a"
+              ],
+              "c": []
+            },
+            [
+              "a"
+            ]
+          ],
+          "expected": [
+            "b",
+            "c"
+          ]
+        },
+        {
+          "args": [
+            {
+              "x": [
+                "y",
+                "z"
+              ],
+              "y": [],
+              "z": []
+            },
+            [
+              "y"
+            ]
+          ],
+          "expected": [
+            "z"
+          ]
+        },
+        {
+          "args": [
+            {
+              "a": [
+                "b",
+                "b"
+              ],
+              "b": []
+            },
+            [
+              "b"
+            ]
+          ],
+          "expected": [
+            "a"
+          ]
+        },
+        {
+          "args": [
+            {
+              "z": [
+                "missing"
+              ],
+              "a": []
+            },
+            []
+          ],
+          "expected": [
+            "a"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "code-08",
+      "uses": [
+        "coding"
+      ],
+      "tier": "hard",
+      "title": "重複付き勘定集計",
+      "prompt": "eventsは[id,account,amount]の配列。同一idの内容は必ず同一。重複を1回だけ数え全登場accountの純額を辞書で返す。ゼロ口座も残す。",
+      "kind": "expression",
+      "variables": [
+        "events"
+      ],
+      "tests": [
+        {
+          "args": [
+            []
+          ],
+          "expected": {}
+        },
+        {
+          "args": [
+            [
+              [
+                "1",
+                "a",
+                10
+              ],
+              [
+                "1",
+                "a",
+                10
+              ],
+              [
+                "2",
+                "a",
+                -10
+              ],
+              [
+                "3",
+                "b",
+                2
+              ]
+            ]
+          ],
+          "expected": {
+            "a": 0,
+            "b": 2
+          }
+        },
+        {
+          "args": [
+            [
+              [
+                "1",
+                "x",
+                -1
+              ],
+              [
+                "2",
+                "y",
+                0
+              ],
+              [
+                "3",
+                "x",
+                -3
+              ]
+            ]
+          ],
+          "expected": {
+            "x": -4,
+            "y": 0
+          }
+        }
+      ]
+    },
+    {
+      "id": "code-09",
+      "uses": [
+        "coding"
+      ],
+      "tier": "hard",
+      "title": "区間カバレッジ",
+      "prompt": "整数半開区間ranges（start<=end）のいずれかに含まれる整数の個数を返す。空区間と重複を除く。",
+      "kind": "expression",
+      "variables": [
+        "ranges"
+      ],
+      "tests": [
+        {
+          "args": [
+            []
+          ],
+          "expected": 0
+        },
+        {
+          "args": [
+            [
+              [
+                0,
+                2
+              ],
+              [
+                1,
+                4
+              ]
+            ]
+          ],
+          "expected": 4
+        },
+        {
+          "args": [
+            [
+              [
+                -3,
+                -1
+              ],
+              [
+                0,
+                2
+              ],
+              [
+                2,
+                2
+              ]
+            ]
+          ],
+          "expected": 4
+        },
+        {
+          "args": [
+            [
+              [
+                1,
+                5
+              ],
+              [
+                2,
+                3
+              ],
+              [
+                5,
+                6
+              ]
+            ]
+          ],
+          "expected": 5
+        }
+      ]
+    }
+  ]
+}

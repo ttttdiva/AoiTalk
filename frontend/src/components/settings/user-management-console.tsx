@@ -4,7 +4,6 @@ import {
   useCallback,
   useEffect,
   useMemo,
-  useRef,
   useState,
   type ReactNode,
 } from "react";
@@ -12,8 +11,6 @@ import useSWR from "swr";
 import { toast } from "sonner";
 import {
   CheckCircle2,
-  ChevronDown,
-  ChevronUp,
   Copy,
   Edit3,
   Ellipsis,
@@ -29,10 +26,11 @@ import {
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
+import { withBasePath } from "@/lib/base-path";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { SettingsDisclosure } from "./settings-disclosure";
+import { SettingsInlineNotice, describeSettingsReadError, describeSettingsSaveError } from "./settings-connection";
 import { Checkbox } from "@/components/ui/checkbox";
-import { HelpPopover } from "@/components/ui/help-popover";
 import {
   Dialog,
   DialogContent,
@@ -174,17 +172,10 @@ export function UserManagementConsole({
   // ユーザー一覧（サーバー状態）は SWR で管理。取得タイミングは従来どおり
   // 呼び出し側（展開/更新/各操作後）で駆動するため自動 revalidation は無効化する。
   // 取得失敗時は従来同様に直前値を保持する。
-  const usersRef = useRef<ManagedUser[]>([]);
-  const { data: users = [], mutate: mutateUsers } = useSWR<ManagedUser[]>(
+  // 失敗は例外のまま SWR に返し、画面は「読み込めませんでした」+ 再読み込みを出す（0 件の表には見せない）。
+  const { data: users = [], error: usersError, mutate: mutateUsers } = useSWR<ManagedUser[]>(
     "settings/managed-users",
-    async () => {
-      try {
-        return await apiFetch<ManagedUser[]>("/api/users");
-      } catch (err) {
-        toast.error(err instanceof Error ? err.message : "ユーザー一覧の取得に失敗しました");
-        return usersRef.current;
-      }
-    },
+    () => apiFetch<ManagedUser[]>("/api/users"),
     {
       revalidateOnMount: false,
       revalidateOnFocus: false,
@@ -194,7 +185,6 @@ export function UserManagementConsole({
       dedupingInterval: 0,
     },
   );
-  usersRef.current = users;
   const [expanded, setExpanded] = useState(false);
   const [loading, setLoading] = useState(true);
   const [busyUserId, setBusyUserId] = useState<string | null>(null);
@@ -291,6 +281,8 @@ export function UserManagementConsole({
     setLoading(true);
     try {
       await mutateUsers();
+    } catch {
+      // Shown from `usersError`.
     } finally {
       setLoading(false);
     }
@@ -315,7 +307,7 @@ export function UserManagementConsole({
         if (selectedUserId === updated.id) setSelectedUserId(updated.id);
         toast.success("ユーザーを更新しました");
       } catch (err) {
-        toast.error(err instanceof Error ? err.message : "更新に失敗しました");
+        toast.error(describeSettingsSaveError(err, "更新に失敗しました"));
         throw err;
       } finally {
         setBusyUserId(null);
@@ -372,7 +364,7 @@ export function UserManagementConsole({
       });
       toast.success("ユーザーを追加しました");
     } catch (err) {
-      setFormError(err instanceof Error ? err.message : "作成に失敗しました");
+      setFormError(describeSettingsSaveError(err, "作成に失敗しました"));
     } finally {
       setBusyUserId(null);
     }
@@ -390,7 +382,7 @@ export function UserManagementConsole({
       });
       setEditUser(null);
     } catch (err) {
-      setFormError(err instanceof Error ? err.message : "保存に失敗しました");
+      setFormError(describeSettingsSaveError(err, "保存に失敗しました"));
     }
   };
 
@@ -410,7 +402,7 @@ export function UserManagementConsole({
       setDeleteConfirm("");
       toast.success("ユーザーを削除しました");
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "削除に失敗しました");
+      toast.error(describeSettingsSaveError(err, "削除に失敗しました"));
     } finally {
       setBusyUserId(null);
     }
@@ -448,7 +440,7 @@ export function UserManagementConsole({
       setPurgeConfirm("");
       toast.success("ユーザーを完全削除しました");
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "完全削除に失敗しました");
+      toast.error(describeSettingsSaveError(err, "完全削除に失敗しました"));
     } finally {
       setBusyUserId(null);
     }
@@ -472,9 +464,7 @@ export function UserManagementConsole({
       await loadUsers();
       toast.success("再設定リンクを発行しました");
     } catch (err) {
-      toast.error(
-        err instanceof Error ? err.message : "再設定リンクの発行に失敗しました",
-      );
+      toast.error(describeSettingsSaveError(err, "再設定リンクの発行に失敗しました"));
     } finally {
       setBusyUserId(null);
     }
@@ -574,69 +564,45 @@ export function UserManagementConsole({
 
   return (
     <>
-      <Card size="sm" className="rounded-md border-border dark:border-[#333335] bg-card dark:bg-[#1a1a1b] py-0">
-        <CardHeader
-          className="cursor-pointer select-none gap-3"
-          role="button"
-          tabIndex={0}
-          aria-expanded={expanded}
-          data-settings-target-activation="user-management"
-          onClick={() => setExpanded((v) => !v)}
-          onKeyDown={(event) => {
-            if (event.key === "Enter" || event.key === " ") {
-              event.preventDefault();
-              setExpanded((v) => !v);
-            }
-          }}
-        >
-          <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
-            <div>
-              <CardTitle className="flex items-center gap-2 text-sm">
-                <Shield className="size-4" />
-                ユーザー管理
-                {visibleUsers.length > 0 && (
-                  <span className="text-xs font-normal text-muted-foreground">
-                    {visibleUsers.length}件
-                  </span>
-                )}
-                <HelpPopover label="ユーザー管理">
-                  ユーザーの状態、権限、ログイン復旧を一覧から管理します。
-                </HelpPopover>
-              </CardTitle>
-            </div>
-            <div
-              className="flex flex-wrap items-center gap-2"
-              onClick={(event) => event.stopPropagation()}
+      <SettingsDisclosure
+        title="ユーザー管理"
+        icon={<Shield className="size-4" />}
+        summary={
+          visibleUsers.length > 0 ? (
+            <Badge variant="secondary" className="text-[10px]">
+              {visibleUsers.length}件
+            </Badge>
+          ) : undefined
+        }
+        help="ユーザーの状態、権限、ログイン復旧を一覧から管理します。"
+        id="user-management"
+        targetId="user-management"
+        open={expanded}
+        onOpenChange={setExpanded}
+      >
+        {expanded && (
+        <>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button variant="outline" size="sm" onClick={() => void loadUsers()}>
+              <RefreshCw className="size-3.5" />
+              更新
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={deletedUsers.length === 0}
+              onClick={() => setRecoveryOpen(true)}
             >
-              {expanded ? (
-                <ChevronUp className="size-4" />
-              ) : (
-                <ChevronDown className="size-4" />
-              )}
-              {expanded && (
-                <>
-              <Button variant="outline" size="sm" onClick={() => void loadUsers()}>
-                <RefreshCw className="size-3.5" />
-                更新
-              </Button>
-              <Button
-                variant="outline"
-                size="sm"
-                disabled={deletedUsers.length === 0}
-                onClick={() => setRecoveryOpen(true)}
-              >
-                <RotateCcw className="size-3.5" />
-                復旧
-              </Button>
-              <Button size="sm" onClick={() => setCreateOpen(true)}>
-                <UserPlus className="size-3.5" />
-                ユーザー追加
-              </Button>
-                </>
-              )}
-            </div>
+              <RotateCcw className="size-3.5" />
+              復旧
+            </Button>
+            <Button size="sm" onClick={() => setCreateOpen(true)}>
+              <UserPlus className="size-3.5" />
+              ユーザー追加
+            </Button>
           </div>
-          {expanded && (
+          {/* A failed read has no counts: 「0」 would claim there are no users. */}
+          {usersError && users.length === 0 ? null : (
           <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
             <div className="rounded-lg border p-3">
               <p className="text-xs text-muted-foreground">全ユーザー</p>
@@ -656,9 +622,6 @@ export function UserManagementConsole({
             </div>
           </div>
           )}
-        </CardHeader>
-        {expanded && (
-        <CardContent className="space-y-3">
           <div className="flex flex-col gap-2 lg:flex-row">
             <div className="relative flex-1">
               <Search className="pointer-events-none absolute left-2.5 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
@@ -674,7 +637,7 @@ export function UserManagementConsole({
               onValueChange={(value) => value && setStatusFilter(value)}
             >
               <SelectTrigger className="w-full lg:w-40">
-                <SelectValue />
+                <SelectValue>{statusFilter === "all" ? "すべての状態" : statusFilter === "active" ? "有効" : "無効"}</SelectValue>
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="all">すべての状態</SelectItem>
@@ -687,17 +650,24 @@ export function UserManagementConsole({
               onValueChange={(value) => value && setRoleFilter(value)}
             >
               <SelectTrigger className="w-full lg:w-40">
-                <SelectValue />
+                <SelectValue>{roleFilter === "all" ? "すべて" : roleFilter}</SelectValue>
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="all">すべてのロール</SelectItem>
+                <SelectItem value="all">すべて</SelectItem>
                 <SelectItem value="admin">admin</SelectItem>
                 <SelectItem value="user">user</SelectItem>
               </SelectContent>
             </Select>
           </div>
 
-          {loading ? (
+          {usersError && users.length === 0 && !loading ? (
+            <SettingsInlineNotice
+              tone="error"
+              action={{ label: "再読み込み", onClick: () => void loadUsers() }}
+            >
+              {describeSettingsReadError(usersError, "ユーザー一覧")}
+            </SettingsInlineNotice>
+          ) : loading ? (
             <div className="space-y-2">
               {Array.from({ length: 5 }).map((_, index) => (
                 <Skeleton key={index} className="h-12 w-full rounded-lg" />
@@ -728,7 +698,7 @@ export function UserManagementConsole({
                           <Avatar className="size-8">
                             {user.avatar_url && (
                               <AvatarImage
-                                src={user.avatar_url}
+                                src={user.avatar_url ? withBasePath(user.avatar_url) : undefined}
                                 alt={`${displayName(user)}のアイコン`}
                               />
                             )}
@@ -790,9 +760,9 @@ export function UserManagementConsole({
               </Table>
             </div>
           )}
-        </CardContent>
+        </>
         )}
-      </Card>
+      </SettingsDisclosure>
 
       <Sheet open={!!selectedUser} onOpenChange={(open) => !open && setSelectedUserId(null)}>
         <SheetContent className="w-full overflow-y-auto sm:max-w-xl">
@@ -803,7 +773,7 @@ export function UserManagementConsole({
                   <Avatar className="size-8">
                     {selectedUser.avatar_url && (
                       <AvatarImage
-                        src={selectedUser.avatar_url}
+                        src={selectedUser.avatar_url ? withBasePath(selectedUser.avatar_url) : undefined}
                         alt={`${displayName(selectedUser)}のアイコン`}
                       />
                     )}
@@ -977,7 +947,7 @@ export function UserManagementConsole({
                           <Avatar className="size-8">
                             {user.avatar_url && (
                               <AvatarImage
-                                src={user.avatar_url}
+                                src={user.avatar_url ? withBasePath(user.avatar_url) : undefined}
                                 alt={`${displayName(user)}のアイコン`}
                               />
                             )}

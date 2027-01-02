@@ -121,6 +121,7 @@ class CLISessionLease:
     action: str  # ``start`` or ``resume``
     native_session_id: Optional[str]
     recreated: bool = False
+    usage_baseline: Optional[dict[str, Any]] = None
 
 
 def mask_native_session_id(value: Any) -> Optional[str]:
@@ -259,6 +260,7 @@ class CLISessionStore:
             if any(value in (None, "") for value in required):
                 raise ValueError("Agent native continuation proof is incomplete")
         generation_id = str(uuid.uuid4())
+        usage_baseline = None
         now = _utc_now()
         expires = now + timedelta(seconds=self.lease_seconds)
         async with await get_db_session() as db:
@@ -310,6 +312,12 @@ class CLISessionStore:
                 None if force_new else str(entry.get("native_session_id") or "").strip() or None
             )
             action = "resume" if native_session_id else "start"
+            # Consume before provider entry. A crash after this commit cannot
+            # leave a stale receipt that a later lease might subtract.
+            previous_baseline = entry.pop("codex_usage_baseline", None)
+            if (action == "resume" and isinstance(previous_baseline, dict)
+                    and previous_baseline.get("native_session_id") == native_session_id):
+                usage_baseline = copy.deepcopy(previous_baseline)
             entry["state"] = "resuming" if action == "resume" else "starting"
             entry["active_generation_id"] = generation_id
             entry["lease_expires_at"] = _iso(expires)
@@ -323,6 +331,7 @@ class CLISessionStore:
             action=action,
             native_session_id=native_session_id,
             recreated=bool(force_new and had_previous_native_session),
+            usage_baseline=usage_baseline,
         )
 
     @staticmethod
@@ -358,6 +367,8 @@ class CLISessionStore:
             owner = str(entry.get("active_generation_id") or "")
             if owner != lease.generation_id:
                 raise CLISessionBusyError("CLI session lease ownership changed")
+            if entry.get("native_session_id") != normalized:
+                entry.pop("codex_usage_baseline", None)
             entry["native_session_id"] = normalized
             entry["state"] = "active" if normalized else "unsupported"
             entry["last_used_at"] = _iso(_utc_now())
@@ -391,6 +402,7 @@ class CLISessionStore:
             if str(entry.get("active_generation_id") or "") != lease.generation_id:
                 return False
             entry["native_session_id"] = None
+            entry.pop("codex_usage_baseline", None)
             entry["state"] = "invalid"
             entry["last_error"] = str(reason or "resume_failed")[:500]
             entry["active_generation_id"] = None
@@ -400,7 +412,9 @@ class CLISessionStore:
             await db.commit()
             return True
 
-    async def release(self, lease: CLISessionLease) -> bool:
+    async def release(
+        self, lease: CLISessionLease, *, usage_baseline: Optional[dict[str, Any]] = None,
+    ) -> bool:
         """Release only this generation's lease; do not release another worker."""
 
         async with await get_db_session() as db:
@@ -419,6 +433,20 @@ class CLISessionStore:
                 return False
             if str(entry.get("active_generation_id") or "") != lease.generation_id:
                 return False
+            if usage_baseline is not None:
+                usage = usage_baseline.get("usage") if isinstance(usage_baseline, dict) else None
+                fields = ("input_tokens", "output_tokens", "cached_tokens", "reasoning_tokens", "total_tokens")
+                if (isinstance(usage_baseline, dict) and usage_baseline.get("version") == 3
+                        and isinstance(usage_baseline.get("native_session_id"), str)
+                        and usage_baseline["native_session_id"]
+                        and usage_baseline.get("native_session_id") == entry.get("native_session_id")
+                        and isinstance(usage_baseline.get("epoch"), str) and usage_baseline["epoch"]
+                        and isinstance(usage, dict) and type(usage.get("total_tokens")) is int
+                        and all((k in fields and type(v) is int and v >= 0)
+                                or (k == "output_includes_reasoning" and type(v) is bool)
+                                or (k == "total_tokens_source" and v in ("reported", "derived"))
+                                for k, v in usage.items())):
+                    entry["codex_usage_baseline"] = copy.deepcopy(usage_baseline)
             entry["active_generation_id"] = None
             entry["lease_expires_at"] = None
             entry["state"] = "active" if entry.get("native_session_id") else "invalid"

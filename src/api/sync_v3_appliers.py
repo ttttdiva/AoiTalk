@@ -21,7 +21,6 @@ from ..services.app_operation_lock import app_operation_lock, project_operation_
 from ..services.app_storage import get_workspaces_root
 from ..services.task_management_service import TaskManagementService
 from ..sync_v3.rows import load_rows
-from ..services.agent_root_lifecycle import attach_private_root_metadata
 from .docs_sync import (
     docs_composite_response_readable,
     load_current_docs_entity,
@@ -188,7 +187,6 @@ class V2DelegatingApplier:
             ).scalar_one_or_none()
             if row is None or row.deleted_at is not None:
                 return None
-            await attach_private_root_metadata(session, [row])
             payload = _conversation_session_payload(row)
             await _apply_sync_conversation_statuses(session, [payload])
             return payload

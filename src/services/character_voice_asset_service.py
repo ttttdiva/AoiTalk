@@ -1,10 +1,11 @@
-"""キャラクターごとの Irodori 参照音声資産サービス。
+"""キャラクターごとの参照音声資産サービス。
 
 参照音声用の専用テーブルは作らず、既存 ``characters.voice_parameters``
 JSON をメタデータの正本として利用する。音声本体は ``data`` 配下に置き、
-このサービス以外からはパスを組み立てない。アップロードと WASAPI 録音の
-両方を同じ正規化経路に通すことで、Irodori に渡す音声を常に mono/PCM16
-WAV に揃える。
+このサービス以外からはパスを組み立てない。Irodori と Drama3 は同じ安全な
+保存領域を共有できるが、順序・メタデータ・参照条件は JSON 内の別キーで
+管理する。Drama3 の参照音声だけは ``transcript``（入力時の正確な文字列）を
+必須とする。
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ from typing import Any, BinaryIO, Iterable, Mapping, Optional
 
 from sqlalchemy import select
 
+from src.runtime_paths import HOME_ROOT
 from ..memory.database import get_db_session
 from ..models.ecc_models import Character
 from ..utils.uuid_utils import parse_uuid
@@ -44,6 +46,9 @@ MAX_TOTAL_DURATION_SECONDS = 120.0
 MAX_ASSET_BYTES = 100 * 1024 * 1024
 MAX_DISPLAY_NAME_LENGTH = 200
 ASSET_DIRECTORY_NAME = "character_voice_assets"
+IRODORI_ASSET_KEY = "irodori_reference_assets"
+DRAMA3_ASSET_KEY = "drama3_reference_assets"
+MAX_DRAMA3_REFERENCE_ASSETS = 32
 
 
 class CharacterVoiceAssetError(Exception):
@@ -104,12 +109,19 @@ def _asset_id(value: Any) -> str:
         return ""
 
 
-def _asset_list(parameters: Any) -> list[dict[str, Any]]:
-    """voice_parameters から順序を保った資産メタデータを取り出す。"""
+def _asset_list(
+    parameters: Any,
+    key: str = IRODORI_ASSET_KEY,
+) -> list[dict[str, Any]]:
+    """voice_parameters から順序を保った資産メタデータを取り出す。
+
+    ``key`` is deliberately explicit so adding Drama3 cannot accidentally
+    consume, reorder, or delete an existing Irodori asset.
+    """
 
     if not isinstance(parameters, Mapping):
         return []
-    values = parameters.get("irodori_reference_assets", [])
+    values = parameters.get(key, [])
     if not isinstance(values, list):
         return []
     result: list[dict[str, Any]] = []
@@ -117,6 +129,13 @@ def _asset_list(parameters: Any) -> list[dict[str, Any]]:
         if isinstance(value, Mapping):
             result.append(dict(value))
     return result
+
+
+def _validate_asset_key(value: Any) -> str:
+    key = str(value or "").strip()
+    if key not in {IRODORI_ASSET_KEY, DRAMA3_ASSET_KEY}:
+        raise CharacterVoiceAssetError("参照音声の種類が不正です", status_code=422)
+    return key
 
 
 def _clean_display_name(value: Any, fallback: str = "reference") -> str:
@@ -298,7 +317,7 @@ class CharacterVoiceAssetService:
         # must not move when the process is launched from another cwd (e.g.
         # service_manager or a Windows shortcut); an explicit AOITALK_DATA_DIR
         # remains authoritative.
-        self.repo_root = Path(__file__).resolve().parents[2]
+        self.repo_root = HOME_ROOT
         configured = storage_root
         explicit_storage_root = configured is not None
         if configured is None:
@@ -425,10 +444,16 @@ class CharacterVoiceAssetService:
             total += duration
         return total
 
-    async def list_assets(self, character_id: str) -> dict[str, Any]:
+    async def list_assets(
+        self,
+        character_id: str,
+        *,
+        asset_key: str = IRODORI_ASSET_KEY,
+    ) -> dict[str, Any]:
+        asset_key = _validate_asset_key(asset_key)
         async with await get_db_session() as session:
             char = await self._character_row(session, character_id)
-            assets = _asset_list(char.voice_parameters)
+            assets = _asset_list(char.voice_parameters, asset_key)
         total = self._total_duration(assets)
         return {
             "assets": assets,
@@ -436,19 +461,33 @@ class CharacterVoiceAssetService:
             "max_duration_seconds": self.max_total_duration_seconds,
         }
 
-    async def get_asset(self, character_id: str, asset_id: str) -> dict[str, Any]:
+    async def get_asset(
+        self,
+        character_id: str,
+        asset_id: str,
+        *,
+        asset_key: str = IRODORI_ASSET_KEY,
+    ) -> dict[str, Any]:
+        asset_key = _validate_asset_key(asset_key)
         normalized_id = _asset_id(asset_id)
         if not normalized_id:
             raise CharacterVoiceAssetNotFoundError(asset_id)
         async with await get_db_session() as session:
             char = await self._character_row(session, character_id)
-            for asset in _asset_list(char.voice_parameters):
+            for asset in _asset_list(char.voice_parameters, asset_key):
                 if _asset_id(asset.get("id")) == normalized_id:
                     return asset
         raise CharacterVoiceAssetNotFoundError(asset_id)
 
-    async def resolve_asset_path(self, character_id: str, asset_id: str) -> Path:
-        asset = await self.get_asset(character_id, asset_id)
+    async def resolve_asset_path(
+        self,
+        character_id: str,
+        asset_id: str,
+        *,
+        asset_key: str = IRODORI_ASSET_KEY,
+    ) -> Path:
+        asset_key = _validate_asset_key(asset_key)
+        asset = await self.get_asset(character_id, asset_id, asset_key=asset_key)
         uid = parse_uuid(str(character_id))
         if uid is None:
             async with await get_db_session() as session:
@@ -468,8 +507,21 @@ class CharacterVoiceAssetService:
         display_name: str | None = None,
         source_kind: str = "upload",
         asset_id: str | None = None,
+        asset_key: str = IRODORI_ASSET_KEY,
+        transcript: str | None = None,
     ) -> dict[str, Any]:
         """ファイル/bytesを正規化し、資産 metadata と atomic file を登録する。"""
+
+        asset_key = _validate_asset_key(asset_key)
+        # Drama3's model consumes the transcript as conditioning data.  Keep
+        # the exact supplied string (including punctuation/spacing); only
+        # whitespace-only values are rejected.
+        if asset_key == DRAMA3_ASSET_KEY:
+            if not isinstance(transcript, str) or not transcript.strip():
+                raise CharacterVoiceAssetError(
+                    "Drama3 の参照音声には文字起こしが必要です",
+                    status_code=422,
+                )
 
         raw = _read_source_bytes(source, max_bytes=self.max_asset_bytes)
         normalized = normalize_audio(raw, max_bytes=self.max_asset_bytes)
@@ -491,9 +543,18 @@ class CharacterVoiceAssetService:
                 char = await self._character_row(session, character_id, lock=True)
                 char_uid = char.id
                 parameters = self._parameters(char)
-                assets = _asset_list(parameters)
-                if any(_asset_id(a.get("id")) == requested_id for a in assets):
+                assets = _asset_list(parameters, asset_key)
+                all_assets = (
+                    _asset_list(parameters, IRODORI_ASSET_KEY)
+                    + _asset_list(parameters, DRAMA3_ASSET_KEY)
+                )
+                if any(_asset_id(a.get("id")) == requested_id for a in all_assets):
                     raise CharacterVoiceAssetError("同じ asset id が既に存在します", 409)
+                if asset_key == DRAMA3_ASSET_KEY and len(assets) >= MAX_DRAMA3_REFERENCE_ASSETS:
+                    raise CharacterVoiceAssetError(
+                        f"Drama3 参照音声は{MAX_DRAMA3_REFERENCE_ASSETS}件以内にしてください",
+                        status_code=422,
+                    )
                 total = self._total_duration(assets)
                 if total + normalized.duration_seconds > self.max_total_duration_seconds + 1e-6:
                     raise CharacterVoiceAssetError(
@@ -557,8 +618,13 @@ class CharacterVoiceAssetService:
                         "sha256": digest,
                         "created_at": datetime.now(timezone.utc).isoformat(),
                     }
+                    if asset_key == DRAMA3_ASSET_KEY:
+                        # Do not normalize/collapse the transcript.  The
+                        # character's saved value is the exact conditioning
+                        # text sent to the Drama3 runtime.
+                        metadata["transcript"] = transcript
                     assets.append(metadata)
-                    parameters["irodori_reference_assets"] = assets
+                    parameters[asset_key] = assets
                     char.voice_parameters = parameters
                     await session.commit()
                     return metadata
@@ -591,7 +657,14 @@ class CharacterVoiceAssetService:
             source_kind=source_kind,
         )
 
-    async def delete_asset(self, character_id: str, asset_id: str) -> dict[str, Any]:
+    async def delete_asset(
+        self,
+        character_id: str,
+        asset_id: str,
+        *,
+        asset_key: str = IRODORI_ASSET_KEY,
+    ) -> dict[str, Any]:
+        asset_key = _validate_asset_key(asset_key)
         normalized_id = _asset_id(asset_id)
         if not normalized_id:
             raise CharacterVoiceAssetNotFoundError(asset_id)
@@ -600,7 +673,7 @@ class CharacterVoiceAssetService:
             async with await get_db_session() as session:
                 char = await self._character_row(session, character_id, lock=True)
                 parameters = self._parameters(char)
-                assets = _asset_list(parameters)
+                assets = _asset_list(parameters, asset_key)
                 removed = next(
                     (asset for asset in assets if _asset_id(asset.get("id")) == normalized_id),
                     None,
@@ -610,7 +683,7 @@ class CharacterVoiceAssetService:
                 # Resolve before committing so a malicious legacy path cannot be
                 # used to delete outside the character directory.
                 file_path = self._resolve_relative_path(removed.get("relative_path"), char.id)
-                parameters["irodori_reference_assets"] = [
+                parameters[asset_key] = [
                     asset for asset in assets if _asset_id(asset.get("id")) != normalized_id
                 ]
                 char.voice_parameters = parameters
@@ -622,8 +695,20 @@ class CharacterVoiceAssetService:
                     pass
                 return removed
 
-    async def reorder_assets(self, character_id: str, asset_ids: Iterable[str]) -> list[dict[str, Any]]:
+    async def reorder_assets(
+        self,
+        character_id: str,
+        asset_ids: Iterable[str],
+        *,
+        asset_key: str = IRODORI_ASSET_KEY,
+    ) -> list[dict[str, Any]]:
+        asset_key = _validate_asset_key(asset_key)
         requested = [_asset_id(value) for value in asset_ids]
+        if asset_key == DRAMA3_ASSET_KEY and len(requested) > MAX_DRAMA3_REFERENCE_ASSETS:
+            raise CharacterVoiceAssetError(
+                f"Drama3 参照音声は{MAX_DRAMA3_REFERENCE_ASSETS}件以内にしてください",
+                status_code=422,
+            )
         if not requested or any(not value for value in requested) or len(set(requested)) != len(requested):
             raise CharacterVoiceAssetError("asset の順序指定が不正です")
         lock = await self._lock_for(str(character_id))
@@ -631,15 +716,89 @@ class CharacterVoiceAssetService:
             async with await get_db_session() as session:
                 char = await self._character_row(session, character_id, lock=True)
                 parameters = self._parameters(char)
-                assets = _asset_list(parameters)
+                assets = _asset_list(parameters, asset_key)
                 by_id = {_asset_id(asset.get("id")): asset for asset in assets}
                 if set(requested) != set(by_id) or len(requested) != len(by_id):
                     raise CharacterVoiceAssetError("asset の順序指定は登録済み資産と一致させてください")
                 ordered = [by_id[value] for value in requested]
-                parameters["irodori_reference_assets"] = ordered
+                parameters[asset_key] = ordered
                 char.voice_parameters = parameters
                 await session.commit()
                 return ordered
+
+    # Explicit Drama3 helpers keep callers from accidentally mixing the
+    # Irodori list with Drama3's transcript-bearing list.  They also provide a
+    # small stable seam for API/runtime tests and future storage migration.
+    async def list_drama3_assets(self, character_id: str) -> dict[str, Any]:
+        return await self.list_assets(character_id, asset_key=DRAMA3_ASSET_KEY)
+
+    async def get_drama3_asset(self, character_id: str, asset_id: str) -> dict[str, Any]:
+        return await self.get_asset(character_id, asset_id, asset_key=DRAMA3_ASSET_KEY)
+
+    async def resolve_drama3_asset_path(self, character_id: str, asset_id: str) -> Path:
+        return await self.resolve_asset_path(
+            character_id,
+            asset_id,
+            asset_key=DRAMA3_ASSET_KEY,
+        )
+
+    async def add_drama3_asset(
+        self,
+        character_id: str,
+        source: Any,
+        *,
+        transcript: str,
+        filename: str = "reference.wav",
+        display_name: str | None = None,
+        source_kind: str = "upload",
+        asset_id: str | None = None,
+    ) -> dict[str, Any]:
+        return await self.add_asset(
+            character_id,
+            source,
+            filename=filename,
+            display_name=display_name,
+            source_kind=source_kind,
+            asset_id=asset_id,
+            asset_key=DRAMA3_ASSET_KEY,
+            transcript=transcript,
+        )
+
+    async def add_drama3_asset_from_file(
+        self,
+        character_id: str,
+        path: str | os.PathLike[str],
+        *,
+        transcript: str,
+        display_name: str | None = None,
+        source_kind: str = "wasapi_loopback",
+    ) -> dict[str, Any]:
+        return await self.add_drama3_asset(
+            character_id,
+            path,
+            filename=Path(path).name,
+            display_name=display_name,
+            source_kind=source_kind,
+            transcript=transcript,
+        )
+
+    async def delete_drama3_asset(self, character_id: str, asset_id: str) -> dict[str, Any]:
+        return await self.delete_asset(
+            character_id,
+            asset_id,
+            asset_key=DRAMA3_ASSET_KEY,
+        )
+
+    async def reorder_drama3_assets(
+        self,
+        character_id: str,
+        asset_ids: Iterable[str],
+    ) -> list[dict[str, Any]]:
+        return await self.reorder_assets(
+            character_id,
+            asset_ids,
+            asset_key=DRAMA3_ASSET_KEY,
+        )
 
 
 _default_service: CharacterVoiceAssetService | None = None
@@ -654,6 +813,9 @@ def get_character_voice_asset_service() -> CharacterVoiceAssetService:
 
 __all__ = [
     "ASSET_DIRECTORY_NAME",
+    "IRODORI_ASSET_KEY",
+    "DRAMA3_ASSET_KEY",
+    "MAX_DRAMA3_REFERENCE_ASSETS",
     "MAX_ASSET_BYTES",
     "MAX_TOTAL_DURATION_SECONDS",
     "CharacterVoiceAssetError",

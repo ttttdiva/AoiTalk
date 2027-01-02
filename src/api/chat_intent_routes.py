@@ -10,9 +10,12 @@ from time import perf_counter
 from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
-from fastapi.exceptions import RequestValidationError
-from fastapi.routing import APIRoute
+from src.api.operations import Operations, Depends
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import Response
+from src.api.operations import RequestValidationError
+from src.api.operations import Operation
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from ..services.chat_intent_service import (
@@ -84,7 +87,7 @@ class ChatIntentResponse(BaseModel):
     candidates: list[ChatIntentCandidate] = Field(
         ..., min_length=len(CHAT_INTENTS), max_length=len(CHAT_INTENTS)
     )
-    model: str = Field(..., pattern=r"^jev-[\w.\-]{1,72}$")
+    model: str = Field(..., pattern=r"^(?:jev-[\w.\-]{1,72}|gemini-decision-2)$")
 
 
 class ChatIntentErrorDetail(BaseModel):
@@ -102,6 +105,14 @@ def _error(status: int, code: str, message: str) -> HTTPException:
         status_code=status,
         detail={"code": code, "message": message},
         headers={"Cache-Control": "no-store"},
+    )
+
+
+def _privacy_blocked() -> HTTPException:
+    return _error(
+        403,
+        "chat_intent_privacy_blocked",
+        "保護設定または確認結果により意図候補を取得できません",
     )
 
 
@@ -169,7 +180,7 @@ def _timeout_error(
     return error
 
 
-class _BoundedIntentRoute(APIRoute):
+class _BoundedIntentRoute(Operation):
     """Bound JSON buffering and avoid echoing rejected draft text in errors."""
 
     def get_route_handler(self):
@@ -338,8 +349,8 @@ def create_chat_intent_router(
     get_current_user,
     config: Any,
     client_pool: JevClientPool | None = None,
-) -> APIRouter:
-    router = APIRouter(
+) -> Operations:
+    router = Operations(
         prefix="/api/chat", tags=["chat"], route_class=_BoundedIntentRoute
     )
     in_flight: set[str] = set()
@@ -425,11 +436,7 @@ def create_chat_intent_router(
             # and is translated only by _BoundedIntentRoute.
             raise _timeout_error("inference") from None
         except (ExternalProviderBlocked, PrivacyReviewDenied):
-            raise _error(
-                403,
-                "chat_intent_privacy_blocked",
-                "保護設定または確認結果により意図候補を取得できません",
-            ) from None
+            raise _privacy_blocked() from None
         except PrivacyError:
             raise _error(
                 503,
@@ -441,6 +448,8 @@ def create_chat_intent_router(
                 422, "chat_intent_invalid_request", "下書きを確認してください"
             ) from None
         except JevError as exc:
+            if exc.code == "decision_privacy_blocked":
+                raise _privacy_blocked() from None
             if exc.code == "jev_timeout":
                 raise _timeout_error(
                     "provider",

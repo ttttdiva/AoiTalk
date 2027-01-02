@@ -12,6 +12,7 @@ import { isMobileReadOnlyDiagnosticsEnabled } from "../lib/read-only-diagnostics
 import { getConfiguredApiServerFingerprint, isApiConnectionError, isApiHttpError, isApiTimeoutError } from "../lib/api-client";
 import { requireCharacterSlug } from "../lib/character-api";
 import { chatApi, type ConversationMessagesResponse } from "../lib/chat-api";
+import { captureConversationListScope } from "../lib/conversation-list-scope";
 import { normalizeChatHistoryStatus } from "../lib/chat-session-view";
 import { conversationAgentApi } from "../lib/conversation-agent-api";
 import {
@@ -30,6 +31,7 @@ import {
   pendingDispatchPayload,
   replacePendingDispatchMessage,
 } from "../features/conversation/pending-dispatch-payload";
+import { implicitConversationAgentId } from "../features/conversation/agent-binding";
 import { conversationPerformanceDiagnostics } from "../features/conversation/performance-diagnostics";
 import { hasManualConversationTitle } from "../features/conversation/title";
 import { enqueueOutbox, getOutboxMutationWakeScope, hasPendingOutbox, randomId } from "./outbox";
@@ -468,15 +470,6 @@ function toSession(row: DbSession): ConversationSession {
       typeof metadata.last_read_at === "string" ? metadata.last_read_at : null,
     is_unread: metadata.is_unread === true,
     context,
-    private_agent_root: metadata.private_agent_root === true,
-    purpose: typeof metadata.purpose === "string" ? metadata.purpose : null,
-    readonly_binding: metadata.readonly_binding === true,
-    private_agent_root_metadata:
-      metadata.private_agent_root_metadata &&
-      typeof metadata.private_agent_root_metadata === "object" &&
-      !Array.isArray(metadata.private_agent_root_metadata)
-        ? (metadata.private_agent_root_metadata as Record<string, unknown>)
-        : null,
     parent_session_id:
       typeof metadata.parent_session_id === "string"
         ? metadata.parent_session_id
@@ -1063,10 +1056,6 @@ export function applyRemoteConversationSessionsInWriter(
       last_read_at: lastReadAt,
       is_unread: isUnread,
       context: session.context ?? null,
-      private_agent_root: session.private_agent_root === true,
-      purpose: session.purpose ?? null,
-      readonly_binding: session.readonly_binding === true,
-      private_agent_root_metadata: session.private_agent_root_metadata ?? null,
       parent_session_id: session.parent_session_id ?? null,
       forked_from_message_id: session.forked_from_message_id ?? null,
       group_character_names: session.group_character_names ?? [],
@@ -1169,14 +1158,17 @@ export function applyRemoteConversationSessionsInWriter(
  */
 export async function applyForegroundConversationSessions(
   list: ConversationSession[],
+  assertCurrent?: () => void,
 ): Promise<void> {
   if (!list.length) return;
   const pendingPinSessionIds = await prepareRemoteConversationSessions(list);
   const outboxAuthScope = await resolvePendingPinOutboxScope();
   await runForegroundSqliteWrite((w) =>
-    getDb().transaction((tx) =>
+    getDb().transaction((tx) => {
+      assertCurrent?.();
       applyRemoteConversationSessionsInWriter(
-        w, tx, list, pendingPinSessionIds, outboxAuthScope)));
+        w, tx, list, pendingPinSessionIds, outboxAuthScope);
+    }));
 }
 
 export function applyConversationSessionTombstones(
@@ -1307,6 +1299,25 @@ function withPendingAgentBinding(
 function normalizedAgentId(value: string | null | undefined): string | null {
   const normalized = typeof value === "string" ? value.trim() : "";
   return normalized || null;
+}
+
+/**
+ * Whether the Agent binding the server returned for a newly registered session
+ * is the one this device asked for. A session the user never gave an Agent is
+ * requested without `agent_id`; the server then binds the owner's default Agent
+ * and marks it implicit (`context.implicit_default_chat_agent_id`). That
+ * execution-only default satisfies an Agent-less request and is never a
+ * conflict. An explicitly requested Agent must still come back unchanged, and
+ * an unmarked Agent the user did not choose is rejected rather than adopted.
+ */
+function serverBindingSatisfiesRequest(
+  remote: ConversationSession,
+  requestedAgentId: string | null | undefined,
+): boolean {
+  const requested = normalizedAgentId(requestedAgentId);
+  const bound = normalizedAgentId(remote.agent_id);
+  if (bound === requested) return true;
+  return requested === null && implicitConversationAgentId(remote) !== null;
 }
 
 function agentBindingConflictFrom(error: unknown): AgentBindingConflictError | null {
@@ -1579,17 +1590,26 @@ async function dispatchPendingConversationMessageOnce(
       Object.prototype.hasOwnProperty.call(schema.conversationSessions, "agentId")
     ),
   );
+  // The Server's CAS compares the exact bound Agent id. An input queued while
+  // the session had no Agent observed "no selected Agent"; the owner's default
+  // Agent that the server binds (and marks implicit) afterwards is not a
+  // selection, so that input is sent against the real bound id instead of
+  // being held forever as a binding conflict.
+  let implicitExpectedAgentId: string | null = null;
   if (sessionRow && hasAgentColumn) {
     const pendingAgent = pendingAgentBinding(sessionRow);
     if (!isServerBackedSession(sessionRow) || pendingAgent) {
       throw new Error("Agentの紐付けをServerへ同期してから送信します。入力は未送信キューに保持されています。");
     }
     const expectedAgentId = normalizedAgentId(payload.expected_agent_id);
-    if (normalizedAgentId(sessionRow.agentId) !== expectedAgentId) {
-      throw new AgentBindingConflictError(
-        expectedAgentId,
-        normalizedAgentId(sessionRow.agentId),
-      );
+    const boundAgentId = normalizedAgentId(sessionRow.agentId);
+    if (boundAgentId !== expectedAgentId) {
+      const implicitAgentId = implicitConversationAgentId(toSession(sessionRow));
+      if (expectedAgentId === null && implicitAgentId !== null) {
+        implicitExpectedAgentId = implicitAgentId;
+      } else {
+        throw new AgentBindingConflictError(expectedAgentId, boundAgentId);
+      }
     }
   }
 
@@ -1617,9 +1637,29 @@ async function dispatchPendingConversationMessageOnce(
     }
   }
 
-  // Mobile send always interrupts. Duplicate detection above deliberately runs
-  // first: a retry of an accepted message must not stop its own response.
-  const stoppedMessages = await interruptConversationForSend(sessionId);
+  // Mobile send always interrupts — except in a shared conversation, where
+  // the human send must not wait for the AI stop at all (contract §1).
+  // Duplicate detection above deliberately runs first: a retry of an accepted
+  // message must not stop its own response.
+  // F-C is正: in a shared conversation the interrupt is skipped entirely
+  // (stop is never called). An unresolved stop used to block the dispatch and,
+  // through the per-session delivery chain, the next message's local save.
+  // Personal conversations keep stop-before-send, best-effort: a stop failure
+  // or timeout must never block the durable persist below.
+  let stoppedMessages: ConversationMessage[] = [];
+  if (!sessionRow?.isGroupChat) {
+    try {
+      stoppedMessages = await interruptConversationForSend(sessionId);
+    } catch (error) {
+      console.warn(
+        "[mobile-chat-dispatch] interrupt failed; continuing with persist",
+        {
+          sessionId,
+          error: error instanceof Error ? error.message : String(error),
+        },
+      );
+    }
+  }
   if (stoppedMessages.length) {
     await runForegroundSqliteWrite((w) =>
       getDb().transaction((tx) => applyRemoteConversationMessagesInWriter(w, tx, stoppedMessages)));
@@ -1635,6 +1675,9 @@ async function dispatchPendingConversationMessageOnce(
   });
   const result = await chatApi.dispatchMessage(sessionId, {
     ...currentPayload,
+    ...(implicitExpectedAgentId && normalizedAgentId(currentPayload.expected_agent_id) === null
+      ? { expected_agent_id: implicitExpectedAgentId }
+      : {}),
     client_message_id: message.id,
   });
   await conversationsRepo.markPendingMessageQueued(
@@ -1726,7 +1769,7 @@ async function promoteLocalSession(
       ...(session.agentId ? { agentId: session.agentId } : {}),
     },
   );
-  if (normalizedAgentId(remote.agent_id) !== normalizedAgentId(session.agentId)) {
+  if (!serverBindingSatisfiesRequest(remote, session.agentId)) {
     throw new AgentBindingConflictError(
       normalizedAgentId(session.agentId),
       normalizedAgentId(session.agentId),
@@ -1956,7 +1999,7 @@ async function uploadLocalSessionOnce(
         ...(row.agentId ? { agentId: row.agentId } : {}),
       },
     );
-    if (normalizedAgentId(remote.agent_id) !== normalizedAgentId(row.agentId)) {
+    if (!serverBindingSatisfiesRequest(remote, row.agentId)) {
       throw new AgentBindingConflictError(
         normalizedAgentId(row.agentId),
         normalizedAgentId(row.agentId),
@@ -3023,24 +3066,42 @@ export const conversationsRepo = {
   async listSessionsLocal(
     projectId?: string | null,
   ): Promise<ConversationSession[]> {
-    const db = getDb();
-    const rows = await db
-      .select()
-      .from(schema.conversationSessions)
-      .where(
-        and(
-          projectId
-            ? eq(schema.conversationSessions.projectId, projectId)
-            : undefined,
-          isNull(schema.conversationSessions.deletedAt),
-        ),
-      )
-      .orderBy(
-        desc(schema.conversationSessions.isPinned),
-        desc(schema.conversationSessions.updatedAt),
-        desc(schema.conversationSessions.createdAt),
-      );
-    return rows.map(toSession);
+    // Expo's Drizzle driver executes SELECT synchronously even when awaited.
+    // Keep the history scan on SQLite's native async connection so it cannot
+    // monopolize the JS thread while the first screen accepts touch input.
+    type RawSession = Omit<DbSession, "isGroupChat" | "isPinned" | "sessionMetadata"> & {
+      isGroupChat: number | null;
+      isPinned: number;
+      sessionMetadata: string | null;
+    };
+    const rows = await getSqlite().getAllAsync<RawSession>(
+      `SELECT id, user_id AS userId, character_name AS characterName,
+              project_id AS projectId, title, is_group_chat AS isGroupChat,
+              agent_id AS agentId, is_pinned AS isPinned, pinned_at AS pinnedAt,
+              pin_updated_at AS pinUpdatedAt, session_metadata AS sessionMetadata,
+              created_at AS createdAt, updated_at AS updatedAt, deleted_at AS deletedAt
+       FROM conversation_sessions
+       WHERE deleted_at IS NULL
+       ${projectId ? "AND (project_id = ? OR (project_id IS NULL AND is_group_chat = 1))" : ""}
+       ORDER BY is_pinned DESC, updated_at DESC, created_at DESC`,
+      projectId ? [projectId] : [],
+    );
+    const sessions: ConversationSession[] = [];
+    for (let index = 0; index < rows.length; index += 1) {
+      // Native I/O is async, but JSON decoding and projection still run on
+      // JS. Yield between batches for large histories without changing order.
+      if (index > 0 && index % 256 === 0) {
+        await new Promise<void>((resolve) => setTimeout(resolve, 0));
+      }
+      const row = rows[index];
+      sessions.push(toSession({
+        ...row,
+        isGroupChat: row.isGroupChat === null ? null : row.isGroupChat === 1,
+        isPinned: row.isPinned === 1,
+        sessionMetadata: row.sessionMetadata === null ? null : JSON.parse(row.sessionMetadata),
+      }));
+    }
+    return sessions;
   },
 
   async listSessions(
@@ -3050,8 +3111,11 @@ export const conversationsRepo = {
     // ローカルファースト: SQLite（runSync のデルタ同期で更新済み）を正とし、
     // chatApi.listSessions のフル取得は (a) ローカルが空の初回 と
     // (b) 明示的な pull-to-refresh の時だけに限定して二重フェッチを避ける。
-    const local = await this.listSessionsLocal(projectId);
-    const shouldFullFetch = Boolean(options?.forceRefresh) || local.length === 0;
+    // A forced refresh already reads the newly persisted list (or the local
+    // fallback). Avoid scanning/decoding the full history twice on startup.
+    const forceRefresh = Boolean(options?.forceRefresh);
+    const local = forceRefresh ? null : await this.listSessionsLocal(projectId);
+    const shouldFullFetch = forceRefresh || local?.length === 0;
     if (shouldFullFetch && (await canRefreshServer())) {
       try {
         const refreshed = await this.refreshSessions(projectId);
@@ -3065,16 +3129,30 @@ export const conversationsRepo = {
         return this.listSessionsLocal(projectId);
       }
     }
-    return local;
+    return local ?? this.listSessionsLocal(projectId);
   },
 
   async refreshSessions(
     projectId?: string | null,
   ): Promise<ConversationSession[]> {
+    const scope = await captureConversationListScope();
     const sessions = await chatApi.listSessions(projectId ?? undefined);
-    await applyForegroundConversationSessions(sessions);
+    await scope.assertCurrent();
+    // Project-less groups are shared invitations and must be discoverable
+    // even while a project is selected. Fetch only project-less rows: a
+    // selected project must not expose conversations from other projects.
+    if (projectId) {
+      const unscoped = await chatApi.listSessions("none");
+      await scope.assertCurrent();
+      sessions.push(...unscoped.filter((session) => session.is_group_chat && !session.project_id));
+    }
+    await scope.assertCurrent();
+    await applyForegroundConversationSessions(sessions, scope.assertSync);
     await excludeUserDeletedSessions(sessions, (session) => session.id);
-    return this.listSessionsLocal(projectId);
+    await scope.assertCurrent();
+    const local = await this.listSessionsLocal(projectId);
+    await scope.assertCurrent();
+    return local;
   },
 
   async setSessionPinned(
@@ -3520,7 +3598,12 @@ export const conversationsRepo = {
     const expectedAgentId = pendingBinding
       ? pendingBinding.expectedAgentId
       : normalizedAgentId(row.agentId);
-    if (!pendingBinding && expectedAgentId === targetAgentId) return toSession(row);
+    // An implicitly provisioned default can be explicitly selected as an
+    // Agent. Preserve the real server binding as the CAS expectation while
+    // still sending this same-id change so the server clears the marker.
+    const implicitAgentId = toSession(row).context?.implicit_default_chat_agent_id;
+    if (!pendingBinding && expectedAgentId === targetAgentId &&
+        !(targetAgentId && implicitAgentId === targetAgentId)) return toSession(row);
 
     const scope = await conversationAgentScope();
     if (!scope) throw new Error("Agentを選択するにはログインが必要です。");
@@ -3774,6 +3857,13 @@ export const conversationsRepo = {
     };
     await runForegroundSqliteWrite(async () => {
       const db = getDb();
+      // Resolve the promotion inside this serialized slot, so the resolution
+      // and the insert share one serialization boundary: a promotion that
+      // committed before this slot is visible here, and a promotion that
+      // commits after this slot moves this row itself. Either way the row
+      // lands in the promoted session, never in the tombstoned local session.
+      const promotedTo = await getPromotedConversationSessionId(sessionId).catch(() => null);
+      const effectiveSessionId = promotedTo ?? sessionId;
       // Retrying only this atomic unit is safe: a lock/error cannot leave an
       // inserted message without its session count, or increment that count twice.
       let diagnosticLogged = false;
@@ -3783,23 +3873,24 @@ export const conversationsRepo = {
             const existing = tx.select().from(schema.conversationMessages)
               .where(eq(schema.conversationMessages.id, message.id)).get();
             if (existing) {
-              if (existing.sessionId !== sessionId || existing.role !== role || existing.content !== content) {
+              if (existing.sessionId !== effectiveSessionId || existing.role !== role || existing.content !== content) {
                 throw new Error("送信IDが別のメッセージに使用されています。");
               }
               message = toMessage(existing);
               return;
             }
             tx.insert(schema.conversationMessages).values({
-              id: message.id, sessionId, role, content, messageMetadata: metadata,
+              id: message.id, sessionId: effectiveSessionId, role, content, messageMetadata: metadata,
               tokenCount: null, parentMessageId: null, branchIndex: 0,
               isActiveBranch: true, createdAt: now, updatedAt: now, deletedAt: null,
             }).run();
             const session = tx.select().from(schema.conversationSessions)
-              .where(eq(schema.conversationSessions.id, sessionId)).get();
+              .where(eq(schema.conversationSessions.id, effectiveSessionId)).get();
             const current = session?.sessionMetadata as Record<string, unknown> ?? {};
             tx.update(schema.conversationSessions).set({ updatedAt: now,
               sessionMetadata: { ...current, last_activity: now, message_count: Number(current.message_count ?? 0) + 1 },
-            }).where(eq(schema.conversationSessions.id, sessionId)).run();
+            }).where(eq(schema.conversationSessions.id, effectiveSessionId)).run();
+            message = { ...message, session_id: effectiveSessionId };
           });
           break;
         } catch (error) {

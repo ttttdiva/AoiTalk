@@ -3,6 +3,7 @@ import { and, desc, eq, inArray, isNull } from "drizzle-orm";
 import { db } from "@/db";
 import {
   projects,
+  taskJobLinks,
   taskReferences,
   tasks,
 } from "@/db/schema";
@@ -28,8 +29,14 @@ export async function GET(
       inArray(taskReferences.referenceType, ["conversation_session", "conversation_message"]),
       eq(taskReferences.targetId, id),
     ));
-  const taskIds = [...new Set(refs.map((ref) => ref.taskId))];
-  if (taskIds.length === 0) return NextResponse.json({ tasks: [] });
+  // Tasks delegated from this conversation are recorded on the formal Task ↔ Job links.
+  // Both sources are merged before the Task query so a Task linked by both is returned once
+  // and still passes the project ACL below.
+  const delegated = await db.select({ taskId: taskJobLinks.taskId })
+    .from(taskJobLinks)
+    .where(eq(taskJobLinks.originSessionId, id));
+  const taskIds = [...new Set([...refs, ...delegated].map((ref) => ref.taskId))];
+  if (!taskIds.length) return NextResponse.json({ tasks: [] });
   const rows = await db.select({ task: tasks, projectName: projects.name })
     .from(tasks)
     .leftJoin(projects, eq(tasks.projectId, projects.id))

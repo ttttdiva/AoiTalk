@@ -1,21 +1,9 @@
 """Cooperative GPU admission shared by the embedding runtime and exclusive trial leases.
 
-One coordinator per GPU backend serializes two classes of work:
-
-* the always-on indexing/embedding path (job tickets for every MediaIndexWorker
-  lane, request tickets for every embedding IPC call), and
-* an operator-requested exclusive lease (for example a Strata trial) that needs
-  the embedding worker unloaded and VRAM headroom free.
-
-Policy, in one paragraph: acquiring a lease first drains *jobs* (DRAIN_INDEX; a
-running job may still issue more embedding requests), then drains *runtime*
-requests (DRAIN_RUNTIME) and only then crosses the ``begin_release`` barrier.
-Before that barrier an expiring or cancelled lease aborts back to OPEN and never
-cancels a ticket holder. After the barrier expiry enters proof-gated CLEANUP; OPEN
-is reachable only through fresh evidence collected by a trusted in-process
-adapter (never supplied by an API caller). Failed proof is a sticky, explicit
-ERROR. The ``startup`` RECOVERY phase keeps a freshly booted backend from
-assuming an empty GPU.
+One coordinator per GPU backend protects physical embedding IPC and exclusive
+trial leases. Shared resource holds arbitrate GPU work before a trial starts.
+The physical drain waits for admitted IPC before release; cleanup remains
+proof-gated and startup recovery reconciles surviving processes.
 
 The coordinator itself performs no I/O, kills nothing and starts nothing; see
 ``gpu_admission_driver`` (orchestration) and ``gpu_trial_adapter`` (ports).
@@ -23,7 +11,6 @@ The coordinator itself performs no I/O, kills nothing and starts nothing; see
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import hmac
 import math
@@ -35,7 +22,6 @@ from collections import OrderedDict
 from dataclasses import dataclass
 
 from .gpu_trial_lease_policy import validate_lease_ttl_seconds
-from .restart_drain import is_restart_draining
 
 DEFAULT_BACKEND = "local-gpu"
 MAX_LEASE_TTL_SECONDS = 180.0
@@ -45,7 +31,6 @@ CLEANUP_BUDGET_SECONDS = 420.0
 RECOVERY_BUDGET_SECONDS = 420.0
 MAX_REPLAY_ENTRIES = 256
 PROOF_MAX_AGE_SECONDS = 5.0
-WAIT_SLICE_SECONDS = 1.0
 _MAX_OWNER_LENGTH = 64
 _MAX_OPERATION_LENGTH = 128
 
@@ -55,10 +40,6 @@ class GpuAdmissionConflict(RuntimeError):
 
 
 Conflict = GpuAdmissionConflict
-
-
-class GpuAdmissionDeferred(RuntimeError):
-    """The gate stayed closed for the whole bounded wait; nothing was submitted."""
 
 
 @dataclass(frozen=True)
@@ -120,7 +101,7 @@ def _same_secret(left: str, right: str) -> bool:
 
 
 class GpuAdmissionCoordinator:
-    """Thread-safe admission state machine with loop-safe async waiters."""
+    """Thread-safe admission state machine for GPU trial ownership."""
 
     def __init__(
         self,
@@ -148,8 +129,6 @@ class GpuAdmissionCoordinator:
         self.reason = "startup_recovery" if recovering else None
         self.recovery_pending = recovering  # trial manifest still unknown (RECOVERY or its ERROR)
         self._phase_since = self.clock()
-        self.jobs: set[str] = set()
-        self.requests: set[str] = set()
         self.spawns: set[str] = set()
         self.lease: dict | None = None
         self.operations: OrderedDict = OrderedDict()
@@ -160,31 +139,11 @@ class GpuAdmissionCoordinator:
         self.release_started = False
         self.proof_nonce: str | None = None
         self.proof_since: float | None = None
-        self._version = 0
-        self._waiters: list = []
-
-    # -- change notification -------------------------------------------------
-
-    @staticmethod
-    def _resolve(future) -> None:
-        if not future.done():
-            future.set_result(None)
-
-    def _changed(self) -> None:
-        """Wake async waiters without ever blocking (called with the lock held)."""
-        self._version += 1
-        waiters, self._waiters = self._waiters, []
-        for loop, future in waiters:
-            try:
-                loop.call_soon_threadsafe(self._resolve, future)
-            except RuntimeError:  # the waiter's loop is already closed
-                pass
 
     def _set_phase(self, phase: str) -> None:
         if self.phase != phase:
             self.phase = phase
             self._phase_since = self.clock()
-            self._changed()
 
     def _new_proof(self) -> None:
         self.proof_nonce, self.proof_since = secrets.token_hex(16), self.clock()
@@ -197,7 +156,6 @@ class GpuAdmissionCoordinator:
         self.proof_nonce, self.proof_since = None, None
         self.phase = "OPEN"
         self._phase_since = self.clock()
-        self._changed()
 
     # -- clock-driven transitions -------------------------------------------
 
@@ -209,8 +167,6 @@ class GpuAdmissionCoordinator:
             if self.cleanup_requested and not self.release_started:
                 # No external release/trial has started: keep existing work and abort the hold.
                 self._open()
-            if self.phase == "DRAIN_INDEX" and not self.jobs:
-                self._set_phase("DRAIN_RUNTIME")
             if self.cleanup_requested and self.phase not in ("CLEANUP", "ERROR"):
                 self._set_phase("CLEANUP")
                 self._new_proof()
@@ -286,7 +242,7 @@ class GpuAdmissionCoordinator:
             self._remember(self.operations, key, created)
             self.manifest, self.error, self.reason = frozenset(), None, None
             self.cleanup_requested = False
-            self._set_phase("DRAIN_INDEX")
+            self._set_phase("DRAIN_RUNTIME")
             self.tick()
             # The tick may already have expired the lease (tiny TTL, clock jump): the receipt is
             # the immutable record made above, and ``active`` is derived from the state now.
@@ -311,101 +267,22 @@ class GpuAdmissionCoordinator:
             lease = self.lease
             return (lease["owner"], lease["token"], self.boot_id) if lease else None
 
-    # -- ticket admission ----------------------------------------------------
-
-    def admit_job(self) -> str | None:
-        with self.lock:
-            self.tick()
-            # Background index jobs wait out a restart reservation; chat
-            # embedding requests (try_admit_request) are never gated by it.
-            if self.phase != "OPEN" or is_restart_draining():
-                return None
-            ticket = secrets.token_hex(16)
-            self.jobs.add(ticket)
-            return ticket  # Caller holds through claim AND finish, even claim=None.
-
-    def finish_job(self, ticket: str) -> None:
-        with self.lock:
-            if ticket not in self.jobs:
-                raise Conflict("unknown job ticket")
-            self.jobs.remove(ticket)
-            self._changed()
-            self.tick()
-
-    def admit_request(self) -> str | None:
-        return self.try_admit_request()[0]
-
-    def try_admit_request(self) -> tuple[str | None, int]:
-        """Admission attempt plus the version observed in the same critical section."""
-        with self.lock:
-            self.tick()
-            ticket = None
-            if self.phase in ("OPEN", "DRAIN_INDEX"):
-                ticket = secrets.token_hex(16)
-                self.requests.add(ticket)  # Registration atomically precedes executor submission.
-            return ticket, self._version
-
-    def finish_request(self, ticket: str) -> None:
-        with self.lock:
-            if ticket not in self.requests:
-                raise Conflict("unknown request ticket")
-            self.requests.remove(ticket)
-            self._changed()
-            self.tick()
-
-    # -- async waiting (never holds the thread lock or blocks the loop) -------
-
-    async def wait_changed(self, version: int, timeout: float) -> int:
-        loop = asyncio.get_running_loop()
-        future = loop.create_future()
-        entry = (loop, future)
-        with self.lock:
-            if self._version != version:
-                return self._version
-            self._waiters.append(entry)
-        try:
-            await asyncio.wait_for(future, max(0.0, timeout))
-        except asyncio.TimeoutError:
-            pass
-        finally:
-            with self.lock:
-                try:
-                    self._waiters.remove(entry)
-                except ValueError:
-                    pass
-        with self.lock:
-            return self._version
-
-    async def admit_request_wait(self, timeout: float) -> str:
-        """Bounded wait for a request ticket; cancellation leaves no ticket behind."""
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + timeout
-        while True:
-            ticket, version = self.try_admit_request()
-            if ticket is not None:
-                return ticket
-            remaining = deadline - loop.time()
-            if remaining <= 0:
-                raise GpuAdmissionDeferred("gpu_admission_deferred")
-            await self.wait_changed(version, min(remaining, WAIT_SLICE_SECONDS))
-
     # -- release / spawn / cleanup (internal serialized adapter calls) --------
 
     def begin_release(self, owner, token, boot) -> None:
         with self.lock:
             self.tick()
             self._fence(owner, token, boot)
-            if self.phase != "DRAIN_RUNTIME" or self.jobs or self.requests or self.release_started:
+            if self.phase != "DRAIN_RUNTIME" or self.release_started:
                 raise Conflict("not ready for release")
             self.release_started = True
             self._new_proof()  # Adapter must perform the formal release AFTER this barrier.
-            self._changed()
 
     def grant(self, owner, token, boot, evidence: CleanupEvidence) -> None:
         with self.lock:
             self.tick()
             self._fence(owner, token, boot)
-            if self.phase != "DRAIN_RUNTIME" or self.jobs or self.requests or not self.release_started:
+            if self.phase != "DRAIN_RUNTIME" or not self.release_started:
                 raise Conflict("not drained")
             if (not self._valid_proof(evidence) or not evidence.loader_settled
                     or not evidence.embedding_tree_absent or not evidence.capacity_available):
@@ -434,7 +311,6 @@ class GpuAdmissionCoordinator:
             self.manifest |= manifest
             self.spawns.remove(intent)
             self._new_proof()
-            self._changed()
 
     def begin_cleanup(self, owner, token, boot) -> None:
         with self.lock:
@@ -445,7 +321,7 @@ class GpuAdmissionCoordinator:
             self.tick()
 
     def _settle_cleanup(self, evidence: CleanupEvidence) -> bool:
-        if self.phase not in ("CLEANUP", "ERROR") or self.jobs or self.requests or self.spawns:
+        if self.phase not in ("CLEANUP", "ERROR") or self.spawns:
             raise Conflict("cleanup not drained")
         if self.recovery_pending:
             raise Conflict("recovery not reconciled")  # the surviving manifest is still unknown
@@ -456,7 +332,6 @@ class GpuAdmissionCoordinator:
             self.error = "cleanup_unproven"
             self._set_phase("ERROR")
             self._new_proof()  # A negative observation invalidates older positive snapshots.
-            self._changed()
             return False
         self._open()
         return True
@@ -520,8 +395,8 @@ class GpuAdmissionCoordinator:
             self.tick()
             lease = self.lease
             return dict(
-                phase=self.phase, boot=self.boot_id, jobs=len(self.jobs),
-                requests=len(self.requests), spawns=len(self.spawns), error=self.error,
+                phase=self.phase, boot=self.boot_id,
+                spawns=len(self.spawns), error=self.error,
                 reason=self.reason, release_started=self.release_started,
                 recovery_pending=self.recovery_pending, manifest_size=len(self.manifest),
                 max_lease_ttl_seconds=self.max_ttl,
@@ -566,10 +441,10 @@ def configure_gpu_admission(
     recovering: bool = False,
     max_ttl: float = MAX_LEASE_TTL_SECONDS,
 ) -> GpuAdmissionCoordinator:
-    """Create the backend coordinator before any ticket holder starts.
+    """Create the backend coordinator before trial recovery starts.
 
     ``recovering`` is only legal while nothing has used the coordinator yet:
-    switching an active OPEN coordinator to RECOVERY would orphan its tickets.
+    switching an active OPEN coordinator to RECOVERY is unsafe.
     """
     selected_max_ttl = validate_lease_ttl_seconds(max_ttl, max_seconds=max_ttl)
     with _registry_lock:
@@ -585,7 +460,7 @@ def configure_gpu_admission(
 
 
 def reset_gpu_admission(backend: str | None = None) -> None:
-    """Drop coordinators (process shutdown and tests); live tickets are not honoured afterwards."""
+    """Drop coordinators at process shutdown or in tests."""
     with _registry_lock:
         if backend is None:
             _registry.clear()

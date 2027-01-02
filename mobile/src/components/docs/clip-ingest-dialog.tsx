@@ -1,3 +1,10 @@
+import * as DocumentPicker from "expo-document-picker";
+import { clipIngestUploadPart } from "../../lib/clip-ingest-upload";
+import { getBaseUrl } from "../../lib/api-client";
+import { protectedFetch } from "../../lib/protected-fetch";
+import { sendWithTransportAuth } from "../../lib/transport-auth";
+import { useNetworkStore } from "../../stores/network";
+import { getToken, getTokenAuthScope } from "../../lib/auth";
 import React, {
   useCallback,
   useEffect,
@@ -19,6 +26,7 @@ import {
   Divider,
   Text,
   TextInput,
+  Switch,
 } from "react-native-paper";
 import type { ClipIngestResult } from "../../lib/docs-api";
 import {
@@ -112,6 +120,10 @@ export function ClipIngestDialog({
   readOnly?: boolean;
 }) {
   const [source, setSource] = useState("");
+  const [images, setImages] = useState<DocumentPicker.DocumentPickerAsset[]>([]);
+  const [detailed, setDetailed] = useState(false);
+  const [highQuality, setHighQuality] = useState(false);
+  const [research, setResearch] = useState(false);
   const [status, setStatus] = useState<
     "idle" | "running" | "success" | "queued" | "stranded" | "failure"
   >("idle");
@@ -150,6 +162,10 @@ export function ClipIngestDialog({
   useEffect(() => {
     if (!visible) return;
     setSource("");
+    setImages([]);
+    setDetailed(false);
+    setHighQuality(false);
+    setResearch(false);
     setStatus("idle");
     setResult(null);
     setError("");
@@ -202,7 +218,7 @@ export function ClipIngestDialog({
   };
 
   const submit = async () => {
-    if (readOnly || inFlightRef.current || !source.trim()) return;
+    if (readOnly || inFlightRef.current || (!source.trim() && !images.length)) return;
     inFlightRef.current = true;
     setStatus("running");
     setResult(null);
@@ -212,10 +228,36 @@ export function ClipIngestDialog({
     setQueuedRemoteAttempted(false);
     setQueuedLegacyShape(false);
     try {
-      const hasContext = targetNodeId != null || sessionId != null || projectId != null;
-      const outcome = hasContext
-        ? await runClipIngest(source, { targetNodeId, sessionId, projectId })
-        : await runClipIngest(source);
+      const uploadIds: string[] = [];
+      let uploadScope: { authScope: string; serverFingerprint: string } | undefined;
+      if (images.length) {
+        if (!useNetworkStore.getState().connected) throw new Error("画像の取り込みにはサーバー接続が必要です。");
+        const token = await getToken();
+        if (!token) throw new Error("画像の取り込みにはログインが必要です。");
+        uploadScope = { authScope: getTokenAuthScope(token), serverFingerprint: await getConfiguredApiServerFingerprint() };
+        const baseUrl = await getBaseUrl();
+        const url = `${baseUrl}/api/docs/ingest/uploads`;
+        const form = new FormData();
+        for (const image of images) {
+          form.append("files", clipIngestUploadPart(image) as unknown as Blob);
+        }
+        const response = await sendWithTransportAuth(url, { targetBaseUrl: baseUrl }, (headers) =>
+          protectedFetch(url, { method: "POST", headers, body: form }),
+        );
+        if (!response.ok) throw new Error(`画像のアップロードに失敗しました (${response.status})`);
+        const data = await response.json() as { uploads: { upload_id: string }[] };
+        if (!Array.isArray(data.uploads) || data.uploads.length !== images.length || data.uploads.some((item) => typeof item.upload_id !== "string" || !item.upload_id)) {
+          throw new Error("画像のアップロード結果が不正です。");
+        }
+        uploadIds.push(...data.uploads.map((item) => item.upload_id));
+      }
+      const outcome = await runClipIngest(source, {
+        uploadIds, uploadScope,
+        targetNodeId, sessionId, projectId,
+        detailLevel: detailed ? "detailed" : "brief",
+        quality: highQuality ? "high" : "auto",
+        enableExternalResearch: research,
+      });
       applyOutcome(outcome);
     } catch (requestError) {
       setError(errorMessage(requestError));
@@ -350,6 +392,23 @@ export function ClipIngestDialog({
               placeholder={"https://example.com/article\n補足したい文章やメモ"}
               style={styles.input}
             />
+
+            <Button mode="outlined" disabled={readOnly || status === "running"} onPress={() => {
+              void DocumentPicker.getDocumentAsync({ type: "image/*", multiple: true, copyToCacheDirectory: true }).then((picked) => {
+                if (!picked.canceled) setImages(picked.assets.slice(0, 32));
+              }).catch((pickError: unknown) => setError(errorMessage(pickError)));
+            }}>画像を選択</Button>
+            {images.map((image) => <Text key={image.uri} style={styles.helperText}>{image.name}</Text>)}
+            {([
+              ["詳しく残す", detailed, setDetailed],
+              ["高精度", highQuality, setHighQuality],
+              ["追加調査を行う", research, setResearch],
+            ] as const).map(([label, value, setValue]) => (
+              <View key={label} style={styles.optionRow}>
+                <Text style={{ color: "#cdd6f4", flex: 1 }}>{label}</Text>
+                <Switch accessibilityLabel={label} value={value} onValueChange={setValue} disabled={readOnly || status === "running"} />
+              </View>
+            ))}
 
             {recoveryRows.length > 0 ? (
               <View style={styles.recoveryBox}>
@@ -559,7 +618,7 @@ export function ClipIngestDialog({
                 icon="tray-arrow-down"
                 buttonColor="#7c3aed"
                 loading={status === "running"}
-                disabled={readOnly || !source.trim() || status === "running"}
+                disabled={readOnly || (!source.trim() && !images.length) || status === "running"}
                 onPress={() => void submit()}
               >
                 {status === "failure" ? "再実行" : status === "running" ? "取り込み中…" : "取り込む"}
@@ -604,6 +663,7 @@ const styles = StyleSheet.create({
   divider: { backgroundColor: "#313244" },
   content: { padding: 16, gap: 16 },
   description: { color: "#a6adc8", lineHeight: 20 },
+  optionRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between" },
   input: { minHeight: 220, backgroundColor: "#181825" },
   statusBox: {
     flexDirection: "row",

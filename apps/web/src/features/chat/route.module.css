@@ -1,0 +1,87 @@
+/* Character faces and provider logos in the composer button and the route menu. */
+.logo { width: 16px; height: 16px; flex: none; color: var(--foreground); }
+.face, .faceMissing {
+  width: 24px; height: 24px; flex: none; border-radius: 50%; background: var(--muted);
+  border: 1px solid var(--border); box-sizing: border-box;
+}
+/* Picker icons are square face close-ups; a full-body rig image is cropped towards the head. */
+.face { object-fit: cover; object-position: 50% 15%; }
+.faceMissing { display: grid; place-items: center; font-size: var(--text-support); color: var(--muted-foreground); }
+
+/* One composer button that carries both the character and the route. */
+/* The tag keeps this above the single-class `.option` width cap in chat.module.css, whatever the load order. */
+/*
+ * The button starts narrow and takes the free room of the toolbar up to a cap, so choosing a model with its effort
+ * never pushes the voice and send buttons onto a second row. The full text is in the tooltip and in the menu.
+ */
+button.route { flex: 1 1 12rem; justify-content: flex-start; min-width: 8rem; max-width: min(62%, 24rem); gap: 6px; }
+.route > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* The name gives way first: the model and its effort are what a person checks before sending. */
+.route .name { flex: 0 4 auto; max-width: 8rem; min-width: 3.5rem; text-align: left; color: var(--foreground); }
+.route .text { flex: 0 1 auto; }
+.route .face, .route .faceMissing { width: 20px; height: 20px; }
+.route .logo { width: 14px; height: 14px; }
+.separator { flex: none; width: 1px; height: 14px; background: var(--border); }
+
+/*
+ * The menu: a character section and a model section, each independently changeable. Every column is a caption
+ * row of one fixed height over a list of one fixed height, so the tops and bottoms of all columns line up
+ * whichever is a native select and whichever is an image list.
+ */
+.sections { --route-head: 36px; --route-list: 19rem; display: flex; gap: 12px; flex-wrap: wrap; align-items: flex-start; }
+.character { flex: 1 1 13rem; min-width: 0; display: grid; gap: 6px; grid-template-rows: var(--route-head) auto; }
+.models { flex: 4 1 30rem; min-width: 0; }
+/* The caption sits on the bottom of its row so a caption and a search field share one baseline. */
+.caption { align-self: end; font-size: var(--text-support); font-weight: 600; color: var(--muted-foreground); }
+.columns { display: flex; gap: 8px; flex-wrap: wrap; align-items: flex-start; min-height: 0; }
+.columns > label, .columns > .list { flex: 1 1 8rem; min-width: 0; }
+.sections .columns select { height: var(--route-list); }
+/*
+ * Provider names ("OpenRouter") need more room than the short effort names. The choice in a focused native list keeps
+ * the browser's own highlight: it forces the text colour there, so repainting only the background hid the text.
+ */
+.sections .models .columns > .list { flex: 1.4 1 10rem; }
+.sections .models .columns > label { flex: 0.8 1 6.5rem; }
+/* Set the two groups apart when they sit side by side. */
+@media (min-width: 40rem) {
+  .character + .models { border-left: 1px solid var(--border); padding-left: 12px; }
+}
+
+.list { display: grid; gap: 6px; grid-template-rows: var(--route-head) auto; font-size: var(--text-support); }
+.rows {
+  margin: 0; padding: 2px; height: var(--route-list); overflow-y: auto; overscroll-behavior: contain;
+  border: 1px solid var(--border); border-radius: var(--radius); background: var(--sidebar);
+  font-size: var(--text-body); color: var(--foreground);
+}
+.rows:focus-visible { outline: 2px solid var(--primary); outline-offset: -1px; }
+.rows[aria-disabled="true"] { opacity: 0.6; }
+.row {
+  display: flex; align-items: center; gap: 8px; min-height: 32px; padding: 3px 8px; border-radius: 6px; cursor: pointer;
+  list-style: none;
+}
+.label { min-width: 0; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.modelBadge {
+  flex: none;
+  padding: 0 4px;
+  border: 1px solid currentColor;
+  border-radius: 4px;
+  font-size: 0.6875rem;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+.row:hover { background: var(--muted); }
+.row[aria-selected="true"] { color: var(--accent-foreground); background: var(--accent); }
+.row[aria-disabled="true"] { cursor: default; color: var(--muted-foreground); }
+.row[aria-disabled="true"]:hover { background: transparent; }
+.rows:focus-visible .row[data-active="true"] { outline: 2px solid var(--primary); outline-offset: -2px; }
+.row .logo { width: 18px; height: 18px; }
+.spacer { width: 18px; height: 18px; flex: none; }
+/* A check mark in addition to the colour, so the choice is not carried by colour alone. */
+.mark { flex: none; width: 10px; height: 6px; border: solid currentColor; border-width: 0 0 2px 2px; transform: rotate(-45deg) translateY(-2px); opacity: 0; }
+.row[aria-selected="true"] .mark { opacity: 1; }
+
+/* (The narrow-chat rule for the button lives in chat.module.css, whose container this is.) */
+/* On a narrow screen the lists get shorter, so the stacked sections stay reachable. */
+@media (max-width: 40rem) {
+  .sections { --route-list: 6.25rem; }
+}

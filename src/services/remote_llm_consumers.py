@@ -94,6 +94,7 @@ class RemoteLLMConsumers:
         value = self.get_config() if self.get_config is not None else self.config
         return await value if inspect.isawaitable(value) else value
 
+    # edition:personal begin personal-ai
     async def _resolve_muse_binding(self, snapshot: Any) -> CanonicalMuseBinding | None:
         if self.muse_binding_resolver is not None:
             value = self.muse_binding_resolver(snapshot)
@@ -102,12 +103,14 @@ class RemoteLLMConsumers:
             value = self.muse_binding()
             return await value if inspect.isawaitable(value) else value
         return self.muse_binding
+    # edition:personal end personal-ai
 
     async def turn(self, *, owner_id: str, role: str, consumer_app: str,
                    provider: str, operation_id: str, system: str, user: str) -> dict[str, Any]:
         key = _key(owner_id, consumer_app, operation_id)
         content = _content(system, user)
         config = await self._current_config()
+        # edition:personal begin personal-ai
         if provider == 'muse':
             binding = await self._resolve_muse_binding(config)
             if binding is None or not binding.agent_id:
@@ -135,8 +138,11 @@ class RemoteLLMConsumers:
             state, text = await CLISideSessionPort(config, service=service).run_state(
                 side_sid=sid, owner_id=owner_id, run_id=run_id)
             return {'state': state, 'text': text if state == 'replied' else None}
+        # edition:personal end personal-ai
+        # edition:personal begin personal-ai
         if provider == 'grok_bot':
-            service = self.bot_service_factory(config)
+            # Building the Grok service opens its SQLite journal: off the loop.
+            service = await asyncio.to_thread(self.bot_service_factory, config)
             if service is None:
                 raise ConsumerUnavailable('grok_bot_service_unavailable')
             # A separate durable chat per operation prevents unrelated workflows
@@ -150,6 +156,7 @@ class RemoteLLMConsumers:
                     if callable(close):
                         close()
             return await asyncio.to_thread(send)
+        # edition:personal end personal-ai
         raise ConsumerUnavailable('provider_unavailable')
 
     async def get_turn(self, *, owner_id: str, role: str, consumer_app: str,
@@ -157,6 +164,7 @@ class RemoteLLMConsumers:
                        after: str | None = None) -> dict[str, Any]:
         key = _key(owner_id, consumer_app, operation_id)
         config = await self._current_config()
+        # edition:personal begin personal-ai
         if provider == 'muse':
             binding = await self._resolve_muse_binding(config)
             if binding is None or not binding.agent_id:
@@ -188,8 +196,11 @@ class RemoteLLMConsumers:
             state, text = await CLISideSessionPort(config, service=service).run_state(
                 side_sid=sid, owner_id=owner_id, run_id=run_id)
             return {'state': state, 'text': text if state == 'replied' else None}
+        # edition:personal end personal-ai
+        # edition:personal begin personal-ai
         if provider == 'grok_bot':
-            service = self.bot_service_factory(config)
+            # Building the Grok service opens its SQLite journal: off the loop.
+            service = await asyncio.to_thread(self.bot_service_factory, config)
             if service is None:
                 raise ConsumerUnavailable('grok_bot_service_unavailable')
             def poll() -> dict[str, Any]:
@@ -220,9 +231,11 @@ class RemoteLLMConsumers:
                     if callable(close):
                         close()
             return await asyncio.to_thread(poll)
+        # edition:personal end personal-ai
         raise ConsumerUnavailable('provider_unavailable')
 
 
+# edition:personal begin personal-ai
 def resolve_canonical_muse_binding(config: Any) -> CanonicalMuseBinding | None:
     """Resolve only an explicitly pinned agent and revision from the snapshot."""
     from .muse_chat_service import _config_value
@@ -246,13 +259,20 @@ def resolve_canonical_muse_binding(config: Any) -> CanonicalMuseBinding | None:
     if not agent_id or not revisions or None in revisions or len(set(revisions)) != 1:
         return None
     return CanonicalMuseBinding(agent_id, revisions[0])
+# edition:personal end personal-ai
 
 
+# edition:personal begin personal-ai
 def normal_muse_service_factory(config: Any) -> Any:
     from .cli_development_sessions import CLIDevelopmentSessionService
     return CLIDevelopmentSessionService(config=config)
+# edition:personal end personal-ai
 
 
 def normal_bot_service_factory(config: Any) -> Any:
+    # edition:personal begin personal-ai
     from .grok_bot_chat_service import GrokBotChatService, require_grok_bot_chat_settings
+
     return GrokBotChatService(require_grok_bot_chat_settings(config))
+    # edition:personal end personal-ai
+    raise RuntimeError("no remote chat bot is available in this edition")

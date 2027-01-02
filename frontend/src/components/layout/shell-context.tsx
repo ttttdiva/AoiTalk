@@ -16,7 +16,6 @@ import {
 } from "react";
 import { usePathname } from "next/navigation";
 import { DOUBLE_ESCAPE_RESET_EVENT } from "@/lib/double-escape";
-import { safeSessionStorage } from "@/lib/safe-storage";
 
 export type WorkspaceShellRegistrationOptions = {
   /** Optional stable key when a page owns more than one registration. */
@@ -166,10 +165,6 @@ function areRegistrationsEquivalent(
 }
 
 export type ShellChromeContextValue = {
-  /** AoiDots is an always-mounted owner-scoped consultation surface. */
-  aoiDotsOpen: boolean;
-  setAoiDotsOpen: (open: boolean) => void;
-  toggleAoiDots: () => void;
   runtimePanelOpen: boolean;
   setRuntimePanelOpen: (open: boolean) => void;
   toggleRuntimePanel: () => void;
@@ -193,11 +188,8 @@ export type ShellChromeContextValue = {
 };
 
 const ShellChromeContext = createContext<ShellChromeContextValue | null>(null);
-export const AOI_DOTS_OPEN_SESSION_STORAGE_KEY = "aoitalk:ui:aoi-dots-open:v1";
 
 export function ShellChromeProvider({ children }: { children: ReactNode }) {
-  const [aoiDotsOpen, setAoiDotsOpen] = useState(false);
-  const [aoiDotsOpenStorageReady, setAoiDotsOpenStorageReady] = useState(false);
   const [runtimePanelOpen, setRuntimePanelOpen] = useState(false);
   const [notificationPanelOpen, setNotificationPanelOpenState] =
     useState(false);
@@ -207,25 +199,6 @@ export function ShellChromeProvider({ children }: { children: ReactNode }) {
     Record<string, WorkspaceShellRegistrationEntry>
   >({});
 
-  useEffect(() => {
-    const savedOpen = safeSessionStorage.getItem(
-      AOI_DOTS_OPEN_SESSION_STORAGE_KEY,
-    );
-    // Start closed for SSR, then hydrate the tab-local preference without
-    // reading browser storage during render. Storage failures leave the panel
-    // closed and do not affect later in-memory toggles.
-    // eslint-disable-next-line react-hooks/set-state-in-effect
-    setAoiDotsOpen(savedOpen === "true");
-    setAoiDotsOpenStorageReady(true);
-  }, []);
-
-  useEffect(() => {
-    if (!aoiDotsOpenStorageReady) return;
-    safeSessionStorage.setItem(
-      AOI_DOTS_OPEN_SESSION_STORAGE_KEY,
-      String(aoiDotsOpen),
-    );
-  }, [aoiDotsOpen, aoiDotsOpenStorageReady]);
 
   const pathname = useOptionalPathname();
   const contextRailPresentation = Object.values(workspaceShellRegistrations)
@@ -242,7 +215,6 @@ export function ShellChromeProvider({ children }: { children: ReactNode }) {
     else setContextRailOpenState(open);
   }, []);
   const closeShellTransients = useCallback(() => {
-    setAoiDotsOpen(false);
     setRuntimePanelOpen(false);
     setNotificationPanelOpenState(false);
     setDisplayedContextRailOpen(false);
@@ -252,7 +224,6 @@ export function ShellChromeProvider({ children }: { children: ReactNode }) {
     setRuntimePanelOpen((open) => {
       const next = !open;
       if (next) {
-        setAoiDotsOpen(false);
         setNotificationPanelOpenState(false);
         setDisplayedContextRailOpen(false);
       }
@@ -260,14 +231,10 @@ export function ShellChromeProvider({ children }: { children: ReactNode }) {
     });
   }, [setDisplayedContextRailOpen]);
 
-  const toggleAoiDots = useCallback(() => {
-    setAoiDotsOpen((open) => !open);
-  }, []);
 
   const setNotificationPanelOpen = useCallback((open: boolean) => {
     setNotificationPanelOpenState(open);
     if (open) {
-      setAoiDotsOpen(false);
       setRuntimePanelOpen(false);
       setDisplayedContextRailOpen(false);
     }
@@ -277,7 +244,6 @@ export function ShellChromeProvider({ children }: { children: ReactNode }) {
     setNotificationPanelOpenState((open) => {
       const next = !open;
       if (next) {
-        setAoiDotsOpen(false);
         setRuntimePanelOpen(false);
         setDisplayedContextRailOpen(false);
       }
@@ -288,7 +254,6 @@ export function ShellChromeProvider({ children }: { children: ReactNode }) {
   const setContextRailOpen = useCallback((open: boolean) => {
     setDisplayedContextRailOpen(open);
     if (open) {
-      setAoiDotsOpen(false);
       setRuntimePanelOpen(false);
       setNotificationPanelOpenState(false);
     }
@@ -300,7 +265,6 @@ export function ShellChromeProvider({ children }: { children: ReactNode }) {
       const next = !presentation.open;
       presentation.onOpenChange(next);
        if (next) {
-         setAoiDotsOpen(false);
          setRuntimePanelOpen(false);
          setNotificationPanelOpenState(false);
        }
@@ -309,7 +273,6 @@ export function ShellChromeProvider({ children }: { children: ReactNode }) {
     setContextRailOpenState((open) => {
       const next = !open;
       if (next) {
-        setAoiDotsOpen(false);
         setRuntimePanelOpen(false);
         setNotificationPanelOpenState(false);
       }
@@ -413,13 +376,6 @@ export function ShellChromeProvider({ children }: { children: ReactNode }) {
         window.dispatchEvent(new Event(DOUBLE_ESCAPE_RESET_EVENT));
         return;
       }
-      if (aoiDotsOpen) {
-        event.preventDefault();
-        event.stopPropagation();
-        event.stopImmediatePropagation();
-        setAoiDotsOpen(false);
-        window.dispatchEvent(new Event(DOUBLE_ESCAPE_RESET_EVENT));
-      }
     };
     // Capture before workspace/document handlers so a transient shell panel
     // always receives Escape even when the focused workspace control consumes
@@ -428,7 +384,6 @@ export function ShellChromeProvider({ children }: { children: ReactNode }) {
     return () => window.removeEventListener("keydown", handleKeyDown, true);
   }, [
     contextRailOpen,
-    aoiDotsOpen,
     notificationPanelOpen,
     runtimePanelOpen,
     setContextRailOpen,
@@ -437,9 +392,6 @@ export function ShellChromeProvider({ children }: { children: ReactNode }) {
 
   const value = useMemo<ShellChromeContextValue>(
     () => ({
-      aoiDotsOpen,
-      setAoiDotsOpen,
-      toggleAoiDots,
       runtimePanelOpen,
       setRuntimePanelOpen,
       toggleRuntimePanel,
@@ -456,9 +408,6 @@ export function ShellChromeProvider({ children }: { children: ReactNode }) {
       workspaceShellRegistrations: Object.values(workspaceShellRegistrations),
     }),
     [
-      aoiDotsOpen,
-      setAoiDotsOpen,
-      toggleAoiDots,
       contextRailOpen,
       runtimePanelOpen,
       notificationPanelOpen,

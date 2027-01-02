@@ -10,6 +10,7 @@ import sys
 import time
 from urllib.parse import urlsplit
 
+from .sites import AUTO_OPEN_ORIGINS
 from . import VERSION
 from .client import BridgeClient
 from .action_identity import stable_machine_id
@@ -68,7 +69,7 @@ class ConnectionController:
         origin = _target_origin_prefix(url)
         if (scope is None or scope != self._view_scope or self.browser_purpose != 'general'
                 or url != origin + '/'
-                or origin not in {'https://crowdworks.jp', 'https://www.crowdworks.jp'}
+                or origin not in AUTO_OPEN_ORIGINS
                 or any(row.get('origin') == origin for row in self._view_targets)):
             return False
         return self.current_browser_setup().open_target(url)
@@ -505,7 +506,7 @@ def select_discovered_target(controller, scope, targets, *, target_id=None, url_
 
 def _open_target_url(url_prefix):
     origin = _target_origin_prefix(url_prefix)
-    if origin not in {'https://crowdworks.jp', 'https://www.crowdworks.jp'}:
+    if origin not in AUTO_OPEN_ORIGINS:
         raise ValueError('browser_setup_target_open_scope_invalid')
     return origin + '/'
 
@@ -576,7 +577,7 @@ class HeadlessBrowserSetupError(RuntimeError):
             'STRICT_REF_REQUIRED', 'DIALOG_BLOCKED', 'FOCUS_CHANGED', 'tab_gone', 'rebind_pending',
             'edge_broker_endpoint_required', 'edge_broker_endpoint_invalid',
             'edge_broker_client_connect_failed', 'edge_broker_default_context_unavailable',
-            'edge_broker_client_command_failed', 'edge_broker_event_monitor_unavailable',
+            'edge_broker_client_command_failed', 'edge_broker_disconnect_listener_unavailable',
             'edge_broker_browser_disconnected', 'edge_broker_browser_context_closed',
             'agent_browser_session_faulted', 'agent_browser_target_unavailable',
             'agent_browser_target_gone', 'agent_browser_rebind_pending',
@@ -879,7 +880,13 @@ def main():
             encrypted = win32crypt.CryptProtectData(b'profile-driver-probe', None, b'offline-probe', None, None, 1)
             if win32crypt.CryptUnprotectData(encrypted, b'offline-probe', None, None, 1)[1] != b'profile-driver-probe':
                 raise ValueError('profile_driver_checkpoint_runtime_unavailable')
-            files = [script, *(extension_source() / name for name in ('background.js', 'content.js', 'media-prepare-youtube.js'))]
+            names = [
+                'background.js', 'content.js',
+                # edition:personal begin sns
+                'media-prepare-youtube.js',
+                # edition:personal end sns
+            ]
+            files = [script, *(extension_source() / name for name in names)]
             print(json.dumps({'verified': True, 'driver_version': 1, 'dedicated_protocol': 1, 'checkpoint_runtime_verified': True, 'playwright_version': PLAYWRIGHT_VERSION,
                 'sources': [{'file': path.name, 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()} for path in files]}), flush=True)
         except Exception:

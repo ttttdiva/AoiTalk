@@ -6,12 +6,12 @@ LLMを使って適切な話速調整係数を決定する。
 
 from typing import Optional, Dict, Any
 import re
-import json
 import logging
 import time
 import inspect
 from collections.abc import Mapping
 from types import SimpleNamespace
+from ....llm.text_records import bounded_lines, log_dropped, read_records, split_columns
 from ..base import LLMKeywordDetector, KeywordDetectionResult, KeywordAction
 from ....services.outbound_privacy_service import EgressDescriptor, OutboundPrivacyGateway
 
@@ -137,7 +137,7 @@ class SpeechRateDetector(LLMKeywordDetector):
         config: Dict[str, Any] = None,
         usage_context: Any = None,
     ):
-        super().__init__("speech_rate", llm_client, enabled)
+        super().__init__("speech_rate", enabled=enabled, llm_client=llm_client)
         self.use_llm_extraction = use_llm_extraction
         self.confidence_threshold = confidence_threshold
         self.fallback_to_regex = fallback_to_regex
@@ -190,7 +190,7 @@ class SpeechRateDetector(LLMKeywordDetector):
             return KeywordDetectionResult(
                 detected=True,
                 action=KeywordAction.PROCESS,
-                data=extraction_result,
+                parameters=extraction_result,
                 bypass_llm=True  # LLM処理をバイパス（キーワード処理で完結）
             )
         
@@ -198,28 +198,13 @@ class SpeechRateDetector(LLMKeywordDetector):
     
     def _extract_with_llm(self, text: str) -> Optional[Dict[str, Any]]:
         """LLMを使って話速調整の意図を抽出"""
-        prompt = f"""ユーザーのテキストから話速調整の意図を抽出してください。
-
-入力テキスト: "{text}"
-
-現在の話速調整係数: {self._current_speed_adjustment}
-
-以下のJSON形式で回答してください：
-{{
-    "confidence": 0.0-1.0の数値（話速調整の意図の確信度）,
-    "action": "increase" | "decrease" | "reset" | "set",
-    "target_speed": 推奨される話速調整係数（0.5-2.0の範囲）,
-    "description": "どのような調整か（例：「もっと速く」「ゆっくり」「普通に戻す」）"
-}}
-
-話速調整の目安：
-- 「もっと速く」「早く」→ 現在の1.2-1.5倍
-- 「速め」→ 現在の1.1-1.2倍
-- 「ゆっくり」「遅く」→ 現在の0.7-0.8倍
-- 「もっとゆっくり」→ 現在の0.5-0.7倍
-- 「普通に」「標準に」→ 1.0にリセット
-
-        JSON以外の説明は不要です。"""
+        source = bounded_lines(text.splitlines(), 4_000)
+        if not source:
+            return None
+        prompt = f"""現在の話速は{self._current_speed_adjustment}倍です。依頼から次の形で答えてください。
+話速: 調整後の倍率(0.5〜2.0) | 話速変更の確信度(0〜1) | 短い説明
+普通は1.0倍、速めは現在の1.1〜1.2倍、ゆっくりは現在の0.7〜0.8倍です。
+依頼: {source}"""
 
         try:
             # Resolve the deployment before touching an injected client.  An
@@ -402,14 +387,20 @@ class SpeechRateDetector(LLMKeywordDetector):
             if not response:
                 return None
                 
-            # JSON部分を抽出
-            json_match = re.search(r'\{[\s\S]*\}', response)
-            if json_match:
-                result = json.loads(json_match.group())
-                
-                # 確信度チェック
-                if result.get('confidence', 0) >= self.confidence_threshold:
-                    return result
+            for _, value in read_records(response, ("話速",), job="speech_rate"):
+                target, score, description = split_columns(value, 3)
+                try:
+                    speed = float(target.removesuffix("倍"))
+                    confidence = float(score)
+                except ValueError:
+                    log_dropped("speech_rate", 1)
+                    continue
+                if not 0.5 <= speed <= 2 or not 0 <= confidence <= 1:
+                    log_dropped("speech_rate", 1)
+                    continue
+                if confidence >= self.confidence_threshold:
+                    return {"action": "set", "target_speed": speed, "confidence": confidence,
+                            "description": description or "話速調整"}
         except Exception as e:
             logger.error(f"LLM話速抽出エラー: {e}")
         
@@ -459,10 +450,10 @@ class SpeechRateDetector(LLMKeywordDetector):
     
     def process(self, result: KeywordDetectionResult) -> Optional[str]:
         """話速調整を実行"""
-        if not result.data:
+        if not result.parameters:
             return None
         
-        data = result.data
+        data = result.parameters
         new_speed = data.get('target_speed', 1.0)
         description = data.get('description', '話速調整')
         

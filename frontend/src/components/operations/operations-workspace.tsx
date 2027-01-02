@@ -39,7 +39,6 @@ import { useOptionalRuntimeContext } from "@/contexts/runtime-context";
 import {
   OPERATIONS_ALL_SECTIONS,
   operationsSectionFromQuery,
-  usesOperationsMap,
   OperationsWorkspaceNavigation,
   type OperationsSection,
 } from "@/components/operations/operations-workspace-navigation";
@@ -48,13 +47,16 @@ import { MediaPersonaPanel } from "@/components/operations/media/persona-panel";
 import { MediaResearchPanel } from "@/components/operations/media/research-panel";
 import { MediaBootstrapImportPanel } from "@/components/operations/media/media-bootstrap-import";
 import { MediaCalendarPanel } from "@/components/operations/media/calendar-panel";
+import { ApplicantProfileEditor } from "@/components/operations/applicant-profile-editor";
 import { ActionPackagePanel } from "@/components/operations/action-package-panel";
 import { ActionReceiptPanel } from "@/components/operations/action-receipt-panel";
-import { OperationsOverview } from "@/components/operations/operations-overview";
+import { CrowdWorksFulfillmentPanel, isCrowdWorksFulfillmentOpportunity } from "@/components/operations/crowdworks-fulfillment-panel";
 import { OperationsCommandCenter } from "@/components/operations/operations-command-center";
-import { OperationsMapAuthoring } from "@/components/operations/operations-map-authoring";
-import { EmployeeWorkspace } from "@/components/operations/agents/employee-workspace";
-import { OperationsLocalTaskPanel } from "@/components/operations/local-task-panel";
+import { AgentWorkspace } from "@/components/operations/agents/agent-workspace";
+import { ResourcesWorkspace } from "@/components/operations/resources/resources-workspace";
+import { AutomationsWorkspace } from "@/components/operations/automations-workspace";
+import { JobList } from "@/components/jobs/job-views";
+import { useOptionalProject } from "@/contexts/project-context";
 import {
   DevelopmentReviewPanel,
   SpecialistAssessmentPanel,
@@ -73,6 +75,7 @@ import { HelpPopover } from "@/components/ui/help-popover";
 import { cn } from "@/lib/utils";
 import { withoutTestFixtures } from "@/lib/operations-test-data";
 import { TestDataToggle } from "@/components/operations/test-data-toggle";
+import { useIsAdmin } from "@/hooks/use-is-admin";
 
 type ConnectionForm = {
   provider_key: string;
@@ -322,6 +325,32 @@ function crowdWorksReasonHref(reason: string): string {
   return reason === "crowdworks_browser_session_unavailable" ? "/operations?tab=connections" : "/operations?tab=agents";
 }
 
+async function openCrowdWorksLoginBrowserRequest(): Promise<void> {
+  const response = await fetch("/api/python-proxy/marketplace/crowdworks/open-login-browser", {
+    method: "POST",
+    credentials: "include",
+    headers: { "Content-Type": "application/json" },
+  });
+  if (!response.ok) {
+    // Surface the server's reason (e.g. edge_broker_profile_in_use or
+    // browser_search_in_progress) instead of only the HTTP status, so the
+    // owner can tell a busy search from a broken broker.
+    let detail = "";
+    try {
+      const payload = (await response.json()) as { detail?: unknown; error?: unknown } | null;
+      const raw = payload?.detail ?? payload?.error;
+      if (typeof raw === "string" && raw.trim()) detail = raw.trim();
+    } catch {
+      // A non-JSON error body leaves the status-only message.
+    }
+    throw new Error(
+      detail
+        ? `専用ブラウザを開けませんでした (${response.status}): ${detail}`
+        : `専用ブラウザを開けませんでした (${response.status})`,
+    );
+  }
+}
+
 type CrowdWorksLaneView = { key: string; label: string; state: "ready" | "blocked" | "unknown"; reason: string | null };
 
 function crowdWorksLaneViews(status: CrowdWorksBootstrapStatus | null): CrowdWorksLaneView[] {
@@ -369,6 +398,7 @@ function CrowdWorksQuickStart({ onReady }: { onReady: () => void }) {
   const [status, setStatus] = useState<CrowdWorksBootstrapStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [starting, setStarting] = useState(false);
+  const [openingLoginBrowser, setOpeningLoginBrowser] = useState(false);
   const [error, setError] = useState<unknown>(null);
   const leadOnly = status?.started === true
     && crowdWorksLaneViews(status).some((lane) => lane.key !== "lead" && lane.state !== "ready");
@@ -429,6 +459,19 @@ function CrowdWorksQuickStart({ onReady }: { onReady: () => void }) {
     }
   };
 
+  const openLoginBrowser = async () => {
+    setOpeningLoginBrowser(true);
+    setError(null);
+    try {
+      await openCrowdWorksLoginBrowserRequest();
+      toast.success("専用ブラウザ（Edge）を表示しました。CrowdWorks にログインしてください。");
+    } catch (openError) {
+      setError(openError);
+    } finally {
+      setOpeningLoginBrowser(false);
+    }
+  };
+
   return (
     <Card size="sm" data-testid="crowdworks-quick-start">
       <CardHeader className="border-b border-border/70">
@@ -485,6 +528,10 @@ function CrowdWorksQuickStart({ onReady }: { onReady: () => void }) {
             {starting ? <Loader2 className="size-3.5 animate-spin" /> : <Bot className="size-3.5" />}
             {status?.started ? (leadOnly ? "探索・応募のみ稼働中" : "自動稼働中") : status?.configured ? "接続確認して開始" : "自動セットアップして開始"}
           </Button>
+          <Button type="button" size="sm" variant="outline" onClick={() => void openLoginBrowser()} disabled={openingLoginBrowser}>
+            {openingLoginBrowser ? <Loader2 className="size-3.5 animate-spin" /> : null}
+            専用ブラウザを開く（ログイン）
+          </Button>
           <Button type="button" size="sm" variant="outline" onClick={() => void load()} disabled={starting || loading}>
             <RefreshCw className={cn("size-3.5", loading && "animate-spin")} /> 状態を更新
           </Button>
@@ -501,6 +548,8 @@ function ConnectionPanel({
   idempotent,
   onReload,
   onSaved,
+  openLoginBrowser = false,
+  onOpenLoginBrowserConsumed,
 }: {
   connections: OperationsConnection[];
   loading: boolean;
@@ -508,7 +557,43 @@ function ConnectionPanel({
   idempotent: IdempotentRun;
   onReload: () => void;
   onSaved: (connection: OperationsConnection) => void;
+  openLoginBrowser?: boolean;
+  onOpenLoginBrowserConsumed?: () => void;
 }) {
+  const isAdmin = useIsAdmin();
+  const openLoginHandledRef = useRef(false);
+  const openLoginInFlightRef = useRef(false);
+  useEffect(() => {
+    if (!openLoginBrowser) {
+      openLoginHandledRef.current = false;
+      return;
+    }
+    if (openLoginHandledRef.current) return;
+    // Wait until the admin check resolves: a notification link must not fire
+    // the owner-only login open for a signed-in non-admin, and firing before
+    // the role is known would race the server-side owner check.
+    if (isAdmin === null) return;
+    openLoginHandledRef.current = true;
+    onOpenLoginBrowserConsumed?.();
+    if (isAdmin !== true) {
+      toast.error("専用ブラウザを開くには管理者としてログインしてください");
+      return;
+    }
+    // A remount or a second navigation while the first open is still running
+    // must not POST twice: the switch restarts the dedicated Edge.
+    if (openLoginInFlightRef.current) return;
+    openLoginInFlightRef.current = true;
+    void (async () => {
+      try {
+        await openCrowdWorksLoginBrowserRequest();
+        toast.success("専用ブラウザ（Edge）を表示しました。CrowdWorks にログインしてください。");
+      } catch (openError) {
+        toast.error(openError instanceof Error ? openError.message : "専用ブラウザを開けませんでした");
+      } finally {
+        openLoginInFlightRef.current = false;
+      }
+    })();
+  }, [openLoginBrowser, onOpenLoginBrowserConsumed, isAdmin]);
   const [includeTest, setIncludeTest] = useState(false);
   const listedConnections = withoutTestFixtures(connections, (connection) => [connection.display_name], includeTest);
   const hiddenTestCount = includeTest ? 0 : connections.length - listedConnections.length;
@@ -602,7 +687,7 @@ function ConnectionPanel({
       onSaved(result);
       setEditingId(null);
       beginEdit();
-      toast.success(editingId ? "Connectionを更新しました" : "Connectionを作成しました");
+      toast.success(editingId ? "連携先を更新しました" : "連携先を作成しました");
     } catch (saveError) {
       setFormError(saveError);
     } finally {
@@ -615,8 +700,8 @@ function ConnectionPanel({
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h2 className="inline-flex items-center gap-1 text-lg font-semibold tracking-tight">
-            Connections
-            <HelpPopover label="Connections">
+            外部連携
+            <HelpPopover label="外部連携">
               CrowdWorksなど、外部サービスの接続先を登録します。認証情報はこの画面に入力・保存しません。
             </HelpPopover>
           </h2>
@@ -626,12 +711,15 @@ function ConnectionPanel({
         </Button>
       </div>
 
-      <CrowdWorksQuickStart onReady={onReload} />
+      {/* The CrowdWorks automation status/bootstrap are administrator-only on the server. */}
+      {isAdmin === true ? <CrowdWorksQuickStart onReady={onReload} /> : null}
+
+      <ApplicantProfileEditor />
 
       <div className="grid gap-4 xl:grid-cols-[minmax(0,1fr)_minmax(19rem,24rem)]">
         <Card size="sm">
           <CardHeader className="border-b border-border/70">
-            <CardTitle className="inline-flex items-center gap-1 text-sm">登録済みのConnections<HelpPopover label="登録済みのConnections">接続先は案件の作成時に選択できます。</HelpPopover></CardTitle>
+            <CardTitle className="inline-flex items-center gap-1 text-sm">登録済みの外部連携<HelpPopover label="登録済みの外部連携">接続先は案件の作成時に選択できます。</HelpPopover></CardTitle>
           </CardHeader>
           <CardContent className="space-y-2 pt-1">
             <ErrorNotice error={error} />
@@ -668,8 +756,8 @@ function ConnectionPanel({
         <Card size="sm">
           <CardHeader className="border-b border-border/70">
             <CardTitle className="inline-flex items-center gap-1 text-sm">
-              {editingId ? "Connectionを編集" : "Manual Connectionを追加"}
-              <HelpPopover label={editingId ? "Connectionを編集" : "Manual Connectionを追加"}>
+              {editingId ? "連携先を編集" : "連携先を手動で追加"}
+              <HelpPopover label={editingId ? "連携先を編集" : "連携先を手動で追加"}>
                 資格情報を扱わず、接続先の識別情報だけを登録します。
               </HelpPopover>
             </CardTitle>
@@ -749,6 +837,23 @@ function OpportunityDetailPanel({
   const [uploadedArtifacts, setUploadedArtifacts] = useState<OperationsArtifact[]>([]);
   const [decisionSaving, setDecisionSaving] = useState(false);
   const [requirementsSaving, setRequirementsSaving] = useState(false);
+  const [archiveSaving, setArchiveSaving] = useState(false);
+
+  const toggleArchive = async () => {
+    const archived = detail.status !== "archived";
+    if (!window.confirm(archived ? "案件をアーカイブしますか？外部への送信は行いません。" : "案件を復元しますか？")) return;
+    setArchiveSaving(true);
+    setError(null);
+    try {
+      const updated = await operationsApi.setOpportunityArchived(detail.id, archived);
+      onDetailChanged({ ...detail, ...updated });
+      toast.success(archived ? "案件をアーカイブしました" : "案件を復元しました");
+    } catch (failure) {
+      setError(failure);
+    } finally {
+      setArchiveSaving(false);
+    }
+  };
 
   const latestEvaluation = useMemo(() => detail.evaluations.reduce<OpportunityEvaluation | null>((latest, item) => {
     if (!latest) return item;
@@ -852,7 +957,7 @@ function OpportunityDetailPanel({
       }, key));
       onDetailChanged({ ...detail, evaluations: [...detail.evaluations, evaluation] });
       setEvaluationForm((current) => ({ ...current, summary: "", risks: "", missing_requirements: "", evidence_refs: "" }));
-      toast.success("Evaluation versionを作成しました");
+      toast.success("評価の版を作成しました");
     } catch (createError) {
       setError(createError);
     } finally {
@@ -888,7 +993,7 @@ function OpportunityDetailPanel({
 
   const createAction = async (draft: ApplicationDraft) => {
     if (!actionConnectionId) {
-      setError(new Error("Actionに使うConnectionを選択してください"));
+      setError(new Error("Actionに使う連携先を選択してください"));
       return;
     }
     setSaving("action");
@@ -935,13 +1040,16 @@ function OpportunityDetailPanel({
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2">
-            <h3 className="truncate text-base font-semibold">{detail.title || "Untitled opportunity"}</h3>
+            <h3 className="truncate text-base font-semibold">{detail.title || "無題の案件"}</h3>
             <StatusPill status={detail.status} />
           </div>
-          <p className="mt-1 text-xs text-muted-foreground">Opportunity ID: <code>{detail.id}</code></p>
+          <p className="mt-1 text-xs text-muted-foreground">案件ID: <code>{detail.id}</code></p>
         </div>
         <Button type="button" size="sm" variant="outline" onClick={onRefresh}>
-          <RefreshCw className="size-3.5" /> Timeline / detailを再読込
+          <RefreshCw className="size-3.5" /> 経過・詳細を再読込
+        </Button>
+        <Button type="button" size="sm" variant="outline" disabled={archiveSaving} onClick={() => void toggleArchive()}>
+          {detail.status === "archived" ? "復元" : "アーカイブ"}
         </Button>
       </div>
 
@@ -1044,6 +1152,14 @@ function OpportunityDetailPanel({
         </Card>
       ) : null}
 
+      {isCrowdWorksFulfillmentOpportunity(detail) ? (
+        <CrowdWorksFulfillmentPanel
+          key={detail.id}
+          opportunityId={detail.id}
+          reloadKey={`${detail.status ?? ""}|${detail.workflow_stage ?? ""}|${detail.updated_at ?? ""}`}
+        />
+      ) : null}
+
       {!isDevelopmentKind(detail.worker_kind) && (detail.review_artifact_version_ids?.length ?? 0) > 0 ? (
         <Card size="sm" className="border-primary/30 bg-primary/[0.03]" data-testid="opportunity-artifact-review">
           <CardHeader className="border-b border-border/70">
@@ -1105,7 +1221,7 @@ function OpportunityDetailPanel({
       <div className="grid gap-4 xl:grid-cols-2">
         <Card size="sm">
           <CardHeader className="border-b border-border/70">
-            <CardTitle className="inline-flex items-center gap-1 text-sm">Evaluation versions<HelpPopover label="Evaluation versions">適合度・見積り・リスクを版管理します。</HelpPopover></CardTitle>
+            <CardTitle className="inline-flex items-center gap-1 text-sm">評価の版<HelpPopover label="評価の版">適合度・見積り・リスクを版管理します。</HelpPopover></CardTitle>
           </CardHeader>
           <CardContent className="space-y-3 pt-1">
             {detail.evaluations.length ? detail.evaluations.map((evaluation: OpportunityEvaluation, index) => (
@@ -1115,7 +1231,7 @@ function OpportunityDetailPanel({
                 <div className="mt-2 grid gap-1 text-muted-foreground sm:grid-cols-3"><span>工数: {evaluation.estimated_effort_hours ?? "—"}h</span><span>費用: {evaluation.estimated_cost ?? "—"}</span><span>売上: {evaluation.estimated_revenue ?? "—"}</span></div>
                 {(evaluation.risks?.length || evaluation.missing_requirements?.length) ? <div className="mt-2 space-y-1 text-muted-foreground"><p>Risks: {evaluation.risks?.join("、") || "—"}</p><p>Missing: {evaluation.missing_requirements?.join("、") || "—"}</p></div> : null}
               </div>
-            )) : <EmptyState>Evaluation versionはまだありません。</EmptyState>}
+            )) : <EmptyState>評価の版はまだありません。</EmptyState>}
             <form className="space-y-2 rounded-md border border-border/60 bg-muted/20 p-3" onSubmit={createEvaluation} aria-label="Create evaluation form">
               <div className="grid gap-2 sm:grid-cols-2">
                 <Input aria-label="Fit" value={evaluationForm.fit} onChange={(event) => setEvaluationForm((current) => ({ ...current, fit: event.target.value }))} placeholder="fit（high / medium / low）" />
@@ -1132,7 +1248,7 @@ function OpportunityDetailPanel({
 
         <Card size="sm">
           <CardHeader className="border-b border-border/70">
-            <CardTitle className="inline-flex items-center gap-1 text-sm">Application Draft versions<HelpPopover label="Application Draft versions">承認前に内容を編集・比較し、Actionへ昇格します。</HelpPopover></CardTitle>
+            <CardTitle className="inline-flex items-center gap-1 text-sm">応募文の版<HelpPopover label="応募文の版">承認前に内容を編集・比較し、Actionへ昇格します。</HelpPopover></CardTitle>
           </CardHeader>
           <CardContent className="space-y-3 pt-1">
             {detail.drafts.length ? detail.drafts.map((draft: ApplicationDraft, index) => (
@@ -1167,7 +1283,7 @@ function OpportunityDetailPanel({
             <Button type="submit" size="sm" variant="outline" disabled={saving !== null || !artifactFile}><Upload className="size-3.5" /> Upload</Button>
           </form>
           {uploadedArtifacts.length ? <div className="mt-3 space-y-2" aria-label="Uploaded artifact versions">{uploadedArtifacts.map((artifact) => <div key={artifact.id} className="rounded-md border border-border/60 bg-muted/20 p-2 text-xs"><div className="flex flex-wrap items-center justify-between gap-2"><span className="font-medium">{artifact.filename || "Artifact"}</span><span>{artifact.size_bytes ?? "—"} bytes</span></div><code className="mt-1 block break-all text-[10px] text-muted-foreground">ID {artifact.id} · SHA-256 {artifact.sha256 || "—"}</code></div>)}</div> : null}
-          <div className="mt-3 flex flex-wrap items-center gap-2"><label htmlFor="operations-action-connection" className="text-xs text-muted-foreground">Action用Connection</label><AppSelect id="operations-action-connection" className="h-8 min-w-48 rounded-md border border-input bg-card px-2 text-xs" value={actionConnectionId} onChange={(event) => setActionConnectionId(event.target.value)}><option value="">Connectionを選択</option>{connections.map((connection) => <option key={connection.id} value={connection.id}>{connection.display_name}</option>)}</AppSelect></div>
+          <div className="mt-3 flex flex-wrap items-center gap-2"><label htmlFor="operations-action-connection" className="text-xs text-muted-foreground">Action用の連携先</label><AppSelect id="operations-action-connection" className="h-8 min-w-48 rounded-md border border-input bg-card px-2 text-xs" value={actionConnectionId} onChange={(event) => setActionConnectionId(event.target.value)}><option value="">Connectionを選択</option>{connections.map((connection) => <option key={connection.id} value={connection.id}>{connection.display_name}</option>)}</AppSelect></div>
           <ErrorNotice error={error} />
         </CardContent>
       </Card>
@@ -1188,6 +1304,7 @@ function OpportunitiesPanel({
 }) {
   const requestedOpportunityId = initialOpportunityId?.trim() || null;
   const [opportunities, setOpportunities] = useState<EngagementOpportunity[]>([]);
+  const [showArchived, setShowArchived] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(requestedOpportunityId);
   const [detail, setDetail] = useState<OpportunityDetail | null>(null);
   const [loading, setLoading] = useState(true);
@@ -1224,6 +1341,7 @@ function OpportunitiesPanel({
   }, [requestedOpportunityId]);
 
   const boardOpportunities = useMemo(() => {
+    if (showArchived) return [];
     // Items that need a human (final review, bid decision, blocked development)
     // stay on the board ahead of newly evaluated listings.
     const priority = (item: EngagementOpportunity) => {
@@ -1242,7 +1360,7 @@ function OpportunitiesPanel({
       .sort((a, b) => priority(a.item) - priority(b.item) || a.index - b.index)
       .map(({ item }) => item)
       .slice(0, 30);
-  }, [opportunities]);
+  }, [opportunities, showArchived]);
   const reviewReadyCount = useMemo(
     () => boardOpportunities.filter((item) => String(item.workflow_stage || "").toUpperCase() === "READY_FOR_REVIEW").length,
     [boardOpportunities],
@@ -1259,7 +1377,7 @@ function OpportunitiesPanel({
     setLoading(true);
     setError(null);
     try {
-      const result = await operationsApi.listOpportunities();
+      const result = await operationsApi.listOpportunities(showArchived ? { status: "archived" } : undefined);
       const ranked = [...result].sort((a, b) => {
         const aCrowdWorks = a.source_url?.includes("crowdworks.jp") ? 1 : 0;
         const bCrowdWorks = b.source_url?.includes("crowdworks.jp") ? 1 : 0;
@@ -1289,7 +1407,7 @@ function OpportunitiesPanel({
     } finally {
       if (requestId === opportunitiesRequestRef.current) setLoading(false);
     }
-  }, []);
+  }, [showArchived]);
 
   const loadDetail = useCallback(async (id: string) => {
     const requestId = ++detailRequestRef.current;
@@ -1407,9 +1525,14 @@ function OpportunitiesPanel({
   return (
     <div className="space-y-4" data-testid="operations-opportunities-panel">
       <div className="flex flex-wrap items-start justify-between gap-3">
-        <div><h2 className="inline-flex items-center gap-1 text-lg font-semibold tracking-tight">Opportunities<HelpPopover label="Opportunities">外部案件のURLと本文を取り込み、Evaluation / Draft / Actionを版管理します。</HelpPopover></h2></div>
+        <div><h2 className="inline-flex items-center gap-1 text-lg font-semibold tracking-tight">外部案件<HelpPopover label="外部案件">外部案件のURLと本文を取り込み、Evaluation / Draft / Actionを版管理します。</HelpPopover></h2></div>
+        <Button type="button" variant="outline" size="sm" onClick={() => { setSelectedId(null); setDetail(null); setShowArchived(!showArchived); }}>{showArchived ? "通常の案件" : "アーカイブ済み"}</Button>
         <Button type="button" variant="outline" size="sm" onClick={() => void loadOpportunities()} disabled={loading}><RefreshCw className={cn("size-3.5", loading && "animate-spin")} /> 更新</Button>
       </div>
+      {showArchived ? <div aria-label="アーカイブ済み案件一覧" className="space-y-2">
+        {opportunities.map((item) => <Button key={item.id} type="button" variant="outline" onClick={() => setSelectedId(item.id)}>{item.title || item.id}</Button>)}
+        {!loading && opportunities.length === 0 ? <p>アーカイブ済みの案件はありません。</p> : null}
+      </div> : null}
       <Card size="sm" data-testid="crowdworks-opportunity-board" className="overflow-hidden">
         <CardHeader className="border-b border-border/70">
           <div className="flex flex-wrap items-start justify-between gap-3">
@@ -1511,7 +1634,7 @@ function OpportunitiesPanel({
                     >
                       <button type="button" className="text-left" onClick={() => setSelectedId(opportunity.id)}>
                         <div className="flex items-start justify-between gap-2">
-                          <h3 className="line-clamp-2 min-h-10 text-sm font-semibold leading-5">{opportunity.title || "Untitled opportunity"}</h3>
+                          <h3 className="line-clamp-2 min-h-10 text-sm font-semibold leading-5">{opportunity.title || "無題の案件"}</h3>
                           <StatusPill status={opportunity.status} />
                         </div>
                       </button>
@@ -1647,7 +1770,7 @@ function OpportunitiesPanel({
             <Textarea aria-label="Source text" value={sourceText} onChange={(event) => setSourceText(event.target.value)} placeholder="案件本文を貼り付け" rows={1} required />
             <Button type="submit" disabled={saving}><Plus className="size-3.5" /> Ingest</Button>
           </form>
-          <div className="flex flex-wrap items-center gap-2"><label htmlFor="operations-opportunity-connection" className="text-xs text-muted-foreground">Connection（任意）</label><AppSelect id="operations-opportunity-connection" className="h-8 min-w-48 rounded-md border border-input bg-card px-2 text-xs" value={connectionId} onChange={(event) => setConnectionId(event.target.value)}><option value="">Connectionを選択</option>{connections.map((connection) => <option key={connection.id} value={connection.id}>{connection.display_name}</option>)}</AppSelect></div>
+          <div className="flex flex-wrap items-center gap-2"><label htmlFor="operations-opportunity-connection" className="text-xs text-muted-foreground">連携先（任意）</label><AppSelect id="operations-opportunity-connection" className="h-8 min-w-48 rounded-md border border-input bg-card px-2 text-xs" value={connectionId} onChange={(event) => setConnectionId(event.target.value)}><option value="">Connectionを選択</option>{connections.map((connection) => <option key={connection.id} value={connection.id}>{connection.display_name}</option>)}</AppSelect></div>
           <ErrorNotice error={formError} />
 
           <div className="max-h-80 overflow-y-auto rounded-lg border border-border">
@@ -1655,7 +1778,7 @@ function OpportunitiesPanel({
             <div className="divide-y divide-border/60">
               {opportunities.map((opportunity) => (
                 <button key={opportunity.id} type="button" onClick={() => setSelectedId(opportunity.id)} className={cn("block w-full px-3 py-2 text-left text-xs hover:bg-muted/40", selectedId === opportunity.id && "bg-primary/5")}>
-                  <div className="flex items-center justify-between gap-2"><span className="truncate font-medium">{opportunity.title || "Untitled opportunity"}</span><span className="shrink-0 text-muted-foreground">{workflowLabel(opportunity.workflow_stage)}</span></div>
+                  <div className="flex items-center justify-between gap-2"><span className="truncate font-medium">{opportunity.title || "無題の案件"}</span><span className="shrink-0 text-muted-foreground">{workflowLabel(opportunity.workflow_stage)}</span></div>
                 </button>
               ))}
             </div>
@@ -1826,7 +1949,7 @@ function ActionDetailPanel({
   return (
     <div className="space-y-4" data-testid="operations-action-detail">
       {readOnly ? <p className="rounded-md border border-border bg-muted/40 px-3 py-2 text-sm text-muted-foreground" data-testid="operations-action-read-only">閲覧のみ。承認・改訂・手動実行・結果の更新は無効になっています。</p> : null}
-      <div className="flex flex-wrap items-start justify-between gap-2"><div className="min-w-0"><div className="flex flex-wrap items-center gap-2"><h3 className="truncate text-base font-semibold">Action <code className="font-mono text-xs font-normal">{action.id}</code></h3><StatusPill status={action.status} /></div><p className="mt-1 text-xs text-muted-foreground">version {expectedVersion} · action version {action.action_version ?? "—"}</p></div><Button type="button" size="sm" variant="outline" onClick={onReload}><RefreshCw className="size-3.5" /> Timelineを再読込</Button></div>
+      <div className="flex flex-wrap items-start justify-between gap-2"><div className="min-w-0"><div className="flex flex-wrap items-center gap-2"><h3 className="truncate text-base font-semibold">Action <code className="font-mono text-xs font-normal">{action.id}</code></h3><StatusPill status={action.status} /></div><p className="mt-1 text-xs text-muted-foreground">version {expectedVersion} · action version {action.action_version ?? "—"}</p></div><Button type="button" size="sm" variant="outline" onClick={onReload}><RefreshCw className="size-3.5" /> 経過を再読込</Button></div>
 
       <Card size="sm"><CardHeader className="border-b border-border/70"><CardTitle className="flex items-center gap-1.5 text-sm"><ClipboardCheck className="size-4 text-primary" /> <span className="inline-flex items-center gap-1">Exact canonical payload<HelpPopover label="Exact canonical payload">承認対象のpayloadとhashを確認してください。承認後はこの内容が凍結されます。</HelpPopover></span></CardTitle></CardHeader><CardContent className="space-y-3 pt-1"><pre data-testid="canonical-payload" className="max-h-72 overflow-auto whitespace-pre-wrap rounded-md border border-border/70 bg-background/60 p-3 font-mono text-xs leading-5">{JSON.stringify(action.payload ?? {}, null, 2)}</pre><div className="grid gap-2 sm:grid-cols-2"><div className="rounded-md border border-border/60 bg-muted/20 p-2"><p className="text-[10px] font-semibold uppercase tracking-[0.12em] text-muted-foreground">payload hash</p><code className="mt-1 block break-all text-xs">{action.payload_hash || "—"}</code></div><div className="rounded-md border border-border/60 bg-muted/20 p-2"><p className="text-[10px] font-semibold uppercase tracking-[0.12em] text-muted-foreground">artifact hashes</p><code className="mt-1 block break-all text-xs">{action.artifact_hashes?.join(", ") || "—"}</code></div></div><div className="flex flex-wrap items-center gap-2"><span className="text-xs text-muted-foreground">Frozen source URL: <span className="font-mono">{frozenSourceUrl || "—"}</span></span><span className="text-xs text-muted-foreground">Source hash: <span className="font-mono">{frozenSourceHash || "—"}</span></span>{approved && <Button type="button" size="sm" variant="outline" onClick={() => void copyFrozenPayload()}>{copied ? <Check className="size-3.5" /> : <Clipboard className="size-3.5" />}{copied ? "コピーしました" : "Frozen payload + source URLをコピー"}</Button>}</div></CardContent></Card>
 
@@ -1838,7 +1961,7 @@ function ActionDetailPanel({
 
       <ActionReceiptPanel action={action} />
 
-      <Card size="sm"><CardHeader className="border-b border-border/70"><CardTitle className="inline-flex items-center gap-1 text-sm">Timeline<HelpPopover label="Timeline">作成・改訂・承認・Attemptのイベントを再読込できます。</HelpPopover></CardTitle></CardHeader><CardContent className="pt-1">{action.timeline?.length ? <ol className="space-y-2 border-l border-border pl-4">{action.timeline.map((entry, index) => <li key={entry.id || `${entry.created_at}-${index}`} className="relative text-xs"><span className="absolute -left-[1.18rem] top-1.5 size-2 rounded-full border border-primary bg-background" /><div className="flex flex-wrap justify-between gap-2"><span className="font-medium">{entry.event_type || entry.type || "event"}</span><time className="text-muted-foreground">{entry.created_at || "—"}</time></div>{entry.detail ? <p className="mt-0.5 whitespace-pre-wrap text-muted-foreground">{entry.detail}</p> : null}</li>)}</ol> : <EmptyState>Timeline eventはまだありません。</EmptyState>}</CardContent></Card>
+      <Card size="sm"><CardHeader className="border-b border-border/70"><CardTitle className="inline-flex items-center gap-1 text-sm">経過<HelpPopover label="経過">作成・改訂・承認・Attemptのイベントを再読込できます。</HelpPopover></CardTitle></CardHeader><CardContent className="pt-1">{action.timeline?.length ? <ol className="space-y-2 border-l border-border pl-4">{action.timeline.map((entry, index) => <li key={entry.id || `${entry.created_at}-${index}`} className="relative text-xs"><span className="absolute -left-[1.18rem] top-1.5 size-2 rounded-full border border-primary bg-background" /><div className="flex flex-wrap justify-between gap-2"><span className="font-medium">{entry.event_type || entry.type || "event"}</span><time className="text-muted-foreground">{entry.created_at || "—"}</time></div>{entry.detail ? <p className="mt-0.5 whitespace-pre-wrap text-muted-foreground">{entry.detail}</p> : null}</li>)}</ol> : <EmptyState>経過の記録はまだありません。</EmptyState>}</CardContent></Card>
     </div>
   );
 }
@@ -1904,7 +2027,7 @@ function ActionsPanel({ initialActionId, reloadToken, idempotent, readOnly }: { 
 
   return (
     <div className="space-y-4" data-testid="operations-actions-panel">
-      <div className="flex flex-wrap items-start justify-between gap-3"><div><h2 className="inline-flex items-center gap-1 text-lg font-semibold tracking-tight">Approvals / Actions<HelpPopover label="Approvals / Actions">{readOnly ? "Canonical payloadとActionの履歴を閲覧します。" : "Canonical payloadを確認し、承認・改訂・手動実行・不確実結果の照合を行います。"}</HelpPopover></h2></div><Button type="button" variant="outline" size="sm" onClick={() => void loadActions()} disabled={loading}><RefreshCw className={cn("size-3.5", loading && "animate-spin")} /> Timeline / actionsを更新</Button></div>
+      <div className="flex flex-wrap items-start justify-between gap-3"><div><h2 className="inline-flex items-center gap-1 text-lg font-semibold tracking-tight">Approvals / Actions<HelpPopover label="Approvals / Actions">{readOnly ? "Canonical payloadとActionの履歴を閲覧します。" : "Canonical payloadを確認し、承認・改訂・手動実行・不確実結果の照合を行います。"}</HelpPopover></h2></div><Button type="button" variant="outline" size="sm" onClick={() => void loadActions()} disabled={loading}><RefreshCw className={cn("size-3.5", loading && "animate-spin")} /> 経過・Actionを更新</Button></div>
       <div className="grid min-w-0 gap-4 xl:grid-cols-[minmax(15rem,22rem)_minmax(0,1fr)]"><Card size="sm" className="min-w-0"><CardHeader className="border-b border-border/70"><CardTitle className="inline-flex items-center gap-1 text-sm">Action一覧<span className="text-xs font-normal text-muted-foreground">{actions.length}件</span><HelpPopover label="Action一覧">明示的なidempotency keyで更新</HelpPopover></CardTitle></CardHeader><CardContent className="space-y-1.5 pt-1">{loading && !actions.length ? <div className="flex items-center gap-2 py-6 text-sm text-muted-foreground"><Loader2 className="size-4 animate-spin" /> 読み込み中…</div> : actions.length ? actions.map((action) => <button key={action.id} type="button" className={cn("group relative w-full rounded-md border-l-2 px-3 py-2.5 text-left transition-colors", selectedId === action.id ? "border-primary bg-primary/5" : "border-transparent hover:border-border hover:bg-muted/40")} aria-current={selectedId === action.id ? "page" : undefined} onClick={() => setSelectedId(action.id)}><div className="flex items-center justify-between gap-2"><span className="truncate font-mono text-xs">{action.id}</span><StatusPill status={action.status} /></div><p className="mt-1 text-[10px] text-muted-foreground">v{action.version ?? action.action_version ?? "—"} · draft {action.application_draft_id || "—"}</p></button>) : <EmptyState>Actionはまだありません。OpportunitiesのDraftから作成できます。</EmptyState>}<ErrorNotice error={error} /></CardContent></Card><Card size="sm" className="min-w-0"><CardContent className="pt-4">{selectedId ? <ActionDetailLoader key={selectedId} actionId={selectedId} idempotent={idempotent} readOnly={readOnly} onChanged={applyActionChange} /> : <EmptyState>左のActionを選択してください。</EmptyState>}</CardContent></Card></div>
     </div>
   );
@@ -1914,23 +2037,23 @@ export function OperationsWorkspace() {
   const pathname = usePathname();
   const router = useRouter();
   const searchParams = useSearchParams();
+  const selectedProjectId = useOptionalProject()?.selectedProjectId;
   const navigationSearchParams = useRef(searchParams);
   // Shell registrations reuse equivalent navigation nodes, including their callbacks.
   useEffect(() => { navigationSearchParams.current = searchParams; }, [searchParams]);
   const runtime = useOptionalRuntimeContext();
   const companyRuntimeFeatures = runtime?.runtimeFeatures?.application_features;
   const companyRuntimeEnabled =
-    companyRuntimeFeatures?.virtual_company === true &&
     companyRuntimeFeatures?.autonomous_agent_runtime === true;
 
   const routedSection = operationsSectionFromQuery(searchParams);
   const requestedActionId = searchParams?.get("action")?.trim() || null;
-  const mapOverview = usesOperationsMap(searchParams);
+  const openLoginBrowser = searchParams?.get("open_login_browser") === "1";
   // A restrictive display hint only; server-side authorization remains canonical.
   const actionsReadOnly = searchParams?.get("read_only") === "1";
 
   const [section, setSection] = useState<OperationsSection>(routedSection);
-  const fillsPanel = section === "overview" || section === "agents";
+  const fillsPanel = section === "overview" || section === "agents" || section === "resources";
   const sectionDefinition = OPERATIONS_ALL_SECTIONS.find((item) => item.id === section);
 
   // Retrying a failed request reuses its key; a successful one rotates it.
@@ -2026,17 +2149,32 @@ export function OperationsWorkspace() {
     selectSection("actions", action.id);
   };
 
+  const clearOpenLoginBrowserParam = useCallback(() => {
+    const latestSearchParams = navigationSearchParams.current;
+    const currentQuery =
+      latestSearchParams && typeof latestSearchParams.toString === "function"
+        ? latestSearchParams.toString()
+        : "";
+    const params = new URLSearchParams(
+      currentQuery === "[object Object]" ? "" : currentQuery,
+    );
+    if (!params.has("open_login_browser")) return;
+    params.delete("open_login_browser");
+    const query = params.toString();
+    router.replace(`/operations${query ? `?${query}` : ""}`, { scroll: false });
+  }, [router]);
+
   return (
     <div
       className={cn("flex min-w-0 w-full flex-col bg-background", fillsPanel ? "h-full min-h-0 overflow-hidden" : "min-h-full")}
       data-testid="operations-workspace"
     >
       <main className={cn("min-h-0 min-w-0 flex-1", fillsPanel ? "flex overflow-hidden" : "overflow-y-auto")}>
-        <div className={fillsPanel ? `flex min-h-0 min-w-0 w-full flex-1 flex-col ${section === "agents" ? "p-4 sm:p-6" : ""}` : "mx-auto w-full max-w-6xl space-y-5 p-4 pb-12 sm:p-6"}>
-          {section === "studio" || section === "personas" || section === "overview" || section === "agents" || section === "work" || section === "activity" ? null : (
-            <header>
-              <h1 className="text-xl font-semibold tracking-tight">{sectionDefinition?.label}</h1>
-              <p className="mt-0.5 text-sm text-muted-foreground">{sectionDefinition?.description}</p>
+        <div className={fillsPanel ? `flex min-h-0 min-w-0 w-full flex-1 flex-col ${section === "agents" ? "p-4 sm:p-6" : ""}` : "mx-auto w-full max-w-[100rem] space-y-4 p-3 pb-8 sm:p-4"}>
+          {section === "studio" || section === "personas" || section === "overview" || section === "agents" || section === "work" || section === "activity" || section === "resources" || section === "automations" ? null : (
+            <header className="flex items-center gap-2 border-b border-border pb-2">
+              <h1 className="text-lg font-semibold tracking-tight">{sectionDefinition?.label}</h1>
+              {sectionDefinition && <HelpPopover label={sectionDefinition.label}>{sectionDefinition.description}</HelpPopover>}
             </header>
           )}
 
@@ -2047,20 +2185,12 @@ export function OperationsWorkspace() {
             aria-label={sectionDefinition?.label}
           >
             {section === "studio" ? <PersonaWorkspace /> : null}
-            {section === "agents" ? <>{searchParams?.get("return_to") === "team_map" ? <Link className="shrink-0 px-4 py-2 text-sm text-primary hover:underline" href="/operations?tab=overview&overview_view=map&map_mode=design">← Team設計に戻る</Link> : null}<EmployeeWorkspace /></> : null}
-            {section === "overview" || section === "work" || section === "activity" ? (
-              <>
-                {section === "overview" && !mapOverview ? (
-                  <OperationsOverview query={searchParams?.toString() ?? ""} onNavigate={href => router.push(href, { scroll: false })} />
-                ) : (
-                  <>
-                    {section === "overview" ? <Link className="shrink-0 border-b border-border px-4 py-2 text-sm text-primary hover:underline" href={`/operations?${(() => { const query = new URLSearchParams(searchParams?.toString()); for (const key of ["overview_view", "graph_node", "graph_work", "execution_focus", "execution_node", "work_view"]) query.delete(key); query.set("tab", "overview"); return query.toString(); })()}`}>Operationsの状況へ戻る</Link> : null}
-                    {section === "overview" ? <OperationsMapAuthoring><OperationsCommandCenter view={section} /></OperationsMapAuthoring> : <OperationsCommandCenter view={section} />}
-                  </>
-                )}
-                {section === "work" ? <OperationsLocalTaskPanel /> : null}
-              </>
-            ) : null}
+            {section === "agents" ? <><AgentWorkspace /></> : null}
+            {section === "resources" ? <ResourcesWorkspace requestedId={searchParams?.get("resource") ?? null} requestedKind={searchParams?.get("resource_kind") ?? null} /> : null}
+            {section === "work" ? <div className="min-h-0 overflow-y-auto p-3"><div className="mb-3 flex items-center gap-2 border-b border-border pb-2"><h2 className="text-base font-semibold">仕事</h2><HelpPopover label="仕事">全Jobを表示します。Projectで絞り込めます。</HelpPopover></div><JobList controls defaultProjectId={selectedProjectId} projectId={selectedProjectId} /></div> : null}
+            {section === "overview" ? <div className="min-h-0 overflow-y-auto p-3"><div className="mb-3 flex items-center gap-2 border-b border-border pb-2"><h2 className="text-base font-semibold">Jobの状況</h2><HelpPopover label="Jobの状況">全Jobを表示します。Projectで絞り込めます。</HelpPopover></div><JobList controls defaultProjectId={selectedProjectId} projectId={selectedProjectId} /></div> : null}
+            {section === "activity" ? <OperationsCommandCenter view="activity" /> : null}
+            {section === "automations" ? <AutomationsWorkspace /> : null}
 
             {section === "personas" ? (
               <MediaPersonaPanel key={searchParams?.get("persona") ?? ""} personaId={searchParams?.get("persona") ?? ""} />
@@ -2071,15 +2201,17 @@ export function OperationsWorkspace() {
             ) : null}
 
             {section === "calendar" ? (
-              <MediaCalendarPanel />
+              <div className="space-y-3"><Link href="/operations?tab=automations" className="text-sm text-primary underline">自動化の一覧を開く</Link><MediaCalendarPanel /></div>
             ) : null}
 
             {section === "connections" ? (
-              <ConnectionPanel
+              <><Link href="/operations?tab=automations" className="mb-3 inline-block text-sm text-primary underline">自動化の一覧を開く</Link><ConnectionPanel
                 connections={connections}
                 loading={connectionsLoading}
                 error={connectionsError}
                 idempotent={idempotent}
+                openLoginBrowser={openLoginBrowser}
+                onOpenLoginBrowserConsumed={clearOpenLoginBrowserParam}
                 onReload={() =>
                   void loadConnections()
                 }
@@ -2103,7 +2235,7 @@ export function OperationsWorkspace() {
                     return next;
                   })
                 }
-              />
+              /></>
             ) : null}
 
             {section === "opportunities" ? (

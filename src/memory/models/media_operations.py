@@ -174,25 +174,17 @@ class PersonaRevision(Base):
     summary = Column(Text, nullable=True)
     voice = Column(Text, nullable=True)
     audience = Column(Text, nullable=True)
-    niche = Column(Text, nullable=True)
     positioning = Column(Text, nullable=True)
-    visual_identity_json = Column("visual_identity", JSON, nullable=True)
     creative_direction = Column(Text, nullable=True)
     allowed_subjects_json = Column("allowed_subjects", JSON, nullable=True)
     prohibited_subjects_json = Column("prohibited_subjects", JSON, nullable=True)
-    adult_policy = Column(String(32), nullable=True)
     sensitive_policy = Column(String(32), nullable=True)
     ip_policy = Column(String(32), nullable=True)
     disclosure_policy = Column(String(32), nullable=True)
-    monetization_policy_json = Column("monetization_policy", JSON, nullable=True)
     kpi_objectives_json = Column("kpi_objectives", JSON, nullable=True)
-    default_language = Column(String(16), nullable=True)
     locale = Column(String(64), nullable=True)
     timezone = Column(String(64), nullable=True)
     research_policy_json = Column("research_policy", JSON, nullable=True)
-    image_production_policy_json = Column("image_production_policy", JSON, nullable=True)
-    video_production_policy_json = Column("video_production_policy", JSON, nullable=True)
-    public_aliases_json = Column("public_aliases", JSON, nullable=True)
 
     # Closed platform set.  Booleans avoid storing arbitrary enum strings in a
     # JSON array and make the persisted schema itself closed.
@@ -274,25 +266,17 @@ class PersonaRevision(Base):
             "summary": self.summary,
             "voice": self.voice,
             "audience": self.audience,
-            "niche": self.niche,
             "positioning": self.positioning,
-            "visual_identity": self.visual_identity_json or {},
             "creative_direction": self.creative_direction,
             "allowed_subjects": list(self.allowed_subjects_json or []),
             "prohibited_subjects": list(self.prohibited_subjects_json or []),
-            "adult_policy": self.adult_policy,
             "sensitive_policy": self.sensitive_policy,
             "ip_policy": self.ip_policy,
             "disclosure_policy": self.disclosure_policy,
-            "monetization_policy": self.monetization_policy_json or {},
             "kpi_objectives": list(self.kpi_objectives_json or []),
-            "default_language": self.default_language,
             "locale": self.locale,
             "timezone": self.timezone,
             "research_policy": self.research_policy_json or {},
-            "image_production_policy": self.image_production_policy_json or {},
-            "video_production_policy": self.video_production_policy_json or {},
-            "public_aliases": list(self.public_aliases_json or []),
             "platforms": platforms,
             "content_pillars": [
                 str(item) for item in raw_pillars if isinstance(item, str)

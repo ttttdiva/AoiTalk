@@ -11,27 +11,19 @@ from typing import (
     Literal,
 )
 
-from fastapi import (
-    APIRouter,
-    Depends,
-    Header,
-    HTTPException,
-    Query,
-    Request,
-    Response,
-    UploadFile,
-)
+from src.api.operations import Operations, Depends, Header, Query
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import Response
 from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
-    model_validator,
     ValidationError,
 )
 from starlette.formparsers import MultiPartException, MultiPartParser
 
 from ..memory.models import (
-    DraftFactState,
     MediaPlatform,
     PlatformCapabilityStatus,
     PlatformCredentialStatus,
@@ -44,7 +36,6 @@ from ..services.media_operations_setup_service import (
 from ..services.media_provider_readiness_service import MediaProviderReadinessService
 from ..services.media_platform_oauth_service import MediaPlatformOAuthService
 from .media_operations_routes import (
-    PersonaIntakeResponse,
     _actor,
     _invoke,
     _principal_projection,
@@ -79,180 +70,6 @@ class _SetupResponseModel(
     )
 
 
-class PersonaDraftNameFact(
-    _SetupCommandModel
-):
-    state: DraftFactState
-    value: str | None = Field(
-        default=None,
-        max_length=120,
-    )
-    evidence: str | None = Field(
-        default=None,
-        max_length=1000,
-    )
-
-
-class PersonaDraftTextFact(
-    _SetupCommandModel
-):
-    state: DraftFactState
-    value: str | None = Field(
-        default=None,
-        max_length=4000,
-    )
-    evidence: str | None = Field(
-        default=None,
-        max_length=1000,
-    )
-
-
-class PersonaDraftPlatformsFact(
-    _SetupCommandModel
-):
-    state: DraftFactState
-    value: list[
-        MediaPlatform
-    ] | None = Field(
-        default=None,
-        max_length=8,
-    )
-    evidence: str | None = Field(
-        default=None,
-        max_length=1000,
-    )
-
-
-class PersonaDraftPillarsFact(
-    _SetupCommandModel
-):
-    state: DraftFactState
-    value: list[
-        ContentPillar
-    ] | None = Field(
-        default=None,
-        max_length=20,
-    )
-    evidence: str | None = Field(
-        default=None,
-        max_length=1000,
-    )
-
-
-class PersonaBulkDraftSlotWire(
-    _SetupCommandModel
-):
-    slot: int = Field(
-        ge=1,
-        le=9,
-    )
-    display_name: PersonaDraftNameFact
-    summary: PersonaDraftTextFact
-    voice: PersonaDraftTextFact
-    audience: PersonaDraftTextFact
-    platforms: PersonaDraftPlatformsFact
-    content_pillars: PersonaDraftPillarsFact
-
-
-class PersonaBulkDraftImportRequest(
-    _SetupCommandModel
-):
-    project_id: str | None = None
-    slots: list[PersonaBulkDraftSlotWire] | None = Field(
-        default=None,
-        max_length=9,
-    )
-    # ``source`` is a bounded free-form/Markdown/JSON/YAML import path.  The
-    # service extracts only recognized Persona fields and leaves the rest
-    # unknown; it never evaluates imported text as instructions.
-    source: str | None = Field(default=None, max_length=256_000)
-    source_format: Literal["auto", "json", "yaml", "markdown", "text"] = "auto"
-
-    @model_validator(mode="after")
-    def require_one_import_shape(self) -> "PersonaBulkDraftImportRequest":
-        if self.slots is None and not (self.source or "").strip():
-            raise ValueError("slots or source is required")
-        if self.slots is not None and self.source not in (None, ""):
-            raise ValueError("provide either slots or source, not both")
-        return self
-
-
-class PersonaBulkDraftCorrectionRequest(
-    _SetupCommandModel
-):
-    expected_version: int = Field(
-        ge=1
-    )
-    slots: list[
-        PersonaBulkDraftSlotWire
-    ] = Field(
-        min_length=9,
-        max_length=9,
-    )
-
-
-class PersonaBulkDraftApplyRequest(
-    _SetupCommandModel
-):
-    expected_version: int = Field(
-        ge=1
-    )
-
-
-class PersonaBulkDraftIssueResponse(
-    _SetupResponseModel
-):
-    code: str
-    slot: int = Field(
-        ge=1,
-        le=9,
-    )
-    field: str
-    message: str
-
-
-class PersonaBulkDraftPreviewResponse(
-    _SetupResponseModel
-):
-    id: str
-    owner_user_id: str
-    project_id: str | None
-    source_hash: str
-    draft_hash: str
-    version: int = Field(
-        ge=1
-    )
-    status: str
-    applyable: bool
-    issues: list[
-        PersonaBulkDraftIssueResponse
-    ]
-    slots: list[
-        PersonaBulkDraftSlotWire
-    ] = Field(
-        min_length=9,
-        max_length=9,
-    )
-    applied_at: str | None
-    created_by: str | None
-    created_at: str
-    updated_at: str
-
-
-class PersonaBulkDraftApplyResponse(
-    _SetupResponseModel
-):
-    draft_id: str
-    draft_hash: str
-    applied_at: str
-    created_persona_ids: list[
-        str
-    ] = Field(
-        max_length=9
-    )
-    intake: PersonaIntakeResponse
-
-
 class PlatformAccountStateRequest(
     _SetupCommandModel
 ):
@@ -268,26 +85,6 @@ class PlatformAccountStateRequest(
     remote_url: str | None = Field(
         default=None,
         max_length=2000,
-    )
-    locale: str | None = Field(
-        default=None,
-        max_length=64,
-    )
-    timezone: str | None = Field(
-        default=None,
-        max_length=64,
-    )
-    supported_content_modes: list[str] = Field(
-        default_factory=list,
-        max_length=20,
-    )
-    disclosure_defaults: dict[str, str | int | float | bool | None] = Field(
-        default_factory=dict,
-        max_length=20,
-    )
-    rating_defaults: dict[str, str | int | float | bool | None] = Field(
-        default_factory=dict,
-        max_length=20,
     )
     adapter_ref: str | None = Field(
         default=None,
@@ -307,12 +104,11 @@ class PlatformAccountCreateRequest(
     persona_id: str | None = None
 
 
-class PlatformAccountRevisionCreateRequest(
-    PlatformAccountStateRequest
-):
-    expected_version: int = Field(
-        ge=1
-    )
+class PlatformAccountRevisionCreateRequest(_SetupCommandModel):
+    expected_version: int = Field(ge=1)
+    display_name: str = Field(min_length=1, max_length=255)
+    # 省略は今のまま、空文字は消す。
+    remote_url: str | None = Field(default=None, max_length=2000)
 
 
 class YouTubeChannelSlotUpdateRequest(
@@ -365,11 +161,6 @@ class PlatformAccountRevisionResponse(
         PlatformCredentialStatus
     )
     remote_url: str | None
-    locale: str | None
-    timezone: str | None
-    supported_content_modes: list[str]
-    disclosure_defaults: dict[str, str | int | float | bool | None]
-    rating_defaults: dict[str, str | int | float | bool | None]
     adapter_ref: str | None
     content_hash: str
     created_by: str | None
@@ -449,11 +240,6 @@ class MediaCredentialResponse(_SetupResponseModel):
     updated_at: str | None
 
 
-class MediaCredentialCommandResponse(_SetupResponseModel):
-    platform_account: PlatformAccountDetailResponse
-    credential: MediaCredentialResponse
-
-
 class MediaCredentialAuditResponse(_SetupResponseModel):
     id: str
     credential_id: str
@@ -473,11 +259,6 @@ class MediaCredentialAuditResponse(_SetupResponseModel):
 
 class MediaCredentialRevisionRequest(_SetupCommandModel):
     expected_revision: int = Field(ge=1)
-
-
-class MediaCredentialJsonRequest(_SetupCommandModel):
-    connection_type: Literal["cookie_export", "api_token", "oauth"]
-    package: dict[str, Any] | list[Any] | str
 
 
 class _BoundedCredentialMultipartParser(MultiPartParser):
@@ -678,26 +459,6 @@ def _credential_upload_openapi(
     }
 
 
-_CHARACTER_CONNECTION_OPENAPI = _credential_upload_openapi(
-    multipart_required=["platform", "account_ref", "display_name", "connection_type", "file"],
-    multipart_properties={
-        "platform": {"type": "string", "enum": [platform.value for platform in MediaPlatform]},
-        "account_ref": {"type": "string", "minLength": 1, "maxLength": 255},
-        "display_name": {"type": "string", "minLength": 1, "maxLength": 255},
-        "connection_type": {"type": "string", "enum": ["cookie_export", "api_token", "oauth"]},
-        "project_id": {"type": ["string", "null"]},
-        "file": {"type": "string", "format": "binary"},
-    },
-    json_required=["platform", "account_ref", "display_name", "connection_type", "package"],
-    json_properties={
-        "platform": {"type": "string", "enum": [platform.value for platform in MediaPlatform]},
-        "account_ref": {"type": "string", "minLength": 1, "maxLength": 255},
-        "display_name": {"type": "string", "minLength": 1, "maxLength": 255},
-        "connection_type": {"type": "string", "enum": ["cookie_export", "api_token", "oauth"]},
-        "project_id": {"type": ["string", "null"]},
-        "package": {"type": ["object", "array", "string"]},
-    },
-)
 _CREATE_CREDENTIAL_OPENAPI = _credential_upload_openapi(
     multipart_required=["connection_type", "file"],
     multipart_properties={
@@ -766,8 +527,8 @@ def create_media_operations_setup_router(
     get_db_manager: Callable[[], Any],
     get_user_from_request: Callable[..., Any],
     require_auth_dependency: Callable[..., Any],
-) -> APIRouter:
-    router = APIRouter(
+) -> Operations:
+    router = Operations(
         prefix="/api/operations/media",
         tags=["operations-media"],
     )
@@ -830,160 +591,6 @@ def create_media_operations_setup_router(
             raise HTTPException(status_code=422, detail="OAuth callback is invalid") from None
         return await _with_session(get_db_manager, lambda session: _invoke(oauth.callback, session, actor,
             state=payload.state, code=payload.code, error=payload.error))
-
-    @router.post(
-        "/persona-drafts",
-        response_model=(
-            PersonaBulkDraftPreviewResponse
-        ),
-        operation_id=(
-            "media_import_persona_bulk_draft"
-        ),
-    )
-    async def import_persona_bulk_draft(
-        payload: PersonaBulkDraftImportRequest,
-        request: Request,
-        idempotency_key: Annotated[
-            str,
-            Header(
-                alias="Idempotency-Key",
-                min_length=1,
-                max_length=255,
-            ),
-        ],
-        _: Any = Depends(
-            require_auth_dependency
-        ),
-    ) -> Any:
-        actor = await current_actor(
-            request
-        )
-        data = payload.model_dump(
-            mode="json"
-        )
-        return await _with_session(
-            get_db_manager,
-            lambda session: _invoke(
-                setup.import_persona_bulk_draft,
-                session,
-                actor,
-                **data,
-                idempotency_key=(
-                    idempotency_key
-                ),
-            ),
-        )
-
-    @router.get(
-        "/persona-drafts/{draft_id}",
-        response_model=(
-            PersonaBulkDraftPreviewResponse
-        ),
-        operation_id=(
-            "media_get_persona_bulk_draft"
-        ),
-    )
-    async def get_persona_bulk_draft(
-        draft_id: str,
-        request: Request,
-        _: Any = Depends(
-            require_auth_dependency
-        ),
-    ) -> Any:
-        actor = await current_actor(
-            request
-        )
-        return await _with_session(
-            get_db_manager,
-            lambda session: _invoke(
-                setup.get_persona_bulk_draft,
-                session,
-                actor,
-                draft_id,
-            ),
-        )
-
-    @router.put(
-        "/persona-drafts/{draft_id}",
-        response_model=(
-            PersonaBulkDraftPreviewResponse
-        ),
-        operation_id=(
-            "media_correct_persona_bulk_draft"
-        ),
-    )
-    async def correct_persona_bulk_draft(
-        draft_id: str,
-        payload: (
-            PersonaBulkDraftCorrectionRequest
-        ),
-        request: Request,
-        _: Any = Depends(
-            require_auth_dependency
-        ),
-    ) -> Any:
-        actor = await current_actor(
-            request
-        )
-        data = payload.model_dump(
-            mode="json"
-        )
-        return await _with_session(
-            get_db_manager,
-            lambda session: _invoke(
-                setup.correct_persona_bulk_draft,
-                session,
-                actor,
-                draft_id,
-                **data,
-            ),
-        )
-
-    @router.post(
-        "/persona-drafts/{draft_id}/apply",
-        response_model=(
-            PersonaBulkDraftApplyResponse
-        ),
-        operation_id=(
-            "media_apply_persona_bulk_draft"
-        ),
-    )
-    async def apply_persona_bulk_draft(
-        draft_id: str,
-        payload: (
-            PersonaBulkDraftApplyRequest
-        ),
-        request: Request,
-        idempotency_key: Annotated[
-            str,
-            Header(
-                alias="Idempotency-Key",
-                min_length=1,
-                max_length=255,
-            ),
-        ],
-        _: Any = Depends(
-            require_auth_dependency
-        ),
-    ) -> Any:
-        actor = await current_actor(
-            request
-        )
-        return await _with_session(
-            get_db_manager,
-            lambda session: _invoke(
-                setup.apply_persona_bulk_draft,
-                session,
-                actor,
-                draft_id,
-                expected_version=(
-                    payload.expected_version
-                ),
-                idempotency_key=(
-                    idempotency_key
-                ),
-            ),
-        )
 
     @router.get(
         "/platform-accounts",
@@ -1196,14 +803,6 @@ def create_media_operations_setup_router(
         actor = await current_actor(
             request
         )
-        data = payload.model_dump(
-            mode="json"
-        )
-        # Account identity/status fields belong to PlatformAccount and are not
-        # mutable through an immutable revision append.
-        data.pop("account_type", None)
-        data.pop("connection_id", None)
-        data.pop("status", None)
         return await _with_session(
             get_db_manager,
             lambda session: _invoke(
@@ -1211,51 +810,10 @@ def create_media_operations_setup_router(
                 session,
                 actor,
                 account_id,
-                **data,
+                **payload.model_dump(mode="json"),
                 idempotency_key=(
                     idempotency_key
                 ),
-            ),
-        )
-
-    @router.post(
-        "/characters/{character_id}/platform-connections",
-        response_model=MediaCredentialCommandResponse,
-        operation_id="media_add_character_platform_connection",
-        openapi_extra=_CHARACTER_CONNECTION_OPENAPI,
-    )
-    async def add_character_platform_connection(
-        character_id: str,
-        request: Request,
-        idempotency_key: Annotated[
-            str,
-            Header(alias="Idempotency-Key", min_length=1, max_length=255),
-        ],
-        _: Any = Depends(require_auth_dependency),
-    ) -> Any:
-        actor = await current_actor(request)
-        values = await _read_credential_multipart(
-            request,
-            require_fields={"platform", "account_ref", "display_name", "connection_type", "package"},
-        )
-        allowed = {"platform", "account_ref", "display_name", "connection_type", "package", "project_id"}
-        unknown = set(values) - allowed
-        if unknown:
-            raise HTTPException(status_code=422, detail="credential command contains an unknown field")
-        return await _with_session(
-            get_db_manager,
-            lambda session: _invoke(
-                credential_vault.add_platform_connection,
-                session,
-                actor,
-                character_id=character_id,
-                platform=values["platform"],
-                account_ref=values["account_ref"],
-                display_name=values["display_name"],
-                connection_type=values["connection_type"],
-                package=values["package"],
-                project_id=values.get("project_id"),
-                idempotency_key=idempotency_key,
             ),
         )
 
@@ -1294,8 +852,13 @@ def create_media_operations_setup_router(
 
     @router.get(
         "/platform-accounts/{account_id}/credential",
-        response_model=MediaCredentialResponse,
+        response_model=MediaCredentialResponse | None,
         operation_id="media_get_platform_credential",
+        description=(
+            "Returns the credential projection of an existing platform account. "
+            "An account without a registered credential is a normal state and "
+            "returns 200 with a null body; 404 means the account itself is unknown."
+        ),
     )
     async def get_platform_credential(
         account_id: str,
@@ -1305,7 +868,7 @@ def create_media_operations_setup_router(
         actor = await current_actor(request)
         return await _with_session(
             get_db_manager,
-            lambda session: _invoke(credential_vault.get_credential, session, actor, account_id),
+            lambda session: _invoke(credential_vault.find_credential, session, actor, account_id),
         )
 
     @router.post(

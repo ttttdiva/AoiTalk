@@ -324,6 +324,7 @@ export class ChatWebSocket {
     includeProjectContext?: boolean,
     editMessageId?: string,
     responseModel?: ChatResponseModelSelection,
+    clientMessageId?: string,
   ): void {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.sessionId) return;
 
@@ -332,6 +333,9 @@ export class ChatWebSocket {
       data: {
         message: content,
         session_id: this.sessionId,
+        ...(clientMessageId
+          ? { client_message_id: clientMessageId }
+          : {}),
         ...(projectId ? { project_id: projectId } : {}),
         ...(agentMode ? { agent_mode: agentMode } : {}),
         ...(editMessageId ? { edit_message_id: editMessageId } : {}),
@@ -343,17 +347,52 @@ export class ChatWebSocket {
     this.ws.send(JSON.stringify(payload));
   }
 
-  sendPermissionResponse(requestId: string, approved: boolean): void {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
-    this.ws.send(
-      JSON.stringify({
+  sendPermissionResponse(requestId: string, approved: boolean, sessionId = this.sessionId, scope: "once" | "session" = "once"): boolean {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !sessionId || sessionId !== this.sessionId) return false;
+    try {
+      this.ws.send(JSON.stringify({
         type: 'external_llm_permission_response',
         data: {
           request_id: requestId,
           approved,
+          session_id: sessionId,
+          scope,
         },
-      }),
-    );
+      }));
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  sendExternalModelPromptResponse(input: {
+    sessionId: string;
+    requestId: string;
+    reviewNonce: string;
+    bindingDigest: string;
+    approved: boolean;
+    finalPayload: string;
+  }): boolean {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN || input.sessionId !== this.sessionId ||
+        !input.requestId.trim() || !input.reviewNonce.trim() || !input.bindingDigest.trim() ||
+        (input.approved && !input.finalPayload.trim())) return false;
+    try {
+      this.ws.send(JSON.stringify({
+        type: "external_model_prompt_response",
+        data: {
+          contract_version: 2,
+          session_id: input.sessionId,
+          request_id: input.requestId,
+          review_nonce: input.reviewNonce,
+          binding_digest: input.bindingDigest,
+          approved: input.approved,
+          final_payload: input.approved ? input.finalPayload : "",
+        },
+      }));
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   sendHumanInteractionResponse(requestId: string, sessionId: string, result: Record<string, unknown>): boolean {

@@ -13,8 +13,10 @@ import uuid
 from pathlib import Path
 from urllib.parse import urlencode
 
-from fastapi import Depends, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse, Response
+from src.api.operations import Depends
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import FileResponse, JSONResponse, Response
 
 from ..services.storage_roots import assert_no_links
 from . import production, service

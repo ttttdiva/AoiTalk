@@ -496,6 +496,7 @@ class SubprocessManagedToolExecutionAdapter(ManagedToolExecutionAdapter):
                 "SYSTEMROOT",
                 "SystemRoot",
                 "WINDIR",
+                "PROGRAMDATA",
                 "TEMP",
                 "TMP",
                 "HOME",

@@ -25,6 +25,11 @@ class GenerationBudget:
     max_requests: int | None = None
     track_request_count: bool = False
     interruptible_transport: bool = False
+    # SDK timeout used for an interruptible request when this budget carries no
+    # wall-clock deadline of its own (``timeout_seconds is None``).  A request
+    # made interruptible only so that a Run stop can end it keeps the timeout
+    # of the client it replaces instead of silently waiting forever.
+    transport_timeout: Any = None
     parent: GenerationBudget | None = field(default=None, repr=False)
     request_lock: Any = field(default_factory=threading.Lock, repr=False)
     # Request-local command ceiling; None keeps every legacy caller inactive.

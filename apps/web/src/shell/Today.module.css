@@ -1,0 +1,37 @@
+.daily {
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 0 12px 12px;
+  font-size: var(--text-item);
+  font-variant-numeric: tabular-nums;
+}
+.daily p { margin: 8px; }
+.overview, .stats {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px;
+  padding-inline: 8px;
+}
+.overview button { color: var(--primary); padding: 4px 6px; }
+.stats {
+  border-block: 1px solid var(--border);
+  margin-block: 4px 8px;
+  padding-block: 8px;
+  color: var(--muted-foreground);
+  font-size: var(--text-support);
+}
+.stats strong { color: var(--foreground); font-size: var(--text-item); }
+.hit {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  width: 100%;
+  gap: 3px;
+  padding: 8px;
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+.hit > span { color: var(--muted-foreground); font-size: var(--text-support); }
+.hit [data-reason='計測中'] { color: var(--primary); }
+.hit [data-reason='期限超過'] { color: var(--destructive); }

@@ -1,0 +1,51 @@
+{
+  "name": "@aoitalk/web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.12"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "build:chibi-webview": "vite build --config vite.chibi-webview.config.ts",
+    "build:life-webview": "vite build --config vite.life-webview.config.ts",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit",
+    "lint": "oxlint --deny-warnings src",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@codemirror/autocomplete": "6.20.1",
+    "@codemirror/commands": "6.10.3",
+    "@codemirror/lang-css": "6.3.1",
+    "@codemirror/lang-html": "6.4.11",
+    "@codemirror/lang-javascript": "6.2.5",
+    "@codemirror/lang-json": "6.0.2",
+    "@codemirror/lang-markdown": "6.5.0",
+    "@codemirror/lang-python": "6.2.1",
+    "@codemirror/language": "6.12.3",
+    "@codemirror/search": "6.6.0",
+    "@codemirror/state": "6.6.0",
+    "@codemirror/theme-one-dark": "6.1.3",
+    "@codemirror/view": "6.41.0",
+    "@solidjs/web": "^2.0.5",
+    "mermaid": "^11.17.2",
+    "solid-js": "^2.0.5"
+  },
+  "devDependencies": {
+    "@solidjs/diagnostics": "^2.0.5",
+    "@solidjs/testing-library": "1.0.0-rc.2",
+    "@solidjs/vite-plugin": "^3.0.1",
+    "@testing-library/jest-dom": "^7.0.0",
+    "@types/node": "^24.19.5",
+    "eslint-plugin-solid": "~0.20.1",
+    "jsdom": "^31.2.0",
+    "oxlint": "~1.97.0",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.2",
+    "vitest": "^5.1.2"
+  },
+  "packageManager": "pnpm@12.29.0"
+}

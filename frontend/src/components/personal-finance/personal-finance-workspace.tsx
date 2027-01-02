@@ -1,9 +1,12 @@
 "use client";
+import { Input } from "@/components/ui/input";
 
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import Link from "next/link";
 import { Button } from "@/components/ui/button";
 import { useCurrentUserId } from "@/components/providers/swr-global-provider";
 import { FinanceReceiptReview } from "@/components/finance-receipts/finance-receipt-review";
+import { FinanceEntryDetail } from "@/components/finance-import/finance-entry-detail";
 import { PersonalAgentInvocationPanel } from "./personal-agent-invocation-panel";
 import {
   isAmbiguousFinanceWrite,
@@ -58,6 +61,8 @@ export function PersonalFinanceWorkspace() {
   const [entries, setEntries] = useState<FinanceEntry[]>([]);
   const [datasets, setDatasets] = useState<FinanceDatasetOut[]>([]);
   const [loading, setLoading] = useState(true);
+  const [listError, setListError] = useState<string | null>(null);
+  const [reloadVersion, setReloadVersion] = useState(0);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const [draft, setDraft] = useState<EntryDraft>({
@@ -86,13 +91,19 @@ export function PersonalFinanceWorkspace() {
 
   async function reloadLists(scope: string, epoch: number, signal?: AbortSignal) {
     if (!scope) return;
-    const [entryPage, datasetPage] = await Promise.all([
-      personalFinanceApi.entries(signal),
-      personalFinanceApi.datasets(signal),
-    ]);
-    if (epoch !== listEpoch.current || ownerRef.current !== scope) return;
-    setEntries(entryPage.entries);
-    setDatasets(datasetPage.datasets);
+    try {
+      const [entryPage, datasetPage] = await Promise.all([
+        personalFinanceApi.entries(signal),
+        personalFinanceApi.datasets(signal),
+      ]);
+      if (epoch !== listEpoch.current || ownerRef.current !== scope) return;
+      setEntries(entryPage.entries);
+      setDatasets(datasetPage.datasets);
+      setListError(null);
+    } catch (error) {
+      if (!signal?.aborted && epoch === listEpoch.current && ownerRef.current === scope) setListError(errorMessage(error));
+      throw error;
+    }
   }
 
   // Clear owner-scoped private state before the owner transition can paint.
@@ -114,6 +125,7 @@ export function PersonalFinanceWorkspace() {
       setEntryConfirmed(false);
       setDatasetConfirmed(false);
       setMessage("");
+      setListError(null);
     }
     const epoch = ++listEpoch.current;
     const controller = new AbortController();
@@ -124,14 +136,13 @@ export function PersonalFinanceWorkspace() {
       setMessage("ログイン状態を確認してください");
       return () => controller.abort();
     }
-    void reloadLists(ownerKey, epoch, controller.signal).catch((error: unknown) => {
-      if (controller.signal.aborted || epoch !== listEpoch.current || ownerRef.current !== ownerKey) return;
-      setMessage(errorMessage(error));
+    void reloadLists(ownerKey, epoch, controller.signal).catch(() => {
+      // The scoped list loader records this error; do not overwrite action feedback.
     }).finally(() => {
       if (!controller.signal.aborted && epoch === listEpoch.current && ownerRef.current === ownerKey) setLoading(false);
     });
     return () => controller.abort();
-  }, [ownerKey]);
+  }, [ownerKey, reloadVersion]);
 
   useEffect(() => {
     const epoch = ++summaryEpoch.current;
@@ -294,33 +305,36 @@ export function PersonalFinanceWorkspace() {
   const entryPreviewCurrent = !!preview && previewRowKey === JSON.stringify(draft);
 
   return (
-    <div className="mx-auto max-w-5xl space-y-6 p-4 text-sm" data-testid="personal-finance-workspace">
-      <header><h1 className="text-xl font-semibold">個人財務</h1></header>
+    <div className="mx-auto w-full min-w-0 max-w-5xl space-y-4 p-4 text-sm" data-testid="personal-finance-workspace">
+      <header className="flex flex-wrap items-center justify-between gap-2">
+        <h1 className="text-xl font-semibold">個人財務</h1>
+        <Link href="/personal-finance/import" className="text-primary underline">明細ファイルの取込・重複の確認</Link>
+      </header>
       {message && <p role="status" aria-live="polite">{message}</p>}
 
       <section className="space-y-3 rounded-lg border p-4" aria-labelledby="finance-entry-title">
         <h2 id="finance-entry-title" className="font-semibold">本人確認済み明細</h2>
         <fieldset className="grid gap-3 sm:grid-cols-2" disabled={busy || !ownerKey || pendingEntry !== null}>
           <label className="grid gap-1">日付
-            <input type="date" aria-label="明細の日付" value={draft.occurred_on} onChange={(event) => changeDraft({ occurred_on: event.target.value })} />
+            <Input type="date" aria-label="明細の日付" value={draft.occurred_on} onChange={(event) => changeDraft({ occurred_on: event.target.value })} />
           </label>
           <label className="grid gap-1">区分
             {/* eslint-disable-next-line no-restricted-syntax -- the compact owner-only entry form preserves native keyboard/form behavior. */}
-            <select aria-label="明細の区分" value={draft.kind} onChange={(event) => changeDraft({ kind: event.target.value as EntryDraft["kind"] })}>
+            <select className="h-8 w-full min-w-0 rounded-lg border border-input bg-card px-2 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50" aria-label="明細の区分" value={draft.kind} onChange={(event) => changeDraft({ kind: event.target.value as EntryDraft["kind"] })}>
               <option value="expense">支出</option><option value="income">収入</option>
             </select>
           </label>
           <label className="grid gap-1">金額（最小単位の整数）
-            <input aria-label="明細の金額" inputMode="numeric" value={draft.amount_minor ? String(draft.amount_minor) : ""} onChange={(event) => changeDraft({ amount_minor: /^\d+$/.test(event.target.value) ? Number(event.target.value) : 0 })} />
+            <Input aria-label="明細の金額" inputMode="numeric" value={draft.amount_minor ? String(draft.amount_minor) : ""} onChange={(event) => changeDraft({ amount_minor: /^\d+$/.test(event.target.value) ? Number(event.target.value) : 0 })} />
           </label>
           <label className="grid gap-1">通貨
-            <input aria-label="明細の通貨" maxLength={3} value={draft.currency} onChange={(event) => changeDraft({ currency: event.target.value.toUpperCase() })} />
+            <Input aria-label="明細の通貨" maxLength={3} value={draft.currency} onChange={(event) => changeDraft({ currency: event.target.value.toUpperCase() })} />
           </label>
           <label className="grid gap-1">口座の別名
-            <input aria-label="明細の口座別名" maxLength={64} value={draft.account_alias} onChange={(event) => changeDraft({ account_alias: event.target.value })} />
+            <Input aria-label="明細の口座別名" maxLength={64} value={draft.account_alias} onChange={(event) => changeDraft({ account_alias: event.target.value })} />
           </label>
           <label className="grid gap-1">分類
-            <input aria-label="明細の分類" maxLength={80} value={draft.category ?? ""} onChange={(event) => changeDraft({ category: event.target.value || null })} />
+            <Input aria-label="明細の分類" maxLength={80} value={draft.category ?? ""} onChange={(event) => changeDraft({ category: event.target.value || null })} />
           </label>
         </fieldset>
         <Button type="button" variant="outline" disabled={busy || !validDraft(draft) || pendingEntry !== null} onClick={() => void prepareEntry()}>
@@ -350,13 +364,24 @@ export function PersonalFinanceWorkspace() {
       <section className="space-y-3 rounded-lg border p-4" aria-labelledby="finance-entries-title">
         <h2 id="finance-entries-title" className="font-semibold">記録済み明細</h2>
         {loading && <p>読み込み中…</p>}
-        {!loading && entries.length === 0 && <p>明細はありません。</p>}
+        {listError && <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/5 p-2.5 text-destructive"><span>明細・集計対象を取得できませんでした。{listError}</span><Button type="button" size="sm" variant="outline" disabled={loading || busy || !ownerKey} onClick={() => setReloadVersion(v => v + 1)}>再試行</Button></div>}
+        {!loading && !listError && ownerKey && entries.length === 0 && <p className="text-muted-foreground">明細はありません。</p>}
         <ul className="space-y-2">
           {entries.map((entry) => (
             <li key={entry.row_ref} className="flex items-start gap-2 rounded border p-2">
               {/* eslint-disable-next-line no-restricted-syntax -- existing row selection field; preserve its stable label contract. */}
               <input aria-label={`${entry.occurred_on} ${entry.amount_minor}をdatasetに選択`} type="checkbox" checked={selectedRows.includes(entry.row_ref)} disabled={busy || pendingDataset !== null} onChange={() => toggleRow(entry.row_ref)} />
-              <span>{entry.occurred_on}・{entry.kind === "income" ? "収入" : "支出"}・{entry.amount_minor} {entry.currency}・{entry.account_alias}{entry.category ? `・${entry.category}` : ""}</span>
+              <div className="min-w-0 flex-1 space-y-2">
+                <span className="block">{entry.occurred_on}・{entry.kind === "income" ? "収入" : "支出"}・{entry.amount_minor} {entry.currency}・{entry.account_alias}{entry.category ? `・${entry.category}` : ""}</span>
+                <FinanceEntryDetail
+                  entry={entry}
+                  onChanged={() => {
+                    setSelectedRows([]);
+                    setMessage("訂正を記録しました。元の行と出典は履歴に残っています。");
+                    void reloadLists(ownerKey, ++listEpoch.current);
+                  }}
+                />
+              </div>
             </li>
           ))}
         </ul>
@@ -384,13 +409,13 @@ export function PersonalFinanceWorkspace() {
         <h2 id="finance-summary-title" className="font-semibold">accepted dataset のsummary</h2>
         <label className="grid max-w-xs gap-1">dataset
           {/* eslint-disable-next-line no-restricted-syntax -- the compact owner-only summary picker preserves native keyboard/form behavior. */}
-          <select aria-label="summary対象dataset" value={selectedDatasetRef} disabled={busy || pendingDataset !== null} onChange={(event) => setSelectedDatasetRef(event.target.value)}>
+          <select className="h-8 w-full min-w-0 rounded-lg border border-input bg-card px-2 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50" aria-label="summary対象dataset" value={selectedDatasetRef} disabled={busy || pendingDataset !== null} onChange={(event) => setSelectedDatasetRef(event.target.value)}>
             <option value="">選択してください</option>
             {datasets.map((dataset) => <option key={dataset.dataset_ref} value={dataset.dataset_ref}>{dataset.member_count}件・{dataset.complete ? "全明細" : "一部"}・{dataset.dataset_ref.slice(-6)}</option>)}
           </select>
         </label>
         <label className="grid max-w-xs gap-1">対象月
-          <input aria-label="summary対象月" type="month" value={month} onChange={(event) => setMonth(event.target.value)} />
+          <Input aria-label="summary対象月" type="month" value={month} onChange={(event) => setMonth(event.target.value)} />
         </label>
         {summaryLoading && <p>summary を計算中…</p>}
         {summary && (

@@ -223,7 +223,9 @@ def save_text(root: StorageRoot, path: str, content: str, etag: str | None) -> d
                 temporary.unlink(missing_ok=True)
             except (OSError, StorageError):
                 pass
-        return {"path": path, "etag": _etag(destination.stat())}
+        info = destination.stat()
+        return {"path": path, "etag": _etag(info),
+                "modified_at": datetime.fromtimestamp(info.st_mtime, timezone.utc).isoformat()}
 
 
 def mkdir(root: StorageRoot, path: str) -> dict:
@@ -236,7 +238,11 @@ def mkdir(root: StorageRoot, path: str) -> dict:
             destination.mkdir()
         except FileExistsError as exc:
             raise StorageError("file_conflict", "同名のファイルまたはフォルダがあります", 409) from exc
-        return {"path": path}
+        try:
+            modified = datetime.fromtimestamp(destination.lstat().st_mtime, timezone.utc).isoformat()
+        except (OSError, OverflowError, ValueError):
+            modified = None
+        return {"path": path, "modified_at": modified}
 
 
 def move(root: StorageRoot, source: str, destination: str) -> dict:
@@ -310,14 +316,34 @@ def restore(root: StorageRoot, tid: str, owner: str, admin: bool = False) -> dic
         return {"path": item["path"]}
 
 
+def upload_directory(root: StorageRoot, *, create: bool = True) -> Path:
+    return _ensure_internal_directory(root, "uploads") if create else _internal(root, "uploads")
+
+
+def publish_upload(root: StorageRoot, folder: str, name: str, source: Path) -> dict:
+    """Publish either an uploaded part or a spooled multipart file on this mount."""
+    if len(relative_parts(name)) != 1:
+        raise StorageError("invalid_path", "無効なファイル名です", 400)
+    path = f"{folder}/{name}" if folder else name
+    with _write_lock(root):
+        directory = upload_directory(root, create=False)
+        if not source.is_relative_to(directory) or not assert_no_links(source).is_file():
+            raise StorageError("unsafe_file", "無効なアップロード元です", 403)
+        destination = _check_destination(root, path, None)
+        check_io_cancelled()
+        os.replace(source, destination)
+        info = destination.stat()
+        return {"path": path, "name": name, "etag": _etag(info), "size_bytes": info.st_size}
+
+
 def start_upload(root: StorageRoot, path: str, size: int, owner: str, etag: str | None = None) -> dict:
-    maximum = int(os.environ.get("AOITALK_STORAGE_MAX_FILE_BYTES", str(1024 ** 4)))
-    if type(size) is not int or size < 0 or size > maximum:
-        raise StorageError("upload_too_large", "アップロードサイズが上限を超えています", 413)
+    """Keep the original session contract for older mobile clients."""
+    if type(size) is not int or size < 0:
+        raise StorageError("invalid_upload_size", "アップロードサイズが無効です", 400)
     with _write_lock(root):
         _check_destination(root, path, etag)
         uid = uuid.uuid4().hex
-        directory = _ensure_internal_directory(root, "uploads")
+        directory = upload_directory(root)
         metadata = {"path": path, "size": size, "owner": owner, "etag": etag,
                     "created_at": datetime.now(timezone.utc).isoformat()}
         with (directory / f"{uid}.part").open("xb"):

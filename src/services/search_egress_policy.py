@@ -18,6 +18,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from typing import Any, Mapping
+from .. import feature_modules
 from urllib.parse import urlsplit
 
 
@@ -36,15 +37,22 @@ HOSTED_SEARCH_ENGINES = frozenset(
         "openai_search",
         "grok",
         "xai",
-        "grok_x_search",
+        *feature_modules.names("hosted_search_engines"),
     }
 )
 PUBLIC_SEARCH_ENGINES = frozenset(
     {
         "duckduckgo",
+        "exa",
         "ddg",
         "yahoo",
         "yahoo_realtime",
+        "grok_build",
+        # edition:personal begin personal-ai
+        "grok_bot",
+        # edition:personal end personal-ai
+        "grok_web",
+        *feature_modules.names("public_search_engines"),
         "wikipedia",
         "arxiv",
         "openalex",
@@ -177,7 +185,7 @@ def _configured_credential(config: Any, engine: str) -> str:
             value = os.getenv("AOITALK_SEARCH_OPENAI_API_KEY")
         if value is None:
             value = os.getenv("OPENAI_API_KEY")
-    elif normalized in {"grok", "xai", "grok_x_search"}:
+    elif normalized in {"grok", "xai", *feature_modules.names("grok_key_engines")}:
         value = _first_config_value(
             config,
             (
@@ -413,7 +421,7 @@ def check_search_egress(
         return SearchEgressDecision(
             allowed=True,
             engine=engine,
-            credential_present=bool(str(credential if credential is not None else _configured_credential(config, engine)).strip()),
+            credential_present=engine != "exa" and bool(str(credential if credential is not None else _configured_credential(config, engine)).strip()),
             endpoint_local=_endpoint_is_local(endpoint),
         )
 

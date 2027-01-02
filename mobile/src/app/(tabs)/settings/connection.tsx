@@ -35,6 +35,7 @@ import {
   normalizePortalUrl,
 } from "../../../lib/portal-auth";
 import { getRequestAuthHeaders } from "../../../lib/auth-headers";
+import { releaseServerPowerHold } from "../../../lib/server-power/hold";
 import { CredentialTargetError } from "../../../lib/credential-target";
 import { normalizeApiUrl, requireConfiguredApiUrl } from "../../../lib/api-url";
 import type { AuthStatus } from "@aoi-talk/mobile-gateway-auth";
@@ -296,6 +297,8 @@ export default function SettingsConnectionScreen() {
       // Persist the edited route before probing it so the target namespace is
       // inside the current durable routing boundary.
       if (!(await handleSaveRouting())) return;
+      // 接続先の確認は明示的な利用なので、停止ホールドを解除して通信する。
+      await releaseServerPowerHold();
       // This is an explicit read-only user action. No app JWT is exposed to
       // the identity challenge; the builder returns credentials only after
       // the signed proof is verified and the primary pin is accepted.

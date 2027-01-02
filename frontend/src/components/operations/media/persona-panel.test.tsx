@@ -139,6 +139,43 @@ describe("MediaPersonaPanel (one persona's settings)", () => {
     expect(screen.getByTestId("character-resources")).toBeInTheDocument();
   });
 
+  // jsdom has no layout engine, so the narrow-card regressions are pinned by the classes that prevent them:
+  // a <fieldset> defaults to min-width:min-content (a long file name would widen it past the card, which clips
+  // with overflow-hidden), and grid/flex children default to min-width:auto (same push-out).
+  it("lets long file names and identifiers shrink inside a narrow card instead of widening it", async () => {
+    const detail = createdDetail();
+    const longName = "CHARACTER_INTERPRETATION_DB_reference_image_final_v2_long_filename.md";
+    vi.mocked(mediaOperationsApi.getCharacter).mockResolvedValue({
+      ...detail,
+      current_revision: { ...detail.current_revision, creative_direction: `- \`${longName}\``, voice: longName },
+    } as never);
+    vi.mocked(mediaOperationsApi.listPersonaResources).mockResolvedValue([
+      { id: "resource-1", label: longName, resource_kind: "reference_image" },
+    ] as never);
+    render(<MediaPersonaPanel personaId="persona-id" />);
+
+    const form = await screen.findByTestId("character-form");
+    expect(form).toHaveClass("@container");
+    const outer = form.querySelector(":scope > fieldset");
+    expect(outer).toHaveClass("min-w-0");
+    for (const fieldset of Array.from(form.querySelectorAll("fieldset"))) expect(fieldset).toHaveClass("min-w-0");
+
+    const fields = Array.from(form.querySelectorAll<HTMLElement>("[data-field-key]"));
+    expect(fields.length).toBeGreaterThan(0);
+    for (const field of fields) expect(field.parentElement).toHaveClass("min-w-0");
+
+    // Column count follows the card width (container query), not the viewport: a narrow card stays one column.
+    const grids = Array.from(form.querySelectorAll<HTMLElement>(".grid")).filter(grid => grid.className.includes("gap-3"));
+    expect(grids.length).toBeGreaterThan(0);
+    for (const grid of grids) {
+      expect(grid).toHaveClass("@md:grid-cols-2");
+      expect(grid.className).not.toMatch(/(^|\s)sm:grid-cols-2/);
+    }
+
+    const label = await screen.findByText(longName, { selector: "[data-testid='character-resource-resource-1'] span" });
+    expect(label).toHaveClass("min-w-0", "break-all");
+  });
+
   it("saves only the edited fields and can revert unsaved edits", async () => {
     const user = userEvent.setup();
     render(<MediaPersonaPanel personaId="persona-id" />);

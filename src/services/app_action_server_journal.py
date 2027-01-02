@@ -170,7 +170,7 @@ def _run_namespace_for(journal_path: Path, run_id: str | UUID) -> tuple[Path, Pa
         return None
     namespace = _lexical_path(journal_path).parent
     run_root = namespace / f"run_{run_text}"
-    if namespace.name != "_app_action_runs":
+    if namespace.name != "_app_action_runs" and namespace.parts[-3:] != (".aoitalk", "apps", "action_runs"):
         return None
     return namespace, run_root
 
@@ -429,8 +429,21 @@ class ServerActionJournal:
         with self._lock:
             self._connection.close()
 
-    @staticmethod
-    def _row(row: sqlite3.Row | None) -> dict[str, Any] | None:
+    def _relocated_path(self, value: str) -> str:
+        """Translate journal-owned paths after an offline namespace rename."""
+        namespace = self.path.parent
+        if namespace.parts[-3:] != (".aoitalk", "apps", "action_runs") or not os.path.isabs(value):
+            return value
+        old = namespace.parents[2] / "_app_action_runs"
+        try:
+            relative = Path(value).relative_to(old)
+        except ValueError:
+            return value
+        if ".." in relative.parts or not relative.parts or not relative.parts[0].startswith("run_"):
+            return value
+        return str(namespace / relative)
+
+    def _row(self, row: sqlite3.Row | None) -> dict[str, Any] | None:
         if row is None:
             return None
         result = dict(row)
@@ -443,6 +456,14 @@ class ServerActionJournal:
         result["result_present"] = raw_result_json is not None
         result["result"] = _parse_json(raw_result_json, fallback={})
         result["output_files"] = _parse_json(result.pop("output_files_json", None), fallback=[])
+        for key in ("runtime_root", "input_path", "output_path", "output_manifest_path", "log_path"):
+            if isinstance(result.get(key), str):
+                result[key] = self._relocated_path(result[key])
+        for item in result["output_files"]:
+            if isinstance(item, dict):
+                for key in ("path", "source_path", "remote_ref"):
+                    if isinstance(item.get(key), str):
+                        item[key] = self._relocated_path(item[key])
         result["spawn_claimed"] = bool(result.get("spawn_claimed"))
         result["stop_requested"] = bool(result.get("stop_requested"))
         result["ready"] = bool(result.get("ready"))
@@ -859,14 +880,14 @@ class ServerActionJournal:
             ).fetchall()
         for other in rows:
             try:
-                other_root = _lexical_path(str(other[1])).parent
+                other_root = _lexical_path(self._relocated_path(str(other[1]))).parent
             except (OSError, TypeError, ValueError):
                 return True
             for value in (other[index] for index in range(1, 6)):
                 if not isinstance(value, str) or not value:
                     continue
                 try:
-                    candidate = _lexical_path(value)
+                    candidate = _lexical_path(self._relocated_path(value))
                 except (OSError, TypeError, ValueError):
                     return True
                 if _paths_overlap(candidate, run_root):
@@ -880,7 +901,7 @@ class ServerActionJournal:
                         value = item.get(key)
                         if not isinstance(value, str) or not value:
                             continue
-                        candidate = _lexical_path(value) if os.path.isabs(value) else other_root / value
+                        candidate = _lexical_path(self._relocated_path(value)) if os.path.isabs(value) else other_root / value
                         if _paths_overlap(candidate, run_root):
                             return True
         return False

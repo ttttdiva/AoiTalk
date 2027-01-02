@@ -1,0 +1,10 @@
+.page { padding: 24px; overflow: auto; overflow-wrap: anywhere; }
+.head, .split { max-width: 52rem; margin-inline: auto; }
+.head { display: flex; gap: 8px; align-items: center; justify-content: space-between; margin-bottom: 24px; }
+.split { display: grid; grid-template-columns: minmax(12rem, 1fr) minmax(0, 2fr); gap: 24px; }
+.split nav, .split form, .split label { display: grid; gap: 12px; align-content: start; }
+.split nav button { flex-wrap: wrap; justify-content: space-between; text-align: start; }
+.split nav button[aria-current] { background: var(--accent); color: var(--accent-foreground); }
+.split label { gap: 6px; }
+.split form button { justify-self: start; }
+@media(max-width:760px) { .split { grid-template-columns: minmax(0,1fr); } }

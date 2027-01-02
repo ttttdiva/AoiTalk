@@ -1,11 +1,12 @@
 """Translate scoped filesystem failures without changing existing auth errors."""
-from fastapi import HTTPException, Request
-from fastapi.routing import APIRoute
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from src.api.operations import Operation
 
 from ..services.storage_io import StorageError
 
 
-class StorageErrorRoute(APIRoute):
+class StorageErrorRoute(Operation):
     def get_route_handler(self):
         original = super().get_route_handler()
         async def handler(request: Request):

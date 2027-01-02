@@ -11,6 +11,7 @@
 
 import { create } from 'zustand';
 import NetInfo, { type NetInfoState } from '@react-native-community/netinfo';
+import { isServerPowerHeld } from '../lib/server-power/hold';
 
 interface NetworkStoreState {
   /**
@@ -31,6 +32,8 @@ interface NetworkStoreState {
   start: () => void;
   stop: () => void;
   setServerReachable: (ok: boolean) => void;
+  /** 到達性を「未確認」に戻し、次の通信で確かめ直せるようにする。 */
+  resetServerReachability: () => void;
   setSafeLifecycle: (state: SafeLifecycle, errorCode?: string | null) => void;
 }
 
@@ -139,6 +142,9 @@ export const useNetworkStore = create<NetworkStoreState>((set, get) => ({
       return { serverReachable: ok, serverCheckedAt: now, lastChange: now };
     }),
 
+  resetServerReachability: () =>
+    set({ serverReachable: false, serverCheckedAt: null, lastChange: Date.now() }),
+
   setSafeLifecycle: (safeLifecycle, safeLifecycleError = null) =>
     set((state) => {
       if (
@@ -156,6 +162,8 @@ export const useNetworkStore = create<NetworkStoreState>((set, get) => ({
  */
 export function isServerKnownUnreachable(maxAgeMs = 30_000): boolean {
   const state = useNetworkStore.getState();
+  // このアプリから停止したサーバーは、解除されるまで到達できないものとして扱う。
+  if (isServerPowerHeld()) return state.connected !== false;
   return (
     state.connected !== false &&
     state.serverReachable === false &&
@@ -173,5 +181,5 @@ export function isServerKnownUnreachable(maxAgeMs = 30_000): boolean {
  * short-lived pre-request gate, and a physical network transition clears it.
  */
 export function canAttemptAoiTalkServer(maxAgeMs = 30_000): boolean {
-  return hasAoiTalkNetworkPath() && !isServerKnownUnreachable(maxAgeMs);
+  return !isServerPowerHeld() && hasAoiTalkNetworkPath() && !isServerKnownUnreachable(maxAgeMs);
 }

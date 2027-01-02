@@ -1,4 +1,4 @@
-"""無料Teamのターン固定・安全フォールバック対応LLM proxy。"""
+"""Free Teamのターン固定・安全フォールバック対応LLM proxy。"""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import asyncio
 import concurrent.futures
 import contextvars
 from contextlib import nullcontext
+from decimal import Decimal, ROUND_CEILING
 import inspect
 import json
 import time
@@ -14,8 +15,10 @@ from typing import Any, Awaitable, Callable, Dict, Generator, Optional
 from ..memory.history import HistoryManager
 from ..services.free_team_service import (
     FreeTeamCooldownWait,
+    FreeTeamCreditAdmissionWait,
     FreeTeamQuotaExhausted,
     FreeTeamUnavailableError,
+    RequestBudgetInsufficient,
     acquire_route_lease,
     finalize_route_lease,
     free_team_profile,
@@ -24,6 +27,7 @@ from ..services.free_team_service import (
 )
 from ..services.turn_context import (
     AOITALK_HELP_ISOLATED_SYSTEM_PROMPT,
+    plain_generation_requires_help_prompt,
     get_turn_context,
     override_turn_context,
     reset_turn_context,
@@ -31,6 +35,15 @@ from ..services.turn_context import (
 from .context_snapshot import validate_context_manifest_metadata
 from .provider_capabilities import ProviderCapabilities
 from .generation_cancellation import cli_lease_termination_scope
+from .target_messages import (
+    _call_target_messages,
+    _call_target_method,
+    _cleanup_client,
+    _resolve_target_messages,
+    _resolve_target_method,
+    _split_role_messages,
+    disable_target_tools,
+)
 
 
 StreamCallback = Callable[[str, Dict[str, Any]], Awaitable[None]]
@@ -44,29 +57,6 @@ _UNVERIFIED_PLAIN_CLI_PROVIDERS = {
     "claude-cli",
     "grok-cli",
 }
-
-def disable_target_tools(target: Any) -> None:
-    """tool-free候補でtoolが偶発実行されないよう空registryを固定する。"""
-
-    from ..tools.registry import ToolRegistry
-
-    empty_registry = ToolRegistry()
-    setter = getattr(target, "set_tool_registry", None)
-    if callable(setter):
-        setter(empty_registry)
-    if hasattr(target, "_native_tools_enabled"):
-        target._native_tools_enabled = False
-    if hasattr(target, "_tool_registry"):
-        target._tool_registry = empty_registry
-    recreate_agent = getattr(target, "_create_character_agent", None)
-    if bool(getattr(target, "_lightweight_ephemeral_client", False)):
-        # Project Overview deliberately constructed this target without any
-        # Character state. Tool disabling must never resurrect that state.
-        if hasattr(target, "agent"):
-            target.agent = None
-    elif callable(recreate_agent) and hasattr(target, "agent"):
-        target.agent = recreate_agent()
-
 
 def _error_class(exc: BaseException) -> str:
     status = getattr(exc, "status_code", None) or getattr(exc, "status", None)
@@ -115,6 +105,41 @@ def _usage_from_client(client: Any) -> dict[str, Any]:
     }
 
 
+def _settle_guarded_gemini_usage(lease: Any, guard: Any, usage: dict[str, Any]) -> bool:
+    """Supply a conservative catalog charge only for a fully measured promo send."""
+    if lease.billing_mode != "promo_credit":
+        return False
+    usage.pop("usd", None)
+    if (
+        guard.requests != 1 or usage.get("requests") != 1
+        or usage.get("metrics_source") != "gemini.usage_metadata"
+    ):
+        return False
+    input_tokens = usage.get("input_tokens")
+    output_tokens = usage.get("output_tokens")
+    total_tokens = usage.get("total_tokens")
+    reasoning_tokens = usage.get("reasoning_tokens", 0)
+    if any(type(value) is not int or value < 0 for value in (
+        input_tokens, output_tokens, total_tokens, reasoning_tokens,
+    )) or not input_tokens or total_tokens < input_tokens + output_tokens:
+        return False
+    options = lease.provider_options
+    try:
+        input_rate = Decimal(str(options["input_usd_per_million"]))
+        output_rate = Decimal(str(options["output_usd_per_million"]))
+    except (ArithmeticError, KeyError, TypeError, ValueError):
+        return False
+    if any(not rate.is_finite() or rate <= 0 for rate in (input_rate, output_rate)):
+        return False
+    # Older SDKs omit thought counts. Any otherwise unattributed provider
+    # total is charged at the output rate, and implicit cache gets no discount.
+    billed_output = max(output_tokens + reasoning_tokens, total_tokens - input_tokens)
+    usage["usd"] = (
+        (input_tokens * input_rate + billed_output * output_rate) / Decimal("1000000")
+    ).quantize(Decimal("0.000001"), rounding=ROUND_CEILING)
+    return input_tokens > guard.input_limit or billed_output > guard.billed_output_limit
+
+
 def _target_generation_metadata(target: Any) -> dict[str, Any]:
     getter = getattr(target, "get_generation_metadata", None)
     try:
@@ -147,50 +172,6 @@ def _target_generation_metadata(target: Any) -> dict[str, Any]:
     return metadata
 
 
-def _resolve_target_method(target: Any, method_name: str) -> Callable[..., Any]:
-    """履歴非保存APIの未対応を、provider実行前に判定する。"""
-    method = getattr(target, method_name, None)
-    if not callable(method):
-        if method_name in {
-            "generate_plain_text_async",
-            "generate_memory_extraction_async",
-        }:
-            raise AttributeError(
-                f"無料Team候補が履歴非保存APIに対応していません: {method_name}"
-            )
-        method = getattr(target, "generate_response_async")
-    return method
-
-
-async def _call_target_method(
-    target: Any,
-    method_name: str,
-    prompt: str,
-    **kwargs: Any,
-) -> Any:
-    """候補clientが明示対応する引数だけを渡す。
-
-    旧Gemini/CLI実装は共通stream callbackを持たない。未対応引数による
-    TypeErrorを避け、tool副作用を観測できるかも同時に返す。
-    """
-
-    method = _resolve_target_method(target, method_name)
-    parameters = inspect.signature(method).parameters
-    accepts_kwargs = any(
-        parameter.kind == inspect.Parameter.VAR_KEYWORD
-        for parameter in parameters.values()
-    )
-    accepted = {
-        key: value
-        for key, value in kwargs.items()
-        if accepts_kwargs or key in parameters
-    }
-    result = method(prompt, **accepted)
-    if inspect.isawaitable(result):
-        result = await result
-    return result
-
-
 def _target_supports_stream_callback(target: Any, method_name: str) -> bool:
     method = getattr(target, method_name, None)
     if not callable(method):
@@ -204,15 +185,6 @@ def _target_supports_stream_callback(target: Any, method_name: str) -> bool:
     )
 
 
-async def _cleanup_client(client: Any) -> None:
-    cleanup = getattr(client, "cleanup", None)
-    if not callable(cleanup):
-        return
-    result = cleanup()
-    if inspect.isawaitable(result):
-        await result
-
-
 def project_free_team_target_config(config: Any, lease: Any) -> tuple[Any, dict[str, Any]]:
     """Project one Free Team lease onto a request-scoped provider config."""
 
@@ -221,22 +193,28 @@ def project_free_team_target_config(config: Any, lease: Any) -> tuple[Any, dict[
     provider = str(getattr(lease, "provider", "") or "").strip().lower()
     options = {
         **dict(getattr(lease, "provider_options", {}) or {}),
-        "max_output_tokens": int(getattr(lease, "max_output_tokens", 1) or 1),
+        **({"max_output_tokens": int(getattr(lease, "max_output_tokens", 1) or 1)}
+           if not getattr(lease, "provider_default_output", False) else {}),
     }
-    target_config = config
+    target_config = TargetConfig(config, {"route_billing.paid_route": None, "openai.billing_mode": "complimentary", "openrouter.billing_mode": "free"})
     if provider == "openrouter":
         options["_free_team_openrouter_request"] = True
+
     if provider == "gemini":
+        from .gemini_engine import GEMINI_FREE_TEAM_WIRE_CONFIG, GeminiFreeTeamWireGuard
+
         api_key = str(getattr(lease, "api_key", "") or "").strip()
         if not api_key:
             raise FreeTeamUnavailableError("free_team_gemini_credential_missing")
-        target_config = TargetConfig(config, {"gemini_api_key": api_key})
-    if (
-        provider == "openai"
-        and str(getattr(lease, "billing_mode", "paid") or "paid").strip().lower()
-        == "complimentary"
-    ):
-        target_config = TargetConfig(config, {"openai.billing_mode": "complimentary"})
+        guard = GeminiFreeTeamWireGuard(lease)
+        target_config = TargetConfig(target_config, {
+            "gemini_api_key": api_key,
+            "gemini.base_url": "https://generativelanguage.googleapis.com",
+            "memory.enabled": False,
+            GEMINI_FREE_TEAM_WIRE_CONFIG: guard,
+        })
+        if not guard.allow_functions:
+            options["enable_tools"] = False
     return target_config, options
 
 
@@ -371,6 +349,28 @@ class FreeTeamRoutingClient:
         # ambient character instructions during target synchronization.
         self._isolated_system_prompt_override = ""
 
+    def enable_adapter_memory(self, app_config: Any) -> None:
+        # WebUI owns persistence externally, but standalone chat adapters
+        # need a durable ConversationSession before a routed provider exists.
+        if self.memory_manager is not None or self._lightweight_ephemeral_client:
+            return
+        if not app_config.get("memory.enabled", True):
+            return
+        from ..memory.config import MemoryConfig
+        from ..memory.manager import ConversationMemoryManager
+
+        memory_config = MemoryConfig()
+        self.memory_manager = ConversationMemoryManager(
+            memory_config, app_config=app_config
+        )
+
+    def _strict_complimentary_only(self) -> bool:
+        from src.services.turn_context import get_turn_context
+
+        from ..services.chat_free_models import GEMINI_CHAT_POOLS
+        return bool(get_turn_context().job_id or self.config.get("runtime.free_team_strict_complimentary_only", False)
+                    or self.config.get("free_team.pool_id") in GEMINI_CHAT_POOLS)
+
     def set_session_context(self, user_id: str = "default_user", metadata: Any = None) -> None:
         self._isolated_system_prompt_override = ""
         self.session_user_id = user_id
@@ -417,15 +417,18 @@ class FreeTeamRoutingClient:
         return None
 
     def list_models(self) -> list[dict[str, Any]]:
-        return [{"id": "free-team", "label": "無料Team"}]
+        return [{"id": "free-team", "label": "Free Team"}]
 
     def health_check(self) -> dict[str, Any]:
         return {"ok": True, "provider": self.provider_label, "model": self.model_name}
 
-    def _sync_to_target(self, target: Any) -> None:
+    def _sync_to_target(self, target: Any, *, plain_system_prompt: str | None = None) -> None:
         isolated_controller_turn = bool(
             getattr(get_turn_context(), "suppress_automatic_context", False)
         )
+        isolated_system = (plain_system_prompt if plain_system_prompt
+                           and not plain_generation_requires_help_prompt()
+                           else AOITALK_HELP_ISOLATED_SYSTEM_PROMPT)
         for field in (
             "current_session_id",
             "current_project_id",
@@ -443,7 +446,7 @@ class FreeTeamRoutingClient:
             if hasattr(target, field):
                 value = getattr(self, field)
                 if isolated_controller_turn and field == "system_prompt":
-                    value = AOITALK_HELP_ISOLATED_SYSTEM_PROMPT
+                    value = isolated_system
                 elif isolated_controller_turn and field == "session_metadata":
                     value = {}
                 setattr(target, field, value)
@@ -500,8 +503,11 @@ class FreeTeamRoutingClient:
         isolated_prompt = str(
             getattr(self, "_isolated_system_prompt_override", "") or ""
         ).strip()
-        if isolated_controller_turn and not isolated_prompt:
-            isolated_prompt = AOITALK_HELP_ISOLATED_SYSTEM_PROMPT
+        if isolated_controller_turn:
+            if plain_system_prompt and not plain_generation_requires_help_prompt():
+                isolated_prompt = isolated_system
+            elif not isolated_prompt:
+                isolated_prompt = AOITALK_HELP_ISOLATED_SYSTEM_PROMPT
         if isolated_prompt:
             _set_isolated_prompt_on_target(target, isolated_prompt)
         elif self.system_prompt and hasattr(target, "set_system_prompt"):
@@ -531,14 +537,22 @@ class FreeTeamRoutingClient:
         stream_callback: Optional[StreamCallback] = None,
         steering_callback: Optional[SteeringCallback] = None,
         system_prompt: str | None = None,
-    ) -> str:
+        messages: list[dict[str, Any]] | None = None,
+        max_tokens: int | None = None,
+        job_tools: list[dict[str, Any]] | None = None,
+    ) -> Any:
         from .manager import create_llm_client_for_target
 
+        # ``chat`` answers caller-owned role messages (a Job Attempt owns its
+        # system prompt, transcript and text tool loop).  It never reads or
+        # writes the proxy's character, history or system prompt state.
+        native_job_turn = method_name == "job_native"
+        messages_turn = method_name == "chat" or native_job_turn
         isolated_controller_turn = bool(
             getattr(get_turn_context(), "suppress_automatic_context", False)
         )
         isolated_proxy_state: dict[str, Any] | None = None
-        if isolated_controller_turn:
+        if isolated_controller_turn and not messages_turn:
             isolated_proxy_state = {
                 "active_client": self._active_client,
                 "last_client": self._last_client,
@@ -553,7 +567,15 @@ class FreeTeamRoutingClient:
             self._last_generation_metadata = {}
         intent = main_route_intent(self.config)
         if intent.kind != "pool":
-            raise FreeTeamUnavailableError("無料Teamのルーティング設定が無効です")
+            raise FreeTeamUnavailableError("Free Teamのルーティング設定が無効です")
+        # Native Job calls are only supported on a pinned dedicated free
+        # Gemini candidate, never on a generic or paid/promo fallback pool.
+        if native_job_turn:
+            from .gemini_free_models import BY_POOL
+            pinned = BY_POOL.get(intent.pool_id)
+            if (pinned is None or not pinned.id.startswith("gemini-")
+                    or tuple(intent.candidate_ids) != (pinned.candidate_id,)):
+                raise FreeTeamUnavailableError("gemini_native_job_pool_unverified")
         required = {"text"}
         if image_data:
             required.add("vision")
@@ -584,8 +606,7 @@ class FreeTeamRoutingClient:
             )
         if tools_required:
             required.add("tools")
-        profile = free_team_profile(self.config)
-        max_fallbacks = max(0, min(10, int(profile.get("max_fallbacks") or 0)))
+        max_fallbacks = free_team_profile()["max_fallbacks"]
         excluded: set[str] = set()
         last_error: BaseException | None = None
         isolated_controller_turn = bool(
@@ -604,9 +625,13 @@ class FreeTeamRoutingClient:
             )
         reservation_prompt = _reservation_prompt(
             prompt,
+            messages=[dict(item) for item in messages or []],
+        ) if messages_turn else _reservation_prompt(
+            prompt,
             system_prompt=(
                 AOITALK_HELP_ISOLATED_SYSTEM_PROMPT
-                if isolated_controller_turn
+                if isolated_controller_turn and (
+                    method_name != "generate_plain_text_async" or plain_generation_requires_help_prompt())
                 else system_prompt or self.system_prompt
             ),
             messages=model_messages,
@@ -620,6 +645,7 @@ class FreeTeamRoutingClient:
         )
 
         provider_request_started_any = False
+        dedicated_attempted = False
         for fallback_count in range(max_fallbacks + 1):
             history_snapshot = {
                 "history": [dict(item) for item in self.history_manager.history],
@@ -645,11 +671,17 @@ class FreeTeamRoutingClient:
                     fallback_count=fallback_count,
                     config=self.config,
                     meter_per_request=True,
-                    strict_complimentary_only=bool(
-                        self.config.get("runtime.free_team_strict_complimentary_only", False)
+                    strict_complimentary_only=dedicated_attempted or self._strict_complimentary_only(),
+                    allow_gemini_promo=(
+                        not dedicated_attempted and bool(get_turn_context().job_id)
+                        and self.config.get("runtime.free_team_job_allow_gemini_promo") is True
                     ),
                 )
-            except (FreeTeamQuotaExhausted, FreeTeamCooldownWait):
+            except (FreeTeamQuotaExhausted, FreeTeamCooldownWait, FreeTeamCreditAdmissionWait) as exc:
+                from ..services.chat_free_models import GEMINI_CHAT_POOLS
+                if intent.pool_id in GEMINI_CHAT_POOLS and not provider_request_started_any:
+                    from ..services.agent_route_fallback_policy import RoutePreflightFailure
+                    raise RoutePreflightFailure("quota_exhausted") from exc
                 if provider_request_started_any:
                     if last_error is not None and _error_class(last_error) == "429":
                         # Preserve an explicit 429 so task-level retry policy
@@ -659,16 +691,29 @@ class FreeTeamRoutingClient:
                         "free_team_quota_changed_after_provider_attempt"
                     ) from None
                 raise
+            except FreeTeamUnavailableError as exc:
+                from ..services.chat_free_models import GEMINI_CHAT_POOLS
+                if intent.pool_id in GEMINI_CHAT_POOLS and not provider_request_started_any:
+                    from ..services.agent_route_fallback_policy import RoutePreflightFailure
+                    raise RoutePreflightFailure("provider_unavailable") from exc
+                raise
             excluded.add(lease.candidate_id)
+            dedicated = getattr(lease, "gemini_dedicated_free_key", False) is True
+            dedicated_attempted |= dedicated
             target: Any = None
             side_effect_started = False
+            output_started = False
             side_effect_observable = False
             provider_request_started = False
             termination_receipt = None
+            gemini_wire = None
+            lease_finalized = False
 
             async def monitored_callback(event_type: str, data: Dict[str, Any]) -> None:
-                nonlocal side_effect_started
+                nonlocal side_effect_started, output_started
                 normalized = str(event_type or "").lower()
+                if normalized == "stream_token":
+                    output_started = True
                 if "tool" in normalized and (
                     "start" in normalized or "call" in normalized or "execut" in normalized
                 ):
@@ -681,7 +726,7 @@ class FreeTeamRoutingClient:
                 self._last_route_metadata = lease.safe_metadata()
                 await self._publish_route_metadata(lease)
                 if (
-                    method_name == "generate_plain_text_async"
+                    method_name in {"generate_plain_text_async", "chat"}
                     and str(lease.provider or "").strip().lower()
                     in _UNVERIFIED_PLAIN_CLI_PROVIDERS
                 ):
@@ -703,8 +748,12 @@ class FreeTeamRoutingClient:
                 if method_name in {
                     "generate_plain_text_async",
                     "generate_memory_extraction_async",
+                    "chat",
+                    "job_native",
                 }:
                     target_provider_options["enable_tools"] = False
+                    if messages_turn:
+                        target_provider_options["lightweight_client"] = True
                 else:
                     target_enable_tools = self.config.get(
                         "runtime.target_enable_tools",
@@ -716,6 +765,12 @@ class FreeTeamRoutingClient:
                     target_provider_options["ephemeral_session_client"] = True
                 if self._lightweight_ephemeral_client:
                     target_provider_options["lightweight_client"] = True
+                if lease.provider == "gemini":
+                    from .gemini_engine import GEMINI_FREE_TEAM_WIRE_CONFIG
+
+                    gemini_wire = target_config.get(GEMINI_FREE_TEAM_WIRE_CONFIG)
+                    if not gemini_wire.allow_functions:
+                        target_provider_options["enable_tools"] = False
 
                 target = create_llm_client_for_target(
                     target_config,
@@ -725,22 +780,45 @@ class FreeTeamRoutingClient:
                     base_url=lease.base_url,
                     api_key=lease.api_key,
                     provider_options=target_provider_options,
+                    # A revision's factory fallback may switch to a paid main
+                    # route. All replacement targets need their own pool lease.
+                    allow_construction_fallback=False,
                 )
+                if gemini_wire is not None and getattr(target, "_wire_guard", None) is not gemini_wire:
+                    raise FreeTeamUnavailableError("gemini_wire_client_unverified")
                 # Missing history-free APIs prove this request was never
                 # sent. Detect them before marking the provider as started;
                 # exceptions inside an available method still retain holds.
-                _resolve_target_method(target, method_name)
-                self._sync_to_target(target)
+                if native_job_turn:
+                    # The executor owns function dispatch; this client sends
+                    # declarations only. No target runtime tools are enabled.
+                    if (lease.provider != "gemini" or lease.model != pinned.id
+                            or not gemini_wire or not gemini_wire.allow_functions
+                            or getattr(lease, "billing_mode", None) != "free_tier"
+                            or getattr(lease, "credential_profile_id", None) != "gemini-free"
+                            or not callable(getattr(target, "generate_job_native_async", None))):
+                        raise FreeTeamUnavailableError("gemini_native_job_lease_unverified")
+                elif messages_turn:
+                    _resolve_target_messages(target)
+                else:
+                    _resolve_target_method(target, method_name)
+                    self._sync_to_target(target, plain_system_prompt=(
+                        system_prompt if method_name == "generate_plain_text_async" else None))
                 if not tools_required:
                     disable_target_tools(target)
                 self._active_client = target
                 side_effect_observable = _target_supports_stream_callback(
                     target, method_name
                 )
+                from .route_billing import explicit_output_limit
+                wire_limit = explicit_output_limit(
+                    max_tokens, None if getattr(lease, "provider_default_output", False)
+                    else lease.max_output_tokens,
+                )
                 kwargs: dict[str, Any] = {}
                 if method_name == "generate_response_async":
                     kwargs = {
-                        "max_tokens": lease.max_output_tokens,
+                        "max_tokens": wire_limit,
                         "image_data": image_data,
                         "stream_callback": monitored_callback,
                         "steering_callback": steering_callback,
@@ -748,10 +826,13 @@ class FreeTeamRoutingClient:
                 elif method_name in {"generate_plain_text_async", "generate_memory_extraction_async"}:
                     kwargs = {
                         "system_prompt": system_prompt or self.system_prompt,
-                        "max_tokens": lease.max_output_tokens,
+                        "max_tokens": wire_limit,
+                        **({"image_data": image_data} if image_data else {}),
                     }
-                provider_request_started = True
-                provider_request_started_any = True
+                previous_provider_request_started_any = provider_request_started_any
+                if gemini_wire is None:
+                    provider_request_started = True
+                    provider_request_started_any = True
                 reservation_context_token = override_turn_context(
                     quota_reservation_id=str(lease.reservation_id),
                     billing_scope_id=(
@@ -762,20 +843,52 @@ class FreeTeamRoutingClient:
                 try:
                     with (cli_lease_termination_scope(lease) if lease.provider in CLI_PROVIDERS else nullcontext(None)) as termination_receipt:
                         response = await asyncio.wait_for(
-                            _call_target_method(target, method_name, prompt, **kwargs),
+                            target.generate_job_native_async(
+                                list(messages or []), tools=list(job_tools or []), max_tokens=wire_limit,
+                            ) if native_job_turn else (
+                                _call_target_messages(
+                                    target,
+                                    list(messages or []),
+                                    max_tokens=wire_limit,
+                                ) if messages_turn else _call_target_method(target, method_name, prompt, **kwargs)
+                            ),
                             timeout=max(1, lease.timeout_seconds),
                         )
                 finally:
                     reset_turn_context(reservation_context_token)
+                    if gemini_wire is not None:
+                        gemini_wire.close()
+                        provider_request_started = gemini_wire.requests > 0
+                        provider_request_started_any |= provider_request_started
                 latency_ms = (time.perf_counter() - started) * 1000
                 usage = _usage_from_client(target)
+                over_reservation = (
+                    gemini_wire is not None
+                    and _settle_guarded_gemini_usage(lease, gemini_wire, usage)
+                )
                 await finalize_route_lease(
                     lease,
                     actual_usage=usage,
-                    success=True,
+                    success=not over_reservation,
                     latency_ms=latency_ms,
                     termination_receipt=termination_receipt,
+                    **({
+                        "consume_reserved_on_failure": True,
+                        "error_class": "gemini_usage_exceeded_reservation",
+                    } if over_reservation else {}),
                 )
+                lease_finalized = True
+                if over_reservation:
+                    raise FreeTeamUnavailableError("gemini_usage_exceeded_reservation")
+                if messages_turn:
+                    # The target is request-scoped; keep its metadata and let
+                    # the finally block clean it up.
+                    self._last_route_metadata = lease.safe_metadata()
+                    self._last_generation_metadata = {
+                        **dict(_target_generation_metadata(target) or {}),
+                        "free_team_route": self._last_route_metadata,
+                    }
+                    return response if native_job_turn else str(response)
                 if not isolated_controller_turn:
                     self._sync_from_target(target)
                 target_metadata = _target_generation_metadata(target)
@@ -817,27 +930,80 @@ class FreeTeamRoutingClient:
                 raise
             except Exception as exc:
                 last_error = exc
-                error_class = _error_class(exc)
+                request_budget_denied = isinstance(exc, RequestBudgetInsufficient)
+                error_class = (
+                    "request_budget_insufficient"
+                    if request_budget_denied
+                    else _error_class(exc)
+                )
+                if request_budget_denied and not side_effect_started and not output_started:
+                    provider_request_started = False
+                    provider_request_started_any = previous_provider_request_started_any
+                if gemini_wire is not None and dedicated and provider_request_started:
+                    # google.api_core reports HTTP status through .code.
+                    from ..services.provider_failure_metadata import extract_provider_failure
+                    status = (extract_provider_failure(exc) or {}).get("http_status")
+                    if status in (401, 403, 404, 429):
+                        error_class = str(int(status))
+                    elif status and 500 <= status < 600:
+                        error_class = "5xx"
+                    from .gemini_free_models import BY_MODEL, rate_limit_scope
+                    if error_class == "429":
+                        lease.gemini_limited_models, lease.gemini_retry_after = rate_limit_scope(lease.model, exc)
+                    elif error_class in {"401", "403", "auth"}:
+                        lease.gemini_limited_models = frozenset(BY_MODEL)
+                    excluded.update(BY_MODEL[m].candidate_id for m in lease.gemini_limited_models)
                 reported_side_effect = getattr(
                     exc, "free_team_side_effect_started", None
                 )
                 if reported_side_effect is not None:
                     side_effect_started = bool(reported_side_effect)
                     side_effect_observable = True
-                await finalize_route_lease(
-                    lease,
-                    success=False,
-                    consume_reserved_on_failure=provider_request_started,
-                    error_class=error_class,
-                    termination_receipt=termination_receipt,
-                    latency_ms=(time.perf_counter() - started) * 1000,
+                if not lease_finalized:
+                    failure_usage = {}
+                    if gemini_wire is not None and target is not None and provider_request_started:
+                        try:
+                            failure_usage = _usage_from_client(target)
+                            _settle_guarded_gemini_usage(lease, gemini_wire, failure_usage)
+                        except Exception:
+                            failure_usage = {}
+                    await finalize_route_lease(
+                        lease,
+                        actual_usage=failure_usage or None,
+                        success=False,
+                        consume_reserved_on_failure=provider_request_started,
+                        error_class=error_class,
+                        termination_receipt=termination_receipt,
+                        latency_ms=(time.perf_counter() - started) * 1000,
+                    )
+                retryable = (
+                    error_class in {"429", "402", "5xx", "timeout", "connection"}
+                    or (request_budget_denied and not side_effect_started and not output_started)
                 )
-                retryable = error_class in {"429", "402", "5xx", "timeout", "connection"}
+                if dedicated and provider_request_started and error_class in {"401", "403", "auth", "404", "429", "5xx"}:
+                    from .frozen_candidate_transport import current_frozen_transport
+                    from .gemini_free_models import BY_POOL
+                    if intent.pool_id in BY_POOL:
+                        # A pinned pool has no second model. Preserve the provider
+                        # failure for Jobs; only a rejected first Chat send can
+                        # move on to the next frozen, non-paid candidate.
+                        transport = current_frozen_transport()
+                        if (transport and transport.chat and transport.permits_preflight_fallback()
+                                and gemini_wire.requests == 1 and not side_effect_started
+                                and not getattr(exc, "_aoitalk_output_already_emitted", False)
+                                and not output_started and not lease_finalized):
+                            from ..services.agent_route_fallback_policy import GeminiFreeRejection
+                            code = {"429": "rate_limited", "404": "model_unavailable"}.get(
+                                error_class, "provider_unavailable")
+                            raise GeminiFreeRejection(code, lease.gemini_limited_models) from exc
+                        raise
+                    retryable = True
                 tools_may_have_run_unobserved = (
                     "tools" in required and not side_effect_observable
                 )
                 if (
                     side_effect_started
+                    or (dedicated and (output_started or lease_finalized))
                     or tools_may_have_run_unobserved
                     or error_class == "timeout"
                     or not retryable
@@ -856,6 +1022,8 @@ class FreeTeamRoutingClient:
                     "last_model_transcript"
                 ]
             finally:
+                if gemini_wire is not None:
+                    gemini_wire.close()
                 self._active_client = None
                 if target is not None and target is not self._last_client:
                     await _cleanup_client(target)
@@ -875,7 +1043,7 @@ class FreeTeamRoutingClient:
 
         if last_error:
             raise last_error
-        raise FreeTeamUnavailableError("無料Teamの利用可能枠がありません")
+        raise FreeTeamUnavailableError("Free Teamの利用可能枠がありません")
 
     async def _publish_route_metadata(self, lease: Any) -> None:
         """実候補をroot Agent Runへ安全なmetadataとして反映する。"""
@@ -897,9 +1065,9 @@ class FreeTeamRoutingClient:
                 )
                 await AgentRunService().record_event(
                     run_id,
-                    "agent_team.route_selected",
+                    "route.selected",
                     status="running",
-                    message="無料Teamの実行候補を選択しました",
+                    message="Free Teamの実行候補を選択しました",
                     payload=route_metadata,
                 )
         except Exception:
@@ -946,10 +1114,19 @@ class FreeTeamRoutingClient:
         )
 
     async def generate_plain_text_async(
-        self, prompt: str, *, system_prompt: Optional[str] = None
+        self,
+        prompt: str,
+        *,
+        system_prompt: Optional[str] = None,
+        max_tokens: Optional[int] = None,
+        image_data: dict | None = None,
     ) -> str:
         return await self._execute(
-            "generate_plain_text_async", prompt, system_prompt=system_prompt
+            "generate_plain_text_async",
+            prompt,
+            system_prompt=system_prompt,
+            max_tokens=max_tokens,
+            image_data=image_data,
         )
 
     async def generate_memory_extraction_async(
@@ -997,6 +1174,15 @@ class FreeTeamRoutingClient:
     def generate(self, prompt: str) -> str:
         return str(self.generate_response(prompt, stream=False))
 
+    async def generate_job_native_async(
+        self, messages: list[dict[str, Any]], *, tools: list[dict[str, Any]],
+        max_tokens: int | None = None,
+    ) -> dict[str, Any]:
+        return await self._execute("job_native", "", messages=messages, job_tools=tools, max_tokens=max_tokens)
+
+    async def chat_async(self, messages: list[dict[str, Any]], *, max_tokens: int | None = None) -> str:
+        return await self._execute("chat", "", messages=messages, max_tokens=max_tokens)
+
     def chat(
         self,
         messages: list[dict[str, Any]],
@@ -1004,10 +1190,23 @@ class FreeTeamRoutingClient:
         temperature: float = 0.7,
         max_tokens: Optional[int] = None,
     ) -> str:
-        prompt = "\n".join(
-            f"{item.get('role', 'user')}: {item.get('content', '')}" for item in messages
-        )
-        return self.generate(prompt)
+        """Generate one routed, tool-free completion from role messages.
+
+        This is the ``LLMProvider.chat`` contract used by Job Attempts: the
+        caller owns the system prompt, transcript and any text tool loop.  The
+        Free Team route (candidate selection, quota reservation, fallback and
+        ledger finalization) is the same as a chat turn, but no Character,
+        history or session-aware generation is involved.  ``temperature`` is
+        accepted for protocol compatibility and is not sent.
+        """
+        execution_context = contextvars.copy_context()
+        role_messages = [dict(item) for item in messages]
+
+        def run() -> str:
+            return asyncio.run(self.chat_async(role_messages, max_tokens=max_tokens))
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(execution_context.run, run).result()
 
     def stream_chat(self, messages: list[dict[str, Any]], **kwargs: Any):
         # Capture the caller's context at stream creation; the generator may
@@ -1033,3 +1232,6 @@ class FreeTeamRoutingClient:
                 continue
             seen.add(id(client))
             await _cleanup_client(client)
+        if self.memory_manager is not None:
+            await self.memory_manager.cleanup()
+            self.memory_manager = None

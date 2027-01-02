@@ -1,0 +1,80 @@
+.dialog[open] { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; }
+.dialog {
+  width: min(96rem, calc(100vw - 24px));
+  height: calc(100dvh - 24px);
+  max-width: none;
+  max-height: none;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--background);
+  color: var(--foreground);
+  font-size: var(--text-body);
+  overflow-wrap: anywhere;
+}
+.header, .actions { display: flex; flex-wrap: wrap; gap: 12px; padding: 12px 16px; align-items: center; }
+.header { justify-content: space-between; border-bottom: 1px solid var(--border); }
+.header h2 { margin: 0; font-size: var(--text-heading); }
+.header p, .body p { margin: 0; white-space: pre-wrap; }
+.actions { justify-content: flex-end; border-top: 1px solid var(--border); }
+.body { display: grid; align-content: start; gap: 16px; padding: 16px; overflow: hidden auto; min-width: 0; container-type: inline-size; }
+.body h3 { margin: 0; font-size: var(--text-item); display: flex; gap: 8px; align-items: baseline; }
+.body h3 small { color: var(--muted-foreground); font-weight: 400; }
+.heads, .pair { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; }
+.heads { font-weight: 600; font-size: var(--text-support); color: var(--muted-foreground); }
+.field { display: grid; gap: 6px; min-width: 0; }
+/* 原文と送信内容は同じ書体・余白・大きさにして、行を見比べられるようにする。 */
+.body .text {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  min-height: 3lh;
+  max-height: 45dvh;
+  margin: 0;
+  padding: 8px 10px;
+  overflow: hidden auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  font: inherit;
+  font-size: var(--text-item);
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.body pre.text { background: var(--muted); }
+.body textarea.text { background: var(--background); color: var(--foreground); resize: vertical; field-sizing: content; }
+.text mark { background: var(--accent); color: var(--accent-foreground); border-bottom: 2px solid var(--primary); }
+.others { display: grid; grid-template-columns: minmax(0, auto) minmax(0, 1fr); gap: 4px 12px; margin: 8px 0 0; font-size: var(--text-support); }
+.others dd { margin: 0; }
+/* 伏せた語と追加欄は、広い画面では本文の横に置いて常に見えるようにする。 */
+.columns { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; align-items: start; }
+.main { display: grid; gap: 16px; min-width: 0; }
+.field[data-same] .text { max-height: 8lh; }
+.masks { display: grid; gap: 8px; align-content: start; min-width: 0; }
+@container (min-width: 70rem) {
+  .columns { grid-template-columns: minmax(0, 1fr) 20rem; }
+  .main { grid-area: 1 / 1; }
+  .masks { grid-area: 1 / 2; position: sticky; top: 0; max-height: calc(100dvh - 12rem); overflow: hidden auto; }
+}
+.masks ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
+.masks li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 6rem;
+  column-gap: 8px;
+  align-items: center;
+  padding-block: 6px;
+  border-bottom: 1px solid var(--border);
+}
+.masks li > * { grid-column: 1; }
+.masks li > :last-child { grid-column: 2; grid-row: 1 / span 3; }
+.masks li > span { color: var(--muted-foreground); font-size: var(--text-support); }
+.masks li[data-off] strong { color: var(--destructive); }
+.masks li button { justify-self: stretch; }
+.add { display: flex; flex-wrap: wrap; gap: 8px; align-items: end; }
+.add label { display: grid; gap: 4px; flex: 1 1 16rem; max-width: 32rem; }
+.inline { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
+@container (max-width: 44rem) {
+  .heads { display: none; }
+  .pair { grid-template-columns: minmax(0, 1fr); }
+}

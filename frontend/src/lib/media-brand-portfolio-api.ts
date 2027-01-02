@@ -1,5 +1,5 @@
 import type { components } from "./api-types.gen";
-import { EmployeeApiError } from "./agent-employees-api";
+import { AgentApiError } from "./agents-api";
 
 export type BrandPortfolio = components["schemas"]["BrandPortfolioResponse"];
 export type BrandPortfolioDefinition = components["schemas"]["BrandPortfolioDefinitionResponse"];
@@ -23,15 +23,15 @@ async function request<T>(suffix: string, input?: BrandPortfolioSetup, idempoten
     method: input ? "POST" : "GET", credentials: "include", cache: "no-store",
     headers: { "Content-Type": "application/json", ...(idempotencyKey ? { "Idempotency-Key": idempotencyKey } : {}) },
     ...(input ? { body: JSON.stringify(input) } : {}),
-  }).catch(() => { throw new EmployeeApiError(0); });
-  if (!response.ok) throw new EmployeeApiError(response.status);
-  const value: unknown = await response.json().catch(() => { throw new EmployeeApiError(502); });
+  }).catch(() => { throw new AgentApiError(0); });
+  if (!response.ok) throw new AgentApiError(response.status);
+  const value: unknown = await response.json().catch(() => { throw new AgentApiError(502); });
   const record = (input: unknown): input is Record<string, unknown> => Boolean(input) && typeof input === "object" && !Array.isArray(input);
-  if (!record(value) || !record(value.source) || typeof value.source.sha256 !== "string" || !/^[a-f0-9]{64}$/iu.test(value.source.sha256) || !Array.isArray(value.brands)) throw new EmployeeApiError(502);
+  if (!record(value) || !record(value.source) || typeof value.source.sha256 !== "string" || !/^[a-f0-9]{64}$/iu.test(value.source.sha256) || !Array.isArray(value.brands)) throw new AgentApiError(502);
   if (suffix === "/definition") {
-    if (!value.brands.every(brand => record(brand) && typeof brand.brand_key === "string" && typeof brand.display_name === "string" && Array.isArray(brand.channels))) throw new EmployeeApiError(502);
+    if (!value.brands.every(brand => record(brand) && typeof brand.brand_key === "string" && typeof brand.display_name === "string" && Array.isArray(brand.channels))) throw new AgentApiError(502);
   } else {
-    if (typeof value.owner_user_id !== "string" || !value.owner_user_id || !["ready", "partial", "not_configured"].includes(String(value.status)) || !value.brands.every(brand => record(brand) && record(brand.definition) && typeof brand.definition.brand_key === "string" && typeof brand.definition.display_name === "string" && Array.isArray(brand.channels) && (brand.project_id === null || typeof brand.project_id === "string") && (brand.persona === null || record(brand.persona) && typeof brand.persona.id === "string"))) throw new EmployeeApiError(502);
+    if (typeof value.owner_user_id !== "string" || !value.owner_user_id || !["ready", "partial", "not_configured"].includes(String(value.status)) || !value.brands.every(brand => record(brand) && record(brand.definition) && typeof brand.definition.brand_key === "string" && typeof brand.definition.display_name === "string" && Array.isArray(brand.channels) && (brand.project_id === null || typeof brand.project_id === "string") && (brand.persona === null || record(brand.persona) && typeof brand.persona.id === "string"))) throw new AgentApiError(502);
   }
   return value as T;
 }

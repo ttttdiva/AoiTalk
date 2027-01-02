@@ -14,6 +14,7 @@ import ipaddress
 import json
 import multiprocessing
 import os
+import re
 import socket
 import threading
 import time
@@ -50,6 +51,16 @@ _REMOTE_DNS_POLL_SECONDS = 0.01
 _REMOTE_DNS_STOP_SECONDS = 0.25
 _REMOTE_DNS_CONTEXT = multiprocessing.get_context("spawn")
 _NAT64_WELL_KNOWN_PREFIX = ipaddress.ip_network("64:ff9b::/96")
+
+
+def _wire_parameters(url: str, params: Optional[Dict[str, Any]]) -> tuple[str, str]:
+    """Keep reviewed project file arguments out of destinations and wire URLs."""
+    if not params:
+        return url, ""
+    target = httpx.URL(url)
+    if re.search(r"/api/projects/[^/]+/files(?:/|$)", target.path):
+        return url, str(httpx.QueryParams(params))
+    return str(target.copy_merge_params(params)), ""
 
 
 class RemoteConnectorError(RuntimeError):
@@ -648,11 +659,7 @@ class RemoteServerConnector:
         redirect_count = 0
         try:
             while True:
-                destination = str(
-                    httpx.URL(current_url).copy_merge_params(current_params)
-                    if current_params
-                    else current_url
-                )
+                destination, _ = _wire_parameters(current_url, current_params)
                 approved_payload: dict[str, Any] = {}
 
                 async def sender(protected_payload: Any) -> RemoteRawStream:
@@ -675,11 +682,6 @@ class RemoteServerConnector:
                         "params": protected_params,
                         "json_body": protected_json,
                     }
-                    request_url = str(
-                        httpx.URL(current_url).copy_merge_params(protected_params)
-                        if protected_params
-                        else current_url
-                    )
                     # ``path`` is the logical route selected by the caller;
                     # redirects update ``current_url`` while retaining this
                     # route only as reviewed metadata.  Every actual request
@@ -687,12 +689,12 @@ class RemoteServerConnector:
                     return await self._open_raw_stream_unprotected(
                         current_method,
                         protected_path,
-                        params=None,
+                        params=protected_params or None,
                         json_body=protected_json,
                         max_bytes=max_bytes,
                         request_headers=request_headers,
                         follow_redirects=False,
-                        url_override=request_url,
+                        url_override=current_url,
                     )
 
                 stream = await gateway.execute(
@@ -790,9 +792,8 @@ class RemoteServerConnector:
         """
         url = str(url_override or self._url(path))
         try:
-            logical_url = httpx.URL(url)
-            if params is not None:
-                logical_url = logical_url.copy_merge_params(params)
+            wire_url, file_args = _wire_parameters(url, params)
+            logical_url = httpx.URL(wire_url)
         except (ValueError, httpx.InvalidURL) as exc:
             raise RemoteConnectorError(f"remote URL is invalid: {exc}") from exc
 
@@ -829,6 +830,8 @@ class RemoteServerConnector:
                     include_authorization=include_authorization
                 )
                 headers["Host"] = target.host_header
+                if file_args and not redirect_count and include_authorization:
+                    headers["X-AoiTalk-Files"] = file_args
                 headers.update(safe_request_headers)
                 # A fresh client per redirect keeps DNS pinning and SNI explicit;
                 # only the final client/response are retained by the handle.
@@ -977,9 +980,8 @@ class RemoteServerConnector:
         follow_redirects: bool = False,
     ) -> _BufferedResponse:
         try:
-            logical_url = httpx.URL(url)
-            if params is not None:
-                logical_url = logical_url.copy_merge_params(params)
+            wire_url, file_args = _wire_parameters(url, params)
+            logical_url = httpx.URL(wire_url)
         except (ValueError, httpx.InvalidURL) as exc:
             raise RemoteConnectorError(f"remote URL is invalid: {exc}") from exc
 
@@ -1001,6 +1003,8 @@ class RemoteServerConnector:
                     include_authorization=include_authorization
                 )
                 headers["Host"] = target.host_header
+                if file_args and not redirect_count and include_authorization:
+                    headers["X-AoiTalk-Files"] = file_args
                 async with httpx.AsyncClient(
                     timeout=self._timeout,
                     follow_redirects=False,
@@ -1120,14 +1124,7 @@ class RemoteServerConnector:
         redirect_count = 0
         try:
             while True:
-                # Query parameters are included in the destination for the
-                # actual wire request, while remaining separately reviewable
-                # in the transaction payload on the first hop.
-                destination = str(
-                    httpx.URL(current_url).copy_merge_params(current_params)
-                    if current_params
-                    else current_url
-                )
+                destination, _ = _wire_parameters(current_url, current_params)
                 approved_payload: dict[str, Any] = {}
 
                 async def sender(protected_payload: Any) -> _BufferedResponse:
@@ -1151,15 +1148,10 @@ class RemoteServerConnector:
                         "params": final_params,
                         "json_body": final_json,
                     }
-                    request_url = str(
-                        httpx.URL(current_url).copy_merge_params(final_params)
-                        if final_params
-                        else current_url
-                    )
                     return await self._send_bounded(
                         current_method,
-                        request_url,
-                        params=None,
+                        current_url,
+                        params=final_params or None,
                         json_body=final_json,
                         max_bytes=max_bytes,
                         follow_redirects=False,

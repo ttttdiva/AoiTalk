@@ -1,0 +1,13 @@
+.scroll { overflow-x:auto; min-width:0; }
+.matrix { width:100%; border-collapse:collapse; font-size:var(--text-item); }
+.matrix caption { text-align:left; font-weight:600; padding-block:4px 8px; }
+.matrix :is(th, td) { border-bottom:1px solid var(--border); padding:6px 8px; text-align:center; }
+.matrix th { white-space:nowrap; font-weight:550; }
+.matrix th[scope="row"] { text-align:start; }
+.matrix td:last-child { min-width:4em; }
+.matrix input[type="checkbox"] { margin:0; accent-color:var(--primary); }
+.stack { display:grid; margin:0; padding:0; list-style:none; }
+.stack li { padding-block:6px; border-bottom:1px solid var(--border); }
+.stack textarea { margin-top:6px; }
+.push { flex:1; }
+.up svg { transform:rotate(180deg); }

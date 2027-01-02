@@ -54,6 +54,7 @@ def upgrade() -> None:
     )
     op.create_index("ix_world_book_entries_world_book_id", "world_book_entries", ["world_book_id"])
 
+    # edition:personal begin character
     # キャラクター↔ワールドブック多対多
     op.create_table(
         "character_world_books",
@@ -77,12 +78,15 @@ def upgrade() -> None:
         ["character_id", "world_book_id"],
     )
     op.create_index("ix_character_world_books_character_id", "character_world_books", ["character_id"])
+    # edition:personal end character
 
 
 def downgrade() -> None:
+    # edition:personal begin character
     op.drop_index("ix_character_world_books_character_id", "character_world_books")
     op.drop_constraint("uq_character_world_books", "character_world_books")
     op.drop_table("character_world_books")
+    # edition:personal end character
     op.drop_index("ix_world_book_entries_world_book_id", "world_book_entries")
     op.drop_table("world_book_entries")
     op.drop_table("world_books")

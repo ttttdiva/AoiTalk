@@ -11,10 +11,13 @@ import asyncio
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from src.api.operations import Operations, Depends, Query
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import Response
 from pydantic import BaseModel, ConfigDict, Field
 
-from .media_operations_routes import _actor, _principal_projection, _with_session
+from .request_principal import _actor, _principal_projection, _with_session
 from ..services.search_sources import SourceUnavailable
 
 
@@ -175,7 +178,7 @@ def create_files_index_router(get_db_manager, get_user_from_request, require_aut
     def no_store(response: Response):
         response.headers['Cache-Control'] = 'no-store'
 
-    router = APIRouter(prefix='/api/search/files', tags=['search-files'], dependencies=[Depends(no_store)])
+    router = Operations(prefix='/api/search/files', tags=['search-files'], dependencies=[Depends(no_store)])
 
     async def call(request, operation):
         principal = _principal_projection(await _actor(get_user_from_request, request))
@@ -333,7 +336,7 @@ def create_files_index_router(get_db_manager, get_user_from_request, require_aut
                         queue = queue_provider()
                     else:
                         from ..services.media_index_worker import MediaIndexQueue
-                        queue = MediaIndexQueue(queue_path)
+                        queue = await asyncio.to_thread(MediaIndexQueue, queue_path)
                     retried = await asyncio.to_thread(queue.retry_failed, FILES_KIND, ids)
             return FilesIndexRescanResponse(roots=len(roots), retried=retried,
                                             scanner_running=bool(service and service.scanning))

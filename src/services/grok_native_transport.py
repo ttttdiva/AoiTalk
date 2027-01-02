@@ -69,6 +69,9 @@ class _NativeDiagnostic:
     tool_entries_observed: int = 0
     non_text_entries_observed: int = 0
     gap_reset: bool = False
+    peer_active: bool = False
+    peer_busy: bool = False
+    latest_peer_activity_ms: int = 0
 
     def as_mapping(self) -> dict[str, Any]:
         value: dict[str, Any] = {}
@@ -85,6 +88,12 @@ class _NativeDiagnostic:
         value["non_text_entries_observed"] = self.non_text_entries_observed
         if self.gap_reset:
             value["gap_reset"] = True
+        if self.peer_active:
+            value["peer_active"] = True
+        if self.peer_busy:
+            value["peer_busy"] = True
+        if self.latest_peer_activity_ms > 0:
+            value["latest_peer_activity_ms"] = self.latest_peer_activity_ms
         return value
 
 
@@ -189,6 +198,9 @@ def _diagnostic(value: object) -> _NativeDiagnostic:
             "tool_entries_observed": getattr(value, "tool_entries", 0),
             "non_text_entries_observed": getattr(value, "non_text_entries", 0),
             "gap_reset": getattr(value, "gap_reset", False),
+            "peer_active": getattr(value, "peer_active", False),
+            "peer_busy": getattr(value, "peer_busy", False),
+            "latest_peer_activity_ms": getattr(value, "latest_peer_activity_ms", 0),
         }
     stage = raw.get("stage")
     if not isinstance(stage, str) or not _SAFE_STAGE.fullmatch(stage):
@@ -201,6 +213,8 @@ def _diagnostic(value: object) -> _NativeDiagnostic:
         code = code.upper()
     status = _safe_status(raw.get("status", raw.get("http_status")))
     request_id = _safe_remote_id(raw.get("remote_request_id", raw.get("request_id")))
+    raw_activity_ms = raw.get("latest_peer_activity_ms", 0)
+    activity_ms = raw_activity_ms if isinstance(raw_activity_ms, int) and not isinstance(raw_activity_ms, bool) and raw_activity_ms > 0 else 0
     return _NativeDiagnostic(
         stage=stage,
         code=code,
@@ -216,6 +230,9 @@ def _diagnostic(value: object) -> _NativeDiagnostic:
             raw.get("non_text_entries_observed", raw.get("non_text_entries", 0))
         ),
         gap_reset=raw.get("gap_reset") is True,
+        peer_active=raw.get("peer_active") is True,
+        peer_busy=raw.get("peer_busy") is True,
+        latest_peer_activity_ms=activity_ms,
     )
 
 
@@ -604,10 +621,10 @@ class GrokBotTransport:
         if not valid_settlement(record, record.remote_ids):
             return None
         outcome = record.remote_ids.get("settlement_outcome")
-        if (record.phase is Phase.REPLIED and outcome == "success") or (
+        if (record.phase is Phase.REPLIED and outcome in {"success", "transcript"}) or (
             record.phase is Phase.FAILED and outcome in {"cancelled", "error"}
         ):
-            return str(outcome)
+            return "success" if outcome == "transcript" else str(outcome)
         return None
 
     def _run_observe(self, operation_id: str) -> tuple[JournalRecord | None, Observation | None]:
@@ -616,7 +633,7 @@ class GrokBotTransport:
         observation = result if isinstance(result, Observation) else None
         return self._record(operation_id), observation
 
-    def execute(self, operation_id: str, prompt: str) -> dict[str, Any]:
+    def execute(self, operation_id: str, prompt: str, *, _on_sent: Callable[[], None] | None = None) -> dict[str, Any]:
         """Admit/send a turn once, then perform exactly one initial observe."""
 
         if not isinstance(operation_id, str) or not operation_id:
@@ -636,6 +653,8 @@ class GrokBotTransport:
         try:
             turn = self._turn(operation_id)
             receipt = self._runner.run(self._prepare_and_send(turn, prompt))
+            if _on_sent is not None:
+                _on_sent()
             receipt_phase = getattr(receipt, "phase", None)
             before_observe = self._record(operation_id)
             send_diag = self._last_diagnostic()
@@ -670,6 +689,10 @@ class GrokBotTransport:
                 record=record,
                 error_code="LINK_INTERNAL",
             )
+
+    def execute_for_job(self, operation_id: str, prompt: str, on_sent: Callable[[], None]) -> dict[str, Any]:
+        """Signal the send boundary before the potentially slow first observation."""
+        return self.execute(operation_id, prompt, _on_sent=on_sent)
 
     def reconcile(self, operation_id: str) -> dict[str, Any]:
         """Observe an admitted operation without ever invoking prepare/send."""

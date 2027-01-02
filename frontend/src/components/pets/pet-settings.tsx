@@ -1,6 +1,8 @@
 "use client";
 import { useRef, useState } from "react";
+import { PawPrint } from "lucide-react";
 import { AppSelect } from "@/components/ui/app-select";
+import { Badge } from "@/components/ui/badge";
 import { Checkbox } from "@/components/ui/checkbox";
 import { SettingsDisclosure } from "@/components/settings/settings-disclosure";
 import { DEFAULT_PREFERENCES, MOTIONS, type PetMotion } from "@/lib/pets/codex-pet";
@@ -66,10 +68,13 @@ export function PetSettings() {
         </label>
         <label className="flex items-center gap-2 text-sm"><Checkbox disabled={disabled} checked={pet.preferences.followPointer} onCheckedChange={(checked) => void updatePreferences({ followPointer: checked === true })} />マウスの方向を見る</label>
         <label className="flex items-center gap-2 text-sm"><Checkbox disabled={disabled} checked={pet.preferences.reduceMotion} onCheckedChange={(checked) => void updatePreferences({ reduceMotion: checked === true })} />アニメーションを抑える</label>
+        <label className="flex items-center gap-2 text-sm"><Checkbox disabled={disabled} checked={pet.preferences.emotions} onCheckedChange={(checked) => void updatePreferences({ emotions: checked === true })} />感情エフェクト（ハート・音符など）</label>
+        <label className="flex items-center gap-2 text-sm"><Checkbox disabled={disabled} checked={pet.preferences.ambient} onCheckedChange={(checked) => void updatePreferences({ ambient: checked === true })} />自発的な仕草・居眠り</label>
+        <label className="flex items-center gap-2 text-sm"><Checkbox disabled={disabled} checked={pet.preferences.sound} onCheckedChange={(checked) => void updatePreferences({ sound: checked === true })} />効果音</label>
         {systemReduced && <p className="text-xs text-muted-foreground">OS / ブラウザの「動きを減らす」設定により、静止表示しています。</p>}
         <button type="button" className={buttonClass} onClick={() => void updatePreferences({ x: DEFAULT_PREFERENCES.x, y: DEFAULT_PREFERENCES.y })}>表示位置をリセット</button>
       </fieldset>
-      <p className="text-xs text-muted-foreground">ドラッグで移動、クリックで手振り。会話の返答待ち・生成中・完了・失敗に反応します。ペットにフォーカスして矢印キーでも移動できます。</p>
+      <p className="text-xs text-muted-foreground">ドラッグで移動、クリックで手振り、頭の上をマウスで左右に撫でると喜びます。会話の返答待ち・生成中・完了・失敗に反応します。効果音はオンにしてからペットをクリックすると有効になります。</p>
     </>}
     {registered && (confirmRemove ? <div role="group" aria-label="ペット削除の確認" className="flex flex-wrap items-center gap-2 text-sm">
       <span>このサーバーのペット登録を削除しますか？ 他のブラウザ・端末からも利用できなくなります。</span>
@@ -84,11 +89,12 @@ export function PetSettings() {
 export function PetSettingsEntry() {
   const context = usePet();
   if (!context?.available) return null;
-  const summary = !context.ready ? "サーバーを確認中" : !context.connected ? "登録状況を確認できません"
-    : context.registered ? `サーバー登録済み：${context.registered.manifest.displayName}` : "サーバー未登録";
-  return <SettingsDisclosure title="画面のペット" id="pet" targetId="pet"
+  // The same badge as every other row, and only once the state is known.
+  const summary = !context.ready || !context.connected ? null
+    : context.registered ? `登録済み：${context.registered.manifest.displayName}` : "未登録";
+  return <SettingsDisclosure title="画面のペット" icon={<PawPrint className="size-4" />} id="pet" targetId="pet"
     defaultOpen={typeof window !== "undefined" && window.location.hash === "#pet"}
-    summary={<span className="text-xs text-muted-foreground">{summary}</span>}>
+    summary={summary ? <Badge variant="secondary">{summary}</Badge> : undefined}>
     <PetSettings />
   </SettingsDisclosure>;
 }

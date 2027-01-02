@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import io
+import os
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -42,6 +43,10 @@ class BuildView(Record):
     capabilities: dict = Field(default_factory=dict)
     project_id: str | None = None
     has_production_project: bool = False
+    package_available: bool | None = Field(
+        default=None,
+        description="保存されたモデルのファイルが保存先にあるか。false は確実に失われている場合だけで、"
+                    "null は対象外または保存先に接続できず判断できない場合（クライアントは従来どおり取得を試みる）。")
 
 
 class RigView(Record):
@@ -64,6 +69,38 @@ def root_path(relative: str = "") -> Path:
         return root.resolve("aoirig/" + relative, write=True)
     except StorageError as exc:
         raise RigError(str(exc), exc.status_code) from exc
+
+
+MODEL_FILES_MISSING = "保存されたモデルのファイルが見つかりません。モデルパッケージを取り込み直してください"
+MODEL_VERIFY_FAILED = "保存されたモデルの検証に失敗しました。モデルパッケージを取り込み直してください"
+SOURCE_FILE_MISSING = "保存された元画像のファイルが見つかりません。画像を登録し直してください"
+SOURCE_NOT_REGISTERED = "元画像がありません。画像を登録してください"
+
+
+async def read_stored_package(relative: str):
+    """Validate a stored candidate directory.
+
+    A missing directory (lost or moved storage) is 404 and can be restored by
+    re-importing the same package; unreadable or inconsistent content is 409.
+    """
+    from ..services.storage_io import StorageError
+    target = root_path(relative)
+    try:
+        return await asyncio.to_thread(read_validated_directory, target)
+    except FileNotFoundError as exc:
+        raise RigError(MODEL_FILES_MISSING, 404) from exc
+    except StorageError as exc:
+        raise RigError(str(exc), exc.status_code) from exc
+    except (PackageError, OSError) as exc:
+        raise RigError(MODEL_VERIFY_FAILED, 409) from exc
+
+
+def _stored_file_missing(relative: str) -> bool:
+    """True only when the storage is reachable and the file is definitely gone."""
+    try:
+        return not root_path(relative).is_file()
+    except (RigError, OSError):
+        return False
 
 
 async def character(db, key: str):
@@ -98,11 +135,54 @@ def model_format(build):
     return "legacy-unavailable"
 
 
-def build_view(build) -> BuildView:
+def build_view(build, package_available: bool | None = None) -> BuildView:
     config, report = build.config or {}, build.report or {}
     return BuildView(id=str(build.id), revision=build.revision, status=build.status, error=build.error,
                      report=report, model_format=model_format(build), display_name=config.get("display_name", ""),
-                     capabilities=config.get("capabilities", {}), project_id=config.get("project_id"), has_production_project=bool(config.get("production_path") and config.get("project_id")))
+                     capabilities=config.get("capabilities", {}), project_id=config.get("project_id"), has_production_project=bool(config.get("production_path") and config.get("project_id")),
+                     package_available=package_available)
+
+
+def _expected_package_files(build) -> frozenset[str]:
+    """File names a stored package directory must hold (case-folded for case-insensitive volumes)."""
+    names = {"manifest.json", "model.json", "preview.png"}
+    listed = ((build.config or {}).get("manifest") or {}).get("files")
+    if isinstance(listed, list):
+        names.update(entry["path"] for entry in listed if isinstance(entry, dict) and isinstance(entry.get("path"), str))
+    return frozenset(name.casefold() for name in names)
+
+
+def _scan_packages(targets: dict) -> dict:
+    """Existence only: one directory listing per stored package, no reads and no hashing.
+
+    ``targets`` maps a build id to ``(asset_path, expected file names)``. The result is False only when the
+    package directory (or a file it must hold) is definitely gone and None when that cannot be told
+    (storage offline, unsafe path), so a client keeps requesting the files as before.
+    """
+    from ..services.storage_io import StorageError
+    from ..services.storage_roots import relative_parts
+    result: dict = dict.fromkeys(targets)
+    parents: dict[str, Path | None] = {}  # one root resolution per parent directory, not per build
+    for build_id, (relative, expected) in targets.items():
+        parent, _, name = relative.rpartition("/")
+        if parent not in parents:
+            try:
+                parents[parent] = root_path(parent)
+            except (RigError, StorageError, OSError):
+                parents[parent] = None
+        base = parents[parent]
+        try:
+            if base is None or len(relative_parts(name)) != 1:
+                continue
+            with os.scandir(base / name) as entries:
+                present = {entry.name.casefold() for entry in entries}
+        except (FileNotFoundError, NotADirectoryError):
+            result[build_id] = False
+        except (StorageError, OSError):
+            continue
+        else:
+            result[build_id] = expected <= present
+    return result
 
 
 async def status(key: str, owner: str) -> RigView:
@@ -121,9 +201,17 @@ async def status(key: str, owner: str) -> RigView:
                 builds.append(active)
         active = next((b for b in builds if rig and b.id == rig.active_revision), None)
         ready_rows = (await db.execute(select(CharacterRigBuild).where(CharacterRigBuild.rig_id == rig.id, CharacterRigBuild.status == "ready"))).scalars().all() if rig else []
+        # The DB row alone is not enough: a source file lost from storage must not
+        # be advertised, or clients request it and fail on every open.
+        has_source = bool(rig and rig.source_path) and not await asyncio.to_thread(_stored_file_missing, rig.source_path)
+        # Tell clients which stored models are already known to be gone, so they do not request files
+        # that can only answer 404. Only ready See-through packages are checked.
+        targets = {b.id: (b.asset_path, _expected_package_files(b)) for b in builds
+                   if b.status == "ready" and b.asset_path and model_format(b) == FORMAT}
+        availability = await asyncio.to_thread(_scan_packages, targets) if targets else {}
         return RigView(character_id=str(char.id), active_revision=str(rig.active_revision) if rig and rig.active_revision else None,
-                       has_source=bool(rig and rig.source_path), provider_ready=provider.enabled and provider.ready,
-                       builds=[build_view(b) for b in builds], active_format=model_format(active) if active else None,
+                       has_source=has_source, provider_ready=provider.enabled and provider.ready,
+                       builds=[build_view(b, availability.get(b.id)) for b in builds], active_format=model_format(active) if active else None,
                        has_model=any(row.asset_path and model_format(row) == FORMAT for row in ready_rows),
                        production_enabled=provider.enabled, production_status=provider.status)
 
@@ -190,15 +278,27 @@ async def import_package(key, owner, data):
                 if not build.asset_path:
                     raise RigError("保存assetがありません", 409)
                 try:
-                    existing = await asyncio.to_thread(read_validated_directory, root_path(build.asset_path))
-                except (PackageError, OSError) as exc:
-                    raise RigError("保存モデルの検証に失敗しました", 409) from exc
+                    existing = await read_stored_package(build.asset_path)
+                except RigError as exc:
+                    if exc.status != 404:
+                        raise
+                    # The registered files are gone (lost or moved storage). The
+                    # upload is validated and has the same manifest digest, so
+                    # restore the immutable copy instead of leaving the candidate
+                    # permanently unusable.
+                    try:
+                        await asyncio.to_thread(immutable_copy, package, root_path(build.asset_path))
+                    except PackageError as copy_exc:
+                        raise RigError(str(copy_exc), 422) from copy_exc
+                    except OSError as copy_exc:
+                        raise RigError("モデルのファイルを保存できません。保存先の接続と空き容量を確認してください", 503) from copy_exc
+                    existing = package
                 if existing.digest != package.digest:
                     raise RigError("保存asset hashが一致しません", 409)
                 if build.status == "archived":
                     build.status = "ready"
                     build.config = {**build.config, "cancel_requested": False}
-                return build_view(build)
+                return build_view(build, package_available=True)
         revision = await next_revision(db, rig.id)
         occupied = sum(sum(e.get("size", 0) for e in (b.config or {}).get("manifest", {}).get("files", [])) for b in builds if model_format(b) == FORMAT)
         if occupied + sum(map(len, package.files.values())) > 512 * 1024 * 1024:
@@ -213,7 +313,7 @@ async def import_package(key, owner, data):
                                   config=package_config(package), report={"validated": True, "artistic_review_required": True})
         db.add(build)
         await db.flush()
-        return build_view(build)
+        return build_view(build, package_available=True)
 
 
 async def enqueue(key: str, owner: str, revision: str | None = None) -> BuildView:
@@ -340,10 +440,7 @@ async def activate(key: str, owner: str, revision: uuid.UUID | None) -> None:
                 raise RigError("検証されたモデルだけ使用できます", 409)
             if model_format(build) != FORMAT:
                 raise RigError("未対応のモデル形式です", 409)
-            try:
-                package = await asyncio.to_thread(read_validated_directory, root_path(build.asset_path))
-            except (PackageError, OSError) as exc:
-                raise RigError("保存モデルの検証に失敗しました", 409) from exc
+            package = await read_stored_package(build.asset_path)
             if package.digest != (build.config or {}).get("package_sha256"):
                 raise RigError("immutable候補のhashが一致しません", 409)
             build.report = {**(build.report or {}), "visual_review": {
@@ -356,10 +453,22 @@ async def asset(key: str, owner: str, revision: uuid.UUID | None, name: str) -> 
     async with await get_db_session() as db:
         char = await character(db, key)
         rig = await rig_for(db, char.id, owner)
+        if revision is None and name == "source.png":
+            if not rig or not rig.source_path:
+                # Nothing was ever registered: say so, not "no model".
+                raise RigError(SOURCE_NOT_REGISTERED, 404)
+            from .package_import import assert_regular
+            path = root_path(rig.source_path)
+            try:
+                await asyncio.to_thread(assert_regular, path)
+            except FileNotFoundError as exc:
+                # FileResponse would otherwise fail while streaming (HTTP 500).
+                raise RigError(SOURCE_FILE_MISSING, 404) from exc
+            except (PackageError, OSError) as exc:
+                raise RigError("元画像のファイルを読み込めません", 404) from exc
+            return path
         if not rig:
             raise RigError("モデルがありません", 404)
-        if revision is None and name == "source.png" and rig.source_path:
-            return root_path(rig.source_path)
         _rig, build = await owned_build(db, key, owner, revision)
         if build.status != "ready" or not build.asset_path:
             raise RigError("モデルがありません", 404)
@@ -380,6 +489,8 @@ async def asset(key: str, owner: str, revision: uuid.UUID | None, name: str) -> 
             if await asyncio.to_thread(lambda: hashlib.sha256(path.read_bytes()).hexdigest()) != expected_hash:
                 raise RigError("asset hashが一致しません", 409)
             return path
+        except FileNotFoundError as exc:
+            raise RigError(MODEL_FILES_MISSING, 404) from exc
         except (PackageError, OSError) as exc:
             raise RigError("ファイルが見つかりません", 404) from exc
 
@@ -391,10 +502,7 @@ async def _playback_context(db, key, owner, build_id, mode, *, lock=False):
     rig, build = await owned_build(db, key, owner, build_id, lock=lock)
     if build.status != "ready" or not build.asset_path or model_format(build) != FORMAT:
         raise RigError("検証済みモデルの再生設定だけ利用できます", 409)
-    try:
-        package = await asyncio.to_thread(read_validated_directory, root_path(build.asset_path))
-    except (PackageError, OSError) as exc:
-        raise RigError("保存モデルの検証に失敗しました", 409) from exc
+    package = await read_stored_package(build.asset_path)
     # Historical package_sha256 is SHA256(manifest.json), never SHA256(zip).
     if package.digest != (build.config or {}).get("package_sha256"):
         raise RigError("immutable候補のmanifest hashが一致しません", 409)
@@ -475,3 +583,96 @@ async def save_playback_settings(key, owner, build_id, mode, manifest_sha256, ex
         row.updated_at = datetime.now(timezone.utc)
         await db.flush()
         return _playback_view((rig, build, package, row, resolved_mode, editable, defaults))
+
+
+AVATAR_PREVIEW_NAME = "preview.png"
+
+
+def _avatar_file_present(relative: str) -> bool:
+    """True only when the stored file is a regular, link-free file the asset route would serve."""
+    from ..services.storage_io import StorageError
+    from .package_import import assert_regular
+    try:
+        assert_regular(root_path(relative))
+    except (RigError, StorageError, PackageError, OSError):
+        return False
+    return True
+
+
+def _preview_listed(build) -> bool:
+    files = ((build.config or {}).get("manifest") or {}).get("files")
+    return isinstance(files, list) and any(
+        isinstance(entry, dict) and entry.get("path") == AVATAR_PREVIEW_NAME for entry in files)
+
+
+def _servable_preview(build) -> bool:
+    return (build is not None and build.status == "ready" and bool(build.asset_path)
+            and model_format(build) == FORMAT and _preview_listed(build))
+
+
+def _pick_avatar_urls(entries) -> dict[str, str]:
+    """Choose one existing image per character: active preview -> source -> latest ready preview."""
+    from urllib.parse import quote
+    result: dict[str, str] = {}
+    for slug, rig, builds in entries:
+        base = f"/api/characters/manage/{quote(slug, safe='')}/rig"
+        active = next((b for b in builds if rig.active_revision and b.id == rig.active_revision), None)
+        if _servable_preview(active) and _avatar_file_present(f"{active.asset_path}/{AVATAR_PREVIEW_NAME}"):
+            result[slug] = f"{base}/assets/{active.id}/{AVATAR_PREVIEW_NAME}"
+            continue
+        if rig.source_path and _avatar_file_present(rig.source_path):
+            version = hashlib.sha256(rig.source_path.encode("utf-8")).hexdigest()[:12]
+            result[slug] = f"{base}/source.png?v={version}"
+            continue
+        for build in builds:  # newest revision first
+            if _servable_preview(build) and _avatar_file_present(f"{build.asset_path}/{AVATAR_PREVIEW_NAME}"):
+                result[slug] = f"{base}/assets/{build.id}/{AVATAR_PREVIEW_NAME}"
+                break
+    return result
+
+
+async def model_slugs(owner: str, slugs: list[str]) -> set[str]:
+    """One owner-scoped lookup for all playable candidates, including inactive revisions."""
+    if not owner or not slugs:
+        return set()
+    async with await get_db_session() as db:
+        rows = (await db.execute(
+            select(Character.slug, CharacterRigBuild.id, CharacterRigBuild.asset_path, CharacterRigBuild.config)
+            .join_from(Character, CharacterRig, CharacterRig.character_id == Character.id)
+            .join(CharacterRigBuild, CharacterRigBuild.rig_id == CharacterRig.id)
+            .where(CharacterRig.owner_id == owner, Character.slug.in_(slugs), CharacterRigBuild.status == "ready")
+        )).all()
+    targets = {row.id: (row.asset_path, _expected_package_files(row)) for row in rows
+               if row.asset_path and model_format(row) == FORMAT}
+    availability = await asyncio.to_thread(_scan_packages, targets) if targets else {}
+    return {row.slug for row in rows if availability.get(row.id, False) is not False}
+
+
+async def avatar_urls(owner: str, slugs) -> dict[str, str]:
+    """Map character slug to an owner-scoped rig image URL, with two queries for the whole catalog.
+
+    Only the caller's own rigs are read and only files that exist in storage are returned; characters
+    without an image (or rigs of other owners) are absent so clients show their fallback mark.
+    """
+    wanted = sorted({str(slug) for slug in slugs if isinstance(slug, str) and slug})
+    if not owner or not wanted:
+        return {}
+    async with await get_db_session() as db:
+        rows = (await db.execute(
+            select(Character.slug, CharacterRig)
+            .join(CharacterRig, CharacterRig.character_id == Character.id)
+            .where(CharacterRig.owner_id == owner, Character.slug.in_(wanted))
+        )).all()
+        if not rows:
+            return {}
+        rig_ids = [rig.id for _slug, rig in rows]
+        builds = (await db.execute(
+            select(CharacterRigBuild)
+            .where(CharacterRigBuild.rig_id.in_(rig_ids), CharacterRigBuild.status == "ready")
+            .order_by(CharacterRigBuild.rig_id, CharacterRigBuild.revision.desc())
+        )).scalars().all()
+    by_rig: dict = {}
+    for build in builds:
+        by_rig.setdefault(build.rig_id, []).append(build)
+    entries = [(slug, rig, by_rig.get(rig.id, [])) for slug, rig in rows]
+    return await asyncio.to_thread(_pick_avatar_urls, entries)

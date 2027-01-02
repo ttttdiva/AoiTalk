@@ -14,7 +14,9 @@ from inspect import isawaitable, signature
 from typing import Annotated, Any, Callable, Literal
 from urllib.parse import urlsplit
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
+from src.api.operations import Operations, Depends, Header, Query
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy.exc import IntegrityError
 
@@ -72,10 +74,8 @@ ImageModelSelectionId = Annotated[
     str,
     Field(min_length=12, max_length=164, pattern=_IMAGE_MODEL_SELECTION_RE),
 ]
-VideoModelSelectionId = Annotated[
-    str,
-    Field(min_length=12, max_length=164, pattern=_VIDEO_MODEL_SELECTION_RE),
-]
+
+
 ModelSelectionId = Annotated[
     str,
     Field(min_length=12, max_length=164, pattern=_MODEL_SELECTION_RE),
@@ -194,14 +194,6 @@ class CreativeRecipeRevisionFields(_GenerationCommandModel):
         default_factory=dict,
         max_length=32,
     )
-    provenance_retention_policy: dict[str, str | int | float | bool | None] = Field(
-        default_factory=dict,
-        max_length=32,
-    )
-    human_review_policy: dict[str, str | int | float | bool | None] = Field(
-        default_factory=dict,
-        max_length=32,
-    )
 
 
 class CreativeRecipeCreateRequest(CreativeRecipeRevisionFields):
@@ -240,14 +232,6 @@ class CreativeRecipeRevisionResponse(_GenerationResponseModel):
     storyboard: list[str] = Field(max_length=100)
     candidate_count: int = Field(ge=1, le=20)
     cost_policy: dict[str, str | int | float | bool | None] = Field(max_length=32)
-    provenance_retention_policy: dict[str, str | int | float | bool | None] = Field(
-        default_factory=dict,
-        max_length=32,
-    )
-    human_review_policy: dict[str, str | int | float | bool | None] = Field(
-        default_factory=dict,
-        max_length=32,
-    )
     content_hash: Sha256
     created_by: str | None = None
     created_at: str
@@ -435,6 +419,14 @@ class GenerationPlanResponse(_GenerationResponseModel):
     updated_at: str | None = None
 
 
+class GenerationPlanDetailResponse(GenerationPlanResponse):
+    """A request digest for an unresolved submission, never its provider key."""
+
+    intent_request_hash: Sha256 | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
+
+
 class GenerationOutputResponse(_GenerationResponseModel):
     id: str
     external_asset_id: StudioAssetId
@@ -463,6 +455,13 @@ class GenerationOutputResponse(_GenerationResponseModel):
     created_at: str | None = None
 
 
+class VideoDurationConstraints(_GenerationResponseModel):
+    fps: Literal[24]
+    frame_multiple: Literal[17]
+    frame_remainder: Literal[5]
+    min_frames: Literal[5]
+
+
 class GenerationCatalogItemResponse(_GenerationResponseModel):
     kind: Literal["image", "video"]
     model_selection_id: ModelSelectionId
@@ -470,6 +469,7 @@ class GenerationCatalogItemResponse(_GenerationResponseModel):
     image_model_selection_id: ImageModelSelectionId | None = None
     display_name: str | None = Field(default=None, max_length=255)
     status: Literal["available", "unavailable", "configured", "verified"] = "available"
+    video_duration_constraints: VideoDurationConstraints | None = None
 
 
 GenerationCatalogResponse = list[GenerationCatalogItemResponse]
@@ -752,12 +752,6 @@ def _project_recipe_revision(value: Any) -> dict[str, Any]:
         "storyboard": list(_field(value, "storyboard", []) or []),
         "candidate_count": int(_field(value, "candidate_count", 1)),
         "cost_policy": _safe_settings(_field(value, "cost_policy")),
-        "provenance_retention_policy": _safe_settings(
-            _field(value, "provenance_retention_policy")
-        ),
-        "human_review_policy": _safe_settings(
-            _field(value, "human_review_policy")
-        ),
         "content_hash": _field(value, "content_hash"),
         "created_by": _field(value, "created_by"),
         "created_at": _iso(_field(value, "created_at")),
@@ -852,7 +846,7 @@ def _project_catalog_item(value: Any) -> dict[str, Any] | None:
     kind = raw_kind if raw_kind in {"image", "video"} else (
         "video" if selection_text.startswith("wsl_") else "image"
     )
-    return {
+    projected = {
         "kind": kind,
         "model_selection_id": selection,
         "image_model_selection_id": (
@@ -864,6 +858,12 @@ def _project_catalog_item(value: Any) -> dict[str, Any] | None:
         "display_name": _first(value, "display_name", "name", "label"),
         "status": _field(value, "status", "available"),
     }
+    constraints = _field(value, "video_duration_constraints")
+    if (kind == "video" and isinstance(constraints, Mapping)
+            and constraints == {"fps": 24, "frame_multiple": 17, "frame_remainder": 5, "min_frames": 5}
+            and all(type(v) is int for v in constraints.values())):
+        projected["video_duration_constraints"] = dict(constraints)
+    return projected
 
 
 def _project_run(value: Any) -> dict[str, Any]:
@@ -1108,7 +1108,7 @@ def create_media_operations_generation_router(
     require_auth_dependency: Callable[..., Any],
     *,
     service_instance: Any | None = None,
-) -> APIRouter:
+) -> Operations:
     """Create the authenticated Generation Studio router.
 
     ``service_instance`` is intentionally injectable for contract tests and
@@ -1116,7 +1116,7 @@ def create_media_operations_generation_router(
     uses the default ``MediaOperationsGenerationService`` singleton.
     """
 
-    router = APIRouter(prefix="/api/operations/media", tags=["operations-media"])
+    router = Operations(prefix="/api/operations/media", tags=["operations-media"])
     generation = service_instance or service.MediaOperationsGenerationService()
 
     async def current_actor(request: Request) -> dict[str, Any]:
@@ -1208,6 +1208,7 @@ def create_media_operations_generation_router(
     @router.get(
         "/generation-workspaces/{workspace_id}/catalog",
         response_model=GenerationCatalogResponse,
+        response_model_exclude_unset=True,
         operation_id="media_get_generation_catalog",
     )
     async def get_generation_catalog(
@@ -1415,7 +1416,7 @@ def create_media_operations_generation_router(
 
     @router.get(
         "/generation-plans/{plan_id}",
-        response_model=GenerationPlanResponse,
+        response_model=GenerationPlanDetailResponse,
         operation_id="media_get_generation_plan",
     )
     async def get_generation_plan(
@@ -1430,7 +1431,16 @@ def create_media_operations_generation_router(
                 generation.get_generation_plan, session, actor, plan_id
             ),
         )
-        return _project_plan(result)
+        projection = _project_plan(result)
+        digest = _field(result, "intent_request_hash")
+        if (
+            _human_or_admin(actor)
+            and projection["id"] == plan_id
+            and isinstance(digest, str)
+            and re.fullmatch(_SHA256_RE, digest)
+        ):
+            projection["intent_request_hash"] = digest
+        return projection
 
     @router.post(
         "/generation-plans/{plan_id}/submit",
@@ -1549,25 +1559,6 @@ def create_media_operations_generation_router(
         )
         return [_project_run(item) for item in _items(result)]
 
-    @router.get(
-        "/generation-runs/{run_id}",
-        response_model=GenerationRunResponse,
-        operation_id="media_get_generation_run",
-    )
-    async def get_generation_run(
-        run_id: str,
-        request: Request,
-        _: Any = Depends(require_auth_dependency),
-    ) -> Any:
-        actor = await current_actor(request)
-        result = await _with_session(
-            get_db_manager,
-            lambda session: _invoke_generation(
-                generation.get_generation_run, session, actor, run_id
-            ),
-        )
-        return _project_run(result)
-
     @router.post(
         "/generation-runs/{run_id}/refresh",
         response_model=GenerationRunResponse,
@@ -1613,32 +1604,6 @@ def create_media_operations_generation_router(
                 actor,
                 run_id,
                 payload.output_id,
-                idempotency_key=idempotency_key,
-            ),
-        )
-        return _project_selection(result)
-
-    @router.post(
-        "/generation-runs/{run_id}/outputs/{output_id}/select",
-        response_model=GenerationOutputSelectionResponse,
-        operation_id="media_select_generation_output",
-    )
-    async def select_generation_output_by_path(
-        run_id: str,
-        output_id: str,
-        request: Request,
-        idempotency_key: Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=255)],
-        _: Any = Depends(require_auth_dependency),
-    ) -> Any:
-        actor = await current_actor(request)
-        result = await _with_session(
-            get_db_manager,
-            lambda session: _invoke_generation(
-                generation.select_generation_output,
-                session,
-                actor,
-                run_id,
-                output_id,
                 idempotency_key=idempotency_key,
             ),
         )

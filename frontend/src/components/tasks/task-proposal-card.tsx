@@ -190,6 +190,20 @@ export function TaskProposalCard({
   );
 }
 
+/**
+ * Whether {@link TaskProposalList} shows anything. Nothing to decide (no proposals, still loading, or the feature is
+ * off) shows nothing at all; proposals, a failed read, an uncertain result and any uncertain notice are shown.
+ */
+export function taskProposalListVisible(state: Pick<TaskProposalViewState, "status" | "uncertainNotice">): boolean {
+  if (state.uncertainNotice) return true;
+  return !(
+    state.status === "idle" ||
+    state.status === "loading" ||
+    state.status === "empty" ||
+    state.status === "unavailable"
+  );
+}
+
 export type TaskProposalListProps = {
   state: TaskProposalViewState;
   getDecisionState: (proposal: TaskProposal) => TaskProposalDecisionState;
@@ -214,7 +228,7 @@ export function TaskProposalList({
   heading = "承認待ちのAgent提案",
   className,
 }: TaskProposalListProps) {
-  if (state.status === "idle") return null;
+  if (!taskProposalListVisible(state)) return null;
 
   const hasDecisionRecovery = state.proposals.some((proposal) => {
     const decisionState = getDecisionState(proposal);

@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "commands": {"setup": "", "start": "", "verify": ""},
+  "logs": "logs/",
+  "integration_branch": "",
+  "shared_resources": []
+}

@@ -17,6 +17,11 @@ export class PendingLlmHandoffError extends Error {
   }
 }
 
+/**
+ * Empty expected fields match anything. For a complete expected route the free and the paid route are
+ * different routes, so 無料枠 vs 従量課金 never matches (`compareBilling: false` skips that for a source
+ * that does not report the kind).
+ */
 export function routesMatch(
   expected: RouteFragment | SessionLlmSettings["main_route"] | null | undefined,
   actual:
@@ -24,12 +29,21 @@ export function routesMatch(
     | SessionLlmSettingsResponse["effective_main"]
     | null
     | undefined,
+  options: { compareBilling?: boolean } = {},
 ): boolean {
   const left = normalizeRouteFragment(expected ?? {});
   const right = normalizeRouteFragment(actual ?? {});
   if (left.provider && left.provider !== right.provider) return false;
   if (left.model && left.model !== right.model) return false;
   if (left.effort && left.effort !== right.effort) return false;
+  if (
+    options.compareBilling !== false &&
+    left.provider &&
+    left.model &&
+    (left.billing ?? "") !== (right.billing ?? "")
+  ) {
+    return false;
+  }
   return true;
 }
 
@@ -75,7 +89,12 @@ export function assertPendingHandoffApplied(
   const pendingRoute = normalizeRouteFragment(pending.main_route);
   const requestedMainRoute = Boolean(pendingRoute.provider && pendingRoute.model);
   if (requestedMainRoute) {
-    if (!routesMatch(pendingRoute, response.effective_main)) {
+    // effective_main carries billing: "paid" for a paid route, so the kind is compared too.
+    if (
+      !routesMatch(pendingRoute, response.effective_main, {
+        compareBilling: true,
+      })
+    ) {
       throw new PendingLlmHandoffError(
         "新規チャットのモデル設定がセッションに正しく反映されませんでした。",
       );

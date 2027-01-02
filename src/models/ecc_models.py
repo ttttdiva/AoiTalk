@@ -33,28 +33,28 @@ from sqlalchemy.orm import configure_mappers, relationship
 from ..memory.models import Base
 
 # ────────────────────────────────────────────
-# 1b. 統合キャラクター（キャラクターYAML + カスタムエージェント統合）
+# 1b. 会話の担当（人物設定 + カスタムエージェント統合）
 # ────────────────────────────────────────────
 
 
 class Character(Base):
-    """統合キャラクターモデル: 音声設定・性格・エージェント機能・画像生成設定を一元管理"""
+    """会話の担当モデル: 音声設定・性格・エージェント機能・画像生成設定を一元管理"""
 
     __tablename__ = "characters"
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    name = Column(String(100), nullable=False)  # 表示名 "琴葉葵"
+    name = Column(String(100), nullable=False)  # 表示名
     slug = Column(String(100), nullable=False, unique=True)  # 機械名 "kotonoha_aoi"
     character_type = Column(
         String(20), default="assistant"
-    )  # assistant, roleplay
+    )  # 担当の種類（既定は assistant）
     system_prompt = Column(Text, default="")  # LLMシステムプロンプト
     model = Column(String(100), default="")  # LLMモデル指定（空=デフォルト）
     allowed_tools = Column(JSON, default=list)  # ツール制限リスト
     is_enabled = Column(Boolean, default=True)
 
     # 音声設定（旧YAML voice セクション）
-    voice_engine = Column(String(50), default="")  # voicevox, voiceroid, cevio, etc.
+    voice_engine = Column(String(50), default="")  # 読み上げ方式の識別子
     voice_name = Column(String(100), default="")
     voice_id = Column(String(50), default="")
     speaker_id = Column(Integer, nullable=True)
@@ -67,13 +67,22 @@ class Character(Base):
     goodbye_reply = Column(Text, default="")
     recognition_aliases = Column(JSON, default=list)  # ["葵", "あおい", "Aoi"]
 
-    # ロールプレイ設定（Character Card V2相当）
+    # 会話の人物設定（Card V2相当）
     description = Column(Text, default="")  # キャラの詳細設定（性格/外見/設定）
     personality_summary = Column(Text, default="")  # 性格の短い要約
     first_message = Column(Text, default="")  # 初回グリーティングメッセージ
     alternate_greetings = Column(JSON, default=list)  # 代替グリーティング配列
     example_messages = Column(Text, default="")  # 口調を教える会話サンプル
     scenario = Column(Text, default="")  # シナリオ/状況設定
+
+    # edition:personal begin character
+    # 明示的に採用した共有プロフィールの不変スナップショット
+    shared_character_id = Column(UUID(as_uuid=True), nullable=True)
+    shared_revision_id = Column(UUID(as_uuid=True), nullable=True)
+    shared_canonical_checksum = Column(Text, nullable=True)
+    shared_profile_snapshot = Column(JSONB(none_as_null=True), nullable=True)
+    shared_linked_at = Column(DateTime(timezone=True), nullable=True)
+    # edition:personal end character
 
     # RP画像自動生成設定
     auto_image_gen = Column(Boolean, default=False)  # RP中の自動画像生成ON/OFF
@@ -87,10 +96,12 @@ class Character(Base):
         Text, default=""
     )  # Danbooruタグ "1girl, blue_hair, short_hair"
     negative_tags = Column(Text, default="")  # ネガティブプロンプト
-    image_gen_engine = Column(String(20), default="")  # "comfyui", "gemini", ""
+    image_gen_engine = Column(String(20), default="")  # 画像生成方式の識別子（空は未指定）
+    # edition:personal begin media
     comfyui_config = Column(
         JSON, default=dict
     )  # {workflow_path, checkpoint, lora, ...}
+    # edition:personal end media
     avatar_image_path = Column(String(500), default="")
 
     created_at = Column(DateTime, default=datetime.utcnow)
@@ -123,13 +134,20 @@ class Character(Base):
             "fallback_reply": self.fallback_reply or "",
             "goodbye_reply": self.goodbye_reply or "",
             "recognition_aliases": self.recognition_aliases or [],
-            # ロールプレイ
+            # 会話の人物設定
             "description": self.description or "",
             "personality_summary": self.personality_summary or "",
             "first_message": self.first_message or "",
             "alternate_greetings": self.alternate_greetings or [],
             "example_messages": self.example_messages or "",
             "scenario": self.scenario or "",
+            # edition:personal begin character
+            "shared_character_id": str(self.shared_character_id) if self.shared_character_id else None,
+            "shared_revision_id": str(self.shared_revision_id) if self.shared_revision_id else None,
+            "shared_canonical_checksum": self.shared_canonical_checksum,
+            "shared_profile_snapshot": self.shared_profile_snapshot,
+            "shared_linked_at": self.shared_linked_at.isoformat() if self.shared_linked_at else None,
+            # edition:personal end character
             # RP画像自動生成
             "auto_image_gen": self.auto_image_gen or False,
             "image_gen_trigger": self.image_gen_trigger or "scene_change",
@@ -138,7 +156,9 @@ class Character(Base):
             "appearance_tags": self.appearance_tags or "",
             "negative_tags": self.negative_tags or "",
             "image_gen_engine": self.image_gen_engine or "",
+            # edition:personal begin media
             "comfyui_config": self.comfyui_config or {},
+            # edition:personal end media
             "avatar_image_path": self.avatar_image_path or "",
             # タイムスタンプ
             "created_at": self.created_at.isoformat() if self.created_at else None,
@@ -241,6 +261,8 @@ class TokenUsage(Base):
     # プロバイダ申告コスト（OpenRouter等）
     provider_reported_cost = Column(Numeric(20, 10), nullable=True)
     provider_reported_cost_details = Column(JSONB, nullable=True)
+    # 行単位の管理者確認。provider_reported_cost とは独立した根拠を保持する。
+    pricing_reconciliation = Column(JSON, nullable=True)
 
     # ツール呼び出し回数 {"web_search": 2}
     tool_invocations = Column(JSONB, nullable=True)
@@ -512,106 +534,6 @@ class PricingCatalogState(Base):
 
 
 # ────────────────────────────────────────────
-# 4. スキル拡張
-# ────────────────────────────────────────────
-
-
-class SkillCategory(Base):
-    """スキルカテゴリ"""
-
-    __tablename__ = "skill_categories"
-
-    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    name = Column(String(100), nullable=False, unique=True)
-    display_name = Column(String(200), nullable=False)
-    description = Column(Text, default="")
-    icon = Column(String(10), default="")
-    color = Column(String(20), default="")
-    sort_order = Column(Integer, default=0)
-    created_at = Column(DateTime, default=datetime.utcnow)
-
-    def to_dict(self) -> Dict[str, Any]:
-        return {
-            "id": str(self.id),
-            "name": self.name,
-            "display_name": self.display_name,
-            "description": self.description,
-            "icon": self.icon,
-            "color": self.color,
-            "sort_order": self.sort_order,
-        }
-
-
-class SkillPreset(Base):
-    """プリセットスキルライブラリ"""
-
-    __tablename__ = "skill_presets"
-
-    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    name = Column(String(100), nullable=False, unique=True)
-    display_name = Column(String(200), nullable=False)
-    description = Column(Text, default="")
-    category = Column(String(100), default="general")
-    prompt_template = Column(Text, nullable=False)
-    trigger_mode = Column(String(20), default="manual")
-    aliases = Column(JSON, default=list)
-    bound_tools = Column(JSON, default=list)
-    tags = Column(JSON, default=list)
-    examples = Column(JSON, default=list)
-    parameters = Column(JSON, default=dict)
-    is_builtin = Column(Boolean, default=True)  # 組み込みプリセットかユーザー共有か
-    install_count = Column(Integer, default=0)
-    created_at = Column(DateTime, default=datetime.utcnow)
-
-    def to_dict(self) -> Dict[str, Any]:
-        return {
-            "id": str(self.id),
-            "name": self.name,
-            "display_name": self.display_name,
-            "description": self.description,
-            "category": self.category,
-            "prompt_template": self.prompt_template,
-            "trigger_mode": self.trigger_mode,
-            "aliases": self.aliases or [],
-            "bound_tools": self.bound_tools or [],
-            "tags": self.tags or [],
-            "examples": self.examples or [],
-            "parameters": self.parameters or {},
-            "is_builtin": self.is_builtin,
-            "install_count": self.install_count,
-        }
-
-
-class SkillChain(Base):
-    """スキルチェーン定義"""
-
-    __tablename__ = "skill_chains"
-
-    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    name = Column(String(100), nullable=False, unique=True)
-    display_name = Column(String(200), nullable=False)
-    description = Column(Text, default="")
-    # 実行するスキルの順序リスト
-    steps = Column(JSON, nullable=False)
-    # [{"skill_name": "...", "input_mapping": {"param": "$prev.output"}, "on_error": "skip|abort"}]
-    created_by = Column(UUID(as_uuid=True), nullable=True)
-    created_at = Column(DateTime, default=datetime.utcnow)
-    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
-
-    def to_dict(self) -> Dict[str, Any]:
-        return {
-            "id": str(self.id),
-            "name": self.name,
-            "display_name": self.display_name,
-            "description": self.description,
-            "steps": self.steps or [],
-            "created_by": str(self.created_by) if self.created_by else None,
-            "created_at": self.created_at.isoformat() if self.created_at else None,
-            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
-        }
-
-
-# ────────────────────────────────────────────
 # 6. ワークフローエンジン — .mdファイルベースに移行済み（DBテーブル廃止）
 
 
@@ -621,7 +543,7 @@ class SkillChain(Base):
 
 
 class WorldBook(Base):
-    """複数キャラクターで共有可能なワールドブック"""
+    """複数の担当で共有可能なワールドブック"""
 
     __tablename__ = "world_books"
 
@@ -703,7 +625,7 @@ class WorldBookEntry(Base):
 
 
 class CharacterWorldBook(Base):
-    """キャラクターとワールドブックの多対多リンク"""
+    """担当とワールドブックの多対多リンク"""
 
     __tablename__ = "character_world_books"
 

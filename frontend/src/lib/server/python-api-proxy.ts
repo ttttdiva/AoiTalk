@@ -166,16 +166,31 @@ function safeProxyErrorCode(error: unknown): string {
   return SAFE_PROXY_ERROR_CODES.has(code) ? code : "unknown";
 }
 
+function safeProxyUpstream(url: URL): Record<string, string> {
+  // Log only scheme/hostname/port; omit userinfo/path/query/fragment.
+  if (url.protocol !== "http:" && url.protocol !== "https:") return {};
+  return {
+    upstream_scheme: url.protocol.slice(0, -1),
+    upstream_hostname: url.hostname,
+    upstream_port: url.port || (url.protocol === "https:" ? "443" : "80"),
+  };
+}
+
 function logProxyUpstreamFailure(
   request: NextRequest,
   apiPath: string,
   startedAt: number,
   error: unknown,
+  upstreamUrl: URL,
 ): void {
+  const failedAt = Date.now();
   console.warn("Python API proxy upstream failure", {
+    timestamp_utc: new Date(failedAt).toISOString(),
+    started_at_utc: new Date(startedAt).toISOString(),
+    ...safeProxyUpstream(upstreamUrl),
     path: apiPath,
     request_id: safeProxyRequestId(request),
-    duration_ms: Math.max(0, Date.now() - startedAt),
+    duration_ms: Math.max(0, failedAt - startedAt),
     error_class: safeProxyErrorClass(error),
     error_code: safeProxyErrorCode(error),
   });
@@ -282,7 +297,7 @@ function buildResponseHeaders(
   for (const name of forwardMetadata) {
     // These SHA headers are opt-in only for the product deliverable GET route.
     // Keep arbitrary upstream metadata outside this allowlist.
-    if (!["x-media-asset-sources-partial", "x-media-asset-sources-warning", "x-artifact-sha256", "x-manifest-sha256"].includes(name)) continue;
+    if (!["x-media-asset-sources-partial", "x-media-asset-sources-warning", "x-artifact-sha256", "x-manifest-sha256", "x-shared-character-owner-id"].includes(name)) continue;
     const value = res.headers.get(name); if (value) headers[name] = value;
   }
   return headers;
@@ -563,7 +578,20 @@ export async function proxyRequestToPythonApi(
       // disconnect, never a successful upstream response.
       return new NextResponse(null, { status: 499, headers: NO_STORE_HEADERS });
     }
-    logProxyUpstreamFailure(request, apiPath, startedAt, error);
+    logProxyUpstreamFailure(request, apiPath, startedAt, error, url);
+    // Only a refused TCP connection to the upload endpoint proves that the
+    // request could not have reached the backend. Never label a reset or
+    // response timeout as safe to replay an overwrite.
+    if (
+      request.method === "POST" &&
+      /^\/api\/(?:explorer|projects\/[0-9a-f-]{36}\/files)\/upload$/i.test(apiPath) &&
+      safeProxyErrorCode(error) === "ECONNREFUSED"
+    ) {
+      return NextResponse.json(
+        { detail: "Python APIに接続できません", code: "upload_upstream_connection_refused" },
+        { status: 503, headers: { ...NO_STORE_HEADERS, "retry-after": "1" } },
+      );
+    }
     return NextResponse.json(
       { detail: "Python APIに接続できません" },
       { status: 502, headers: NO_STORE_HEADERS },

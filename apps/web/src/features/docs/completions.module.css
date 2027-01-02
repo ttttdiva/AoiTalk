@@ -1,0 +1,48 @@
+.menu {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  z-index: 30;
+  min-width: min(14rem, calc(100vw - 16px));
+  max-width: min(28rem, calc(100vw - 16px));
+  max-height: min(18rem, 42dvh);
+  border: 1px solid var(--border);
+  color: var(--foreground);
+  background: var(--sidebar);
+  padding: 4px;
+  border-radius: var(--radius);
+  box-shadow: 0 5px 16px rgb(0 0 0 / 14%);
+  font-size: var(--text-item);
+}
+.menu button {
+  display: flex;
+  width: 100%;
+  padding: 4px 8px;
+  gap: 12px;
+  min-height: 30px;
+  text-align: left;
+  justify-content: space-between;
+  align-items: baseline;
+}
+.menu button span { overflow-wrap: anywhere; }
+.menu small { font-size: var(--text-support); color: var(--muted-foreground); overflow-wrap: anywhere; }
+.menu button[aria-selected=true] { background: var(--accent); color: var(--accent-foreground); }
+.menu button[aria-selected=true] small { color: inherit; }
+.menu p { padding: 6px 8px; color: var(--muted-foreground); }
+.field {
+  position: sticky;
+  bottom: 8px;
+  max-width: min(30rem,100%);
+  z-index: 4;
+  background: var(--sidebar);
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+.field fieldset { display: grid; gap: 6px; border: none; padding: 0; margin: 0; min-width: 0; }
+.field fieldset > button { justify-self: end; }
+
+.menu[data-url=yes] { display:flex; flex-wrap:wrap; align-items:center; gap:4px; width:max-content; padding-inline:10px; }
+.menu[data-url=yes] button { width:auto; }

@@ -10,10 +10,10 @@ export function BucketBar({
   maxSeconds: number;
   onClick?: () => void;
 }) {
-  const pct = maxSeconds > 0 ? (bucket.seconds / maxSeconds) * 100 : 0;
+  const pct = maxSeconds > 0 && Number.isFinite(bucket.seconds) ? Math.max(0, Math.min(100, (bucket.seconds / maxSeconds) * 100)) : 0;
   const content = (
-    <div className="space-y-1 rounded-md border border-border bg-card p-2.5">
-      <div className="flex items-center justify-between text-sm">
+    <div className="min-w-0 space-y-1.5 rounded border-b border-border px-2 py-2">
+      <div className="flex min-w-0 flex-wrap items-baseline justify-between gap-x-3 gap-y-1 text-sm">
         <div className="min-w-0">
           <span className="block truncate">{bucket.label}</span>
           {bucket.project_name && bucket.project_name !== bucket.label && (
@@ -22,14 +22,14 @@ export function BucketBar({
             </span>
           )}
         </div>
-        <span className="shrink-0 text-muted-foreground">
+        <span className="shrink-0 text-xs tabular-nums text-muted-foreground">
           {formatSeconds(bucket.seconds)} ({bucket.entries}件)
         </span>
       </div>
-      <div className="h-2 rounded-full bg-muted/55 overflow-hidden">
+      <div className="h-1.5 overflow-hidden rounded-full bg-muted" role="img" aria-label={"作業時間 " + formatSeconds(bucket.seconds) + "（最大値に対し " + Math.round(pct) + "%）"}>
         <div
-          className="h-full rounded-full bg-primary/75 transition-all"
-          style={{ width: `${Math.max(pct, 1)}%` }}
+          className="h-full rounded-full bg-primary motion-safe:transition-[width]"
+          style={{ width: `${pct}%` }}
         />
       </div>
     </div>

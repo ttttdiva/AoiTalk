@@ -5,6 +5,7 @@ import { HelpPopover } from "@/components/ui/help-popover";
 import { Input } from "@/components/ui/input";
 import { productFilesApi, type ProductFile } from "@/lib/media-product-files-api";
 import type { PersonaWorkspaceScope } from "@/lib/persona-workspace-model";
+import { describeSettingsSaveError } from "@/components/settings/settings-connection";
 
 export function ProductFilePicker({ scope, onSelect }: { scope: PersonaWorkspaceScope; onSelect: (reference: string) => void }) {
   const [files, setFiles] = useState<ProductFile[]>([]);
@@ -35,7 +36,7 @@ export function ProductFilePicker({ scope, onSelect }: { scope: PersonaWorkspace
         setMaximum(result.max_bytes); setStatus(result.files.length ? "配布物を選択してください。" : "対象のFiles配布物がありません。");
       }
     } catch (failure) {
-      if (!controller.signal.aborted) { setError(failure instanceof Error ? failure.message : "Filesから取り込めません。"); setStatus(""); }
+      if (!controller.signal.aborted) { setError(describeSettingsSaveError(failure, "Filesから取り込めません。")); setStatus(""); }
     } finally {
       if (request.current === controller) { request.current = null; setBusy(false); }
     }

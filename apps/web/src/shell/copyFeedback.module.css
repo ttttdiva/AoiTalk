@@ -1,0 +1,68 @@
+.stack {
+  position: fixed;
+  z-index: 50;
+  inset: auto auto max(12px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+  max-width: min(32rem, 100vw - 24px);
+  margin: 0;
+  padding: 0;
+  border: 0;
+  overflow: visible;
+  background: none;
+  display: grid;
+  justify-items: start;
+  gap: 8px;
+  pointer-events: none;
+}
+/* As a popover inside a dialog it keeps this place; only its notices move. */
+.stack:popover-open { animation: none; }
+.toast {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  max-width: 100%;
+  padding: 8px 12px;
+  overflow-wrap: anywhere;
+  font-size: var(--text-support);
+  color: var(--foreground);
+  background: var(--background);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: 0 4px 16px rgb(0 0 0 / 16%);
+}
+.toast[role=alert] > span { color: var(--destructive); }
+.toast > span { min-width: 0; }
+.toast > button { flex: none; pointer-events: auto; color: var(--primary); }
+.toast > i {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  border: 2px solid var(--border);
+  border-top-color: var(--primary);
+  border-radius: 50%;
+}
+.post {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  justify-content: stretch;
+  gap: 2px;
+  width: min(22rem, 100vw - 24px);
+  padding: 10px 14px;
+  text-align: start;
+  pointer-events: auto;
+  color: var(--foreground);
+  background: var(--background);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--primary);
+  border-radius: var(--menu-radius);
+  box-shadow: var(--menu-shadow);
+}
+.post:enabled:hover { background: var(--menu-hover); }
+.post > b { display: flex; align-items: baseline; gap: 8px; max-width: 100%; font-weight: 600; white-space: nowrap; }
+.post small { overflow: hidden; text-overflow: ellipsis; font-weight: 400; color: var(--muted-foreground); }
+.post > span { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; font-weight: 400; }
+@media (prefers-reduced-motion: no-preference) {
+  .post:not([data-moved]) { animation: riseIn var(--motion-enter) var(--ease-enter); }
+  .toast:not([data-moved]) { animation: riseIn var(--motion-enter) var(--ease-enter); }
+}
+@keyframes riseIn { from { opacity: 0; translate: 0 var(--motion-rise); } }

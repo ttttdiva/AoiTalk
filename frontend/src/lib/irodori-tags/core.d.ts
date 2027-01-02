@@ -1,0 +1,13 @@
+export type TagRow = [string, number];
+export const SCOPED_TAGS: [string,string][];
+export const TIER_LABELS: Record<number,string>;
+export const STARTERS: string[];
+export const SEARCH_HINTS: [string,string][];
+export function loadIrodoriTags(): Promise<TagRow[]>;
+export function englishQueries(input: string): string[];
+export function searchTags(rows: TagRow[],query:string,options?:{tier?:number;limit?:number;offset?:number}):{total:number;items:TagRow[]};
+export function buildIrodoriTagGuide(rows:TagRow[],direction?:string):string;
+export function findContext(text:string,caret:number): {kind:"free"|"open"|"close";start:number;query:string}|null;
+export function suggestions(rows:TagRow[],ctx:ReturnType<typeof findContext>,limit?:number): {tag:string;tier:number;meaning?:string}[];
+export function acceptTag(text:string,caret:number,ctx:NonNullable<ReturnType<typeof findContext>>,tag:string):{text:string;caret:number};
+export function wrapTag(text:string,start:number,end:number,tag:string,free?:boolean):{text:string;caret:number};

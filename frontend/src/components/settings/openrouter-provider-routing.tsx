@@ -9,6 +9,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Label } from "@/components/ui/label";
 import { pyFetch } from "./llm-model-section-types";
 import { HelpPopover } from "@/components/ui/help-popover";
+import { SettingsInlineNotice, describeSettingsSaveError } from "./settings-connection";
 
 export type OpenRouterProviderRoutingMode = "auto" | "order" | "only";
 
@@ -19,12 +20,6 @@ export type OpenRouterProviderRouting = {
   require_parameters?: boolean;
   zdr?: boolean;
 };
-
-const DECART_FIXED_PROFILE_MODEL = "deepseek/deepseek-v4.1-flash-1017";
-
-function supportsDecartFixedProfile(model: string): boolean {
-  return model === DECART_FIXED_PROFILE_MODEL;
-}
 
 export type OpenRouterProviderCandidate = {
   slug: string;
@@ -47,11 +42,6 @@ export function providerRoutingState(policy: OpenRouterProviderRouting | undefin
     allowFallbacks: normalized.allow_fallbacks ?? true,
     requireParameters: normalized.require_parameters === true,
     zdr: normalized.zdr === true,
-    decartFixedProfile:
-      only.length === 1 && only[0] === "decart"
-      && order.length === 1 && order[0] === "decart"
-      && normalized.allow_fallbacks === false
-      && normalized.require_parameters === true,
   };
 }
 
@@ -61,18 +51,7 @@ export function buildProviderRoutingPayload(
   allowFallbacks: boolean,
   zdr: boolean,
   requireParameters = false,
-  decartFixedProfile = false,
 ): OpenRouterProviderRouting {
-  if (decartFixedProfile) {
-    return {
-      only: ["decart"],
-      order: ["decart"],
-      allow_fallbacks: false,
-      require_parameters: true,
-      ...(zdr ? { zdr: true } : {}),
-    };
-  }
-
   const unique = selected.filter((slug, index) => slug && selected.indexOf(slug) === index);
   const payload: OpenRouterProviderRouting = {};
   if (mode === "only" && unique.length) payload.only = unique;
@@ -98,10 +77,10 @@ export function OpenRouterProviderRouting({ model }: { model: string }) {
   const [allowFallbacks, setAllowFallbacks] = useState(true);
   const [requireParameters, setRequireParameters] = useState(false);
   const [zdr, setZdr] = useState(false);
-  const [decartFixedProfile, setDecartFixedProfile] = useState(false);
   const [candidates, setCandidates] = useState<OpenRouterProviderCandidate[]>([]);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [loadFailed, setLoadFailed] = useState(false);
 
   useEffect(() => {
     if (!model.trim()) return;
@@ -111,6 +90,7 @@ export function OpenRouterProviderRouting({ model }: { model: string }) {
       `/llm/openrouter/provider-routing?model=${encodeURIComponent(model)}`,
     )
       .then((data) => {
+        if (active) setLoadFailed(false);
         if (!active) return;
         const state = providerRoutingState(data.provider);
         const apiCandidates = data.providers ?? [];
@@ -118,11 +98,8 @@ export function OpenRouterProviderRouting({ model }: { model: string }) {
         const savedCandidates = state.selected
           .filter((slug) => !known.has(slug))
           .map((slug) => ({ slug, label: slug }));
-        const candidatesWithDecart = supportsDecartFixedProfile(model) && !known.has("decart")
-          ? [...apiCandidates, { slug: "decart", label: "Decart" }]
-          : apiCandidates;
         const candidatesBySlug = new Map<string, OpenRouterProviderCandidate>();
-        for (const candidate of [...savedCandidates, ...candidatesWithDecart]) {
+        for (const candidate of [...savedCandidates, ...apiCandidates]) {
           candidatesBySlug.set(candidate.slug, candidate);
         }
         setCandidates([...candidatesBySlug.values()]);
@@ -131,9 +108,8 @@ export function OpenRouterProviderRouting({ model }: { model: string }) {
         setAllowFallbacks(state.allowFallbacks);
         setRequireParameters(state.requireParameters);
         setZdr(state.zdr);
-        setDecartFixedProfile(state.decartFixedProfile);
       })
-      .catch((error) => {
+      .catch(() => {
         if (!active) return;
         setCandidates([]);
         setMode("auto");
@@ -141,8 +117,7 @@ export function OpenRouterProviderRouting({ model }: { model: string }) {
         setAllowFallbacks(true);
         setRequireParameters(false);
         setZdr(false);
-        setDecartFixedProfile(false);
-        toast.error(error instanceof Error ? error.message : "OpenRouter provider候補を取得できませんでした");
+        setLoadFailed(true);
       })
       .finally(() => {
         if (active) setLoading(false);
@@ -166,7 +141,7 @@ export function OpenRouterProviderRouting({ model }: { model: string }) {
 
   const save = async () => {
     if ((mode === "only" || mode === "order") && selected.length === 0) {
-      toast.error("providerを1つ以上選択してください");
+      toast.error("上流プロバイダーを1つ以上選んでください");
       return;
     }
     setSaving(true);
@@ -177,15 +152,14 @@ export function OpenRouterProviderRouting({ model }: { model: string }) {
         allowFallbacks,
         zdr,
         requireParameters,
-        decartFixedProfile && supportsDecartFixedProfile(model),
       );
       await pyFetch("/llm/openrouter/provider-routing", {
         method: "PATCH",
         body: JSON.stringify({ model, provider }),
       });
-      toast.success("OpenRouter上流provider設定を保存しました");
+      toast.success("OpenRouter の上流プロバイダー設定を保存しました");
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "OpenRouter provider設定を保存できませんでした");
+      toast.error(describeSettingsSaveError(error, "OpenRouter の上流プロバイダー設定を保存できませんでした"));
     } finally {
       setSaving(false);
     }
@@ -195,10 +169,13 @@ export function OpenRouterProviderRouting({ model }: { model: string }) {
 
   return (
     <div className="space-y-3 rounded-md border p-3">
+      {loadFailed && (
+        <SettingsInlineNotice>上流プロバイダーの候補を読み込めませんでした。自動ルーティングを表示しています。</SettingsInlineNotice>
+      )}
       <div className="flex items-start justify-between gap-3">
         <div className="min-w-0 flex-1">
           <div className="inline-flex min-w-0 max-w-full flex-wrap items-center gap-1 text-xs font-medium">
-            <span className="shrink-0">OpenRouter上流プロバイダー</span>
+            <span className="shrink-0">OpenRouter の上流プロバイダー</span>
             <span
               className="min-w-0 max-w-[18rem] truncate"
               title={model}
@@ -206,7 +183,7 @@ export function OpenRouterProviderRouting({ model }: { model: string }) {
             >
               {model}
             </span>
-            <HelpPopover label="OpenRouter上流プロバイダー">設定はOpenRouterへ希望するルーティングを伝えるものです。実際に処理したproviderを保証しません。未設定ならOpenRouterの自動ルーティングを使用します。</HelpPopover>
+            <HelpPopover label="OpenRouter上流プロバイダー">OpenRouter に希望する振り分けを伝える設定です。実際にどのプロバイダーが処理したかは保証されません。未設定なら OpenRouter が自動で選びます。</HelpPopover>
           </div>
         </div>
         {loading && <Loader2 className="size-3 animate-spin text-muted-foreground" />}
@@ -216,10 +193,7 @@ export function OpenRouterProviderRouting({ model }: { model: string }) {
         <Label className="text-xs">ルーティング</Label>
         <AppSelect
           value={mode}
-          onChange={(event) => {
-            setMode(event.target.value as OpenRouterProviderRoutingMode);
-            setDecartFixedProfile(false);
-          }}
+          onChange={(event) => setMode(event.target.value as OpenRouterProviderRoutingMode)}
           disabled={loading || saving}
           className="h-8 w-full rounded-lg border border-input bg-transparent px-2.5 text-sm outline-none dark:bg-input/30"
         >
@@ -229,52 +203,28 @@ export function OpenRouterProviderRouting({ model }: { model: string }) {
         </AppSelect>
       </div>
 
-      {supportsDecartFixedProfile(model) && (
-        <div className="space-y-1">
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            onClick={() => {
-              setMode("only");
-              setSelected(["decart"]);
-              setAllowFallbacks(false);
-              setRequireParameters(true);
-              setDecartFixedProfile(true);
-            }}
-            disabled={loading || saving}
-          >
-            Decart固定プロファイルを適用
-          </Button>
-        </div>
-      )}
-
       <div className="space-y-2">
         <div className="inline-flex items-center gap-1 text-[10px] text-muted-foreground">
-          <span>OpenRouter上流プロバイダー候補</span>
-          <HelpPopover label="OpenRouter上流プロバイダー候補">OpenRouter endpoint APIから取得したslugを使います。保存する値は表示名ではなくslugです。</HelpPopover>
+          <span>上流プロバイダーの候補</span>
+          <HelpPopover label="OpenRouter上流プロバイダー候補">OpenRouter から取得した候補です。右に小さく出ている英字は OpenRouter 側の ID で、保存にはこの ID を使います。</HelpPopover>
         </div>
         {candidates.length ? (
           <div className="grid gap-1 md:grid-cols-2">
             {candidates.map((candidate) => (
-              <Label key={candidate.slug} className="flex items-center gap-2 rounded border px-2 py-1.5 text-xs">
+              <Label key={candidate.slug} title={candidate.slug} className="flex items-center gap-2 rounded border px-2 py-1.5 text-xs">
                 <Checkbox
                   checked={selected.includes(candidate.slug)}
-                  onCheckedChange={(checked) => {
-                    setDecartFixedProfile(false);
-                    toggleProvider(candidate.slug, checked === true);
-                  }}
+                  onCheckedChange={(checked) => toggleProvider(candidate.slug, checked === true)}
                   disabled={mode === "auto" || loading || saving}
-                  aria-label={`${candidate.label} (${candidate.slug})`}
+                  aria-label={candidate.label}
                 />
                 <span className="min-w-0 truncate">{candidate.label}</span>
-                <span className="ml-auto truncate text-[10px] text-muted-foreground">{candidate.slug}</span>
               </Label>
             ))}
           </div>
         ) : (
-          <p className="rounded border border-dashed p-2 text-[10px] text-muted-foreground">
-            provider候補を取得できませんでした。OpenRouter API keyとモデルslugを確認してください。
+          <p className="rounded border border-dashed p-2 text-xs text-muted-foreground">
+            上流プロバイダーの候補を取得できませんでした。OpenRouter の API キーとモデル ID を確認してください。
           </p>
         )}
       </div>
@@ -317,10 +267,7 @@ export function OpenRouterProviderRouting({ model }: { model: string }) {
         <Label className="flex items-center gap-2">
           <Checkbox
             checked={allowFallbacks}
-            onCheckedChange={(checked) => {
-              setAllowFallbacks(checked === true);
-              setDecartFixedProfile(false);
-            }}
+            onCheckedChange={(checked) => setAllowFallbacks(checked === true)}
             disabled={loading || saving}
           />
           フォールバックを許可
@@ -328,10 +275,7 @@ export function OpenRouterProviderRouting({ model }: { model: string }) {
         <Label className="flex items-center gap-2">
           <Checkbox
             checked={requireParameters}
-            onCheckedChange={(checked) => {
-              setRequireParameters(checked === true);
-              setDecartFixedProfile(false);
-            }}
+            onCheckedChange={(checked) => setRequireParameters(checked === true)}
             disabled={loading || saving}
           />
           対応パラメーター必須
@@ -342,13 +286,13 @@ export function OpenRouterProviderRouting({ model }: { model: string }) {
             onCheckedChange={(checked) => setZdr(checked === true)}
             disabled={loading || saving}
           />
-          Zero Data Retention必須
+          データを保持しないプロバイダーだけ（ZDR）
         </Label>
       </div>
 
       <Button type="button" size="sm" variant="outline" onClick={() => void save()} disabled={loading || saving}>
         {saving && <Loader2 className="mr-1 size-3 animate-spin" />}
-        上流provider設定を保存
+        上流プロバイダー設定を保存
       </Button>
     </div>
   );

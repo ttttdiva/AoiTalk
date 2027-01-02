@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import math
 import time
-from typing import Awaitable, Callable, Mapping
+from typing import Awaitable, Callable, Mapping, TypeVar
 
 from .codes import AgentLinkFailure, LinkErrorCode, normalize_code
 from .contracts import (
@@ -21,25 +21,17 @@ from .contracts import (
 )
 from .journal import JournalRecord, SQLiteAgentLinkJournal, valid_settlement
 
+_T = TypeVar("_T")
+
 
 def _channel_code(channel: Channel, *, sent: bool) -> LinkErrorCode:
-    if sent:
-        return (
-            LinkErrorCode.MUSE_SEND_UNCERTAIN
-            if channel is Channel.MUSE
-            else LinkErrorCode.GROK_SEND_UNCERTAIN
-        )
-    return (
-        LinkErrorCode.MUSE_REPLY_PENDING
-        if channel is Channel.MUSE
-        else LinkErrorCode.GROK_REPLY_PENDING
-    )
+    return LinkErrorCode.GROK_SEND_UNCERTAIN if sent else LinkErrorCode.GROK_REPLY_PENDING
 
 
 def _known_rejection(code: LinkErrorCode, channel: Channel) -> bool:
-    if code in {LinkErrorCode.GROK_SEND_REJECTED, LinkErrorCode.GROK_GATEWAY_REJECTED}:
-        return channel is Channel.GROK_BOT
-    return code is LinkErrorCode.MUSE_SEND_REJECTED and channel is Channel.MUSE
+    return channel is Channel.GROK_BOT and code in {
+        LinkErrorCode.GROK_SEND_REJECTED, LinkErrorCode.GROK_GATEWAY_REJECTED
+    }
 
 
 def _observation_for_record(
@@ -51,12 +43,12 @@ def _observation_for_record(
 ) -> Observation:
     terminal = record.phase in TERMINAL_PHASES
     proof = valid_settlement(record, record.remote_ids) and (
-        (record.phase is Phase.REPLIED and record.remote_ids.get("settlement_outcome") == "success")
+        (record.phase is Phase.REPLIED and record.remote_ids.get("settlement_outcome") in {"success", "transcript"})
         or (record.phase is Phase.FAILED and record.remote_ids.get("settlement_outcome") in {"cancelled", "error"})
     )
     if record.channel is Channel.GROK_BOT and terminal:
         return Observation(phase=record.phase, reply_text=reply_text, complete=proof,
-                           complete_basis="provider_terminal" if proof else None,
+                           complete_basis=("display_text_ready" if record.remote_ids.get("settlement_outcome") == "transcript" else "provider_terminal") if proof else None,
                            code=record.code.value if record.code else None,
                            remote_ids=record.remote_ids if proof else {})
     return Observation(
@@ -66,6 +58,15 @@ def _observation_for_record(
         complete_basis=complete_basis or ("journal_terminal" if terminal else None),
         code=record.code.value if record.code is not None else None,
     )
+
+
+def _grok_proof(record: JournalRecord, turn: TurnRef, outcome: Observation, now: float) -> Mapping[str, object] | None:
+    if outcome.complete_basis == "provider_terminal" and valid_settlement(record, outcome.remote_ids):
+        return outcome.remote_ids
+    if outcome.complete_basis == "display_text_ready" and outcome.phase is Phase.REPLIED:
+        return {"settlement_hash": nonce_sha256(turn.nonce), "settlement_target": turn.thread_ref,
+                "settlement_outcome": "transcript", "settled_at_ms": max(1, int(now * 1000))}
+    return None
 
 
 class AgentLinkService:
@@ -130,21 +131,31 @@ class AgentLinkService:
         return normalize_code(getattr(error, "code", fallback))
 
     @staticmethod
+    async def _io(operation: Callable[..., _T], /, *args: object, **kwargs: object) -> _T:
+        """Run one journal (SQLite) call on a worker thread, off the event loop.
+
+        Each journal call opens and closes its own connection, so no SQLite
+        connection is shared between threads.
+        """
+
+        return await asyncio.to_thread(operation, *args, **kwargs)
+
+    @staticmethod
     def _same_turn(record: JournalRecord, turn: TurnRef) -> bool:
         return SQLiteAgentLinkJournal.matches_turn(record, turn)
 
-    def _receipt_from_record(self, turn: TurnRef, record: JournalRecord) -> SendReceipt:
+    async def _receipt_from_record(self, turn: TurnRef, record: JournalRecord) -> SendReceipt:
         if record.phase is Phase.PREPARED:
             # A surviving PREPARED row may have crashed on either side of the
             # send call. Resolve conservatively to UNCERTAIN and never resend.
-            self.journal.transition(
+            await self._io(self.journal.transition,
                 record.turn_id,
                 expected=Phase.PREPARED,
                 phase=Phase.UNCERTAIN,
                 now=self.wall_clock(),
                 code=LinkErrorCode.LINK_JOURNAL_CONFLICT,
             )
-            refreshed = self.journal.get(record.turn_id)
+            refreshed = await self._io(self.journal.get, record.turn_id)
             if refreshed is not None:
                 record = refreshed
         return SendReceipt(
@@ -166,7 +177,7 @@ class AgentLinkService:
                 phase=Phase.REJECTED,
                 code=LinkErrorCode.LINK_INTERNAL.value,
             )
-        existing = self.journal.get(turn.turn_id)
+        existing = await self._io(self.journal.get, turn.turn_id)
         if existing is not None:
             if not self._same_turn(existing, turn):
                 return SendReceipt(
@@ -174,7 +185,7 @@ class AgentLinkService:
                     phase=Phase.UNCERTAIN,
                     code=LinkErrorCode.LINK_JOURNAL_CONFLICT.value,
                 )
-            return self._receipt_from_record(turn, existing)
+            return await self._receipt_from_record(turn, existing)
 
         try:
             prepared = await link.prepare(turn, text)
@@ -184,7 +195,7 @@ class AgentLinkService:
             ):
                 raise AgentLinkFailure(LinkErrorCode.LINK_INTERNAL)
             now = self.wall_clock()
-            created, record = self.journal.create_prepared(
+            created, record = await self._io(self.journal.create_prepared,
                 turn,
                 baseline=prepared.baseline,
                 now=now,
@@ -197,7 +208,7 @@ class AgentLinkService:
                         phase=Phase.UNCERTAIN,
                         code=LinkErrorCode.LINK_JOURNAL_CONFLICT.value,
                     )
-                return self._receipt_from_record(turn, record)
+                return await self._receipt_from_record(turn, record)
         except BaseException as error:
             if isinstance(error, (KeyboardInterrupt, SystemExit, asyncio.CancelledError)):
                 raise
@@ -206,22 +217,24 @@ class AgentLinkService:
             # rejection so replaying the same turn ID cannot later send it.
             try:
                 now = self.wall_clock()
-                created, record = self.journal.create_prepared(
+                created, record = await self._io(self.journal.create_prepared,
                     turn,
                     baseline={},
                     now=now,
                     expires_at=now + self.recovery_window_s,
                 )
                 if created:
-                    self.journal.transition(
+                    await self._io(self.journal.transition,
                         turn.turn_id,
                         expected=Phase.PREPARED,
                         phase=Phase.REJECTED,
                         now=self.wall_clock(),
                         code=code,
                     )
-                    record = self.journal.get(turn.turn_id) or record
-                return self._receipt_from_record(turn, record)
+                    record = await self._io(self.journal.get, turn.turn_id) or record
+                return await self._receipt_from_record(turn, record)
+            except (KeyboardInterrupt, SystemExit, asyncio.CancelledError):
+                raise
             except BaseException:
                 return SendReceipt(
                     turn=turn,
@@ -240,12 +253,8 @@ class AgentLinkService:
             if phase is Phase.UNCERTAIN and code is None:
                 code = _channel_code(turn.channel, sent=True)
             if phase is Phase.REJECTED and code is None:
-                code = (
-                    LinkErrorCode.MUSE_SEND_REJECTED
-                    if turn.channel is Channel.MUSE
-                    else LinkErrorCode.GROK_SEND_REJECTED
-                )
-            updated = self.journal.transition(
+                code = LinkErrorCode.GROK_SEND_REJECTED
+            updated = await self._io(self.journal.transition,
                 turn.turn_id,
                 expected=Phase.PREPARED,
                 phase=phase,
@@ -253,11 +262,11 @@ class AgentLinkService:
                 code=code,
                 remote_ids=receipt.remote_ids,
             )
-            record = self.journal.get(turn.turn_id)
+            record = await self._io(self.journal.get, turn.turn_id)
             if not updated and record is not None:
-                return self._receipt_from_record(turn, record)
+                return await self._receipt_from_record(turn, record)
             if record is not None:
-                return self._receipt_from_record(turn, record)
+                return await self._receipt_from_record(turn, record)
             return SendReceipt(
                 turn=turn,
                 phase=Phase.UNCERTAIN,
@@ -266,7 +275,7 @@ class AgentLinkService:
             )
         except asyncio.CancelledError:
             try:
-                self.journal.transition(
+                await self._io(self.journal.transition,
                     turn.turn_id,
                     expected=Phase.PREPARED,
                     phase=Phase.UNCERTAIN,
@@ -285,16 +294,18 @@ class AgentLinkService:
             if not rejected and code is LinkErrorCode.LINK_INTERNAL:
                 code = _channel_code(turn.channel, sent=True)
             try:
-                self.journal.transition(
+                await self._io(self.journal.transition,
                     turn.turn_id,
                     expected=Phase.PREPARED,
                     phase=phase,
                     now=self.wall_clock(),
                     code=code,
                 )
-                record = self.journal.get(turn.turn_id)
+                record = await self._io(self.journal.get, turn.turn_id)
                 if record is not None:
-                    return self._receipt_from_record(turn, record)
+                    return await self._receipt_from_record(turn, record)
+            except (KeyboardInterrupt, SystemExit, asyncio.CancelledError):
+                raise
             except BaseException:
                 pass
             return SendReceipt(
@@ -308,7 +319,9 @@ class AgentLinkService:
         """Observe a turn once and CAS its terminal state at most once."""
 
         try:
-            record = self.journal.get(turn.turn_id)
+            record = await self._io(self.journal.get, turn.turn_id)
+        except (KeyboardInterrupt, SystemExit, asyncio.CancelledError):
+            raise
         except BaseException:
             return Observation(
                 phase=Phase.UNCERTAIN,
@@ -333,12 +346,12 @@ class AgentLinkService:
                     return saved
                 try:
                     observed = await link.observe(turn, record.baseline)
-                    if (observed.complete and observed.complete_basis == "provider_terminal"
-                            and observed.phase in {Phase.REPLIED, Phase.FAILED}):
-                        won = self.journal.settle_grok(turn, record, phase=observed.phase,
-                                                       proof=observed.remote_ids, now=self.wall_clock(),
-                                                       code=observed.code)
-                        latest = self.journal.get(turn.turn_id)
+                    now = self.wall_clock()
+                    proof = _grok_proof(record, turn, observed, now) if observed.complete else None
+                    if proof is not None and observed.phase in {Phase.REPLIED, Phase.FAILED}:
+                        won = await self._io(self.journal.settle_grok, turn, record, phase=observed.phase,
+                                                       proof=proof, now=now, code=observed.code)
+                        latest = await self._io(self.journal.get, turn.turn_id)
                         if latest is not None and self._same_turn(latest, turn):
                             return _observation_for_record(
                                 latest, reply_text=(observed.reply_text
@@ -360,16 +373,18 @@ class AgentLinkService:
         now = self.wall_clock()
         if record.expires_at <= now:
             try:
-                self.journal.transition(
+                await self._io(self.journal.transition,
                     record.turn_id,
                     expected=record.phase,
                     phase=Phase.EXPIRED,
                     now=now,
                     code=LinkErrorCode.LINK_WINDOW_EXPIRED,
                 )
-                refreshed = self.journal.get(record.turn_id)
+                refreshed = await self._io(self.journal.get, record.turn_id)
                 if refreshed is not None:
                     return _observation_for_record(refreshed)
+            except (KeyboardInterrupt, SystemExit, asyncio.CancelledError):
+                raise
             except BaseException:
                 pass
             return Observation(
@@ -378,14 +393,16 @@ class AgentLinkService:
             )
         if record.phase is Phase.PREPARED:
             try:
-                self.journal.transition(
+                await self._io(self.journal.transition,
                     record.turn_id,
                     expected=Phase.PREPARED,
                     phase=Phase.UNCERTAIN,
                     now=now,
                     code=LinkErrorCode.LINK_JOURNAL_CONFLICT,
                 )
-                record = self.journal.get(record.turn_id) or record
+                record = await self._io(self.journal.get, record.turn_id) or record
+            except (KeyboardInterrupt, SystemExit, asyncio.CancelledError):
+                raise
             except BaseException:
                 return Observation(
                     phase=Phase.UNCERTAIN,
@@ -423,23 +440,27 @@ class AgentLinkService:
                 next_poll_after_s=outcome.next_poll_after_s,
             )
 
+        now = self.wall_clock()
+        proof = None
         if turn.channel is Channel.GROK_BOT and isinstance(link, GrokLink):
-            if (outcome.complete_basis != "provider_terminal"
-                    or not valid_settlement(record, outcome.remote_ids)):
+            proof = _grok_proof(record, turn, outcome, now)
+            if proof is None:
                 return Observation(phase=record.phase, reply_text=outcome.reply_text,
                                    complete=False, next_poll_after_s=outcome.next_poll_after_s)
 
         try:
-            won = self.journal.settle_grok(
-                turn, record, phase=target_phase, proof=outcome.remote_ids,
-                now=self.wall_clock(), code=code,
-            ) if turn.channel is Channel.GROK_BOT and isinstance(link, GrokLink) else self.journal.transition(
+            won = await self._io(self.journal.settle_grok,
+                turn, record, phase=target_phase, proof=proof,
+                now=now, code=code,
+            ) if turn.channel is Channel.GROK_BOT and isinstance(link, GrokLink) else await self._io(self.journal.transition,
                 record.turn_id,
                 expected=(Phase.SENT, Phase.UNCERTAIN),
                 phase=target_phase,
                 now=self.wall_clock(),
                 code=code,
             )
+        except (KeyboardInterrupt, SystemExit, asyncio.CancelledError):
+            raise
         except BaseException:
             return Observation(
                 phase=record.phase,
@@ -448,13 +469,13 @@ class AgentLinkService:
                 next_poll_after_s=self.initial_poll_s,
             )
         if not won:
-            latest = self.journal.get(record.turn_id)
+            latest = await self._io(self.journal.get, record.turn_id)
             return (
                 _observation_for_record(latest)
                 if latest is not None and self._same_turn(latest, turn)
                 else Observation(phase=Phase.UNCERTAIN, code=LinkErrorCode.LINK_INTERNAL.value)
             )
-        latest = self.journal.get(record.turn_id)
+        latest = await self._io(self.journal.get, record.turn_id)
         if latest is None or not self._same_turn(latest, turn):
             return Observation(
                 phase=Phase.UNCERTAIN,
@@ -544,7 +565,7 @@ class AgentLinkService:
             pause = min(max(pause, 0.01), remaining)
             await self.sleep(pause)
             delay = min(delay * 2.0, self.max_poll_s)
-        record = self.journal.get(turn.turn_id)
+        record = await self._io(self.journal.get, turn.turn_id)
         if record is None or not self._same_turn(record, turn):
             return Observation(
                 phase=Phase.UNCERTAIN,
@@ -572,29 +593,31 @@ class AgentLinkService:
         observations: list[Observation] = []
         self._last_recover_diagnostics = {}
         try:
-            for record in self.journal.list_expired(
+            for record in await self._io(self.journal.list_expired,
                 current, limit=self.recover_limit
             ):
-                self.journal.transition(
+                await self._io(self.journal.transition,
                     record.turn_id,
                     expected=record.phase,
                     phase=Phase.EXPIRED,
                     now=current,
                     code=LinkErrorCode.LINK_WINDOW_EXPIRED,
                 )
-            recoverable = self.journal.list_recoverable(
+            recoverable = await self._io(self.journal.list_recoverable,
                 current, limit=self.recover_limit
             )
-            undelivered = self.journal.list_undelivered_replies(
+            undelivered = await self._io(self.journal.list_undelivered_replies,
                 current, limit=self.recover_limit
             )
-            expired_undelivered = self.journal.list_undelivered_replies(
+            expired_undelivered = await self._io(self.journal.list_undelivered_replies,
                 current, expired=True, limit=self.recover_limit
             )
             if expired_undelivered:
                 self._last_recover_diagnostics[
                     LinkErrorCode.LINK_REPLY_UNDELIVERED_EXPIRED.value
                 ] = len(expired_undelivered)
+        except (KeyboardInterrupt, SystemExit, asyncio.CancelledError):
+            raise
         except BaseException:
             return [
                 Observation(

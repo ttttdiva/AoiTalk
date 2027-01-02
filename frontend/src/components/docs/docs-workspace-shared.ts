@@ -38,7 +38,7 @@ export type NodePatch = Partial<
   Pick<DocsNode, "title" | "aliases" | "description" | "body_text" | "body_json" | "display_props" | "query_json" | "view_json" | "parent_id" | "sort_order" | "node_type" | "project_id">
 >;
 
-export type SearchView = "table" | "board" | "calendar" | "cards" | "list";
+export type SearchView = "table" | "board" | "calendar" | "cards" | "list" | "dashboard" | "timeline" | "gallery";
 export type SearchSort = "" | "updated_desc" | "updated_asc" | "title_asc" | "title_desc";
 export type SearchFieldFilterOp = "=" | "!=" | "contains" | "is_set" | "not_set" | ">" | "<" | ">=" | "<=";
 export type SearchFieldFilterDraft = {
@@ -372,6 +372,37 @@ export function suppressLegacyEmailOutlineRows(
   });
 }
 
+// Hidden ancestors have no chevron of their own. Route the document's
+// existing load-more button to their cursor before advancing the document.
+export function nextDocsPage(
+  rootId: string,
+  children: Map<string | null, DocsNode[]>,
+  cursors: DocsState["children_next_cursor_by_parent"],
+  isVisible: (node: DocsNode) => boolean,
+  isExpanded: (id: string) => boolean,
+) {
+  if (!cursors || !Object.values(cursors).some(Boolean)) return null;
+  const pending = [rootId];
+  const visited = new Set<string>();
+  while (pending.length) {
+    const parent = pending.pop()!;
+    if (visited.has(parent)) continue;
+    visited.add(parent);
+    for (const child of children.get(parent) ?? []) {
+      if (child.archived_at || visited.has(child.id)) continue;
+      if (isVisible(child)) {
+        if (isExpanded(child.id)) pending.push(child.id);
+        continue;
+      }
+      const cursor = cursors[child.id];
+      if (cursor) return { id: child.id, cursor };
+      pending.push(child.id);
+    }
+  }
+  const cursor = cursors[rootId];
+  return cursor ? { id: rootId, cursor } : null;
+}
+
 export function outlineRows(
   parentId: string,
   childrenByParent: Map<string | null, DocsNode[]>,
@@ -397,6 +428,13 @@ export function outlineRows(
     }
   }
   return rows;
+}
+
+// A hoisted row can follow a hidden sibling that has no editor row.
+export function siblingBeforeNode(siblings: DocsNode[], beforeNodeId: string) {
+  const index = siblings.findIndex((node) => node.id === beforeNodeId);
+  if (index < 0) throw new Error("挿入先の段落が見つかりません");
+  return index === 0 ? null : siblings[index - 1];
 }
 
 export function buildOutlineChildren(nodes: DocsNode[], placements: DocsState["placements"]) {
@@ -604,7 +642,7 @@ export function tagIdsFromRelatedConfig(tag: DocsSupertag) {
 
 export function searchView(node: DocsNode): SearchView {
   const view = node.view_json?.view;
-  return view === "board" || view === "calendar" || view === "cards" || view === "list" || view === "table"
+  return view === "board" || view === "calendar" || view === "cards" || view === "list" || view === "table" || view === "dashboard" || view === "timeline" || view === "gallery"
     ? view
     : "list";
 }

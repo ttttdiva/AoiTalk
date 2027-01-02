@@ -17,7 +17,7 @@ from uuid import UUID
 
 import yaml
 
-from src.runtime_release_contract import persistent_path
+from src.runtime_paths import HOME_ROOT
 
 from .app_git_service import AppGitService
 from .app_manifest_service import (
@@ -197,7 +197,7 @@ class AppSourceUpdateService:
         self.cache_root = (
             Path(cache_root).expanduser().resolve()
             if cache_root is not None
-            else persistent_path("cache", Path(__file__).resolve().parents[2])
+            else HOME_ROOT / "cache"
         )
 
     def _safe_staging_path(self, path: Path) -> Path:

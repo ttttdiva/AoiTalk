@@ -47,6 +47,7 @@ from ..response_model_cache import (
     retire_response_model_session,
     wrap_response_model_title_work,
 )
+from ...persona_slot import current as persona
 from ...llm.context_budget import clip_text
 from ...llm.agentic_completion import response_looks_like_unfinished_work
 from ...llm.generation_policy import (
@@ -56,7 +57,6 @@ from ...llm.generation_policy import (
 from ...llm.generation_error import empty_response_failure
 from ...llm.generation_cancellation import (
     get_current_generation_cancellation,
-    AgentDialogueInputPending,
     PlanningInteractionTerminated,
 )
 from ...llm.tool_policy import (
@@ -68,7 +68,6 @@ from ...runtime_features import runtime_feature_manager
 from ...services.agent_run_service import (
     AgentChatAdmissionError,
     AgentRunService,
-    PreproviderFailureProof,
     get_current_agent_run_id,
     redact_sensitive_chat_metadata,
     sanitize_assistant_display_text,
@@ -79,7 +78,6 @@ from ...services.agent_run_service import (
 from ...services.outbound_privacy_service import OutboundPrivacyGateway
 from ...services.semantic_citation import safe_verified_media_read_url
 from ...services.turn_context import (
-    AgentDialogueContinuationTarget,
     get_turn_context,
     override_turn_context,
     reset_turn_context,
@@ -95,93 +93,20 @@ _NATIVE_AGENT_CLI_PROVIDERS = frozenset(
 )
 
 
-def _dialogue_run_needs_human_continuation_target(
-    dialogue_role: str, dialogue_metadata: Mapping[str, Any]
-) -> bool:
-    """Only the Root Run that relays a Human answer carries a continuation target.
 
-    The Run that receives the Worker's result (``delivery_kind="response"``)
-    inherits ``source_human_answered`` from the Dialogue but has no target, so
-    requiring one rejected it and left the Dialogue without its receipt.
-    """
 
-    return (
-        dialogue_role == "root"
-        and dialogue_metadata.get("source_human_answered") is True
-        and not dialogue_metadata.get("delivery_kind")
+
+
+async def _load_turn_prompt_history(
+    persistence: Any, *, session_id: str, exclude_message_id: str | None,
+) -> list[dict[str, str]]:
+    return await persistence.load_prompt_history(
+        session_id=session_id, exclude_message_id=exclude_message_id
     )
 
 
-def _dialogue_control_turn_note(dialogue_metadata: Mapping[str, Any]) -> str:
-    """Tell the Root that an owner control already reached the Worker.
-
-    ``apply_agent_dialogue_control`` delivers the owner's instruction to the
-    Worker itself; without this the Root sends the same instruction again.
-    """
-
-    if (
-        dialogue_metadata.get("root_control_turn") is not True
-        or dialogue_metadata.get("resume_answer") is True
-    ):
-        return ""
-    return (
-        "[AgentDialogue control]\n"
-        f"Dialogue {dialogue_metadata.get('dialogue_id')}: this instruction has already "
-        "been delivered to the Worker. Do not call send_agent_work_message, delegate or "
-        "any other tool for it. Reply in one short sentence that the Worker is handling "
-        "it and end this turn; the Worker's result will arrive as a separate delivery."
-    )
 
 
-def _dialogue_worker_turn_note(
-    dialogue_metadata: Mapping[str, Any], verified_refs: Mapping[str, Any] | None = None
-) -> str:
-    """State the Worker's own role; a delegated brief often talks about "the Worker"."""
-
-    refs = verified_refs if isinstance(verified_refs, Mapping) else {}
-    graph = refs.get("team_graph_compiled")
-    if isinstance(graph, Mapping):
-        leader = graph.get("leader")
-        if (
-            refs.get("receiver_role") == "worker"
-            and isinstance(leader, Mapping)
-            and str(leader.get("agent_id") or "") == str(refs.get("receiver_agent_id") or "")
-            and str(leader.get("revision_id") or "") == str(refs.get("receiver_agent_revision_id") or "")
-        ):
-            constraints = {key: graph.get(key) for key in ("roster", "allowed_pairs", "edges", "external_handoffs")}
-            kind = refs.get("team_graph_execution_kind")
-            if kind is None:
-                kind = "generic"
-            if kind in ("generic", "software_code"):
-                coordination = "Use the advertised delegate_plan tool and its actual schema to coordinate the fixed Graph roster and constraints below."
-            elif kind in ("media_image", "media_video"):
-                coordination = "Use the advertised delegate_media tool and its actual schema to coordinate the fixed Graph roster and constraints below."
-            else:
-                coordination = f"Report the unsupported Graph execution kind {kind!r} to the Root; do not delegate."
-            return (
-                "[AgentDialogue Graph leader]\n"
-                f"You are the Graph leader of Dialogue {dialogue_metadata.get('dialogue_id')}. "
-                f"{coordination} "
-                "Do not infer a tool from the purpose or substitute another tool. The server "
-                "checks current authority and eligibility for each delegation. After a "
-                "delegation is accepted, end this model turn with a short started acknowledgement; "
-                "background work continues and a verified host return will resume you. Do not "
-                "sleep, busy-poll, loop on status, or claim completion while children are running. "
-                "Return the finished result to the Root. If you cannot continue without an answer, "
-                "call ask_agent_work_question once using its actual schema only if it is advertised "
-                "and authorized; otherwise do not call or retry it, but "
-                "report the needed answer to the Root as data. Do not invent a tool, "
-                "control, or grant.\n"
-                + json.dumps(constraints, ensure_ascii=False)
-            )
-    return (
-        "[AgentDialogue worker]\n"
-        f"You are the Worker of Dialogue {dialogue_metadata.get('dialogue_id')}. Do the "
-        "requested work yourself and give the finished result as your final message; no "
-        "other Worker will do it and there is nothing to wait for. If you cannot continue "
-        "without an answer, call ask_agent_work_question once; this turn then ends and "
-        "the answer arrives as a new message."
-    )
 
 
 def _request_owned_agent_provider_stop(provider: Any) -> Any:
@@ -220,7 +145,7 @@ def _request_owned_agent_provider_stop(provider: Any) -> Any:
         if callable(send) and thread_id and turn_id:
             return send(
                 {
-                    "id": "aoitalk-agent-dialogue-stop",
+                    "id": "aoitalk-agent-stop",
                     "method": "turn/interrupt",
                     "params": {"threadId": str(thread_id), "turnId": str(turn_id)},
                 }
@@ -689,7 +614,6 @@ async def _append_completed_media_read_tool_results(
 from .agent_run_events import (  # noqa: F401
     AgentRunEventEmitter,
     AgentRunStartUpdateError,
-    AGENT_RUN_DELEGATION_TOOL_SUBAGENTS,
     _DOCS_SEARCH_HIT_RE,
     _PROVIDER_MODEL_KEYS,
     _SEARCH_TOOL_URL_RE,
@@ -697,7 +621,6 @@ from .agent_run_events import (  # noqa: F401
     _agent_run_completion_failure_message,
     _agent_run_completion_result,
     _agent_run_tool_call_payload,
-    _agent_run_tool_context,
     _agent_run_tool_operation_signature,
     _client_tool_calls,
     _config_text,
@@ -1039,8 +962,8 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
         }.get(provider, (f"{provider}.model",))
 
     def _clone_config_for_response_model(self, provider: str, model: str):
-        cloned = copy.copy(self.config)
-        cloned.config = copy.deepcopy(self.config.config)
+        from ...llm.manager import TargetConfig
+        cloned = TargetConfig(self.config, {})
         cloned.set("llm_provider", provider)
         cloned.set("llm_model", model)
         cloned.set("response_model_selection_active", True)
@@ -1077,13 +1000,25 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
         effort = response_model.get("reasoning_effort") if response_model else None
         # An explicit turn effort must not reuse/mutate the shared active client.
         session_id = current_response_model_cache_session()
-        cache_key = response_model_cache_key(session_id, provider, model, effort)
+        from ...llm.route_billing import apply_route_billing, paid_send_permitted
+        # edition:personal begin free-team
+        from ...services.free_team_service import openai_billing_mode
+        # edition:personal end free-team
+        route = dict(response_model or {})
+        route["provider"] = provider
         if effort is None and base_llm_client and self._active_client_matches_response_model(
-            base_llm_client,
-            provider,
-            model,
+            base_llm_client, provider, model
         ):
-            return base_llm_client
+            active_config = getattr(base_llm_client, "config", self.config)
+            active_paid = paid_send_permitted(active_config, provider, model)
+            openai_paid = False
+            # edition:personal begin free-team
+            openai_paid = provider == "openai" and openai_billing_mode(active_config, model) == "paid"
+            # edition:personal end free-team
+            if (not active_paid and not openai_paid) or (route.get("billing") == "paid" and active_paid):
+                return base_llm_client
+        cache_key = (*response_model_cache_key(session_id, provider, model, effort),
+                     "billing:paid" if route.get("billing") == "paid" else "billing:free")
 
         cached = cached_response_model_client(self, cache_key)
         if cached is not None:
@@ -1096,7 +1031,7 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
             from ...llm.response_model_effort import apply_response_model_effort
 
             effort = apply_response_model_effort(config, provider, model, effort)
-        client = create_llm_client(config)
+        client = create_llm_client(apply_route_billing(config, route))
         if effort is not None and hasattr(client, "set_llm_mode"):
             client.set_llm_mode(effort)
         personality = self.character_config.get("personality", {})
@@ -1155,81 +1090,7 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
             self._chat_turn_persistence = ChatTurnPersistence(memory_manager)
         return self._chat_turn_persistence
 
-    @staticmethod
-    def _project_agent_dialogue_assistant_metadata(
-        metadata: Mapping[str, Any] | None,
-        *,
-        agent_run_id: str | None,
-        dialogue_metadata: Mapping[str, Any] | None,
-    ) -> dict[str, Any]:
-        """Attach server-derived Dialogue identity to one saved reply.
 
-        Provider/client metadata is not an authority source for transport
-        receipts.  The caller supplies the marker loaded from the exact
-        durable AgentRun before provider setup; only its bounded identity
-        fields cross into the assistant ConversationMessage row.
-        """
-
-        projected = dict(metadata or {})
-        run_id = str(agent_run_id or "").strip()
-        marker = dialogue_metadata if isinstance(dialogue_metadata, Mapping) else {}
-        dialogue_id = str(marker.get("dialogue_id") or "").strip()
-        if not run_id or not dialogue_id:
-            return projected
-        projected["agent_run_id"] = run_id
-        projected["agent_dialogue_id"] = dialogue_id
-        delivery_id = str(marker.get("delivery_id") or "").strip()
-        if delivery_id:
-            projected["agent_dialogue_delivery_id"] = delivery_id
-        role = str(marker.get("role") or "").strip().casefold()
-        if role in {"root", "worker"}:
-            projected["agent_dialogue"] = {
-                "dialogue_id": dialogue_id,
-                "role": role,
-                **({"delivery_id": delivery_id} if delivery_id else {}),
-            }
-        control_revision = marker.get("control_revision")
-        if control_revision is not None:
-            try:
-                projected["agent_dialogue_control_revision"] = int(control_revision)
-            except (TypeError, ValueError, OverflowError):
-                pass
-        return projected
-
-    @staticmethod
-    def _append_agent_dialogue_continuation_target(
-        prompt: str,
-        target: AgentDialogueContinuationTarget | None,
-    ) -> str:
-        """Carry only server-issued continuation IDs into the provider prompt."""
-
-        if not isinstance(target, AgentDialogueContinuationTarget):
-            return str(prompt or "")
-        carrier = {
-            "target_kind": "human_answer_continuation",
-            "dialogue_id": target.dialogue_id,
-            "input_id": target.input_id,
-            "input_revision": target.input_revision,
-            "control_revision": target.control_revision,
-            "source_run_id": target.source_run_id,
-            "source_work_item_id": target.source_work_item_id,
-            "source_message_id": target.source_message_id,
-            "source_session_id": target.source_session_id,
-            "source_agent_id": target.source_agent_id,
-            "source_agent_revision_id": target.source_agent_revision_id,
-            "answer_message_id": target.answer_message_id,
-            "root_session_id": target.root_session_id,
-            "root_agent_id": target.root_agent_id,
-            "root_agent_revision_id": target.root_agent_revision_id,
-            "root_run_id": target.root_run_id,
-            "root_work_item_id": target.root_work_item_id,
-        }
-        return (
-            f"{str(prompt or '')}\n\n"
-            "[AoiTalk server continuation target]\n"
-            f"{json.dumps(carrier, ensure_ascii=False, sort_keys=True, separators=(',', ':'))}\n"
-            "[/AoiTalk server continuation target]"
-        )
 
     @staticmethod
     def _bound_agent_assistant_sender(
@@ -1333,9 +1194,14 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
         role: str,
         message_id: Optional[str] = None,
         agent_run_id: Optional[str] = None,
+        created_at: Any = None,
+        client_message_id: Optional[str] = None,
     ) -> None:
-        if not self.web_interface or not session_id:
+        from ...utils.datetime_utils import utc_isoformat
+
+        if not self.web_interface or not session_id or not message_id:
             return
+        persisted_at = utc_isoformat(created_at)
         broadcaster = getattr(self.web_interface, "broadcast_stream_event", None)
         if not broadcaster:
             return
@@ -1346,6 +1212,8 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
                 "session_id": session_id,
                 "role": role,
                 "message_id": message_id,
+                "created_at": persisted_at,
+                "client_message_id": client_message_id,
                 "agent_run_id": effective_run_id,
             },
         )
@@ -1422,7 +1290,11 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
         if runtime_feature_manager.feature_enabled("console_input"):
             await self._run_interactive_mode()
         else:
-            print("💡 コンソール入力はOFFです。WebUI/Discordから操作してください。")
+            clients = "WebUI"
+            # edition:personal begin voice
+            clients = "WebUI/Discord"
+            # edition:personal end voice
+            print(f"💡 コンソール入力はOFFです。{clients}から操作してください。")
             self.running = True
             try:
                 while self.running:
@@ -1471,7 +1343,7 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
                 from ...tools.keyword import process_keywords
                 keyword_result = process_keywords(message)
                 if keyword_result and keyword_result.detected:
-                    # メッセージが辞書形式の場合（キャラクター切り替え）
+                    # メッセージが辞書形式の場合（担当の切り替え）
                     if isinstance(keyword_result.message, dict):
                         msg_data = keyword_result.message
                         mode = msg_data.get('mode', '')
@@ -1485,11 +1357,11 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
                                 self.web_interface.add_assistant_message(msg_data['goodbye_reply'])
                                 self.web_interface.add_system_message(msg_data['message'])
 
-                        # キャラクター切り替え完了時
+                        # 担当の切り替え完了時
                         elif mode == 'character_switched' and 'greeting' in msg_data:
                             print(f"\n{msg_data['message']}")
-                            # キャラクター名を更新（コールバックが呼ばれるまでの一時的な対応）
-                            from ...tools.keyword.character_manager import get_character_manager
+                            # 担当の名前を更新（コールバックが呼ばれるまでの一時的な対応）
+                            from ...persona_slot import switch_manager as get_character_manager
                             manager = get_character_manager()
                             self.character_name = manager.get_current_character()
                             # greetingを表示
@@ -1700,6 +1572,63 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
             )
         return ""
 
+    async def _settle_agent_client_setup_failure(
+        self, exc, *, agent_run_id, agent_run_service, session_id, project_id,
+        message, generation_profile, include_project_context, client_message_id,
+        persisted_user_message_id, skip_user_persistence, stream_callback,
+        already_terminal, route_error_code, assistant_sender_type,
+        assistant_sender_id, assistant_sender_display_name, setup_reply=None,
+    ) -> str:
+        from ...llm.generation_error import classify_generation_error
+
+        failure = classify_generation_error(exc)
+        reply = sanitize_assistant_display_text(setup_reply or failure.user_message)
+        technical = (f"{type(exc).__name__}: {route_error_code}"
+                     if route_error_code else failure.technical_detail)
+        if not already_terminal:
+            try:
+                emitter = AgentRunEventEmitter(
+                    agent_run_service=agent_run_service or AgentRunService(config=getattr(self, "config", None)),
+                    agent_run_id=agent_run_id, session_id=session_id, project_id=project_id,
+                    generation_profile=generation_profile, include_project_context=include_project_context,
+                    command_capabilities=(), search_tool_results=[], user_input=message,
+                )
+                await emitter.fail(f"Assistant generation failed: {technical}", reply, None, status="failed")
+            except Exception:
+                logger.warning("Failed to settle Agent client setup failure", exc_info=True)
+        web_interface = getattr(self, "web_interface", None)
+        try:
+            fenced = getattr(web_interface, "_is_fenced_generation_run", None)
+            if session_id and persisted_user_message_id and not (fenced and fenced(session_id, agent_run_id)):
+                persistence = self._get_chat_turn_persistence(getattr(self, "llm_client", None))
+                row = await persistence.save_assistant_message(
+                    session_id=session_id, content=reply,
+                    metadata={"agent_run_id": str(agent_run_id), "generation_status": "failed", "generation_failure": {
+                        "stage": "client_setup", "kind": "agent_route" if route_error_code else failure.kind}},
+                    sender_type=assistant_sender_type, sender_id=assistant_sender_id,
+                    sender_display_name=assistant_sender_display_name,
+                )
+                await self._broadcast_conversation_persisted(
+                    session_id=session_id, role="assistant", message_id=str(row.id),
+                    created_at=row.created_at, client_message_id=client_message_id, agent_run_id=agent_run_id,
+                )
+        except Exception:
+            logger.error("Failed to persist Agent client setup failure", exc_info=True)
+        try:
+            if stream_callback:
+                await stream_callback("stream_end", {"content": reply, "status": "failed", "message": reply, "error": technical})
+        except Exception:
+            logger.warning("Failed to broadcast Agent client setup failure", exc_info=True)
+        try:
+            if web_interface:
+                result = web_interface.add_assistant_message(reply, session_id=session_id)
+                if inspect.isawaitable(result):
+                    await result
+        except Exception:
+            logger.warning("Failed to display Agent client setup failure", exc_info=True)
+        logger.warning("Agent client setup failed: run=%s", agent_run_id, exc_info=exc)
+        return reply
+
     async def _process_user_message_web(
         self,
         message: str,
@@ -1826,12 +1755,8 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
         agent_client_owned = False
         agent_tool_scope_token = None
         agent_run_scope_token = None
-        agent_harness_scope_token = None
         native_preflight_host_allowed = False
-        agent_dialogue_authority_token = None
         agent_workspace_scope_token = None
-        agent_dialogue_workspace_context = None
-        agent_dialogue_workspace = None
         agent_provider_cancel_callback_remove = None
         agent_run_context_token = None
         # Provider factories and native scope assertions read the exact Run
@@ -1839,14 +1764,7 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
         # source-client attributes are only compatibility markers.
         if agent_run_id:
             agent_run_context_token = set_current_agent_run_id(agent_run_id)
-        human_resource_lease_context = None
-        human_resource_scope_token = None
-        interactive_work_claim = None
         persisted_agent_run = None
-        dialogue_metadata: dict[str, Any] = {}
-        dialogue_continuation_target: AgentDialogueContinuationTarget | None = None
-        dialogue_control_note = ""
-        initial_root_binding_failure_code = None
         setup_cleanup_done = False
         response_model_cache_use = None
         workflow_response_model_cache_use = None
@@ -1881,12 +1799,8 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
             nonlocal setup_cleanup_done
             nonlocal agent_provider_cancel_callback_remove
             nonlocal agent_client_owned
-            nonlocal interactive_work_claim
-            nonlocal agent_dialogue_workspace_context
             nonlocal agent_workspace_scope_token
             nonlocal agent_tool_scope_token
-            nonlocal agent_dialogue_authority_token
-            nonlocal agent_harness_scope_token
             nonlocal agent_run_scope_token
             nonlocal agent_run_context_token
             if setup_cleanup_done:
@@ -1908,53 +1822,6 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
                     except Exception:
                         logger.warning("Failed to cleanup Agent provider after setup failure", exc_info=True)
                 agent_client_owned = False
-            if interactive_work_claim is not None:
-                try:
-                    from ...services.chat_execution_adapter import (
-                        settle_interactive_chat_work,
-                    )
-
-                    raw_setup_code = str(
-                        getattr(error, "code", "") or ""
-                    ).strip().casefold()
-                    if raw_setup_code.startswith("agent_run_scope_"):
-                        setup_error_code = raw_setup_code
-                    elif raw_setup_code.startswith("agent_route_"):
-                        setup_error_code = raw_setup_code
-                    elif raw_setup_code.startswith("interactive_admission_"):
-                        setup_error_code = raw_setup_code
-                    elif raw_setup_code.startswith("interactive_"):
-                        setup_error_code = f"interactive_admission_{raw_setup_code}"
-                    else:
-                        setup_error_code = ""
-                    result = settle_interactive_chat_work(
-                        interactive_work_claim,
-                        success=False,
-                        cancelled=isinstance(error, asyncio.CancelledError),
-                        error=(
-                            "Agent setup cancelled"
-                            if isinstance(error, asyncio.CancelledError)
-                            else setup_error_code or "Agent setup failed"
-                        ),
-                        error_code=setup_error_code or None,
-                    )
-                    if inspect.isawaitable(result):
-                        await _await_setup_cleanup(result)
-                except Exception:
-                    logger.warning("Failed to settle Agent Work after setup failure", exc_info=True)
-                interactive_work_claim = None
-            if agent_dialogue_workspace_context is not None:
-                try:
-                    result = agent_dialogue_workspace_context.__aexit__(
-                        type(error) if error is not None else None,
-                        error,
-                        error.__traceback__ if error is not None else None,
-                    )
-                    if inspect.isawaitable(result):
-                        await _await_workspace_exit_in_current_task(result)
-                except Exception:
-                    logger.warning("Failed to release Agent workspace after setup failure", exc_info=True)
-                agent_dialogue_workspace_context = None
             if agent_workspace_scope_token is not None:
                 try:
                     from ...llm.tool_policy import reset_current_agent_workspace_scope
@@ -1962,7 +1829,6 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
                     reset_current_agent_workspace_scope(agent_workspace_scope_token)
                 except Exception:
                     logger.debug("Failed to reset Agent workspace scope", exc_info=True)
-                agent_workspace_scope_token = None
             if agent_tool_scope_token is not None:
                 try:
                     from ...llm.tool_policy import reset_current_agent_tool_scope
@@ -1971,22 +1837,6 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
                 except Exception:
                     logger.debug("Failed to reset Agent tool scope", exc_info=True)
                 agent_tool_scope_token = None
-            if agent_dialogue_authority_token is not None:
-                try:
-                    from ...llm.tool_policy import reset_current_agent_dialogue_authority
-
-                    reset_current_agent_dialogue_authority(agent_dialogue_authority_token)
-                except Exception:
-                    logger.debug("Failed to reset Agent dialogue authority", exc_info=True)
-                agent_dialogue_authority_token = None
-            if agent_harness_scope_token is not None:
-                try:
-                    from ...security.harness_execution_scope import reset_harness_execution_scope
-
-                    reset_harness_execution_scope(agent_harness_scope_token)
-                except Exception:
-                    logger.debug("Failed to reset Agent harness scope", exc_info=True)
-                agent_harness_scope_token = None
             if agent_run_scope_token is not None:
                 try:
                     from ...security.agent_run_scope import reset_run_scope
@@ -2002,15 +1852,14 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
                     logger.debug("Failed to reset Agent Run identity", exc_info=True)
                 agent_run_context_token = None
 
+        agent_run_service_for_binding = None
         if agent_run_id:
             try:
                 from ...services.chat_execution_adapter import (
                     build_agent_chat_turn_client,
                     persist_interactive_native_run_route,
                     preflight_chat_agent_native_provider,
-                    refresh_initial_aoidots_root_proof,
                     resolve_chat_agent_execution,
-                    start_interactive_chat_work,
                 )
                 from ...services.agent_run_scope_service import (
                     issue_interactive_agent_run_scope,
@@ -2033,63 +1882,6 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
                     if "Database is not initialized" not in str(exc):
                         raise
                     persisted_agent_run = None
-                if isinstance(persisted_agent_run, dict):
-                    raw_metadata = persisted_agent_run.get("metadata")
-                    if not isinstance(raw_metadata, dict):
-                        raw_metadata = persisted_agent_run.get("run_metadata")
-                    if isinstance(raw_metadata, dict):
-                        candidate = raw_metadata.get("agent_dialogue")
-                        if isinstance(candidate, dict):
-                            dialogue_metadata = candidate
-                if isinstance(dialogue_metadata, dict) and dialogue_metadata.get(
-                    "dialogue_id"
-                ):
-                    dialogue_role = str(
-                        dialogue_metadata.get("role") or ""
-                    ).strip().casefold()
-                    root_human_answer = _dialogue_run_needs_human_continuation_target(
-                        dialogue_role, dialogue_metadata
-                    )
-                    if dialogue_role == "root":
-                        dialogue_control_note = _dialogue_control_turn_note(
-                            dialogue_metadata
-                        )
-                    dialogue_continuation_target = (
-                        AgentDialogueContinuationTarget.from_mapping(
-                            dialogue_metadata.get("continuation_target")
-                        )
-                        if root_human_answer
-                        else None
-                    )
-                    if (
-                        root_human_answer
-                        and dialogue_continuation_target is None
-                    ):
-                        raise AgentChatAdmissionError(
-                            "persisted Human continuation target is missing",
-                            code="dialogue_continuation_target_invalid",
-                        )
-                    # Read the canonical Human body through the persisted
-                    # source refs/hash.  Worker Agent instructions never
-                    # become an authority fallback.
-                    human_anchor = (
-                        await agent_run_service_for_binding.load_dialogue_human_anchor(
-                            run_id=str(agent_run_id),
-                            dialogue_id=str(dialogue_metadata.get("dialogue_id")),
-                        )
-                    )
-                    if dialogue_role == "worker":
-                        # This marker was built by the server from the locked
-                        # Dialogue and its verified authorization at handoff.
-                        dialogue_control_note = _dialogue_worker_turn_note(
-                            dialogue_metadata, dialogue_metadata
-                        )
-                    dialogue_metadata = {
-                        **dialogue_metadata,
-                        "source_human": human_anchor.get("refs"),
-                        "authority_digest": human_anchor.get("authority_digest"),
-                        "human_anchor": human_anchor.get("body"),
-                    }
                 # Bind the already-issued exact RunScope before workspace
                 # allocation/provider factory entry.  Native providers must
                 # never observe a late or ambient parent scope.
@@ -2097,10 +1889,6 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
                     from ...security.agent_run_scope import (
                         bind_run_scope,
                         get_current_run_scope,
-                    )
-                    from ...security.harness_execution_scope import (
-                        bind_harness_execution_scope,
-                        get_current_harness_execution_scope,
                     )
 
                     ambient_scope = get_current_run_scope()
@@ -2116,18 +1904,6 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
                         else None
                     )
                     agent_run_scope_token = bind_run_scope(exact_scope)
-                    ambient_harness_scope = get_current_harness_execution_scope()
-                    exact_harness_scope = (
-                        ambient_harness_scope
-                        if exact_scope is not None
-                        and ambient_harness_scope is not None
-                        and str(getattr(ambient_harness_scope, "run_id", ""))
-                        == str(getattr(exact_scope, "run_id", ""))
-                        else None
-                    )
-                    agent_harness_scope_token = bind_harness_execution_scope(
-                        exact_harness_scope
-                    )
                 except Exception:
                     logger.warning(
                         "Could not bind the exact Agent execution scope before provider setup",
@@ -2140,32 +1916,8 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
                         config=getattr(self, "config", None),
                         run_id=str(agent_run_id),
                         session_route_override=response_model,
-                        dialogue_role=(
-                            str(dialogue_metadata.get("role") or "").strip().casefold()
-                            or None
-                        ),
                     )
                 if agent_execution is not None:
-                    # Admit the exact interactive Work before taking a shared
-                    # Project/workspace resource lease.  A failed Work claim
-                    # must never leave an OS workspace lock behind.
-                    interactive_work_claim = await start_interactive_chat_work(
-                        persisted_agent_run,
-                    )
-                    if (
-                        persisted_agent_run
-                        and persisted_agent_run.get("work_item_id")
-                        and interactive_work_claim is None
-                    ):
-                        raise RuntimeError("interactive Agent work lease could not be started")
-
-                    # Issue the exact native proof only after Work admission.
-                    # Workspace allocation and provider construction consume
-                    # this proof; neither one may manufacture it.
-                    from ...services.agent_dialogue_workspace import (
-                        AgentDialogueWorkspaceManager,
-                        get_current_agent_dialogue_workspace,
-                    )
                     route = agent_execution.route
                     route_provider = str(getattr(route, "provider", "") or "")
                     route_model = str(getattr(route, "model", "") or "")
@@ -2182,12 +1934,6 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
                     # A project hint is a child-work scope only.  It may
                     # serve as the resource fence, but it never changes
                     # TurnContext.project_id/root context selection.
-                    if project_scope is None:
-                        project_scope = str(
-                            dialogue_metadata.get("context_project_hint_id")
-                            or ""
-                        ).strip() or None
-                    current_workspace = get_current_agent_dialogue_workspace()
                     native_cli_route = (
                         route_provider.strip().casefold()
                         in _NATIVE_AGENT_CLI_PROVIDERS
@@ -2198,10 +1944,6 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
                     from ...security.agent_run_scope import (
                         bind_run_scope,
                         reset_run_scope,
-                    )
-                    from ...security.harness_execution_scope import (
-                        bind_harness_execution_scope,
-                        reset_harness_execution_scope,
                     )
 
                     if native_cli_route:
@@ -2224,7 +1966,6 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
                             session_id=str(session_id),
                             agent_id=str(agent_execution.agent_id),
                             agent_revision_id=str(agent_execution.agent_revision_id),
-                            work_claim=interactive_work_claim,
                             binding_id=str(
                                 getattr(agent_execution.binding, "binding_id", "") or ""
                             ),
@@ -2239,22 +1980,13 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
                             project_id=project_scope,
                             provider_id=route_provider,
                             model_id=route_model,
-                            workspace_path=(
-                                current_workspace.workspace_path
-                                if current_workspace is not None
-                                else None
-                            ),
+                            workspace_path=None,
                             db_manager=agent_run_service_for_binding._get_db_manager(),
                             config=getattr(self, "config", None),
                         )
                         if agent_run_scope_token is not None:
                             reset_run_scope(agent_run_scope_token)
                         agent_run_scope_token = bind_run_scope(issued_agent_scope.scope)
-                        if agent_harness_scope_token is not None:
-                            reset_harness_execution_scope(agent_harness_scope_token)
-                        agent_harness_scope_token = bind_harness_execution_scope(
-                            issued_agent_scope.execution_scope
-                        )
                     else:
                         # API/local Agents keep their ordinary isolated
                         # Dialogue workspace. Do not turn a client-side
@@ -2263,84 +1995,16 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
                         if agent_run_scope_token is not None:
                             reset_run_scope(agent_run_scope_token)
                         agent_run_scope_token = bind_run_scope(None)
-                        if agent_harness_scope_token is not None:
-                            reset_harness_execution_scope(agent_harness_scope_token)
-                        agent_harness_scope_token = bind_harness_execution_scope(None)
 
-                    workspace_manager = AgentDialogueWorkspaceManager()
-                    if current_workspace is None:
-                        agent_dialogue_workspace_context = workspace_manager.session(
-                            session_id=str(session_id),
-                            agent_id=str(agent_execution.agent_id),
-                            provider_id=route_provider,
-                            # A remote route such as muse-remote has no model id;
-                            # the workspace only needs a stable label for it.
-                            model_id=route_model or route_provider,
-                            run_id=str(agent_run_id),
-                            owner_id=str(
-                                (persisted_agent_run or {}).get("user_id")
-                                or sender_user_id
-                                or ""
-                            ),
-                            project_id=project_scope,
-                            readonly=(
-                                issued_agent_scope.readonly
-                                if issued_agent_scope is not None
-                                else True
-                            ),
-                            native_allowed=(
-                                issued_agent_scope.native_allowed
-                                if issued_agent_scope is not None
-                                else False
-                            ),
-                            **(
-                                {
-                                    "workspace_path": str(issued_agent_scope.workspace_root),
-                                    "authorized_scope": issued_agent_scope.scope,
-                                }
-                                if issued_agent_scope is not None
-                                else {}
-                            ),
-                        )
-                        agent_dialogue_workspace = (
-                            await agent_dialogue_workspace_context.__aenter__()
-                        )
-                    else:
-                        agent_dialogue_workspace = current_workspace
                     from ...llm.tool_policy import set_current_agent_workspace_scope
 
-                    agent_workspace_scope_token = set_current_agent_workspace_scope(
-                        session_id=agent_dialogue_workspace.session_id,
-                        agent_id=agent_dialogue_workspace.agent_id,
-                        run_id=str(agent_run_id),
-                        resource_key=agent_dialogue_workspace.resource_key,
-                        readonly=agent_dialogue_workspace.readonly,
-                        native_allowed=agent_dialogue_workspace.native_allowed,
-                    )
 
-                    if agent_dialogue_workspace is not None:
-                        # Re-read the exact route after allocation so the same
-                        # immutable workspace object is checked against the
-                        # pinned AgentRevision and passed into the provider
-                        # factory.
-                        agent_execution = await resolve_chat_agent_execution(
-                            session_id=session_id,
-                            run=persisted_agent_run,
-                            config=getattr(self, "config", None),
-                            run_id=str(agent_run_id),
-                            session_route_override=response_model,
-                            workspace=agent_dialogue_workspace,
-                            dialogue_role=(
-                                str(dialogue_metadata.get("role") or "").strip().casefold()
-                                or None
-                            ),
-                        )
 
                     # Bind the persisted assistant actor from the immutable
                     # AgentExecution binding.  This applies to ordinary
                     # bound Agent Chat as well as Dialogue callbacks; legacy
                     # Character/unbound turns retain their caller fields.
-                    if agent_execution is not None:
+                    if agent_execution is not None and not agent_execution.default_chat_agent:
                         (
                             assistant_sender_type,
                             assistant_sender_id,
@@ -2369,13 +2033,6 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
                     # immediately after factory construction so another Chat
                     # turn cannot inherit this Run identity.
                     source_client._agent_run_id = str(agent_run_id)
-                    if agent_dialogue_workspace is not None:
-                        source_client.current_session_id = (
-                            agent_dialogue_workspace.session_id
-                        )
-                        source_client.current_project_id = (
-                            agent_dialogue_workspace.project_id
-                        )
                     try:
                         from ...services.scoped_agent_work_turn import build_chat_client_with_frozen_preflight
 
@@ -2384,13 +2041,8 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
                             source_client,
                             getattr(self, "config", None),
                             agent_execution,
-                            workspace=agent_dialogue_workspace,
                             session_id=str(session_id),
-                            project_id=(
-                                agent_dialogue_workspace.project_id
-                                if agent_dialogue_workspace is not None
-                                else None
-                            ),
+                            project_id=project_scope,
                             run_id=str(agent_run_id),
                         )
                     finally:
@@ -2435,26 +2087,12 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
                 raise
             except Exception as exc:
                 try:
-                    from ...services.agent_work_runtime import (
-                        InteractiveAdmissionError,
-                    )
-                except Exception:
-                    InteractiveAdmissionError = ()
-                try:
                     from ...services.agent_model_routing import AgentModelRouteError
                 except Exception:
                     AgentModelRouteError = ()
                 route_error_code = (
                     str(getattr(exc, "code", "") or "").strip().casefold()
                     if isinstance(exc, AgentModelRouteError)
-                    else ""
-                )
-                budget_error_code = (
-                    str(getattr(exc, "code", "") or "").strip().casefold()
-                    if str(getattr(exc, "code", "") or "")
-                    .strip()
-                    .casefold()
-                    .startswith("agent_dialogue_budget_")
                     else ""
                 )
                 scope_error_code = (
@@ -2465,108 +2103,21 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
                     .startswith("agent_run_scope_")
                     else ""
                 )
-                anchor_error_code = ""
-                if isinstance(exc, AgentChatAdmissionError):
-                    code = str(getattr(exc, "code", "") or "").strip().casefold()
-                    if re.fullmatch(r"[a-z][a-z0-9_]{0,95}", code) and (
-                        code.startswith(("dialogue_source_human_", "dialogue_worker_provenance_"))
-                        or code in {"dialogue_worker_run_invalid", "dialogue_worker_run_not_found"}
-                    ):
-                        anchor_error_code = code
-                admission_failure_code = ""
-                if (
-                    agent_run_id
-                    and isinstance(exc, InteractiveAdmissionError)
-                ):
-                    admission_code = str(
-                        getattr(exc, "code", "interactive_admission_denied")
-                        or "interactive_admission_denied"
-                    )[:96]
-                    admission_suffix = re.sub(
-                        r"[^a-z0-9_]+",
-                        "_",
-                        admission_code.casefold().removeprefix(
-                            "interactive_admission_"
-                        ),
-                    ).strip("_")[:64] or "denied"
-                    authority_admission_reasons = {
-                        "agent_authority_denied",
-                        "agent_binding_changed",
-                        "agent_not_active",
-                        "agent_revision_mismatch",
-                        "conversation_read_denied",
-                        "human_actor_unavailable",
-                        "human_project_write_denied",
-                        "interactive_session_unavailable",
-                        "space_assignment_missing",
-                    }
-                    safe_admission_code = (
-                        f"interactive_admission_authority_{admission_suffix}"
-                        if admission_code in authority_admission_reasons
-                        else f"interactive_admission_{admission_suffix}"
-                    )
-                    safe_admission_reply = (
-                        "このAgentは現在実行枠を利用できないため、"
-                        "応答を開始できませんでした。しばらくしてから再試行してください。"
-                    )
-                    try:
-                        await agent_run_service_for_binding.fail_run(
-                            agent_run_id,
-                            safe_admission_code,
-                            result={
-                                "admission_code": admission_code,
-                                "safe_error_code": safe_admission_code,
-                            },
-                        )
-                    except Exception:
-                        logger.warning(
-                            "Failed to terminalize denied interactive Agent run: %s",
-                            agent_run_id,
-                            exc_info=True,
-                        )
-                    admission_failure_code = safe_admission_code
-                    try:
-                        broadcaster = getattr(
-                            self.web_interface,
-                            "broadcast_stream_event",
-                            None,
-                        )
-                        if callable(broadcaster):
-                            event = broadcaster(
-                                "stream_end",
-                                {
-                                    "content": safe_admission_reply,
-                                    "message": safe_admission_reply,
-                                    "status": "failed",
-                                    "agent_run_id": agent_run_id,
-                                    "error": "interactive_agent_admission_denied",
-                                },
-                            )
-                            if inspect.isawaitable(event):
-                                await event
-                        if self.web_interface:
-                            self.web_interface.add_assistant_message(
-                                safe_admission_reply,
-                                session_id=session_id,
-                            )
-                    except Exception:
-                        logger.debug(
-                            "Failed to publish denied interactive Agent feedback",
-                            exc_info=True,
-                        )
                 await _cleanup_agent_setup_resources(exc)
-                if agent_run_id and admission_failure_code:
-                    try:
-                        await agent_run_service_for_binding.persist_agent_dialogue_failure_message(
-                            agent_run_id,
-                            admission_failure_code,
+                setup_error_code = route_error_code or scope_error_code
+                is_setup_failure = route_error_code.startswith("agent_route_") or bool(scope_error_code)
+                if is_setup_failure:
+                    from ...llm.generation_error import route_setup_failure_message
+
+                    selected = getattr(exc, "explicit_session_route", None)
+                    if not isinstance(selected, dict):
+                        route = getattr(agent_execution, "route", None)
+                        selected = (
+                            {"provider": route.provider, "model": route.model}
+                            if route is not None and getattr(route, "route_source", None) == "session_main_route"
+                            else None
                         )
-                    except Exception:
-                        logger.warning(
-                            "Failed to persist AgentDialogue admission failure receipt: %s",
-                            agent_run_id,
-                            exc_info=True,
-                        )
+                    text = route_setup_failure_message(setup_error_code, selected)
                 if agent_run_id and route_error_code.startswith("agent_route_"):
                     try:
                         await agent_run_service_for_binding.fail_run(
@@ -2575,76 +2126,12 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
                             result={
                                 "source": "agent_route_setup",
                                 "safe_error_code": route_error_code[:96],
+                                "user_message": text,
                             },
                         )
                     except Exception:
                         logger.warning(
                             "Failed to terminalize unavailable Agent route: %s",
-                            agent_run_id,
-                            exc_info=True,
-                        )
-                    try:
-                        await agent_run_service_for_binding.persist_agent_dialogue_failure_message(
-                            agent_run_id,
-                            route_error_code[:96],
-                        )
-                    except Exception:
-                        logger.warning(
-                            "Failed to persist AgentDialogue route failure receipt: %s",
-                            agent_run_id,
-                            exc_info=True,
-                        )
-                if agent_run_id and budget_error_code:
-                    try:
-                        await agent_run_service_for_binding.fail_run(
-                            agent_run_id,
-                            budget_error_code,
-                            result={
-                                "source": "agent_dialogue_budget_preflight",
-                                "safe_error_code": budget_error_code[:96],
-                            },
-                        )
-                    except Exception:
-                        logger.warning(
-                            "Failed to terminalize unsupported AgentDialogue budget: %s",
-                            agent_run_id,
-                            exc_info=True,
-                        )
-                    try:
-                        await agent_run_service_for_binding.persist_agent_dialogue_failure_message(
-                            agent_run_id,
-                            budget_error_code[:96],
-                        )
-                    except Exception:
-                        logger.warning(
-                            "Failed to persist AgentDialogue budget failure receipt: %s",
-                            agent_run_id,
-                            exc_info=True,
-                        )
-                if agent_run_id and anchor_error_code:
-                    try:
-                        await agent_run_service_for_binding.fail_run(
-                            agent_run_id,
-                            anchor_error_code,
-                            result={
-                                "source": "agent_dialogue_anchor_setup",
-                                "safe_error_code": anchor_error_code,
-                            },
-                        )
-                    except Exception:
-                        logger.warning(
-                            "Failed to terminalize AgentDialogue anchor setup: %s",
-                            agent_run_id,
-                            exc_info=True,
-                        )
-                    try:
-                        await agent_run_service_for_binding.persist_agent_dialogue_failure_message(
-                            agent_run_id,
-                            anchor_error_code,
-                        )
-                    except Exception:
-                        logger.warning(
-                            "Failed to persist AgentDialogue anchor failure receipt: %s",
                             agent_run_id,
                             exc_info=True,
                         )
@@ -2656,6 +2143,7 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
                             result={
                                 "source": "interactive_agent_scope_setup",
                                 "safe_error_code": scope_error_code[:96],
+                                "user_message": text,
                             },
                         )
                     except Exception:
@@ -2664,6 +2152,27 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
                             agent_run_id,
                             exc_info=True,
                         )
+                if agent_run_id:
+                    web_interface = getattr(self, "web_interface", None)
+                    callback = getattr(web_interface, "broadcast_stream_event", None)
+                    async def setup_stream_callback(event_type, data):
+                        data = {**data, "session_id": session_id, "agent_run_id": str(agent_run_id)}
+                        result = callback(event_type, data)
+                        if inspect.isawaitable(result):
+                            await result
+                    await self._settle_agent_client_setup_failure(
+                        exc, agent_run_id=agent_run_id, agent_run_service=agent_run_service_for_binding,
+                        session_id=session_id, project_id=project_id, message=message,
+                        generation_profile=generation_profile, include_project_context=include_project_context,
+                        client_message_id=client_message_id, persisted_user_message_id=persisted_user_message_id,
+                        skip_user_persistence=skip_user_persistence,
+                        stream_callback=setup_stream_callback if callback else None,
+                        already_terminal=is_setup_failure, route_error_code=route_error_code,
+                        assistant_sender_type=assistant_sender_type, assistant_sender_id=assistant_sender_id,
+                        assistant_sender_display_name=assistant_sender_display_name,
+                        setup_reply=text if is_setup_failure else None,
+                    )
+                    return None
                 raise
         llm_message = build_message_with_attachment_context(
             message,
@@ -2676,29 +2185,29 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
             llm_message,
             normalized_command_capabilities,
         )
-        if dialogue_continuation_target is not None:
-            llm_message = self._append_agent_dialogue_continuation_target(
-                llm_message,
-                dialogue_continuation_target,
-            )
-        if dialogue_control_note:
-            llm_message = f"{llm_message}\n\n{dialogue_control_note}"
         chat_persistence = (
             ChatTurnPersistence(getattr(llm_client, "memory_manager", None))
             if agent_execution is not None
             else self._get_chat_turn_persistence(llm_client)
         )
         user_message = None
+        character_turn = None
+        character_reply_id = None
         search_tool_results: list[dict[str, Any]] = []
         agent_run_service = (
             AgentRunService(config=getattr(self, "config", None))
             if agent_run_id
             else None
         )
+        incoming_turn = get_turn_context()
         turn_context_token = set_turn_context(
             user_id=sender_user_id,
+            job_id=incoming_turn.job_id,
+            step_id=incoming_turn.step_id,
+            attempt_id=incoming_turn.attempt_id,
             project_id=project_id,
             include_project_context=bool(include_project_context),
+            memory_capture_target=get_turn_context().memory_capture_target,
             session_id=session_id,
             message_id=persisted_user_message_id,
             client_message_id=client_message_id,
@@ -2714,7 +2223,7 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
             cloud_advisor_origin=cloud_advisor_origin,
             cloud_advisor_assessment=cloud_advisor_assessment,
             suppress_automatic_context=bool(suppress_automatic_context),
-            strict_project_scope=bool(strict_project_scope),
+            strict_project_scope=bool(strict_project_scope or incoming_turn.strict_project_scope),
             agent_id=(agent_execution.agent_id if agent_execution is not None else None),
             agent_revision_id=(
                 agent_execution.agent_revision_id
@@ -2724,6 +2233,7 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
             agent_execution_binding=(
                 agent_execution.binding if agent_execution is not None else None
             ),
+            default_chat_agent=bool(agent_execution and agent_execution.default_chat_agent),
             agent_role=(
                 agent_execution.route.role if agent_execution is not None else None
             ),
@@ -2731,20 +2241,6 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
                 getattr(self, "config", None)
                 if agent_execution is not None
                 else None
-            ),
-            agent_dialogue_id=dialogue_metadata.get("dialogue_id"),
-            agent_dialogue_role=dialogue_metadata.get("role"),
-            agent_dialogue_input_id=dialogue_metadata.get("input_id"),
-            agent_dialogue_control_revision=dialogue_metadata.get(
-                "control_revision"
-            ),
-            agent_dialogue_human_anchor=dialogue_metadata.get("human_anchor"),
-            agent_dialogue_continuation_target=dialogue_continuation_target,
-            agent_dialogue_typed_resume_answer=(
-                persist_content if typed_resume_answer else None
-            ),
-            agent_dialogue_typed_resume_answer_id=(
-                typed_resume_answer_id if typed_resume_answer else None
             ),
             context_project_hint_id=context_project_hint_id,
         )
@@ -2758,10 +2254,6 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
                 from ...security.agent_run_scope import (
                     bind_run_scope,
                     get_current_run_scope,
-                )
-                from ...security.harness_execution_scope import (
-                    bind_harness_execution_scope,
-                    get_current_harness_execution_scope,
                 )
 
                 ambient_run_scope = get_current_run_scope()
@@ -2780,19 +2272,6 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
                 # native CLI authority merely because ContextVars propagated.
                 if agent_run_scope_token is None:
                     agent_run_scope_token = bind_run_scope(exact_run_scope)
-                ambient_harness_scope = get_current_harness_execution_scope()
-                exact_harness_scope = (
-                    ambient_harness_scope
-                    if exact_run_scope is not None
-                    and ambient_harness_scope is not None
-                    and str(getattr(ambient_harness_scope, "run_id", ""))
-                    == str(getattr(exact_run_scope, "run_id", ""))
-                    else None
-                )
-                if agent_harness_scope_token is None:
-                    agent_harness_scope_token = bind_harness_execution_scope(
-                        exact_harness_scope
-                    )
             except Exception:
                 # The scope modules are optional in reduced test/runtime
                 # embeddings.  Native Agent execution remains fail-closed;
@@ -2812,31 +2291,26 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
                     config=getattr(self, "config", None),
                 ).allowed
 
+            from ...services.chat_execution_adapter import execution_technical_scope_kwargs
+
             agent_tool_scope_token = set_current_agent_tool_scope(
                 agent_execution.binding.capability_ceiling,
+                **execution_technical_scope_kwargs(agent_execution),
                 tool_ids=agent_execution.binding.tool_ids,
+                consulting_chat=agent_execution.consulting_chat,
+                permission_controls_enabled=getattr(agent_execution, "permission_controls_enabled", True),
                 revalidate=_revalidate_agent_tool,
             )
-            dialogue_id = str(dialogue_metadata.get("dialogue_id") or "").strip()
-            dialogue_role = str(dialogue_metadata.get("role") or "").strip().casefold()
-            if dialogue_id and dialogue_role not in {"worker", "root"}:
-                raise AgentChatAdmissionError(
-                    "persisted AgentDialogue receiver role is invalid",
-                    code="dialogue_receiver_role_invalid",
-                )
-            if dialogue_id:
-                from ...llm.tool_policy import set_current_agent_dialogue_authority
+            # Leave out the tools live authority (project grant, Space
+            # assignment) already refuses, so the model is not offered a tool
+            # whose every call would be blocked.
+            from ...services.agent_authority_guard import (
+                refresh_agent_tool_scope_denials_async,
+            )
 
-                agent_dialogue_authority_token = set_current_agent_dialogue_authority(
-                    human_anchor=dialogue_metadata.get("human_anchor"),
-                    role=dialogue_role,
-                    agent_id=agent_execution.agent_id,
-                    control_revision=dialogue_metadata.get("control_revision"),
-                )
-            else:
-                agent_dialogue_authority_token = None
-        else:
-            agent_dialogue_authority_token = None
+            await refresh_agent_tool_scope_denials_async(
+                config=getattr(self, "config", None)
+            )
         persisted_message_context_token = None
         planning_scope_cm = None
         stream_callback = None
@@ -2844,7 +2318,6 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
         isolated_provider_state_snapshot = None
         original_handler_client = None
         handler_client_assigned = False
-        interactive_work_heartbeat_task = None
         turn_response_handler = (
             ResponseHandler(
                 llm_client,
@@ -2854,33 +2327,6 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
             if agent_execution is not None
             else self.response_handler
         )
-        if interactive_work_claim is not None:
-            from ...services.chat_execution_adapter import renew_interactive_chat_work
-
-            async def _renew_interactive_work() -> None:
-                try:
-                    while True:
-                        await asyncio.sleep(15.0)
-                        if not await renew_interactive_chat_work(interactive_work_claim):
-                            logger.warning(
-                                "Interactive Agent work lease was lost: run=%s",
-                                agent_run_id,
-                            )
-                            return
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    logger.warning(
-                        "Interactive Agent work lease heartbeat failed: run=%s",
-                        agent_run_id,
-                        exc_info=True,
-                    )
-
-            interactive_work_heartbeat_task = asyncio.create_task(
-                _renew_interactive_work(),
-                name=f"chat-agent-work-heartbeat:{agent_run_id}",
-            )
-
         emitter = AgentRunEventEmitter(
             agent_run_service=agent_run_service,
             agent_run_id=agent_run_id,
@@ -2893,50 +2339,6 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
             user_input=message,
         )
 
-        execution_marker = (
-            getattr(agent_execution, "root_scope_marker", None)
-            if agent_execution is not None
-            else None
-        ) or (
-            getattr(
-                getattr(agent_execution, "binding", None),
-                "_root_scope_marker",
-                None,
-            )
-            if agent_execution is not None
-            else None
-        )
-        dialogue_execution_marker = isinstance(execution_marker, Mapping) and (
-            str(
-                execution_marker.get("scope_kind")
-                or execution_marker.get("dialogue_kind")
-                or ""
-            ).strip().casefold()
-            == "agent_dialogue"
-            or bool(str(execution_marker.get("dialogue_role") or "").strip())
-        )
-        initial_root_candidate = (
-            getattr(
-                getattr(agent_execution, "binding", None),
-                "_initial_aoidots_root_applicable",
-                False,
-            )
-            is True
-            and agent_execution is not None
-            and agent_run_id
-            and not persisted_user_message_id
-            and project_id in (None, "")
-            and not str(
-                (
-                    persisted_agent_run.get("project_id")
-                    if isinstance(persisted_agent_run, Mapping)
-                    else getattr(persisted_agent_run, "project_id", None)
-                )
-                or ""
-            ).strip()
-            and not str(dialogue_metadata.get("role") or "").strip()
-            and not dialogue_execution_marker
-        )
 
         if session_id and not skip_user_persistence:
             try:
@@ -2968,92 +2370,10 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
                         message_id=str(user_message.id)
                     )
                 if (
-                    initial_root_candidate
-                    and user_message is not None
-                    and getattr(user_message, "id", None)
-                ):
-                    from ...services.chat_execution_adapter import (
-                        bind_initial_aoidots_human_run,
-                    )
-
-                    # Direct WS fallback Runs are created before this callback
-                    # owns the canonical Human row.  Establish the durable
-                    # trigger link under a Run row lock before any optional
-                    # learning capture; the latter must never be the
-                    # authority handoff for Root proof construction.
-                    try:
-                        linked = await bind_initial_aoidots_human_run(
-                            agent_execution,
-                            session_id=str(session_id or ""),
-                            run_id=str(agent_run_id),
-                            message_id=str(user_message.id),
-                            content=str(persist_content or ""),
-                            sender_user_id=sender_user_id,
-                            client_message_id=client_message_id,
-                            dialogue_role=(
-                                str(dialogue_metadata.get("role") or "").strip().casefold()
-                                or None
-                            ),
-                            db_manager=agent_run_service_for_binding._get_db_manager(),
-                            client=llm_client,
-                        )
-                    except Exception:
-                        logger.warning(
-                            "Failed to establish initial AoiDots Human→Run binding",
-                            exc_info=True,
-                        )
-                        linked = False
-                    if not linked:
-                        initial_root_binding_failure_code = (
-                            "interactive_admission_human_trigger_unbound"
-                        )
-                    if linked:
-                        # Direct authenticated WebSocket turns persist the
-                        # Human after Agent setup. Re-read the committed
-                        # Run/Work/trigger rows before provider tool/schema
-                        # selection so the same request binding can receive
-                        # the typed initial AoiDots Root proof.
-                        try:
-                            refreshed_proof = await refresh_initial_aoidots_root_proof(
-                                agent_execution,
-                                session_id=str(session_id or ""),
-                                run_id=str(agent_run_id),
-                                dialogue_role=(
-                                    str(dialogue_metadata.get("role") or "")
-                                    .strip()
-                                    .casefold()
-                                    or None
-                                ),
-                                db_manager=agent_run_service_for_binding._get_db_manager(),
-                                client=llm_client,
-                            )
-                        except Exception:
-                            logger.warning(
-                                "Failed to refresh initial AoiDots Root proof",
-                                exc_info=True,
-                            )
-                            refreshed_proof = None
-                        refreshed_marker = getattr(
-                            agent_execution,
-                            "root_scope_marker",
-                            None,
-                        )
-                        if (
-                            refreshed_proof is None
-                            or not isinstance(refreshed_marker, Mapping)
-                            or str(refreshed_marker.get("scope_kind") or "").casefold()
-                            != "aoidots"
-                            or refreshed_marker.get("root_initial") is not True
-                        ):
-                            initial_root_binding_failure_code = (
-                                "interactive_admission_aoidots_root_proof_unavailable"
-                            )
-                if (
                     user_message
                     and agent_run_id
                     and sender_user_id
                     and not suppress_automatic_context
-                    and not initial_root_binding_failure_code
                 ):
                     from ...services.learning_capture_router import (
                         capture_direct_websocket_learning_best_effort,
@@ -3069,24 +2389,52 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
                         message_id=str(user_message.id),
                         agent_run_id=str(agent_run_id),
                         client_message_id=client_message_id,
+                        **({"memory_capture_target": "project"} if get_turn_context().memory_capture_target == "project" else {}),
                     )
                 await self._broadcast_conversation_persisted(
                     session_id=session_id,
                     role="user",
                     message_id=str(user_message.id) if user_message else None,
+                    created_at=getattr(user_message, "created_at", None),
+                    client_message_id=client_message_id,
                 )
             except Exception as e:
                 print(f"[TerminalMode] ユーザーメッセージ保存エラー: {e}")
 
-        if (
-            initial_root_candidate
-            and (user_message is None or not getattr(user_message, "id", None))
-            and not initial_root_binding_failure_code
-        ):
-            initial_root_binding_failure_code = (
-                "interactive_admission_human_persistence_unavailable"
-            )
 
+        human_turn_context_token = None
+        if agent_execution is not None:
+            # A client message or tool argument is never proof of the sender.
+            # Recheck the authenticated boundary, the stored row and session
+            # membership after the canonical Agent binding has been resolved.
+            try:
+                from ...memory.conversation_repository import (
+                    ConversationRepository as SessionAccessConversationRepository,
+                )
+                from ...services.human_chat_turn import verified_human_chat_turn
+
+                repo = chat_persistence.memory_manager.repository
+                if not callable(getattr(repo, "user_has_session_access", None)):
+                    repo = SessionAccessConversationRepository()
+                source = user_message
+                if skip_user_persistence and persisted_user_message_id:
+                    source = await chat_persistence.load_message(persisted_user_message_id)
+                    if source is None and callable(getattr(repo, "get_message_by_id", None)):
+                        source = await repo.get_message_by_id(persisted_user_message_id)
+                verified = await verified_human_chat_turn(
+                    incoming_turn, source, repo, persisted_agent_run,
+                    sender_user_id=sender_user_id, session_id=session_id,
+                    new_message=not skip_user_persistence,
+                )
+                if verified:
+                    human_turn_context_token = override_turn_context(human_turn=True)
+            except Exception as exc:
+                logger.warning(
+                    "Human chat provenance check failed (%s)",
+                    type(exc).__name__,
+                )
+
+        # edition:personal begin personal
         if agent_execution is not None:
             # Personal deadline draft exposure is attached only after this
             # turn has the canonical persisted user-message identity. This
@@ -3111,6 +2459,7 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
                     "Personal deadline current-turn tool setup was skipped",
                     exc_info=True,
                 )
+        # edition:personal end personal
 
         pending_titles: list = []
 
@@ -3127,6 +2476,7 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
             generate_title: bool = not suppress_automatic_context,
             metadata_extra: Mapping[str, Any] | None = None,
         ) -> str:
+            nonlocal character_reply_id
             safe_reply = sanitize_assistant_display_text(reply)
             if not safe_reply or not session_id:
                 return safe_reply
@@ -3173,15 +2523,29 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
                     # keep a shallow copy so no mutable/raw object is stored
                     # by reference in the persistence layer.
                     metadata.update(dict(metadata_extra))
-                # The transport receipt validates the saved assistant row
-                # against the exact server-issued Run/Dialogue/Delivery
-                # tuple.  Provider/client metadata is not an authority
-                # source; re-project only the marker loaded from the Run.
-                metadata = self._project_agent_dialogue_assistant_metadata(
-                    metadata,
-                    agent_run_id=agent_run_id,
-                    dialogue_metadata=dialogue_metadata,
-                )
+                turn_work_rule_proposals: list[dict] = []
+                if character_turn is None:
+                    try:
+                        from src.services.work_rule_service import take_unshown_work_rule_proposals
+
+                        owner_uid = getattr(llm_client, "_get_session_user_id", None)
+                        uid_val = str(owner_uid() or "") if callable(owner_uid) else None
+                        turn_work_rule_proposals = await take_unshown_work_rule_proposals(
+                            uid_val,
+                            str(session_id or ""),
+                        )
+                        if turn_work_rule_proposals:
+                            metadata["work_rule_proposals"] = list(turn_work_rule_proposals)
+                    except Exception:
+                        logger.debug("Failed to collect work-rule proposals for turn", exc_info=True)
+                if character_turn is not None:
+                    metadata = persona().public_reply_metadata(metadata)
+                _invoker_uid = ""
+                _owner_uid_fn = getattr(llm_client, "_get_session_user_id", None)
+                if callable(_owner_uid_fn):
+                    _invoker_uid = str(_owner_uid_fn() or "").strip()
+                if _invoker_uid and "invoker_user_id" not in metadata:
+                    metadata["invoker_user_id"] = _invoker_uid
                 assistant_message = await chat_persistence.save_assistant_message(
                     session_id=session_id,
                     content=safe_reply,
@@ -3191,10 +2555,28 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
                     sender_display_name=assistant_sender_display_name,
                     message_id=getattr(llm_client, "current_assistant_message_id", None),
                 )
+                if turn_work_rule_proposals and getattr(self, "web_interface", None) is not None:
+                    broadcaster = getattr(self.web_interface, "broadcast_stream_event", None)
+                    if callable(broadcaster):
+                        for proposal in turn_work_rule_proposals:
+                            try:
+                                await broadcaster(
+                                    "work_rule_proposal",
+                                    {
+                                        "session_id": str(session_id),
+                                        "message_id": str(assistant_message.id) if assistant_message else None,
+                                        "proposal": proposal,
+                                    },
+                                    session_id=str(session_id),
+                                )
+                            except Exception:
+                                logger.debug("Failed to broadcast work_rule_proposal event", exc_info=True)
+                if character_turn is not None and assistant_message is not None:
+                    character_reply_id = str(assistant_message.id)
                 # A provider/client may have saved the same assistant
                 # message identity through an earlier persistence seam.  The
                 # repository's idempotent early return must still receive the
-                # current server-derived Run/Dialogue receipt, otherwise a
+                # current server-derived Run identity, otherwise a
                 # real Agent reply can retain sender fields while losing its
                 # durable run correlation.  Merge only the typed projection;
                 # provider metadata is never promoted here.
@@ -3202,14 +2584,8 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
                     message_metadata = {
                         "agent_run_id": str(agent_run_id),
                     }
-                    for metadata_key in (
-                        "agent_dialogue_id",
-                        "agent_dialogue_delivery_id",
-                        "agent_dialogue",
-                        "agent_dialogue_control_revision",
-                    ):
-                        if metadata_key in metadata:
-                            message_metadata[metadata_key] = metadata[metadata_key]
+                    if metadata.get("generation_status") == "failed":
+                        message_metadata["generation_status"] = "failed"
                     try:
                         await chat_persistence.update_message_metadata(
                             session_id=session_id,
@@ -3238,8 +2614,27 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
                     session_id=session_id,
                     role="assistant",
                     message_id=str(assistant_message.id) if assistant_message else None,
+                    created_at=getattr(assistant_message, "created_at", None),
+                    client_message_id=client_message_id,
                     agent_run_id=agent_run_id,
                 )
+                if assistant_message is not None and _invoker_uid and safe_reply:
+                    try:
+                        from ...services.conversation_notification_service import (
+                            deliver_ai_reply_notice,
+                        )
+
+                        await deliver_ai_reply_notice(
+                            self.web_interface,
+                            session_id=session_id,
+                            message_id=str(assistant_message.id),
+                            invoker_user_id=_invoker_uid,
+                            sender_id=str(assistant_sender_id or ""),
+                            sender_display_name=assistant_sender_display_name,
+                            content=safe_reply,
+                        )
+                    except Exception:
+                        logger.debug("Failed to deliver AI reply notice", exc_info=True)
                 # 題名は画面に本文を出したあとで、このターンのモデルだけを使う。
                 # 保存と配信は待たない。
                 if generate_title and llm_client is not None:
@@ -3272,74 +2667,6 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
             return safe_reply
 
         try:
-            if initial_root_binding_failure_code:
-                # Do not enter keyword/provider/tool selection after the
-                # canonical Human→Run handoff failed.  Terminalize the exact
-                # Run first so its already admitted Work cannot remain active.
-                try:
-                    if agent_run_service is not None and agent_run_id:
-                        await agent_run_service.fail_run(
-                            str(agent_run_id),
-                            initial_root_binding_failure_code,
-                            result={
-                                "source": "initial_aoidots_root_binding",
-                                "safe_error_code": initial_root_binding_failure_code,
-                            },
-                        )
-                except Exception:
-                    logger.warning(
-                        "Failed to terminalize unbound initial AoiDots Root Run: %s",
-                        agent_run_id,
-                        exc_info=True,
-                    )
-                raise AgentChatAdmissionError(
-                    "canonical Human message could not be bound to the AgentRun",
-                    code=initial_root_binding_failure_code,
-                )
-            if agent_execution is None and project_id and agent_run_id:
-                writer_capabilities = {
-                    "project_db_update",
-                    "task_update",
-                    "wbs_sync",
-                    "workspace_file_operation",
-                }
-                if writer_capabilities.intersection(
-                    set(normalized_command_capabilities)
-                ):
-                    from uuid import UUID
-
-                    from ...llm.tool_policy import set_current_shared_resource_scope
-                    from ...services.agent_dialogue_workspace import (
-                        shared_resource_lease,
-                    )
-
-                    try:
-                        project_uuid = UUID(str(project_id))
-                    except (TypeError, ValueError) as exc:
-                        raise RuntimeError("invalid Human Project resource scope") from exc
-                    if agent_run_service is None:
-                        raise RuntimeError("Human writer requires a durable Run")
-                    human_run = await agent_run_service.get_run(str(agent_run_id))
-                    if not isinstance(human_run, dict):
-                        raise RuntimeError("Human writer Run is unavailable")
-                    if (
-                        str(human_run.get("session_id") or "") != str(session_id or "")
-                        or str(human_run.get("user_id") or "") != str(sender_user_id or "")
-                        or str(human_run.get("project_id") or "") != str(project_uuid)
-                    ):
-                        raise RuntimeError("Human writer Run scope does not match the Project")
-                    human_resource_lease_context = shared_resource_lease(
-                        f"project:{project_uuid}"
-                    )
-                    resource_key = await human_resource_lease_context.__aenter__()
-                    human_resource_scope_token = set_current_shared_resource_scope(
-                        session_id=str(session_id or ""),
-                        user_id=str(sender_user_id or ""),
-                        project_id=str(project_uuid),
-                        run_id=str(agent_run_id),
-                        resource_key=resource_key,
-                        permitted_write=True,
-                    )
             try:
                 from ...tools.keyword import process_keywords
 
@@ -3374,7 +2701,7 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
                             return
 
                         if mode == "character_switched" and "greeting" in msg_data:
-                            from ...tools.keyword.character_manager import get_character_manager
+                            from ...persona_slot import switch_manager as get_character_manager
 
                             manager = get_character_manager()
                             self.character_name = manager.get_current_character()
@@ -3432,7 +2759,7 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
             async def bind_session_memory_character():
                 nonlocal session_character_name
                 token = None
-                if suppress_automatic_context or agent_execution is not None:
+                if suppress_automatic_context or (agent_execution is not None and not agent_execution.default_chat_agent):
                     # Help is grounded only in the canonical Guide.  Avoid
                     # resolving or binding a conversation character.  An
                     # Agent-backed turn has its own immutable revision prompt;
@@ -3449,12 +2776,12 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
                     )
                 except Exception as exc:
                     print(
-                        "[TerminalMode] セッションの記憶キャラクター解決を"
+                        "[TerminalMode] セッションの記憶担当の解決を"
                         f"スキップしました: {exc}"
                     )
                     raise RuntimeError(
-                        "セッションのキャラクターを解決できないため、"
-                        "別キャラクターで応答せず処理を中断しました"
+                        f"セッションの{persona().noun}を解決できないため、"
+                        f"別{persona().noun}で応答せず処理を中断しました"
                     ) from exc
                 try:
                     fallback_character_name = str(
@@ -3474,7 +2801,7 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
                         token = set_current_memory_character_name(character_name)
                 except Exception as exc:
                     print(
-                        "[TerminalMode] 記憶キャラクターのbindを"
+                        "[TerminalMode] 記憶担当のbindを"
                         f"スキップしました: {exc}"
                     )
                 try:
@@ -3542,10 +2869,21 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
                             if user_message
                             else persisted_user_message_id
                         )
-                        prompt_history = await chat_persistence.load_prompt_history(
-                            session_id=session_id,
-                            exclude_message_id=exclude_message_id,
-                        )
+                        if session_character_name and not normalized_command_capabilities:
+                            character_turn = await persona().prepare_turn(
+                                session_id, sender_user_id, session_character_name, exclude_message_id,
+                                client=llm_client, images=bool(image_data),
+                            )
+                        if character_turn is None:
+                            prompt_history = await _load_turn_prompt_history(
+                                chat_persistence,
+                                session_id=session_id,
+                                exclude_message_id=exclude_message_id,
+                            )
+                        else:
+                            # Only witnessed originals. Do not restore a shared summary,
+                            # raw provider continuation or a previous model transcript.
+                            prompt_history = character_turn.history
                     if session_character_name and session_id:
                         current_character_name = str(
                             getattr(llm_client, "character_name", "") or ""
@@ -3558,7 +2896,7 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
                                     llm_client.update_character(session_character_name)
                                 else:
                                     raise RuntimeError(
-                                        "LLMクライアントがキャラクター切替に対応していません"
+                                        f"LLMクライアントが{persona().noun}切替に対応していません"
                                     )
                             except Exception as exc:
                                 if turn_response_handler:
@@ -3566,8 +2904,8 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
                                         original_handler_client
                                     )
                                 raise RuntimeError(
-                                    "セッションのキャラクターを適用できないため、"
-                                    f"別キャラクターで応答せず処理を中断しました: "
+                                    f"セッションの{persona().noun}を適用できないため、"
+                                    f"別{persona().noun}で応答せず処理を中断しました: "
                                     f"{session_character_name}: {exc}"
                                 )
                         if str(
@@ -3576,7 +2914,7 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
                             if turn_response_handler:
                                 turn_response_handler.llm_client = original_handler_client
                             raise RuntimeError(
-                                "セッションのキャラクター設定が反映されませんでした: "
+                                f"セッションの{persona().noun}設定が反映されませんでした: "
                                 f"{session_character_name}"
                             )
                         if turn_response_handler:
@@ -3590,6 +2928,14 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
                             with_common_harness_instructions,
                         )
 
+                        prompt = agent_execution.system_prompt
+                        if agent_execution.default_chat_agent:
+                            getter = (getattr(llm_client, "_build_effective_system_prompt", None)
+                                      or getattr(llm_client, "_build_effective_instructions", None))
+                            base_prompt = str(getter() if callable(getter) else getattr(llm_client, "system_prompt", "") or "").strip()
+                            prompt = "\n\n".join(part for part in (base_prompt, prompt) if part)
+                        from ...services.chat_execution_adapter import consulting_chat_prompt
+                        prompt = consulting_chat_prompt(agent_execution, prompt)
                         isolated_setter = getattr(
                             llm_client,
                             "set_isolated_system_prompt",
@@ -3598,7 +2944,7 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
                         if callable(isolated_setter):
                             isolated_setter(
                                 with_common_harness_instructions(
-                                    agent_execution.system_prompt
+                                    prompt
                                 )
                             )
                         else:
@@ -3606,7 +2952,7 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
                             if callable(setter):
                                 setter(
                                     with_common_harness_instructions(
-                                        agent_execution.system_prompt
+                                        prompt
                                     )
                                 )
                     if session_id or suppress_automatic_context:
@@ -3745,9 +3091,11 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
                         if cancellation_requested and event_type != "tool_end":
                             return
                         if not supports_streaming:
-                            if event_type in content_stream_events:
+                            if event_type in content_stream_events and not (
+                                event_type == "stream_end" and data.get("status") == "failed"
+                            ):
                                 return
-                        else:
+                        elif event_type in content_stream_events:
                             used_streaming = True
                         try:
                             event_data = _enrich_agent_run_event_payload(
@@ -3862,6 +3210,8 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
                                 event_data["session_id"] = session_id
                             if agent_run_id:
                                 event_data["agent_run_id"] = agent_run_id
+                            if client_message_id:
+                                event_data["client_message_id"] = client_message_id
                             # Construct one immutable safe projection after
                             # correlation enrichment.  The exact same copy is
                             # sent to durable audit and the WebSocket; raw
@@ -3967,6 +3317,11 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
                                                     "success": tool_result.get("success"),
                                                     "successful": tool_result.get("successful"),
                                                     "error": tool_result.get("error"),
+                                                    "error_code": tool_result.get("error_code"),
+                                                    "outcome": tool_result.get("outcome"),
+                                                    "system_failure": tool_result.get("system_failure"),
+                                                    "authority_denial": tool_result.get("authority_denial"),
+                                                    "argument_rejection": tool_result.get("argument_rejection"),
                                                     "blocked_reason": tool_result.get(
                                                         "blocked_reason"
                                                     ),
@@ -3989,7 +3344,7 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
                                                     ),
                                                 }
                                             )
-                                            await agent_run_service.record_tool_call(
+                                            recorded_tool_call = await agent_run_service.record_tool_call(
                                                 agent_run_id,
                                                 tool_name=normalized_tool_call["tool"],
                                                 arguments=normalized_tool_call["arguments"],
@@ -4006,6 +3361,12 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
                                                 ),
                                                 metadata=normalized_tool_call["metadata"],
                                             )
+                                            if recorded_tool_call is not None:
+                                                # The terminal flush must not write
+                                                # this call a second time.
+                                                emitter.mark_tool_call_recorded(
+                                                    normalized_tool_call
+                                                )
                                         except Exception as record_error:
                                             print(
                                                 "[TerminalMode] AgentRun tool record "
@@ -4488,8 +3849,17 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
                         agent_run_id=agent_run_id,
                         search_tool_results=search_tool_results,
                     )
+                    if await emitter.budget_failure_before_completion() is not None:
+                        await emitter.complete(response, llm_client)
+                        if stream_callback:
+                            await stream_callback("stream_end", {"content": "", "status": "failed", "error": emitter.terminal_error})
+                        return None
                     safe_response = await persist_assistant_reply(response)
                     await emitter.complete(response, llm_client)
+                    if emitter.terminal_error:
+                        if stream_callback:
+                            await stream_callback("stream_end", {"content": "", "status": "failed", "error": emitter.terminal_error})
+                        return None
                     if stream_callback:
                         await stream_callback("stream_end", {"content": safe_response})
                     print(f"{self.character_name}: {response}")
@@ -4537,12 +3907,13 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
                             generation_kwargs["steering_callback"] = steering_callback
                     except (TypeError, ValueError):
                         pass
-                    response = await turn_response_handler._generate_response_only(
-                        task_id,
-                        llm_message,
-                        "web",
-                        **generation_kwargs,
-                    )
+                    with persona().speaker_scope(character_turn):
+                        response = await turn_response_handler._generate_response_only(
+                            task_id,
+                            llm_message,
+                            "web",
+                            **generation_kwargs,
+                        )
                 finally:
                     if turn_response_handler:
                         turn_response_handler.llm_client = original_handler_client
@@ -4625,8 +3996,19 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
                     and not mutation_fallback_requested
                     and generation_failure_marker is None
                 ):
+                    if await emitter.budget_failure_before_completion() is not None:
+                        await emitter.complete(response, llm_client)
+                        if stream_callback:
+                            await stream_callback("stream_end", {"content": "", "status": "failed", "error": emitter.terminal_error})
+                        return None
                     safe_response = await persist_assistant_reply(response)
                     await emitter.complete(response, llm_client)
+                    if emitter.terminal_error:
+                        if stream_callback:
+                            await stream_callback("stream_end", {"content": "", "status": "failed", "error": emitter.terminal_error})
+                        return None
+                    if character_turn is not None:
+                        await persona().finish_turn(character_turn, character_reply_id, self.config)
                     print(f"{self.character_name}: {response}")
                     if self.web_interface and not used_streaming:
                         self.web_interface.add_assistant_message(
@@ -4643,6 +4025,12 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
                     if mutation_fallback_requested and isinstance(
                         mutation_summary, str
                     ) and mutation_summary.strip():
+                        if await emitter.budget_failure_before_completion() is not None:
+                            await emitter.complete(mutation_summary, llm_client, completion_confirmed=True,
+                                                   allow_authoritative_mutation=True)
+                            if stream_callback:
+                                await stream_callback("stream_end", {"content": "", "status": "failed", "error": emitter.terminal_error})
+                            return None
                         safe_mutation_summary = await persist_assistant_reply(
                             mutation_summary,
                             generate_title=False,
@@ -4683,10 +4071,16 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
                         and str(response or "").strip()
                         else failure.user_message
                     )
-                    safe_failure_reply = await persist_assistant_reply(
-                        failure_reply,
-                        generate_title=False,
-                    )
+                    if persona().owns_reply(character_turn):
+                        # The persona keeps provider failures out of the history: the
+                        # error is only delivered, and regenerate answers the same turn.
+                        safe_failure_reply = sanitize_assistant_display_text(failure_reply)
+                    else:
+                        safe_failure_reply = await persist_assistant_reply(
+                            failure_reply,
+                            generate_title=False,
+                            metadata_extra={"generation_status": "failed"} if not approval_already_pending else None,
+                        )
                     # agent_runs.error は従来通り技術詳細のまま記録する。
                     if failure.is_empty_response:
                         fail_detail = failure.technical_detail
@@ -4745,36 +4139,6 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
                     exc_info=True,
                 )
             raise
-        except AgentDialogueInputPending as pending:
-            # The service has already persisted the encrypted question and
-            # atomically fenced Run/Work/Input.  Do not create an assistant
-            # reply or let the normal planning catch rewrite that pause.
-            safe_reply = sanitize_assistant_display_text(pending.user_message)
-            print(
-                "[TerminalMode] AgentDialogue入力待ちで生成を終了しました: "
-                f"{pending.input_id}"
-            )
-            await emitter.fail(
-                pending.reason,
-                None,
-                llm_client,
-                status="failed",
-            )
-            if stream_callback:
-                await stream_callback(
-                    "stream_end",
-                    {
-                        "content": safe_reply,
-                        "status": "failed",
-                        "message": safe_reply,
-                        "error": pending.reason,
-                        "safe_error_code": pending.reason,
-                        "input_id": pending.input_id,
-                        "dialogue_id": pending.dialogue_id,
-                        "agent_run_id": agent_run_id,
-                    },
-                )
-            return safe_reply
         except PlanningInteractionTerminated as termination:
             safe_reply = sanitize_assistant_display_text(termination.user_message)
             print(
@@ -4817,20 +4181,13 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
         except Exception as e:
             print(f"チャットメッセージ処理エラー: {e}")
             typed_failure_code = str(getattr(e, "code", "") or "").strip().casefold()
-            provider_failure_proof = getattr(e, "preprovider_proof", None)
-            typed_provider_failure = (
-                typed_failure_code == "agent_dialogue_provider_not_started"
-                and isinstance(provider_failure_proof, PreproviderFailureProof)
-            )
             typed_admission_failure = bool(
                 typed_failure_code.startswith(
                     (
                         "interactive_admission_",
-                        "agent_dialogue_budget_",
                         "agent_route_",
                     )
                 )
-                or typed_provider_failure
             )
             error_reply = (
                 "このAgentは権限または実行枠の確認により開始できませんでした。"
@@ -4847,7 +4204,7 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
                     "AoiTalk Helpの回答生成に失敗しました。"
                     "ガイドを確認できないため、しばらくしてから再試行してください。"
                 )
-            if session_id:
+            if session_id and not persona().owns_reply(character_turn):
                 try:
                     safe_error_reply = await persist_assistant_reply(
                         safe_error_reply,
@@ -4868,9 +4225,6 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
                 failure_detail,
                 safe_error_reply,
                 llm_client,
-                provider_failure_proof=(
-                    provider_failure_proof if typed_provider_failure else None
-                ),
             )
             if isinstance(e, AgentRunStartUpdateError) and stream_callback is None:
                 # 開始更新は stream callback 準備前に失敗するため、待機中の
@@ -4904,88 +4258,10 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
                     session_id=session_id,
                 )
         finally:
-            if interactive_work_heartbeat_task is not None:
-                interactive_work_heartbeat_task.cancel()
-                await _await_setup_cleanup(
-                    asyncio.gather(
-                        interactive_work_heartbeat_task,
-                        return_exceptions=True,
-                    )
-                )
-            if interactive_work_claim is not None:
-                try:
-                    from ...services.chat_execution_adapter import (
-                        settle_interactive_chat_work,
-                    )
-
-                    async def _settle_interactive_work_after_turn() -> None:
-                        final_run = (
-                            await AgentRunService(
-                                config=getattr(self, "config", None),
-                            ).get_run(str(agent_run_id))
-                            if agent_run_id
-                            else None
-                        )
-                        final_status = str(
-                            (final_run or {}).get("status") or ""
-                        ).casefold()
-                        await settle_interactive_chat_work(
-                            interactive_work_claim,
-                            success=final_status == "succeeded",
-                            cancelled=final_status == "cancelled",
-                            awaiting_approval=final_status == "awaiting_approval",
-                            error=(
-                                str(
-                                    (final_run or {}).get("error")
-                                    or "interactive chat failed"
-                                )
-                                if final_status != "succeeded"
-                                else None
-                            ),
-                        )
-
-                    # A Work row left running after its Run ended blocks this
-                    # conversation and every Dialogue delivery sourced from it,
-                    # so one transient failure must not abandon the settlement.
-                    async def _settle_interactive_work_with_retry() -> None:
-                        for attempt in range(1, 4):
-                            try:
-                                await _settle_interactive_work_after_turn()
-                                return
-                            except asyncio.CancelledError:
-                                raise
-                            except Exception:
-                                if attempt == 3:
-                                    raise
-                                logger.warning(
-                                    "Retrying interactive Agent work settlement: run=%s attempt=%d",
-                                    agent_run_id,
-                                    attempt,
-                                    exc_info=True,
-                                )
-                                await asyncio.sleep(0.5 * attempt)
-
-                    await _await_setup_cleanup(_settle_interactive_work_with_retry())
-                except Exception:
-                    logger.warning(
-                        "Failed to settle interactive Agent work: run=%s",
-                        agent_run_id,
-                        exc_info=True,
-                    )
             if agent_tool_scope_token is not None:
                 from ...llm.tool_policy import reset_current_agent_tool_scope
 
                 reset_current_agent_tool_scope(agent_tool_scope_token)
-            if agent_dialogue_authority_token is not None:
-                from ...llm.tool_policy import reset_current_agent_dialogue_authority
-
-                reset_current_agent_dialogue_authority(agent_dialogue_authority_token)
-            if agent_harness_scope_token is not None:
-                from ...security.harness_execution_scope import (
-                    reset_harness_execution_scope,
-                )
-
-                reset_harness_execution_scope(agent_harness_scope_token)
             if agent_run_scope_token is not None:
                 from ...security.agent_run_scope import reset_run_scope
 
@@ -5025,6 +4301,8 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
                         pass
             if planning_scope_cm is not None:
                 planning_scope_cm.__exit__(None, None, None)
+            if human_turn_context_token is not None:
+                reset_turn_context(human_turn_context_token)
             if persisted_message_context_token is not None:
                 reset_turn_context(persisted_message_context_token)
             reset_turn_context(turn_context_token)
@@ -5041,26 +4319,11 @@ class TerminalMode(TerminalCommandsMixin, BaseAssistant):
                     result = cleanup()
                     if inspect.isawaitable(result):
                         await result
-            if agent_dialogue_workspace_context is not None:
-                try:
-                    await agent_dialogue_workspace_context.__aexit__(None, None, None)
-                finally:
-                    agent_dialogue_workspace_context = None
             if agent_workspace_scope_token is not None:
                 from ...llm.tool_policy import reset_current_agent_workspace_scope
 
                 reset_current_agent_workspace_scope(agent_workspace_scope_token)
                 agent_workspace_scope_token = None
-            if human_resource_scope_token is not None:
-                from ...llm.tool_policy import reset_current_shared_resource_scope
-
-                reset_current_shared_resource_scope(human_resource_scope_token)
-                human_resource_scope_token = None
-            if human_resource_lease_context is not None:
-                try:
-                    await human_resource_lease_context.__aexit__(None, None, None)
-                finally:
-                    human_resource_lease_context = None
             finalize_turn_identity = getattr(
                 llm_client, "finalize_turn_identity", None
             )

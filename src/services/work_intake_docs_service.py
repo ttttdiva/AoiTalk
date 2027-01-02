@@ -18,6 +18,7 @@ from ..memory.models import (
     KnowledgeField,
     KnowledgeFieldValue,
     KnowledgeNode,
+    KnowledgeRevision,
     DocsLibrary,
     Project,
     Task,
@@ -169,6 +170,31 @@ def _document_node_count(
             for block in section.blocks
         )
     )
+
+
+def _edited_generated_nodes(nodes, revisions):
+    """Find generated nodes with a later revision by a different actor."""
+    by_node = {}
+    for revision in revisions:
+        by_node.setdefault(revision.node_id, []).append(revision)
+    edited = []
+    for node in nodes:
+        history = sorted(
+            by_node.get(node.id, []),
+            key=lambda revision: (revision.created_at or datetime.min, str(revision.id)),
+        )
+        if not history:
+            continue
+        initial = history[0]
+        if any(
+            revision.created_at is not None
+            and initial.created_at is not None
+            and revision.created_at > initial.created_at
+            and revision.created_by != initial.created_by
+            for revision in history[1:]
+        ):
+            edited.append(node)
+    return edited
 
 
 class WorkIntakeDocsService:
@@ -838,8 +864,9 @@ class WorkIntakeDocsService:
             select(KnowledgeNode).where(
                 KnowledgeNode.parent_id == item.id,
                 KnowledgeNode.archived_at.is_(None),
-            )
+            ).with_for_update().execution_options(populate_existing=True)
         )
+        generated_roots = []
         for child in direct_children.scalars().all():
             child_key = str(child.system_key or "")
             child_format = str((child.body_json or {}).get("format") or "")
@@ -855,7 +882,36 @@ class WorkIntakeDocsService:
                     "work_intake_updates",
                 }
             ):
-                await self.docs.archive_subtree(root=child, user_id=user_id)
+                generated_roots.append(child)
+
+        # Inspect every node that archive_subtree would remove before changing
+        # anything. Lock descendants as well as generated roots while checking.
+        generated_nodes = list(generated_roots)
+        frontier = [node.id for node in generated_roots]
+        while frontier:
+            descendants = list((await self.session.execute(
+                select(KnowledgeNode).where(
+                    KnowledgeNode.docs_library_id == item.docs_library_id,
+                    KnowledgeNode.project_id == item.project_id,
+                    KnowledgeNode.parent_id.in_(frontier),
+                    KnowledgeNode.archived_at.is_(None),
+                ).with_for_update().execution_options(populate_existing=True)
+            )).scalars().all())
+            generated_nodes.extend(descendants)
+            frontier = [node.id for node in descendants]
+        if generated_nodes:
+            revisions = list((await self.session.execute(
+                select(KnowledgeRevision).where(
+                    KnowledgeRevision.node_id.in_([node.id for node in generated_nodes])
+                )
+            )).scalars().all())
+            edited = _edited_generated_nodes(generated_nodes, revisions)
+            if edited:
+                labels = ", ".join(f"{node.title} ({node.id})" for node in edited)
+                raise ValueError(f"生成後に編集されたノードがあるため再構成できません: {labels}")
+
+        for child in generated_roots:
+            await self.docs.archive_subtree(root=child, user_id=user_id)
 
         await self.docs.update_node(
             node=item,

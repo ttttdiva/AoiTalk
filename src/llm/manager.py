@@ -30,7 +30,9 @@ from .deepinfra import (
     normalize_base_url as normalize_deepinfra_base_url,
     resolve_reasoning_effort as resolve_deepinfra_reasoning_effort,
 )
+# edition:personal begin media
 from ..tools import init_spotify_manager
+# edition:personal end media
 from ..memory.manager import ConversationMemoryManager
 from ..memory.config import MemoryConfig
 from ..reasoning import ReasoningManager
@@ -43,10 +45,12 @@ from .generation_policy import DEFAULT_GENERATION_POLICY
 from .planning_policy import DEFAULT_PLANNING_POLICY
 from .conversation_context import conversation_state_mode
 from .openrouter_provider_routing import (
+    enforce_openrouter_zero_price,
     MODEL_PROVIDER_OPTIONS_CONFIG_KEY,
-    normalize_model_provider_options,
+    normalize_openrouter_reasoning_effort,
     provider_options_for_model,
 )
+from .provider_extensions import PROVIDER_IDS as EXTENSION_PROVIDER_IDS
 from .deployment_resolver import (
     KNOWN_PROVIDER_IDS,
     canonical_model_for_provider,
@@ -67,20 +71,15 @@ from ..utils.logging_config import FILE_ONLY_LOG_EXTRA
 if TYPE_CHECKING:
     # 戻り値型注釈（文字列フォワードリファレンス）用。実行時importは循環回避のため行わない。
     from .cli_llm_client import CLILLMClient
+    # edition:personal begin personal-ai
     from .grok_bot_client import GrokBotChatClient
+    # edition:personal end personal-ai
+    # edition:personal begin personal-ai
     from .muse_client import MuseChatClient
+    # edition:personal end personal-ai
     from .ollama_engine import OllamaClient
 
 logger = logging.getLogger(__name__)
-
-_FIXED_DECART_MODEL = "deepseek/deepseek-v4.1-flash-1017"
-_FIXED_DECART_PROVIDER_PROFILE = {
-    "only": ["decart"],
-    "order": ["decart"],
-    "allow_fallbacks": False,
-    "require_parameters": True,
-}
-
 
 def _config_get(config: Any, key: str, default: Any = None) -> Any:
     if config is None:
@@ -100,31 +99,6 @@ def _config_get(config: Any, key: str, default: Any = None) -> Any:
             current = current[part]
         return current
     return default
-
-
-def _fixed_decart_model_provider_options(
-    config: Any,
-    *,
-    provider: str,
-    model: str,
-) -> Dict[str, Dict[str, Any]] | None:
-    """Project the pinned DeepSeek/Decart route into this client config."""
-
-    if (
-        str(provider or "").strip().lower() != "openrouter"
-        or str(model or "").strip() != _FIXED_DECART_MODEL
-    ):
-        return None
-    model_options = normalize_model_provider_options(
-        _config_get(config, MODEL_PROVIDER_OPTIONS_CONFIG_KEY, {})
-    )
-    configured = dict(model_options.get(_FIXED_DECART_MODEL) or {})
-    # Preserve optional supported profile settings such as zdr, while the
-    # pinned route's provider, order, fallback and parameter contract is
-    # authoritative for this exact model.
-    configured.update(_FIXED_DECART_PROVIDER_PROFILE)
-    model_options[_FIXED_DECART_MODEL] = configured
-    return model_options
 
 
 def _config_bool(config: Any, key: str, default: bool) -> bool:
@@ -160,7 +134,7 @@ class AgentLLMClient(
 ):
     """Character-based LLM client using the AoiTalk-native agent runtime."""
 
-    # Discord ingress must not inject user-scoped legacy history for this
+    # External chat ingress must not inject user-scoped legacy history for this
     # client.  Native generation calls
     # ``_sync_history_with_current_session`` against the durable
     # ConversationSession before constructing each provider request.
@@ -240,11 +214,53 @@ class AgentLLMClient(
                 and model_supports_extra_body is not False
             ),
         )
+        client_options: Dict[str, Any] = {}
+        # edition:personal begin free-team
+        if provider_label == "openrouter":
+            from .openrouter_budget import async_client
+            client_options["http_client"] = async_client(config, self.model_name, api_key)
+        # edition:personal end free-team
+        if provider_label == "opencode-go":
+            import httpx
+            from .opencode_go import OpenCodeGoTransport
+            client_options["http_client"] = httpx.AsyncClient(
+                transport=OpenCodeGoTransport(config, api_key=api_key),
+                follow_redirects=False, timeout=httpx.Timeout(600.0, connect=5.0),
+            )
+        if provider_label == "mistral":
+            import httpx
+            from .mistral_subscription import MistralIncludedTransport
+            client_options["http_client"] = httpx.AsyncClient(
+                transport=MistralIncludedTransport(config, api_key=api_key),
+                follow_redirects=False, timeout=httpx.Timeout(600.0, connect=5.0),
+            )
+        # edition:personal begin free-team
+        if provider_label in EXTENSION_PROVIDER_IDS:
+            from .provider_extensions import build_http_client
+            client_options["http_client"] = build_http_client(config, provider_label, api_key=api_key)
+        # edition:personal end free-team
+        # edition:personal begin free-team
+        if provider_label == "hiapi":
+            import httpx
+            from .hiapi_transport import HiAPITransport
+            client_options["http_client"] = httpx.AsyncClient(
+                transport=HiAPITransport(config, transport=httpx.AsyncHTTPTransport(
+                    retries=0, limits=httpx.Limits(max_keepalive_connections=0)
+                ) if self._lightweight_ephemeral_client else None), follow_redirects=False,
+                timeout=httpx.Timeout(600.0, connect=5.0),
+            )
+        # edition:personal end free-team
+        if self._lightweight_ephemeral_client:
+            # A Job Attempt reaches this client through the synchronous chat()
+            # facade, which runs each call on a private event loop.  Keep no
+            # idle connection that would outlive that loop.
+            client_options["reuse_connections"] = False
         self._openai_client = create_async_openai_client(
             api_key=api_key,
             base_url=base_url,
             default_headers=default_headers,
             provider_key_attribution_enabled=provider_label == "openai",
+            **client_options,
         )
         self._turn_runner = AgentTurnRunner(
             client=self._openai_client,
@@ -273,7 +289,7 @@ class AgentLLMClient(
         self.session_user_id = "default_user"
         self.session_metadata: Dict[str, Any] = {}
         # Loaded per-session/project privacy policy metadata.  The policy is
-        # refreshed at the start of every turn and inherited by Agent Team
+        # refreshed at the start of every turn and inherited by child Jobs
         # children through the privacy contextvar.
         self._privacy_session_context: Dict[str, Any] = {}
         self._privacy_project_metadata: Dict[str, Any] = {}
@@ -384,6 +400,7 @@ class AgentLLMClient(
                 self.character_name,
             )
 
+        # edition:personal begin media
         # Initialize Spotify
         spotify_enabled = get_config_value("spotify", {}).get("enabled", True)
         if (
@@ -408,6 +425,7 @@ class AgentLLMClient(
             logger.info(
                 "Spotify integration disabled by configuration",
             )
+        # edition:personal end media
 
         # 常駐clientだけprocess終了hookを持つ。短命clientは所有者がcleanupする。
         if _config_bool(config, "runtime.register_process_cleanup", True):
@@ -499,6 +517,8 @@ class TargetConfig:
         return True
 
     def __getattr__(self, name: str) -> Any:
+        if name.startswith("_"):
+            raise AttributeError(name)
         if isinstance(self._base, dict):
             if name in self._base:
                 return self._base[name]
@@ -512,7 +532,16 @@ TARGET_CLIENT_PROVIDERS = {
     "openrouter",
     "deepseek",
     "deepinfra",
+    # edition:personal begin free-team
+    "hiapi",
+    # edition:personal end free-team
+    "opencode-go",
+    "mistral",
     "kimi",
+    "anthropic",
+    # edition:personal begin free-team
+    *EXTENSION_PROVIDER_IDS,
+    # edition:personal end free-team
     "sglang",
     "ollama",
     "openai_compatible_local",
@@ -521,6 +550,8 @@ TARGET_CLIENT_PROVIDERS = {
     "claude-cli",
     "codex-cli",
     "grok-cli",
+    "mistral-vibe-cli",
+    "opencode-free-cli",
 }
 
 _LLAMA_CPP_TARGET_RUNTIME_KEYS = (
@@ -622,7 +653,12 @@ def _overlay_openai_compatible_local_target_runtime(
         config,
         target_model,
     )
-    if managed_runtime == "strata":
+    if managed_runtime == "basalt":
+        local_copy["llama_cpp"] = {}
+        local_copy["server_profile"] = "auto"
+        for key in _LLAMA_CPP_FREETOKEN_MASK_KEYS:
+            overrides[f"openai_compatible_local.llama_cpp.{key}"] = None
+    elif managed_runtime == "strata":
         # Strata owns its endpoint and launch settings. Never resolve this
         # target through llama.cpp or carry its MTP/effort state into Strata.
         # Inherit callers resolve Main's saved mode before this boundary.
@@ -712,20 +748,26 @@ def _overlay_openai_compatible_local_target_runtime(
     overrides["openai_compatible_local"] = local_copy
 
 
+# edition:personal begin personal-ai
 def _create_grok_bot_target_client(config: Any, model: str):
     """Grok BotはChat専用Gateway adapterで、model APIのclientではない。"""
 
     if resolve_llm_deployment(config) is not None:
         raise ValueError("Grok Bot ChatはEnterprise deployment構成では利用できません。")
     model_id = str(model or "").strip().lower()
-    if model_id not in {"", "grok-bot"}:
+    if model_id not in {
+        "",
+        "grok-bot",
+    }:
         raise ValueError(f"Grok Bot Chatのmodelは grok-bot のみです: {model_id}")
     from .grok_bot_client import create_grok_bot_chat_client
 
     # bindingが無い/不正な場合はGrokBotChatUnavailable(ValueError)で明示的に失敗する。
     return create_grok_bot_chat_client(config)
+# edition:personal end personal-ai
 
 
+# edition:personal begin personal-ai
 def _create_muse_chat_target_client(config: Any):
     """Muse通常Chat (provider=muse-remote, model=muse-chat) 専用adapter。
 
@@ -738,6 +780,13 @@ def _create_muse_chat_target_client(config: Any):
 
     # 未設定/不許可はMuseChatUnavailable(ValueError)で明示的に失敗する。
     return create_muse_chat_client(config)
+# edition:personal end personal-ai
+
+
+def target_config_for_route(config: Any, provider: str, model: str, overrides: Optional[Dict[str, Any]] = None) -> TargetConfig:
+    values = dict(overrides or {})
+    values.update(llm_provider=provider, llm_model=model)
+    return TargetConfig(config, values)
 
 
 def create_llm_client_for_target(
@@ -755,11 +804,15 @@ def create_llm_client_for_target(
     """明示provider/model/credentialからターン専用clientを生成する。"""
 
     provider = str(provider or "").strip().lower()
+    # edition:personal begin personal-ai
     if provider == "grok-bot":
         return _create_grok_bot_target_client(config, model)
+    # edition:personal end personal-ai
+    # edition:personal begin personal-ai
     if provider == "muse-remote" and str(model or "").strip().lower() == "muse-chat":
         # model=muse-chat だけが通常Chat。Agent route (model空) は従来通り拒否。
         return _create_muse_chat_target_client(config)
+    # edition:personal end personal-ai
     if provider not in TARGET_CLIENT_PROVIDERS:
         raise ValueError(f"未対応のターン専用LLM providerです: {provider or '(empty)'}")
     # Enterprise deployment constraints are checked before any provider
@@ -804,8 +857,10 @@ def create_llm_client_for_target(
         "runtime.target_model": model,
         "runtime.register_process_cleanup": False,
         "conversation_state.mode": "stateless",
-        # 通常利用のfallback文言は維持し、無料Teamだけrouting層へ元例外を返す。
+        # 通常利用のfallback文言は維持し、Free Teamだけrouting層へ元例外を返す。
+        # edition:personal begin free-team
         "free_team.propagate_errors": True,
+        # edition:personal end free-team
     }
     target_response_mode: str | None = None
     if options.get("max_output_tokens") is not None:
@@ -821,7 +876,7 @@ def create_llm_client_for_target(
         overrides["runtime.ephemeral_session_client"] = True
         overrides["memory.enabled"] = False
         # A target client can outlive its individual request (session,
-        # group/meeting, Agent Team, or Operations task).  Mark it as a local
+        # group/meeting, Job, or Operations task).  Mark it as a local
         # runtime consumer so a global engine switch waits for cleanup instead
         # of force-killing the managed GPU process it still targets.
         consumer_kind = str(
@@ -887,27 +942,11 @@ def create_llm_client_for_target(
             options.get("capabilities") or []
         ) or bool(options.get("enable_tools", True))
         normalized_model = str(model or "").strip()
-        fixed_model_options = _fixed_decart_model_provider_options(
-            config,
-            provider=provider,
-            model=normalized_model,
+        configured_provider_options = provider_options_for_model(
+            config, normalized_model
         )
-        is_free_team_openrouter_request = (
-            options.get("_free_team_openrouter_request") is True
-        )
-        if fixed_model_options is not None and not is_free_team_openrouter_request:
-            # A Subagent route pins provider/model in AgentRevision; project
-            # this model's provider policy onto the target config before the
-            # normal client factory decides whether to add its free-team cap.
-            overrides[MODEL_PROVIDER_OPTIONS_CONFIG_KEY] = fixed_model_options
-            configured_provider_options = dict(
-                fixed_model_options.get(normalized_model) or {}
-            )
-        else:
-            configured_provider_options = provider_options_for_model(
-                config, normalized_model
-            )
-        if is_free_team_openrouter_request:
+        # edition:personal begin free-team
+        if options.get("_free_team_openrouter_request") is True:
             # Free Team's price ceiling remains a separate request policy.
             overrides["runtime.free_team_openrouter_request"] = True
             # Drop paid provider selection/fallback fields while retaining
@@ -922,27 +961,20 @@ def create_llm_client_for_target(
                 if configured_provider_options
                 else {}
             )
-        # The pinned paid Decart profile must be allowed to reach its provider;
-        # Free Team calls and every other OpenRouter target retain the guard.
-        is_paid_fixed_decart_profile = (
-            options.get("_free_team_openrouter_request") is not True
-            and normalized_model == _FIXED_DECART_MODEL
-            and configured_provider_options.get("only") == ["decart"]
-            and configured_provider_options.get("order") == ["decart"]
-            and configured_provider_options.get("allow_fallbacks") is False
-            and configured_provider_options.get("require_parameters") is True
-        )
-        provider_request_options: Dict[str, Any] = {"allow_fallbacks": False}
-        if not is_paid_fixed_decart_profile:
-            provider_request_options["max_price"] = {
-                "prompt": 0,
-                "completion": 0,
-                "request": 0,
-                "image": 0,
-            }
-        overrides["free_team.request_extra_body"] = {
-            "provider": provider_request_options,
-        }
+        # edition:personal end free-team
+        request_extra_body: Dict[str, Any] = {}
+        requested_reasoning_effort = options.get("openrouter_reasoning_effort")
+        if requested_reasoning_effort not in (None, ""):
+            # Only a caller that opts in explicitly gets ``reasoning`` on the wire; ``effort`` (which other callers pass) is never read here.
+            try:
+                request_extra_body["reasoning"] = {
+                    "effort": normalize_openrouter_reasoning_effort(requested_reasoning_effort)
+                }
+            except ValueError as exc:
+                raise ValueError(
+                    "provider_options.openrouter_reasoning_effort must be one of the OpenRouter reasoning efforts"
+                ) from exc
+        overrides["openrouter.request_extra_body"] = enforce_openrouter_zero_price(request_extra_body, config, model)
     elif provider == "deepseek":
         if resolved_key:
             overrides["deepseek_api_key"] = resolved_key
@@ -974,6 +1006,42 @@ def create_llm_client_for_target(
             effort or options.get("reasoning_effort"),
         )
         overrides["deepinfra.reasoning_effort"] = selected_effort
+    elif provider == "mistral":
+        from .mistral_subscription import BASE_URL
+        if resolved_base_url and resolved_base_url.rstrip("/") != BASE_URL:
+            raise ValueError("Mistral must use its official API endpoint")
+        if resolved_key:
+            overrides["mistral_api_key"] = resolved_key
+        overrides["mistral.model"] = model
+    # edition:personal begin free-team
+    elif provider in EXTENSION_PROVIDER_IDS:
+        from . import provider_extensions
+        spec = provider_extensions.PROVIDERS[provider]
+        if resolved_base_url and resolved_base_url.rstrip("/") != provider_extensions.resolved_base_url(config, provider):
+            raise ValueError(f"{spec.label} must use its own free endpoint")
+        if resolved_key and spec.key_required:
+            overrides[spec.key_config] = resolved_key
+        overrides[spec.model_config] = model
+        # Only a caller that verified the model accepts it (background character analysis).
+        if requested_effort := options.get("request_reasoning_effort"):
+            overrides["runtime.target_request_reasoning_effort"] = str(requested_effort)
+    # edition:personal end free-team
+    elif provider == "opencode-go":
+        from .opencode_go import BASE_URL
+        if resolved_base_url and resolved_base_url.rstrip("/") != BASE_URL:
+            raise ValueError("OpenCode Go must use its subscription endpoint")
+        if resolved_key:
+            overrides["opencode_go_api_key"] = resolved_key
+        overrides["opencode-go.model"] = model
+    # edition:personal begin free-team
+    elif provider == "hiapi":
+        if resolved_key:
+            overrides["hiapi_api_key"] = resolved_key
+        overrides["hiapi.model"] = model
+        if resolved_base_url:
+            overrides["hiapi.base_url"] = resolved_base_url
+            overrides["hiapi_base_url"] = resolved_base_url
+    # edition:personal end free-team
     elif provider == "kimi":
         if resolved_key:
             overrides["kimi_api_key"] = resolved_key
@@ -982,6 +1050,12 @@ def create_llm_client_for_target(
             overrides["kimi.base_url"] = resolved_base_url
             overrides["kimi_base_url"] = resolved_base_url
         overrides["kimi.reasoning_effort"] = "max"
+    elif provider == "anthropic":
+        if resolved_key:
+            overrides["anthropic_api_key"] = resolved_key
+        overrides["anthropic.model"] = model
+        if resolved_base_url:
+            overrides["anthropic.base_url"] = resolved_base_url
     elif provider == "codex-cli" and effort:
         overrides["codex_cli.reasoning_effort"] = effort
     elif provider == "claude-cli" and effort:
@@ -1025,20 +1099,24 @@ def create_llm_client_for_target(
             overrides["ollama.base_url"] = resolved_base_url
         if enable_tools is not None:
             overrides["ollama.enable_tools"] = enable_tools
+    # edition:personal begin free-team
     elif provider == "routing-profile":
+        from .gemini_free_models import BY_POOL
+
         clean_model = str(model or "").strip()
-        if clean_model != "free-team":
+        if clean_model != "free-team" and clean_model not in BY_POOL:
             raise ValueError(
                 f"未対応のルーティングプロファイルです: {clean_model or '(empty)'}"
             )
         overrides["llm_provider"] = "routing-profile"
         overrides["llm_model"] = "free-team"
-        pool_id = str(options.get("pool_id") or "").strip()
+        pool_id = clean_model if clean_model in BY_POOL else str(options.get("pool_id") or "").strip()
         if pool_id:
-            overrides["routing_profiles.free-team.main_pool_id"] = pool_id[:128]
+            overrides["free_team.pool_id"] = pool_id[:128]
+    # edition:personal end free-team
     if resolved_base_url and provider != "openrouter":
         overrides[f"{provider}.base_url"] = resolved_base_url
-    target_config = TargetConfig(config, overrides)
+    target_config = target_config_for_route(config, overrides["llm_provider"], overrides["llm_model"], overrides)
     if allow_construction_fallback:
         client = create_llm_client(target_config)
     else:
@@ -1060,6 +1138,11 @@ def create_llm_client_for_target(
     return client
 
 
+def _chat_route_enabled(config: Any, route: dict[str, Any]) -> bool:
+    from ..services.team_chat_policy import chat_route_permitted
+    return chat_route_permitted(config, route)
+
+
 def create_llm_client(
     config: Config,
     *,
@@ -1069,365 +1152,37 @@ def create_llm_client(
     "GeminiLLMClient",
     "CLILLMClient",
     "OllamaClient",
+    # edition:personal begin personal-ai
     "GrokBotChatClient",
     "MuseChatClient",
+    # edition:personal end personal-ai
 ]:
-    """Create the primary client, optionally allowing construction fallbacks.
-
-    Frozen candidate execution disables fallback for each individual attempt so
-    that the selected provider and model cannot change inside this factory.
-    """
-
+    """Construct only the requested model. Frozen targets were already checked by their caller."""
     if not allow_construction_fallback:
         return _create_llm_client_primary(config)
 
-    try:
-        return _create_llm_client_primary(config)
-    except Exception as primary_error:
-        # Explicit target clients are used by tool/agent routes and are not the
-        # ordinary Chat main client.  create_llm_client_for_target sets this
-        # marker before calling back into this factory, preventing recursion.
-        revision = _agent_revision_from_config(config)
-        agent_role = _agent_role_from_config(config)
-        is_agent_target = bool(
-            _config_get(config, "runtime.target_model")
-            and revision is not None
-            and agent_role
-        )
-        if _config_get(config, "runtime.target_model") and not is_agent_target:
-            raise
-
-        # A v2 revision may replace Chat's primary/fallback chain for this
-        # request.  Try that chain before the app-wide model_roles fallback;
-        # each attempt is still construction-only, so no provider request has
-        # started at this boundary.
-        if revision is not None:
-            try:
-                from ..services.agent_revision_v2 import (
-                    revision_role_route_candidates,
-                )
-
-                revision_routes, revision_allow_paid, revision_source = (
-                    revision_role_route_candidates(config, revision, agent_role)
-                )
-            except Exception as exc:
-                logger.info(
-                    "AgentRevision v2 Chat fallback configuration could not be loaded (%s)",
-                    type(exc).__name__,
-                )
-                try:
-                    from ..services.agent_revision_v2 import revision_model_overrides
-
-                    overrides = revision_model_overrides(revision)
-                except Exception:
-                    overrides = None
-                if isinstance(overrides, dict) and any(
-                    key in overrides
-                    for key in (
-                        "chat",
-                        "conversation",
-                        "writer",
-                        "data_worker",
-                        "general_worker",
-                        "operator",
-                    )
-                ):
-                    # An explicit v2 Chat override with no valid candidates
-                    # is a revision error; do not widen it to the app-global
-                    # fallback chain.
-                    raise primary_error.with_traceback(
-                        primary_error.__traceback__
-                    ) from None
-                revision_routes = []
-                revision_allow_paid = False
-                revision_source = ""
-            if revision_source == "agent" or is_agent_target:
-                client = _try_chat_fallback_routes(
-                    config,
-                    revision_routes,
-                    allow_paid_fallback=revision_allow_paid,
-                )
-                if client is not None:
-                    return client
-
-            if is_agent_target and agent_role != "chat":
-                raise primary_error.with_traceback(primary_error.__traceback__) from None
-
-        try:
-            from ..services.model_roles_service import (
-                normalize_model_roles,
-                route_billing_class,
-            )
-
-            model_roles = normalize_model_roles(
-                _config_get(config, "model_roles", {}) or {},
-                config=config,
-            )
-            model_roles_loaded = True
-        except Exception as exc:
-            logger.info(
-                "Chat fallback configuration could not be loaded (%s)",
-                type(exc).__name__,
-            )
-            if revision is None or not revision_routes:
-                raise primary_error.with_traceback(
-                    primary_error.__traceback__
-                ) from None
-            # Raw P2 role rows may coexist with a P1 normalizer that does not
-            # know the additional role keys yet.  Continue to the v2 chain
-            # below and keep the original error if every candidate fails.
-            model_roles = {"roles": {"chat": {"fallbacks": [], "allow_paid_fallback": False}}}
-            route_billing_class = None
-            model_roles_loaded = False
-
-        chat_role = model_roles.get("roles", {}).get("chat", {})
-        fallbacks = chat_role.get("fallbacks", [])
-        allow_paid_fallback = chat_role.get("allow_paid_fallback") is True
-        for route in fallbacks:
-            if not isinstance(route, dict):
-                continue
-            try:
-                billing_class = (
-                    route_billing_class(config, route)
-                    if route_billing_class is not None
-                    else "paid"
-                )
-            except Exception as exc:
-                logger.info(
-                    "Chat fallback billing class could not be resolved (%s)",
-                    type(exc).__name__,
-                )
-                # Fail closed: an unresolved route must obey the same paid
-                # fallback gate as any route classified as paid.
-                billing_class = "paid"
-            if billing_class == "paid" and not allow_paid_fallback:
-                logger.info(
-                    "Stopping Chat fallback before paid route %s",
-                    _chat_fallback_route_label(route),
-                )
-                break
-
-            try:
-                if route.get("kind") == "pool":
-                    pool_id = str(route.get("pool_id") or "").strip()
-                    target_config = TargetConfig(
-                        config,
-                        {
-                            "llm_provider": "routing-profile",
-                            "llm_model": "free-team",
-                            "runtime.target_model": "free-team",
-                            "routing_profiles.free-team.main_pool_id": pool_id,
-                        },
-                    )
-                    client = _create_llm_client_primary(target_config)
-                elif route.get("kind") == "llm":
-                    client = create_llm_client_for_target(
-                        config,
-                        provider=str(route.get("provider") or ""),
-                        model=str(route.get("model") or ""),
-                        effort=str(route.get("effort") or ""),
-                    )
-                else:
-                    continue
-            except Exception as exc:
-                logger.info(
-                    "Chat fallback route %s failed to construct (%s)",
-                    _chat_fallback_route_label(route),
-                    type(exc).__name__,
-                )
-                continue
-
-            logger.info(
-                "Using Chat fallback route %s",
-                _chat_fallback_route_label(route),
-            )
-            return client
-
-        # A v2 revision without a Chat override inherits the global Chat
-        # fallback column.  The normalized P1 path above is preferred, but a
-        # sparse/legacy config may only expose the raw role table; project it
-        # here while retaining the same paid-fallback gate.
-        if (
-            revision is not None
-            and revision_source != "agent"
-            and not model_roles_loaded
-        ):
-            client = _try_chat_fallback_routes(
-                config,
-                revision_routes,
-                allow_paid_fallback=revision_allow_paid,
-                skip_first=True,
-            )
-            if client is not None:
-                return client
-
-        # Keep the original construction error, including its traceback, as
-        # the failure visible to the caller when no fallback can be used.
-        raise
-
-
-def _chat_fallback_route_label(route: dict[str, Any]) -> str:
-    if route.get("kind") == "pool":
-        return f"pool/{str(route.get('pool_id') or '')[:80]}"
-    provider = str(route.get("provider") or "")[:80]
-    model = str(route.get("model") or "")[:120]
-    return f"{provider}/{model}"
-
-
-def _agent_revision_from_config(config: Any) -> Any | None:
-    """Find a request-local AgentRevision projection without importing ORM types."""
-
-    for key in (
-        "runtime.agent_revision",
-        "agent_revision",
-        "runtime.agent_revision_v2",
-        "agent_revision_v2",
-    ):
-        value = _config_get(config, key, None)
-        if value is not None:
-            try:
-                from ..services.agent_revision_v2 import revision_v2_fields_present
-
-                if revision_v2_fields_present(value):
-                    return value
-            except Exception:
-                return value
-    for attr in ("agent_revision", "agent_revision_v2", "_agent_revision"):
-        value = getattr(config, attr, None)
-        if value is not None:
-            try:
-                from ..services.agent_revision_v2 import revision_v2_fields_present
-
-                if revision_v2_fields_present(value):
-                    return value
-            except Exception:
-                return value
-    # Some request builders project only the additive columns into a target
-    # config.  Reconstruct a minimal revision mapping for the helper.
-    values: dict[str, Any] = {}
-    for name in ("model_overrides", "tool_ids", "delegate_policy"):
-        value = _config_get(config, f"runtime.agent_revision_{name}", None)
-        if value is None:
-            value = _config_get(config, f"agent_revision_{name}", None)
-        if value is not None:
-            values[name] = value
-    if values:
-        try:
-            from ..services.agent_revision_v2 import revision_v2_fields_present
-
-            return values if revision_v2_fields_present(values) else None
-        except Exception:
-            return values
-    # Agent clients normally carry the immutable binding in TurnContext while
-    # TargetConfig only contains provider/model overlays.  Read that trusted
-    # binding so the target factory can apply the same pre-request fallback
-    # boundary.  Legacy bindings without v2 fields remain fail-fast.
-    try:
-        from ..services.agent_revision_v2 import revision_v2_fields_present
-        from ..services.turn_context import get_turn_context
-
-        turn = get_turn_context()
-        for candidate in (
-            getattr(turn, "agent_execution_binding", None),
-            getattr(turn, "agent_execution_config", None),
-        ):
-            if candidate is not None and revision_v2_fields_present(candidate):
-                return candidate
-    except Exception:
-        pass
-    return None
-
-
-def _agent_role_from_config(config: Any) -> str:
-    for key in ("runtime.agent_role", "agent_role"):
-        value = _config_get(config, key, None)
-        if value:
-            return str(value).strip().casefold()
-    for attr in ("agent_role", "_agent_role"):
-        value = getattr(config, attr, None)
-        if value:
-            return str(value).strip().casefold()
-    try:
-        from ..services.turn_context import get_turn_context
-
-        value = getattr(get_turn_context(), "agent_role", None)
-        if value:
-            return str(value).strip().casefold()
-    except Exception:
-        pass
-    return "chat"
-
-
-def _try_chat_fallback_routes(
-    config: Any,
-    routes: Any,
-    *,
-    allow_paid_fallback: bool,
-    skip_first: bool = False,
-) -> Any | None:
-    """Construct v2 Chat fallback routes until one succeeds."""
-
-    if not isinstance(routes, (list, tuple)):
-        return None
-    try:
-        from ..services.model_roles_service import route_billing_class
-    except Exception:
-        return None
-    items = list(routes)[1:] if skip_first else list(routes)
-    for route in items:
-        if not isinstance(route, dict):
-            continue
-        try:
-            billing_class = route_billing_class(config, route)
-        except Exception as exc:
-            logger.info(
-                "AgentRevision Chat fallback billing class could not be resolved (%s)",
-                type(exc).__name__,
-            )
-            billing_class = "paid"
-        if billing_class == "paid" and not allow_paid_fallback:
-            break
-        try:
-            if route.get("kind") == "pool":
-                pool_id = str(route.get("pool_id") or "").strip()
-                if not pool_id:
-                    continue
-                target_config = TargetConfig(
-                    config,
-                    {
-                        "llm_provider": "routing-profile",
-                        "llm_model": "free-team",
-                        "runtime.target_model": "free-team",
-                        "routing_profiles.free-team.main_pool_id": pool_id,
-                    },
-                )
-                client = _create_llm_client_primary(target_config)
-            elif route.get("kind") == "llm":
-                provider = str(route.get("provider") or "").strip()
-                model = str(route.get("model") or "").strip()
-                if not provider or not model:
-                    continue
-                client = create_llm_client_for_target(
-                    config,
-                    provider=provider,
-                    model=model,
-                    effort=str(route.get("effort") or ""),
-                )
-            else:
-                continue
-        except Exception as exc:
-            logger.info(
-                "AgentRevision Chat fallback route %s failed to construct (%s)",
-                _chat_fallback_route_label(route),
-                type(exc).__name__,
-            )
-            continue
-        logger.info(
-            "Using AgentRevision Chat fallback route %s",
-            _chat_fallback_route_label(route),
-        )
-        return client
-    return None
+    provider = str(_config_get(config, "llm_provider", "openai") or "openai")
+    model = str(_config_get(config, "llm_model", "") or "")
+    # Explicit targets have already been selected by a route resolver (or
+    # by a quota-guarded pool lease).  Applying mutable Chat policy again
+    # here would invalidate frozen routes and reject leased free targets.
+    if not _config_get(config, "runtime.target_model"):
+        from ..services.model_roles_service import resolve_execution_main_route
+        route = dict(resolve_execution_main_route(config))
+        route.update(kind="llm", provider=provider, model=model)
+        if route.get("billing") == "paid" and hasattr(config, "_billing_base"):
+            from .route_billing import paid_send_permitted, route_funding
+            if (route_funding(config, provider, model) != "granted_credit"
+                    and not paid_send_permitted(config, provider, model)):
+                route.pop("billing", None)
+        if not _chat_route_enabled(getattr(config, "_billing_base", config), route):
+            raise RuntimeError("このプロバイダーは AoiDots の設定で無効になっています。")
+        # edition:personal begin free-team
+        if provider == "hiapi" and not hasattr(config, "_billing_base"):
+            from .route_billing import apply_main_route_billing
+            config = apply_main_route_billing(config, route)
+        # edition:personal end free-team
+    return _create_llm_client_primary(config)
 
 
 def _create_llm_client_primary(
@@ -1437,8 +1192,10 @@ def _create_llm_client_primary(
     "GeminiLLMClient",
     "CLILLMClient",
     "OllamaClient",
+    # edition:personal begin personal-ai
     "GrokBotChatClient",
     "MuseChatClient",
+    # edition:personal end personal-ai
 ]:
     """Factory function to create LLM client
 
@@ -1457,6 +1214,7 @@ def _create_llm_client_primary(
     # enters through this legacy factory, route it through the same dedicated
     # adapters as create_llm_client_for_target instead of rejecting the
     # selected route or falling back to OpenAI.
+    # edition:personal begin personal-ai
     if requested_provider == "grok-bot" or (
         requested_provider == "muse-remote"
         and requested_model.lower() == "muse-chat"
@@ -1466,6 +1224,7 @@ def _create_llm_client_primary(
             provider=requested_provider,
             model=requested_model,
         )
+    # edition:personal end personal-ai
 
     # ``Config`` remains the persisted source of truth, but an Enterprise
     # deployment may expose a fixed runtime backend.  Apply only an in-memory
@@ -1499,24 +1258,7 @@ def _create_llm_client_primary(
         if current_model != safe_model:
             config = TargetConfig(config, {"llm_model": safe_model})
 
-    if (
-        llm_provider == "openrouter"
-        and not _config_bool(config, "runtime.free_team_openrouter_request", False)
-    ):
-        fixed_model_options = _fixed_decart_model_provider_options(
-            config,
-            provider=llm_provider,
-            model=str(config.get("llm_model", "") or "").strip(),
-        )
-        if fixed_model_options is not None:
-            # Normal Chat UI clients also receive the route before the
-            # OpenRouter client is created; request assembly then forwards it
-            # through the same model-profile merge as every other request.
-            config = TargetConfig(
-                config,
-                {MODEL_PROVIDER_OPTIONS_CONFIG_KEY: fixed_model_options},
-            )
-
+    # edition:personal begin free-team
     if llm_provider == "routing-profile":
         model = str(config.get("llm_model", "") or "")
         if model != "free-team":
@@ -1524,6 +1266,7 @@ def _create_llm_client_primary(
         from .free_team_client import FreeTeamRoutingClient
 
         return FreeTeamRoutingClient(config)
+    # edition:personal end free-team
 
     if llm_provider == "gemini":
         logger.info("Creating Gemini LLM client")
@@ -1553,6 +1296,28 @@ def _create_llm_client_primary(
 
         return create_openai_compatible_local_client(config)
 
+    elif llm_provider == "opencode-free-cli":
+        from .cli_backends.opencode_free import OpenCodeFreeCLIBackend, available, MODELS
+        from .cli_llm_client import CLILLMClient
+        from ..services.agent_route_fallback_policy import RoutePreflightFailure
+        if not available(config):
+            raise RoutePreflightFailure("provider_unavailable")
+        model = canonical_model_for_provider(config, llm_provider)
+        if model not in MODELS:
+            raise ValueError("Unknown OpenCode free model")
+        return CLILLMClient(config=config, cli_backend=OpenCodeFreeCLIBackend(model))
+
+    elif llm_provider == "mistral-vibe-cli":
+        from .cli_backends.mistral_vibe import MistralVibeCLIBackend, available, MODELS
+        from .cli_llm_client import CLILLMClient
+        from ..services.agent_route_fallback_policy import RoutePreflightFailure
+        if not available(config):
+            raise RoutePreflightFailure("provider_unavailable")
+        model = canonical_model_for_provider(config, llm_provider)
+        if model not in MODELS:
+            raise ValueError("Unknown Vibe subscription model")
+        return CLILLMClient(config=config, cli_backend=MistralVibeCLIBackend(model))
+
     elif llm_provider in ["antigravity-cli", "claude-cli", "codex-cli", "grok-cli"]:
         # CLI-based providers
         logger.info(
@@ -1565,6 +1330,7 @@ def _create_llm_client_primary(
             from .cli_backends.antigravity import AntigravityCLIBackend as CLIImpl
 
             cli_backend = CLIImpl(model=config.get("llm_model"))
+            cli_backend.subscription_quota_only = config.get("runtime.subscription_quota_only") is True
         elif llm_provider == "claude-cli":
             from .cli_backends.claude import ClaudeCLIBackend as CLIImpl
 
@@ -1649,11 +1415,7 @@ def _create_llm_client_primary(
         )
         return AgentLLMClient(
             api_key=api_key,
-            model=(
-                config.get("llm_model")
-                or config.get("deepseek.model")
-                or "deepseek-v4-flash"
-            ),
+            model=canonical_model_for_provider(config, "deepseek"),
             config=config,
             provider_label="deepseek",
             base_url=base_url,
@@ -1692,6 +1454,69 @@ def _create_llm_client_primary(
             ),
         )
 
+    elif llm_provider == "mistral":
+        from .mistral_subscription import BASE_URL, MODEL_IDS, available, configured_key
+        from ..services.agent_route_fallback_policy import RoutePreflightFailure
+        if not available(config):
+            raise RoutePreflightFailure("provider_unavailable")
+        model = canonical_model_for_provider(config, "mistral")
+        if model not in MODEL_IDS:
+            raise ValueError("Unknown Mistral included model")
+        return AgentLLMClient(
+            api_key=configured_key(config), model=model, config=config,
+            provider_label="mistral", base_url=BASE_URL,
+            force_chat_completions=True,
+            supports_tools=_config_bool(config, "runtime.target_enable_tools", True),
+        )
+
+    # edition:personal begin free-team
+    elif llm_provider in EXTENSION_PROVIDER_IDS:
+        from . import provider_extensions
+        from ..services.agent_route_fallback_policy import RoutePreflightFailure
+        if not provider_extensions.available(config, llm_provider):
+            raise RoutePreflightFailure("provider_unavailable")
+        model = canonical_model_for_provider(config, llm_provider)
+        if model not in provider_extensions.allowed_model_ids(llm_provider):
+            raise ValueError("Unknown free cloud model")
+        return AgentLLMClient(
+            api_key=provider_extensions.configured_key(config, llm_provider) or provider_extensions.ANONYMOUS_KEY,
+            model=model, config=config, provider_label=llm_provider,
+            base_url=provider_extensions.resolved_base_url(config, llm_provider),
+            force_chat_completions=True,
+            supports_tools=_config_bool(config, "runtime.target_enable_tools", True),
+        )
+    # edition:personal end free-team
+
+    elif llm_provider == "opencode-go":
+        from .opencode_go import BASE_URL, MODEL_IDS, available, configured_key
+        from ..services.agent_route_fallback_policy import RoutePreflightFailure
+        if not available(config):
+            raise RoutePreflightFailure("provider_unavailable")
+        model = canonical_model_for_provider(config, "opencode-go")
+        if model not in MODEL_IDS:
+            raise ValueError("Unknown OpenCode Go model")
+        return AgentLLMClient(
+            api_key=configured_key(config), model=model, config=config,
+            provider_label="opencode-go", base_url=BASE_URL,
+            force_chat_completions=True,
+            supports_tools=_config_bool(config, "runtime.target_enable_tools", True),
+        )
+
+    # edition:personal begin free-team
+    elif llm_provider == "hiapi":
+        api_key = config.get("hiapi_api_key") or os.getenv("HIAPI_API_KEY")
+        if not api_key:
+            raise RuntimeError("HiAPIを使用するには HIAPI_API_KEY を設定してください")
+        return AgentLLMClient(
+            api_key=api_key,
+            model=config.get("llm_model") or config.get("hiapi.model") or "deepseek-v4.1-flash",
+            config=config, provider_label="hiapi",
+            base_url=config.get("hiapi_base_url") or config.get("hiapi.base_url") or "https://api.hiapi.ai/v1",
+            force_chat_completions=True,
+            supports_tools=_config_bool(config, "runtime.target_enable_tools", True),
+        )
+    # edition:personal end free-team
+
     elif llm_provider == "kimi":
         logger.info("Creating Kimi LLM client")
         api_key = config.get("kimi_api_key") or os.getenv("MOONSHOT_API_KEY")
@@ -1713,6 +1538,28 @@ def _create_llm_client_primary(
             supports_tools=_config_bool(
                 config, "runtime.target_enable_tools", True
             ),
+        )
+
+    elif llm_provider == "anthropic":
+        # Claude API (the plan's monthly API credit), reached through Anthropic's
+        # OpenAI-compatible endpoint. It is a route of its own: Claude Code and its
+        # subscription sign-in are not involved. Ordinary chat stays tool-free.
+        # AoiDots may use scoped tools with auto choice on the official endpoint;
+        # the compatibility endpoint rejects forced choices on some models.
+        logger.info("Creating Claude API LLM client")
+        api_key = config.get("anthropic_api_key") or os.getenv("ANTHROPIC_API_KEY")
+        if not api_key:
+            raise RuntimeError(
+                "Claude APIを使用するには ANTHROPIC_API_KEY を設定してください"
+            )
+        return AgentLLMClient(
+            api_key=api_key,
+            model=config.get("llm_model", config.get("anthropic.model", "claude-sonnet-5-6")),
+            config=config,
+            provider_label="anthropic",
+            base_url=config.get("anthropic.base_url") or "https://api.anthropic.com/v1",
+            force_chat_completions=True,
+            supports_tools=False,
         )
 
     else:  # openai or default

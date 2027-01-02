@@ -1,3 +1,4 @@
+import { workspacePalette } from "../../../components/workspace-palette";
 import React, { useCallback, useMemo, useRef, useState } from "react";
 import { Pressable, StyleSheet, View } from "react-native";
 import { useFocusEffect, useRouter } from "expo-router";
@@ -134,6 +135,6 @@ const styles = StyleSheet.create({
   rowBorder: { borderBottomWidth: 1, borderBottomColor: "#26243a" },
   itemTitle: { color: "#f0efff", fontSize: 14, fontWeight: "500" },
   empty: { alignItems: "center", paddingHorizontal: 24, paddingVertical: 40 },
-  emptyTitle: { color: "#cdd6f4", fontSize: 15, fontWeight: "600" },
+  emptyTitle: { color: workspacePalette.text, fontSize: 15, fontWeight: "600" },
   emptyText: { color: "#8f8aa8", fontSize: 13, marginTop: 6 },
 });

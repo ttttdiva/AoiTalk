@@ -2,18 +2,20 @@
 
 The application remains fully usable when VAPID is not configured (or when
 ``pywebpush`` is not installed): callers receive a structured unavailable
-result and retain the existing in-app/Discord delivery path.
+result and retain the existing in-app (and other configured) delivery paths.
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import ipaddress
 import json
 import logging
 import os
 import socket
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Mapping
 from urllib.parse import urlsplit
 
@@ -45,7 +47,7 @@ if requests is not None:
 else:  # pragma: no cover - requests is a pywebpush runtime dependency.
     _NoRedirectSession = None  # type: ignore[assignment,misc]
 
-try:  # Optional import keeps local/Discord-only deployments non-breaking.
+try:  # Optional import keeps deployments without Web Push non-breaking.
     from pywebpush import WebPushException, webpush
 except ImportError:  # pragma: no cover - exercised by minimal deployments.
     WebPushException = Exception  # type: ignore[assignment,misc]
@@ -195,6 +197,77 @@ async def validate_web_push_endpoint(value: Any, *, timeout: float = 5.0) -> str
     if not addresses:
         raise WebPushEndpointError("Web Push endpoint has no resolved address")
     return endpoint
+
+
+def _default_vapid_keys_path() -> Path:
+    configured = os.getenv("AOITALK_WEB_PUSH_VAPID_FILE", "").strip()
+    if configured:
+        return Path(configured)
+    return Path("data") / "web_push_vapid.json"
+
+
+def _generate_vapid_keypair() -> tuple[str, str]:
+    """Generate a URL-safe base64 P-256 VAPID keypair."""
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    private_key = ec.generate_private_key(ec.SECP256R1())
+    raw_private = private_key.private_numbers().private_value.to_bytes(32, "big")
+    raw_public = private_key.public_key().public_bytes(
+        encoding=serialization.Encoding.X962,
+        format=serialization.PublicFormat.UncompressedPoint,
+    )
+    return (
+        base64.urlsafe_b64encode(raw_private).rstrip(b"=").decode("ascii"),
+        base64.urlsafe_b64encode(raw_public).rstrip(b"=").decode("ascii"),
+    )
+
+
+def ensure_web_push_vapid_keys(path: Path | str | None = None) -> WebPushConfig:
+    """Return configured VAPID keys, loading or generating a persisted keypair when unset."""
+
+    config = get_web_push_config()
+    if config.configured:
+        return config
+
+    key_path = Path(path) if path is not None else _default_vapid_keys_path()
+    private_key = ""
+    public_key = ""
+    subject = config.subject or "mailto:admin@localhost"
+
+    if key_path.is_file():
+        try:
+            stored = json.loads(key_path.read_text(encoding="utf-8"))
+            if isinstance(stored, Mapping):
+                private_key = str(stored.get("private_key") or "").strip()
+                public_key = str(stored.get("public_key") or "").strip()
+                stored_subject = str(stored.get("subject") or "").strip()
+                if stored_subject and not os.getenv("AOITALK_WEB_PUSH_VAPID_SUBJECT", "").strip():
+                    subject = stored_subject
+        except Exception as exc:
+            logger.warning("Failed to read persisted VAPID key file %s: %s", key_path, exc)
+
+    if not (private_key and public_key):
+        private_key, public_key = _generate_vapid_keypair()
+        key_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "private_key": private_key,
+            "public_key": public_key,
+            "subject": subject,
+        }
+        tmp_path = key_path.with_suffix(f"{key_path.suffix}.tmp")
+        tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        try:
+            os.chmod(tmp_path, 0o600)
+        except OSError:
+            pass
+        tmp_path.replace(key_path)
+        logger.info("Generated and persisted Web Push VAPID keys to %s", key_path)
+
+    os.environ["AOITALK_WEB_PUSH_VAPID_PRIVATE_KEY"] = private_key
+    os.environ["AOITALK_WEB_PUSH_VAPID_PUBLIC_KEY"] = public_key
+    os.environ.setdefault("AOITALK_WEB_PUSH_VAPID_SUBJECT", subject)
+    return get_web_push_config()
 
 
 def get_web_push_config() -> WebPushConfig:

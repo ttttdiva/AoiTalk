@@ -1,8 +1,12 @@
 import { NextRequest, NextResponse } from "next/server";
 import fs from "node:fs";
 import path from "node:path";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { db } from "@/db";
-import { eq } from "drizzle-orm";
+import { docsMediaRoot, isDocsMedia } from "@/lib/server/docs-media-root";
+import { eq, sql } from "drizzle-orm";
+import sharp from "sharp";
 import { knowledgeAttachments, knowledgeNodes, projects } from "@/db/schema";
 import { getSession } from "@/lib/auth";
 import {
@@ -25,6 +29,8 @@ import {
   ManagedDocsMutationError,
 } from "@/lib/server/managed-docs-policy";
 
+const execFileAsync = promisify(execFile);
+
 function mimeTypeForFile(fileName: string, supplied: string): string | null {
   const normalized = supplied.trim().toLowerCase();
   if (normalized) return normalized;
@@ -38,6 +44,7 @@ function mimeTypeForFile(fileName: string, supplied: string): string | null {
     ".bmp": "image/bmp",
     ".avif": "image/avif",
     ".svg": "image/svg+xml",
+    ".mp4": "video/mp4",
   }[extension] ?? null;
 }
 
@@ -84,20 +91,28 @@ export async function POST(
     );
   }
 
-  const workspacesRoot = path.resolve(/* turbopackIgnore: true */ getWorkspacesBaseDir());
+  const uploadMime = mimeTypeForFile(file.name || "uploaded-file", file.type);
+  const workspace = getWorkspacesBaseDir();
+  let mediaRoot: string | null;
+  try {
+    mediaRoot = isDocsMedia(uploadMime) ? docsMediaRoot(workspace) : null;
+  } catch {
+    return NextResponse.json({ detail: "添付ファイルの保存先が不正です" }, { status: 400 });
+  }
+  const workspacesRoot = mediaRoot ?? workspace;
   const relativeDir = path.join("_docs", "attachments", access.node.id);
   const targetDir = path.resolve(/* turbopackIgnore: true */ workspacesRoot, relativeDir);
   try {
     const rootInfo = fs.lstatSync(workspacesRoot);
     if (rootInfo.isSymbolicLink()) throw new Error("workspace root is a symlink");
   } catch (error) {
-    if (error && typeof error === "object" && "code" in error && (error as { code?: string }).code === "ENOENT") {
+    if (!mediaRoot && error && typeof error === "object" && "code" in error && (error as { code?: string }).code === "ENOENT") {
       // The trusted workspace root may be created on first upload.
     } else {
       return NextResponse.json({ detail: "添付ファイルの保存先が不正です" }, { status: 400 });
     }
   }
-  fs.mkdirSync(workspacesRoot, { recursive: true });
+  if (!mediaRoot) fs.mkdirSync(workspacesRoot, { recursive: true });
   if (!isPathInsideProjectStorageRoot(workspacesRoot, targetDir)) {
     return NextResponse.json({ detail: "添付ファイルの保存先が不正です" }, { status: 400 });
   }
@@ -106,7 +121,24 @@ export async function POST(
   const buffer = Buffer.from(await file.arrayBuffer());
   let createdPath: string | null = null;
   try {
-    fs.mkdirSync(targetDir, { recursive: true });
+    if (mediaRoot) {
+      // Create each child only beneath an existing validated parent; never
+      // recreate the configured media root if the drive disconnects.
+      let current = mediaRoot;
+      for (const part of relativeDir.split(path.sep)) {
+        current = path.join(current, part);
+        try {
+          fs.mkdirSync(current);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+        }
+        if (!isPathInsideProjectStorageRoot(mediaRoot, current) || !fs.lstatSync(current).isDirectory()) {
+          throw new Error("添付ファイルの保存先が不正です");
+        }
+      }
+    } else {
+      fs.mkdirSync(targetDir, { recursive: true });
+    }
     if (!isPathInsideProjectStorageRoot(workspacesRoot, targetDir)) {
       throw new Error("添付ファイルの保存先が不正です");
     }
@@ -117,12 +149,39 @@ export async function POST(
     }
 
     const relativePath = path.relative(workspacesRoot, createdFilePath).replace(/\\/g, "/");
+    const mimeType = mimeTypeForFile(path.basename(createdFilePath), file.type);
+    const mediaKind = mimeType?.startsWith("image/") ? "image" : mimeType?.startsWith("video/") ? "video" : "file";
+    let width: number | null = null;
+    let height: number | null = null;
+    let durationMs: number | null = null;
+    if (mediaKind === "image") {
+      try {
+        const metadata = await sharp(buffer).metadata();
+        width = metadata.width ?? null;
+        height = metadata.height ?? null;
+      } catch { /* Invalid or unsupported images remain downloadable. */ }
+    } else if (mediaKind === "video") {
+      try {
+        const { stdout } = await execFileAsync("ffprobe", ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height:format=duration", "-of", "json", createdFilePath], { timeout: 10000, windowsHide: true, maxBuffer: 65536 });
+        const probe = JSON.parse(stdout);
+        const stream = probe.streams?.[0];
+        if (Number.isInteger(stream?.width) && stream.width > 0) width = stream.width;
+        if (Number.isInteger(stream?.height) && stream.height > 0) height = stream.height;
+        const duration = Number(probe.format?.duration);
+        if (Number.isFinite(duration) && duration > 0 && duration * 1000 <= 2147483647) durationMs = Math.round(duration * 1000);
+      } catch { /* ffprobe is optional and unsupported videos remain downloadable. */ }
+    }
     const insertMetadata = async () => {
       const values = {
         nodeId: access.node.id,
         fileName: path.basename(createdFilePath),
         filePath: relativePath,
-        mimeType: mimeTypeForFile(path.basename(createdFilePath), file.type),
+        mimeType,
+        mediaKind,
+        width,
+        height,
+        durationMs,
+        sortOrder: 0,
         sizeBytes: buffer.byteLength,
         attachmentMetadata: {},
         createdBy: user.id,
@@ -159,7 +218,9 @@ export async function POST(
             throw new ManagedDocsMutationError("project_information");
           }
         }
-        const [row] = await tx.insert(knowledgeAttachments).values(values).returning();
+        const [ordering] = await tx.select({ next: sql<number>`coalesce(max(${knowledgeAttachments.sortOrder}), -1) + 1` })
+          .from(knowledgeAttachments).where(eq(knowledgeAttachments.nodeId, access.node.id));
+        const [row] = await tx.insert(knowledgeAttachments).values({ ...values, sortOrder: Number(ordering?.next ?? 0) }).returning();
         return row;
       });
     };

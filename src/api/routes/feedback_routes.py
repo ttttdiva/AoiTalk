@@ -4,8 +4,10 @@ import asyncio
 import logging
 from typing import TYPE_CHECKING
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request
-from fastapi.responses import JSONResponse
+from src.api.operations import Depends, Application, Query
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import JSONResponse
 from pydantic import BaseModel
 
 from ...features import Features
@@ -34,7 +36,7 @@ class FeedbackResolveResponse(BaseModel):
     message: str
 
 
-def register_feedback_routes(app: FastAPI, server: "WebChatServer") -> None:
+def register_feedback_routes(app: Application, server: "WebChatServer") -> None:
     """フィードバック関連ルートを登録する (JSONL→DB 移行タスクの登録を含む)"""
     require_auth = cookie_auth_dependency(server._enforce_cookie_auth)
     server._feedback_migration_status = "pending"

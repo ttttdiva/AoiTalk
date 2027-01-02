@@ -1,0 +1,4 @@
+<paths>
+    <external-files-path name="updates" path="Download/" />
+    <cache-path name="chat_images" path="chat_images/" />
+</paths>

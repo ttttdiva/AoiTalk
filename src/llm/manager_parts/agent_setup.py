@@ -1,4 +1,4 @@
-"""AgentLLMClient のキャラクター/エージェント構築・モード管理・ツール解決 Mixin。
+"""AgentLLMClient の担当/エージェント構築・モード管理・ツール解決 Mixin。
 
 manager.py から責務分割したもの。メソッド本体のロジックは一切変更していない。
 """
@@ -13,6 +13,7 @@ from ..native_runtime import (
 )
 from ..generation_policy import GenerationProfile, get_client_generation_policy
 from ..prompts import build_unified_instructions
+from ...persona_slot import current as persona
 from ..tool_exposure import (
     REVIEW_TOOL_ALLOWLIST,
     filter_tools_for_client,
@@ -33,7 +34,7 @@ from ...services.user_settings_service import get_user_custom_instructions_sync
 logger = logging.getLogger(__name__)
 
 class AgentSetupMixin:
-    """キャラクターエージェントの生成、システムプロンプト、LLM モード、ツール解決。"""
+    """担当エージェントの生成、システムプロンプト、LLM モード、ツール解決。"""
 
     def _suppressed_native_tool_scope(self) -> frozenset[str] | None:
         """Return a controller's request-local native tool scope when pinned."""
@@ -64,14 +65,26 @@ class AgentSetupMixin:
             ).strip()
         ):
             return None
-        revision_tool_ids = getattr(self, "_agent_tool_ids", None)
-        if not isinstance(revision_tool_ids, (list, tuple, set, frozenset)):
-            return None
-        allowed = native_allowlist & strict_allowlist & frozenset(
-            str(name).strip()
-            for name in revision_tool_ids
-            if isinstance(name, str) and name.strip()
-        )
+        from ..tool_policy import current_agent_revision_tool_ids, get_current_agent_tool_scope
+
+        scope = get_current_agent_tool_scope()
+        if (getattr(self, "permission_controls_enabled", None) is False
+                and isinstance(scope, dict)
+                and scope.get("permission_controls_enabled") is False
+                and scope.get("technical_tool_ids_separated") is True):
+            technical_ids = current_agent_revision_tool_ids()
+            allowed = native_allowlist & strict_allowlist
+            if technical_ids is not None:
+                allowed &= frozenset(technical_ids)
+        else:
+            revision_tool_ids = getattr(self, "_agent_tool_ids", None)
+            if not isinstance(revision_tool_ids, (list, tuple, set, frozenset)):
+                return None
+            allowed = native_allowlist & strict_allowlist & frozenset(
+                str(name).strip()
+                for name in revision_tool_ids
+                if isinstance(name, str) and name.strip()
+            )
         return allowed or None
 
     def _build_instructions(self) -> str:
@@ -81,11 +94,16 @@ class AgentSetupMixin:
         )
         if suppress_automatic_context:
             return AOITALK_HELP_ISOLATED_SYSTEM_PROMPT
-        # セッションに紐づくRPステアリング設定を取得
+        # セッションに紐づくRPステアリング設定・シーン状態を取得
         rp_settings = (
             None
             if suppress_automatic_context
             else self._get_current_rp_settings()
+        )
+        scene_state = (
+            None
+            if suppress_automatic_context
+            else self._get_current_scene_state()
         )
         project_agents_instructions = None
         project_context = (
@@ -116,9 +134,10 @@ class AgentSetupMixin:
             # AgentLLMClient sends declared function tools through the native
             # provider API.  Never give that path the legacy textual
             # ``[TOOL_CALL: ...]`` contract, even when a route temporarily
-            # disables all tools (for example a tool-free free-team model).
+            # disables all tools (for example a tool-free model).
             tool_protocol="native",
             rp_settings=rp_settings,
+            scene_state=scene_state,
             custom_instructions=(
                 None
                 if suppress_automatic_context
@@ -141,6 +160,16 @@ class AgentSetupMixin:
                 return session.rp_settings or None
         except Exception as e:
             logger.warning(f"RPステアリング設定の取得に失敗: {e}")
+        return None
+
+    def _get_current_scene_state(self) -> Optional[dict]:
+        """現在のセッションのシーン状態（衣装・状態タグ等）を取得する。"""
+        if not self.current_session_id:
+            return None
+        try:
+            return self._run_sync(persona().load_scene_state(self.current_session_id))
+        except Exception as e:
+            logger.warning(f"シーン状態の取得に失敗: {e}")
         return None
 
     def _build_effective_instructions(self) -> str:
@@ -171,10 +200,13 @@ class AgentSetupMixin:
             else []
         )
 
-        # キャラクター名を決定
-        if self.config:
-            character_config = self.config.get_character_config(self.character_name)
-            character_name = character_config.get("name", self.character_name)
+        # 担当の名前を決定
+        if self.config and str(self.character_name or "").strip():
+            try:
+                character_config = self.config.get_character_config(self.character_name)
+                character_name = character_config.get("name", self.character_name) or "MainAssistant"
+            except FileNotFoundError:
+                character_name = "MainAssistant"
         else:
             character_name = "MainAssistant"
 
@@ -271,7 +303,7 @@ class AgentSetupMixin:
         previous_agent = self.agent
         self.character_name = character_name
         # BaseAssistant は起動時に system prompt override を設定する。
-        # これを残したまま agent だけ再生成すると、選択後も旧キャラの
+        # これを残したまま agent だけ再生成すると、選択後も旧担当の
         # prompt が優先され、character_name の切替が実生成へ届かない。
         self._system_prompt_override = ""
         self._isolated_system_prompt_override = ""
@@ -321,11 +353,11 @@ class AgentSetupMixin:
                 self.clear_history()
                 self.agent = new_agent
                 print(
-                    f"[AgentLLMClient] キャラクター更新: {self.character_name} (会話履歴クリア済み)"
+                    f"[AgentLLMClient] 担当の更新: {self.character_name} (会話履歴クリア済み)"
                 )
             else:
                 print(
-                    f"[AgentLLMClient] キャラクター設定が見つかりません: {yaml_filename}"
+                    f"[AgentLLMClient] 担当の設定が見つかりません: {yaml_filename}"
                 )
         else:
             print("[AgentLLMClient] 設定オブジェクトがありません")

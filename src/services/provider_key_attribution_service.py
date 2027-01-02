@@ -104,11 +104,9 @@ def _mask_and_kind(api_key: str) -> tuple[str, str]:
 
 
 def _default_ledger_path() -> Path:
-    from ..runtime_release_contract import resolve_runtime_paths
+    from .agent_storage import data_root
 
-    project_root = Path(__file__).resolve().parents[2]
-    paths = resolve_runtime_paths(os.environ, project_root)
-    return Path(str(paths["data_root"])) / "provider_key_attribution.json"
+    return data_root() / "provider_key_attribution.json"
 
 
 class ProviderKeyAttributionStore:

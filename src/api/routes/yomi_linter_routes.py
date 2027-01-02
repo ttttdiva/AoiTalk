@@ -4,7 +4,9 @@ import asyncio
 import re
 from typing import Any, Dict, List, Optional
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from src.api.operations import Depends, Application, Query
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
 from pydantic import BaseModel, Field
 
 from ..router_helpers import cookie_auth_dependency
@@ -45,7 +47,7 @@ def _config_dict(config: Any) -> Dict[str, Any]:
     return config.config if hasattr(config, "config") else config
 
 
-def register_yomi_linter_routes(app: FastAPI, server: Any) -> None:
+def register_yomi_linter_routes(app: Application, server: Any) -> None:
     require_auth = cookie_auth_dependency(server._enforce_cookie_auth)
     repository = YomiRepository()
 

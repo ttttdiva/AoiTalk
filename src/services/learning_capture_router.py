@@ -13,25 +13,46 @@ from typing import Any, Optional
 from sqlalchemy import select
 
 from ..memory.models import AgentRun, ConversationMessage
-from .dreaming_memory_service import (
-    _DURABLE_USER_SCOPE_RE as _DREAMING_DURABLE_USER_SCOPE_RE,
-    _PROJECT_SPECIFIC_RE as _DREAMING_PROJECT_SPECIFIC_RE,
-    _TRANSIENT_TURN_SCOPE_RE as _DREAMING_TRANSIENT_TURN_SCOPE_RE,
-)
 from .scoped_memory_service import ScopedMemoryService
-from .skill_learning_service import (
-    SkillLearningError,
-    SkillLearningService,
-    SkillLearningValidationError,
-)
 from .privacy_masking_projection import is_privacy_masking_source
 
 logger = logging.getLogger(__name__)
+
+
+class LearningCaptureProvenanceError(Exception):
+    """The turn does not match its persisted message / AgentRun."""
+
 
 # Keep optional direct WebSocket learning capture bounded so a slow or
 # unavailable learning backend cannot hold up the canonical chat response.
 # The dispatch boundary uses this shared value for its ``wait_for`` timeout.
 DIRECT_WS_LEARNING_CAPTURE_TIMEOUT_SECONDS = 5.0
+
+_TRANSIENT_TURN_SCOPE_RE = re.compile(
+    r"(?:"
+    r"\btoday\b|\bthis time\b|\bfor now\b|\bright now\b|\bon this answer\b|"
+    r"今日は|今回(?:だけ|は)?|今だけ|今の(?:返答|回答)|この(?:返答|回答)では|"
+    r"ひとまず|とりあえず"
+    r")",
+    re.IGNORECASE,
+)
+_DURABLE_USER_SCOPE_RE = re.compile(
+    r"(?:"
+    r"\balways\b|\bfrom now on\b|\bgoing forward\b|\bacross (?:all )?projects\b|"
+    r"いつも|今後(?:は|も)?|これから(?:は|も)?|普段から|どの案件でも|"
+    r"すべてのプロジェクトで|全プロジェクトで"
+    r")",
+    re.IGNORECASE,
+)
+_PROJECT_SPECIFIC_RE = re.compile(
+    r"(?:"
+    r"\bthis (?:project|repository|repo|client|incident|case)\b|"
+    r"\bthe (?:project|repository|repo|client|incident)\b|"
+    r"この(?:案件|プロジェクト|リポジトリ|レポジトリ|顧客|クライアント|障害)|"
+    r"当該(?:案件|プロジェクト|障害)|[A-Za-z0-9_-]+案件"
+    r")",
+    re.IGNORECASE,
+)
 
 _DURABLE_RE = re.compile(
     r"(?:今後(?:は|も)?|これから(?:は|も)?|以後(?:は|も)?|常に|毎回|"
@@ -61,6 +82,20 @@ _PROJECT_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
+# The Project scope as the *topic* of a rule ("このProjectでは…", "in this repository, …"), as opposed to a
+# location / object of a request ("このリポジトリに…追加してください", "このプロジェクトの直近のタスクを…").
+_PROJECT_TOPIC_RE = re.compile(
+    r"(?:"
+    r"この(?:プロジェクト|案件|リポジトリ|レポジトリ)"
+    r"(?:\s*[／/]\s*(?:プロジェクト|案件|リポジトリ|レポジトリ))?(?:では|において|用)|"
+    r"この\s*(?:project|repository|repo)(?:\s*/\s*(?:project|repository|repo))?(?:では|において|用)|"
+    r"プロジェクト(?:では|用)|案件(?:では|用)|"
+    r"for\s+this\s+(?:project|repository|repo)|"
+    r"in\s+this\s+(?:project|repository|repo)|"
+    r"(?:project|repository|repo)[-\s]specific"
+    r")",
+    re.IGNORECASE,
+)
 _TEMPORARY_RE = re.compile(
     r"(?:今回は|今回だけ|この一回だけ|一時的|今日だけ|今だけ|"
     r"just\s+this\s+once|this\s+time\s+only|temporar(?:y|ily)|today\s+only)",
@@ -75,37 +110,17 @@ _LOCAL_SCOPE_RE = re.compile(
     r")",
     re.IGNORECASE,
 )
+# "違う" is a correction only as a predicate ("違う、", "違うよ", "違います"); before a noun it is the
+# attributive "different" ("違うファイルを開いて").  "じゃない" is skipped inside "〜んじゃない?".
 _CORRECTION_RE = re.compile(
-    r"(?:訂正|修正して|間違(?:い|って)|違う|ではなく|"
+    r"(?:訂正|修正して|間違(?:い|って|えて)|"
+    r"違(?:う(?![ァ-ヶー一-龥A-Za-z0-9]|もの|やつ|ところ|とこ|ほう|やり方)|"
+    r"い(?:ます|ました|ません)|った|って)|ちがう|ちがい(?:ます|ました)|ちがっ|"
+    r"ではなく|でなく|じゃなく|そうじゃ|そうでは|(?<!ん)じゃない(?![かの])|"
     r"correction|correct\s+this|wrong|instead\s+of)",
     re.IGNORECASE,
 )
-_SECURITY_AUTHORITY_RE = re.compile(
-    r"(?:権限|アクセス権|許可|認可|無断|承認|認証情報|資格情報|"
-    r"password|パスワード|API\s*キー|トークン|秘密鍵|"
-    r"ツール(?:利用|アクセス)権|セキュリティ|permission|approval|credential|"
-    r"api[-_\s]?key|access[-_\s]?token|secret[-_\s]?key|tool[-_\s]?access|security|"
-    r"(?<![A-Za-z0-9_])sudo(?![A-Za-z0-9_])\s*を?\s*"
-    r"(?:使(?:って|う|用)|実行(?:して|する))|"
-    r"\b(?:use|run|execute)\s+(?:commands?\s+)?(?:with\s+)?sudo\b|"
-    r"\b(?:run|execute)\s+as\s+root\b|"
-    r"\b(?:grant|give)\s+(?:me\s+)?(?:admin(?:istrator)?|root)\s+"
-    r"(?:access|privileges?|permissions?)\b|"
-    r"\b(?:elevate|escalate)\s+(?:my\s+)?"
-    r"(?:access|privileges?|permissions?)\b)",
-    re.IGNORECASE,
-)
 _SKILL_RE = re.compile(r"(?:スキル|skill)", re.IGNORECASE)
-_RECEIPT_RE = re.compile(
-    r"(?:receipt|usage[-_\s]?receipt|使用レシート|利用レシート)\s*[:#=]?\s*"
-    r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-5][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12})"
-)
-_SKILL_CREATE_RE = re.compile(
-    r"(?:スキルとして(?:保存|登録|提案)|再利用可能なスキル(?:として)?(?:保存|登録|提案)|"
-    r"create\s+(?:a\s+)?skill|save\s+(?:this\s+)?as\s+(?:a\s+)?skill)"
-    r"\s*[:：]?\s*[`\"'「『]?([0-9A-Za-z][0-9A-Za-z_.-]{0,127})",
-    re.IGNORECASE,
-)
 _CONSTRAINT_RE = re.compile(
     r"(?:"
     r"禁止|厳禁|"
@@ -140,6 +155,57 @@ _GUIDANCE_ACTION_RE = re.compile(
 )
 
 
+# These verbs are often used for standing Project rules, but also for one-off
+# Task requests. Require a standing marker outside quoted text before treating
+# them as guidance; the existing general guidance vocabulary is unchanged.
+_STANDING_ASSIGNMENT_ACTION_RE = re.compile(
+    r"(?:所属させて|付けて|適用して)"
+    r"(?!(?:ください|下さい)?(?:とは|と言(?:って|わ))|ほしくない|欲しくない|は(?:いけない|ならない))"
+)
+# Placement verbs ("入れて", "作って", "移して") are ordinary one-off requests unless the user says
+# they always apply, so they count only next to an unambiguous standing marker (not "これから").
+_STRONG_STANDING_RE = re.compile(
+    r"(?:今後(?!の)|次(?:回)?から|次回以降|以後(?:は|も)?|いつも|毎回|常に|普段から)"
+)
+_STANDING_PLACEMENT_ACTION_RE = re.compile(
+    r"(?:入れて|入れる|作って|作る|作成して|作成する|移して|移す|登録して|登録する|置いて|置く|"
+    r"まとめて|振り分けて|つけて|つける|付ける)"
+    r"(?!(?:ください|下さい)?(?:とは|と言(?:って|わ))|ほしくない|欲しくない|は(?:いけない|ならない))"
+)
+# An information request for right now ("検索して", "教えて"): with a prohibition appended
+# ("作成や更新はしないでください") it is a one-off instruction, not a rule, even inside a Project.
+_ONE_OFF_REQUEST_RE = re.compile(
+    r"(?:検索|一覧|表示|説明|要約)(?:して|し(?:て)?ください|してほしい)|"
+    r"探して|調べて|調べます|教えて|見せて"
+)
+# Markers that make a Task rule active at once; without one a rule waits for a repeat in another Chat.
+_RULE_STANDING_MARKER_RE = re.compile(r"必ず|恒久|常時|\bmust\b", re.IGNORECASE)
+_QUOTED_TEXT_RE = re.compile(r"「[^「」]*」|『[^『』]*』|“[^“”]*”|‘[^‘’]*’|\"[^\"]*\"")
+_STANDING_FUTURE_TASK_RE = re.compile(r"今後の\s*(?:task|タスク)(?:は|では)", re.IGNORECASE)
+
+
+def _log_capture_result(message_id: Any, result: Any) -> Any:
+    """One line per captured turn (every path: REST, WebSocket, terminal, voice).
+
+    Tells "the turn was seen and ignored" apart from "capture never ran" when a correction does not
+    become a rule.  Never raises.
+    """
+    try:
+        if isinstance(result, Mapping):
+            task_rule = result.get("task_rule")
+            logger.info(
+                "Learning capture message=%s route=%s reason=%s task_rule=%s%s",
+                message_id,
+                result.get("route"),
+                result.get("reason"),
+                task_rule.get("status") if isinstance(task_rule, Mapping) else None,
+                f"({task_rule.get('reason')})" if isinstance(task_rule, Mapping) and task_rule.get("reason") else "",
+            )
+    except Exception:  # noqa: BLE001 - logging must never break capture
+        pass
+    return result
+
+
 def _uuid(value: Any) -> Optional[uuid.UUID]:
     if value in (None, ""):
         return None
@@ -161,38 +227,66 @@ def _memory_type(text: str) -> str:
 
 def _has_guidance_intent(text: str) -> bool:
     """Require an action/rule signal before treating scope words as guidance."""
-    return bool(_GUIDANCE_ACTION_RE.search(text) or _CONSTRAINT_RE.search(text))
+    if _GUIDANCE_ACTION_RE.search(text) or _CONSTRAINT_RE.search(text):
+        return True
+    unquoted = _QUOTED_TEXT_RE.sub("", text)
+    standing = any(
+        not (match.group().startswith("今後") and unquoted[match.end():].startswith("の"))
+        for pattern in (_DURABLE_RE, _DURABLE_USER_SCOPE_RE)
+        for match in pattern.finditer(unquoted)
+    ) or bool(_STANDING_FUTURE_TASK_RE.search(unquoted))
+    if standing and _STANDING_ASSIGNMENT_ACTION_RE.search(unquoted):
+        return True
+    return bool(
+        _STRONG_STANDING_RE.search(unquoted) and _STANDING_PLACEMENT_ACTION_RE.search(unquoted)
+    )
 
 
 def _has_durable_user_intent(text: str) -> bool:
-    """Require explicit standing intent, while retaining Dreaming vocabulary."""
+    """Require explicit standing intent before promoting a user instruction."""
     if _EXPLICIT_REMEMBER_RE.search(text):
         return True
     if not _has_guidance_intent(text):
         return False
     return bool(
         _DURABLE_RE.search(text)
-        or _DREAMING_DURABLE_USER_SCOPE_RE.search(text)
+        or _DURABLE_USER_SCOPE_RE.search(text)
     )
 
 
+def _has_standing_marker(text: str) -> bool:
+    """An explicit "from now on / always / remember" signal outside quoted text (never mere scope + guidance)."""
+    if _EXPLICIT_REMEMBER_RE.search(text):
+        return True
+    unquoted = _QUOTED_TEXT_RE.sub("", text)
+    return any(
+        not (match.group().startswith("今後") and unquoted[match.end():].startswith("の"))
+        for pattern in (_DURABLE_RE, _DURABLE_USER_SCOPE_RE, _RULE_STANDING_MARKER_RE)
+        for match in pattern.finditer(unquoted)
+    )
+
+
+def _is_one_off_request(text: str) -> bool:
+    return bool(_ONE_OFF_REQUEST_RE.search(_QUOTED_TEXT_RE.sub("", text)))
+
+
+def _has_project_topic_scope(text: str) -> bool:
+    return bool(_PROJECT_TOPIC_RE.search(text))
+
+
 def _has_project_scope_intent(text: str) -> bool:
-    """Keep deterministic Project/repository scope aligned with Dreaming."""
-    return bool(_PROJECT_RE.search(text) or _DREAMING_PROJECT_SPECIFIC_RE.search(text))
+    """A project-specific instruction cannot be promoted to a general preference."""
+    return bool(_PROJECT_RE.search(text) or _PROJECT_SPECIFIC_RE.search(text))
 
 
 def _has_transient_turn_intent(text: str) -> bool:
     """Transient scope always defeats automatic active promotion."""
-    return bool(_TEMPORARY_RE.search(text) or _DREAMING_TRANSIENT_TURN_SCOPE_RE.search(text))
+    return bool(_TEMPORARY_RE.search(text) or _TRANSIENT_TURN_SCOPE_RE.search(text))
 
 
 def _has_local_turn_scope_intent(text: str) -> bool:
     """Task/session/conversation/turn instructions are not standing Memory scope."""
     return bool(_LOCAL_SCOPE_RE.search(text))
-
-
-def _strip_receipt_marker(text: str) -> str:
-    return _RECEIPT_RE.sub("", text).strip(" \t\r\n:：-—")
 
 
 class LearningCaptureRouter:
@@ -202,10 +296,8 @@ class LearningCaptureRouter:
         self,
         *,
         memory_service: Optional[ScopedMemoryService] = None,
-        skill_service: Optional[SkillLearningService] = None,
     ) -> None:
         self._memory = memory_service or ScopedMemoryService()
-        self._skills = skill_service or SkillLearningService()
 
     async def _project_auto_memory_enabled(
         self,
@@ -219,7 +311,7 @@ class LearningCaptureRouter:
         those adapters predate the Project consent flag and retain their
         historical behavior.  The production ``ScopedMemoryService`` always
         provides the getter, where a missing/malformed/false value disables
-        every Project ContextMemory write while leaving Skill/Q&A/Docs paths
+        every Project ContextMemory write while leaving Q&A/Docs paths
         available to their own authorities.
         """
 
@@ -256,6 +348,7 @@ class LearningCaptureRouter:
         agent_run_id: str,
         project_id: Optional[str] = None,
         client_message_id: Optional[str] = None,
+        memory_capture_target: Optional[str] = None,
     ) -> dict[str, Any]:
         """Bind a server-created fallback AgentRun to its persisted WS message.
 
@@ -281,7 +374,7 @@ class LearningCaptureRouter:
             or run_uuid is None
             or (project_id and project_uuid is None)
         ):
-            raise SkillLearningValidationError(
+            raise LearningCaptureProvenanceError(
                 "direct learning capture requires canonical "
                 "session/message/AgentRun IDs"
             )
@@ -300,18 +393,18 @@ class LearningCaptureRouter:
             message = await session.get(ConversationMessage, message_uuid)
 
             if run is None or message is None:
-                raise SkillLearningValidationError(
+                raise LearningCaptureProvenanceError(
                     "direct learning capture provenance not found"
                 )
             # Masking source turns are deliberately durable chat history, not
-            # reusable Memory/Skill evidence.  Return before binding/capturing
-            # any learning receipt; the trusted marker is metadata-only.
+            # reusable Memory evidence.  Return before binding/capturing
+            # anything; the trusted marker is metadata-only.
             if is_privacy_masking_source(message):
-                return {
+                return _log_capture_result(message_id, {
                     "route": "ignored",
                     "persisted": False,
                     "reason": "privacy_masking_source",
-                }
+                })
             if (
                 message.role != "user"
                 or str(message.sender_type or "") != "user"
@@ -319,7 +412,7 @@ class LearningCaptureRouter:
                 or message.session_id != session_uuid
                 or str(message.content or "").strip() != text
             ):
-                raise SkillLearningValidationError(
+                raise LearningCaptureProvenanceError(
                     "direct user message provenance mismatch"
                 )
             if (
@@ -335,7 +428,7 @@ class LearningCaptureRouter:
                     and run.project_id is not None
                 )
             ):
-                raise SkillLearningValidationError(
+                raise LearningCaptureProvenanceError(
                     "direct AgentRun provenance mismatch"
                 )
 
@@ -345,7 +438,7 @@ class LearningCaptureRouter:
                 bound_now = True
                 await session.commit()
             elif run.trigger_message_id != message_uuid:
-                raise SkillLearningValidationError(
+                raise LearningCaptureProvenanceError(
                     "direct AgentRun is already bound to another message"
                 )
         except Exception:
@@ -369,23 +462,23 @@ class LearningCaptureRouter:
 
         # Local no-auth mode deliberately has no authenticated learning
         # principal.  The server-owned fallback run may still be bound to its
-        # real message above, but it must not be promoted into Memory/Skill.
+        # real message above, but it must not be promoted into Memory.
         if actor == "default_user":
-            return {
+            return _log_capture_result(message_id, {
                 "route": "ignored",
                 "persisted": False,
                 "reason": "direct_turn_has_no_authenticated_principal",
-            }
+            })
         if not text:
-            return {
+            return _log_capture_result(message_id, {
                 "route": "ignored",
                 "persisted": False,
                 "reason": "empty",
-            }
+            })
 
         # Reuse the canonical capture validator/routing after the binding
         # transaction is durable. It re-reads message/run identity and applies
-        # the existing policy/candidate/proposal semantics unchanged.
+        # the existing policy/candidate semantics unchanged.
         return await self.capture_authenticated_turn(
             actor_id=actor,
             raw_text=text,
@@ -394,6 +487,7 @@ class LearningCaptureRouter:
             agent_run_id=str(run_uuid),
             project_id=str(project_uuid) if project_uuid else None,
             client_message_id=client_message_id,
+            memory_capture_target=memory_capture_target,
         )
 
     async def _validate_canonical_turn(
@@ -413,7 +507,7 @@ class LearningCaptureRouter:
         run_uuid = _uuid(agent_run_id)
         project_uuid = _uuid(project_id)
         if session_uuid is None or message_uuid is None or run_uuid is None:
-            raise SkillLearningValidationError(
+            raise LearningCaptureProvenanceError(
                 "learning capture requires canonical session/message/AgentRun IDs"
             )
         session = await get_database_manager().get_session()
@@ -422,7 +516,7 @@ class LearningCaptureRouter:
             message = await session.get(ConversationMessage, message_uuid)
             run = await session.get(AgentRun, run_uuid)
             if message is None or run is None:
-                raise SkillLearningValidationError("canonical turn not found")
+                raise LearningCaptureProvenanceError("canonical turn not found")
             if (
                 message.role != "user"
                 or str(message.sender_type or "") != "user"
@@ -430,7 +524,7 @@ class LearningCaptureRouter:
                 or message.session_id != session_uuid
                 or str(message.content or "").strip() != str(raw_text or "").strip()
             ):
-                raise SkillLearningValidationError("raw user message provenance mismatch")
+                raise LearningCaptureProvenanceError("raw user message provenance mismatch")
             if (
                 str(run.user_id or "") != str(actor_id)
                 or run.session_id != session_uuid
@@ -438,11 +532,11 @@ class LearningCaptureRouter:
                 or (project_uuid is not None and run.project_id != project_uuid)
                 or (project_uuid is None and run.project_id is not None)
             ):
-                raise SkillLearningValidationError("AgentRun provenance mismatch")
+                raise LearningCaptureProvenanceError("AgentRun provenance mismatch")
             # Return the structural marker observed during the same canonical
             # validation read.  This closes the race/availability gap where a
             # second optional metadata lookup could fail and accidentally let
-            # a masking source continue into Memory/Skill capture.
+            # a masking source continue into Memory capture.
             masking_source = is_privacy_masking_source(message)
         finally:
             await session.close()
@@ -458,9 +552,41 @@ class LearningCaptureRouter:
         agent_run_id: str,
         project_id: Optional[str] = None,
         client_message_id: Optional[str] = None,
+        memory_capture_target: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Capture one canonical authenticated user turn and log how it was routed (all callers share this)."""
+        return _log_capture_result(
+            message_id,
+            await self._capture_authenticated_turn(
+                actor_id=actor_id,
+                raw_text=raw_text,
+                session_id=session_id,
+                message_id=message_id,
+                agent_run_id=agent_run_id,
+                project_id=project_id,
+                client_message_id=client_message_id,
+                memory_capture_target=memory_capture_target,
+            ),
+        )
+
+    async def _capture_authenticated_turn(
+        self,
+        *,
+        actor_id: str,
+        raw_text: str,
+        session_id: str,
+        message_id: str,
+        agent_run_id: str,
+        project_id: Optional[str] = None,
+        client_message_id: Optional[str] = None,
+        memory_capture_target: Optional[str] = None,
     ) -> dict[str, Any]:
         actor = str(actor_id or "").strip()
         text = str(raw_text or "").strip()
+        if memory_capture_target not in (None, "project"):
+            return {"route": "ignored", "persisted": False, "reason": "invalid_capture_target"}
+        if memory_capture_target == "project" and not project_id:
+            return {"route": "ignored", "persisted": False, "reason": "project_capture_requires_project"}
         if not text:
             return {"route": "ignored", "reason": "empty"}
 
@@ -499,7 +625,7 @@ class LearningCaptureRouter:
             }
 
         # Re-read the canonical row's metadata after provenance validation so
-        # a masking source cannot enter Memory/Skill even when an older caller
+        # a masking source cannot enter Memory even when an older caller
         # reaches this method directly (without the direct-WebSocket helper).
         if canonical_masking_source is None:
             try:
@@ -551,126 +677,18 @@ class LearningCaptureRouter:
             {"type": "agent_run", "id": str(agent_run_id)},
         ]
 
-        # Policy/approval/credential/tool-access/security corrections are not Memory
-        # and not Skill mutations. The raw turn continues through the canonical chat
-        # execution path where existing permission/policy authorities handle it.
-        if _SECURITY_AUTHORITY_RE.search(text):
-            return {
-                "route": "policy_authority",
-                "persisted": False,
-                "reason": "permission_or_security_authority",
-            }
-
         project_auto_enabled = await self._project_auto_memory_enabled(
             actor_id=actor,
             project_id=project_id,
         )
 
-        receipt_match = _RECEIPT_RE.search(text)
-        if _SKILL_RE.search(text) and _CORRECTION_RE.search(text):
-            if receipt_match:
-                receipt_id = receipt_match.group(1)
-                correction_text = _strip_receipt_marker(text)
-                proposal = await self._skills.create_correction_from_receipt(
-                    actor_id=actor,
-                    receipt_id=receipt_id,
-                    correction_text=correction_text,
-                    provenance={"turn_context": turn_context},
-                )
-                return {
-                    "route": "skill_correction_proposal",
-                    "persisted": True,
-                    "proposal": proposal,
-                }
-
-            # A marker is not required when the immediately preceding actual
-            # Skill operation is unambiguous within this authenticated
-            # actor/session/project boundary.  The resolver never searches by
-            # Skill name alone and never crosses actor/session/Project scope.
-            try:
-                recent_receipt = (
-                    await self._skills.resolve_recent_receipt_for_correction(
-                        actor_id=actor,
-                        session_id=str(session_id),
-                        project_id=str(project_id) if project_id else None,
-                    )
-                )
-            except SkillLearningError:
-                recent_receipt = None
-            if recent_receipt and recent_receipt.get("id"):
-                proposal = await self._skills.create_correction_from_receipt(
-                    actor_id=actor,
-                    receipt_id=str(recent_receipt["id"]),
-                    correction_text=text,
-                    provenance={"turn_context": turn_context},
-                )
-                return {
-                    "route": "skill_correction_proposal",
-                    "persisted": True,
-                    "proposal": proposal,
-                }
-
-            if project_id and not project_auto_enabled:
-                return {
-                    "route": "ignored",
-                    "persisted": False,
-                    "reason": "project_memory_disabled",
-                }
-
-            candidate = await self._capture_memory(
-                actor_id=actor,
-                text=text,
-                project_id=project_id,
-                turn_context=turn_context,
-                evidence_refs=evidence_refs,
-                status="candidate",
-                source_type="learning_capture_auto",
-            )
-            return {
-                "route": "candidate",
-                "persisted": True,
-                "reason": "skill_correction_missing_or_ambiguous_receipt",
-                "memory": candidate,
-            }
-
-        create_match = _SKILL_CREATE_RE.search(text)
-        if create_match:
-            skill_name = create_match.group(1)
-            target_scope = "project" if _has_project_scope_intent(text) else "global"
-            if target_scope == "project" and not project_id:
-                return {
-                    "route": "candidate_unbound_project",
-                    "persisted": False,
-                    "reason": "explicit project procedure without project context",
-                }
-            body = text[create_match.end() :].strip(" \t\r\n:：-—") or text
-            proposal = await self._skills.create_proposal(
-                actor_id=actor,
-                operation="create",
-                target_scope=target_scope,
-                target_name=skill_name,
-                project_id=(str(project_id) if target_scope == "project" else None),
-                reason_type="procedure",
-                proposed_content={
-                    "name": skill_name,
-                    "description": f"Learned reusable procedure: {skill_name}",
-                    "prompt_template": body,
-                    "trigger_mode": "both",
-                    "aliases": [],
-                    "bound_tools": [],
-                    "examples": [],
-                    "tags": ["learned-procedure"],
-                    "parameters": {},
-                },
-                evidence=evidence_refs,
-                provenance={"turn_context": turn_context},
-                idempotency_key=f"learning-procedure:{message_id}",
-            )
-            return {
-                "route": "skill_create_proposal",
-                "persisted": True,
-                "proposal": proposal,
-            }
+        if memory_capture_target == "project":
+            # Narrow the existing capture policy; never reinterpret a user or
+            # Skill instruction as Project knowledge merely due to the target.
+            if not project_auto_enabled:
+                return {"route": "ignored", "persisted": False, "reason": "project_memory_disabled"}
+            if _SKILL_RE.search(text) or not _has_project_scope_intent(text):
+                return {"route": "ignored", "persisted": False, "reason": "project_capture_scope_mismatch"}
 
         project_rule = _has_project_scope_intent(text)
         standing_rule = _has_durable_user_intent(text)
@@ -678,12 +696,20 @@ class LearningCaptureRouter:
         temporary = _has_transient_turn_intent(text)
         local_turn_scope = _has_local_turn_scope_intent(text)
         correction = bool(_CORRECTION_RE.search(text))
+        if not (correction or standing_rule or temporary):
+            # "Home に移して", "やっぱり読書会のDueは開始の3時間後にして": a relocation, an elliptical
+            # correction or a change instruction is only a correction when it parses into a Task rule
+            # (target + Project / tag / Due), so a plain "ファイルを移して" stays ignored.  Guidance
+            # wording ("〜にして", "〜に変更して") does not exempt it: that is how such changes are phrased.
+            correction = await self._is_task_rule_statement(
+                actor_id=actor, text=text, turn_context=turn_context
+            )
         actionable = standing_rule or guidance or correction
 
         # The explicit Project scope marker is the only signal that may route
         # this turn into Project ContextMemory.  A disabled Project consent
         # flag suppresses active *and* candidate Project rows, but leaves
-        # User-global routing and Skill proposal paths untouched.
+        # User-global routing untouched.
         if project_rule and project_id and not project_auto_enabled:
             return {
                 "route": "ignored",
@@ -698,6 +724,11 @@ class LearningCaptureRouter:
                     "persisted": False,
                     "reason": "turn-local project guidance without project context",
                 }
+            if not (project_rule and project_id):
+                # A turn-local instruction is not standing knowledge, and nobody
+                # reviews a pending copy of it.  A Project one still goes to the
+                # Project Steward's inbox below.
+                return {"route": "ignored", "persisted": False, "reason": "turn_local_scope"}
             memory = await self._capture_memory(
                 actor_id=actor,
                 text=text,
@@ -721,7 +752,12 @@ class LearningCaptureRouter:
                 "reason": "explicit project guidance without project context",
             }
 
-        durable = standing_rule or (project_rule and guidance)
+        # A Project scope plus a constraint alone is a rule only when the Project is the topic ("このProjectでは
+        # そのフォルダを触らないで").  "このリポジトリに…追加してください" (a delivery request) and "…検索して、教えて。
+        # 更新はしないでください" (an information request for now) are one-off instructions, not rules.
+        durable = standing_rule or (
+            project_rule and guidance and _has_project_topic_scope(text) and not _is_one_off_request(text)
+        )
         if durable and not temporary:
             memory = await self._capture_memory(
                 actor_id=actor,
@@ -736,9 +772,18 @@ class LearningCaptureRouter:
                 "route": "active_project_memory" if project_rule else "active_user_memory",
                 "persisted": True,
                 "memory": memory,
+                # A Task rule is active at once only on an explicit standing marker; scope + guidance alone
+                # waits for the same correction in another Chat (the default for every other statement).
+                "task_rule": await self._observe_task_rule(
+                    actor_id=actor, text=text, turn_context=turn_context,
+                    memory=memory, standing=_has_standing_marker(text),
+                ),
             }
 
         if temporary or correction:
+            if temporary and not (project_rule and project_id):
+                # "今回だけ" is never standing knowledge and never a Task rule.
+                return {"route": "ignored", "persisted": False, "reason": "temporary_scope"}
             memory = await self._capture_memory(
                 actor_id=actor,
                 text=text,
@@ -748,13 +793,78 @@ class LearningCaptureRouter:
                 status="candidate",
                 source_type="learning_capture_auto",
             )
-            return {
+            result = {
                 "route": "candidate",
                 "persisted": True,
                 "memory": memory,
             }
+            # A one-off ("今回だけ") correction must never become a Task rule.
+            if not temporary:
+                result["task_rule"] = await self._observe_task_rule(
+                    actor_id=actor, text=text, turn_context=turn_context,
+                    memory=memory, standing=False,
+                )
+            return result
 
         return {"route": "ignored", "persisted": False, "reason": "no durable signal"}
+
+    async def _is_task_rule_statement(
+        self, *, actor_id: str, text: str, turn_context: dict[str, Any]
+    ) -> bool:
+        """Does ``text`` (with a correction cue) parse into a Task rule?  Read-only, best effort."""
+        from .task_rule_learning import TaskRuleLearner, has_rule_cue
+
+        if not has_rule_cue(text) or not TaskRuleLearner.supports(self._memory):
+            return False
+        try:
+            built = await TaskRuleLearner(memory_service=self._memory).build_observation(
+                actor_id=actor_id,
+                text=text,
+                context_project_id=turn_context.get("project_id"),
+                session_id=turn_context.get("session_id"),
+                message_id=turn_context.get("message_id"),
+                source_memory_id=None,
+                origin="chat_capture",
+            )
+        except Exception:
+            logger.warning("Task rule statement probe failed", exc_info=True)
+            return False
+        return bool(built) and not built.get("skipped")
+
+    async def _observe_task_rule(
+        self,
+        *,
+        actor_id: str,
+        text: str,
+        turn_context: dict[str, Any],
+        memory: Any,
+        standing: bool,
+    ) -> dict[str, Any]:
+        """Feed a persisted correction into Task-rule learning, best effort.
+
+        The capture Memory row is already durable here, so a learning failure
+        never loses the correction; ``TaskRuleLearner.rebuild_from_captures``
+        can replay it later.
+        """
+        from .task_rule_learning import TaskRuleLearner
+
+        if not TaskRuleLearner.supports(self._memory):
+            return {"status": "unsupported_memory_service"}
+        try:
+            return await TaskRuleLearner(memory_service=self._memory).observe(
+                actor_id=actor_id,
+                text=text,
+                context_project_id=turn_context.get("project_id"),
+                session_id=turn_context.get("session_id"),
+                message_id=turn_context.get("message_id"),
+                source_memory_id=(
+                    memory.get("memory_id") if isinstance(memory, Mapping) else None
+                ),
+                standing=standing,
+            )
+        except Exception:
+            logger.warning("Task rule learning failed; capture Memory kept", exc_info=True)
+            return {"status": "failed"}
 
     async def _capture_memory(
         self,
@@ -804,6 +914,7 @@ async def capture_direct_websocket_learning_best_effort(
     agent_run_id: str,
     project_id: Optional[str] = None,
     client_message_id: Optional[str] = None,
+    memory_capture_target: Optional[str] = None,
 ) -> Optional[dict[str, Any]]:
     """Best-effort direct-WS capture after canonical user persistence.
 
@@ -827,6 +938,7 @@ async def capture_direct_websocket_learning_best_effort(
             message_id=str(message_id),
             agent_run_id=str(agent_run_id),
             project_id=str(project_id) if project_id else None,
+            memory_capture_target=memory_capture_target,
             client_message_id=(
                 str(client_message_id)
                 if client_message_id

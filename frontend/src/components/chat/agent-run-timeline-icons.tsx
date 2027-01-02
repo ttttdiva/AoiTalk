@@ -17,7 +17,6 @@ import type { AgentRunTimelineItem } from "@/lib/chat-api";
 import { isFileEdit, operationCommand } from "@/lib/agent-run-timeline-format";
 import {
   isProgressRow,
-  isReviewRow,
   timelineRowKind,
 } from "@/lib/agent-run-timeline-rows";
 
@@ -42,7 +41,7 @@ export function operationTypeIcon(item: AgentRunTimelineItem) {
   const kind = timelineRowKind(item);
   if (kind === "text") return <MessageSquareText className="size-3.5" />;
   if (kind === "thinking") return <Brain className="size-3.5" />;
-  if (isReviewRow(item) || isProgressRow(item))
+  if (isProgressRow(item))
     return <RefreshCw className="size-3.5" />;
   if (item.event_type === "agent_operation")
     return <Users className="size-3.5" />;

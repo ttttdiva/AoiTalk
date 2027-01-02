@@ -52,6 +52,7 @@ from .app_manifest_service import parse_manifest_text
 from .app_action_contract import validate_action_contract
 from .app_storage import (
     AppStorageError,
+    app_namespace_root,
     get_workspaces_root,
     normalize_app_relative_path,
     resolve_app_artifact_file,
@@ -420,9 +421,7 @@ class ServerAppActionTransport:
         # or policy state until the process restarted.
         self.deployment_config = deployment_config if isinstance(deployment_config, Mapping) else {}
         self.supervisor_factory = supervisor_factory or spawn_supervisor_process
-        action_root = get_workspaces_root(workspace_root) / "_app_action_runs"
-        if _is_link_or_reparse(action_root):
-            raise ServerActionPreparationError("app_action_server_storage_link_invalid")
+        action_root = self._action_root(workspace_root)
         self._journal_path = action_root / "server-actions.sqlite3"
         self._connection_epoch = self._new_connection_epoch()
 
@@ -436,8 +435,17 @@ class ServerAppActionTransport:
             boot = f"process-{os.getpid()}"
         return f"server-{boot}-{os.getpid()}"[:128]
 
+    @staticmethod
+    def _action_root(workspace_root: str | os.PathLike[str] | None) -> Path:
+        try:
+            return app_namespace_root(get_workspaces_root(workspace_root), "_app_action_runs")
+        except AppStorageError as exc:
+            raise ServerActionPreparationError("app_action_server_storage_link_invalid") from exc
+
     def _ensure_journal_namespace(self) -> None:
-        namespace = self._journal_path.parent
+        namespace = self._action_root(self.workspace_root)
+        if namespace != self._journal_path.parent:
+            raise ServerActionPreparationError("app_action_server_storage_link_invalid")
         if _is_link_or_reparse(namespace):
             raise ServerActionPreparationError("app_action_server_storage_link_invalid")
         namespace.mkdir(parents=True, exist_ok=True)
@@ -702,10 +710,7 @@ class ServerAppActionTransport:
 
     @staticmethod
     def _run_root(workspace_root: str | os.PathLike[str] | None, run_id: str | UUID) -> Path:
-        root = get_workspaces_root(workspace_root)
-        namespace = root / "_app_action_runs"
-        if _is_link_or_reparse(namespace):
-            raise ServerActionPreparationError("app_action_server_storage_link_invalid")
+        namespace = ServerAppActionTransport._action_root(workspace_root)
         run_root = namespace / f"run_{UUID(str(run_id))}"
         if _is_link_or_reparse(run_root):
             raise ServerActionPreparationError("app_action_server_run_link_invalid")

@@ -96,7 +96,7 @@ export function TagPicker({ nodeId, tags, onChanged, readOnly = false }: TagPick
 
   return (
     <View style={styles.container}>
-      <Text style={styles.sectionLabel}>スーパータグ</Text>
+      <Text style={styles.sectionLabel}>タグ・レコード定義</Text>
       <View style={styles.chipRow}>
         {tags.length === 0 ? (
           <Text style={styles.empty}>タグ未設定</Text>

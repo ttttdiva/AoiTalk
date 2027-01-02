@@ -2,8 +2,10 @@
 
 from typing import TYPE_CHECKING, Any
 
-from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse
+from src.api.operations import Depends, Application
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import JSONResponse
 
 from .payloads import MobileCommandRequest
 
@@ -11,7 +13,7 @@ if TYPE_CHECKING:
     from ..server import WebChatServer
 
 
-def register_mobile_command_routes(app: FastAPI, server: "WebChatServer") -> None:
+def register_mobile_command_routes(app: Application, server: "WebChatServer") -> None:
     """モバイルコマンド一覧・実行ルートを登録する"""
 
     async def require_mobile_command_admin(request: Request) -> dict[str, Any]:

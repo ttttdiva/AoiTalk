@@ -4,13 +4,8 @@ from __future__ import annotations
 
 from typing import Annotated, Any, Callable, Literal
 
-from fastapi import (
-    APIRouter,
-    Depends,
-    Header,
-    Query,
-    Request,
-)
+from src.api.operations import Operations, Depends, Header, Query
+from starlette.requests import Request
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -641,10 +636,6 @@ class ResearchCandidateDecisionPageResponse(_ResearchResponseModel):
     has_more: bool = False
 
 
-# Kept as a named alias for generated-client compatibility with the original
-# list-oriented implementation.  New callers should use the page envelope.
-ResearchCandidateDecisionListResponse = ResearchCandidateDecisionPageResponse
-
 # Resolve the forward reference used by the triage response after the
 # immutable decision DTO has been declared.
 ResearchCandidateResponse.model_rebuild()
@@ -689,8 +680,8 @@ def create_media_operations_research_router(
     get_db_manager: Callable[[], Any],
     get_user_from_request: Callable[..., Any],
     require_auth_dependency: Callable[..., Any],
-) -> APIRouter:
-    router = APIRouter(
+) -> Operations:
+    router = Operations(
         prefix="/api/operations/media",
         tags=["operations-media"],
     )
@@ -727,31 +718,6 @@ def create_media_operations_research_router(
                 project_id=project_id,
                 limit=limit,
                 offset=offset,
-            ),
-        )
-
-    @router.get(
-        "/research-routines/due",
-        response_model=ResearchRoutineListResponse,
-        operation_id="media_list_due_research_routines",
-    )
-    async def list_due_research_routines(
-        request: Request,
-        project_id: str | None = Query(default=None),
-        as_of: str | None = Query(default=None, max_length=64),
-        limit: int = Query(default=100, ge=1, le=100),
-        _: Any = Depends(require_auth_dependency),
-    ) -> Any:
-        actor = await current_actor(request)
-        return await _with_session(
-            get_db_manager,
-            lambda session: _invoke(
-                research.list_due_research_routines,
-                session,
-                actor,
-                project_id=project_id,
-                as_of=as_of,
-                limit=limit,
             ),
         )
 
@@ -900,27 +866,6 @@ def create_media_operations_research_router(
         )
 
     @router.get(
-        "/research-runs/{run_id}",
-        response_model=ResearchRunDetailResponse,
-        operation_id="media_get_research_run",
-    )
-    async def get_research_run(
-        run_id: str,
-        request: Request,
-        _: Any = Depends(require_auth_dependency),
-    ) -> Any:
-        actor = await current_actor(request)
-        return await _with_session(
-            get_db_manager,
-            lambda session: _invoke(
-                research.get_research_run,
-                session,
-                actor,
-                run_id,
-            ),
-        )
-
-    @router.get(
         "/research-runs/{run_id}/findings",
         response_model=ResearchFindingListResponse,
         operation_id="media_list_research_findings",
@@ -1036,27 +981,6 @@ def create_media_operations_research_router(
         )
 
     @router.get(
-        "/research-candidates/{candidate_id}",
-        response_model=ResearchCandidateResponse,
-        operation_id="media_get_research_candidate",
-    )
-    async def get_research_candidate(
-        candidate_id: str,
-        request: Request,
-        _: Any = Depends(require_auth_dependency),
-    ) -> Any:
-        actor = await current_actor(request)
-        return await _with_session(
-            get_db_manager,
-            lambda session: _invoke(
-                research.get_research_candidate,
-                session,
-                actor,
-                candidate_id,
-            ),
-        )
-
-    @router.get(
         "/research-candidates/{candidate_id}/decisions",
         response_model=ResearchCandidateDecisionPageResponse,
         operation_id="media_list_research_candidate_decisions",
@@ -1106,28 +1030,6 @@ def create_media_operations_research_router(
                 candidate_id,
                 **payload.model_dump(mode="json"),
                 idempotency_key=idempotency_key,
-            ),
-        )
-
-    @router.post(
-        "/research-candidates/expire",
-        operation_id="media_expire_research_candidates",
-    )
-    async def expire_research_candidates(
-        request: Request,
-        project_id: str | None = Query(default=None),
-        limit: int = Query(default=100, ge=1, le=100),
-        _: Any = Depends(require_auth_dependency),
-    ) -> Any:
-        actor = await current_actor(request)
-        return await _with_session(
-            get_db_manager,
-            lambda session: _invoke(
-                research.expire_research_candidates,
-                session,
-                actor,
-                project_id=project_id,
-                limit=limit,
             ),
         )
 
@@ -1184,31 +1086,6 @@ def create_media_operations_research_router(
             ),
         )
 
-    @router.get(
-        "/editorial-programs/due",
-        response_model=EditorialProgramListResponse,
-        operation_id="media_list_due_editorial_programs",
-    )
-    async def list_due_editorial_programs(
-        request: Request,
-        project_id: str | None = Query(default=None),
-        as_of: str | None = Query(default=None, max_length=64),
-        limit: int = Query(default=100, ge=1, le=100),
-        _: Any = Depends(require_auth_dependency),
-    ) -> Any:
-        actor = await current_actor(request)
-        return await _with_session(
-            get_db_manager,
-            lambda session: _invoke(
-                research.list_due_editorial_programs,
-                session,
-                actor,
-                project_id=project_id,
-                as_of=as_of,
-                limit=limit,
-            ),
-        )
-
     @router.post(
         "/editorial-programs",
         response_model=EditorialProgramDetailResponse,
@@ -1236,27 +1113,6 @@ def create_media_operations_research_router(
                 actor,
                 **payload.model_dump(mode="json"),
                 idempotency_key=idempotency_key,
-            ),
-        )
-
-    @router.get(
-        "/editorial-programs/{program_id}",
-        response_model=EditorialProgramDetailResponse,
-        operation_id="media_get_editorial_program",
-    )
-    async def get_editorial_program(
-        program_id: str,
-        request: Request,
-        _: Any = Depends(require_auth_dependency),
-    ) -> Any:
-        actor = await current_actor(request)
-        return await _with_session(
-            get_db_manager,
-            lambda session: _invoke(
-                research.get_editorial_program,
-                session,
-                actor,
-                program_id,
             ),
         )
 

@@ -10,8 +10,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import Depends, FastAPI, HTTPException
-from fastapi.responses import JSONResponse, Response
+from src.api.operations import Depends, Application
+from starlette.exceptions import HTTPException
+from starlette.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from ...features import Features
@@ -58,7 +59,7 @@ class GeminiTTSPreviewRequest(BaseModel):
     language_code: str | None = Field(default=None, max_length=16)
 
 
-def register_tts_provider_routes(app: FastAPI, server: Any) -> None:
+def register_tts_provider_routes(app: Application, server: Any) -> None:
     require_auth = cookie_auth_dependency(server._enforce_cookie_auth)
 
     def settings() -> dict[str, Any]:

@@ -10,6 +10,7 @@ import { OperationsExecutionDetail } from "./operations-execution-detail";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Button } from "@/components/ui/button";
 import { HelpPopover } from "@/components/ui/help-popover";
+import { describeSettingsSaveError } from "@/components/settings/settings-connection";
 
 function mergeRows<T extends { id: string }>(previous: T[], next: T[]): T[] {
   return Array.from(new Map([...previous, ...next].map(row => [row.id, row])).values());
@@ -91,7 +92,7 @@ export function OperationsWorkExecution({ workId, workName, backHref, embedded =
       });
     } catch (failure) {
       if (current !== version.current || next.signal.aborted) return;
-      setError(failure instanceof Error ? failure.message : "実行状況を読み込めませんでした");
+      setError(describeSettingsSaveError(failure, "実行状況を読み込めませんでした"));
     } finally { if (current === version.current) setLoading(false); }
   }, [workId]);
   const invalidate = useCallback(() => {

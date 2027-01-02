@@ -29,20 +29,19 @@ from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import String, and_, cast, func, literal, or_, select, union_all
+from sqlalchemy import String, and_, case, cast, func, literal, or_, select, union_all
 from sqlalchemy.dialects.postgresql import aggregate_order_by
 from sqlalchemy.sql import literal_column
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ..memory.conversation_repository import exclude_work_chats
 from ..memory.models import (
-    AgentDialogue,
-    AgentDialogueInput,
-    AgentPrivateRoot,
     AgentRun,
     ContentDeletionEvent,
     ConversationMessage,
     ConversationParticipant,
     ConversationSession,
+    KanbanCard,
     Project,
     ProjectMember,
     RecordField,
@@ -82,9 +81,8 @@ GENERAL_SOURCE_DEPENDENCIES: dict[str, tuple[str, ...]] = {
         "projects", "tasks", "task_occurrences", "time_entries", "users",
     ),
     "conversation_sessions": (
-        "conversation_sessions", "conversation_participants", "agent_private_roots",
-        "agent_runs", "conversation_messages", "agent_dialogues",
-        "agent_dialogue_inputs",
+        "conversation_sessions", "conversation_participants",
+        "agent_runs", "kanban_cards", "conversation_messages",
     ),
     "conversation_messages": (
         "conversation_sessions", "conversation_participants", "conversation_messages",
@@ -103,6 +101,7 @@ def _conversation_session_ids(user_id: UUID, project_ids: list[UUID]) -> Any:
         ConversationParticipant.status == "joined",
     )
     return select(ConversationSession.id).where(
+        exclude_work_chats(),
         or_(
             ConversationSession.user_id == actor_id,
             ConversationSession.id.in_(joined_participant_sessions),
@@ -121,16 +120,6 @@ def _source_scopes(user_id: UUID, project_ids: list[UUID]) -> tuple[list[tuple[A
         RecordTable.project_id.in_(project_ids)
     )
     visible_sessions = _conversation_session_ids(user_id, project_ids)
-    visible_dialogues = select(AgentDialogue.id).where(
-        or_(
-            AgentDialogue.root_session_id.in_(visible_sessions),
-            AgentDialogue.worker_session_id.in_(visible_sessions),
-        )
-    )
-    visible_runs = select(AgentRun.id).where(
-        AgentRun.session_id.in_(visible_sessions)
-    )
-
     scopes: list[tuple[Any, Any]] = [
         (Project, Project.id.in_(project_ids)),
         (
@@ -167,29 +156,9 @@ def _source_scopes(user_id: UUID, project_ids: list[UUID]) -> tuple[list[tuple[A
                 ),
             ),
         ),
-        (
-            AgentPrivateRoot,
-            or_(
-                AgentPrivateRoot.owner_user_id == user_id,
-                AgentPrivateRoot.session_id.in_(visible_sessions),
-            ),
-        ),
         (AgentRun, AgentRun.session_id.in_(visible_sessions)),
+        (KanbanCard, KanbanCard.conversation_id.in_(visible_sessions)),
         (ConversationMessage, ConversationMessage.session_id.in_(visible_sessions)),
-        (
-            AgentDialogue,
-            or_(
-                AgentDialogue.root_session_id.in_(visible_sessions),
-                AgentDialogue.worker_session_id.in_(visible_sessions),
-            ),
-        ),
-        (
-            AgentDialogueInput,
-            or_(
-                AgentDialogueInput.dialogue_id.in_(visible_dialogues),
-                AgentDialogueInput.source_run_id.in_(visible_runs),
-            ),
-        ),
         (
             ContentDeletionEvent,
             or_(
@@ -217,18 +186,6 @@ def _max_datetime_expression(values: list[Any]) -> Any:
 
 def _conversation_dependency_event_values() -> list[Any]:
     run_scope = AgentRun.session_id == ConversationSession.id
-    dialogue_scope = or_(
-        AgentDialogue.root_session_id == ConversationSession.id,
-        AgentDialogue.worker_session_id == ConversationSession.id,
-    )
-    input_scope = or_(
-        AgentDialogue.root_session_id == ConversationSession.id,
-        and_(
-            AgentDialogue.worker_session_id == ConversationSession.id,
-            AgentRun.session_id == AgentDialogue.worker_session_id,
-        ),
-    )
-
     def aggregate(columns: tuple[Any, ...], *, source: Any, where: Any, joins=()) -> Any:
         statement = select(func.max(_max_datetime_expression(list(columns)))).select_from(source)
         for target, on_clause, isouter in joins:
@@ -237,23 +194,14 @@ def _conversation_dependency_event_values() -> list[Any]:
 
     return [
         aggregate(
+            (KanbanCard.created_at, KanbanCard.updated_at, KanbanCard.finished_at),
+            source=KanbanCard,
+            where=KanbanCard.conversation_id == ConversationSession.id,
+        ),
+        aggregate(
             (AgentRun.created_at, AgentRun.updated_at, AgentRun.last_event_at, AgentRun.ended_at),
             source=AgentRun,
             where=run_scope,
-        ),
-        aggregate(
-            (AgentDialogue.created_at, AgentDialogue.updated_at),
-            source=AgentDialogue,
-            where=dialogue_scope,
-        ),
-        aggregate(
-            (AgentDialogueInput.created_at, AgentDialogueInput.updated_at),
-            source=AgentDialogueInput,
-            where=input_scope,
-            joins=(
-                (AgentDialogue, AgentDialogue.id == AgentDialogueInput.dialogue_id, False),
-                (AgentRun, AgentRun.id == AgentDialogueInput.source_run_id, True),
-            ),
         ),
         aggregate(
             (ConversationMessage.created_at, ConversationMessage.updated_at, ConversationMessage.deleted_at),
@@ -263,15 +211,43 @@ def _conversation_dependency_event_values() -> list[Any]:
     ]
 
 
-def _conversation_session_event_expression() -> Any:
-    values = [
+def _conversation_session_event_expression(user_id: UUID | None = None) -> Any:
+    values: list[Any] = [
         ConversationSession.last_activity,
-        ConversationSession.last_read_at,
-        ConversationSession.pin_updated_at,
         ConversationSession.agent_binding_updated_at,
         ConversationSession.session_start,
         ConversationSession.deleted_at,
     ]
+    if user_id is None:
+        values.extend(
+            (
+                ConversationSession.last_read_at,
+                ConversationSession.pin_updated_at,
+            )
+        )
+    else:
+        actor_id = str(user_id)
+        values.extend(
+            (
+                case(
+                    (ConversationSession.user_id == actor_id, ConversationSession.last_read_at),
+                    else_=None,
+                ),
+                case(
+                    (ConversationSession.user_id == actor_id, ConversationSession.pin_updated_at),
+                    else_=None,
+                ),
+                select(func.max(ConversationParticipant.updated_at))
+                .where(
+                    ConversationParticipant.session_id == ConversationSession.id,
+                    ConversationParticipant.participant_type == "user",
+                    ConversationParticipant.participant_id == actor_id,
+                    ConversationParticipant.status == "joined",
+                )
+                .correlate(ConversationSession)
+                .scalar_subquery(),
+            )
+        )
     values.extend(_conversation_dependency_event_values())
     return _max_datetime_expression(values)
 
@@ -369,7 +345,7 @@ def _general_row_manifest_version(table: str, model: Any, user_id: UUID) -> Any:
         ))
     elif table == "conversation_sessions":
         dependencies.extend((
-            _conversation_session_event_expression(),
+            _conversation_session_event_expression(user_id),
             select(AgentRun.id).where(
                 AgentRun.session_id == ConversationSession.id,
                 func.lower(AgentRun.status).in_(
@@ -396,51 +372,12 @@ def _general_row_manifest_version(table: str, model: Any, user_id: UUID) -> Any:
                 where=ConversationParticipant.session_id == ConversationSession.id,
                 order_by=ConversationParticipant.id,
             ),
-            select(func.jsonb_build_array(
-                AgentPrivateRoot.id, AgentPrivateRoot.owner_user_id,
-                AgentPrivateRoot.purpose, AgentPrivateRoot.agent_id,
-                AgentPrivateRoot.session_id, AgentPrivateRoot.state,
-                AgentPrivateRoot.created_at, AgentPrivateRoot.updated_at,
-            )).where(
-                AgentPrivateRoot.session_id == ConversationSession.id,
-                AgentPrivateRoot.purpose == "aoidots",
-            ).correlate(ConversationSession).scalar_subquery(),
             _ordered_dependency_json(
                 AgentRun, ConversationSession,
                 (AgentRun.id, AgentRun.status, AgentRun.created_at,
                  AgentRun.updated_at, AgentRun.last_event_at, AgentRun.ended_at),
                 where=AgentRun.session_id == ConversationSession.id,
                 order_by=AgentRun.id,
-            ),
-            _ordered_dependency_json(
-                AgentDialogue, ConversationSession,
-                (AgentDialogue.id, AgentDialogue.state, AgentDialogue.created_at,
-                 AgentDialogue.updated_at),
-                where=or_(
-                    AgentDialogue.root_session_id == ConversationSession.id,
-                    AgentDialogue.worker_session_id == ConversationSession.id,
-                ),
-                order_by=AgentDialogue.id,
-            ),
-            _ordered_dependency_json(
-                AgentDialogueInput, ConversationSession,
-                (AgentDialogueInput.id, AgentDialogueInput.dialogue_id,
-                 AgentDialogueInput.input_kind, AgentDialogueInput.state,
-                 AgentDialogueInput.revision, AgentDialogueInput.answer_message_id,
-                 AgentDialogueInput.source_run_id, AgentDialogueInput.created_at,
-                 AgentDialogueInput.updated_at),
-                where=or_(
-                    AgentDialogueInput.dialogue_id.in_(
-                        select(AgentDialogue.id).where(or_(
-                            AgentDialogue.root_session_id == ConversationSession.id,
-                            AgentDialogue.worker_session_id == ConversationSession.id,
-                        ))
-                    ),
-                    AgentDialogueInput.source_run_id.in_(
-                        select(AgentRun.id).where(AgentRun.session_id == ConversationSession.id)
-                    ),
-                ),
-                order_by=AgentDialogueInput.id,
             ),
             # xmin changes on each message insert/update, so this is a
             # conservative superset of the payload-field dependency without

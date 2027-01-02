@@ -7,8 +7,10 @@ import os
 from typing import Awaitable, Callable
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import JSONResponse
+from src.api.operations import Operations, Depends
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import JSONResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..sync_v3 import contract
@@ -26,8 +28,8 @@ def create_sync_v3_ops_router(
     get_user_from_request,
     require_auth_dependency,
     workspace_root: str | os.PathLike[str] | None = None,
-) -> APIRouter:
-    router = APIRouter(prefix="/api/sync/v3", tags=["sync-v3"])
+) -> Operations:
+    router = Operations(prefix="/api/sync/v3", tags=["sync-v3"])
     service = TaskManagementService()
 
     async def _current_user(request: Request) -> tuple[UUID, dict]:

@@ -7,7 +7,7 @@ import inspect
 import time
 import uuid
 from typing import Optional, Set, Dict, Any, Mapping
-from src.tools.keyword.character_manager import get_character_manager
+from src.persona_slot import switch_manager as get_character_manager
 from src.llm.generation_error import (
     GenerationFailure,
     classify_generation_error,
@@ -132,7 +132,7 @@ class ResponseHandler:
             character_name: New character name
             yaml_filename: YAML filename (without extension)
         """
-        print(f"[ResponseHandler] キャラクター切り替え: {self.character_name} -> {character_name}")
+        print(f"[ResponseHandler] 担当の切り替え: {self.character_name} -> {character_name}")
         self.character_name = character_name
         
         # Update LLM client with new character context if possible
@@ -140,7 +140,7 @@ class ResponseHandler:
             try:
                 self.llm_client.update_character(yaml_filename)
             except Exception as e:
-                print(f"[ResponseHandler] LLMクライアントのキャラクター更新エラー: {e}")
+                print(f"[ResponseHandler] LLMクライアントの担当更新エラー: {e}")
         
     def set_status_callback(self, callback: callable):
         """Set callback for status updates
@@ -484,6 +484,14 @@ class ResponseHandler:
         async def capture_stream_callback(event_type: str, data: Any) -> None:
             nonlocal streamed_final_response
             nonlocal tool_activity_observed
+            # 非同期シーン画像の通知はターン完了後に遅延到着するため、
+            # ターン中断チェックや応答キャプチャへ干渉させずそのまま転送する。
+            if event_type == "generated_image":
+                if stream_callback is not None:
+                    callback_result = stream_callback(event_type, data)
+                    if inspect.isawaitable(callback_result):
+                        await callback_result
+                return
             # A sync provider can only observe a control request at its next
             # emitted event.  Check both sides of the callback so an interrupt
             # arriving while the UI callback is being awaited also aborts the
@@ -736,7 +744,9 @@ class ResponseHandler:
             except PlanningInteractionTerminated:
                 raise
             except Exception as e:
-                failure = classify_generation_error(e)
+                failure = classify_generation_error(
+                    e, provider=getattr(self.llm_client, "provider_label", None)
+                )
                 print(
                     f"[{task_id}] 応答生成エラー[{failure.kind}]: "
                     f"{failure.technical_detail}"
@@ -756,6 +766,7 @@ class ResponseHandler:
             if (
                 not response
                 and not suppress_automatic_context
+                and not getattr(self.last_generation_failure, "explicit_session_route", False)
                 and self._project_context_enabled()
                 and not (
                     await _generation_has_tool_activity()
@@ -780,7 +791,10 @@ class ResponseHandler:
                 except PlanningInteractionTerminated:
                     raise
                 except Exception as e:
-                    failure = classify_generation_error(e)
+                    failure = classify_generation_error(
+                        e,
+                        provider=getattr(self.llm_client, "provider_label", None),
+                    )
                     print(
                         f"[{task_id}] 再試行の応答生成エラー[{failure.kind}]: "
                         f"{failure.technical_detail}"
@@ -815,48 +829,8 @@ class ResponseHandler:
                 self.llm_client.recognizer.add_assistant_output(response)
 
             if not suppress_automatic_context and not agent_turn:
-                dreaming_context = self._capture_dreaming_memory_context()
-                dreaming_user_input = (
-                    evidence_user_input if evidence_user_input is not None else text
-                )
-                # Persist the extraction request before returning the answer.
-                # The worker may be cancelled during shutdown, but the pending
-                # row can then be retried on the next active turn instead of
-                # disappearing. Reserved Help turns deliberately skip this
-                # entire branch: memory extraction is a write and may invoke a
-                # second provider with conversation context.
-                memory_job = await self._enqueue_dreaming_memory(
-                    dreaming_user_input,
-                    response,
-                    user_id=dreaming_context["user_id"],
-                    session_id=dreaming_context["session_id"],
-                    project_id=dreaming_context["project_id"],
-                    message_id=dreaming_context["message_id"],
-                )
-                processor_overridden = (
-                    getattr(self._process_dreaming_memory, "__func__", None)
-                    is not ResponseHandler._process_dreaming_memory
-                )
-                memory_coroutine = None
-                if processor_overridden:
-                    memory_coroutine = self._process_dreaming_memory(
-                        dreaming_user_input,
-                        response,
-                        user_id=dreaming_context["user_id"],
-                        session_id=dreaming_context["session_id"],
-                        project_id=dreaming_context["project_id"],
-                        llm_client=self.llm_client,
-                    )
-                elif memory_job and dreaming_context["user_id"]:
-                    memory_coroutine = self._process_dreaming_memory_job(
-                        memory_job["id"],
-                        user_id=str(dreaming_context["user_id"]),
-                        llm_client=self.llm_client,
-                    )
-                if memory_coroutine is not None:
-                    memory_task = asyncio.create_task(memory_coroutine)
-                    self.active_tasks.add(memory_task)
-                    memory_task.add_done_callback(self.active_tasks.discard)
+                # Per-turn LLM extraction (legacy scoped_memory_jobs) was retired in favour of
+                # the Librarian conversation batch dispatcher (src/jobs/librarian.py).
                 self._schedule_deferred_project_fact_reflection(text, response)
 
             return response
@@ -897,43 +871,6 @@ class ResponseHandler:
     ) -> None:
         """No-op: project information is updated in-turn through root direct tools."""
         return
-
-    def _capture_dreaming_memory_context(self) -> Dict[str, Optional[str]]:
-        """Capture mutable LLM session context before background tasks run."""
-        user_id: Optional[str] = None
-        getter = getattr(self.llm_client, "_get_session_user_id", None)
-        if callable(getter):
-            try:
-                resolved_user_id = getter()
-                if resolved_user_id:
-                    user_id = str(resolved_user_id)
-            except Exception as e:
-                print(f"[DreamingMemory] user_id取得エラー（抽出を保留）: {e}")
-
-        session_id = getattr(self.llm_client, "current_session_id", None)
-        project_id = getattr(self.llm_client, "current_project_id", None)
-        try:
-            from ..services.turn_context import get_turn_context
-
-            turn = get_turn_context()
-            if not self._project_context_enabled():
-                # Dreaming-memory writes are scoped data, not runtime auth.
-                # Explicit OFF (including provider-local direct calls without
-                # a bound TurnContext) must not persist the selected Project
-                # as an implicit memory target in a background task.
-                project_id = None
-            # ``client_message_id`` is a transport/idempotency identifier,
-            # not provenance for a persisted ConversationMessage.  Never
-            # mint a canonical ``chat:<UUID>`` evidence identity from it.
-            message_id = turn.message_id
-        except Exception:
-            message_id = None
-        return {
-            "user_id": user_id,
-            "session_id": str(session_id) if session_id else None,
-            "project_id": str(project_id) if project_id else None,
-            "message_id": str(message_id) if message_id else None,
-        }
 
     def _capture_project_context_for_background(self) -> Optional[Dict[str, Any]]:
         resolver = getattr(self.llm_client, "_resolve_project_context_sync", None)
@@ -1297,165 +1234,3 @@ class ResponseHandler:
         
         print("[タスク管理] 全タスクのキャンセル完了")
     
-    async def _enqueue_dreaming_memory(
-        self,
-        user_input: str,
-        assistant_response: str,
-        *,
-        user_id: Optional[str] = None,
-        session_id: Optional[str] = None,
-        project_id: Optional[str] = None,
-        message_id: Optional[str] = None,
-    ) -> Optional[Dict[str, Any]]:
-        """Persist one settings-aware extraction job before background work."""
-        try:
-            from ..services.scoped_memory_job_service import enqueue_scoped_memory_job
-            from ..services.agent_run_service import get_current_agent_run_id
-
-            context = self._capture_dreaming_memory_context()
-            user_id = user_id or context["user_id"]
-            session_id = session_id or context["session_id"]
-            message_id = message_id or context["message_id"]
-            canonical_project_id = _canonical_uuid_text(project_id)
-            if canonical_project_id:
-                project_id = canonical_project_id
-            project_context_enabled = self._project_context_enabled()
-            if not project_context_enabled:
-                project_id = None
-            elif project_id:
-                # A Project auto-capture job is grounded in the persisted
-                # ConversationMessage row.  If that row was not materialized
-                # (for example, save_user_message failed) or the caller only
-                # supplied a transport identifier, keep the turn eligible for
-                # User/Docs processing but never create a durable Project
-                # Memory without canonical chat provenance.
-                try:
-                    uuid.UUID(str(message_id))
-                except (TypeError, ValueError, AttributeError):
-                    project_id = None
-            if not user_id or not session_id:
-                return None
-            # Privacy/project metadata is a separate provider-side snapshot;
-            # clearing only the Project ID is insufficient when a reused
-            # client still carries the previous Project's metadata.  Pass an
-            # explicit empty mapping whenever this turn has no enabled,
-            # selected Project so the job cannot inherit stale context.
-            raw_project_metadata = getattr(
-                self.llm_client, "_privacy_project_metadata", None
-            )
-            project_metadata: Mapping[str, Any] | dict[str, Any]
-            if (
-                project_context_enabled
-                and project_id
-                and isinstance(raw_project_metadata, Mapping)
-            ):
-                project_metadata = dict(raw_project_metadata)
-                claimed_project_id = project_metadata.get("project_id")
-                if claimed_project_id in (None, ""):
-                    project_metadata = {
-                        key: value
-                        for key, value in project_metadata.items()
-                        if key == "privacy_mode"
-                    }
-                elif _canonical_uuid_text(claimed_project_id) != str(project_id):
-                    # A reusable provider may still carry the previous
-                    # Project's snapshot (or an unbound metadata mapping).
-                    # Do not let stale/unbound metadata cross into the newly
-                    # selected Project's job.  Preserve only the strongest
-                    # bounded privacy policy so a stale snapshot cannot
-                    # weaken a protected/local-only turn to direct mode.
-                    claimed_mode = _strongest_bounded_privacy_mode(
-                        project_metadata
-                    )
-                    project_metadata = (
-                        {"privacy_mode": claimed_mode}
-                        if claimed_mode != "direct"
-                        else {}
-                    )
-            else:
-                project_metadata = {}
-            # The active AgentRun id is server-bound and therefore safe to
-            # carry as a provenance pointer.  Curation uses the corresponding
-            # durable tool-call ledger to suppress only Docs suggestions that
-            # were actually written in this turn.
-            agent_run_id = get_current_agent_run_id()
-            enqueue_kwargs = {
-                "user_id": str(user_id),
-                "session_id": str(session_id),
-                "project_id": project_id,
-                "user_input": user_input,
-                "assistant_response": assistant_response,
-                "message_id": message_id,
-                "privacy_config": getattr(self.llm_client, "config", None),
-                "session_context": getattr(
-                    self.llm_client, "_privacy_session_context", None
-                ),
-                "project_metadata": project_metadata,
-            }
-            if agent_run_id:
-                enqueue_kwargs["agent_run_id"] = str(agent_run_id)
-            return await enqueue_scoped_memory_job(**enqueue_kwargs)
-        except Exception as e:
-            print(f"[DreamingMemory] ジョブ登録エラー（無視）: {e}")
-            return None
-
-    async def _process_dreaming_memory_job(
-        self,
-        job_id: str,
-        *,
-        user_id: str,
-        llm_client=None,
-    ) -> None:
-        """Process one durable job and opportunistically recover older jobs."""
-        try:
-            from ..services.scoped_memory_job_service import (
-                process_pending_scoped_memory_jobs,
-                process_scoped_memory_job,
-            )
-
-            active_client = llm_client or self.llm_client
-            await process_scoped_memory_job(job_id, llm_client=active_client)
-            await process_pending_scoped_memory_jobs(
-                llm_client=active_client,
-                user_id=str(user_id),
-                limit=3,
-            )
-        except Exception as e:
-            print(f"[DreamingMemory] 抽出エラー（無視）: {e}")
-
-    async def _process_dreaming_memory(
-        self,
-        user_input: str,
-        assistant_response: str,
-        *,
-        user_id: Optional[str] = None,
-        session_id: Optional[str] = None,
-        project_id: Optional[str] = None,
-        message_id: Optional[str] = None,
-        llm_client=None,
-    ):
-        """Compatibility entry point: enqueue durably, then process.
-
-        Args:
-            user_input: ユーザーの入力テキスト
-            assistant_response: アシスタントの応答テキスト
-            user_id: 応答生成時点で確定したユーザーID
-            session_id: 応答生成時点で確定した会話セッションID
-            project_id: 応答生成時点で確定したプロジェクトID
-        """
-        context = self._capture_dreaming_memory_context()
-        resolved_user_id = user_id or context["user_id"]
-        if not self._project_context_enabled():
-            project_id = None
-        job = await self._enqueue_dreaming_memory(
-            user_input,
-            assistant_response,
-            user_id=resolved_user_id,
-            session_id=session_id or context["session_id"],
-            project_id=project_id,
-            message_id=message_id or context["message_id"],
-        )
-        if job and resolved_user_id:
-            await self._process_dreaming_memory_job(
-                job["id"], user_id=str(resolved_user_id), llm_client=llm_client
-            )

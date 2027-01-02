@@ -163,7 +163,9 @@ def upgrade() -> None:
         "project_notification_settings",
         sa.Column("id", postgresql.UUID(as_uuid=True), primary_key=True, nullable=False),
         sa.Column("project_id", postgresql.UUID(as_uuid=True), sa.ForeignKey("projects.id"), nullable=False),
+        # edition:personal begin voice
         sa.Column("discord_webhook_url", sa.Text(), nullable=True),
+        # edition:personal end voice
         sa.Column("default_reminder_offsets", sa.JSON(), nullable=True),
         sa.Column("notify_overdue", sa.Boolean(), nullable=False, server_default=sa.text("true")),
         sa.Column("created_at", sa.DateTime(), nullable=False, server_default=sa.text("CURRENT_TIMESTAMP")),

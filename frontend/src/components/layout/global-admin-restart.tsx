@@ -6,14 +6,16 @@ const RESTART_WAIT_TIMEOUT_MS = 300_000;
 const INITIAL_POLL_DELAY_MS = 250;
 const MAX_POLL_DELAY_MS = 5_000;
 const HEALTH_REQUEST_TIMEOUT_MS = 3_000;
-const RESTART_REQUEST_TIMEOUT_MS = 5_000;
+const RESTART_REQUEST_TIMEOUT_MS = 12_000;
+const MANAGED_RESTART_MAX_WAIT_MS = 90 * 60_000;
 
 type RestartOverlay = ReturnType<typeof createRestartOverlay>;
 
 let activeRestartPromise: Promise<void> | null = null;
 let activeRestartOverlay: RestartOverlay | null = null;
 
-type RestartWaitResult = "ready" | "timeout";
+type RestartWaitResult = "ready" | "timeout" | "failed";
+type ManagedProgress = { state: "running" | "failed" | "done" | "idle"; message?: string };
 type HealthSnapshot = { ready: boolean; bootId: string | null };
 
 const RESTART_REFUSAL_MESSAGES: Record<string, string> = {
@@ -49,6 +51,9 @@ type RestartWaitOptions = {
   maxPollDelayMs?: number;
   previousBootId?: string | null;
   initiallyDown?: boolean;
+  checkProgress?: () => Promise<ManagedProgress | null>;
+  maxWaitMs?: number;
+  onDown?: () => void;
 };
 
 async function checkBackendHealth(): Promise<HealthSnapshot> {
@@ -85,7 +90,8 @@ export async function waitForBackendRestart(
   const timeoutMs = options.timeoutMs ?? RESTART_WAIT_TIMEOUT_MS;
   const maxPollDelayMs = options.maxPollDelayMs ?? MAX_POLL_DELAY_MS;
   let pollDelayMs = options.initialPollDelayMs ?? INITIAL_POLL_DELAY_MS;
-  const deadline = now() + timeoutMs;
+  let deadline = now() + timeoutMs;
+  const absoluteDeadline = now() + (options.maxWaitMs ?? timeoutMs);
   const previousBootId = options.previousBootId ?? null;
   let observedDown = options.initiallyDown ?? false;
 
@@ -107,6 +113,17 @@ export async function waitForBackendRestart(
       return "ready";
     }
 
+    if (!health.ready) options.onDown?.();
+
+    // A live old backend can report build/drain failures immediately.
+    // Only confirmed active progress extends the wait, and never indefinitely.
+    if (health.ready && options.checkProgress) {
+      const progress = await options.checkProgress();
+      if (progress?.state === "failed") return "failed";
+      if (progress?.state === "running") {
+        deadline = Math.min(absoluteDeadline, now() + timeoutMs);
+      }
+    }
     pollDelayMs = Math.min(maxPollDelayMs, Math.ceil(pollDelayMs * 1.5));
   }
 
@@ -254,6 +271,7 @@ async function runRestartAttempt(overlay: RestartOverlay) {
   if (!isCurrentRestartOverlay(overlay)) return;
   setRestartStatus(overlay, "再起動を要求しています...");
 
+  let managed = false;
   try {
     const response = await fetch("/api/python-proxy/admin/restart", {
       method: "POST",
@@ -275,15 +293,52 @@ async function runRestartAttempt(overlay: RestartOverlay) {
       );
       return;
     }
+    if (response.ok) {
+      try {
+        const payload = (await response.json()) as { managed?: unknown };
+        managed = payload.managed === true;
+      } catch {
+        // Older backend: keep the bounded health-only monitoring.
+      }
+    }
   } catch {
     // 再起動開始直後の切断やproxy timeoutでも、health監視で結果を確認する。
   }
 
   if (!isCurrentRestartOverlay(overlay)) return;
-  setRestartStatus(overlay, "サービスの起動完了を確認しています...");
+  setRestartStatus(overlay, managed ? "再起動の準備をしています..." : "サービスの起動完了を確認しています...");
+  let failureMessage = "再起動に失敗しました。";
+  if (managed && isCurrentRestartOverlay(overlay)) {
+    // Closing the display does not cancel or reissue the server-side operation.
+    overlay.dismissible = true;
+    overlay.closeButton.style.display = "block";
+  }
   const result = await waitForBackendRestart({
     previousBootId: previousHealth.bootId,
     initiallyDown: !previousHealth.ready,
+    ...(managed ? {
+      maxWaitMs: MANAGED_RESTART_MAX_WAIT_MS,
+      onDown: () => setRestartStatus(overlay, "サービスの起動完了を確認しています..."),
+      checkProgress: async (): Promise<ManagedProgress | null> => {
+        try {
+          const response = await fetch("/api/python-proxy/admin/restart", {
+            credentials: "include",
+            cache: "no-store",
+            signal: AbortSignal.timeout(HEALTH_REQUEST_TIMEOUT_MS),
+          });
+          if (!response.ok) return null;
+          const progress = (await response.json()) as ManagedProgress;
+          if (progress.state === "running") {
+            setRestartStatus(overlay, `再起動中：${progress.message ?? "処理中"}...`);
+          } else if (progress.state === "failed") {
+            failureMessage = `再起動に失敗しました（${progress.message ?? "処理中"}）。ログを確認してください：logs/maintenance/admin-restart.log`;
+          }
+          return progress;
+        } catch {
+          return null;
+        }
+      },
+    } : {}),
   });
   if (!isCurrentRestartOverlay(overlay)) return;
   if (result === "ready") {
@@ -292,9 +347,15 @@ async function runRestartAttempt(overlay: RestartOverlay) {
     return;
   }
 
+  if (result === "failed") {
+    showRestartFailure(overlay, failureMessage, "failed");
+    return;
+  }
   showRestartFailure(
     overlay,
-    "300秒以内に復帰を確認できませんでした。ページは保持しています。状態を確認して再試行してください。",
+    managed
+      ? "再起動の進行・復帰を確認できませんでした。ログを確認してください：logs/maintenance/admin-restart.log"
+      : "300秒以内に復帰を確認できませんでした。ページは保持しています。状態を確認して再試行してください。",
     "timeout",
   );
 }

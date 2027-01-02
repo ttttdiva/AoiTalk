@@ -1,0 +1,31 @@
+.service { display: grid; gap: 0; overflow-wrap: anywhere; }
+.service + .service { margin-top: 0; padding-top: 0; border-top: 1px solid color-mix(in srgb, var(--border) 60%, transparent); }
+.service:has(> details:last-child) + .service { padding-top: 4px; border-top: 0; }
+.service h3 { font-size: var(--text-heading); margin: 0; }
+.service > button, .form > button { justify-self: start; }
+.service p { max-width: 65ch; }
+.form { display: grid; gap: 12px; border-block-start: 1px solid var(--border); padding-top: 16px; }
+.form > label:not(.choice) { display: grid; gap: 6px; max-width: 24rem; }
+.form input[type="number"] { width: 9rem; }
+.form input:not([type="checkbox"]), .form select { max-width: 100%; }
+.data { display: grid; grid-template-columns: max-content 1fr; gap: 6px 20px; font-variant-numeric: tabular-nums; }
+.data dt { color: var(--muted-foreground); }
+.list {  min-width: 0;  padding: 8px; border: 1px solid var(--border); border-radius: var(--radius); }
+.list legend { padding-inline: 4px; }
+.choice, .task > .choice, .task > div > label.choice { display: flex; align-items: center; gap: 8px; padding: 6px; cursor: pointer; }
+.choice:hover { background-color: var(--muted); }
+.choice input { margin: 0; flex: none; }
+.danger { color: var(--destructive); }
+.task { display: grid; min-width: 0; gap: 8px; padding: 12px 0; border-block: 1px solid var(--border); overflow-wrap:anywhere; }
+.task button { justify-self: start; }
+.task p { margin: 0; }
+.task label { min-width: 0; }
+.task > div { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.permission { min-width: 0; margin: 0; padding: 0; border: 0; display: grid; }
+.permission legend { padding: 0; margin-bottom: 4px; color: var(--muted-foreground); font-size: var(--text-support); }
+.permission:disabled .choice { cursor: default; color: var(--muted-foreground); }
+.search { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; }
+.search label { display: grid; gap: 6px; flex: 1 1 14rem; max-width: 24rem; }
+.settings { display: grid; gap: 12px; }
+.settings p { margin: 0; }
+.notes { margin: 0; padding-inline-start: 1.25rem; max-width: 65ch; color: var(--muted-foreground); font-size: var(--text-support); }

@@ -17,6 +17,8 @@ from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
+from src.runtime_paths import HOME_ROOT
+
 logger = logging.getLogger(__name__)
 
 __all__ = [
@@ -62,8 +64,8 @@ class CatalogValidationError(ValueError):
 
 
 def repo_root() -> Path:
-    """リポジトリルート（src/services/pricing/ の3つ上）。"""
-    return Path(__file__).resolve().parents[3]
+    """設定を管理するリポジトリルート。"""
+    return HOME_ROOT
 
 
 def resolve_catalog_path(path: "str | Path | None" = None) -> Path:
@@ -547,6 +549,12 @@ def load_catalog_file(path: "str | Path | None" = None) -> CatalogDocument:
         raise CatalogValidationError(f"料金カタログが見つかりません: {target}")
     with target.open("r", encoding="utf-8") as fp:
         raw = json.load(fp)
+    # A distribution may add provider rules next to the catalog; the file is
+    # optional and only extends the rule list.
+    extension = target.with_name(f"{target.stem}.extensions{target.suffix}")
+    if extension.is_file():
+        with extension.open("r", encoding="utf-8") as fp:
+            raw = {**raw, "rules": [*(raw.get("rules") or []), *(json.load(fp).get("rules") or [])]}
     return load_catalog_document(raw)
 
 
@@ -596,6 +604,12 @@ def diff_catalog(
                     continue
                 if predecessor is None or candidate.effective_from > predecessor.effective_from:
                     predecessor = candidate
+            # Explicit incoming periods take precedence. Multiple new periods
+            # must not move the same predecessor's end to the latest start.
+            if predecessor is not None and predecessor.unique_key in incoming_by_key:
+                incoming_end = incoming_by_key[predecessor.unique_key].effective_to
+                if incoming_end is not None and incoming_end <= snap.effective_from:
+                    continue
             if predecessor is not None:
                 closed.append(
                     {
@@ -606,6 +620,8 @@ def diff_catalog(
                         "new_effective_to": snap.effective_from,
                     }
                 )
+        elif snap.effective_to is not None and existing.effective_to != snap.effective_to:
+            updated.append(snap)
         elif existing.content_signature() == snap.content_signature():
             unchanged.append(snap)
         else:
@@ -703,6 +719,8 @@ def snapshot_from_row(row: Any, aliases: Sequence[str] = ()) -> PricingRuleSnaps
 
 def _apply_snapshot_to_row(row: Any, snap: PricingRuleSnapshot) -> None:
     row.rule_id = snap.rule_id
+    if snap.effective_to is not None:
+        row.effective_to = snap.effective_to
     row.pricing_kind = snap.pricing_kind
     # NUMERIC(18,8) へ入る値だけを書く（読み戻しと一致させ、無限 updated を防ぐ）
     row.input_price_per_1m = quantize_to_storage(snap.rates.get("input"), RATE_SCALE)

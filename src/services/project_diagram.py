@@ -125,7 +125,7 @@ def table_kind(name: str) -> str:
 
 def _status_class(status: Any) -> str:
     value = str(status or "").casefold()
-    if any(k in value for k in ("done", "completed", "closed", "完了")):
+    if value == "waiting_next_occurrence" or any(k in value for k in ("done", "completed", "closed", "完了")):
         return "done"
     if any(k in value for k in ("in_progress", "doing", "active", "進行", "着手")):
         return "wip"
@@ -154,6 +154,8 @@ def build_wbs_diagram(
         if node is None:
             continue
         label = mermaid_escape(task.get("title")) or "(無題)"
+        if task.get("status") == "waiting_next_occurrence":
+            label += "（繰り返し（次回待ち））"
         lines.append(f'    {node}["{label}"]')
         by_class[_status_class(task.get("status"))].append(node)
     for task in tasks:

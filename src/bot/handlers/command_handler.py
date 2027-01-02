@@ -674,7 +674,7 @@ class CommandHandler:
             )
             prompt_text = textwrap.shorten(prompt, width=1000, placeholder="...")
             embed.add_field(name="画像生成プロンプト", value=prompt_text, inline=False)
-            status_text = "検索+画像生成完了" if image_bytes else "検索のみ (OPENAI_API_KEY未設定または失敗)"
+            status_text = "検索+画像生成完了" if image_bytes else (getattr(prompt, "guidance", "") or "検索のみ (OPENAI_API_KEY未設定または失敗)")
             embed.add_field(name="処理状況", value=status_text, inline=True)
             embed.set_footer(text="情報ソース: web_searchツール (OpenAI Agents)")
 

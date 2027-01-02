@@ -879,10 +879,22 @@ class OpenAIRealtimeProvider:
             )
         return self._http_client
 
+    def _require_openai_paid_permitted(self) -> None:
+        """Realtime は無料枠では使えないため、従量課金の許可が無ければ拒否する。"""
+
+        from ..llm.route_billing import provider_paid_permitted
+
+        if not provider_paid_permitted(self._privacy_config, "openai"):
+            raise LiveVoiceProviderError(
+                "OpenAI Realtime 音声は従量課金になるため使えません。",
+                status_code=403,
+            )
+
     def check_ready(self) -> None:
         """Fail closed before creating local session state when no API key exists."""
 
         self._require_key()
+        self._require_openai_paid_permitted()
 
     async def create_unified_call(
         self,
@@ -899,6 +911,7 @@ class OpenAIRealtimeProvider:
         project_metadata: Mapping[str, Any] | None = None,
     ) -> Mapping[str, Any]:
         api_key = self._require_key()
+        self._require_openai_paid_permitted()
         client = await self._client()
         # The unified WebRTC interface accepts a multipart form containing the
         # raw SDP and a JSON ``session`` field. This matches the current public
@@ -1642,7 +1655,7 @@ class LiveVoiceService:
             raise LiveVoiceProviderError(
                 "Realtime model has no safe local price estimate", status_code=503
             )
-        cap = daily_spend_cap(self.config)
+        cap = daily_spend_cap()
         state = await self._read_realtime_spend(force_refresh=True)
         if state is None:
             raise LiveVoiceProviderError(
@@ -1785,7 +1798,7 @@ class LiveVoiceService:
                 "usage": usage,
                 "day": day,
                 "daily_total_usd": self._realtime_spend_cache_total,
-                "daily_cap_usd": daily_spend_cap(self.config),
+                "daily_cap_usd": daily_spend_cap(),
             }
 
     async def _handle_realtime_response_usage_event(
@@ -1856,7 +1869,7 @@ class LiveVoiceService:
         spend = accounting.get("daily_total_usd")
         cap = accounting.get("daily_cap_usd")
         if cap is None:
-            cap = daily_spend_cap(self.config)
+            cap = daily_spend_cap()
         if (
             accounting.get("status") == "unknown"
             or self._realtime_spend_unknown_day == current_day
@@ -1872,7 +1885,7 @@ class LiveVoiceService:
             self._realtime_spend_unknown_day = day
             if self._realtime_spend_cache_day != day:
                 self._realtime_spend_cache_day = day
-                self._realtime_spend_cache_total = daily_spend_cap(self.config)
+                self._realtime_spend_cache_total = daily_spend_cap()
 
     async def _announce_realtime_spend_limit(self, session: LiveVoiceSession) -> None:
         _start, _end, day = utc_day_bounds()
@@ -2858,7 +2871,7 @@ class LiveVoiceService:
             normalized_instructions = normalized_instructions[:MAX_TRANSCRIPT_CHARS]
 
         if pipeline_mode:
-            speech_cfg = self.config.get("speech_recognition", {}) or {}
+            speech_cfg = (self.config or {}).get("speech_recognition", {}) or {}
             engine_name = str(speech_cfg.get("current_engine") or "whisper").strip()
             engine_cfg = (speech_cfg.get("engines", {}) or {}).get(engine_name, {}) or {}
             engine_model = str(engine_cfg.get("model") or engine_name).strip()
@@ -3793,11 +3806,20 @@ class LiveVoiceService:
                         "output": _redact_json(output, max_chars=MAX_TOOL_RESULT_CHARS),
                     }
                 except Exception as exc:
+                    from ..tools.core import classify_tool_exception
+
+                    failure = classify_tool_exception(exc, tool_name=normalized_tool)
+                    safe_error_text = f"Tool execution failed. (reason: {failure.code})"
+                    if failure.hint:
+                        safe_error_text = f"{safe_error_text} {failure.hint}"
                     result = {
                         "call_id": call_id,
                         "tool": normalized_tool,
                         "approved": True,
                         "success": False,
+                        "error_code": failure.code,
+                        "system_failure": failure.system_failure,
+                        "safe_error": safe_error_text,
                         "error": str(exc)[:MAX_TOOL_RESULT_CHARS],
                     }
         await self._record_tool_call(
@@ -3813,8 +3835,16 @@ class LiveVoiceService:
                 session, call_id=call_id, output=result.get("output")
             )
         else:
+            safe_error = str(result.get("safe_error") or "").strip()
+            if not safe_error:
+                error_code = str(result.get("error_code") or "").strip()
+                safe_error = (
+                    f"Tool execution failed. (reason: {error_code})"
+                    if error_code
+                    else "Tool execution failed"
+                )
             await self._send_tool_response(
-                session, call_id=call_id, safe_error="Tool execution failed"
+                session, call_id=call_id, safe_error=safe_error
             )
         await self._broadcast(
             session,
@@ -3848,6 +3878,11 @@ class LiveVoiceService:
                     "source": "live_voice",
                     "event_source": EVENT_SOURCE_SIDEBAND,
                     "live_session_id": session.id,
+                    **(
+                        {"error_code": str(result.get("error_code"))}
+                        if not success and isinstance(result.get("error_code"), str) and result.get("error_code")
+                        else {}
+                    ),
                 },
             )
             if self._agent_run_persistence_required and recorded is None:

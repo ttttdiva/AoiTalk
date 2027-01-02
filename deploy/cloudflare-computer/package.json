@@ -1,0 +1,12 @@
+{
+  "name": "aoitalk-cloudflare-computer",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@cloudflare/computer": "0.11.6",
+    "@platformatic/vfs": "^0.4.1"
+  },
+  "devDependencies": {
+    "wrangler": "^4.100.0"
+  }
+}

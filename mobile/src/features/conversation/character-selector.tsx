@@ -58,7 +58,7 @@ export function CharacterSelector({
   const [savingSlug, setSavingSlug] = useState<string | null>(null);
   const [dialogError, setDialogError] = useState<string | null>(null);
   const availability = locked
-    ? { allowed: false, reason: "AoiDots root のCharacterは固定されています。" }
+    ? { allowed: false, reason: "この会話の Character は変更できません。" }
     : getCharacterChangeAvailability(session, runState);
   const currentSlug = session?.character_name?.trim() || "";
   const currentCharacter = useMemo(
@@ -209,7 +209,7 @@ export function CharacterSelector({
                     <Pressable
                       key={character.id}
                       accessibilityRole="radio"
-                      accessibilityLabel={`${character.name} (${character.slug})`}
+                      accessibilityLabel={`${character.name} (${character.slug})${character.has_model ? "、モデルあり" : ""}`}
                       accessibilityState={{
                         selected,
                         disabled: !enabled || Boolean(savingSlug),
@@ -226,13 +226,16 @@ export function CharacterSelector({
                         elevation={0}
                       >
                         <View style={styles.characterText}>
-                          <Text style={styles.characterName}>
+                          <Text style={styles.characterName} numberOfLines={1}>
                             {character.name}
                           </Text>
-                          <Text style={styles.characterMeta}>
+                          <Text style={styles.characterMeta} numberOfLines={1}>
                             {enabled ? character.slug : `${character.slug} · 利用不可`}
                           </Text>
                         </View>
+                        {character.has_model ? (
+                          <Text style={styles.modelBadge} numberOfLines={1}>モデル</Text>
+                        ) : null}
                         <Text style={styles.selectionState}>
                           {saving ? "変更中…" : selected ? "✓ 使用中" : ""}
                         </Text>
@@ -323,6 +326,15 @@ const styles = StyleSheet.create({
   characterText: { flex: 1 },
   characterName: { color: "#cdd6f4", fontSize: 14, fontWeight: "700" },
   characterMeta: { color: "#a6adc8", fontSize: 11, marginTop: 2 },
+  modelBadge: {
+    color: "#cdd6f4",
+    borderColor: "#a6adc8",
+    borderWidth: 1,
+    borderRadius: 4,
+    paddingHorizontal: 4,
+    marginHorizontal: 6,
+    fontSize: 11,
+  },
   selectionState: { color: "#89b4fa", fontSize: 12, fontWeight: "700" },
   emptyText: { color: "#a6adc8", fontSize: 12, paddingVertical: 18 },
 });

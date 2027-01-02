@@ -202,6 +202,15 @@ export function normalizeDocsNodeBodyJson(value: unknown): Record<string, unknow
     if (typeof body.label !== "string") {
       throw new Error("editable markdown/code blocks require string label");
     }
+    if (body.content.trim() === "") {
+      // An empty typed block is residue (e.g. its body was split into child
+      // nodes): outline rows suppress the title for typed blocks, so keeping
+      // the envelope would hide the node name behind a placeholder.  Persist
+      // it as an ordinary paragraph so the title row renders again.  Other
+      // metadata (provenance etc.) is retained.
+      const { content: _content, label: _label, ...rest } = body;
+      return { ...rest, format: "doc_block", block_type: "paragraph" };
+    }
   }
   return body;
 }
@@ -225,7 +234,7 @@ export async function insertDocsNode(client: DocsDb, input: DocsNodeWriterInsert
     input.systemKey,
   );
   if (input.projectId && !input.parentId) {
-    throw new Error("Project-scoped Docs nodes require a parent under 案件情報");
+    throw new Error("Project-scoped Docs nodes require a parent under プロジェクト");
   }
   if (input.parentId && !isProjectInformationRootSystemKey(input.systemKey)) {
     await ensureDocsNodeParentTitleAvailable(client, String(input.parentId), input.title);
@@ -278,6 +287,17 @@ export async function updateDocsNode(
   const normalizedBodyJson = input.bodyJson !== undefined
     ? normalizeDocsNodeBodyJson(input.bodyJson)
     : undefined;
+  if (
+    normalizedBodyJson
+    && input.title !== undefined
+    && isMeaningfulDocsNodeTitle(input.title)
+    && normalizedBodyJson.format === "doc_block"
+    && typeof normalizedBodyJson.block_type === "string"
+    && EDITABLE_DOC_BLOCK_TYPES.has(normalizedBodyJson.block_type)
+  ) {
+    // title is the label mirror for typed blocks; keep them in sync on rename.
+    normalizedBodyJson.label = String(input.title);
+  }
   const nextTitle = input.title !== undefined ? input.title : current?.title;
   const nextNodeType = input.nodeType !== undefined
     ? String(input.nodeType)
@@ -357,13 +377,26 @@ export async function updateDocsNode(
     // derive the independent SQL discriminator.  It is safe to decrypt at the
     // application boundary, however, and doing so preserves any non-marker
     // metadata while removing a stale blank marker.
+    let currentBody: Record<string, unknown> | null = null;
+    try {
+      currentBody = decryptDocsNodeBodyJson(current.bodyJson);
+    } catch {
+      currentBody = null; // label sync is best-effort; never block a rename
+    }
+    const isTypedBlock = currentBody !== null
+      && currentBody.format === "doc_block"
+      && typeof currentBody.block_type === "string"
+      && EDITABLE_DOC_BLOCK_TYPES.has(currentBody.block_type)
+      && typeof currentBody.content === "string"
+      && currentBody.content.trim() !== "";
     if (
       current.isExplicitBlank
       || isExplicitBlankParagraph(current.title, current.bodyJson, current.nodeType)
+      || (isTypedBlock && currentBody !== null && currentBody.label !== input.title)
     ) {
-      values.bodyJson = encryptBodyJson(
-        clearBlankParagraphMarker(decryptDocsNodeBodyJson(current.bodyJson)),
-      );
+      const nextBody = clearBlankParagraphMarker(currentBody ?? {});
+      if (isTypedBlock) nextBody.label = String(input.title);
+      values.bodyJson = encryptBodyJson(nextBody);
     }
     values.isExplicitBlank = false;
   } else if (current && input.title === undefined && input.bodyJson === undefined) {
@@ -500,6 +533,17 @@ export async function updateDocsNodesByIds(
   const normalizedBodyJson = input.bodyJson !== undefined
     ? normalizeDocsNodeBodyJson(input.bodyJson)
     : undefined;
+  if (
+    normalizedBodyJson
+    && input.title !== undefined
+    && isMeaningfulDocsNodeTitle(input.title)
+    && normalizedBodyJson.format === "doc_block"
+    && typeof normalizedBodyJson.block_type === "string"
+    && EDITABLE_DOC_BLOCK_TYPES.has(normalizedBodyJson.block_type)
+  ) {
+    // title is the label mirror for typed blocks; keep them in sync on rename.
+    normalizedBodyJson.label = String(input.title);
+  }
   if (input.title !== undefined) {
     assertDocsNodeTitleWrite(
       input.title,

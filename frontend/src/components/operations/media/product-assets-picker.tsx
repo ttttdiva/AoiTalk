@@ -9,6 +9,7 @@ import { operationsApi } from "@/lib/operations-api";
 import type { PersonaWorkspaceScope } from "@/lib/persona-workspace-model";
 import type { ProductDraft } from "@/lib/media-product-draft";
 import { ProductFilePicker } from "./product-file-picker";
+import { describeSettingsSaveError } from "@/components/settings/settings-connection";
 
 export function ProductAssetsPicker({ scope, contentItemId, value, onChange }: {
   scope: PersonaWorkspaceScope; contentItemId: string; value: ProductDraft; onChange: (value: ProductDraft) => void;
@@ -31,7 +32,7 @@ export function ProductAssetsPicker({ scope, contentItemId, value, onChange }: {
       if (artifact.owner_user_id !== scope.ownerUserId || artifact.project_id !== scope.projectId || !artifact.id || !/^[a-f0-9]{64}$/u.test(String(artifact.sha256))) throw new Error("保存された配布物の所属・hashを確認できません。");
       const latest = current.current;
       if (active.current && latest.scope.ownerUserId === scope.ownerUserId && latest.scope.projectId === scope.projectId && latest.scope.personaId === scope.personaId && latest.contentItemId === contentItemId) onChange({ ...latest.value, deliverable_package_ref: `artifact:${artifact.id}` });
-    } catch (e) { if (active.current) setError(e instanceof Error ? e.message : "配布物を保存できません。"); }
+    } catch (e) { if (active.current) setError(describeSettingsSaveError(e, "配布物を保存できません。")); }
     finally { if (active.current) setBusy(false); }
   };
   return <div className="space-y-2 rounded-md border p-3"><div className="flex items-center gap-1 text-xs font-medium"><span id={headingId}>登録済み素材・配布物</span><HelpPopover label="登録済み素材・配布物">素材の工程で登録した同じ人格・Projectの実体を選択します。Action準備時に商品用ArtifactVersionへ固定します。</HelpPopover></div>

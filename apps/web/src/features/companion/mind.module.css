@@ -1,0 +1,29 @@
+/* A sheet of the same glass as the panels. She stays in sight beside it where there is room for both. */
+.mind {
+  position:absolute; inset:0; z-index:8; box-sizing:border-box;
+  display:grid; grid-template-rows:auto minmax(0,1fr); outline-offset:-3px;
+  background:linear-gradient(to right,light-dark(#fbfdffed,#131f3cee),light-dark(#f1f6fff5,#0c152bf5)); color:var(--foreground);
+  backdrop-filter:blur(24px);
+}
+.mind > header {display:flex;align-items:center;gap:9px;padding:14px 16px 12px 22px}
+.mind > header strong {font-size:19px;letter-spacing:.02em;margin-right:auto}
+.mind > header > svg {width:22px;height:22px;color:var(--heart);fill:color-mix(in srgb,var(--heart) 28%,transparent)}
+.mind > header button {width:34px;height:34px;padding:0;border-radius:17px}
+.body {min-height:0;overflow-y:auto;overflow-x:hidden;overflow-wrap:anywhere;overscroll-behavior:contain;scrollbar-width:thin;
+  padding:4px clamp(14px,3cqw,28px) 40px 22px}
+.body > * {max-width:46rem;margin-inline:auto}
+.body :is(h2,h3) {margin:0;font-size:16px}
+.body h3 {color:var(--primary)}
+.body h3:not(:first-child) {margin-top:8px;padding-top:18px;border-top:var(--edge)}
+.body meter {appearance:none;height:8px;border:0;border-radius:4px;background:var(--groove);overflow:hidden}
+.body meter::-webkit-meter-inner-element {display:block;height:100%}
+.body meter::-webkit-meter-bar {height:8px;border:0;border-radius:4px;background:var(--groove)}
+.body meter::-webkit-meter-optimum-value {border-radius:4px;background:linear-gradient(to right,light-dark(#5a93da,#4f8fd8),var(--primary))}
+.pick {display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:12px;font-size:var(--text-support)}
+.pick label {display:flex;align-items:center;gap:8px;min-width:0;flex:1 1 14rem}
+.pick select {min-width:0;flex:1}
+.guide {display:grid;gap:8px;justify-items:start}
+.guide p {margin:0}
+@container companion (width >= 1000px) {
+  .mind {left:auto;width:min(60%,46rem);border-left:var(--edge)}
+}

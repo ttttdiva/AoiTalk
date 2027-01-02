@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useMemo } from "react";
+import { toast } from "sonner";
 
 import {
   taskApi,
@@ -354,7 +355,16 @@ export function useTaskPersistence({
   const immediateUpdate = useCallback(
     async (data: Record<string, unknown>) => {
       if (!effectiveTaskId) {
-        applyLocalDraftUpdate(data);
+        if (data.project_move_tree === true && typeof data.project_id === "string") {
+          applyLocalDraftUpdate({ project_id: data.project_id, parent_task_id: null, tag_ids: [], tags: [] });
+          setTags([]);
+          const generation = lifecycleGenerationRef.current;
+          void taskApi.listTags(data.project_id).then((nextTags) => {
+            if (isCurrentLifecycle(generation)) setTags(nextTags);
+          }).catch(() => {});
+        } else {
+          applyLocalDraftUpdate(data);
+        }
         return null;
       }
       const updateTaskId = effectiveTaskId;
@@ -397,8 +407,35 @@ export function useTaskPersistence({
           task?.project_id ?? null,
         );
         if (!isCurrentLifecycle(lifecycleGeneration)) return null;
-        setTask(updated);
-        onTaskUpdated(updated);
+        // PATCH returns the updated row, not the full task detail. Keep the
+        // loaded descendants visible immediately after an atomic tree move.
+        const moveTree = data.project_move_tree === true &&
+          updated.project_id !== previousTask?.project_id;
+        const rebaseChild = (child: Task): Task => ({
+          ...child,
+          project_id: updated.project_id,
+          project_name: updated.project_name,
+          ...(child.subtasks ? { subtasks: child.subtasks.map(rebaseChild) } : {}),
+        });
+        const nextTask = moveTree && previousTask
+          ? {
+              ...previousTask,
+              ...updated,
+              project_name: updated.project_name,
+              subtasks: updated.subtasks ?? previousTask.subtasks?.map(rebaseChild),
+            }
+          : updated;
+        setTask(nextTask);
+        onTaskUpdated(nextTask);
+        if (moveTree && updated.project_id) {
+          setTags([]);
+          try {
+            const nextTags = await taskApi.listTags(updated.project_id);
+            if (isCurrentLifecycle(lifecycleGeneration)) setTags(nextTags);
+          } catch {
+            // The move has already succeeded; tag loading can be retried separately.
+          }
+        }
         if (
           previousTask &&
           typeof data.status === "string" &&
@@ -412,6 +449,9 @@ export function useTaskPersistence({
       } catch (err) {
         if (isCurrentLifecycle(lifecycleGeneration)) {
           console.error("更新失敗:", err);
+            if (typeof data.project_id === "string") {
+              toast.error(err instanceof Error ? err.message : "プロジェクトを変更できませんでした");
+            }
         }
         return null;
       }
@@ -427,6 +467,7 @@ export function useTaskPersistence({
       task,
       setOccurrenceStatusOverride,
       setTask,
+      setTags,
     ],
   );
 

@@ -80,10 +80,10 @@ describe("EditorialProgram publication budget", () => {
     expect(mediaResearchApi.reviseProgram).toHaveBeenCalledWith("program-budget", expect.objectContaining({ max_publications: 10000 }), expect.any(String));
     resolve(program.current_revision as never);
     await waitFor(() => expect(button).not.toBeDisabled());
-    vi.mocked(mediaResearchApi.reviseProgram).mockRejectedValue(new Error("stale EditorialProgram version"));
+    vi.mocked(mediaResearchApi.reviseProgram).mockRejectedValue(new Error("編成の版が古くなっています"));
     fireEvent.change(input, { target: { value: "3" } });
     await userEvent.click(button);
-    await waitFor(() => expect(screen.getByText("stale EditorialProgram version")).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText("編成の版が古くなっています")).toBeInTheDocument());
     expect(screen.getByText("現在の累積投稿上限: 未設定（上限なし）")).toBeInTheDocument();
   });
 

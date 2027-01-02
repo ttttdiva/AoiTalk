@@ -8,6 +8,8 @@ authority grant.
 
 from __future__ import annotations
 
+from src.memory.models.agent_identity import REDACTION_MARKER
+
 import asyncio
 import hashlib
 import json
@@ -30,7 +32,9 @@ from ..memory.models import (
     AgentSpaceAssignment,
     AgentTaskAssignment,
     Organization,
+    # edition:personal begin sns
     Persona,
+    # edition:personal end sns
     PersonaOperatorAssignment,
     Project,
     Space,
@@ -78,8 +82,7 @@ _MODEL_ROLES = (
     "review",
     "research",
 )
-_DELEGATE_WORKER_KINDS = frozenset({"codex", "antigravity", "claude", "grok", "muse"})
-_MODEL_OVERRIDE_ROLES = frozenset(_MODEL_ROLES)
+_MODEL_OVERRIDE_ROLES = frozenset((*_MODEL_ROLES, "plan", "work"))
 
 _AGENT_TOOL_LABELS = {
     "workspace_read": "Workspace 読み取り",
@@ -89,20 +92,25 @@ _AGENT_TOOL_LABELS = {
     "aoi_tools": "AoiTalk 基本ツール",
     "docs_read": "Docs 読み取り",
     "docs_write": "Docs 書き込み",
+    "memory_write": "メモリ書き込み",
     "project_read": "Project 読み取り",
     "project_write": "Project 書き込み",
     "web_read": "Web 調査",
     "browser_qa": "ブラウザ QA",
     "media": "メディア操作",
+    # edition:personal begin media
     "spotify": "Spotify 操作",
+    # edition:personal end media
     "external_action_propose": "外部操作の提案",
     "remote_agent_delegate": "リモート Agent 委任",
     "personal_deadline_read": "個人期限の読み取り",
     "personal_deadline_draft": "個人期限の下書き",
     "personal_inventory_read": "個人在庫の読み取り",
     "personal_inventory_draft": "個人在庫の下書き",
+    # edition:personal begin personal
     "personal_finance_read": "個人家計の読み取り",
     "personal_career_context": "個人キャリア文脈",
+    # edition:personal end personal
 }
 
 _AGENT_TOOL_DESCRIPTIONS = {
@@ -113,20 +121,25 @@ _AGENT_TOOL_DESCRIPTIONS = {
     "aoi_tools": "AoiTalk の Agent 状態確認、委任、質問などを使います。",
     "docs_read": "AoiTalk Docs を検索・読み取ります。",
     "docs_write": "AoiTalk Docs を作成・更新・整理します。",
+    "memory_write": "会話や成果から抽出した永続メモリ（context_memories）を登録・更新します。",
     "project_read": "Project、Task、Calendar などを読み取ります。",
     "project_write": "Project、Task、Calendar などを更新します。",
     "web_read": "Web 検索や外部ページの読み取りを行います。",
     "browser_qa": "発行された QA 範囲内でブラウザを操作・確認します。",
     "media": "許可されたメディア情報を読み取り、操作します。",
+    # edition:personal begin media
     "spotify": "Spotify の検索や再生操作を行います。",
+    # edition:personal end media
     "external_action_propose": "登録済み ActionPolicy に従う外部操作を提案します。",
     "remote_agent_delegate": "許可されたリモート Agent へ作業を委任します。",
     "personal_deadline_read": "本人の期限情報を読み取ります。",
     "personal_deadline_draft": "本人の期限候補を未受理の下書きにします。",
     "personal_inventory_read": "本人の在庫情報を読み取ります。",
     "personal_inventory_draft": "本人の在庫候補を未受理の下書きにします。",
+    # edition:personal begin personal
     "personal_finance_read": "本人の家計情報を読み取ります。",
     "personal_career_context": "本人が選択したキャリア文脈を読み取ります。",
+    # edition:personal end personal
 }
 
 _AGENT_TOOL_GROUPS = (
@@ -142,60 +155,9 @@ _AGENT_TOOL_GROUPS = (
         "description": "発行されたブラウザ QA 範囲で確認操作を行います。",
         "capability_ids": ["browser_qa"],
     },
-    {
-        "id": "delegate",
-        "label": "Agent 委任",
-        "description": "許可された Agent に作業を委任します。",
-        "capability_ids": ["aoi_tools"],
-    },
-    {
-        "id": "delegate_media",
-        "label": "メディア委任",
-        "description": "保存済みチームグラフへメディア制作を委任します。",
-        "capability_ids": ["aoi_tools"],
-    },
-    {
-        "id": "delegate_plan",
-        "label": "委任計画",
-        "description": "許可された範囲で正式な委任計画を作成します。",
-        "capability_ids": ["aoi_tools"],
-    },
-    {
-        "id": "delegate_worker:codex",
-        "label": "Codex 委任",
-        "description": "許可された範囲の作業を Codex に委任します。",
-        "capability_ids": ["aoi_tools"],
-    },
-    {
-        "id": "delegate_worker:antigravity",
-        "label": "Antigravity 委任",
-        "description": "許可された範囲の作業を Antigravity に委任します。",
-        "capability_ids": ["aoi_tools"],
-    },
-    {
-        "id": "delegate_worker:claude",
-        "label": "Claude 委任",
-        "description": "許可された範囲の作業を Claude に委任します。",
-        "capability_ids": ["aoi_tools"],
-    },
-    {
-        "id": "delegate_worker:grok",
-        "label": "Grok 委任",
-        "description": "許可された範囲の作業を Grok に委任します。",
-        "capability_ids": ["aoi_tools"],
-    },
-    {
-        "id": "delegate_worker:muse",
-        "label": "Muse 委任",
-        "description": "許可された条件で Muse への委任候補を公開します。",
-        "capability_ids": ["remote_agent_delegate"],
-    },
 )
 
-# ``AgentPrivateRoot.purpose`` is intentionally reserved for the existing
-# AoiDots dialogue root.  The ordinary Chat default Agent therefore uses the
-# same owner-scoped private identity convention as the AoiDots worker, with a
-# stable kind in its idempotency key.  The key is the durable identity marker;
+# The owner-scoped idempotency key identifies the default Chat Agent;
 # display names and slugs remain presentation data.
 AOI_DEFAULT_AGENT_KIND = "chat_default"
 AOI_DEFAULT_AGENT_KEY_VERSION = "v1"
@@ -273,8 +235,10 @@ def _effective_revision_p2_value(
 _PERSONAL_ADAPTER_PROFILE_CAPABILITIES = {
     "personal-firearms-admin": ("personal_deadline_read", "personal_deadline_draft"),
     "personal-ammunition-bookkeeper": ("personal_inventory_read", "personal_inventory_draft"),
+    # edition:personal begin personal
     "personal-finance-reviewer": ("personal_finance_read",),
     "personal-career-planner": ("personal_career_context",),
+    # edition:personal end personal
 }
 
 
@@ -345,7 +309,7 @@ def _text(value: Any, label: str, *, max_length: int, required: bool = True) -> 
 
 def _idempotency(value: Any, label: str = "idempotency_key") -> str:
     text = _text(value, label, max_length=255)
-    if not _ID_RE.fullmatch(text):
+    if not _ID_RE.fullmatch(text) or text.startswith(("personal-adapter:", "admin-restore:")):
         raise AgentIdentityValidationError(f"invalid {label}")
     return text
 
@@ -459,7 +423,7 @@ def _strict_route(value: Any, *, label: str) -> dict[str, Any]:
         raise AgentIdentityValidationError(f"{label} must be an object")
     kind = str(value.get("kind") or "").strip().casefold()
     if kind == "pool":
-        if set(value) != {"kind", "pool_id"}:
+        if set(value) - {"kind", "pool_id"}:
             raise AgentIdentityValidationError(f"{label} has unsupported fields")
         pool_id = _text(value.get("pool_id"), f"{label}.pool_id", max_length=160)
         if not pool_id:
@@ -468,25 +432,60 @@ def _strict_route(value: Any, *, label: str) -> dict[str, Any]:
     if kind != "llm":
         raise AgentIdentityValidationError(f"{label}.kind must be llm or pool")
     keys = set(value)
-    if not keys.issubset({"kind", "provider", "model", "effort"}):
+    if not keys.issubset({"kind", "provider", "model", "effort", "billing", "campaign"}):
         raise AgentIdentityValidationError(f"{label} has unsupported fields")
     provider = _text(value.get("provider"), f"{label}.provider", max_length=160).casefold()
     model = _text(value.get("model"), f"{label}.model", max_length=512)
+    from src.llm.deployment_resolver import is_withdrawn
+
+    if is_withdrawn(model):
+        raise AgentIdentityValidationError(f"{label}.model is retired")
     if not provider:
         raise AgentIdentityValidationError(f"{label}.provider is required")
     from .agent_model_routing import ROUTABLE_PROVIDERS
 
     if provider not in ROUTABLE_PROVIDERS:
         raise AgentIdentityValidationError(f"unsupported {label}.provider: {provider}")
+    # edition:personal begin personal-ai
     if provider == "muse-remote" and model != "muse-chat":
         raise AgentIdentityValidationError(
             f"{label}.model must be muse-chat for muse-remote"
         )
+    # edition:personal end personal-ai
+    # edition:personal begin free-team
     if provider == "routing-profile" and model != "free-team":
         raise AgentIdentityValidationError(
             f"{label}.model must be free-team for routing-profile"
         )
+    # edition:personal end free-team
     result: dict[str, Any] = {"kind": "llm", "provider": provider, "model": model}
+    billing = value.get("billing")
+    if "billing" in value and provider not in {
+        "openai",
+        "openrouter",
+        # edition:personal begin free-team
+        "hiapi",
+        # edition:personal end free-team
+    }:
+        raise AgentIdentityValidationError(f"{label}.billing is unsupported for this provider")
+    if billing not in (None, "", "free", "paid"):
+        raise AgentIdentityValidationError(f"{label}.billing must be paid or empty")
+    if billing == "paid":
+        result["billing"] = "paid"
+    stray_campaign = "campaign" in value
+    # edition:personal begin free-team
+    if provider == "hiapi":
+        from src.jobs.team_composition import hiapi_campaign_route
+        try:
+            is_campaign = hiapi_campaign_route({**value, "provider": provider, "model": model})
+        except ValueError as exc:
+            raise AgentIdentityValidationError(f"{label}: {exc}") from None
+        if is_campaign:
+            result.update(billing="free", campaign="hiapi-bf2026")
+        stray_campaign = False
+    # edition:personal end free-team
+    if stray_campaign:
+        raise AgentIdentityValidationError(f"{label}.campaign is unsupported")
     if "effort" in value:
         effort = _text(value.get("effort"), f"{label}.effort", max_length=80, required=False)
         if effort:
@@ -494,21 +493,60 @@ def _strict_route(value: Any, *, label: str) -> dict[str, Any]:
     return result
 
 
+def validate_paid_routes(config: Any, value: Any, previous: Any = None) -> None:
+    """Reject newly introduced paid provider/model pairs without authorization."""
+    from src.jobs.team_composition import setting
+
+    def paid_pairs(item: Any) -> set[tuple[str, str]]:
+        pairs: set[tuple[str, str]] = set()
+        if isinstance(item, Mapping):
+            billable = item.get("billing") == "paid"
+            # edition:personal begin free-team
+            billable = billable or (str(item.get("provider") or "").lower() == "hiapi" and item.get("billing") != "free")
+            # edition:personal end free-team
+            if billable and item.get("provider") and item.get("model"):
+                pairs.add((str(item["provider"]).strip().lower(), str(item["model"]).strip()))
+            for child in item.values():
+                pairs.update(paid_pairs(child))
+        elif isinstance(item, (list, tuple)):
+            for child in item:
+                pairs.update(paid_pairs(child))
+        return pairs
+
+    policy = setting(config, "agent_jobs.provider_billing", {}) or {}
+    for provider, model in paid_pairs(value) - paid_pairs(previous):
+        if not isinstance(policy, Mapping) or policy.get(provider) != "paid":
+            from .settings_route_billing import paid_refusal
+
+            raise ValueError(paid_refusal(provider))
+
+
 def _model_overrides(value: Any, *, label: str = "model_overrides") -> dict[str, Any]:
     if value in (None, ""):
         return {}
     if not isinstance(value, Mapping):
         raise AgentIdentityValidationError(f"{label} must be an object")
-    if len(value) > len(_MODEL_OVERRIDE_ROLES):
+    if len(value) > len(_MODEL_OVERRIDE_ROLES) + 2:
         raise AgentIdentityValidationError(f"{label} has too many roles")
     result: dict[str, Any] = {}
     for raw_role, raw_block in value.items():
         role = _text(raw_role, f"{label} role", max_length=64)
+        if role == "specialty_team":
+            from src.jobs.team_composition import SPECIALTY_TEAMS
+            if not isinstance(raw_block, str) or raw_block not in SPECIALTY_TEAMS:
+                raise AgentIdentityValidationError(f"{label}.specialty_team is invalid")
+            result[role] = raw_block
+            continue
+        if role == "difficulty_routing":
+            if not isinstance(raw_block, bool):
+                raise AgentIdentityValidationError(f"{label}.difficulty_routing must be boolean")
+            result[role] = raw_block
+            continue
         if role not in _MODEL_OVERRIDE_ROLES:
             raise AgentIdentityValidationError(f"unsupported {label} role: {role}")
         if not isinstance(raw_block, Mapping):
             raise AgentIdentityValidationError(f"{label}.{role} must be an object")
-        if set(raw_block) - {"routes", "allow_paid_fallback", "fallback_on"}:
+        if set(raw_block) - {"routes", "allow_paid_fallback", "fallback_on", "primary_count"}:
             raise AgentIdentityValidationError(f"{label}.{role} has unsupported fields")
         routes = raw_block.get("routes")
         if not isinstance(routes, (list, tuple)) or not routes or len(routes) > _MAX_LIST_ITEMS:
@@ -519,6 +557,11 @@ def _model_overrides(value: Any, *, label: str = "model_overrides") -> dict[str,
                 for index, route in enumerate(routes)
             ]
         }
+        if "primary_count" in raw_block:
+            count = raw_block["primary_count"]
+            if type(count) is not int or not 1 <= count <= len(routes):
+                raise AgentIdentityValidationError(f"{label}.{role}.primary_count must be an integer between 1 and the number of routes")
+            block["primary_count"] = count
         if "allow_paid_fallback" in raw_block:
             if not isinstance(raw_block["allow_paid_fallback"], bool):
                 raise AgentIdentityValidationError(
@@ -550,8 +593,7 @@ def _tool_ids(
         max_items=512 if allow_concrete else _MAX_LIST_ITEMS,
     )
     valid = set(AGENT_CAPABILITY_CATALOG)
-    valid.update({"browser", "delegate", "delegate_plan", "delegate_media", "chat_default"})
-    valid.update(f"delegate_worker:{kind}" for kind in _DELEGATE_WORKER_KINDS)
+    valid.update({"browser", "delegate", "chat_default"})
     if allow_concrete:
         from ..llm.tool_policy import _AGENT_REVISION_TOOL_GROUPS
 
@@ -568,21 +610,13 @@ def _tool_ids(
 
 def _delegate_policy(value: Any, *, label: str = "delegate_policy") -> dict[str, Any]:
     if value in (None, ""):
-        return {"agents": [], "workers": []}
-    if not isinstance(value, Mapping) or set(value) != {"agents", "workers"}:
-        raise AgentIdentityValidationError(
-            f"{label} must contain exactly agents and workers"
-        )
+        return {"agents": []}
+    if not isinstance(value, Mapping) or set(value) != {"agents"}:
+        raise AgentIdentityValidationError(f"{label} must contain exactly agents")
     agents = value["agents"]
     if agents != "any_owned":
         agents = _string_list(agents, label=f"{label}.agents", max_length=160)
-    workers = _string_list(value["workers"], label=f"{label}.workers", max_length=32)
-    unknown_workers = [item for item in workers if item not in _DELEGATE_WORKER_KINDS]
-    if unknown_workers:
-        raise AgentIdentityValidationError(
-            f"unknown {label}.workers value: {unknown_workers[0]}"
-        )
-    return {"agents": agents, "workers": workers}
+    return {"agents": agents}
 
 
 def _capability_list(value: Any, *, label: str = "capability_ceiling") -> list[str]:
@@ -890,8 +924,8 @@ class AgentIdentityService:
     async def _assert_active_human_owner(self, session, owner_user_id: Any) -> UUID:
         """Validate a real active human for owner-only private provisioning.
 
-        Private AoiDots provisioning is intentionally separate from the admin
-        CRUD surface.  The owner must still be a database-backed active
+        Aoi provisioning is separate from the admin CRUD surface. The owner
+        must still be a database-backed active
         ``User``; a request-shaped role, an Agent UUID, or a synthetic
         service principal cannot satisfy this check.
         """
@@ -944,9 +978,6 @@ class AgentIdentityService:
             "mission": str(value("mission") or ""),
             "responsibility_summary": str(value("responsibility_summary") or ""),
             "operational_instructions": str(value("operational_instructions") or ""),
-            "agent_team_id": str(value("agent_team_id") or ""),
-            "execution_profile_id": str(value("execution_profile_id") or ""),
-            "allowed_subagent_ids": list(value("allowed_subagent_ids") or []),
             "capability_ceiling": list(
                 value("capability_ceiling_json", value("capability_ceiling", [])) or []
             ),
@@ -1018,7 +1049,7 @@ class AgentIdentityService:
     ) -> None:
         """Require the pure catalog/profile preflight for ``general_worker``.
 
-        Private bootstrap must not import provider SDKs, Spotify tools, or the
+        Private bootstrap must not import provider SDKs, optional tool packs, or the
         full ToolRegistry merely to decide whether a pinned Team/Profile/
         Subagent declaration is structurally executable.  ``manual`` is the
         explicit Main-inherit profile; it is accepted only after Team
@@ -1067,11 +1098,9 @@ class AgentIdentityService:
         session,
         *,
         owner_user_id: Any,
-        purpose: Any = "aoidots",
         config: Any | None = None,
         agent_id: Any | None = None,
         revision_id: Any | None = None,
-        private_role: Any = "root",
         agent_idempotency_key: Any | None = None,
         revision_idempotency_key: Any | None = None,
         display_name: Any | None = None,
@@ -1082,123 +1111,33 @@ class AgentIdentityService:
         tool_ids: Any | None = None,
         model_overrides: Any | None = None,
         delegate_policy: Any | None = None,
+        character_id: Any | None = None,
     ) -> tuple[Agent, AgentRevision]:
-        """Create the ordinary Agent identity used by a private root.
-
-        This is an internal transaction helper for
-        :class:`AgentPrivateProvisioningService`.  It deliberately does not
-        accept an actor role, provider/model, or scheduler. The root uses the
-        v2 role table and a small neutral capability catalog intersection that
-        is safe for the private root. The internal ``chat_default`` role may
-        supply the already-resolved Chat capability and tool projection.
-        """
+        """Create or retrieve the owner’s default Chat Agent and revision."""
 
         owner = await self._assert_active_human_owner(session, owner_user_id)
-        purpose_text = _text(purpose, "purpose", max_length=64)
-        if purpose_text != "aoidots":
-            raise AgentIdentityValidationError("private provisioning purpose must be aoidots")
-        role_text = _text(private_role, "private_role", max_length=32)
-        if role_text not in {"root", "general_worker", "chat_default"}:
-            raise AgentIdentityValidationError("unsupported private Agent role")
-
-        # These are the only private-root settings that can be derived from
-        # normal Agent configuration.  In particular, callers cannot widen
-        # the capability ceiling or select a provider/model here.
-        supplied = config if isinstance(config, Mapping) else {}
-        default_name = (
-            "AoiDots"
-            if role_text == "root"
-            else "AoiDots General Worker"
-            if role_text == "general_worker"
-            else "Aoi"
-        )
-        display_name = _text(
-            (
-                supplied.get("display_name", default_name)
-                if role_text == "root"
-                else display_name if display_name is not None else default_name
-            ),
-            "display_name",
-            max_length=160,
-        )
-        if capability_ceiling is None:
-            capability_ceiling = [
-                capability
-                for capability in ("aoi_tools", "web_read", "workspace_read")
-                if capability in AGENT_CAPABILITY_CATALOG
-            ]
-        else:
-            capability_ceiling = _capability_list(capability_ceiling)
-        ceiling = _capability_list(capability_ceiling)
-        owner_text = str(owner)
-        agent_key = _idempotency(
-            agent_idempotency_key
-            or (
-                f"{purpose_text}:agent:{owner_text}"
-                if role_text == "root"
-                else aoi_default_agent_idempotency_key(owner)
-                if role_text == "chat_default"
-                else f"private-worker:{owner_text}:general:v1"
-            ),
-            "private_agent_idempotency_key",
-        )
-        revision_key = _idempotency(
-            revision_idempotency_key
-            or (
-                f"{purpose_text}:revision:{owner_text}:1"
-                if role_text == "root"
-                else f"{aoi_default_agent_idempotency_key(owner)}:revision"
-                if role_text == "chat_default"
-                else f"private-worker:{owner_text}:general:v1:revision"
-            ),
-            "private_revision_idempotency_key",
-        )
-        mission = (
-            "" if role_text == "root"
-            else mission if mission is not None
-            else "Provide bounded general-purpose assistance for the owner."
-        )
-        responsibility = (
-            "" if role_text == "root"
-            else responsibility_summary
-            if responsibility_summary is not None
-            else "Owner-scoped general worker for AoiDots jobs."
-        )
-        operational_instructions = (
-            "" if role_text == "root"
-            else operational_instructions if operational_instructions is not None else ""
-        )
-        mission = _text(mission, "mission", max_length=10_000, required=False)
-        responsibility = _text(responsibility, "responsibility_summary", max_length=10_000, required=False)
-        operational_instructions = _text(
-            operational_instructions,
-            "operational_instructions",
-            max_length=30_000,
-            required=False,
-        )
-        concurrency_policy = (
-            {"max_parallel_runs": 1, "max_parallel_tasks": 1}
-            if role_text in {"root", "chat_default"}
-            else {"max_parallel_runs": 2, "max_parallel_tasks": 2}
-        )
-        if role_text == "chat_default":
-            model_overrides = _model_overrides(model_overrides or {})
-            tool_ids = (
-                _tool_ids(tool_ids, allow_concrete=True)
-                if tool_ids is not None
-                else None
-            )
-            delegate_policy = _delegate_policy(
-                delegate_policy
-                if delegate_policy is not None
-                else {"agents": "any_owned", "workers": []}
-            )
-        else:
-            model_overrides = {}
-            tool_ids = list(ceiling)
-            delegate_policy = {"agents": [], "workers": []}
+        display_name = _text(display_name or "AoiDots", "display_name", max_length=160)
+        ceiling = _capability_list(capability_ceiling or [])
+        agent_key = _idempotency(agent_idempotency_key or aoi_default_agent_idempotency_key(owner), "agent_idempotency_key")
+        revision_key = _idempotency(revision_idempotency_key or f"{agent_key}:revision", "revision_idempotency_key")
+        mission = _text(mission or "", "mission", max_length=10_000, required=False)
+        responsibility = _text(responsibility_summary or "", "responsibility_summary", max_length=10_000, required=False)
+        operational_instructions = _text(operational_instructions or "", "operational_instructions", max_length=30_000, required=False)
+        concurrency_policy = {"max_parallel_runs": 1, "max_parallel_tasks": 1}
+        model_overrides = _model_overrides(model_overrides or {})
+        try:
+            validate_paid_routes(self.config, model_overrides)
+        except ValueError as exc:
+            raise AgentIdentityValidationError(str(exc)) from exc
+        tool_ids = _tool_ids(tool_ids, allow_concrete=True) if tool_ids is not None else None
+        delegate_policy = _delegate_policy(delegate_policy if delegate_policy is not None else {"agents": "any_owned"})
+        resolved_character_id = _uuid(character_id, "character_id", required=False)
         create_hash = sha256_json(
-            {"display_name": display_name, "slug": None, "character_id": None}
+            {
+                "display_name": display_name,
+                "slug": None,
+                "character_id": str(resolved_character_id) if resolved_character_id else None,
+            }
         )
         expected_agent_id = _uuid(agent_id, "agent_id", required=False)
         expected_revision_id = _uuid(revision_id, "agent_revision_id", required=False)
@@ -1215,7 +1154,7 @@ class AgentIdentityService:
                 display_name=display_name,
                 slug=None,
                 state="draft",
-                character_id=None,
+                character_id=resolved_character_id,
                 create_hash=create_hash,
                 idempotency_key=agent_key,
                 created_by=owner,
@@ -1223,7 +1162,7 @@ class AgentIdentityService:
             session.add(agent)
             await session.flush()
             created_agent = True
-        elif role_text == "chat_default":
+        else:
             # Aoi is identified by the owner-scoped kind/key and stable UUID.
             # Its display label and create hash are mutable presentation
             # metadata edited through Operations, so they must not make a
@@ -1233,15 +1172,7 @@ class AgentIdentityService:
                 or (expected_agent_id is not None and agent.id != expected_agent_id)
             ):
                 raise AgentIdentityConflictError("private Agent identity is owned by another configuration")
-        elif (
-            agent.create_hash != create_hash
-            or agent.created_by != owner
-            or agent.display_name != display_name
-            or (expected_agent_id is not None and agent.id != expected_agent_id)
-        ):
-            raise AgentIdentityConflictError("private Agent identity is owned by another configuration")
-
-        if created_agent and role_text == "chat_default" and tool_ids is None:
+        if created_agent and tool_ids is None:
             raise AgentIdentityValidationError(
                 "default Chat tool_ids must be derived from the Chat catalog"
             )
@@ -1282,9 +1213,6 @@ class AgentIdentityService:
                 mission=mission,
                 responsibility_summary=responsibility,
                 operational_instructions=operational_instructions,
-                agent_team_id=None,
-                execution_profile_id=None,
-                allowed_subagent_ids=None,
                 capability_ceiling_json=ceiling,
                 wake_policy_json={"mode": "manual"},
                 budget_policy_json={},
@@ -1330,7 +1258,7 @@ class AgentIdentityService:
         # identity helper once; every newly exposed revision is v2 checked.
         from .agent_revision_v2 import revision_v2_fields_present
 
-        if role_text != "chat_default" or revision_v2_fields_present(revision):
+        if revision_v2_fields_present(revision):
             self._assert_private_general_worker_route(revision, config=config)
 
         if created_agent:
@@ -1364,11 +1292,15 @@ class AgentIdentityService:
 
         inherited_model = previous_value("model_overrides")
         inherited_tools = previous_value("tool_ids")
-        inherited_delegate = previous_value("delegate_policy")
+        # Project through the v2 reader so a key retired from older revisions
+        # (the former worker list) is not carried into the new one.
+        from .agent_revision_v2 import revision_delegate_policy
+
+        inherited_delegate = revision_delegate_policy(previous) if previous is not None else None
         default_model, default_tools, default_delegate = derived_defaults or (
             {},
             list(capability_ceiling),
-            {"agents": [], "workers": []},
+            {"agents": []},
         )
         if model_overrides is _P2_UNSET or model_overrides is None:
             model_overrides = inherited_model if inherited_model is not None else default_model
@@ -1385,20 +1317,21 @@ class AgentIdentityService:
     def _effective_model_routes(self, revision: Mapping[str, Any]) -> dict[str, Any]:
         """Project effective role routes through the optional P2 resolver.
 
-        The follow-up resolver contract is intentionally small:
-        ``resolve_agent_role_route_v2(config, revision, role)`` returns
-        ``(route_dict_or_none, source)``.  The API stores that exact pair as
-        ``{"route": ..., "source": ...}`` and omits unavailable roles.
+        Include the selected route, its source, and the effective candidates;
+        omit unavailable roles.
         """
 
         try:
-            from .agent_revision_v2 import resolve_agent_role_route_v2
+            from .agent_revision_v2 import resolve_agent_role_route_v2, revision_role_route_candidates, revision_role_primary_count
         except (ImportError, AttributeError):
             return {}
         routes: dict[str, Any] = {}
         for role in _MODEL_ROLES:
             try:
                 resolved = resolve_agent_role_route_v2(self.config, revision, role)
+                candidates, _, _ = revision_role_route_candidates(self.config, revision, role)
+                primary_count = revision_role_primary_count(self.config, revision, role)
+                bounded_candidates = _bounded_json_value(candidates, label=f"effective_model_routes.{role}.candidates")
             except Exception:
                 # Route availability is diagnostic data at this boundary;
                 # malformed or unavailable roles are reported by the v2
@@ -1416,10 +1349,12 @@ class AgentIdentityService:
             routes[role] = {
                 "route": _bounded_json_value(route, label=f"effective_model_routes.{role}.route"),
                 "source": _text(source, f"effective_model_routes.{role}.source", max_length=64),
+                "candidates": bounded_candidates,
+                "primary_count": primary_count,
             }
         return routes
 
-    def _revision_projection(self, revision: Any) -> dict[str, Any]:
+    def _revision_projection(self, revision: AgentRevision) -> dict[str, Any]:
         payload = revision.to_safe_dict() if hasattr(revision, "to_safe_dict") else dict(revision)
         warnings = self._revision_route_warnings(payload)
         if warnings:
@@ -1447,7 +1382,7 @@ class AgentIdentityService:
             {
                 "id": item["id"],
                 "label": item["label"],
-                "group": {"browser": "browser", "chat_default": "aoi", "delegate_media": "aoi_tools"}.get(item["id"], "delegation"),
+                "group": {"browser": "browser", "chat_default": "aoi"}.get(item["id"], "delegation"),
                 "description": item["description"],
                 "requires_capabilities": list(item["capability_ids"]),
             }
@@ -1455,7 +1390,7 @@ class AgentIdentityService:
         )
         return {"tools": tools}
 
-    async def employee_catalog(self, *, actor_user_id: Any) -> dict[str, Any]:
+    async def agent_catalog(self, *, actor_user_id: Any) -> dict[str, Any]:
         """Return the neutral capability catalog for the Operations editor."""
 
         session = await self._session()
@@ -1476,7 +1411,10 @@ class AgentIdentityService:
         created_by: Any | None = None,
         slug: Any | None = None,
         character_id: Any | None = None,
+        permission_controls_enabled: bool = False,
     ) -> dict[str, Any]:
+        if type(permission_controls_enabled) is not bool:
+            raise AgentIdentityValidationError("permission_controls_enabled must be boolean")
         name = _text(display_name, "display_name", max_length=160)
         key = _idempotency(idempotency_key)
         normalized_slug = _text(slug, "slug", max_length=100, required=False).lower() or None
@@ -1490,7 +1428,10 @@ class AgentIdentityService:
             "actor_user_id",
             required=False,
         )
-        create_hash = sha256_json({"display_name": name, "slug": normalized_slug, "character_id": str(character) if character else None})
+        create_fields = {"display_name": name, "slug": normalized_slug, "character_id": str(character) if character else None}
+        if permission_controls_enabled:
+            create_fields["permission_controls_enabled"] = True
+        create_hash = sha256_json(create_fields)
         session = await self._session()
         try:
             await self._assert_admin(session, creator)
@@ -1511,6 +1452,7 @@ class AgentIdentityService:
             row = Agent(
                 id=uuid4(), display_name=name, slug=normalized_slug, character_id=character,
                 create_hash=create_hash, idempotency_key=key, created_by=creator, state="draft",
+                permission_controls_enabled=permission_controls_enabled,
             )
             session.add(row)
             await session.flush()
@@ -1532,6 +1474,7 @@ class AgentIdentityService:
         state: str | None = None,
         limit: int = 100,
         owner_user_id: Any | None = None,
+        task_candidates: bool = False,
     ) -> list[dict[str, Any]]:
         safe_limit = min(max(int(limit or 100), 1), 200)
         owner = _uuid(owner_user_id, "owner_user_id", required=False)
@@ -1544,6 +1487,18 @@ class AgentIdentityService:
                 stmt = stmt.where(Agent.state == state)
             if owner is not None:
                 stmt = stmt.where(Agent.created_by == owner)
+            if task_candidates:
+                from .agent_private_provisioning import DIRECT_STAFF_SLUGS
+
+                # Apply before LIMIT even in the all-owners admin catalog. The
+                # private chat namespace and both generations of staff slugs
+                # are provisioning identities, independent of display names.
+                staff = "|".join(map(re.escape, DIRECT_STAFF_SLUGS))
+                stmt = stmt.where(
+                    Agent.state == "active",
+                    ~Agent.idempotency_key.startswith(f"private-agent:{AOI_DEFAULT_AGENT_KIND}:", autoescape=True),
+                    Agent.slug.is_(None) | ~Agent.slug.regexp_match(rf"^({staff})(-[0-9a-f]{{32}})?$"),
+                )
             return [self._mark_agent_projection(item) for item in (await session.execute(stmt)).scalars().all()]
         finally:
             await session.close()
@@ -1554,6 +1509,25 @@ class AgentIdentityService:
         try:
             row = await session.get(Agent, parsed)
             return self._mark_agent_projection(row) if row else None
+        finally:
+            await session.close()
+
+    async def set_permission_controls(self, *, agent_id: Any, enabled: bool, actor_user_id: Any) -> dict[str, Any]:
+        if type(enabled) is not bool:
+            raise AgentIdentityValidationError("permission_controls_enabled must be boolean")
+        session = await self._session()
+        try:
+            row = (await session.execute(select(Agent).where(Agent.id == _uuid(agent_id, "agent_id")).with_for_update())).scalar_one_or_none()
+            if row is None:
+                raise AgentIdentityNotFoundError("Agent not found")
+            await self._assert_agent_editor(session, row, actor_user_id)
+            row.permission_controls_enabled = enabled
+            row.updated_at = datetime.utcnow()
+            await session.commit()
+            return self._mark_agent_projection(row)
+        except Exception:
+            await session.rollback()
+            raise
         finally:
             await session.close()
 
@@ -1617,7 +1591,19 @@ class AgentIdentityService:
             await self._assert_agent_editor(session, row, actor_user_id)
             if self.is_default_chat_agent(row) and target != "active":
                 raise AgentIdentityConflictError("default Chat Agent cannot be paused or retired")
-            if target not in self._STATE_TRANSITIONS.get(str(row.state), set()):
+            restoring = row.state == "retired" and target == "active" and expected_state == "retired"
+            if restoring:
+                actor = await self._assert_admin(session, actor_user_id)
+            # edition:personal begin personal-ai
+            if target == "retired" and row.state != "retired" and self.config is not None:
+                targets = self.config.get("remote_targets", {}) or {}
+                muse = targets.get("muse") or {}
+                allowed = muse.get("allowed_agent_ids") or []
+                pinned = muse.get("chat_agent_id") or (allowed[0] if len(allowed) == 1 else None)
+                if str(pinned) == str(row.id):
+                    raise AgentIdentityConflictError("Switch the configured Muse Chat Agent before retirement")
+            # edition:personal end personal-ai
+            if not restoring and target not in self._STATE_TRANSITIONS.get(str(row.state), set()):
                 raise AgentIdentityConflictError(f"invalid Agent state transition: {row.state} -> {target}")
             if expected_state is not None and expected_state != row.state:
                 raise AgentIdentityConflictError("Agent state changed; reload before saving")
@@ -1650,6 +1636,21 @@ class AgentIdentityService:
                 _tool_ids(revision_tool_ids(revision), allow_concrete=True)
                 _delegate_policy(revision_delegate_policy(revision))
                 _capability_list(revision.capability_ceiling_json)
+                if restoring:
+                    # A new immutable revision records who restored which revision
+                    # and forms a boundary for previous session and authority pins.
+                    fields = {
+                        name: getattr(revision, name) for name in (
+                            "agent_id", "display_name", "mission", "responsibility_summary",
+                            "operational_instructions", "capability_ceiling_json", "wake_policy_json",
+                            "budget_policy_json", "concurrency_policy_json", "model_overrides",
+                            "tool_ids", "delegate_policy", "content_hash",
+                        )
+                    }
+                    session.add(AgentRevision(
+                        **fields, version=revision.version + 1, created_by=actor,
+                        idempotency_key=f"admin-restore:{revision.id}",
+                    ))
             changed = await session.execute(update(Agent).where(Agent.id == row.id, Agent.state == row.state)
                 .values(state=target, updated_at=datetime.utcnow()))
             if changed.rowcount != 1:
@@ -1673,9 +1674,6 @@ class AgentIdentityService:
         mission: Any = _OMITTED,
         responsibility_summary: Any = _OMITTED,
         operational_instructions: Any = _OMITTED,
-        agent_team_id: Any = _OMITTED,
-        execution_profile_id: Any = _OMITTED,
-        allowed_subagent_ids: Any = _OMITTED,
         capability_ceiling: Any = _OMITTED,
         wake_policy: Any = _OMITTED,
         budget_policy: Any = _OMITTED,
@@ -1753,11 +1751,14 @@ class AgentIdentityService:
                 max_length=30_000,
                 required=False,
             )
+            for field, value in (("mission", mission_text), ("responsibility_summary", responsibility), ("operational_instructions", instructions)):
+                prior = getattr(latest, field, "") if latest is not None else ""
+                if REDACTION_MARKER in value and REDACTION_MARKER not in (prior or ""):
+                    raise AgentIdentityValidationError("伏せ字（[REDACTED]）を含む本文は保存できません。画面を読み込み直してから、もう一度編集してください。", status_code=400)
             # The retired topology arguments remain accepted at this
             # internal boundary only so historical callers can be migrated in
             # place. They are never read for live routing, persisted, or
             # included in the new revision hash.
-            del agent_team_id, execution_profile_id, allowed_subagent_ids
             ceiling = _capability_list(
                 inherit(capability_ceiling, "capability_ceiling_json", [])
             )
@@ -1803,23 +1804,34 @@ class AgentIdentityService:
                 )
             }
             if is_default_chat and existing is None:
-                # Aoi represents ordinary Chat. Keep its role routes on the
-                # shared model_roles table and persist the concrete current
-                # Chat catalog as the revision's explicit tool allowlist.
+                # Empty routes inherit model_roles. Explicit routes belong to
+                # this immutable revision, including for the default Agent.
                 from .agent_private_provisioning import _runtime_default_chat_projection
 
                 current_chat_tool_ids = None
-                if self.config is None and latest is not None:
-                    from .agent_revision_v2 import revision_tool_ids
+                current_delegation = None
+                route_only = (
+                    model_overrides is not _P2_UNSET
+                    and tool_ids is _P2_UNSET
+                    and delegate_policy is _P2_UNSET
+                )
+                if latest is not None and (self.config is None or route_only):
+                    from .agent_revision_v2 import revision_delegate_policy, revision_tool_ids
 
                     current_chat_tool_ids = revision_tool_ids(latest)
+                    if route_only:
+                        current_delegation = revision_delegate_policy(latest)
+                        if current_chat_tool_ids is None or current_delegation is None:
+                            raise AgentIdentityValidationError(
+                                "既存のAgent職務設定を確認してください。モデルだけの保存ではツール・委任設定を変更できません"
+                            )
                 if current_chat_tool_ids is None:
                     _chat_capabilities, current_chat_tool_ids = (
                         _runtime_default_chat_projection(self.config)
                     )
-                model_values = {}
+                model_values = idempotent_p2["model_overrides"] or {}
                 selected_tools = list(current_chat_tool_ids)
-                delegation = {"agents": "any_owned", "workers": []}
+                delegation = current_delegation if current_delegation is not None else {"agents": "any_owned"}
             else:
                 revision_model_request = model_overrides
                 revision_tool_request = tool_ids
@@ -1857,7 +1869,7 @@ class AgentIdentityService:
                     derived_v2_defaults = (
                         {},
                         list(ceiling),
-                        {"agents": [], "workers": []},
+                        {"agents": []},
                     )
                 model_values, selected_tools, delegation = self._revision_v2_fields(
                     previous=latest,
@@ -1872,6 +1884,10 @@ class AgentIdentityService:
                 model_values = _model_overrides(model_values)
                 selected_tools = _tool_ids(selected_tools, allow_concrete=True)
                 delegation = _delegate_policy(delegation)
+            try:
+                validate_paid_routes(self.config, model_values, _optional_revision_value(latest, "model_overrides") if latest is not None else None)
+            except ValueError as exc:
+                raise AgentIdentityValidationError(str(exc)) from exc
             effective_p2 = {
                 "model_overrides": model_values,
                 "tool_ids": selected_tools,
@@ -1883,8 +1899,7 @@ class AgentIdentityService:
                 # Team/Profile/Subagent pins are historical only. New
                 # revisions resolve through model_roles and store no retired
                 # topology columns.
-                "agent_team_id": None, "execution_profile_id": None,
-                "allowed_subagent_ids": None, "capability_ceiling": ceiling,
+                "capability_ceiling": ceiling,
                 "wake_policy": wake, "budget_policy": budget, "concurrency_policy": concurrency,
                 "model_overrides": model_values, "tool_ids": selected_tools,
                 "delegate_policy": delegation,
@@ -1913,8 +1928,7 @@ class AgentIdentityService:
             row = AgentRevision(
                 id=uuid4(), agent_id=aid, version=chosen_version, display_name=name,
                 mission=mission_text, responsibility_summary=responsibility,
-                operational_instructions=instructions, agent_team_id=None,
-                execution_profile_id=None, allowed_subagent_ids=None,
+                operational_instructions=instructions,
                 capability_ceiling_json=ceiling, wake_policy_json=wake,
                 budget_policy_json=budget, concurrency_policy_json=concurrency,
                 content_hash="0" * 64, idempotency_key=key, created_by=creator,
@@ -1942,6 +1956,23 @@ class AgentIdentityService:
 
     create_agent_revision = create_revision
     append_agent_revision = create_revision
+
+    @staticmethod
+    def _owned_adapter_profile(agent: Agent, revision: AgentRevision | None, owner: UUID) -> str | None:
+        # Check the existing identity independently of the newly selected profile.
+        # A general Agent with matching tools is not a personal adapter.
+        if (
+            revision is None or agent.created_by != owner or revision.created_by != owner
+            or not agent.idempotency_key.startswith(f"personal-adapter:{owner}:agent:")
+            or not revision.idempotency_key.startswith(f"personal-adapter:{owner}:revision:")
+            or revision.model_overrides != {} or revision.delegate_policy != {"agents": []}
+            or revision.wake_policy_json != {"mode": "manual"}
+        ):
+            return None
+        return next((
+            key for key, tools in _PERSONAL_ADAPTER_PROFILE_CAPABILITIES.items()
+            if set(tools) == set(revision.capability_ceiling_json or []) == set(revision.tool_ids or [])
+        ), None)
 
     async def save_personal_adapter_agent(
         self,
@@ -1972,7 +2003,7 @@ class AgentIdentityService:
         # current policy is represented entirely by v2 fields.
         model_overrides: dict[str, Any] = {}
         tool_ids = list(ceiling)
-        delegate_policy = {"agents": [], "workers": []}
+        delegate_policy = {"agents": []}
 
         agent_key = f"personal-adapter:{owner}:agent:{request_key}"
         revision_key = f"personal-adapter:{owner}:revision:{request_key}"
@@ -1985,6 +2016,7 @@ class AgentIdentityService:
         session = await self._session()
         try:
             await self._assert_active_human_owner(session, owner)
+            replay_create = False
             if requested_agent is None:
                 agent = (await session.execute(
                     select(Agent).where(Agent.idempotency_key == agent_key).with_for_update()
@@ -1999,6 +2031,8 @@ class AgentIdentityService:
                     await session.flush()
                 elif agent.created_by != owner or agent.create_hash != create_hash:
                     raise AgentIdentityConflictError("personal Agent idempotency key conflicts")
+                else:
+                    replay_create = True
             else:
                 agent = (await session.execute(
                     select(Agent).where(Agent.id == requested_agent).with_for_update()
@@ -2011,14 +2045,13 @@ class AgentIdentityService:
                     select(AgentRevision).where(AgentRevision.agent_id == agent.id)
                     .order_by(AgentRevision.version.desc()).limit(1)
                 )).scalar_one_or_none()
-                if latest_existing is None or set(latest_existing.capability_ceiling_json or []) != set(ceiling):
+                if self._owned_adapter_profile(agent, latest_existing, owner) is None:
                     raise AgentIdentityAuthorizationError("Agent is not an owned personal adapter")
 
             content = {
                 "agent_id": str(agent.id), "display_name": name, "mission": mission,
                 "responsibility_summary": responsibility, "operational_instructions": instructions,
-                "agent_team_id": None, "execution_profile_id": None,
-                "allowed_subagent_ids": None, "capability_ceiling": ceiling,
+                "capability_ceiling": ceiling,
                 "wake_policy": wake, "budget_policy": budget, "concurrency_policy": concurrency,
                 "model_overrides": model_overrides, "tool_ids": tool_ids,
                 "delegate_policy": delegate_policy,
@@ -2030,6 +2063,11 @@ class AgentIdentityService:
                     AgentRevision.idempotency_key == revision_key,
                 ).with_for_update()
             )).scalar_one_or_none()
+            if replay_create and (
+                existing is None or existing.version != 1
+                or self._owned_adapter_profile(agent, existing, owner) != profile
+            ):
+                raise AgentIdentityConflictError("personal Agent creation does not match the initial revision")
             if existing is not None:
                 if (
                     not self._revision_content_matches(existing, content)
@@ -2044,8 +2082,7 @@ class AgentIdentityService:
                 revision = AgentRevision(
                     id=uuid4(), agent_id=agent.id, version=int(latest or 0) + 1,
                     display_name=name, mission=mission, responsibility_summary=responsibility,
-                    operational_instructions=instructions, agent_team_id=None,
-                    execution_profile_id=None, allowed_subagent_ids=None,
+                    operational_instructions=instructions,
                     capability_ceiling_json=ceiling, wake_policy_json=wake,
                     budget_policy_json=budget, concurrency_policy_json=concurrency,
                     model_overrides=model_overrides, tool_ids=tool_ids,
@@ -2055,10 +2092,13 @@ class AgentIdentityService:
                 session.add(revision)
                 await session.flush()
             self._assert_revision_content_hash(revision)
-            if requested_agent is None:
-                agent.state = "active"
-            agent.display_name = name
-            agent.updated_at = datetime.utcnow()
+            # A delayed retry must not roll the displayed name or lifecycle back
+            # to an earlier revision after a newer save.
+            if existing is None:
+                if requested_agent is None:
+                    agent.state = "active"
+                agent.display_name = name
+                agent.updated_at = datetime.utcnow()
             await session.commit()
             return {
                 "agent_id": str(agent.id), "display_name": name, "state": str(agent.state),
@@ -2084,7 +2124,10 @@ class AgentIdentityService:
         try:
             await self._assert_active_human_owner(session, owner)
             agents = (await session.execute(
-                select(Agent).where(Agent.created_by == owner, Agent.state == "active")
+                select(Agent).where(
+                    Agent.created_by == owner, Agent.state == "active",
+                    Agent.idempotency_key.startswith(f"personal-adapter:{owner}:agent:"),
+                )
                 .order_by(Agent.updated_at.desc()).limit(100)
             )).scalars().all()
             result = []
@@ -2093,10 +2136,7 @@ class AgentIdentityService:
                     select(AgentRevision).where(AgentRevision.agent_id == agent.id)
                     .order_by(AgentRevision.version.desc()).limit(1)
                 )).scalar_one_or_none()
-                if revision is None or revision.model_overrides is None or revision.tool_ids is None:
-                    continue
-                profile = next((key for key, value in _PERSONAL_ADAPTER_PROFILE_CAPABILITIES.items()
-                                if set(value) == set(revision.capability_ceiling_json or [])), None)
+                profile = self._owned_adapter_profile(agent, revision, owner)
                 if profile is None:
                     continue
                 result.append({
@@ -2119,20 +2159,38 @@ class AgentIdentityService:
 
     list_agent_revisions = list_revisions
 
+    async def get_editable_revision(self, agent_id: Any, revision_id: Any, *, actor_user_id: Any) -> dict[str, Any]:
+        aid = _uuid(agent_id, "agent_id")
+        rid = _uuid(revision_id, "agent_revision_id")
+        session = await self._session()
+        try:
+            agent = await session.get(Agent, aid)
+            if agent is None:
+                raise AgentIdentityNotFoundError("Agent not found")
+            await self._assert_agent_editor(session, agent, actor_user_id)
+            row = await session.get(AgentRevision, rid)
+            if row is None or row.agent_id != aid:
+                raise AgentIdentityNotFoundError("Agent revision not found")
+            return {"revision_id": str(row.id), "version": row.version, "content_hash": row.content_hash,
+                    "mission": row.mission, "responsibility_summary": row.responsibility_summary,
+                    "operational_instructions": row.operational_instructions}
+        finally:
+            await session.close()
+
     async def get_revision(self, revision_id: Any) -> dict[str, Any] | None:
         rid = _uuid(revision_id, "agent_revision_id")
         session = await self._session()
         try:
             row = await session.get(AgentRevision, rid)
-            return self._revision_projection(row) if row else None
+            if row is None:
+                return None
+            return self._revision_projection(row)
         finally:
             await session.close()
 
     get_agent_revision = get_revision
 
     async def upsert_organization_profile(self, *, agent_id: Any, payload: Mapping[str, Any], actor_user_id: Any) -> dict[str, Any]:
-        if not Features.is_enabled("virtual_company"):
-            raise AgentIdentityFeatureDisabledError("virtual company features are disabled")
         aid = _uuid(agent_id, "agent_id")
         session = await self._session()
         try:
@@ -2297,6 +2355,72 @@ class AgentIdentityService:
             actor_user_id=actor_user_id, values={"role": normalized_role, "permissions": normalized_permissions, "active_from": active_from, "active_until": active_until},
         )
 
+    async def task_assignment_projection(self, *, task_id: Any, actor_user_id: Any) -> dict[str, Any]:
+        """Read the canonical relation through Task read ACL, without an Agent scan."""
+        from ..memory.project_repository import ProjectRepository
+
+        tid = _uuid(task_id, "task_id")
+        actor = _uuid(actor_user_id, "actor_user_id")
+        session = await self._session()
+        try:
+            task = await session.get(Task, tid)
+            if task is None or task.deleted_at is not None:
+                raise AgentIdentityNotFoundError("Task not found")
+            initial_project_id = task.project_id
+            project = await ProjectRepository.get_by_id(session, initial_project_id)
+            if project is None:
+                raise AgentIdentityNotFoundError("Project not found")
+            if not await ProjectRepository.has_permission(
+                session, project_id=initial_project_id, user_id=actor, permission="read"
+            ):
+                raise AgentIdentityAuthorizationError("Project permission denied")
+            can_manage = False
+            if Features.autonomous_agent_runtime():
+                try:
+                    await self._assert_admin(session, actor)
+                    can_manage = True
+                except AgentIdentityAuthorizationError:
+                    pass
+            # Include scheduled and elapsed active rows, not just effective ones:
+            # deleting a checkbox must never silently revoke another role/window.
+            rows = (await session.execute(
+                select(AgentTaskAssignment, Agent.display_name)
+                .join(Agent, Agent.id == AgentTaskAssignment.agent_id)
+                .where(AgentTaskAssignment.task_id == tid, AgentTaskAssignment.state == "active")
+                .order_by(AgentTaskAssignment.created_at, AgentTaskAssignment.id)
+                .limit(501)
+            )).all()
+            current_task = (await session.execute(
+                select(Task.project_id, Task.deleted_at).where(Task.id == tid)
+            )).one_or_none()
+            if (
+                current_task is None
+                or current_task.deleted_at is not None
+                or current_task.project_id != initial_project_id
+            ):
+                raise AgentIdentityNotFoundError("Task not found")
+            truncated = len(rows) > 500
+            return {
+                "task_id": str(tid),
+                "can_manage": can_manage and not truncated,
+                "truncated": truncated,
+                "assignments": [
+                    {**row.to_safe_dict(), "display_name": name}
+                    for row, name in rows[:500]
+                ],
+            }
+        finally:
+            await session.close()
+
+    @staticmethod
+    async def _touch_assigned_task(session, task_id: Any) -> None:
+        # Relationship writes do not trigger Task.onupdate. The lock and marker
+        # are in the assignment transaction so task delta sync sees the change.
+        task = await session.get(Task, task_id, with_for_update=True)
+        if task is None or task.deleted_at is not None:
+            raise AgentIdentityNotFoundError("Task not found")
+        task.updated_at = datetime.utcnow()
+
     async def create_task_assignment(self, *, agent_id: Any, task_id: Any, assignment_role: Any = "executor", active_from: Any = None, active_until: Any = None, actor_user_id: Any) -> dict[str, Any]:
         role = _text(assignment_role, "assignment_role", max_length=16)
         if role not in {"owner", "executor", "reviewer", "observer"}:
@@ -2307,6 +2431,7 @@ class AgentIdentityService:
             actor_user_id=actor_user_id, values={"assignment_role": role, "active_from": active_from, "active_until": active_until},
         )
 
+    # edition:personal begin sns
     async def create_persona_operator_assignment(self, *, agent_id: Any, persona_id: Any, role: Any = "operator", is_primary: bool = False, capability_ceiling: Any = None, active_from: Any = None, active_until: Any = None, actor_user_id: Any) -> dict[str, Any]:
         role_text = _text(role, "role", max_length=16)
         if role_text not in {"operator", "strategist", "researcher", "creator", "analyst", "publisher"}:
@@ -2318,8 +2443,6 @@ class AgentIdentityService:
         )
 
     async def update_persona_operator_ceiling(self, *, agent_id: Any, assignment_id: Any, capability_ceiling: Any, expected_capability_ceiling: Any, actor_user_id: Any) -> dict[str, Any]:
-        if not Features.is_enabled("virtual_company"):
-            raise AgentIdentityFeatureDisabledError("virtual company features are disabled")
         aid = _uuid(agent_id, "agent_id")
         rid = _uuid(assignment_id, "assignment_id")
         ceiling = _capability_list(capability_ceiling)
@@ -2350,10 +2473,9 @@ class AgentIdentityService:
             raise
         finally:
             await session.close()
+    # edition:personal end sns
 
     async def _create_assignment(self, model: Any, *, agent_id: Any, target_id: Any, target_model: Any, target_label: str, actor_user_id: Any, values: dict[str, Any]) -> dict[str, Any]:
-        if not Features.is_enabled("virtual_company"):
-            raise AgentIdentityFeatureDisabledError("virtual company features are disabled")
         aid = _uuid(agent_id, "agent_id")
         tid = _uuid(target_id, f"{target_label.lower()}_id")
         active_from = _when(values.pop("active_from", None), "active_from")
@@ -2385,6 +2507,8 @@ class AgentIdentityService:
                 "active_until": active_until,
                 **values,
             }
+            if model is AgentTaskAssignment:
+                await self._touch_assigned_task(session, tid)
             row = model(**kwargs)
             session.add(row)
             await session.flush()
@@ -2430,6 +2554,8 @@ class AgentIdentityService:
             # intentionally denied so a new human grant is required.
             if str(row.state or "") != "active" and target_state == "active":
                 raise AgentIdentityConflictError("inactive assignments cannot be reactivated")
+            if model is AgentTaskAssignment and row.state != target_state:
+                await self._touch_assigned_task(session, row.task_id)
             row.state = target_state
             row.updated_at = datetime.utcnow()
             result = row.to_safe_dict()
@@ -2485,3 +2611,4 @@ def __getattr__(name: str):
         globals()[name] = value
         return value
     raise AttributeError(name)
+

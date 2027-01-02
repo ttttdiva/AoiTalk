@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { HelpPopover } from "@/components/ui/help-popover";
+import { describeSettingsSaveError } from "@/components/settings/settings-connection";
 import { BootstrapRunner, journalKey, newJournal, parseBootstrapPlan,
   type BootstrapJournal, type BootstrapPlan, type BootstrapResult } from "@/lib/mediaops-bootstrap";
 
@@ -39,7 +40,7 @@ export function MediaBootstrapImportPanel() {
       runner.current = next; setPlan(parsed); setSavedCount(Object.keys(journal.bindings).length);
       setMessage("ファイル検証済み。次に認証済みowner・現在のモデル経路・既存データとの差分を確認します");
     } catch (cause) {
-      if (selection.current === version) setError(cause instanceof Error ? cause.message : "ファイルを検証できませんでした");
+      if (selection.current === version) setError(describeSettingsSaveError(cause, "ファイルを検証できませんでした"));
     }
   };
   const execute = async (mode: "preview" | "apply" | "readback" | "initial" | "pause") => {
@@ -70,7 +71,7 @@ export function MediaBootstrapImportPanel() {
         }
       });
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "処理を継続できませんでした");
+      setError(describeSettingsSaveError(cause, "処理を継続できませんでした"));
       if (active.journal.pending) setMessage(`結果の照合が必要です: ${active.journal.pending.key}。再開時も同じ冪等キーを維持します`);
     } finally { busyRef.current = false; setBusy(false); }
   };

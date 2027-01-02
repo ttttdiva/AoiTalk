@@ -1,5 +1,4 @@
-import { employeeRequest } from "./agent-employees-api";
-import type { components } from "./api-types.gen";
+import { agentRequest } from "./agents-api";
 
 export type PersonaTeamSnapshot = {
   organization?: { display_name?: string };
@@ -21,20 +20,8 @@ export type PersonaTeamSnapshot = {
 export const personaWorkspaceApi = {
   async team(projectId: string): Promise<PersonaTeamSnapshot> {
     const query = new URLSearchParams({ scope: "project", project_id: projectId });
-    const value = await employeeRequest<PersonaTeamSnapshot>(`/api/operations/command-center?${query}`);
+    const value = await agentRequest<PersonaTeamSnapshot>(`/api/operations/command-center?${query}`);
     if (!value || !Array.isArray(value.agents) || !Array.isArray(value.current_work)) throw new Error("担当Agentと仕事の応答を照合できません。");
     return value;
   },
-  organization: async () => {
-    const value = await employeeRequest<components["schemas"]["OrganizationGraphResponse"]>("/api/agent-organization");
-    if (!value || !Array.isArray(value.nodes) || !Array.isArray(value.edges) || value.nodes.some(n => !n || typeof n !== "object") || value.edges.some(e => !e || typeof e !== "object")) throw new Error("組織の応答を照合できません。");
-    return value;
-  },
-  delegations: async () => {
-    const value = await employeeRequest<components["schemas"]["DelegationListResponse"]>("/api/agent-delegations?limit=200");
-    if (!value || !Array.isArray(value.delegations) || value.delegations.some(d => !d || typeof d.id !== "string" || !d.phases || typeof d.phases !== "object" || !d.artifacts || typeof d.artifacts !== "object" || !d.readiness || typeof d.readiness.ready !== "boolean")) throw new Error("委託の応答を照合できません。");
-    return value;
-  },
-  delegationArtifact: (delegationId: string, artifactId: string) => employeeRequest<components["schemas"]["DelegationArtifactResponse"]>(`/api/agent-delegations/${encodeURIComponent(delegationId)}/artifacts/${encodeURIComponent(artifactId)}`),
-  delegation: (id: string) => employeeRequest<components["schemas"]["DelegationResponse"]>(`/api/agent-delegations/${encodeURIComponent(id)}`),
 };

@@ -68,7 +68,6 @@ from ..memory.models import (
     TimeEntry,
 )
 from ..memory.project_repository import ProjectRepository
-from ..services.agent_root_lifecycle import attach_private_root_metadata
 from ..services.docs_acl import (
     batch_sync_node_access,
     docs_node_renderable_predicate,
@@ -309,6 +308,10 @@ def _conversation_visibility(ctx: _Ctx) -> Any:
 
 
 async def _load_conversation_sessions(session: AsyncSession, ctx: _Ctx, ids: list[str]) -> Found:
+    from sqlalchemy.orm import selectinload
+
+    from ..memory.conversation_repository import viewer_last_read_at
+
     uuids = [u for u in map(_uuid, ids) if u is not None]
     existing = set(
         (await session.execute(select(ConversationSession.id).where(ConversationSession.id.in_(uuids))))
@@ -317,21 +320,26 @@ async def _load_conversation_sessions(session: AsyncSession, ctx: _Ctx, ids: lis
     )
     stmt = (
         select(ConversationSession)
+        .options(selectinload(ConversationSession.participants))
         .where(ConversationSession.id.in_(uuids), _conversation_visibility(ctx))
-        .add_columns(_conversation_session_event_expression().label(_CONVERSATION_EVENT_ATTR))
+        .add_columns(_conversation_session_event_expression(ctx.actor).label(_CONVERSATION_EVENT_ATTR))
     )
     rows = _conversation_rows_with_event(await session.execute(stmt))
-    await attach_private_root_metadata(session, rows)
+    actor_id = str(ctx.actor)
     live = [row for row in rows if row.deleted_at is None]
     projections = await _project_sync_conversation_statuses(
         session,
         [str(row.id) for row in live],
-        {str(row.id): row.last_read_at for row in live},
+        {str(row.id): viewer_last_read_at(row, actor_id) for row in live},
     )
     found: Found = {str(sid): (None, []) for sid in existing}
     for row in rows:
         found[str(row.id)] = (
-            _conversation_session_payload(row, status_projection=projections.get(str(row.id))),
+            _conversation_session_payload(
+                row,
+                status_projection=projections.get(str(row.id)),
+                viewer_user_id=actor_id,
+            ),
             [ctx.user_key],
         )
     return found

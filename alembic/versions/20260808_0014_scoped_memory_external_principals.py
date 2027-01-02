@@ -1,6 +1,6 @@
 """Add durable settings for external Scoped Memory principals.
 
-External integrations (currently Discord) use a namespaced string owner key
+External integrations use a namespaced string owner key
 instead of a synthetic ``users`` row.  Context memory and job ownership already
 use bounded string columns, so this migration adds only the small settings
 store needed for opt-in/opt-out persistence.

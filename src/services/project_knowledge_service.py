@@ -132,8 +132,10 @@ async def attach_project_knowledge_ref(
     relation_type: str = "related",
     priority: int = 100,
     actor_user_id: UUID | str,
+    expected_ref_id: UUID | None = None,
+    expected_priority: int | None = None,
 ) -> dict[str, Any]:
-    """Attach one ACL-visible KnowledgeNode to a Project."""
+    """Attach a readable node or conditionally reprioritize the same existing link."""
 
     project_uuid = _uuid(project_id, field="project_id")
     node_uuid = _uuid(knowledge_node_id, field="knowledge_node_id")
@@ -158,12 +160,48 @@ async def attach_project_knowledge_ref(
                     "knowledge node not found or inaccessible"
                 )
 
-        existing = await session.scalar(
-            select(ProjectKnowledgeRef).where(
-                ProjectKnowledgeRef.project_id == project_uuid,
-                ProjectKnowledgeRef.knowledge_node_id == node_uuid,
-            )
+        if (expected_ref_id is None) != (expected_priority is None):
+            raise ValueError("関連付けのIDと変更前の優先度を両方指定してください。")
+        statement = select(ProjectKnowledgeRef).where(
+            ProjectKnowledgeRef.project_id == project_uuid,
+            ProjectKnowledgeRef.knowledge_node_id == node_uuid,
         )
+        if expected_ref_id is not None:
+            # Serialize with project and Docs writers in their lock order. The
+            # initial access checks may have populated the identity map before
+            # another transaction committed a rename or visibility change.
+            project = await session.get(
+                Project, project_uuid, with_for_update=True, populate_existing=True
+            )
+            if project is None or project.deleted_at is not None:
+                raise ProjectKnowledgeNotFound("project not found")
+            node = await session.get(
+                KnowledgeNode, node_uuid, with_for_update=True, populate_existing=True
+            )
+            if node is None:
+                raise ProjectKnowledgeNotFound("knowledge node not found or inaccessible")
+            existing = await session.scalar(
+                statement.with_for_update().execution_options(populate_existing=True)
+            )
+            # Membership and shares may have changed while any lock was
+            # pending. Do not expose even a conflict or title before checking.
+            await _authorized_project(session, project_uuid, actor_uuid, write=True)
+            if node.archived_at is not None or not await can_read_node(session, node, actor_uuid):
+                raise ProjectKnowledgeNotFound("knowledge node not found or inaccessible")
+            if (
+                existing is None
+                or existing.id != expected_ref_id
+                or existing.priority != expected_priority
+                or existing.relation_type != relation
+                or relation == "canonical"
+            ):
+                raise ProjectKnowledgeConflict("関連資料が変更されています。再取得してください。")
+            existing.priority = normalized_priority
+            existing.updated_at = datetime.utcnow()
+            result = _ref_dict(existing, node)
+            await session.commit()
+            return result
+        existing = await session.scalar(statement)
         if existing is not None:
             raise ProjectKnowledgeConflict("project knowledge reference already exists")
 
@@ -265,6 +303,7 @@ async def resolve_project_knowledge(
     *,
     project_id: UUID | str,
     actor_user_id: UUID | str,
+    include_ref_ids: bool = False,
 ) -> dict[str, list[dict[str, Any]]]:
     """Resolve canonical Project Docs plus visible related references."""
 
@@ -328,6 +367,8 @@ async def resolve_project_knowledge(
                     canonical_nodes.append(payload)
                     seen_canonical.add(node.id)
             else:
+                if include_ref_ids:
+                    payload["ref_id"] = str(ref.id)
                 related_nodes.append(payload)
         return {
             "canonical_nodes": canonical_nodes,

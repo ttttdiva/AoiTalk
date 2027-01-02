@@ -41,6 +41,17 @@ RouteResolver = Callable[..., Mapping[str, Any] | None]
 CallbackResult = TypeVar("CallbackResult")
 
 
+#: Routing profile selected for a pooled role, and providers reached remotely.
+_POOL_PROFILE = ""
+_REMOTE_PROVIDERS: frozenset[str] = frozenset()
+# edition:personal begin free-team
+_POOL_PROFILE = "free-team"
+# edition:personal end free-team
+# edition:personal begin personal-ai
+_REMOTE_PROVIDERS = frozenset({"muse-remote"})
+# edition:personal end personal-ai
+
+
 class BakeoffRunnerCallback(Protocol):
     """Protocol accepted by :class:`ModelBakeoffRunner`.
 
@@ -985,7 +996,7 @@ def _route_for_role(
         if not pool_id:
             raise ValueError("agent pool route is unavailable")
         result.setdefault("provider", "routing-profile")
-        result.setdefault("model", "free-team")
+        result.setdefault("model", _POOL_PROFILE)
         result.setdefault("backend", "api")
         return result
     provider = _as_text(result.get("provider")).lower()
@@ -994,7 +1005,7 @@ def _route_for_role(
         raise ValueError("agent role route is unavailable")
     result.setdefault(
         "backend",
-        "remote" if provider == "muse-remote" else "cli" if provider.endswith("-cli") else "api",
+        "remote" if provider in _REMOTE_PROVIDERS else "cli" if provider.endswith("-cli") else "api",
     )
     return result
 
@@ -1099,7 +1110,7 @@ class ModelBakeoffRunner:
                 route["model"] = model_id
         if not _as_text(route.get("model")):
             if _as_text(route.get("kind")).lower() == "pool":
-                route["model"] = "free-team"
+                route["model"] = _POOL_PROFILE
             else:
                 route["model"] = model_id
         if self.route_resolver is not None:

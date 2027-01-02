@@ -11,6 +11,59 @@ from typing import Any, Callable, Dict, List, Optional
 
 
 MODEL_PROVIDER_OPTIONS_CONFIG_KEY = "openrouter.model_provider_options"
+
+# The values OpenRouter documents for the request's ``reasoning.effort`` (Chat Completions).  ``none`` disables reasoning and is refused by models
+# whose reasoning is mandatory, so a router must not be given it; the set is closed here so a typo never reaches the wire.
+OPENROUTER_REASONING_EFFORTS = ("max", "xhigh", "high", "medium", "low", "minimal", "none")
+
+
+def normalize_openrouter_reasoning_effort(value: Any) -> str:
+    """The effort in the closed set (lower case), ``""`` for an empty value; ``ValueError`` for anything else (never a guess)."""
+
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError("OpenRouter reasoning effort must be a string")
+    text = value.strip().casefold()
+    if not text:
+        return ""
+    if text not in OPENROUTER_REASONING_EFFORTS:
+        raise ValueError(f"Unsupported OpenRouter reasoning effort; expected one of {OPENROUTER_REASONING_EFFORTS}")
+    return text
+
+
+def enforce_openrouter_zero_price(extra_body: Any, config: Any = None, model: str | None = None) -> Dict[str, Any]:
+    """Force the complimentary endpoint policy after all other routing options."""
+    body = dict(extra_body) if isinstance(extra_body, dict) else {}
+    from .route_billing import paid_send_permitted
+    if paid_send_permitted(config, "openrouter", model):
+        return body
+    provider = body.get("provider")
+    provider = dict(provider) if isinstance(provider, dict) else {}
+    provider["allow_fallbacks"] = False
+    provider["max_price"] = dict.fromkeys(("prompt", "completion", "request", "image"), 0)
+    body["provider"] = provider
+    return body
+
+
+def openrouter_reasoning_option(config: Any) -> Dict[str, Any]:
+    """The ``reasoning`` object a client was opted in to, ``{}`` when it was not (or the stored value is not in the closed set).
+
+    The target factory writes ``reasoning`` into ``openrouter.request_extra_body`` ONLY for a caller that opted in explicitly (Project Automation).
+    The native runtime copies that whole dict; the manager's plain generation (Overview, memory extraction) does not, so it reads this one key here.
+    """
+
+    body = _config_get(config, "openrouter.request_extra_body", None)
+    reasoning = body.get("reasoning") if isinstance(body, dict) else None
+    if not isinstance(reasoning, dict):
+        return {}
+    try:
+        effort = normalize_openrouter_reasoning_effort(reasoning.get("effort"))
+    except ValueError:
+        return {}
+    return {"effort": effort} if effort else {}
+
+
 _PROVIDER_SLUG_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]*$")
 _PROVIDER_OPTION_KEYS = {
     "only",
@@ -155,7 +208,7 @@ def merge_provider_options_into_extra_body(
 ) -> Dict[str, Any]:
     """Merge a model policy into an existing OpenRouter extra_body.
 
-    Existing provider constraints (for example the free-team zero-price
+    Existing provider constraints (for example the zero-price
     constraint) remain authoritative while model-level fields are preserved.
     """
 

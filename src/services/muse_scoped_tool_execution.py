@@ -138,6 +138,7 @@ import math
 import os
 import re
 import sqlite3
+from ..utils import sqlite_connection
 import time
 import uuid
 from dataclasses import dataclass
@@ -483,7 +484,7 @@ class MuseScopedToolExecutor:
         return parent / journal_path.name
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(
+        conn = sqlite_connection.connect(
             str(self._journal_path), timeout=_SQLITE_TIMEOUT_SECONDS, isolation_level=None
         )
         conn.execute(f"PRAGMA busy_timeout = {int(_SQLITE_TIMEOUT_SECONDS * 1000)}")
@@ -922,7 +923,7 @@ def read_muse_tool_receipt_diagnostics(
 
     connection: sqlite3.Connection | None = None
     try:
-        connection = sqlite3.connect(
+        connection = sqlite_connection.connect(
             path.as_uri() + "?mode=ro",
             uri=True,
             timeout=_SQLITE_TIMEOUT_SECONDS,

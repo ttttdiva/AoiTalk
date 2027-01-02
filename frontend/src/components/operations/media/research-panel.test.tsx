@@ -509,7 +509,7 @@ describe("MediaResearchPanel", () => {
       decisionPage(candidate.id),
     );
     vi.mocked(mediaResearchApi.triageCandidate).mockRejectedValue(
-      new MediaResearchApiError("candidate changed", { status: 409 }),
+      new MediaResearchApiError("候補が変更されました", { status: 409 }),
     );
 
     render(<MediaResearchPanel />);
@@ -522,7 +522,7 @@ describe("MediaResearchPanel", () => {
     await userEvent.click(screen.getByRole("button", { name: "採用" }));
 
     await waitFor(() => {
-      expect(screen.getByRole("alert")).toHaveTextContent("candidate changed");
+      expect(screen.getByRole("alert")).toHaveTextContent("候補が変更されました");
       expect(screen.getByLabelText("Candidate decision reason")).toHaveValue(reason);
       expect(screen.getByTestId("candidate-status-candidate-id")).toHaveTextContent("Pending");
       expect(mediaResearchApi.triageCandidate).toHaveBeenCalledTimes(1);

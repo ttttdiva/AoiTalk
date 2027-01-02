@@ -46,13 +46,6 @@ from ..tools.registry import ToolRegistry
 from .agent_runtime import (
     OpenAIToolCallLoopResult,
     OpenAIToolCallRecord,
-    dialogue_provider_invocation_budget,
-    dialogue_provider_latest_usage,
-    dialogue_provider_observed_tokens,
-    dialogue_provider_observed_output,
-    dialogue_provider_usage_with_rate_card,
-    dialogue_provider_wire_max_output_tokens,
-    get_current_dialogue_budget_scope,
     run_openai_tool_call_loop,
 )
 from .context_budget import (
@@ -78,23 +71,21 @@ from .openai_compatible_local_profiles import (
     llama_cpp_reasoning_effort_metadata,
     llama_cpp_reasoning_effort_request_extra_body,
 )
-from .openrouter_provider_routing import merge_provider_options_into_extra_body
+from .openrouter_provider_routing import enforce_openrouter_zero_price, merge_provider_options_into_extra_body
 from .unified_turn_runtime import run_cli_tool_call_loop
 from .cli_backends.base import CLIBackendBase
 from .generation_cancellation import (
     GenerationInterrupted,
-    get_current_generation_cancellation,
 )
 from .worker_report import (
     WORKER_REPORT_SCHEMA_VERSION,
     normalize_worker_report,
     parent_publication_metadata,
 )
-from .tool_policy import reset_current_agent_team_role, set_current_agent_team_role
 
 logger = logging.getLogger(__name__)
 
-def _create_openai_transport_client(*, base_url: str, api_key: str) -> OpenAI:
+def _create_openai_transport_client(*, base_url: str, api_key: str, http_client=None) -> OpenAI:
     """Construct an OpenAI-compatible client without implicit retries.
 
     The production SDK exposes ``max_retries``; a few embedding/test clients
@@ -118,6 +109,8 @@ def _create_openai_transport_client(*, base_url: str, api_key: str) -> OpenAI:
         supports_max_retries = True
     if supports_max_retries:
         kwargs["max_retries"] = 0
+    if http_client is not None:
+        kwargs["http_client"] = http_client
     return OpenAI(**kwargs)
 
 
@@ -410,46 +403,6 @@ class SpecialistDelegationRunner:
         # so aliases can never leak across users/sessions.
         self._privacy_gateway: OutboundPrivacyGateway | None = None
         self._privacy_gateway_key: tuple[str, str] | None = None
-        # AgentDialogue provider budget is inherited through a turn-local
-        # scope.  A child uses the parent's ledger/reservation boundary while
-        # keeping its own provider identity and cancellation/binding context.
-        inherited_budget_scope = get_current_dialogue_budget_scope()
-        self._agent_dialogue_budget_scope = inherited_budget_scope
-        self._agent_dialogue_parent_run_id = (
-            inherited_budget_scope.parent_run_id
-            if inherited_budget_scope is not None
-            else None
-        )
-        self._agent_dialogue_execution_binding = (
-            inherited_budget_scope.execution_binding
-            if inherited_budget_scope is not None
-            else None
-        )
-        self._agent_dialogue_cancellation = get_current_generation_cancellation()
-        self._agent_dialogue_turn_ledger = (
-            inherited_budget_scope.ledger if inherited_budget_scope is not None else None
-        )
-        inherited_budget_client = (
-            inherited_budget_scope.client if inherited_budget_scope is not None else None
-        )
-        inherited_budget = getattr(
-            inherited_budget_client,
-            "_agent_dialogue_budget",
-            None,
-        )
-        self._agent_dialogue_budget = (
-            dict(inherited_budget) if isinstance(inherited_budget, Mapping) else None
-        )
-        if (
-            isinstance(self._agent_dialogue_budget, Mapping)
-            and self._agent_dialogue_budget.get("max_cost_micros") is not None
-        ):
-            child_card = self._specialist_provider_rate_card()
-            child_budget = dict(self._agent_dialogue_budget)
-            child_budget["server_rate_card"] = (
-                dict(child_card) if isinstance(child_card, Mapping) else None
-            )
-            self._agent_dialogue_budget = child_budget
         # The provider request itself is the canonical review boundary.  The
         # legacy approval helpers remain available for embedders/tests that
         # call them directly, but normal specialist execution defers review to
@@ -553,6 +506,9 @@ class SpecialistDelegationRunner:
 
         def send_request(outbound: dict[str, Any]) -> Any:
             nonlocal request_started, request_reserved
+            if self.provider == "openrouter":
+                outbound = dict(outbound)
+                outbound["extra_body"] = enforce_openrouter_zero_price(outbound.get("extra_body"), self.config, outbound.get("model"))
             if run_budget is not None and not run_budget.begin_provider_request():
                 failure = run_budget.failure
                 if failure is not None:
@@ -572,7 +528,7 @@ class SpecialistDelegationRunner:
                     request_reserved = False
                 raise
 
-        from ..services.free_team_service import openai_credential_identity
+        from .openai_admission import credential_identity as openai_credential_identity
         try:
             response = gateway.execute_sync(
                 payload,
@@ -664,48 +620,12 @@ class SpecialistDelegationRunner:
 
             self.config = TargetConfig(self.config, overrides)
 
-    def _get_agent_configs(self) -> tuple[dict[str, Any], dict[str, Any]]:
-        agents_config = _config_get(self.config, "agents", {}) or {}
-        if not isinstance(agents_config, dict):
-            return {}, {}
-
-        domain_config = agents_config.get(self.domain_key, {}) or {}
-        if not isinstance(domain_config, dict):
-            domain_config = {}
-
-        return agents_config, domain_config
-
     @staticmethod
     def _active_repository_run_scope() -> Any:
-        """Return a trusted lower scope, adapting an active harness scope.
+        """Return the active repository run scope, if present."""
+        from ..security.agent_run_scope import get_current_run_scope
 
-        A parent normally injects both scopes into ``project_context``.  A
-        direct child invocation may instead inherit the ContextVars; when only
-        the server-issued HarnessExecutionScope is present, adapt it to the
-        repository AgentRunScope expected by ``CLIBackendBase``.  No raw
-        model/project payload is accepted here.
-        """
-
-        try:
-            from ..security.agent_run_scope import get_current_run_scope
-
-            scope = get_current_run_scope()
-        except Exception:
-            scope = None
-        if scope is not None:
-            return scope
-        try:
-            from ..security.harness_execution_scope import (
-                HarnessExecutionScope,
-                get_current_harness_execution_scope,
-            )
-
-            upper = get_current_harness_execution_scope()
-            if isinstance(upper, HarnessExecutionScope):
-                return upper.to_agent_run_scope()
-        except Exception:
-            pass
-        return None
+        return get_current_run_scope()
 
     def _main_provider(self) -> str:
         provider = str(_config_get(self.config, "llm_provider", "openai")).strip().lower()
@@ -961,7 +881,7 @@ class SpecialistDelegationRunner:
         if openai_api_key:
             os.environ["OPENAI_API_KEY"] = openai_api_key
         if gemini_api_key:
-            os.environ["GOOGLE_API_KEY"] = gemini_api_key
+            os.environ["GEMINI_API_KEY"] = gemini_api_key
 
     def _get_mcp_config(
         self,
@@ -1150,141 +1070,7 @@ class SpecialistDelegationRunner:
             agent_name=self.display_name,
         )
 
-    def _reserve_dialogue_provider_call(
-        self,
-        user_input: str,
-        requested: int | None,
-    ) -> tuple[str, int] | None:
-        """Atomically reserve one child provider invocation from the parent."""
 
-        from .image_budget import initial_image_tokens
-
-        # This child path has no verified image payload to rebind and no
-        # image-cost receipt fence; never reuse the parent's image proof.
-        if initial_image_tokens() is not None:
-            return None
-        ledger = getattr(self, "_agent_dialogue_turn_ledger", None)
-        budget = getattr(self, "_agent_dialogue_budget", None)
-        if ledger is None or not isinstance(budget, Mapping):
-            return None
-        if bool(getattr(ledger, "usage_unknown", False)):
-            return None
-        invocation = dialogue_provider_invocation_budget(
-            self,
-            user_input=user_input,
-            requested=requested,
-        )
-        try:
-            cap = max(0, int(invocation.get("max_output_tokens") or 0))
-        except (TypeError, ValueError, OverflowError):
-            cap = 0
-        total_tokens = (
-            budget.get("remaining_tokens")
-            if budget.get("remaining_tokens") is not None
-            else budget.get("max_tokens")
-        )
-        output_tokens = budget.get("provider_max_output_tokens")
-        try:
-            total_tokens = (
-                max(0, int(total_tokens)) if total_tokens is not None else None
-            )
-        except (TypeError, ValueError, OverflowError):
-            total_tokens = None
-        observed = dialogue_provider_observed_tokens(self, ledger)
-        output_observed = dialogue_provider_observed_output(ledger)
-        if output_tokens not in (None, ""):
-            if output_observed is None:
-                return None
-            try:
-                output_tokens = max(0, int(output_tokens))
-            except (TypeError, ValueError, OverflowError):
-                return None
-            cap = min(
-                cap,
-                max(0, output_tokens - output_observed - int(ledger.reserved_tokens or 0)),
-            )
-        if (
-            total_tokens is not None
-            and observed is None
-            and getattr(ledger, "usage_records", None)
-        ):
-            return None
-        observed = observed or 0
-        if total_tokens is not None:
-            input_tokens = max(0, int(invocation.get("input_tokens") or 0))
-            cap = min(cap, max(0, total_tokens - observed - input_tokens))
-        if cap <= 0:
-            return None
-        reservation_cost = 0
-        if invocation.get("cap_source") == "cost":
-            try:
-                reservation_cost = max(
-                    0,
-                    int(invocation.get("output_cost_per_token_micros") or 0)
-                    * cap,
-                )
-            except (TypeError, ValueError, OverflowError):
-                reservation_cost = 0
-        total_cost = budget.get("provider_reserved_cost_micros") or budget.get(
-            "max_cost_micros"
-        )
-        try:
-            total_cost = max(0, int(total_cost)) if total_cost is not None else None
-        except (TypeError, ValueError, OverflowError):
-            total_cost = None
-        key = ledger.reserve_provider_budget(
-            cap,
-            total_tokens=total_tokens,
-            output_tokens=output_tokens if output_tokens not in (None, "") else None,
-            total_cost_micros=total_cost,
-            cost_micros=reservation_cost,
-        )
-        return (key, cap) if key is not None else None
-
-    def _specialist_provider_rate_card(self) -> Mapping[str, Any] | None:
-        """Resolve pricing for this child provider/model only."""
-
-        cached = getattr(self, "_agent_dialogue_provider_rate_card", None)
-        if cached is not None:
-            return cached if isinstance(cached, Mapping) else None
-        card: dict[str, Any] | None = None
-        try:
-            from ..services.pricing import get_pricing_engine
-            from ..services.pricing.catalog import PricingRuleSnapshot
-
-            engine = get_pricing_engine()
-            if not getattr(engine, "_loaded", False):
-                # Synchronous provider paths must use the canonical catalog
-                # without borrowing the parent's persisted rate card.
-                from ..services.pricing.engine import PricingEngine
-
-                engine = PricingEngine.from_catalog_file()
-            rule = engine.resolve(self.provider, self.model)
-            if isinstance(rule, PricingRuleSnapshot):
-                rates = dict(getattr(rule, "rates", {}) or {})
-                if not rates and getattr(rule, "tiers", None):
-                    first = next(iter(rule.tiers), {})
-                    rates = dict(first.get("rates") or {}) if isinstance(first, Mapping) else {}
-                input_rate = rates.get("input")
-                output_rate = rates.get("output")
-                if input_rate is not None and output_rate is not None:
-                    from decimal import Decimal
-
-                    card = {
-                        "provider": str(self.provider),
-                        "model": str(self.model),
-                        "input_per_1k": str(Decimal(str(input_rate)) / Decimal(1000)),
-                        "output_per_1k": str(Decimal(str(output_rate)) / Decimal(1000)),
-                        "currency": "USD",
-                    }
-                    if rates.get("cached_input") is not None:
-                        card["cached_per_1k"] = str(
-                            Decimal(str(rates["cached_input"])) / Decimal(1000)
-                        )
-        except Exception:
-            card = None
-        self._agent_dialogue_provider_rate_card = card
-        return card
 
     def _persist_specialist_usage(
         self,
@@ -1300,32 +1086,18 @@ class SpecialistDelegationRunner:
     ) -> bool:
         """Normalize and persist one provider-confirmed specialist request."""
 
-        ledger = getattr(self, "_agent_dialogue_turn_ledger", None)
         if usage is None:
-            if ledger is not None:
-                ledger.mark_usage_unknown()
             return False
         provider_name = str(provider or self.provider or "").strip().lower()
         model_name = str(model or self.model or "").strip()
         if not provider_name or not model_name:
             return False
         try:
-            rate_card = (
-                self._specialist_provider_rate_card()
-                if isinstance(getattr(self, "_agent_dialogue_budget", None), Mapping)
-                and getattr(self, "_agent_dialogue_budget", {}).get("max_cost_micros") is not None
-                else None
-            )
-            priced_usage = dialogue_provider_usage_with_rate_card(usage, rate_card)
             normalized = normalize_usage(
-                priced_usage or usage,
+                usage,
                 provider=provider_name,
                 resolved_model=resolved_model,
             )
-            if isinstance(priced_usage, Mapping) and priced_usage.get("cost_micros") is not None:
-                normalized["cost_micros"] = int(priced_usage["cost_micros"])
-                if priced_usage.get("cost_currency") not in (None, ""):
-                    normalized["cost_currency"] = str(priced_usage["cost_currency"])
             if not normalized:
                 return False
             # Do not turn a missing provider usage payload into a fabricated
@@ -1334,32 +1106,8 @@ class SpecialistDelegationRunner:
                 normalized.get("input_tokens") is None
                 and normalized.get("output_tokens") is None
             ):
-                if ledger is not None:
-                    ledger.mark_usage_unknown()
                 return False
-            if (
-                ledger is not None
-                and isinstance(getattr(self, "_agent_dialogue_budget", None), Mapping)
-                and getattr(self, "_agent_dialogue_budget", {}).get("max_cost_micros") is not None
-                and normalized.get("cost_micros") is None
-            ):
-                # A configured cost ceiling cannot safely continue with token
-                # usage whose child-specific provider/model price is unknown.
-                ledger.mark_usage_unknown()
             self._last_usage = dict(normalized)
-            if ledger is not None:
-                try:
-                    from ..services.agent_run_service import get_current_agent_run_id
-
-                    run_marker = str(get_current_agent_run_id() or "").strip() or "child"
-                except Exception:
-                    run_marker = "child"
-                ledger.record_usage(
-                    normalized,
-                    usage_key=ledger.next_provider_usage_key(
-                        f"specialist:{run_marker}"
-                    ),
-                )
             return persist_usage_sync(
                 self._usage_client(project_context=project_context),
                 provider=provider_name,
@@ -1370,8 +1118,6 @@ class SpecialistDelegationRunner:
                 is_streaming=bool(is_streaming),
             )
         except Exception:
-            if ledger is not None:
-                ledger.mark_usage_unknown()
             logger.debug(
                 "[%sDelegationRunner] usage persistence failed",
                 self.display_name,
@@ -1701,29 +1447,13 @@ class SpecialistDelegationRunner:
         ]
 
         def _create(messages_payload: list[dict[str, Any]]) -> str:
-            projected_output_tokens = dialogue_provider_wire_max_output_tokens(
-                self,
-                user_input=request,
-                requested=1024,
-            )
-            if projected_output_tokens is not None and projected_output_tokens <= 0:
-                raise RuntimeError("AgentDialogue provider budget is exhausted")
             api_kwargs: dict[str, Any] = {
                 "model": model,
                 "messages": messages_payload,
                 "temperature": 0,
-                "max_tokens": projected_output_tokens or 1024,
+                "max_tokens": 1024,
                 "response_format": {"type": "json_object"},
             }
-            reservation = self._reserve_dialogue_provider_call(
-                request,
-                projected_output_tokens,
-            )
-            child_ledger = getattr(self, "_agent_dialogue_turn_ledger", None)
-            if child_ledger is not None and reservation is None:
-                raise RuntimeError("AgentDialogue provider budget is exhausted")
-            if reservation is not None:
-                api_kwargs["max_tokens"] = reservation[1]
             reasoning_effort = ollama_reasoning_effort_for_mode(
                 model,
                 self._mode_preset,
@@ -1731,27 +1461,20 @@ class SpecialistDelegationRunner:
             if reasoning_effort:
                 api_kwargs["reasoning_effort"] = reasoning_effort
             started_at = time.perf_counter()
-            try:
-                response = self._execute_sync_model_request(
-                    client,
-                    api_kwargs,
-                    base_url=base_url,
-                    model=model,
-                    source_kind="specialist_model_request",
-                )
-                self._persist_specialist_response_usage(
-                    response,
-                    started_at=started_at,
-                    model=model,
-                    project_context=project_context,
-                    request_type="chat",
-                )
-            finally:
-                if reservation is not None:
-                    child_ledger.settle_provider_budget(
-                        reservation[0],
-                        _response_usage(response) if "response" in locals() else None,
-                    )
+            response = self._execute_sync_model_request(
+                client,
+                api_kwargs,
+                base_url=base_url,
+                model=model,
+                source_kind="specialist_model_request",
+            )
+            self._persist_specialist_response_usage(
+                response,
+                started_at=started_at,
+                model=model,
+                project_context=project_context,
+                request_type="chat",
+            )
             return self._privacy_gateway_for_turn().restore(
                 response.choices[0].message.content or ""
             )
@@ -1781,16 +1504,13 @@ class SpecialistDelegationRunner:
     def _openai_compatible_connection(self) -> tuple[str, str]:
         provider = self.provider
         if provider == "openai_compatible_local":
-            base_url = (
-                os.getenv("OPENAI_COMPATIBLE_LOCAL_BASE_URL")
-                or _config_get(self.config, "openai_compatible_local.base_url")
-                or "http://127.0.0.1:8080/v1"
+            from .openai_compatible_local_profiles import (
+                local_api_key_for_url,
+                openai_compatible_local_base_url,
             )
-            api_key = (
-                os.getenv("OPENAI_COMPATIBLE_LOCAL_API_KEY")
-                or _config_get(self.config, "openai_compatible_local.api_key")
-                or "dummy"
-            )
+
+            base_url = openai_compatible_local_base_url(self.config, model=self.model)
+            api_key = local_api_key_for_url(self.config, base_url) or "dummy"
         elif provider == "sglang":
             base_url = resolve_sglang_base_url(self.config)
             api_key = (
@@ -1945,7 +1665,17 @@ class SpecialistDelegationRunner:
         agent_definition = self._get_agent_definition()
         instructions = str(getattr(agent_definition, "instructions", "")).strip()
         base_url, api_key = self._openai_compatible_connection()
-        client = _create_openai_transport_client(base_url=base_url, api_key=api_key)
+        transport_options = {}
+        # edition:personal begin free-team
+        if self.provider == "openrouter":
+            import httpx
+            from .openrouter_budget import FreeTransport
+            transport_options["http_client"] = httpx.Client(
+                transport=FreeTransport(self.config, self.model, api_key),
+                follow_redirects=False, timeout=httpx.Timeout(600, connect=5),
+            )
+        # edition:personal end free-team
+        client = _create_openai_transport_client(base_url=base_url, api_key=api_key, **transport_options)
         context_budget = resolve_context_budget(
             config=self.config,
             provider_key=self.provider,
@@ -1975,18 +1705,7 @@ class SpecialistDelegationRunner:
             "model": self.model or "local-model",
             "messages": messages,
         }
-        projected_output_tokens = dialogue_provider_wire_max_output_tokens(
-            self,
-            user_input=request,
-            requested=context_budget.response_tokens,
-        )
-        if projected_output_tokens is not None and projected_output_tokens <= 0:
-            return f"{self.display_name} delegation stopped: AgentDialogue budget exhausted"
-        effective_response_tokens = (
-            projected_output_tokens
-            if projected_output_tokens is not None
-            else context_budget.response_tokens
-        )
+        effective_response_tokens = context_budget.response_tokens
         deepseek_effort = ""
         if self.provider == "deepseek":
             deepseek_effort = self._deepseek_effort_for_request()
@@ -2007,11 +1726,11 @@ class SpecialistDelegationRunner:
         if extra_body:
             api_kwargs["extra_body"] = extra_body
         if self.provider == "openrouter":
-            api_kwargs["extra_body"] = merge_provider_options_into_extra_body(
+            api_kwargs["extra_body"] = enforce_openrouter_zero_price(merge_provider_options_into_extra_body(
                 api_kwargs.get("extra_body"),
                 self.config,
                 self.model,
-            )
+            ), self.config, self.model)
         if len(registry) > 0:
             api_kwargs["tools"] = OpenAIAPIAdapter.convert_all(registry.get_all())
             if self.provider != "deepseek" or deepseek_effort == "none":
@@ -2031,28 +1750,7 @@ class SpecialistDelegationRunner:
             )
             return response
 
-        initial_reservation = self._reserve_dialogue_provider_call(
-            request,
-            int(api_kwargs.get("max_tokens") or api_kwargs.get("max_completion_tokens") or 0),
-        )
-        child_ledger = getattr(self, "_agent_dialogue_turn_ledger", None)
-        if child_ledger is not None and initial_reservation is None:
-            return f"{self.display_name} delegation stopped: AgentDialogue budget exhausted"
-        if initial_reservation is not None:
-            token_key = (
-                "max_completion_tokens"
-                if "max_completion_tokens" in api_kwargs
-                else "max_tokens"
-            )
-            api_kwargs[token_key] = initial_reservation[1]
-        try:
-            response = _create_and_record(api_kwargs)
-        finally:
-            if initial_reservation is not None:
-                child_ledger.settle_provider_budget(
-                    initial_reservation[0],
-                    _response_usage(response) if "response" in locals() else None,
-                )
+        response = _create_and_record(api_kwargs)
         self._raise_if_agent_run_budget_failed()
         message = response.choices[0].message
         if getattr(message, "tool_calls", None):
@@ -2069,7 +1767,6 @@ class SpecialistDelegationRunner:
                 config=self.config,
                 user_input=request,
                 budget_client=self,
-                turn_ledger=self._agent_dialogue_turn_ledger,
                 record_provider_usage=False,
                 restore_tool_arguments=self._privacy_gateway_for_turn().restore_tool_arguments,
             )
@@ -2369,7 +2066,7 @@ class SpecialistDelegationRunner:
             # keeps this in step with GroupChat's existing provider handling
             # (including Gemini's /v1beta/openai endpoint and local/compatible
             # providers if a future native path uses them).
-            from .group_chat_manager import _resolve_native_transport
+            from .native_transport import _resolve_native_transport
 
             native_provider, native_transport = _resolve_native_transport(
                 self.config,
@@ -2506,43 +2203,20 @@ class SpecialistDelegationRunner:
         request: str,
         project_context: Optional[dict[str, Any]] = None,
     ) -> str:
-        # Security consumers still use this legacy-named ContextVar as a
-        # nested-specialist boundary. It does not select a route or grant tools.
-        role_token = set_current_agent_team_role(self.domain_key)
         try:
             asyncio.get_running_loop()
         except RuntimeError:
-            try:
-                return asyncio.run(
-                    self._run_scoped_async(request, project_context=project_context)
-                )
-            finally:
-                reset_current_agent_team_role(role_token)
-
-        try:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-                context = contextvars.copy_context()
-                future = pool.submit(
-                    lambda: context.run(
-                        asyncio.run,
-                        self._run_scoped_async(request, project_context=project_context),
-                    ),
-                )
-                return future.result()
-        finally:
-            reset_current_agent_team_role(role_token)
+            return asyncio.run(self._run_scoped_async(request, project_context=project_context))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+            context = contextvars.copy_context()
+            future = pool.submit(context.run, asyncio.run, self._run_scoped_async(request, project_context=project_context))
+            return future.result()
 
     async def run_async(
-        self,
-        request: str,
-        project_context: Optional[dict[str, Any]] = None,
+        self, request: str, project_context: Optional[dict[str, Any]] = None,
     ) -> str:
         """Run delegation on the caller's event loop."""
-        role_token = set_current_agent_team_role(self.domain_key)
-        try:
-            return await self._run_scoped_async(request, project_context=project_context)
-        finally:
-            reset_current_agent_team_role(role_token)
+        return await self._run_scoped_async(request, project_context=project_context)
 
     async def _run_scoped_async(
         self,
@@ -2558,22 +2232,9 @@ class SpecialistDelegationRunner:
             run_scope = self._active_repository_run_scope()
         if run_scope is None:
             return await self._run_async(request, project_context=project_context)
-        from contextlib import ExitStack
         from ..security.agent_run_scope import run_scope_context
-        from ..security.harness_execution_scope import harness_execution_scope_context
-        from ..services.agent_run_scope_service import (
-            HARNESS_EXECUTION_SCOPE_CONTEXT_KEY,
-        )
 
-        upper_scope = (
-            project_context.get(HARNESS_EXECUTION_SCOPE_CONTEXT_KEY)
-            if isinstance(project_context, dict)
-            else None
-        )
-        with ExitStack() as stack:
-            if upper_scope is not None:
-                stack.enter_context(harness_execution_scope_context(upper_scope))
-            stack.enter_context(run_scope_context(run_scope))
+        with run_scope_context(run_scope):
             return await self._run_async(request, project_context=project_context)
 
     @staticmethod
@@ -2595,27 +2256,13 @@ class SpecialistDelegationRunner:
         candidate = project_context.get("run_scope")
         if isinstance(candidate, AgentRunScope):
             return candidate
-        # Enterprise parent contexts may carry only the server-issued upper
-        # capability.  Adapt that trusted object to the lower repository
-        # scope consumed by the CLI backend; untrusted dictionaries are
-        # ignored rather than promoted.
-        try:
-            from ..security.harness_execution_scope import HarnessExecutionScope
-            from ..services.agent_run_scope_service import (
-                HARNESS_EXECUTION_SCOPE_CONTEXT_KEY,
-            )
-
-            upper = project_context.get(HARNESS_EXECUTION_SCOPE_CONTEXT_KEY)
-            if isinstance(upper, HarnessExecutionScope):
-                return upper.to_agent_run_scope()
-        except Exception:
-            pass
         # A child must not be able to turn an arbitrary model-supplied path
         # into a mutation scope.  The parent controller must construct and
         # pass the immutable AgentRunScope object itself.
         return None
 
 
+# edition:personal begin media
 class MediaDelegationRunner(SpecialistDelegationRunner):
     def __init__(self, config: Config, model: Optional[str] = None):
         from ..agents.media_agent import MediaAgent
@@ -2627,3 +2274,4 @@ class MediaDelegationRunner(SpecialistDelegationRunner):
             agent_class=MediaAgent,
             model=model,
         )
+# edition:personal end media

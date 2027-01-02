@@ -2,7 +2,7 @@
 
 The server-owned signed-cookie controller binds the current private
 ConversationSession, exact selected AgentRevision/AgentExecutionBinding, a
-current-authority guard, and a session-bound local-only route before dispatch.
+current-authority guard, and a session-bound gateway before dispatch.
 This dispatcher itself remains outside the model-tool registry: personal
 profiles are still ``disabled_design_only`` with autostart false. Calls execute
 existing bounded adapters only, with no LLM request, AgentRun/WorkItem, model
@@ -31,7 +31,7 @@ from .personal_finance_summary import (
 )
 
 from .personal_async_guard import run_personal_guard
-from .personal_agent_tools import PERSONAL_AGENT_PROFILES, _binding, _check_local
+from .personal_agent_tools import PERSONAL_AGENT_PROFILES, _binding, _check_gateway
 from .personal_ledger_service import (
     LedgerConflictError,
     LedgerPermissionError,
@@ -65,7 +65,7 @@ class PersonalFinanceSummaryOverflowError(LedgerValidationError):
 
 
 def _check_trusted(domain: str) -> TurnContext:
-    """Current turn/profile/local-only policy; raises on any violation."""
+    """Current turn/profile/gateway; raises on any violation."""
     binding = _binding.get()
     turn = get_turn_context()
     if binding is None or binding.turn is not turn or type(turn) is not TurnContext:
@@ -73,12 +73,12 @@ def _check_trusted(domain: str) -> TurnContext:
     if (domain not in DOMAIN_PROFILES or binding.profile.id != DOMAIN_PROFILES[domain]
             or _KIND_BY_DOMAIN[domain] not in binding.profile.kinds):
         raise LedgerPermissionError("personal profile scope denied")
-    _check_local(binding)
+    _check_gateway(binding)
     return turn
 
 
 def _original_guard(domain: str) -> Callable[[], Awaitable[None]]:
-    """Guard exact turn, current Agent authority, and local route after each await."""
+    """Guard exact turn, current Agent authority, and gateway after each await."""
     turn, started = _check_trusted(domain), _binding.get()
 
     async def guard() -> None:

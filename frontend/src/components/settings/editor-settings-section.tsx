@@ -1,13 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import {
-  Card,
-  CardContent,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
-import { HelpPopover } from "@/components/ui/help-popover";
+import { Badge } from "@/components/ui/badge";
 import { Label } from "@/components/ui/label";
 import {
   Select,
@@ -20,7 +14,9 @@ import {
   normalizeEditorLinkDefaultDisplayMode,
   type EditorLinkDefaultDisplayMode,
 } from "@/lib/user-settings";
-import { ChevronDown, ChevronUp, Link2 } from "lucide-react";
+import { Link2 } from "lucide-react";
+import { SettingsDisclosure } from "./settings-disclosure";
+import { describeSettingsSaveError } from "@/components/settings/settings-connection";
 
 const DISPLAY_MODE_LABELS: Record<EditorLinkDefaultDisplayMode, string> = {
   embed: "埋め込みカード",
@@ -47,72 +43,44 @@ export function EditorSettingsSection() {
       });
       setFeedback("エディタ設定を保存しました。");
     } catch (error) {
-      setFeedback(error instanceof Error ? error.message : "保存に失敗しました。");
+      setFeedback(describeSettingsSaveError(error, "保存に失敗しました。"));
     } finally {
       setSaving(false);
     }
   };
 
   return (
-    <Card size="sm" className="rounded-md border-border dark:border-[#333335] bg-card dark:bg-[#1a1a1b] py-0">
-      <CardHeader className="flex flex-row items-center gap-1 p-0 !px-0">
-        <div
-          className="flex min-w-0 flex-1 cursor-pointer select-none px-3 py-2"
-          role="button"
-          tabIndex={0}
-          aria-expanded={expanded}
-          aria-controls="editor-settings-content"
-          data-settings-target-activation="editor-settings"
-          onClick={() => setExpanded((v) => !v)}
-          onKeyDown={(event) => {
-            if (event.key === "Enter" || event.key === " ") {
-              event.preventDefault();
-              setExpanded((v) => !v);
-            }
-          }}
+    <SettingsDisclosure
+      title="埋め込みカード"
+      icon={<Link2 className="size-4" />}
+      id="editor-settings"
+      targetId="editor-settings"
+      help="エディタ内で使用するURLカードの既定表示を変更します。"
+      summary={
+        <Badge variant="secondary">
+          {editorLinkDefaultDisplayMode === "embed" ? "カード表示" : "通常リンク"}
+        </Badge>
+      }
+      open={expanded}
+      onOpenChange={setExpanded}
+    >
+      {feedback && <p role="status" className="text-xs text-muted-foreground">{feedback}</p>}
+      <div className="space-y-2">
+        <Label className="text-xs">URL の既定表示</Label>
+        <Select
+          value={editorLinkDefaultDisplayMode}
+          onValueChange={handleModeChange}
+          disabled={saving}
         >
-          <CardTitle className="flex items-center justify-between text-sm">
-            <span className="flex items-center gap-2">
-              <Link2 className="size-4" />
-              埋め込みカード
-              <span className="text-xs font-normal text-muted-foreground">
-                {DISPLAY_MODE_LABELS[editorLinkDefaultDisplayMode]}
-              </span>
-            </span>
-            {expanded ? (
-              <ChevronUp className="size-4" />
-            ) : (
-              <ChevronDown className="size-4" />
-            )}
-          </CardTitle>
-        </div>
-        <HelpPopover label="埋め込みカード" className="mr-2">
-          エディタ内で使用するURLカードの既定表示を変更します。
-        </HelpPopover>
-      </CardHeader>
-      {expanded && (
-        <CardContent id="editor-settings-content" className="space-y-3">
-          {feedback && <p role="status" className="text-xs text-muted-foreground">{feedback}</p>}
-          <div className="space-y-2">
-            <Label className="text-xs">URL の既定表示</Label>
-            <Select
-              value={editorLinkDefaultDisplayMode}
-              onValueChange={handleModeChange}
-              disabled={saving}
-            >
-              <SelectTrigger className="w-48">
-                <span>{DISPLAY_MODE_LABELS[editorLinkDefaultDisplayMode]}</span>
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="embed">
-                  {DISPLAY_MODE_LABELS.embed}
-                </SelectItem>
-                <SelectItem value="link">{DISPLAY_MODE_LABELS.link}</SelectItem>
-              </SelectContent>
-            </Select>
-          </div>
-        </CardContent>
-      )}
-    </Card>
+          <SelectTrigger className="w-48">
+            <span>{DISPLAY_MODE_LABELS[editorLinkDefaultDisplayMode]}</span>
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="embed">{DISPLAY_MODE_LABELS.embed}</SelectItem>
+            <SelectItem value="link">{DISPLAY_MODE_LABELS.link}</SelectItem>
+          </SelectContent>
+        </Select>
+      </div>
+    </SettingsDisclosure>
   );
 }

@@ -19,7 +19,7 @@ import {
   getImageThumbnailUrl,
   getVideoThumbnailUrl,
 } from "@/lib/explorer-serve-url";
-import { Folder, Film, Music, FileIcon, Play, Table2 } from "lucide-react";
+import { Folder, Film, Music, FileIcon, Play, Table2, Check } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { isRecordTableFile } from "@/lib/record-tables-api";
 import {
@@ -428,7 +428,7 @@ export function FileGrid({
   return (
     <div ref={containerRef} className="min-w-0">
       {/* サイズインジケーター */}
-      <div className="flex items-center justify-end gap-2 px-1 pb-2 text-[10px] text-muted-foreground/70">
+      <div className="flex items-center justify-end gap-2 px-1 pb-2 text-xs text-muted-foreground">
         <span>Ctrl+ホイールでサイズ変更</span>
         <span>{thumbSize}px</span>
       </div>
@@ -447,11 +447,12 @@ export function FileGrid({
           <div
             key={dir.path}
             data-explorer-item-path={dir.path}
+            data-selected={selectedItems.has(dir.path) ? "true" : undefined}
             draggable
             className={cn(
-              "group flex min-h-32 cursor-pointer flex-col items-center justify-center gap-1 rounded-md border border-border bg-card/35 p-3 text-center transition-colors hover:border-muted-foreground/40 hover:bg-muted/50",
-              selectedItems.has(dir.path) && "border-primary bg-primary/5 ring-1 ring-primary/40",
-              focusedItemPath === dir.path && "outline outline-1 outline-primary/45 outline-offset-1",
+              "group relative flex min-h-32 cursor-pointer flex-col items-center justify-center gap-1 rounded-md border border-border bg-card/35 p-3 text-center transition-colors hover:border-muted-foreground/40 hover:bg-muted/50",
+              selectedItems.has(dir.path) && "border-primary bg-primary/15 ring-1 ring-primary hover:bg-primary/20",
+              focusedItemPath === dir.path && "outline outline-2 outline-primary outline-offset-1",
               clipboard?.operation === "cut" &&
                 clipboard.paths.includes(dir.path) &&
                 "opacity-50",
@@ -470,6 +471,11 @@ export function FileGrid({
             onDragLeave={handleDragLeaveFolder}
             onDrop={(e) => handleDropOnFolder(e, dir.path)}
           >
+            {selectedItems.has(dir.path) && (
+              <span className="absolute right-1.5 top-1.5 z-10 grid size-5 place-items-center rounded bg-primary text-primary-foreground">
+                <Check className="size-3.5" aria-hidden="true" /><span className="sr-only">選択中</span>
+              </span>
+            )}
             {dir.preview_path ? (
               <FolderThumbnail
                 previewPath={dir.preview_path}
@@ -492,7 +498,7 @@ export function FileGrid({
                 />
               </div>
             )}
-            <span className="w-full truncate text-[13px] leading-5">{dir.name}</span>
+            <span className="w-full truncate text-[13px] leading-5" title={dir.name}>{dir.name}</span>
             {dir.item_count != null && (
               <span className="text-[10px] text-muted-foreground">
                 {dir.item_count}件
@@ -506,11 +512,12 @@ export function FileGrid({
           <div
             key={file.path}
             data-explorer-item-path={file.path}
+            data-selected={selectedItems.has(file.path) ? "true" : undefined}
             draggable={!isRecordTableFile(file)}
             className={cn(
-              "group flex min-h-32 cursor-pointer flex-col items-center justify-center gap-1 rounded-md border border-border bg-card/35 p-3 text-center transition-colors hover:border-muted-foreground/40 hover:bg-muted/50",
-              selectedItems.has(file.path) && "border-primary bg-primary/5 ring-1 ring-primary/40",
-              focusedItemPath === file.path && "outline outline-1 outline-primary/45 outline-offset-1",
+              "group relative flex min-h-32 cursor-pointer flex-col items-center justify-center gap-1 rounded-md border border-border bg-card/35 p-3 text-center transition-colors hover:border-muted-foreground/40 hover:bg-muted/50",
+              selectedItems.has(file.path) && "border-primary bg-primary/15 ring-1 ring-primary hover:bg-primary/20",
+              focusedItemPath === file.path && "outline outline-2 outline-primary outline-offset-1",
               clipboard?.operation === "cut" &&
                 clipboard.paths.includes(file.path) &&
                 "opacity-50",
@@ -528,6 +535,11 @@ export function FileGrid({
               handleDragStart(e, file);
             }}
           >
+            {selectedItems.has(file.path) && (
+              <span className="absolute right-1.5 top-1.5 z-10 grid size-5 place-items-center rounded bg-primary text-primary-foreground">
+                <Check className="size-3.5" aria-hidden="true" /><span className="sr-only">選択中</span>
+              </span>
+            )}
             {isRecordTableFile(file) ? (
               <div
                 className="flex items-center justify-center w-full rounded-md border border-emerald-500/30 bg-emerald-500/10"

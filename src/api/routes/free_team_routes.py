@@ -1,9 +1,8 @@
-"""無料Teamの設定・状態・同期API。秘密情報は返さない。"""
+"""Free Teamの設定・状態・同期API。秘密情報は返さない。"""
 
 from __future__ import annotations
 
 import asyncio
-import copy
 import hashlib
 import logging
 import re
@@ -12,11 +11,16 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlsplit
+from uuid import UUID
 
-from fastapi import Depends, FastAPI, HTTPException, Request
-from pydantic import BaseModel, ConfigDict, Field, StrictInt
+from src.api.operations import Depends, Application
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, StrictBool, StrictInt, ValidationError
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 
+from ...features import Features
 from ...memory.database import get_db_session
 from ...utils.logging_config import FILE_ONLY_LOG_EXTRA
 from ...memory.models.free_team import (
@@ -24,12 +28,20 @@ from ...memory.models.free_team import (
     FreeTeamCredentialProfile,
     FreeTeamQuotaPool,
     OPENAI_DAILY_QUOTA_GROUPS,
-    OPENAI_SAFETY_TOKENS,
+    OPENAI_SAFETY_MARGIN_RATIO,
+    OPENAI_REDUCED_MARGIN_KEY,
+    OPENAI_REDUCED_SAFETY_MARGIN_RATIOS,
 )
 from ...services.free_team_service import (
     FREE_TEAM_PROFILE_ID,
-    free_team_profile,
+    GEMINI_EVIDENCE_PROFILES,
+    GEMINI_PROMO_MONTHLY_QUOTA_ID,
+    HIAPI_LEDGER_ID,
+    HIAPI_LEDGER_PROVIDER,
     get_free_team_state,
+    gemini_browser_sync_scope,
+    gemini_observation_state,
+    record_gemini_observation,
     refresh_openai_usage_actual_if_due,
     recover_credential_after_auth_update,
     FreeTeamReservationReconciliationError,
@@ -37,17 +49,15 @@ from ...services.free_team_service import (
     release_expired_reservations,
     seed_free_team_defaults,
     complimentary_model_group,
-    _reset_quota_if_needed,
     _credential_api_key as credential_api_key,
     _openrouter_quota_observation_is_current,
-    openrouter_credential_source,
     sync_provider_observation,
     openrouter_free_catalog_evidence,
     FreeTeamUnavailableError,
 )
 from ...services.runtime_policy_utils import config_get
 from ...services.free_team_defaults import (
-    OPENROUTER_FREE_DAILY_TIERS,
+    free_team_profile,
     OPENROUTER_SAFETY_MARGIN_REQUESTS,
 )
 from ...services.openai_provider_circuit import (
@@ -55,8 +65,16 @@ from ...services.openai_provider_circuit import (
     provider_circuit_status,
 )
 from ...services import free_team_provider_observer as provider_observer
+from ...services import local_browser
+from ...services.gemini_credit_evidence import GOOGLE_ACCOUNT_EMAIL_PATTERN, google_account_fingerprint
+from ...services.gemini_credit_image_reconciliation import (
+    GeminiImageReconciliationError,
+    reconcile_legacy_gemini_image_usage,
+)
+from ...services.local_browser.notify import configured_owner_user_id
 from ...services.llm_model_catalog import default_fetch_json
 from ...llm.deployment_resolver import is_retired_model
+from ...llm.gemini_model_contract import GEMINI_NEON_CANDIDATE_ID, GEMINI_NEON_HIGH_EFFORT, GEMINI_NEON_MODEL
 from ..router_helpers import cookie_auth_dependency
 
 if TYPE_CHECKING:
@@ -80,6 +98,9 @@ class OpenRouterProviderObservation(BaseModel):
     used: int | None
     limit: int | None
     remaining: int | None
+    credit_limit: float | None = None
+    credit_remaining: float | None = None
+    credit_usage: float | None = None
     observed_at: str | None
     failure: str
 
@@ -110,6 +131,98 @@ class OpenAIProviderCircuitStatus(BaseModel):
     provider_block_persistence: str | None
     next_probe_at: str | None = None
     probe_interval_minutes: int = 15
+
+
+class GeminiProjectObservationInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    verified: StrictBool
+    complete: StrictBool
+    project_id: str = Field(pattern=r"^[a-z][a-z0-9-]{4,28}[a-z0-9]$")
+    observed_at: AwareDatetime
+
+
+class GeminiFreeObservationInput(GeminiProjectObservationInput):
+    free_tier_confirmed: StrictBool
+    billing_disabled: StrictBool
+
+
+class GeminiCreditGrantInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    grant_id: str = Field(pattern=r"^[A-Za-z0-9_-]{1,30}$")
+    amount: Decimal = Field(ge=0, max_digits=16, decimal_places=6)
+    currency: str = Field(pattern=r"^[A-Z]{3}$")
+    starts_at: AwareDatetime | None = None
+    expires_at: AwareDatetime
+    gemini_api_eligible: StrictBool
+    usd_per_unit_lower_bound: Decimal | None = Field(default=None, gt=0, max_digits=14, decimal_places=10)
+    fx_observed_at: AwareDatetime | None = None
+    fx_source: Literal["cloud_billing_export", "bank_quote"] | None = None
+
+
+class GeminiCreditObservationInput(GeminiProjectObservationInput):
+    account_project_key_verified: StrictBool
+    billing_account_id: str = Field(pattern=r"^[A-Fa-f0-9]{6}(?:-[A-Fa-f0-9]{6}){2}$")
+    google_account_email: str | None = Field(default=None, max_length=254, pattern=GOOGLE_ACCOUNT_EMAIL_PATTERN)
+    external_reserve_usd: Decimal = Field(gt=0, max_digits=14, decimal_places=6)
+    buckets: list[GeminiCreditGrantInput] = Field(max_length=250)
+
+
+class GeminiCreditGrantObservation(GeminiCreditGrantInput):
+    model_config = ConfigDict(extra="ignore")
+
+
+class GeminiObservationDetails(BaseModel):
+    id: str
+    observed_at: AwareDatetime
+    recorded_at: AwareDatetime
+    project_id: str
+    verified: bool
+    complete: bool
+    source: str | None = None
+    billing_account_id: str | None = None
+    external_reserve_usd: Decimal | None = None
+    account_project_key_verified: bool | None = None
+    free_tier_confirmed: bool | None = None
+    billing_disabled: bool | None = None
+    buckets: list[GeminiCreditGrantObservation] | None = None
+    automatic_refresh_policy: str | None = None
+
+
+class GeminiObservationResponse(BaseModel):
+    profile_id: str
+    status: Literal["observed", "blocked"]
+    reason: str
+    sync_status: Literal["manual_required", "browser_available", "not_required"]
+    observation: GeminiObservationDetails | None
+    available_usd: float | None = None
+    local_used_usd: float | None = None
+    local_reserved_usd: float | None = None
+    local_cross_route_usd: float | None = None
+    promo_mode: Literal["monthly_cap", "credit_balance"] | None = None
+
+
+class GeminiBrowserLoginResponse(BaseModel):
+    opened: Literal[True]
+
+
+class GeminiLegacyImageReconciliationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    period_start: AwareDatetime
+    period_end: AwareDatetime
+    billing_report_ref: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+    finalized: StrictBool
+    upper_bound_usd: Decimal = Field(gt=0, max_digits=14, decimal_places=6)
+
+
+class GeminiLegacyImageReconciliationResponse(BaseModel):
+    usage_id: UUID
+    model: str
+    pricing_status: Literal["estimated"]
+    budget_charge_usd: Decimal
+    idempotent_replay: bool
 
 
 _UUID_PATTERN = r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
@@ -156,14 +269,6 @@ class FreeTeamReservationReconciliationResponse(BaseModel):
     actual_usage: FreeTeamReconciliationUsageResult
     quota_pools: dict[str, FreeTeamReconciliationQuotaBalance]
     idempotent_replay: bool
-
-
-def _save_config(server: "WebChatServer", key: str, value: Any) -> None:
-    if hasattr(server.config, "save_to_file"):
-        if not server.config.save_to_file(key, value):
-            raise HTTPException(status_code=500, detail="設定を保存できませんでした")
-    else:
-        server.config.set(key, value)
 
 
 def _non_negative(value: Any, field: str) -> Decimal:
@@ -250,10 +355,10 @@ def _safe_config_value(value: Any) -> Any:
     return value
 
 
-def _public_free_team_profile(config: Any) -> dict[str, Any]:
+def _public_free_team_profile() -> dict[str, Any]:
     """Hide the legacy OpenAI key-profile reference from the settings API."""
 
-    profile = copy.deepcopy(free_team_profile(config))
+    profile = free_team_profile()
     credential_profiles = dict(profile.get("credential_profiles") or {})
     credential_profiles.pop("openai-complimentary", None)
     profile["credential_profiles"] = credential_profiles
@@ -327,9 +432,8 @@ async def _invalidate_openrouter_quota_observation(
             enabled = bool(profile and profile.enabled)
             base_url = profile.base_url if profile else ""
             revision = str(getattr(profile, "updated_at", None) or "") if profile else ""
-            source = openrouter_credential_source(config)
             current_binding = observation_store.binding(
-                "openrouter-free", enabled, api_key, base_url, revision, source
+                "openrouter-free", enabled, api_key, base_url, revision
             )
             if not force and current_binding != expected_binding:
                 return
@@ -378,9 +482,8 @@ async def _sync_openrouter_quota_observation(
             enabled = bool(profile and profile.enabled)
             base_url = profile.base_url if profile else ""
             revision = str(getattr(profile, "updated_at", None) or "") if profile else ""
-            source = openrouter_credential_source(config)
             current_binding = observation_store.binding(
-                "openrouter-free", enabled, api_key, base_url, revision, source
+                "openrouter-free", enabled, api_key, base_url, revision
             )
             if current_binding != expected_binding or profile is None:
                 return False
@@ -412,7 +515,6 @@ async def _sync_openrouter_quota_observation(
                 api_key,
                 base_url,
                 revision,
-                source,
             )
             await sync_provider_observation(
                 session,
@@ -443,7 +545,7 @@ async def _sync_openrouter_quota_observation(
         await session.close()
 
 
-def register_free_team_routes(app: FastAPI, server: "WebChatServer") -> None:
+def register_free_team_routes(app: Application, server: "WebChatServer") -> None:
     from .openai_confirmation_routes import register_openai_confirmation_routes
     register_openai_confirmation_routes(app, server)
     require_auth = cookie_auth_dependency(server._enforce_cookie_auth)
@@ -454,6 +556,149 @@ def register_free_team_routes(app: FastAPI, server: "WebChatServer") -> None:
         admin_check = getattr(server, "_is_admin_user", None)
         if not callable(admin_check) or not await admin_check(request):
             raise HTTPException(status_code=403, detail="Administrator privileges required")
+
+    async def observation_actor(request: Request) -> str:
+        user = await server._get_user_info_from_request(request)
+        if isinstance(user, dict) and user.get("id"):
+            return str(user["id"])
+        if getattr(server, "auth_enabled", True) is False:
+            return "default_user"
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+    async def require_browser_owner(
+        request: Request, _: None = Depends(require_quota_admin),
+    ) -> str:
+        actor = await observation_actor(request)
+        owner = configured_owner_user_id()
+        if not owner or owner.casefold() != actor.casefold():
+            raise HTTPException(status_code=403, detail="browser_owner_mismatch")
+        if not local_browser.is_enabled():
+            raise HTTPException(status_code=409, detail="browser_unavailable")
+        return actor
+
+    @app.get("/api/free-team/gemini/evidence/{profile_id}", response_model=GeminiObservationResponse)
+    async def get_gemini_observation(profile_id: str, _: None = Depends(require_quota_admin)):
+        if profile_id not in GEMINI_EVIDENCE_PROFILES:
+            raise HTTPException(status_code=404, detail="gemini_profile_unknown")
+        async with await get_db_session() as session:
+            async with session.begin():
+                await seed_free_team_defaults(session)
+                return await gemini_observation_state(session, profile_id, config=server.config)
+
+    @app.post("/api/free-team/gemini/evidence/{profile_id}", response_model=GeminiObservationResponse)
+    async def post_gemini_observation(
+        profile_id: str, request: Request, body: dict[str, Any],
+        _: None = Depends(require_quota_admin),
+    ):
+        if profile_id not in GEMINI_EVIDENCE_PROFILES:
+            raise HTTPException(status_code=404, detail="gemini_profile_unknown")
+        schema = GeminiFreeObservationInput if profile_id == "gemini-free" else GeminiCreditObservationInput
+        try:
+            payload = schema.model_validate(body).model_dump(mode="json", exclude_none=True)
+        except ValidationError as exc:
+            # Never include user-entered billing fields or pasted credentials in errors.
+            raise HTTPException(status_code=422, detail="invalid_evidence") from exc
+        if profile_id == "gemini-promo":
+            payload["billing_account_id"] = payload["billing_account_id"].upper()
+            email = payload.pop("google_account_email", None)
+            if email:
+                payload["google_account_fingerprint"] = google_account_fingerprint(email)
+        payload["source"] = "google_console_manual"
+        actor = await observation_actor(request)
+        async with await get_db_session() as session:
+            try:
+                async with session.begin():
+                    await seed_free_team_defaults(session)
+                    await record_gemini_observation(session, profile_id, payload, actor, config=server.config)
+                    await session.flush()
+                    return await gemini_observation_state(session, profile_id, config=server.config)
+            except FreeTeamUnavailableError as exc:
+                detail = str(exc)
+                status = 409 if detail in {"gemini_observation_out_of_order", "gemini_observation_scope_mismatch"} else 422
+                raise HTTPException(status_code=status, detail=detail) from exc
+
+    @app.post("/api/free-team/gemini/browser/sync", response_model=GeminiObservationResponse)
+    async def sync_gemini_browser_observation(actor: str = Depends(require_browser_owner),
+            refresh_policy: Literal["mufg_jpy_tts"] | None = None):
+        from ...services.gemini_credit_browser import GeminiCreditBrowserError, observe_gemini_credits
+
+        try:
+            if refresh_policy is not None:
+                from ...services.gemini_credit_refresh import sync_owner_credit
+                return await sync_owner_credit(get_db_session, server.config, actor)
+            async with await get_db_session() as session, session.begin():
+                evidence_id, billing_account_id, project_id, account_fingerprint = await gemini_browser_sync_scope(
+                    session, config=server.config,
+                )
+            observed = await asyncio.to_thread(
+                observe_gemini_credits, billing_account_id=billing_account_id, project_id=project_id,
+                google_account_fingerprint=account_fingerprint,
+            )
+            async with await get_db_session() as session, session.begin():
+                await record_gemini_observation(
+                    session, "gemini-promo", {}, actor, config=server.config,
+                    browser_observation=observed, expected_evidence_id=evidence_id,
+                )
+                await session.flush()
+                return await gemini_observation_state(session, "gemini-promo", config=server.config)
+        except (FreeTeamUnavailableError, GeminiCreditBrowserError) as exc:
+            detail = exc.code if isinstance(exc, GeminiCreditBrowserError) else str(exc)
+            raise HTTPException(status_code=409, detail=detail) from None
+        except TimeoutError:
+            raise HTTPException(status_code=503, detail="credit_sync_temporarily_unavailable") from None
+        except SQLAlchemyError:
+            raise HTTPException(status_code=503, detail="credit_sync_storage_unavailable") from None
+
+    @app.post("/api/provider-usage/{provider}/browser/login", response_model=GeminiBrowserLoginResponse)
+    async def open_provider_quota_browser(provider: str, _: str = Depends(require_browser_owner)):
+        from ...services.provider_quota_browser import open_quota_login
+
+        if Features.is_enterprise() or provider not in {"grok_bot", "grok_bot_legacy"}:
+            raise HTTPException(status_code=404, detail="Unknown provider")
+        try:
+            await asyncio.to_thread(open_quota_login, provider)
+        except local_browser.BrowserSearchInProgress:
+            raise HTTPException(status_code=409, detail="browser_busy") from None
+        except Exception:
+            raise HTTPException(status_code=503, detail="login_browser_open_failed") from None
+        return {"opened": True}
+
+    @app.post("/api/free-team/gemini/browser/login", response_model=GeminiBrowserLoginResponse)
+    async def open_gemini_login_browser(_: str = Depends(require_browser_owner)):
+        from ...services.gemini_credit_browser import AI_STUDIO_BILLING_URL
+
+        try:
+            await asyncio.to_thread(local_browser.LocalBrowserLogin().open_login_browser, AI_STUDIO_BILLING_URL)
+        except local_browser.BrowserSearchInProgress:
+            raise HTTPException(status_code=409, detail="browser_busy") from None
+        except Exception:
+            raise HTTPException(status_code=503, detail="login_browser_open_failed") from None
+        return {"opened": True}
+
+    @app.post(
+        "/api/free-team/gemini/legacy-image-usage/{usage_id}/reconcile",
+        response_model=GeminiLegacyImageReconciliationResponse,
+    )
+    async def reconcile_gemini_legacy_image_usage(
+        usage_id: UUID, body: GeminiLegacyImageReconciliationRequest, request: Request,
+        _: None = Depends(require_quota_admin),
+    ):
+        """Retain an upper bound for one unpriced image call from a finalized Billing report."""
+        if getattr(server, "auth_enabled", True) is False:
+            raise HTTPException(status_code=403, detail="Administrator privileges required")
+        if not body.finalized:
+            raise HTTPException(status_code=422, detail="finalized_billing_report_required")
+        actor = await observation_actor(request)
+        try:
+            async with await get_db_session() as session, session.begin():
+                return await reconcile_legacy_gemini_image_usage(
+                    session, usage_id, period_start=body.period_start, period_end=body.period_end,
+                    billing_report_ref=body.billing_report_ref, upper_bound_usd=body.upper_bound_usd, actor=actor,
+                )
+        except GeminiImageReconciliationError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from None
+        except SQLAlchemyError:
+            raise HTTPException(status_code=503, detail="gemini_image_reconciliation_storage_unavailable") from None
 
     @app.post(
         "/api/free-team/reservations/reconcile",
@@ -509,6 +754,11 @@ def register_free_team_routes(app: FastAPI, server: "WebChatServer") -> None:
                     type(exc).__name__,
                     extra=FILE_ONLY_LOG_EXTRA,
                 )
+            try:
+                from ...llm.vercel_budget import refresh_credit_balance
+                await refresh_credit_balance(server.config)
+            except Exception as exc:
+                logger.debug("Vercel credit refresh unavailable (%s)", type(exc).__name__, extra=FILE_ONLY_LOG_EXTRA)
             await asyncio.sleep(60)
 
     async def start_free_team_reaper() -> None:
@@ -566,7 +816,7 @@ def register_free_team_routes(app: FastAPI, server: "WebChatServer") -> None:
         )
         return {
             "routing_profile_id": FREE_TEAM_PROFILE_ID,
-            "profile": _public_free_team_profile(server.config),
+            "profile": _public_free_team_profile(),
             **state,
         }
 
@@ -604,104 +854,6 @@ def register_free_team_routes(app: FastAPI, server: "WebChatServer") -> None:
         logger.info("OpenAI provider circuit cleared by admin (actor_id=%s)", actor)
         return provider_circuit_status(server.config)
 
-    @app.put("/api/free-team/settings")
-    async def update_settings(request: Request, _: None = Depends(require_auth)):
-        body = await request.json()
-        if not isinstance(body, dict):
-            raise HTTPException(status_code=422, detail="設定はobjectで指定してください")
-        if _contains_secret_key(body):
-            raise HTTPException(
-                status_code=422, detail="無料Team設定に秘密情報を含めることはできません"
-            )
-        current = free_team_profile(server.config)
-        allowed = {
-            "display_name",
-            "enabled",
-            "main_pool_id",
-            "max_fallbacks",
-            "pools",
-            "openrouter_credential_source",
-            "openrouter_free_tier",
-        }
-        for key in body:
-            if key not in allowed:
-                raise HTTPException(status_code=422, detail=f"更新できない設定です: {key}")
-        next_profile = dict(current)
-        next_profile.update(body)
-        if "openrouter_free_tier" in body:
-            requested_tier = body["openrouter_free_tier"]
-            if (
-                isinstance(requested_tier, bool)
-                or not isinstance(requested_tier, int)
-                or requested_tier not in OPENROUTER_FREE_DAILY_TIERS
-            ):
-                raise HTTPException(
-                    status_code=422,
-                    detail="openrouter_free_tier は50または1000です",
-                )
-        previous_source = current.get(
-            "openrouter_credential_source", "dedicated"
-        )
-        source = previous_source
-        if "openrouter_credential_source" in body:
-            requested_source = body["openrouter_credential_source"]
-            if (
-                not isinstance(requested_source, str)
-                or requested_source
-                not in {"dedicated", "existing_openrouter"}
-            ):
-                raise HTTPException(
-                    status_code=422,
-                    detail="openrouter_credential_source が不正です",
-                )
-            source = requested_source
-        next_profile["openrouter_credential_source"] = source
-        if (
-            next_profile.get("enabled") is False
-            and str(server.config.get("llm_provider", "") or "")
-            == "routing-profile"
-            and str(server.config.get("llm_model", "") or "") == "free-team"
-        ):
-            raise HTTPException(
-                status_code=409,
-                detail="通常モデルへ切り替えてから無料Teamを無効にしてください",
-            )
-        if not isinstance(next_profile.get("pools"), dict):
-            raise HTTPException(status_code=422, detail="pools はobjectで指定してください")
-        for pool_id, pool in next_profile["pools"].items():
-            if not isinstance(pool, dict):
-                raise HTTPException(
-                    status_code=422, detail=f"pool {pool_id} はobjectで指定してください"
-                )
-            if str(pool.get("tool_mode") or "auto") not in {
-                "auto",
-                "disabled",
-                "required",
-            }:
-                raise HTTPException(
-                    status_code=422,
-                    detail=f"pool {pool_id} のtool_modeが不正です",
-                )
-        if str(next_profile.get("main_pool_id") or "") not in next_profile["pools"]:
-            raise HTTPException(status_code=422, detail="main_pool_id がpoolsに存在しません")
-        next_profile["max_fallbacks"] = max(
-            0, min(10, int(next_profile.get("max_fallbacks") or 0))
-        )
-        _save_config(
-            server,
-            f"routing_profiles.{FREE_TEAM_PROFILE_ID}",
-            next_profile,
-        )
-        if source != previous_source:
-            observation_store.invalidate()
-            await _invalidate_openrouter_quota_observation(
-                observation_store,
-                None,
-                config=server.config,
-                force=True,
-            )
-        return {"success": True, "profile": _public_free_team_profile(server.config)}
-
     @app.put("/api/free-team/credentials/{profile_id}")
     async def update_credential(
         profile_id: str, request: Request, _: None = Depends(require_auth)
@@ -731,17 +883,23 @@ def register_free_team_routes(app: FastAPI, server: "WebChatServer") -> None:
                 await seed_free_team_defaults(session)
                 result = await session.execute(
                     select(FreeTeamCredentialProfile)
-                    .where(FreeTeamCredentialProfile.id == profile_id)
+                    .where(
+                        FreeTeamCredentialProfile.id == profile_id,
+                        FreeTeamCredentialProfile.id != HIAPI_LEDGER_ID,
+                        FreeTeamCredentialProfile.provider != HIAPI_LEDGER_PROVIDER,
+                    )
                     .with_for_update()
                 )
                 profile = result.scalar_one_or_none()
                 if profile is None:
                     raise HTTPException(status_code=404, detail="認証プロファイルがありません")
+                was_enabled = bool(profile.enabled)
                 before_openrouter_identity = (
                     profile.api_key,
                     profile.base_url,
-                    bool(profile.enabled),
+                    was_enabled,
                 )
+                previous_free_key = credential_api_key(profile) if profile.id == "gemini-free" else None
                 for field in (
                     "display_name",
                     "cli_auth_reference",
@@ -764,9 +922,16 @@ def register_free_team_routes(app: FastAPI, server: "WebChatServer") -> None:
                     and bool(str(body.get("cli_auth_reference") or "").strip())
                 )
                 explicitly_reenabled = body.get("enabled") is True
+                google_key_rotated = False
+                if previous_free_key is not None:
+                    # Settings also submits enabled=true on an unchanged save.
+                    explicitly_reenabled = explicitly_reenabled and not was_enabled
+                    new_free_key = credential_api_key(profile)
+                    google_key_rotated = auth_material_updated and bool(new_free_key) and new_free_key != previous_free_key
+                    auth_material_updated = google_key_rotated
                 if auth_material_updated or explicitly_reenabled:
                     await recover_credential_after_auth_update(session, profile)
-                # 有料超過は明示入力でも無料Teamの自動選択対象外になる。
+                # 有料超過は明示入力でもFree Teamの自動選択対象外になる。
                 if "allow_paid_overage" in body:
                     profile.allow_paid_overage = bool(body["allow_paid_overage"])
                 safe = profile.to_safe_dict()
@@ -775,6 +940,9 @@ def register_free_team_routes(app: FastAPI, server: "WebChatServer") -> None:
                     and before_openrouter_identity
                     != (profile.api_key, profile.base_url, bool(profile.enabled))
                 )
+            if google_key_rotated or (previous_free_key is not None and explicitly_reenabled):
+                from ...jobs.quota_status import clear_gemini_free_denial
+                clear_gemini_free_denial()
             if openrouter_binding_changed:
                 observation_store.invalidate()
                 await _invalidate_openrouter_quota_observation(
@@ -807,13 +975,23 @@ def register_free_team_routes(app: FastAPI, server: "WebChatServer") -> None:
         }
         if not isinstance(body, dict) or any(key not in allowed for key in body):
             raise HTTPException(status_code=422, detail="候補設定に未対応の項目があります")
+        if candidate_id == GEMINI_NEON_CANDIDATE_ID and (
+            body.get("model", GEMINI_NEON_MODEL) != GEMINI_NEON_MODEL
+            or body.get("effort", GEMINI_NEON_HIGH_EFFORT) != GEMINI_NEON_HIGH_EFFORT
+        ):
+            raise HTTPException(status_code=422, detail="gemini_neon_high_model_and_effort_fixed")
         session = await get_db_session()
         try:
             async with session.begin():
                 await seed_free_team_defaults(session)
                 result = await session.execute(
                     select(FreeTeamCandidateModel)
-                    .where(FreeTeamCandidateModel.id == candidate_id)
+                    .where(
+                        FreeTeamCandidateModel.id == candidate_id,
+                        FreeTeamCandidateModel.id != HIAPI_LEDGER_ID,
+                        FreeTeamCandidateModel.credential_profile_id != HIAPI_LEDGER_ID,
+                        FreeTeamCandidateModel.provider != HIAPI_LEDGER_PROVIDER,
+                    )
                     .with_for_update()
                 )
                 candidate = result.scalar_one_or_none()
@@ -942,7 +1120,9 @@ def register_free_team_routes(app: FastAPI, server: "WebChatServer") -> None:
                     minimum_safety_margin = (
                         Decimal(OPENROUTER_SAFETY_MARGIN_REQUESTS)
                         if quota.id == "openrouter-free-rpd"
-                        else OPENAI_SAFETY_TOKENS
+                        else effective_limit * OPENAI_REDUCED_SAFETY_MARGIN_RATIOS.get(
+                            quota.id, OPENAI_SAFETY_MARGIN_RATIO
+                        )
                     )
                     if cap > effective_limit - minimum_safety_margin:
                         detail = (
@@ -953,6 +1133,13 @@ def register_free_team_routes(app: FastAPI, server: "WebChatServer") -> None:
                         raise HTTPException(status_code=422, detail=detail)
                     quota.safety_margin_ratio = Decimal("0")
                     quota.safety_margin_units = effective_limit - cap
+                    if quota.id in OPENAI_DAILY_QUOTA_GROUPS:
+                        policy = dict(quota.reset_policy or {})
+                        if cap > effective_limit * (1 - OPENAI_SAFETY_MARGIN_RATIO):
+                            policy[OPENAI_REDUCED_MARGIN_KEY] = True
+                        else:
+                            policy.pop(OPENAI_REDUCED_MARGIN_KEY, None)
+                        quota.reset_policy = policy
                 if "reset_policy" in body:
                     if not isinstance(body["reset_policy"], dict):
                         raise HTTPException(status_code=422, detail="reset_policy はobjectです")
@@ -963,9 +1150,17 @@ def register_free_team_routes(app: FastAPI, server: "WebChatServer") -> None:
                             detail="reset_policy に秘密情報を含めることはできません",
                         )
                     allowed_policy_keys = {"kind", "timezone", "hour", "day"}
-                    if quota.id == "gemini-promo-monthly-usd":
-                        allowed_policy_keys.add("billing_scope_id")
-                    if quota.id in {"gemini-free-rpm", "gemini-free-tpm", "gemini-free-rpd"} and quota.credential_profile_id == "gemini-free" and quota.metric_type == quota.id.removeprefix("gemini-free-"):
+                    if quota.id == GEMINI_PROMO_MONTHLY_QUOTA_ID:
+                        allowed_policy_keys.update({"billing_scope_id", "promo_mode"})
+                        if (
+                            policy.get("kind") != "monthly"
+                            or policy.get("day", 1) != 1
+                            or policy.get("hour", 0) != 0
+                            or policy.get("promo_mode", "monthly_cap") not in {"monthly_cap", "credit_balance"}
+                        ):
+                            raise HTTPException(status_code=422, detail="gemini_promo_quota_invalid")
+                    from ...llm.gemini_free_models import QUOTA_IDS, LEGACY_QUOTA_IDS
+                    if quota.id in (QUOTA_IDS | LEGACY_QUOTA_IDS) and quota.credential_profile_id == "gemini-free":
                         allowed_policy_keys.add("local_cap_mode")
                     if "local_cap_mode" in policy and (policy["local_cap_mode"] != "provider"):
                         raise HTTPException(status_code=422, detail="local_cap_mode が不正です")
@@ -975,7 +1170,10 @@ def register_free_team_routes(app: FastAPI, server: "WebChatServer") -> None:
                             status_code=422,
                             detail=f"reset_policy に未対応の項目があります: {sorted(unsupported)[0]}",
                         )
-                    if str(policy.get("timezone") or "UTC").upper() != "UTC":
+                    if (str(policy.get("timezone") or "UTC").upper() != "UTC"
+                            and not (quota.id in QUOTA_IDS and quota.credential_profile_id == "gemini-free"
+                                     and quota.metric_type == "rpd" and policy.get("kind") == "daily"
+                                     and policy.get("timezone") == "America/Los_Angeles" and policy.get("hour", 0) == 0)):
                         raise HTTPException(
                             status_code=422,
                             detail="reset_policy.timezone は現在UTCのみ対応です",
@@ -1008,6 +1206,8 @@ def register_free_team_routes(app: FastAPI, server: "WebChatServer") -> None:
                             detail="reset_policy.billing_scope_id は登録済みの値から変更できません",
                         )
                     merged_policy = {**policy}
+                    if quota.id == GEMINI_PROMO_MONTHLY_QUOTA_ID and "promo_mode" not in merged_policy:
+                        merged_policy["promo_mode"] = (quota.reset_policy or {}).get("promo_mode", "monthly_cap")
                     if "limit" in body:
                         merged_policy.pop("local_cap_mode", None)
                     if "local_cap_mode" not in policy and "limit" not in body and (quota.reset_policy or {}).get("local_cap_mode") == "provider":
@@ -1016,6 +1216,8 @@ def register_free_team_routes(app: FastAPI, server: "WebChatServer") -> None:
                         merged_policy["billing_scope_id"] = new_scope
                     elif "billing_scope_id" in (quota.reset_policy or {}):
                         merged_policy["billing_scope_id"] = existing_raw
+                    if quota.id in OPENAI_DAILY_QUOTA_GROUPS and (quota.reset_policy or {}).get(OPENAI_REDUCED_MARGIN_KEY) is True:
+                        merged_policy[OPENAI_REDUCED_MARGIN_KEY] = True
                     quota.reset_policy = merged_policy
                 if "status" in body:
                     quota.status = str(body["status"] or "active")
@@ -1029,9 +1231,8 @@ def register_free_team_routes(app: FastAPI, server: "WebChatServer") -> None:
                     )
                     if (
                         ("limit" in body and quota.limit_value > official_limit)
-                        or quota.safety_margin_units < OPENAI_SAFETY_TOKENS
                     ):
-                        raise HTTPException(status_code=422, detail="OpenAI共有quotaは公式上限以下・安全量30000以上です")
+                        raise HTTPException(status_code=422, detail="OpenAI共有quotaは公式上限以下です")
                     policy = quota.reset_policy or {}
                     if policy.get("kind") != "daily" or str(policy.get("timezone", "UTC")).upper() != "UTC" or policy.get("hour", 0) != 0:
                         raise HTTPException(status_code=422, detail="OpenAI共有quotaは00:00 UTC日次reset固定です")
@@ -1137,12 +1338,11 @@ def register_free_team_routes(app: FastAPI, server: "WebChatServer") -> None:
             enabled = bool(profile and profile.enabled)
             base_url = profile.base_url if profile else ""
             revision = str(getattr(profile, "updated_at", None) or "") if profile else ""
-            source = openrouter_credential_source(server.config)
         finally:
             await session.close()
         reason = observation_store.unusable_reason(enabled, api_key, base_url)
         binding = observation_store.binding(
-            "openrouter-free", enabled, api_key, base_url, revision, source
+            "openrouter-free", enabled, api_key, base_url, revision
         )
         return binding, api_key, reason
 
@@ -1235,6 +1435,7 @@ def register_free_team_routes(app: FastAPI, server: "WebChatServer") -> None:
         }
 
     server._free_team_openrouter_task_refresh = _refresh_openrouter_task_quota
+    server._free_team_openrouter_quota_view = _openrouter_quota_view
 
     @app.get("/api/free-team/openrouter/quota", response_model=OpenRouterQuotaResponse)
     async def get_openrouter_quota(_: None = Depends(require_auth)):
@@ -1285,4 +1486,21 @@ def register_free_team_routes(app: FastAPI, server: "WebChatServer") -> None:
     @app.get("/api/free-team/ledger")
     async def get_ledger(_: None = Depends(require_auth)):
         state = await get_free_team_state()
-        return {"reservations": state["reservations"], "quota_pools": state["quota_pools"]}
+        from ...services.credit_allowance_service import public_summary
+
+        allowances = {}
+        for provider in ("openai", "anthropic"):
+            try:
+                async with await get_db_session() as session:
+                    allowances[provider] = await public_summary(session, provider)
+            except Exception:
+                # A missing allowance ledger must never hide independent daily quotas.
+                allowances[provider] = {"open": False, "reason": "ledger_unavailable"}
+        return {"reservations": state["reservations"], "quota_pools": state["quota_pools"],
+                "credit_allowances": allowances}
+
+    from .credit_allowance_routes import register_credit_allowance_routes
+    register_credit_allowance_routes(
+        app, server, require_auth=require_auth, require_quota_admin=require_quota_admin,
+        observation_actor=observation_actor,
+    )

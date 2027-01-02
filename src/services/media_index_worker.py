@@ -3,19 +3,34 @@
 from __future__ import annotations
 
 import asyncio
-from collections import Counter
+import atexit
+from collections import Counter, deque
 from itertools import islice
 import logging
 from pathlib import Path
 import sqlite3
+from ..utils import sqlite_connection
+import threading
 import time
 import uuid
 
 from .embedding_feature import runtime_embedding_enabled
-from .gpu_admission import get_gpu_admission
 from .media_index_maintenance import prepare_lifecycle_schema
 
 log = logging.getLogger(__name__)
+
+# Keep worker reads ordered even if cancellation leaves an executor call running.
+_settings_read_lock = threading.Lock()
+
+
+#: WAL を書き戻して切り詰める間隔と、書き戻したあとに残す WAL の上限。
+WAL_CHECKPOINT_INTERVAL_SECONDS = 300
+WAL_SIZE_LIMIT_BYTES = 64 * 1024 * 1024
+
+
+def _read_worker_settings(reader):
+    with _settings_read_lock:
+        return reader()
 
 # Canonical removal work must yield neither to normal attachments (0) nor to
 # ordinary/heavy Files jobs (10/20). Lease ownership and backoff still apply.
@@ -27,11 +42,16 @@ MAX_ENQUEUE_BATCH = 100
 TERMINAL_FAILURE_REASONS = frozenset({"unsupported_media"})
 
 
+DEFAULT_QUEUE_PATH = "data/search/media-index-queue.sqlite"
+
+
 class MediaIndexQueue:
-    def __init__(self, path="data/search/media-index-queue.sqlite"):
+    def __init__(self, path=DEFAULT_QUEUE_PATH):
         self.path = Path(path)
+        self._last_checkpoint = 0.0
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.connect() as db:
+            self._enable_wal(db)
             db.execute("""CREATE TABLE IF NOT EXISTS media_jobs (
                 actor TEXT, kind TEXT, source_id TEXT, generation INTEGER DEFAULT 1,
                 state TEXT DEFAULT 'pending', attempts INTEGER DEFAULT 0,
@@ -45,6 +65,13 @@ class MediaIndexQueue:
             db.execute("""CREATE TABLE IF NOT EXISTS media_reconcile_sources (
                 kind TEXT,source_id TEXT,actor TEXT,version TEXT,cycle INTEGER,
                 state TEXT DEFAULT 'queued',PRIMARY KEY(kind,source_id))""")
+            # claim() runs its candidate scan inside BEGIN IMMEDIATE, and the actor-scoped progress
+            # reads filter on actor; without these every claim/progress call scanned the whole
+            # (100k+ row) tables while holding the queue's only write lock, which every
+            # enqueue from the server then had to wait for.
+            db.execute("CREATE INDEX IF NOT EXISTS media_jobs_state_due ON media_jobs(state,due)")
+            db.execute("CREATE INDEX IF NOT EXISTS media_reconcile_sources_actor "
+                       "ON media_reconcile_sources(actor)")
             columns = {row[1] for row in db.execute("PRAGMA table_info(media_jobs)")}
             if "priority" not in columns:
                 # Lower runs first. Files jobs yield to conversation/Docs
@@ -53,7 +80,38 @@ class MediaIndexQueue:
             prepare_lifecycle_schema(db)
 
     def connect(self):
-        return sqlite3.connect(self.path, timeout=30)
+        db = sqlite_connection.connect(self.path, timeout=30)
+        # The queue is rebuilt from canonical sources by reconciliation, so a commit need not
+        # be flushed to disk: with WAL a crash loses at most the newest notices, never the
+        # file. FULL flushed the journal and the database on every commit, and on a busy
+        # disk (Qdrant, embedding and Files hashing) one flush held the single write lock for
+        # seconds - measured 34 ms average / 897 ms worst per commit under disk load against
+        # 1 ms / 224 ms with WAL + NORMAL.
+        db.execute("PRAGMA synchronous=NORMAL")
+        # 書き戻したあとの WAL は 64MB まで切り詰める。上限が無いと、書き戻しが追いつかない間に
+        # media-index-queue.sqlite-wal が 2.3GB まで膨らみ、D ドライブを埋めた（本番 11/24）。
+        db.execute(f"PRAGMA journal_size_limit={WAL_SIZE_LIMIT_BYTES}")
+        # Closing the last connection of a WAL database normally checkpoints and flushes it.
+        # Skip that: the committing thread checkpoints every ~1000 pages anyway, and a close
+        # that waits on a saturated disk must never stall whoever happens to close it.
+        if hasattr(db, "setconfig"):
+            db.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
+        return db
+
+    @staticmethod
+    def _enable_wal(db):
+        """Switch the file to WAL once; the mode persists. A busy file keeps its old mode."""
+        try:
+            if str(db.execute("PRAGMA journal_mode").fetchone()[0]).lower() == "wal":
+                return
+            # Switching needs a moment with no other connection; do not queue behind work.
+            db.execute("PRAGMA busy_timeout=1000")
+            try:
+                db.execute("PRAGMA journal_mode=WAL")
+            finally:
+                db.execute("PRAGMA busy_timeout=30000")
+        except sqlite3.OperationalError:
+            log.info("Media index queue stays in rollback-journal mode until the file is idle")
 
     def enqueue(self, actor, kind, source_id, *, priority=None):
         self.enqueue_many([(actor, kind, source_id, priority)])
@@ -191,9 +249,25 @@ class MediaIndexQueue:
                         FROM media_reconcile_sources s JOIN media_reconcile_cursors c USING(kind)
                         WHERE s.actor=? LIMIT 100000""", (str(actor),))]
 
+    def checkpoint_if_due(self, *, now=None):
+        """数分おきに WAL を本体へ書き戻して切り詰める。ほかの接続が使用中なら待たずに次の機会へ回す。"""
+        current = time.time() if now is None else now
+        if current - self._last_checkpoint < WAL_CHECKPOINT_INTERVAL_SECONDS:
+            return None
+        self._last_checkpoint = current
+        db = sqlite_connection.connect(self.path, timeout=0.2)
+        try:
+            db.execute("PRAGMA busy_timeout=200")
+            return db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        except sqlite3.OperationalError:
+            return None
+        finally:
+            db.close()
+
     def claim(self, kinds=None):
         if kinds is not None and not kinds:
             return None
+        self.checkpoint_if_due()
         now = time.time()
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -335,12 +409,12 @@ class MediaIndexQueue:
             return self._reconciliation_overview(db)
 
     @classmethod
-    def read_reconciliation_overview(cls, path="data/search/media-index-queue.sqlite"):
+    def read_reconciliation_overview(cls, path=DEFAULT_QUEUE_PATH):
         """Operator inspection never creates or upgrades live queue metadata."""
         source = Path(path)
         if not source.is_file():
             return {'status': 'not_created', 'cursors': [], 'unassigned': 0, 'unassigned_reason': None}
-        with sqlite3.connect(source.resolve().as_uri() + '?mode=ro', uri=True, timeout=30) as db:
+        with sqlite_connection.connect(source.resolve().as_uri() + '?mode=ro', uri=True, timeout=30) as db:
             tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             if not {'media_reconcile_cursors', 'media_reconcile_sources'}.issubset(tables):
                 return {'status': 'not_initialized', 'cursors': [], 'unassigned': 0, 'unassigned_reason': None}
@@ -357,14 +431,20 @@ class MediaIndexQueue:
                 'unassigned_reason': 'registered_source_without_indexing_actor' if exclusions else None}
 
 
-def _memory_search_enabled():
+def _media_search_gates():
     try:
-        from ..config import Config
+        from ..app_config_store import load_app_config_snapshot_sync
 
-        memory = Config().get_memory_config()
-        return bool(memory.get("enabled", True) and memory.get("enable_search", True))
+        config = load_app_config_snapshot_sync()
+        memory = config.get("memory", {})
+        search = config.get("search", {})
+        return (
+            bool(memory.get("enabled", True) and memory.get("enable_search", True))
+            if isinstance(memory, dict) else False,
+            bool(search.get("knowledge_enabled", False)) if isinstance(search, dict) else False,
+        )
     except Exception:
-        return False
+        return False, False
 
 
 def _files_index_settings():
@@ -381,11 +461,9 @@ def _enabled_kinds():
     # setting is read, so callers never claim, queue or index work.
     if not runtime_embedding_enabled():
         return ()
-    from ..knowledge.index_service import _knowledge_search_enabled
     from .media_index_reconciliation import KINDS
 
-    memory = _memory_search_enabled()
-    knowledge = _knowledge_search_enabled()
+    memory, knowledge = _media_search_gates()
     files = bool(_files_index_settings().get("enabled"))
     return tuple(
         kind
@@ -396,8 +474,146 @@ def _enabled_kinds():
     )
 
 
+# Notices raised on the event-loop thread wait here for the writer thread. The queue is a
+# SQLite file that other threads hold write locks on for seconds (claims, reconciliation
+# pages, finishes), so writing it from the loop froze the whole server (Event loop 'server'
+# stalls of 5-120 s on 2026-11-13). Overflowing notices are dropped with a warning: the
+# canonical reconciliation re-discovers any source whose notice was lost.
+MAX_DEFERRED_NOTICES = 20000
+_WRITER_IDLE_SECONDS = 30.0
+
+
+# A notice that meets a locked queue is retried before it is given up on (the old inline
+# write gave up at once); the writer thread, not the event loop, pays for the wait.
+_WRITE_ATTEMPTS = 3
+_WRITE_RETRY_SECONDS = 1.0
+
+
+class _DeferredNoticeWriter:
+    """Single writer thread that moves queue notices off the event loop, in order."""
+
+    def __init__(self):
+        self._condition = threading.Condition()
+        self._pending = deque()  # (queue path, notice); the path is fixed when the notice is raised
+        self._thread = None
+        self._writing = False
+        self._overflowed = 0
+        self._queues = {}
+
+    def submit(self, notices, path=None):
+        # The default queue lives under the working directory; resolve it now, on the caller's
+        # side, so a notice is never written to whatever directory is current later.
+        path = Path(DEFAULT_QUEUE_PATH if path is None else path).absolute()
+        with self._condition:
+            room = MAX_DEFERRED_NOTICES - len(self._pending)
+            if len(notices) > room:
+                self._overflowed += len(notices) - max(room, 0)
+                notices = notices[:max(room, 0)]
+                log.warning("Media indexing notice backlog is full; %d notices dropped until "
+                            "reconciliation recovers them", self._overflowed)
+            self._pending.extend((path, notice) for notice in notices)
+            if self._pending and (self._thread is None or not self._thread.is_alive()):
+                self._thread = threading.Thread(target=self._run, name="media-index-notices",
+                                                daemon=True)
+                self._thread.start()
+            self._condition.notify_all()
+
+    def drain(self, timeout=10.0):
+        """Wait until every accepted notice reached SQLite (shutdown and tests)."""
+        deadline = time.monotonic() + timeout
+        with self._condition:
+            while self._pending or self._writing:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._condition.wait(remaining)
+            return True
+
+    def _run(self):
+        while True:
+            with self._condition:
+                if not self._pending:
+                    self._condition.wait(_WRITER_IDLE_SECONDS)
+                if not self._pending:
+                    self._thread = None
+                    self._condition.notify_all()
+                    return
+                path = self._pending[0][0]
+                batch = []
+                while self._pending and len(batch) < MAX_ENQUEUE_BATCH and self._pending[0][0] == path:
+                    batch.append(self._pending.popleft()[1])
+                self._writing = True
+            try:
+                remaining = batch
+                for attempt in range(_WRITE_ATTEMPTS):
+                    remaining = self._write(path, remaining, last=attempt == _WRITE_ATTEMPTS - 1)
+                    if not remaining:
+                        break
+                    time.sleep(_WRITE_RETRY_SECONDS)
+            finally:
+                with self._condition:
+                    self._writing = False
+                    self._condition.notify_all()
+
+    def _queue(self, path):
+        # One queue object per file: constructing it opens the file and checks the schema, which
+        # is worth doing once, not for every batch of notices.
+        queue = self._queues.get(path)
+        if queue is None:
+            queue = self._queues[path] = MediaIndexQueue(path)
+        return queue
+
+    def _write(self, path, batch, *, last):
+        """Write a batch; return the notices that met a locked/unavailable queue (retryable)."""
+        try:
+            self._queue(path).enqueue_many(batch)
+            return []
+        except Exception:
+            self._queues.pop(path, None)  # rebuilt (and its schema re-checked) on the next try
+        # One invalid notice must not discard its neighbours: retry them one by one so
+        # each failure is judged (and logged) on its own, as a direct enqueue would be.
+        transient = []
+        for notice in batch:
+            try:
+                self._queue(path).enqueue_many([notice])
+            except sqlite3.OperationalError:
+                self._queues.pop(path, None)
+                if last:
+                    log.warning("Unable to queue media source indexing", exc_info=True)
+                else:
+                    transient.append(notice)
+            except Exception:
+                log.warning("Unable to queue media source indexing", exc_info=True)
+        return transient
+
+
+_deferred_notices = _DeferredNoticeWriter()
+# A daemon thread is killed at interpreter exit; flush what the loop handed over first.
+atexit.register(_deferred_notices.drain, 5.0)
+
+
+def _on_event_loop_thread():
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
+
+
+def flush_media_notices(timeout=10.0):
+    """Block until notices handed over by the event loop have been written."""
+    return _deferred_notices.drain(timeout)
+
+
 def notify_media_source(actor, kind, source_id, *, priority=None):
-    """Call after a durable write; indexing failures never roll back originals."""
+    """Call after a durable write; indexing failures never roll back originals.
+
+    On the event-loop thread the notice is handed to a writer thread and this returns at
+    once; elsewhere it is written before returning.
+    """
+    if _on_event_loop_thread():
+        _deferred_notices.submit([(actor, kind, source_id, priority)])
+        return
     try:
         MediaIndexQueue().enqueue(actor, kind, source_id, priority=priority)
     except Exception:
@@ -411,6 +627,12 @@ def notify_media_sources(items):
     The caller must submit at most MAX_ENQUEUE_BATCH notices per call.
     """
     try:
+        if _on_event_loop_thread():
+            page = list(islice(items, MAX_ENQUEUE_BATCH + 1))
+            if len(page) > MAX_ENQUEUE_BATCH:
+                raise ValueError("Media enqueue batch must be bounded to 100 notices")
+            _deferred_notices.submit(page)
+            return len(page)
         return MediaIndexQueue().enqueue_many(items)
     except Exception:
         log.warning("Unable to queue media source indexing batch", exc_info=True)
@@ -505,11 +727,13 @@ class MediaIndexWorker:
             await asyncio.gather(*tasks, return_exceptions=True)
         self.task = self.reconcile_task = None
         self.files_tasks = []
+        # Notices accepted from the loop are durable only once written; do not strand them.
+        await asyncio.to_thread(flush_media_notices)
 
     async def files_lane(self, lane):
         """Additional Files-only worker active while lane < max_concurrency."""
         while True:
-            settings = _files_index_settings()
+            settings = await asyncio.to_thread(_read_worker_settings, _files_index_settings)
             active = bool(settings.get("enabled")) and lane < int(settings.get("max_concurrency") or 1)
             if active:
                 try:
@@ -523,7 +747,7 @@ class MediaIndexWorker:
 
     async def reconcile_loop(self):
         while True:
-            kinds = _enabled_kinds()
+            kinds = await asyncio.to_thread(_read_worker_settings, _enabled_kinds)
             if kinds:
                 try:
                     await self.reconcile_once(kinds=kinds)
@@ -535,7 +759,7 @@ class MediaIndexWorker:
 
     async def run(self):
         while True:
-            kinds = _enabled_kinds()
+            kinds = await asyncio.to_thread(_read_worker_settings, _enabled_kinds)
             if kinds:
                 try:
                     if await self.run_once(kinds=kinds):
@@ -548,7 +772,7 @@ class MediaIndexWorker:
 
     async def reconcile_once(self, *, kinds=None):
         # Master switch OFF: no checkpoint read, no session, no queue write.
-        if not runtime_embedding_enabled():
+        if not await asyncio.to_thread(_read_worker_settings, runtime_embedding_enabled):
             return False
         from .media_index_reconciliation import KINDS, canonical_media_page
 
@@ -572,35 +796,19 @@ class MediaIndexWorker:
                 await session.close()
 
     async def run_once(self, *, kinds=None):
-        """Admit one GPU job ticket, then claim, index and finish under it.
-
-        Every lane (main, extra Files lanes, direct callers) enters here. The
-        ticket is taken before ``queue.claim`` and held through
-        ``queue.finish`` - including ``claim is None``, failures and
-        cancellation - so a lease can drain running jobs without ever
-        cancelling one. While a lease owns the GPU no claim happens and queue
-        rows stay untouched; reconciliation and enqueue are not gated.
-        """
-        # Master switch OFF: return before the GPU ticket, so no admission,
-        # claim or queue write happens; accepted in-flight work is untouched.
-        if not runtime_embedding_enabled():
+        """Claim and index one job; embedding IPC owns the GPU section."""
+        # Master switch OFF leaves the queue and in-flight work untouched.
+        if not await asyncio.to_thread(_read_worker_settings, runtime_embedding_enabled):
             return False
         from ..utils import qdrant_readiness
 
         # A job claimed before Qdrant is ready would fail and spend an attempt.
         if qdrant_readiness.starting():
             return False
-        admission = get_gpu_admission()
-        ticket = admission.admit_job()
-        if ticket is None:
-            return False
-        try:
-            return await self._run_admitted_job(kinds)
-        finally:
-            admission.finish_job(ticket)
+        return await self._run_admitted_job(kinds)
 
     async def _finish_job(self, job, result, **kwargs):
-        # The ticket may only be released once the queue write really finished.
+        # Wait for the queue write to finish even when the caller is cancelled.
         from ..api.router_helpers import await_task_completion_before_cancellation
 
         await await_task_completion_before_cancellation(
@@ -687,10 +895,16 @@ class MediaIndexWorker:
                 pass
             if session is not None:
                 await session.close()
-        max_attempts = None
-        if kind == "workspace_file":
-            max_attempts = int(_files_index_settings().get("max_failed_attempts") or 5)
-        await self._finish_job(job, result, max_attempts=max_attempts)
+        async def finish_with_settings():
+            max_attempts = None
+            if kind == "workspace_file":
+                settings = await asyncio.to_thread(_read_worker_settings, _files_index_settings)
+                max_attempts = int(settings.get("max_failed_attempts") or 5)
+            await self._finish_job(job, result, max_attempts=max_attempts)
+
+        from ..api.router_helpers import await_task_completion_before_cancellation
+
+        await await_task_completion_before_cancellation(finish_with_settings())
         return True
 
 
@@ -699,6 +913,7 @@ _managed_asset_notifications_installed = False
 
 def install_managed_asset_notifications():
     """Observe formal byte registration without changing Operations writers."""
+    # edition:personal begin sns
     global _managed_asset_notifications_installed
     if _managed_asset_notifications_installed:
         return
@@ -719,3 +934,4 @@ def install_managed_asset_notifications():
 
     event.listen(Session, "after_flush", flushed)
     _managed_asset_notifications_installed = True
+    # edition:personal end sns

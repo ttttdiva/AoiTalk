@@ -86,7 +86,7 @@ def _managed_local_runtime_scope(
     # explicit ``local-model`` external sentinel is already filtered above by
     # provider_runtime_ownership.
     runtime = runtime or "llama_cpp"
-    if runtime not in {"llama_cpp", "freetoken", "strata"}:
+    if runtime not in {"llama_cpp", "freetoken", "strata", "basalt"}:
         return None
     scope: dict[str, str] = {"runtime": runtime, "model": model_id}
     if resolve_endpoint:
@@ -261,28 +261,257 @@ def switch_managed_local_runtime(
     }
 
 
+def stop_all_managed_local_runtimes(
+    config: Any = None,
+    *,
+    lease_timeout_seconds: float = 5.0,
+) -> dict[str, Any]:
+    """Stop every running AoiTalk-managed local model server.
+
+    This backs the header server panel's "ローカルLLMを停止" button: the
+    operator does not pick a model, whatever managed runtime (Basalt,
+    llama.cpp, Strata, freetoken) is currently up goes down.  Only
+    AoiTalk-owned processes are tracked/stopped, so operator-owned external
+    endpoints are never touched.  Generation leases are respected: a scope
+    whose generation or consumer lease is still active is reported as
+    ``busy`` instead of being killed, and the remaining idle scopes still
+    stop.  Pending selection warm-ups are cancelled by the shared-runtime
+    stop.
+
+    Managed runtimes may outlive this backend across a restart, so the
+    enumeration also reads the persisted ownership ledger (exact
+    PID + create_time, the same restart-safe source the idle-release path
+    uses) for processes this generation does not track in memory.
+    Nothing running returns ``stopped == 0`` instead of failing, so the
+    button is safe to press twice.
+    """
+
+    from .. import service_manager
+
+    running: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def note(runtime: object, model: object) -> None:
+        key = (str(runtime or "").strip(), str(model or "").strip())
+        if not key[0] or key in seen:
+            return
+        seen.add(key)
+        running.append({"runtime": key[0], "model": key[1]})
+
+    try:
+        processes = service_manager._owned_processes_for_scope()
+    except Exception:
+        logger.debug("owned local runtime enumeration failed", exc_info=True)
+        processes = []
+    for proc in processes or []:
+        note(
+            getattr(proc, "_aoi_local_runtime", ""),
+            getattr(proc, "_aoi_local_model_alias", ""),
+        )
+
+    # Restart-inherited ownership: a managed runtime launched by a previous
+    # backend generation is invisible to the in-memory list. Without the
+    # ledger lookup the button reported "nothing running" while the
+    # inherited server still held VRAM.
+    live_pids: set[int] = set()
+    for proc in processes or []:
+        try:
+            live_pids.add(int(getattr(proc, "pid", 0) or 0))
+        except (TypeError, ValueError):
+            continue
+    inherited: list[dict[str, object]] = []
+    try:
+        inherited = [
+            row
+            for row in service_manager._find_owned_local_runtime_records()
+            if int(row.get("pid") or 0) not in live_pids
+        ]
+    except Exception:
+        logger.debug(
+            "persisted owned local runtime enumeration failed", exc_info=True
+        )
+        inherited = []
+    for row in inherited:
+        note(row.get("runtime"), row.get("model"))
+
+    stopped = 0
+    stopped_scopes: list[dict[str, str]] = []
+    stopped_keys: set[tuple[str, str]] = set()
+    busy: list[dict[str, str]] = []
+
+    def mark_stopped(runtime: str, model: str, count: int) -> None:
+        nonlocal stopped
+        stopped += int(count)
+        key = (runtime, model)
+        if key not in stopped_keys:
+            stopped_keys.add(key)
+            stopped_scopes.append({"runtime": runtime, "model": model})
+
+    # One scoped stop per (runtime, model, endpoint) keeps an active
+    # generation from blocking the stop of every other idle server; the
+    # scoped path waits only on that scope's leases.
+    scoped_seen: set[tuple[str, str, str]] = set()
+    for proc in processes or []:
+        runtime = str(getattr(proc, "_aoi_local_runtime", "") or "").strip()
+        model = str(getattr(proc, "_aoi_local_model_alias", "") or "").strip()
+        endpoint = str(
+            getattr(proc, "_aoi_local_base_url", None)
+            or getattr(proc, "_aoi_llama_cpp_base_url", "")
+            or ""
+        ).strip()
+        scope_key = (runtime, model, endpoint)
+        if scope_key in scoped_seen:
+            continue
+        scoped_seen.add(scope_key)
+        scope: dict[str, str] = {}
+        if runtime:
+            scope["runtime"] = runtime
+        if model:
+            scope["model"] = model
+        if endpoint:
+            scope["endpoint"] = endpoint
+        try:
+            count = int(
+                service_manager.stop_owned_openai_compatible_local_servers_respecting_generation_leases(
+                    timeout_seconds=lease_timeout_seconds,
+                    **scope,
+                )
+            )
+        except service_manager._LlamaCppGenerationLeaseTimeout:
+            if (runtime, model) in seen:
+                busy.append({"runtime": runtime, "model": model})
+            continue
+        except Exception:
+            logger.exception("owned local runtime stop failed for %s", scope)
+            continue
+        if count:
+            mark_stopped(runtime, model, count)
+
+    # Persisted-only scopes (launched by an earlier generation).
+    for row in inherited:
+        runtime = str(row.get("runtime") or "").strip()
+        model = str(row.get("model") or "").strip()
+        endpoint = str(row.get("endpoint") or "").strip()
+        key = (runtime, model)
+        if key in stopped_keys or any(
+            item == {"runtime": runtime, "model": model} for item in busy
+        ):
+            continue
+        leased = False
+        try:
+            if endpoint:
+                leased = (
+                    service_manager._peek_llama_cpp_lifecycle_lease(endpoint)[1] > 0
+                )
+        except Exception:
+            logger.debug("lease peek failed for %s", endpoint, exc_info=True)
+        if leased:
+            busy.append({"runtime": runtime, "model": model})
+            continue
+        try:
+            count = int(
+                service_manager._stop_persisted_owned_local_runtime_records(
+                    runtime=runtime or None,
+                    model=model or None,
+                    endpoint=endpoint or None,
+                )
+            )
+        except Exception:
+            logger.exception("persisted local runtime stop failed for %s", key)
+            continue
+        if count:
+            mark_stopped(runtime, model, count)
+
+    return {
+        "stopped": int(stopped),
+        "runtimes": stopped_scopes,
+        "busy": busy,
+    }
+
+
+# Only pinned local selections are tracked. The shared runtime owns the
+# process and leases, including when another worker performs the launch.
+_selection_lock = threading.Lock()
+_selection_workers: dict[str, threading.Thread] = {}
+_selection_failures: dict[str, str] = {}
+
+
+def local_selection_failure_reason(exc: Exception) -> str:
+    """Keep the launcher's diagnostic without publishing paths or credentials."""
+    from ..utils.startup_console import safe_startup_reason
+    from .secret_patterns import HIGH_CONFIDENCE_API_TOKEN_RE
+
+    reason = safe_startup_reason(exc).removesuffix(" See logs/models/basalt.log")
+    if any(value in reason.casefold() for value in ("/", "\\", "authorization", "bearer ", "cookie")):
+        return f"ローカルモデルの処理でエラーが発生しました（{type(exc).__name__}）。"
+    return HIGH_CONFIDENCE_API_TOKEN_RE.sub("<redacted>", reason)
+
+
+def local_selection_error(model: str) -> str:
+    with _selection_lock:
+        return _selection_failures.get(model, "Basalt の起動に失敗しました。")
+
+
+def local_selection_state(config: Any, model: str, *, start: bool) -> str:
+    from ..service_manager import basalt_runtime_state
+    from ..llm.manager import TargetConfig
+
+    with _selection_lock:
+        worker = _selection_workers.get(model)
+        if worker and worker.is_alive():
+            return "starting"
+    state = basalt_runtime_state(model)
+    if state in {"not_installed", "ready", "starting"}:
+        return state
+    if not start:
+        with _selection_lock:
+            return "failed" if model in _selection_failures else state
+    provider = "openai_compatible_local"
+    target = TargetConfig(config, {
+        "llm_provider": provider, "llm_model": model,
+        "openai_compatible_local.model": model,
+    })
+    start_session_route_warmup(
+        config, previous_provider="", previous_model="",
+        next_provider=provider, next_model=model, next_config=target,
+    )
+    return "starting"
+
+
 def start_session_route_warmup(config: Any, **switch_kwargs: Any) -> threading.Thread:
     """Run a session-route selection warm-up without holding the HTTP request.
 
     The WebUI serializes route saves per session, so a save that waited for a
     cold load kept the user's next selection queued until the obsolete model
     finished loading, and the supersede/stop cancellation could never reach
-    it.  The route is already persisted when this runs; the warm-up continues
+    it.  Selection may precede persistence. The warm-up continues
     here as a supersedable selection, and the next send keeps its own strict
-    ensure path.  Failures are logged instead of returned.
+    ensure path. The next status poll reports the launcher's failure.
     """
 
     from ..shared_local_runtime.client import SharedRuntimeAcquisitionSuperseded
 
+    from ..llm.basalt_profile import is_basalt_model
+
+    model = switch_kwargs.get("next_model", "")
+    tracked = switch_kwargs.get("next_provider") == "openai_compatible_local" and is_basalt_model(model)
+
     def run() -> None:
         try:
-            switch_managed_local_runtime(config, supersedable=True, **switch_kwargs)
+            result = switch_managed_local_runtime(config, supersedable=True, **switch_kwargs)
+            if tracked and not result["next_scope"]:
+                with _selection_lock:
+                    _selection_failures[model] = "このローカルモデルは自動起動の対象ではありません。"
         except SharedRuntimeAcquisitionSuperseded:
             logger.info(
                 "Session route warm-up for %s was cancelled by a newer selection",
                 switch_kwargs.get("next_model"),
             )
-        except Exception:
+        except Exception as exc:
+            if tracked:
+                reason = local_selection_failure_reason(exc)
+                with _selection_lock:
+                    _selection_failures[model] = reason
             logger.warning(
                 "Session route warm-up for %s failed; the next send retries it",
                 switch_kwargs.get("next_model"),
@@ -294,7 +523,16 @@ def start_session_route_warmup(config: Any, **switch_kwargs: Any) -> threading.T
         name="session-route-warmup",
         daemon=True,
     )
-    thread.start()
+    if tracked:
+        with _selection_lock:
+            pending = _selection_workers.get(model)
+            if pending and pending.is_alive():
+                return pending
+            _selection_failures.pop(model, None)
+            _selection_workers[model] = thread
+            thread.start()
+    else:
+        thread.start()
     return thread
 
 
@@ -481,10 +719,12 @@ def build_provider_model_config_changes(
         "llm_selection_kind",
         "routing_profile" if provider == "routing-profile" else "static",
     )
-    _apply_config(
-        "routing_profile_id",
-        "free-team" if provider == "routing-profile" else "",
-    )
+    routing_profile_id = ""
+    # edition:personal begin free-team
+    if provider == "routing-profile":
+        routing_profile_id = "free-team"
+    # edition:personal end free-team
+    _apply_config("routing_profile_id", routing_profile_id)
     provider_model_keys = {
         "sglang": "sglang.model",
         "ollama": "ollama.model",
@@ -583,8 +823,11 @@ async def apply_llm_runtime_switch(
         {**persist_changes, "llm_provider": provider, "llm_model": model},
     )
     try:
+        from ..llm.route_billing import apply_main_route_billing
+
+        client_config = apply_main_route_billing(mode_overlay, resolve_execution_main_route(mode_overlay))
         new_client = create_llm_client_for_target(
-            server.config,
+            client_config,
             provider=provider,
             model=model,
             effort=effort,
@@ -705,5 +948,6 @@ __all__ = [
     "persist_config_changes",
     "resolve_execution_route_from_changes",
     "restore_llm_client",
+    "stop_all_managed_local_runtimes",
     "switch_managed_local_runtime",
 ]

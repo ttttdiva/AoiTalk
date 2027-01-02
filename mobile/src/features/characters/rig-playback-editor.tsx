@@ -11,6 +11,7 @@ import {
 import { NativeRigCanvas } from "./rig-canvas";
 import { NativeRigKeyPreviewControls } from "./rig-key-preview-controls";
 import { EMPTY_RIG_KEY_PREVIEW, type RigKeyPreview } from "./rig-key-preview";
+import { describeRigError, type RigLoadFailure } from "./rig-errors";
 import {
   savePlaybackSettings,
   useRigPlaybackSettings,
@@ -18,7 +19,17 @@ import {
 } from "./rig-playback-settings";
 
 type CanvasProps = ComponentProps<typeof NativeRigCanvas>;
-type Props = { canvas: CanvasProps; keyPreviewResetKey?: number };
+type Props = {
+  canvas: CanvasProps;
+  keyPreviewResetKey?: number;
+  /** Bump to discard the session (for example after the model package is imported again). */
+  resetKey?: number;
+  /**
+   * The server said this model's files are gone or unusable (message), or the model
+   * loaded fine (null). Not called while the outcome is still unknown.
+   */
+  onUnavailable?: (message: string | null) => void;
+};
 type Draft = {
   settings: PlaybackSettings;
   base: PlaybackSettingsView;
@@ -174,7 +185,7 @@ function SettingsSlider({
     </View>
   );
 }
-export function NativePlaybackEditor({ canvas, keyPreviewResetKey }: Props) {
+export function NativePlaybackEditor({ canvas, keyPreviewResetKey, resetKey, onUnavailable }: Props) {
   return (
     <NativePlaybackEditorSession
       key={JSON.stringify([
@@ -182,18 +193,37 @@ export function NativePlaybackEditor({ canvas, keyPreviewResetKey }: Props) {
         canvas.scope.authScope,
         canvas.character,
         canvas.revision,
+        resetKey ?? 0,
       ])}
       canvas={canvas}
       keyPreviewResetKey={keyPreviewResetKey}
+      onUnavailable={onUnavailable}
     />
   );
 }
-function NativePlaybackEditorSession({ canvas, keyPreviewResetKey }: Props) {
+function NativePlaybackEditorSession({ canvas, keyPreviewResetKey, onUnavailable }: Props) {
   const {
     data,
     error: loadError,
+    unavailable: loadUnavailable,
     reload,
   } = useRigPlaybackSettings(canvas.scope, canvas.character, canvas.revision);
+  const [canvasFailure, setCanvasFailure] = useState<RigLoadFailure | null>(null),
+    [saveMissing, setSaveMissing] = useState<string | null>(null),
+    [canvasReload, setCanvasReload] = useState(0);
+  // A definitive answer ("the files are gone") is told apart from a flaky connection:
+  // the first disables every use/save control, the second offers a reload.
+  const unavailableMessage =
+    (loadUnavailable && loadError ? loadError : null) ??
+    (canvasFailure?.unavailable ? canvasFailure.message : null) ??
+    saveMissing;
+  const reportUnavailable = useRef(onUnavailable);
+  useEffect(() => {
+    reportUnavailable.current = onUnavailable;
+  }, [onUnavailable]);
+  useEffect(() => {
+    if (unavailableMessage) reportUnavailable.current?.(unavailableMessage);
+  }, [unavailableMessage]);
   const [draft, setDraft] = useState<Draft | null>(null),
     [caps, setCaps] = useState<RuntimeCapabilities | null>(null),
     [busy, setBusy] = useState(false),
@@ -241,7 +271,7 @@ function NativePlaybackEditorSession({ canvas, keyPreviewResetKey }: Props) {
       setError("");
       setSaved(false);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "設定値を確認してください");
+      setError(describeRigError(e, "設定値を確認してください"));
     }
   }
   async function save() {
@@ -270,7 +300,9 @@ function NativePlaybackEditorSession({ canvas, keyPreviewResetKey }: Props) {
       }
     } catch (e) {
       if (!controller.signal.aborted) {
-        setError(e instanceof Error ? e.message : "再生設定を保存できません");
+        const message = describeRigError(e, "再生設定を保存できません。時間をおいて再試行してください。");
+        if ((e as { status?: unknown })?.status === 404) setSaveMissing(message);
+        setError(message);
         reload();
       }
     } finally {
@@ -278,15 +310,35 @@ function NativePlaybackEditorSession({ canvas, keyPreviewResetKey }: Props) {
       if (!controller.signal.aborted) setBusy(false);
     }
   }
+  if (unavailableMessage)
+    return (
+      <View style={{ gap: 10 }}>
+        <Text variant="titleSmall">再生設定</Text>
+        <Text accessibilityLiveRegion="polite" style={{ color: "#f38ba8" }}>
+          この版は再生できません
+        </Text>
+        <Text variant="bodySmall">{unavailableMessage}</Text>
+        <View style={{ flexDirection: "row", flexWrap: "wrap" }}>
+          <Button disabled>再生設定を保存</Button>
+          <Button disabled>変更を取り消す</Button>
+          <Button disabled>モデルの初期値に戻す</Button>
+        </View>
+      </View>
+    );
   return (
     <View style={{ gap: 10 }}>
       <NativeRigCanvas
         {...canvas}
         keyPreview={keyPreview}
+        reloadToken={canvasReload}
         playbackSettings={data?.editable ? settings : undefined}
         onCapabilities={(value) => {
           setCaps(value as unknown as RuntimeCapabilities);
           canvas.onCapabilities?.(value);
+        }}
+        onLoadState={(state) => {
+          setCanvasFailure(state.ok ? null : state);
+          if (state.ok) reportUnavailable.current?.(null);
         }}
       />
       <NativeRigKeyPreviewControls capabilities={caps} value={keyPreview} onChange={setKeyPreview} />
@@ -426,12 +478,22 @@ function NativePlaybackEditorSession({ canvas, keyPreviewResetKey }: Props) {
           {draft ? "未保存の変更があります" : "再生設定を保存しました"}
         </Text>
       )}
-      {(error || loadError) && (
+      {(error || loadError || canvasFailure) && (
         <>
-          <Text accessibilityLiveRegion="polite" style={{ color: "#f38ba8" }}>
-            {error || loadError}
-          </Text>
-          <Button onPress={reload}>再読込</Button>
+          {(error || loadError) && (
+            <Text accessibilityLiveRegion="polite" style={{ color: "#f38ba8" }}>
+              {error || loadError}
+            </Text>
+          )}
+          <Button
+            onPress={() => {
+              setCanvasFailure(null);
+              setCanvasReload((value) => value + 1);
+              reload();
+            }}
+          >
+            再読込
+          </Button>
         </>
       )}
     </View>

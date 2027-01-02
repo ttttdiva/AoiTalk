@@ -330,13 +330,18 @@ export function useVoiceSession({
     const existing = endedSessionPromisesRef.current.get(id);
     if (existing) return existing;
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), LIVE_VOICE_END_TIMEOUT_MS);
-    const promise = sessionApiRef.current
-      .end(id, controller.signal)
+    let timeout: ReturnType<typeof setTimeout>;
+    const timedOut = new Promise<void>((resolve) => {
+      timeout = setTimeout(() => {
+        controller.abort();
+        resolve();
+      }, LIVE_VOICE_END_TIMEOUT_MS);
+    });
+    const promise = Promise.race([sessionApiRef.current.end(id, controller.signal), timedOut])
       .then(() => undefined)
       .catch(() => undefined)
       .finally(() => {
-        clearTimeout(timeout);
+        clearTimeout(timeout!);
         endedSessionIdsRef.current.add(id);
         while (endedSessionIdsRef.current.size > MAX_ENDED_SESSION_IDS) {
           const oldest = endedSessionIdsRef.current.values().next().value;
@@ -561,8 +566,13 @@ export function useVoiceSession({
         }));
         webrtcRef.current.cleanupActive();
         if (shouldEndSession && id) {
-          await endSessionOnce(id);
+          const endRequest = endSessionOnce(id);
+          if (sessionModeRef.current === "realtime_character_tts") {
+            await endRequest;
+          }
         }
+        if (operationRef.current !== stopGeneration) return;
+        characterAudioRef.current.disconnect();
         sessionIdRef.current = null;
         transcriptDraftRef.current = { user: null, assistant: null };
         lifecycleRef.current = "idle";
@@ -708,6 +718,10 @@ export function useVoiceSession({
 
     const trackedPromise = (async () => {
       try {
+        if (endedSessionPromisesRef.current.size) {
+          await Promise.all([...endedSessionPromisesRef.current.values()]);
+          if (!isCurrent()) return;
+        }
         let durableConversationSessionId = conversationSessionId?.trim() || null;
         if (!durableConversationSessionId && ensureConversationSession) {
           durableConversationSessionId =

@@ -14,8 +14,11 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, File, Header, HTTPException, Query, Request, UploadFile
-from fastapi.responses import FileResponse, Response
+from src.api.operations import Operations, Depends, File, Header, Query
+from starlette.datastructures import UploadFile
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import FileResponse, Response
 from sqlalchemy import select
 
 from ....memory.models import AppActionRun
@@ -69,7 +72,7 @@ def _file_route_error(exc: AppActionFileError) -> HTTPException:
 
 
 def register_app_action_file_routes(
-    router: APIRouter,
+    router: Operations,
     ctx: AppRouterContext,
     *,
     workspace_root: str | Path | None = None,

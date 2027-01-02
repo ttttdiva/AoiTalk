@@ -16,16 +16,18 @@ const items = Array.from({ length: 8 }, (_, index) => ({
 async function mockMemoryApis(page: Page) {
       await addAuthCookie(page);
       await mockAuthenticatedApis(page);
-      await page.routeWebSocket(/\/ws(?:\?|$)/, () => {});
+      await page.routeWebSocket(/\/ws(?:\?|$)/, (socket) => socket.send(JSON.stringify({
+        type: "stream_resume", session_id: sessionId, stream_epoch: "memory-ranking", session_seq: 0, status: "fresh", replayed: 0,
+      })));
       const messages = [{
         id: messageId, session_id: sessionId, role: "assistant", content: "確認用の回答",
         metadata: { agent_run_id: runId }, parent_message_id: null,
-        branch_index: 0, is_active_branch: true,
+        branch_index: 0, is_active_branch: true, created_at: "2026-11-11T00:00:00Z",
       }];
-      await page.route(`**/api/conversations/${sessionId}/resume`, route => route.fulfill({ json: {
+      await page.route(`**/api/conversations/${sessionId}/resume**`, route => route.fulfill({ json: {
         session: { id: sessionId, user_id: "user-1", title: "記憶表示の確認", character_name: "aoi", is_active: true }, messages,
       } }));
-      await page.route(`**/api/conversations/${sessionId}/messages`, route => route.fulfill({ json: { messages } }));
+      await page.route(`**/api/conversations/${sessionId}/messages**`, route => route.fulfill({ json: { messages } }));
       await page.route(`**/api/python-proxy/conversations/${sessionId}/generation/status`, route => route.fulfill({ json: { session_id: sessionId, running: false, status: "idle" } }));
       const common = { schema_version: 1, pipeline: "automatic_context_memory", engine: "host" };
       await page.route(`**/api/python-proxy/conversations/${sessionId}/memory-selection*`, route => route.fulfill({ json: {

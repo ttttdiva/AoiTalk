@@ -9,8 +9,8 @@ from __future__ import annotations
 
 import logging
 import threading
-from dataclasses import dataclass
-from datetime import datetime
+from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
@@ -74,6 +74,8 @@ class UsageInput:
     provider_reported_cost: Optional[Decimal] = None
     provider_reported_cost_details: Optional[Mapping[str, Any]] = None
     occurred_at: Optional[datetime] = None
+    reported_total_tokens: Optional[int] = None
+    reasoning_tokens: int = 0
 
 
 @dataclass(frozen=True)
@@ -255,6 +257,8 @@ class PricingEngine:
         """厳密な alias 解決のみ。prefix 部分一致は行わない。"""
         canonical = canonical_provider(provider)
         moment = at or datetime.utcnow()
+        if moment.tzinfo is not None:
+            moment = moment.astimezone(timezone.utc).replace(tzinfo=None)
         # レスポンス由来の実モデル名を優先する
         for name in (resolved_model, requested_model):
             normalized = _normalize_model(name)
@@ -286,7 +290,12 @@ class PricingEngine:
     def calculate(self, usage: UsageInput) -> CostBreakdown:
         """同期・純粋関数。DB には触れない。"""
         provider = canonical_provider(usage.provider)
-        reported_cost = _to_decimal(usage.provider_reported_cost)
+        try:
+            reported_cost = _to_decimal(usage.provider_reported_cost)
+        except (ArithmeticError, ValueError, TypeError):
+            reported_cost = None
+        if reported_cost is not None and (not reported_cost.is_finite() or reported_cost < 0):
+            reported_cost = None
         reported_details = (
             dict(usage.provider_reported_cost_details)
             if usage.provider_reported_cost_details
@@ -309,6 +318,17 @@ class PricingEngine:
         rule = self.resolve(
             provider, usage.requested_model, usage.resolved_model, at=moment
         )
+        if moment.tzinfo is not None:
+            moment = moment.astimezone(timezone.utc).replace(tzinfo=None)
+        if rule and provider == "deepseek" and rule.rule_id in {
+            "deepseek:deepseek-flash:2026-12-15", "deepseek:deepseek-v4-pro:2026-12-15",
+        }:
+            # The provider bills peak on non-holiday weekdays only. Never
+            # infer the Chinese public holiday calendar from the local host.
+            if moment.weekday() < 5 and (1 <= moment.hour < 4 or 6 <= moment.hour < 10):
+                rule = None
+            else:
+                rule = replace(rule, rates={k: v / 2 for k, v in rule.rates.items()})
 
         # 3. プロバイダ申告コスト優先
         if reported_cost is not None:
@@ -359,13 +379,26 @@ class PricingEngine:
                 )
             computed = self._compute_priced(usage, rule, provider)
             if computed is not None:
+                # A provider total is not a rate class. Preserve priced components
+                # and keep the unknown flag visible to budgets and aggregations.
+                counted = usage.input_tokens + usage.output_tokens
+                if provider == "gemini":
+                    counted += max(0, usage.reasoning_tokens)
+                partial = (
+                    usage.provider_reported_cost is not None
+                    or (usage.reported_total_tokens is not None and usage.reported_total_tokens != counted)
+                    or (usage.cached_tokens > 0 and computed["applied_cached_input_rate"] is None)
+                    or (usage.cache_write_tokens > 0 and computed["applied_cache_write_rate"] is None)
+                    or usage.cached_tokens + usage.cache_write_tokens > usage.input_tokens
+                    or any(n and k not in rule.tool_rates for k, n in (usage.tool_invocations or {}).items())
+                )
                 return CostBreakdown(
                     **{
                         **computed,
-                        "pricing_status": PricingStatus.PRICED,
+                        "pricing_status": PricingStatus.UNKNOWN if partial else PricingStatus.PRICED,
                         "provider_reported_cost": None,
-                        "provider_reported_cost_details": None,
-                        "is_unknown": False,
+                        "provider_reported_cost_details": reported_details,
+                        "is_unknown": partial,
                     }
                 )
 
@@ -440,15 +473,32 @@ class PricingEngine:
             return None
 
         in_rate = base["input"]
-        # cached_input / cache_write の単価が無い場合は入力単価と同額扱い
-        cached_rate = base.get("cached_input", in_rate)
-        cw_rate = base.get("cache_write", in_rate)
+        # Missing rates are not zero or ordinary input. Price the other
+        # components and mark the missing bucket unknown in calculate().
+        cached_rate = base.get("cached_input")
+        cw_rate = base.get("cache_write")
+        details = usage.provider_reported_cost_details or {}
+        ttl = details.get("cache_write_ttl")
+        if provider == "openai" and cw_rate is not None:
+            if ttl == "12h":
+                cw_rate *= 2
+            elif ttl not in (None, "30m"):
+                cw_rate = None
+        elif provider == "anthropic" and cw_rate is not None:
+            if ttl == "1h":
+                cw_rate = in_rate * 2
+            elif ttl not in (None, "5m"):
+                cw_rate = None
         out_rate = base["output"]
 
         input_tokens = max(int(usage.input_tokens or 0), 0)
         output_tokens = max(int(usage.output_tokens or 0), 0)
-        cached_tokens = max(int(usage.cached_tokens or 0), 0)
-        cache_write_tokens = max(int(usage.cache_write_tokens or 0), 0)
+        # Gemini reports candidates separately from thoughts. OpenAI-style
+        # completion counts already include reasoning.
+        if provider == "gemini":
+            output_tokens += max(0, usage.reasoning_tokens)
+        cached_tokens = min(input_tokens, max(int(usage.cached_tokens or 0), 0))
+        cache_write_tokens = min(input_tokens - cached_tokens, max(int(usage.cache_write_tokens or 0), 0))
 
         # 長文倍率: 閾値超過時は**リクエスト全体**へ適用（超過分だけではない）
         long_context = rule.long_context
@@ -456,8 +506,10 @@ class PricingEngine:
             in_multiplier = long_context["input_multiplier"]
             out_multiplier = long_context["output_multiplier"]
             in_rate = in_rate * in_multiplier
-            cached_rate = cached_rate * in_multiplier
-            cw_rate = cw_rate * in_multiplier
+            if cached_rate is not None:
+                cached_rate *= in_multiplier
+            if cw_rate is not None:
+                cw_rate *= in_multiplier
             out_rate = out_rate * out_multiplier
 
         uncached_input = max(input_tokens - cached_tokens - cache_write_tokens, 0)
@@ -465,8 +517,8 @@ class PricingEngine:
         list_input_cost = _quantize(
             (
                 Decimal(uncached_input) * in_rate
-                + Decimal(cached_tokens) * cached_rate
-                + Decimal(cache_write_tokens) * cw_rate
+                + (Decimal(cached_tokens) * cached_rate if cached_rate is not None else ZERO)
+                + (Decimal(cache_write_tokens) * cw_rate if cw_rate is not None else ZERO)
             )
             / PER_MILLION
         )

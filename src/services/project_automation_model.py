@@ -2,25 +2,32 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import os
 import re
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
 from ..llm.openai_compatible_local_engine import DEFAULT_LOCAL_API_KEY
+from ..llm.openrouter_provider_routing import normalize_openrouter_reasoning_effort
 
+
+logger = logging.getLogger(__name__)
 
 PROJECT_AUTOMATION_ROUTE_CONFIG_KEY = "model_routing.classes.project_automation"
+OPENROUTER_FREE_AUTOMATION_MODEL = "openrouter/free"
 
 _MODE_INHERIT = "inherit"
 _MODE_DEDICATED = "dedicated"
 _SUPPORTED_MODES = frozenset({_MODE_INHERIT, _MODE_DEDICATED})
 
 # These CLI adapters do not have a repository-verified native-tool disable
-# contract for plain generation. Codex CLI is intentionally absent: its
+# contract for plain generation. Codex CLI and Antigravity CLI are absent: their
 # generate_plain_text_async path explicitly sets disable_native_tools=True.
 _PROJECT_OVERVIEW_UNVERIFIED_CLI_PROVIDERS = frozenset(
-    {"antigravity-cli", "claude-cli", "grok-cli"}
+    {"claude-cli", "grok-cli"}
 )
 
 
@@ -243,6 +250,18 @@ def _validate_model(value: Any) -> str:
     return model
 
 
+def _openrouter_reasoning_effort(value: Any) -> str:
+    """The OpenRouter ``reasoning.effort`` set for Project Automation: a value of the closed set, or ``""`` (nothing is sent)."""
+
+    try:
+        return normalize_openrouter_reasoning_effort(_optional_text(value))
+    except ValueError as exc:
+        raise ProjectAutomationRouteError(
+            "Project Automation route has invalid reasoning_effort",
+            code="invalid_reasoning_effort",
+        ) from exc
+
+
 def _validate_optional_route_text(
     value: Any,
     *,
@@ -280,6 +299,9 @@ def resolve_project_automation_route(
 
             if managed_local_runtime_for_model(config, model) == "strata":
                 reasoning_effort = resolve_strata_response_mode(config)
+        elif provider == "openrouter":
+            # The inherited route has no strength of its own; an operator's setting on this route class is read for OpenRouter only.
+            reasoning_effort = _openrouter_reasoning_effort(raw.get("reasoning_effort"))
         return ProjectAutomationRoute(
             provider=provider,
             model=model,
@@ -304,6 +326,8 @@ def resolve_project_automation_route(
         field="reasoning_effort",
         max_length=64,
     )
+    if provider == "openrouter":
+        reasoning_effort = _openrouter_reasoning_effort(reasoning_effort)
     if provider == "openai_compatible_local" and reasoning_effort:
         from ..llm.openai_compatible_local_profiles import (
             managed_local_runtime_for_model,
@@ -554,11 +578,15 @@ def resolve_project_automation_local_api_key(
     ):
         return ""
 
+    from ..llm.openai_compatible_local_profiles import (
+        local_api_key_for_url,
+        openai_compatible_local_base_url,
+    )
+
+    endpoint = resolved.base_url or openai_compatible_local_base_url(config, model=resolved.model)
     candidates = (
         resolved.api_key,
-        _config_get(config, "runtime.target_api_key"),
-        os.getenv("OPENAI_COMPATIBLE_LOCAL_API_KEY"),
-        _config_get(config, "openai_compatible_local.api_key"),
+        local_api_key_for_url(config, endpoint),
         DEFAULT_LOCAL_API_KEY,
     )
     for candidate in candidates:
@@ -602,6 +630,15 @@ def diagnose_project_automation_client(client: Any) -> dict[str, Any]:
     }
 
 
+def effective_automation_model(route: ProjectAutomationRoute) -> str:
+    """Use the same concrete target for the admin preview and ephemeral client."""
+    if getattr(route, "mode", "") == _MODE_INHERIT and route.provider == "openrouter":
+        # The inherited OpenRouter model can be metered. Automation uses the
+        # free router and still applies the transport's zero-price constraint.
+        return OPENROUTER_FREE_AUTOMATION_MODEL
+    return route.model
+
+
 def create_project_automation_llm_client(
     config: Any,
     *,
@@ -621,18 +658,31 @@ def create_project_automation_llm_client(
     try:
         from ..llm.manager import create_llm_client_for_target
 
+        provider, model = resolved.provider, effective_automation_model(resolved)
+
+        provider_options: dict[str, Any] = {
+            "ephemeral_session_client": True,
+            "enable_tools": bool(enable_tools),
+            "lightweight_client": bool(lightweight_client),
+        }
+        if provider == "openrouter" and resolved.reasoning_effort:
+            # An explicit opt-in of THIS caller: other callers pass ``effort`` for their own purposes and must not start sending ``reasoning``.
+            provider_options["openrouter_reasoning_effort"] = resolved.reasoning_effort
+        from ..llm.route_billing import apply_route_billing
+        billing_route = {"provider": provider}
+        if getattr(resolved, "inherit", False):
+            from .model_roles_service import resolve_execution_main_route
+            billing_route = resolve_execution_main_route(config)
+            if (billing_route.get("provider"), billing_route.get("model")) != (provider, model):
+                billing_route = {"provider": provider, "model": model}
         client = create_llm_client_for_target(
-            config,
-            provider=resolved.provider,
-            model=resolved.model,
+            apply_route_billing(config, billing_route),
+            provider=provider,
+            model=model,
             effort=resolved.reasoning_effort,
             base_url=resolved.base_url,
             api_key=resolved.api_key,
-            provider_options={
-                "ephemeral_session_client": True,
-                "enable_tools": bool(enable_tools),
-                "lightweight_client": bool(lightweight_client),
-            },
+            provider_options=provider_options,
         )
         if resolved.provider == "openai":
             consumer_id = "project_automation"
@@ -682,6 +732,75 @@ def create_project_overview_llm_client(
     )
 
 
+def _next_free_routes(config: Any, first: tuple[str, str]) -> list[ProjectAutomationRoute]:
+    """道具を使える無料モデル。無料モデルだけの会話と同じ順番、停止、利用枠。"""
+
+    from .model_fallback import running_board
+
+    if running_board() is None:
+        return []
+    from .chat_free_models import free_chat_model_rows
+
+    routes = []
+    for row in free_chat_model_rows(config):
+        provider, model = str(row["provider"]), str(row["model"])
+        if not row["eligible"] or provider.endswith("-cli") or (provider, model) == first:
+            continue
+        routes.append(ProjectAutomationRoute(
+            provider=provider, model=model, mode=_MODE_DEDICATED,
+            reasoning_effort="" if provider == "openrouter" else str(row.get("effort") or ""),
+        ))
+    return routes
+
+
+async def run_with_next_models(
+    config: Any,
+    run: Callable[[ProjectAutomationRoute | None], Awaitable[str]],
+    *,
+    first: tuple[str, str],
+) -> str:
+    """``run(None)`` は設定のモデル。駄目なら ``run(次の無料モデル)`` で、同じ読み取りだけの処理をやり直す。"""
+
+    from ..jobs.executors.api_llm import client_failure_class
+    from .model_fallback import MODEL_ATTEMPT_SECONDS, NoModelAnswered, answered, rest, resting
+
+    async def attempt(route: ProjectAutomationRoute | None) -> str:
+        async with asyncio.timeout(MODEL_ATTEMPT_SECONDS):
+            text = await run(route)
+        if isinstance(text, str) and client_failure_class(text) is not None:
+            raise RuntimeError("the model returned no answer")
+        return text
+
+    failure: Exception | None = None
+    if not resting(first):
+        try:
+            text = await attempt(None)
+            answered(first)
+            return text
+        except Exception as error:
+            failure = error
+            rest(first)
+    for route in _next_free_routes(config, first):
+        key = (route.provider, route.model)
+        if resting(key):
+            continue
+        try:
+            text = await attempt(route)
+            logger.info("Project Automation: 次の無料モデルが応答しました model=%s/%s", *key)
+            return text
+        except Exception as error:
+            # 呼び出し前の失敗は包まれて届く。元の例外は型だけを残し、本文は出さない。
+            cause = error.__cause__
+            logger.warning("Project Automation: 次のモデルも応答できません model=%s/%s error=%s code=%s cause=%s",
+                           *key, type(error).__name__,
+                           error.code if isinstance(error, ProjectAutomationRouteError) else "-",
+                           type(cause).__name__ if cause is not None else "-")
+            rest(key)
+    if failure is not None:
+        raise failure
+    raise NoModelAnswered([], retryable=True)
+
+
 async def cleanup_project_automation_llm_client(client: Any) -> None:
     """Release an ephemeral Project Automation client through the shared owner."""
 
@@ -709,4 +828,5 @@ __all__ = [
     "diagnose_project_automation_route",
     "resolve_project_automation_route",
     "resolve_project_automation_local_api_key",
+    "run_with_next_models",
 ]

@@ -74,8 +74,9 @@ async function mockBudgetApis(page: Page, tier: UsageTier = "tier_3_plus") {
 }
 
 async function expandModels(page: Page) {
+  // 言語モデル is its own page; its 接続・ローカル tab holds the provider and model pickers.
+  if (!page.url().includes("/settings/llm-model")) await page.goto("/settings/llm-model?tab=base");
   const section = page.locator('[data-settings-surface="language-models"]');
-  await section.getByRole("button", { name: /言語モデル/ }).click();
   await expect(section.getByRole("combobox", { name: "LLMプロバイダー" })).toContainText("Gemini");
   await expect(section.getByRole("combobox", { name: "LLMモデル" })).toContainText("Fixture Base");
   return section;
@@ -95,7 +96,7 @@ test.describe("Base Modelからの日次予算設定", () => {
       await section.getByRole("button", { name: "日次予算を設定", exact: true }).click();
       const dialog = page.getByRole("dialog", { name: "日次予算", exact: true });
       await expect(dialog.getByRole("button", { name: "ルーティングを保存" })).toHaveCount(0);
-      await expect(dialog.getByRole("checkbox", { name: "無料Teamを有効化" })).toHaveCount(0);
+      await expect(dialog.getByRole("switch", { name: "Free Teamを有効化" })).toHaveCount(0);
       for (const [id, cap] of [["openai-sol-daily", 970000], ["openai-luna-daily", 9970000]] as const) {
         const input = dialog.getByLabel(`${id}の日次停止cap`, { exact: true });
         await input.fill(String(cap));

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { components } from "@/lib/api-types.gen";
+import { describeSettingsSaveError } from "@/components/settings/settings-connection";
 import {
   EMBEDDING_ENABLED_SETTING_KEY, apiErrorDetail, isSavedEmbeddingEnabled, readEmbeddingEnabled,
 } from "@/lib/embedding-master-setting";
@@ -96,7 +97,7 @@ export function useEmbeddingRuntime({ canManage = false }: EmbeddingRuntimeOptio
       setLoaded(false);
       setError(controller.signal.aborted
         ? kind === "release" ? "解放結果を確認できませんでした。状態を更新してください。" : "状態取得がタイムアウトしました。"
-        : cause instanceof Error ? cause.message : "状態を取得できませんでした。");
+        : describeSettingsSaveError(cause, "状態を取得できませんでした。"));
     } finally {
       window.clearTimeout(timeout);
       if (request.current?.controller === controller) {
@@ -133,7 +134,7 @@ export function useEmbeddingRuntime({ canManage = false }: EmbeddingRuntimeOptio
       setEnabledState(null);
       setSettingsError(controller.signal.aborted
         ? "設定の取得がタイムアウトしました。"
-        : cause instanceof Error ? cause.message : "設定を取得できませんでした。");
+        : describeSettingsSaveError(cause, "設定を取得できませんでした。"));
     } finally {
       window.clearTimeout(timeout);
       if (settingsRequest.current === controller) settingsRequest.current = null;
@@ -184,7 +185,7 @@ export function useEmbeddingRuntime({ canManage = false }: EmbeddingRuntimeOptio
       reload = true;
       setSaveError(controller.signal.aborted
         ? "保存結果を確認できませんでした。現在の設定を再読み込みしました。"
-        : cause instanceof Error ? cause.message : "保存できませんでした。");
+        : describeSettingsSaveError(cause, "保存できませんでした。"));
     } finally {
       window.clearTimeout(timeout);
       if (saveRequest.current === controller) {

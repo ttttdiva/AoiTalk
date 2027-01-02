@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+
 import asyncio
 import html
 import hashlib
@@ -18,14 +20,17 @@ import zipfile
 from collections import OrderedDict
 from datetime import datetime
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 from urllib.parse import quote
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
+from src.api.operations import Operations, Depends, File, Form, Query
+from starlette.datastructures import UploadFile
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, Field, field_validator
-from starlette.background import BackgroundTask
+from src.api.operations.connection import ResponseCleanup
 from sqlalchemy import and_, delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import selectinload
@@ -44,6 +49,8 @@ from ..memory.models import (
 )
 from ..services.app_git_service import AppGitError, AppGitService
 from ..services.app_commit_archive import build_latest_commit_archive
+from .workspace_archive_stream import build_workspace_archive
+from . import prepared_downloads
 from ..services.app_bridge_service import (
     AppBridgeTokenError,
     DEFAULT_TTL_SECONDS,
@@ -111,6 +118,7 @@ from ..services.app_storage import (
     normalize_app_relative_path,
     remove_app_instance,
     resolve_app_artifact_file,
+    resolve_recorded_app_path,
     resolve_app_file,
     sha256_file,
     verify_file_integrity,
@@ -129,6 +137,10 @@ _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,119}$")
 # 制御文字を潰しておかないと、展開先や Content-Disposition が壊れる。
 _ARCHIVE_UNSAFE_RE = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
 _ARCHIVE_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+_FWREQUEST_ARCHIVE_APP_ID = UUID("621c55e1-8027-40cd-bad4-83125f1dc103")
+_FWREQUEST_ARCHIVE_CONFIG = "data/config/device_list.csv"
+_FWREQUEST_MACRO_ROOTS = ("data", "src", "templates", "run.bat", "Start-FWRequest.ps1")
+
 _ARCHIVE_RUNTIME_DIRS = {".local", ".runtime", "log", "logs", "runtime data"}
 _ARCHIVE_DEPENDENCY_DIRS = APP_IGNORED_PATHS - _ARCHIVE_RUNTIME_DIRS - {"secrets"}
 
@@ -144,6 +156,8 @@ MAX_APP_DESCRIPTION_CHARS = 100_000
 MAX_SHA256_CHARS = 64
 #: 任意 dict (config_json / capability_grants_json) のシリアライズ後サイズ上限。
 MAX_APP_JSON_BYTES = 256 * 1024
+
+
 #: 任意 dict のキー総数上限。
 MAX_APP_JSON_KEYS = 1_000
 #: 任意 dict のネスト深さ上限。
@@ -298,6 +312,18 @@ class AppPatchPayload(BaseModel):
     @classmethod
     def _validate_name(cls, value: str | None) -> str | None:
         return _require_non_blank_name(value)
+
+
+class AppArchivePayload(BaseModel):
+    project_id: str | None = None
+    include_paths: list[str] | None = None
+    latest_commit_only: bool = False
+    fwrequest_runnable: bool = False
+    exclude_git: bool = False
+    exclude_dependencies: bool = False
+    exclude_runtime: bool = False
+    exclude_credentials: bool = False
+    prepare_only: bool = False
 
 
 class ManifestValidatePayload(BaseModel):
@@ -676,6 +702,9 @@ def _iter_workspace_archive_files(
     exclude_runtime: bool,
     exclude_credentials: bool,
     include_paths: tuple[str, ...] | None = None,
+    strict_errors: bool = False,
+    fwrequest_runnable: bool = False,
+    fwrequest_macro_only: bool = False,
 ):
     """Yield archive files without silently applying App source filters.
 
@@ -683,16 +712,24 @@ def _iter_workspace_archive_files(
     workspace.  Every ordinary file is included unless its category was selected
     for exclusion or it falls outside the selected include_paths scope.
     """
-    if not workspace.is_dir():
+    if strict_errors:
+        try:
+            root_mode = workspace.stat().st_mode
+        except FileNotFoundError:
+            return
+        if not stat.S_ISDIR(root_mode):
+            return
+    elif not workspace.is_dir():
         return
     root_resolved = workspace.resolve()
-    for current, directories, filenames in os.walk(workspace, followlinks=False):
+    def on_walk_error(exc):
+        if strict_errors:
+            raise exc
+    for current, directories, filenames in os.walk(workspace, followlinks=False, onerror=on_walk_error):
         current_path = Path(current)
         kept_directories: list[str] = []
         for name in sorted(directories):
             path = current_path / name
-            if path.is_symlink():
-                continue
             relative = path.relative_to(workspace).as_posix()
             if _archive_path_is_excluded(
                 relative,
@@ -704,28 +741,97 @@ def _iter_workspace_archive_files(
                 continue
             if not _archive_directory_may_contain_scope(relative, include_paths):
                 continue
+            if path.is_symlink() or (fwrequest_macro_only and getattr(path, "is_junction", lambda: False)()):
+                if fwrequest_macro_only:
+                    raise _error(409, f"マクロ本体のリンクは収録できません: {relative}")
+                continue
             kept_directories.append(name)
         directories[:] = kept_directories
         for filename in sorted(filenames):
             path = current_path / filename
-            if path.is_symlink() or not path.is_file():
-                continue
             relative = path.relative_to(workspace).as_posix()
             if _archive_path_is_excluded(
                 relative,
                 exclude_git=exclude_git,
                 exclude_dependencies=exclude_dependencies,
                 exclude_runtime=exclude_runtime,
-                exclude_credentials=exclude_credentials,
+                exclude_credentials=exclude_credentials and not (
+                    fwrequest_runnable and relative.casefold() == _FWREQUEST_ARCHIVE_CONFIG
+                ),
             ):
                 continue
             if not _archive_path_is_included(relative, include_paths):
                 continue
+            if path.is_symlink():
+                if fwrequest_macro_only:
+                    raise _error(409, f"マクロ本体のリンクは収録できません: {relative}")
+                continue
+            if strict_errors:
+                if not stat.S_ISREG(path.stat().st_mode):
+                    if fwrequest_macro_only:
+                        raise _error(409, f"マクロ本体に通常ファイル以外が含まれています: {relative}")
+                    continue
+            elif not path.is_file():
+                continue
             try:
                 path.resolve(strict=True).relative_to(root_resolved)
-            except (OSError, ValueError):
+            except OSError:
+                if strict_errors:
+                    raise
+                continue
+            except ValueError:
+                if fwrequest_macro_only:
+                    raise _error(409, f"マクロ本体のworkspace外参照は収録できません: {relative}")
                 continue
             yield path, relative
+
+
+def _list_workspace_archive_files(workspace: Path) -> list[dict]:
+    """List files eligible for a workspace archive without reading their contents."""
+    return [
+        {
+            "path": relative,
+            "name": path.name,
+            "filename": path.name,
+            "size_bytes": path.stat().st_size,
+            "is_dir": False,
+            "extension": path.suffix,
+        }
+        for path, relative in _iter_workspace_archive_files(
+            workspace,
+            exclude_git=False,
+            exclude_dependencies=False,
+            exclude_runtime=False,
+            exclude_credentials=False,
+            strict_errors=True,
+        )
+    ]
+
+
+def _validate_workspace_archive_selection(workspace: Path, *, files=None, **options) -> bool:
+    """Check selected names before starting the response, without reading file contents."""
+    names: set[str] = set()
+    candidates = files if files is not None else _iter_workspace_archive_files(workspace, **options)
+    for _path, relative in candidates:
+        key = relative.casefold()
+        if key in names:
+            raise _error(409, "大文字小文字だけが異なる重複パスがあるためZIPを作成できません")
+        names.add(key)
+    if options.get("fwrequest_macro_only"):
+        missing = [
+            root for root in _FWREQUEST_MACRO_ROOTS[:3]
+            if not any(name.startswith(root + "/") for name in names)
+        ]
+        missing.extend(
+            name for name in (*_FWREQUEST_MACRO_ROOTS[3:], _FWREQUEST_ARCHIVE_CONFIG,
+                              "src/host/Migrate-RuntimeData.ps1")
+            if name.casefold() not in names
+        )
+        if missing:
+            raise _error(409, "マクロ本体の必須ファイルまたはフォルダが不足しています: " + ", ".join(missing))
+    elif options.get("fwrequest_runnable") and _FWREQUEST_ARCHIVE_CONFIG not in names:
+        raise _error(409, "FWRequestの実行版に必要な data/config/device_list.csv が見つかりません")
+    return bool(names)
 
 
 def _archive_path_is_release_supplement(relative: str) -> bool:
@@ -751,6 +857,7 @@ def _archive_has_selected_content(
     exclude_runtime: bool,
     exclude_credentials: bool,
     include_paths: tuple[str, ...] | None,
+    strict_errors: bool = False,
 ) -> bool:
     """Check whether an archive would contain a file without building the ZIP."""
     if source_bundle is None:
@@ -762,6 +869,7 @@ def _archive_has_selected_content(
                 exclude_runtime=exclude_runtime,
                 exclude_credentials=exclude_credentials,
                 include_paths=include_paths,
+                strict_errors=strict_errors,
             ),
             None,
         ) is not None
@@ -807,55 +915,6 @@ def _remove_temp_file(path: Path) -> None:
         return
     except OSError as exc:
         logger.warning("一時アーカイブを削除できませんでした (%s): %s", path, exc)
-
-
-def _build_workspace_archive(
-    app_id: UUID,
-    root_name: str,
-    workspace_root: str | Path | None,
-    *,
-    exclude_git: bool = False,
-    exclude_dependencies: bool = False,
-    exclude_runtime: bool = False,
-    exclude_credentials: bool = False,
-    include_paths: tuple[str, ...] | None = None,
-) -> tuple[Path, int]:
-    """Zip the current App workspace for download.
-
-    通常ファイルは既定ですべて含める。include_paths があればその配下へ絞り込み、
-    Git履歴、依存・build/cache、runtime、credentialの各カテゴリは、ダウンロードGUIで
-    利用者が選択した場合だけ除外する。
-    symlinkだけはworkspace外参照を防ぐため常に対象外とする。
-    """
-    workspace = get_app_workspace_path(app_id, workspace_root=workspace_root)
-    destination = _new_temp_zip()
-    written = 0
-    try:
-        with zipfile.ZipFile(destination, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-            written_names: set[str] = set()
-            for path, relative in _iter_workspace_archive_files(
-                workspace,
-                exclude_git=exclude_git,
-                exclude_dependencies=exclude_dependencies,
-                exclude_runtime=exclude_runtime,
-                exclude_credentials=exclude_credentials,
-                include_paths=include_paths,
-            ):
-                name_key = relative.casefold()
-                if name_key in written_names:
-                    raise _error(409, "大文字小文字だけが異なる重複パスがあるためZIPを作成できません")
-                try:
-                    archive.write(path, f"{root_name}/{relative}")
-                except OSError as exc:
-                    # 収集中に消えた・ロックされた 1 file で一括取得ごと落とさない。
-                    logger.warning("App archive skipped %s: %s", relative, exc)
-                    continue
-                written_names.add(name_key)
-                written += 1
-    except BaseException:
-        _remove_temp_file(destination)
-        raise
-    return destination, written
 
 
 def _build_release_archive(
@@ -943,8 +1002,8 @@ def create_apps_router(
     get_llm_client: Callable[[], Any] | None = None,
     get_app_config: Callable[[], dict[str, Any]] | None = None,
     execution_service: Any | None = None,
-) -> APIRouter:
-    router = APIRouter(tags=["apps"])
+) -> Operations:
+    router = Operations(tags=["apps"])
     service = AppService(workspace_root=workspace_root)
     source_update_service = AppSourceUpdateService(workspace_root=workspace_root)
 
@@ -1044,7 +1103,7 @@ def create_apps_router(
             conditions.append(AppJob.project_id == project_id)
         active = await session.scalar(select(AppJob.id).where(and_(*conditions)).limit(1))
         if active is not None:
-            raise _error(409, "実行中または待機中のApp Jobがあるため変更できません。Jobを停止してから再試行してください")
+            raise _error(409, "実行中または待機中のアプリの処理があるため変更できません。処理を停止してから再試行してください")
 
     async def project_required(session, project_id: str, user: dict[str, Any]) -> UUID:
         project_uuid = _uuid(project_id, "project_id")
@@ -1352,6 +1411,15 @@ def create_apps_router(
         user_id=_user_id,
         error=_error,
     )
+
+    from .routes.apps.work_items_routes import register_work_items_routes
+    register_work_items_routes(router, route_context, workspace_root)
+
+    from .routes.apps.repository_overview_routes import register_repository_overview_routes
+    register_repository_overview_routes(router, route_context, workspace_root)
+
+    from .routes.apps.repository_routes import register_repository_routes
+    register_repository_routes(router, route_context, workspace_root, get_app_config=_app_config)
 
     @router.get("/api/apps")
     async def list_apps(
@@ -2242,17 +2310,22 @@ def create_apps_router(
             await session.close()
 
     @router.get("/api/apps/{app_id}/files")
-    async def files(app_id: str, request: Request, project_id: str | None = Query(None), _: None = Depends(require_auth_dependency)):
+    async def files(app_id: str, request: Request, project_id: str | None = Query(None), archive_current: bool = Query(False), _: None = Depends(require_auth_dependency)):
         user = await current_user(request)
         session = await get_db_manager().get_session()
         try:
             project_uuid = _uuid(project_id, "project_id") if project_id else None
+            if archive_current:
+                app, _ = await require_app(session, app_id, user, required="runner", project_id=project_uuid)
+                workspace = get_app_workspace_path(app.id, workspace_root=workspace_root)
+                archive_files = await asyncio.to_thread(_list_workspace_archive_files, workspace)
+                return {"files": archive_files}
             app, _ = await require_app(session, app_id, user, project_id=project_uuid)
             selected_bundle = await installed_source_bundle(session, app, project_uuid)
             if selected_bundle:
                 files = await asyncio.to_thread(release_file_entries, selected_bundle[2])
                 return {"files": files, "release_id": str(selected_bundle[1].id)}
-            files = await asyncio.to_thread(list_app_files, app.id, workspace_root=workspace_root)
+            files = await asyncio.to_thread(list_app_files, app.id, workspace_root=workspace_root, digests=False)
             return {"files": files}
         finally:
             await session.close()
@@ -2429,10 +2502,12 @@ def create_apps_router(
         project_id: str | None = Query(None),
         include_paths: str | None = Query(None),
         latest_commit_only: bool = Query(False),
+        fwrequest_runnable: bool = Query(False),
         exclude_git: bool = Query(False),
         exclude_dependencies: bool = Query(False),
         exclude_runtime: bool = Query(False),
         exclude_credentials: bool = Query(False),
+        prepare_only: bool = Query(False),
         _: None = Depends(require_auth_dependency),
     ):
         """App のソース一式を zip で返す。
@@ -2440,9 +2515,9 @@ def create_apps_router(
         既定ではworkspace全体を返す。include_paths が指定された場合は、その配下だけを
         返す。Git、依存/build/cache、runtime、credential はGUIで選択されたカテゴリだけを
         除外する。内容の公開可否をサーバー側で推測せず、
-        既存どおりrunner以上の利用者が選択する。Projectが保存版を固定している場合、通常ソースはその
-        Releaseを使い、Release作成時に除外済みのローカルカテゴリだけworkspaceから
-        補完する。latest_commit_only=trueでは対象commitとfirst parentとの差分を返す。
+        既存どおりrunner以上の利用者が選択する。Projectの保存版設定によらず、
+        通常ダウンロードは指定workspaceの現在のファイルをそのまま返す。
+        latest_commit_only=trueでは対象commitとfirst parentとの差分を返す。
         初回commitは全追跡ファイル、削除はmanifestに記録する。作業差分や秘密ファイルは含めない。
         """
         user = await current_user(request)
@@ -2457,7 +2532,32 @@ def create_apps_router(
                 required="runner",
                 project_id=project_uuid,
             )
-            selected_bundle = await installed_source_bundle(session, app, project_uuid)
+            # The exact five-root preset is also recognized for saved settings
+            # from older clients. No source, runtime or credential filter applies.
+            macro_scope = (
+                selected_paths is not None
+                and len(selected_paths) == 5
+                and app.id == _FWREQUEST_ARCHIVE_APP_ID
+                and {path.casefold() for path in selected_paths}
+                == {path.casefold() for path in _FWREQUEST_MACRO_ROOTS}
+            )
+            has_exclusions = any((exclude_git, exclude_dependencies, exclude_runtime, exclude_credentials))
+            fwrequest_macro_only = macro_scope and not latest_commit_only and not has_exclusions
+            if fwrequest_runnable:
+                if app.id != _FWREQUEST_ARCHIVE_APP_ID:
+                    raise _error(400, "FWRequest実行用ZIPはこのAppでは使用できません")
+                if latest_commit_only or (selected_paths is not None and not macro_scope):
+                    raise _error(400, "FWRequest実行用ZIPに差分や任意の選択範囲は指定できません")
+                if macro_scope:
+                    if has_exclusions:
+                        raise _error(400, "マクロ本体のダウンロードでは除外を指定できません")
+                else:
+                    # Legacy runnable preset with no explicit root selection.
+                    exclude_credentials = True
+                    exclude_git = True
+                    exclude_runtime = True
+            # A normal download is the current selected workspace, never a release overlay.
+            selected_bundle = (await installed_source_bundle(session, app, project_uuid)) if latest_commit_only else None
             root_name = _archive_root_name(app)
             if request.headers.get("x-aoitalk-download-preflight") == "1":
                 if latest_commit_only:
@@ -2471,21 +2571,20 @@ def create_apps_router(
                     filename = f"{root_name}_latest-commit.zip"
                 else:
                     workspace = get_app_workspace_path(app.id, workspace_root=workspace_root)
-                    if not _archive_has_selected_content(
+                    if not await asyncio.to_thread(
+                        _validate_workspace_archive_selection,
                         workspace=workspace,
-                        source_bundle=selected_bundle[2] if selected_bundle else None,
                         exclude_git=exclude_git,
                         exclude_dependencies=exclude_dependencies,
                         exclude_runtime=exclude_runtime,
                         exclude_credentials=exclude_credentials,
                         include_paths=selected_paths,
+                        strict_errors=True,
+                        fwrequest_runnable=fwrequest_runnable,
+                        fwrequest_macro_only=fwrequest_macro_only,
                     ):
                         raise _error(404, "ダウンロードできるファイルがありません")
-                    if selected_bundle:
-                        version = _safe_archive_component(selected_bundle[1].version, limit=40)
-                        filename = f"{root_name}_{version}.zip" if version else f"{root_name}.zip"
-                    else:
-                        filename = f"{root_name}.zip"
+                    filename = f"{root_name}.zip"
                 return Response(
                     content=b"",
                     media_type="application/zip",
@@ -2514,39 +2613,56 @@ def create_apps_router(
                     raise _error(409, str(exc)) from exc
                 written = 1  # Empty/deletion-only commits still carry a manifest.
                 filename = f"{root_name}_commit-{commit[:12]}.zip"
-            elif selected_bundle:
-                version = _safe_archive_component(selected_bundle[1].version, limit=40)
-                workspace = get_app_workspace_path(app.id, workspace_root=workspace_root)
-                archive_path, written = await asyncio.to_thread(
-                    _build_release_archive,
-                    selected_bundle[2],
-                    root_name,
-                    workspace,
-                    exclude_git=exclude_git,
-                    exclude_dependencies=exclude_dependencies,
-                    exclude_runtime=exclude_runtime,
-                    exclude_credentials=exclude_credentials,
-                    include_paths=selected_paths,
-                )
-                filename = f"{root_name}_{version}.zip" if version else f"{root_name}.zip"
             else:
-                archive_path, written = await asyncio.to_thread(
-                    _build_workspace_archive,
-                    app.id,
-                    root_name,
-                    workspace_root,
+                workspace = get_app_workspace_path(app.id, workspace_root=workspace_root)
+                options = dict(
                     exclude_git=exclude_git,
                     exclude_dependencies=exclude_dependencies,
                     exclude_runtime=exclude_runtime,
                     exclude_credentials=exclude_credentials,
                     include_paths=selected_paths,
+                    strict_errors=True,
+                    fwrequest_runnable=fwrequest_runnable,
+                    fwrequest_macro_only=fwrequest_macro_only,
                 )
+                # Freeze the validated macro membership for this response: a
+                # disappearing required file must break the stream, not silently
+                # produce a successful ZIP without it. Other archives stay lazy.
+                archive_files = (
+                    await asyncio.to_thread(lambda: list(_iter_workspace_archive_files(workspace, **options)))
+                    if fwrequest_macro_only else None
+                )
+                if not await asyncio.to_thread(
+                    _validate_workspace_archive_selection, workspace=workspace, files=archive_files, **options,
+                ):
+                    raise _error(404, "ダウンロードできるファイルがありません")
+                # Build the whole ZIP first, as the Files download does, so the
+                # response has a Content-Length and fully sized entries.
+                try:
+                    archive_path = await asyncio.to_thread(
+                        build_workspace_archive,
+                        archive_files if archive_files is not None
+                        else _iter_workspace_archive_files(workspace, **options),
+                        root_name,
+                    )
+                except (ValueError, OSError) as exc:
+                    raise _error(409, str(exc) or "ZIPを作成できません") from exc
+                written = 1
                 filename = f"{root_name}.zip"
             if not written:
                 _remove_temp_file(archive_path)
                 raise _error(404, "ダウンロードできるファイルがありません")
-            # 応答を返し切ってから temp を消す。FileResponse は path を保持する
-            # だけなので、ここで削除すると本文が送れない。
+            if prepare_only:
+                return JSONResponse(
+                    prepared_downloads.register(
+                        user_id=_user_id(user),
+                        scope=f"app:{app.id}",
+                        path=archive_path,
+                        filename=filename,
+                    ),
+                    headers={"Cache-Control": "no-store"},
+                )
+            # FileResponse はパスだけを保持する。送信完了または中断後に回収する。
             return FileResponse(
                 path=archive_path,
                 media_type="application/zip",
@@ -2555,10 +2671,66 @@ def create_apps_router(
                     "Cache-Control": "no-store",
                     "X-Content-Type-Options": "nosniff",
                 },
-                background=BackgroundTask(_remove_temp_file, archive_path),
+                background=ResponseCleanup(_remove_temp_file, archive_path),
             )
         finally:
             await session.close()
+
+    @router.post("/api/apps/{app_id}/files/archive")
+    async def download_app_archive_selected(
+        app_id: str,
+        payload: AppArchivePayload,
+        request: Request,
+        _: None = Depends(require_auth_dependency),
+    ):
+        """Same ZIP as the GET route, requested like the Files download (POST + JSON)."""
+        return await download_app_archive(
+            app_id,
+            request,
+            project_id=payload.project_id,
+            include_paths=None if payload.include_paths is None else json.dumps(payload.include_paths),
+            latest_commit_only=payload.latest_commit_only,
+            fwrequest_runnable=payload.fwrequest_runnable,
+            exclude_git=payload.exclude_git,
+            exclude_dependencies=payload.exclude_dependencies,
+            exclude_runtime=payload.exclude_runtime,
+            exclude_credentials=payload.exclude_credentials,
+            prepare_only=payload.prepare_only,
+            _=None,
+        )
+
+    @router.get("/api/apps/{app_id}/files/archive/{ticket}")
+    async def download_prepared_app_archive(
+        app_id: str,
+        ticket: str,
+        request: Request,
+        _: None = Depends(require_auth_dependency),
+    ):
+        """Serve one Range of a ZIP built by the prepare_only archive POST."""
+        user = await current_user(request)
+        entry = prepared_downloads.lookup(ticket, user_id=_user_id(user), scope=f"app:{app_id}")
+        if entry is None or not entry["path"].is_file():
+            raise _error(404, "ダウンロードの有効期限が切れました。もう一度お試しください")
+        return FileResponse(
+            path=entry["path"],
+            media_type="application/zip",
+            headers={
+                "Content-Disposition": _attachment_content_disposition(entry["filename"]),
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
+    @router.delete("/api/apps/{app_id}/files/archive/{ticket}")
+    async def discard_prepared_app_archive(
+        app_id: str,
+        ticket: str,
+        request: Request,
+        _: None = Depends(require_auth_dependency),
+    ):
+        user = await current_user(request)
+        prepared_downloads.drop(ticket, user_id=_user_id(user), scope=f"app:{app_id}")
+        return Response(status_code=204, headers={"Cache-Control": "no-store"})
 
     @router.put("/api/apps/{app_id}/files/content")
     async def write_file(app_id: str, payload: AppFileWritePayload, request: Request, project_id: str | None = Query(None), _: None = Depends(require_auth_dependency)):
@@ -2854,7 +3026,7 @@ def create_apps_router(
                     if not release:
                         raise _error(404, "Release not found")
                     if release.status != "published":
-                        raise _error(409, "公開済みではないReleaseではJobを実行できません")
+                        raise _error(409, "公開済みではないReleaseではアプリを実行できません")
                 if project_uuid:
                     binding = await session.scalar(select(ProjectApp).where(
                         and_(ProjectApp.project_id == project_uuid, ProjectApp.app_id == app.id)
@@ -2884,9 +3056,9 @@ def create_apps_router(
                     if not run or run.app_id != app.id:
                         raise _error(404, "Agent Run not found for this App")
                     if project_uuid is not None and run.project_id != project_uuid:
-                        raise _error(403, "Agent RunはJobのProjectに紐付いていません")
+                        raise _error(403, "Agent Runはこの処理のProjectに紐付いていません")
                     if run.app_target_id is not None and run.app_target_id != target.id:
-                        raise _error(403, "Agent RunはJobのTargetに紐付いていません")
+                        raise _error(403, "Agent Runはこの処理のTargetに紐付いていません")
                 # 固定Release実行はRelease作成時にSTRICT済みのRuntime Bundleを使う。
                 # 開発workspaceを直接動かす run / package だけ実在を必須にする。
                 # build / test は成果物を作る側なので、実行前に output が無いのは正常。
@@ -2965,7 +3137,7 @@ def create_apps_router(
                 raise _error(404, "Job not found")
             if not job.log_path:
                 return {"job_id": str(job.id), "logs": ""}
-            log_path = Path(job.log_path).resolve()
+            log_path = resolve_recorded_app_path(job.log_path, workspace_root=workspace_root)
             # 読み取り専用エンドポイントなので instance ディレクトリを作らない。
             # 未作成なら「そのrootに属するログは無い」というだけで、
             # scope 判定には解決済みのpath比較だけがあればよい。
@@ -3263,6 +3435,19 @@ def create_apps_router(
                     "Content-Security-Policy": "default-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'",
                     "X-Content-Type-Options": "nosniff",
                     "Cache-Control": "no-store",
+                },
+            )
+        except HTTPException as exc:
+            if request.headers.get("sec-fetch-dest") != "iframe" or exc.status_code not in (400, 404, 409, 415, 422):
+                raise
+            message = "アプリの画面が見つかりません。" if exc.status_code == 404 else "このアプリの画面を開けません。"
+            return HTMLResponse(
+                content=f'<!doctype html><html lang="ja"><meta charset="utf-8"><body>{message}</body></html>',
+                status_code=exc.status_code,
+                headers={
+                    "Cache-Control": "no-store",
+                    "Content-Security-Policy": "default-src 'none'; frame-ancestors 'self'",
+                    "X-Content-Type-Options": "nosniff",
                 },
             )
         finally:

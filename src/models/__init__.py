@@ -2,7 +2,9 @@
 Pydantic models for AoiTalk project
 """
 
+# edition:personal begin voice
 from .audio_models import *
+# edition:personal end voice
 from .config_models import *
 from .message_models import *
 
@@ -11,9 +13,6 @@ from .ecc_models import (
     Character,
     TokenUsage,
     ModelPricing,
-    SkillCategory,
-    SkillPreset,
-    SkillChain,
 )
 
 __all__ = [
@@ -37,8 +36,5 @@ __all__ = [
     # ECC models
     'TokenUsage',
     'ModelPricing',
-    'SkillCategory',
-    'SkillPreset',
-    'SkillChain',
     'Character',
 ]

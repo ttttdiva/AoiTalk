@@ -1,14 +1,9 @@
-"""公開Gatewayのactivation secretをNext.js子プロセスへ引き継ぐ。
+"""公開 Gateway の署名検証鍵を 41 の通信層へ渡す。
 
-公開経路（Cloudflare → Caddy → Next）のgateway marker付き要求は、Next側が
-`GATEWAY_SUPERVISOR_ACTIVATION_SECRET` で署名proofを検証する。この値は
-85_CaddyGatewayがWindows DPAPI（CurrentUser）で保管し、Gatewayの起動時に
-プロセス環境へ復元する。`run.bat` のような通常起動はその環境を持たないため、
-Next側にだけ値が無く、全てのgateway経由要求が403になる。
-
-ここでは85と同じ規則（DPAPI blobがあればそれを優先し、無い場合のみ有効な
-環境値を残す）で復元し、Next.jsの子プロセス環境にだけ設定する。値はログや
-例外に出さない。
+85_CaddyGateway が Windows DPAPI（CurrentUser）で管理する鍵を読み取る。
+設定済みの保護ファイルを優先し、存在しない場合だけ有効な環境値を使う。
+呼出し側の専用マッピングだけを更新し、Axum の通信処理に鍵を渡す。
+値はログや例外、ブラウザに配信する設定へ書き出さない。
 """
 
 from __future__ import annotations

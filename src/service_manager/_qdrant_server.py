@@ -1,19 +1,28 @@
-"""Explicit, process-owned Qdrant Docker lifecycle; never install or take over.
+"""Explicit, process-owned Qdrant lifecycle; never install or take over.
 
-The Docker daemon must already run locally. Storage and a verified official
-image are prepared separately. A new process never adopts an orphan container;
-it can remove an exact managed container only after proving its owner is dead.
+Two runtimes share this manager: the local Docker container (Linux and
+Windows/WSL) and the native Windows qdrant.exe process. Storage and a
+verified official image/binary are prepared separately. A new process never
+adopts an orphan container or a foreign process; it can remove an exact
+managed container only after proving its owner is dead, and it only ever
+terminates the native process it started itself.
+
+Windows native stop is a terminate, not a graceful shutdown: qdrant.exe
+does not exit cleanly on Ctrl+Break (STATUS_CONTROL_C_EXIT, no normal
+shutdown log). WAL recovery on the next start is the safety net.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import ctypes
+from contextlib import contextmanager
 import hashlib
 import json
 import logging
 import math
 import os
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import socket
 import subprocess
@@ -26,6 +35,7 @@ import uuid
 
 import psutil
 
+from src.runtime_paths import HOME_ROOT
 from ..utils import qdrant_readiness
 
 
@@ -33,6 +43,11 @@ logger = logging.getLogger(__name__)
 _LABEL = "io.aoitalk.qdrant."
 _SOCKET = "unix:///var/run/docker.sock"
 _DOCKER_ENV = ("DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_TLS_VERIFY", "DOCKER_CERT_PATH")
+# OS environment allowlist for a native child: only what qdrant needs to
+# resolve DLLs and temp paths. API keys, tokens, and unapproved QDRANT__*
+# values are never inherited; Qdrant needs no credentials. Explicit plan
+# settings are added on top by _native_environment().
+_NATIVE_ENV_ALLOWLIST = frozenset({"SYSTEMROOT", "TEMP", "TMP", "PATH"})
 _OWNED_EMBEDDING_COLLECTION = re.compile(
     r"^aoitalk_(?:docs|knowledge|media|conversation_memory)__eg2_[0-9a-f]{16}$"
 )
@@ -44,6 +59,507 @@ _LIFETIME_RECOVERY_ATTEMPTS = 2
 _LIFETIME_RECOVERY_DELAY_SECONDS = 0.2
 _LIFETIME_RECOVERY_IO_TIMEOUT_SECONDS = 2.0
 _ORPHAN_REMOVAL_TIMEOUT_SECONDS = 5.0
+# Native Windows runtime: official qdrant.exe v1.16.3, the same version as
+# the Docker image. Digests are verified against the GitHub release asset.
+_QDRANT_NATIVE_VERSION = "1.16.3"
+_QDRANT_NATIVE_ZIP_SHA256 = "a1159282922776a05bdeaad9e90c85d8d1ca0bc90d9e5e4add56133e15748753"
+_QDRANT_NATIVE_EXE_SHA256 = "ca7e66811b2ff66d2c226bee60098b9f28a9f34e643ddf6f617b31293a47266a"
+_QDRANT_NATIVE_EXE_NAME = "qdrant.exe"
+# Native stop is a terminate, not a graceful shutdown: qdrant.exe does not
+# exit cleanly on Ctrl+Break (STATUS_CONTROL_C_EXIT, no normal shutdown
+# log). Wait, then kill; WAL recovery on the next start is the safety net.
+_NATIVE_STOP_TIMEOUT_SECONDS = 15.0
+_NATIVE_KILL_TIMEOUT_SECONDS = 5.0
+
+# Windows Job Object: a native child is born into a manager-owned job
+# with KILL_ON_JOB_CLOSE, so an abnormal parent exit terminates the child
+# instead of orphaning it into the next start's bind conflict. Only the
+# child started by this manager is ever put in the job; no unrelated
+# process is touched. Python 3.12's subprocess.Popen has no
+# lpAttributeList/job_list parameter (verified at runtime), so a minimal
+# Win32 helper (CreateProcessW + STARTUPINFOEX +
+# PROC_THREAD_ATTRIBUTE_JOB_LIST, Windows 10+) spawns the child already
+# in the job. There is no fallback to a post-spawn AssignProcessToJobObject:
+# Microsoft documents that a parent dying between spawn and assignment
+# still orphans the child, even with CREATE_SUSPENDED. A job creation or
+# membership failure is a start failure (fail closed), never a warning.
+# The parent's security token and other processes are never changed.
+_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
+_JOBOBJECT_EXTENDED_LIMIT_INFORMATION = 9
+_JOBOBJECT_BASIC_PROCESS_ID_LIST = 3
+_PROC_THREAD_ATTRIBUTE_JOB_LIST = 0x0002000D
+_PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 0x00020002
+_EXTENDED_STARTUPINFO_PRESENT = 0x00080000
+_CREATE_UNICODE_ENVIRONMENT = 0x00000400
+_CREATE_NO_WINDOW = 0x08000000
+_STARTF_USESTDHANDLES = 0x00000100
+_STILL_ACTIVE = 259
+_WAIT_TIMEOUT = 0x00000102
+_WAIT_OBJECT_0 = 0
+_INFINITE = 0xFFFFFFFF
+_GENERIC_READ = 0x80000000
+_FILE_SHARE_READ = 0x00000001
+_OPEN_EXISTING = 3
+_FILE_ATTRIBUTE_NORMAL = 0x80
+
+
+class _JobObjectBasicLimitInformation(ctypes.Structure):
+    _fields_ = [
+        ("PerProcessUserTimeLimit", ctypes.c_int64),
+        ("PerJobUserTimeLimit", ctypes.c_int64),
+        ("LimitFlags", ctypes.c_uint32),
+        ("MinimumWorkingSetSize", ctypes.c_size_t),
+        ("MaximumWorkingSetSize", ctypes.c_size_t),
+        ("ActiveProcessLimit", ctypes.c_uint32),
+        ("Affinity", ctypes.c_size_t),
+        ("PriorityClass", ctypes.c_uint32),
+        ("SchedulingClass", ctypes.c_uint32),
+    ]
+
+
+class _JobObjectIoCounters(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_ulonglong) for name in (
+        "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+        "ReadTransferCount", "WriteTransferCount", "OtherTransferCount",
+    )]
+
+
+class _JobObjectExtendedLimitInformation(ctypes.Structure):
+    _fields_ = [
+        ("BasicLimitInformation", _JobObjectBasicLimitInformation),
+        ("IoInfo", _JobObjectIoCounters),
+        ("ProcessMemoryLimit", ctypes.c_size_t),
+        ("JobMemoryLimit", ctypes.c_size_t),
+        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+        ("PeakJobMemoryUsed", ctypes.c_size_t),
+    ]
+
+
+_KERNEL32: object | None = None
+
+
+def _kernel32():
+    """Return the Win32 kernel32 API with explicit 64-bit signatures.
+
+    ctypes.windll defaults would truncate 64-bit HANDLEs to c_int and hide
+    failures, so every function used here declares its argtypes, restype,
+    and use_last_error explicitly.
+    """
+    global _KERNEL32
+    if _KERNEL32 is not None:
+        return _KERNEL32
+    if sys.platform != "win32":
+        raise QdrantLaunchError("native runtimeはWindows専用です")
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    kernel32.CreateJobObjectW.restype = ctypes.c_void_p
+    kernel32.SetInformationJobObject.argtypes = [
+        ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32,
+    ]
+    kernel32.SetInformationJobObject.restype = ctypes.c_int
+    kernel32.QueryInformationJobObject.argtypes = [
+        ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_uint32),
+    ]
+    kernel32.QueryInformationJobObject.restype = ctypes.c_int
+    kernel32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    kernel32.AssignProcessToJobObject.restype = ctypes.c_int
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = ctypes.c_int
+    kernel32.InitializeProcThreadAttributeList.argtypes = [
+        ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    kernel32.InitializeProcThreadAttributeList.restype = ctypes.c_int
+    kernel32.UpdateProcThreadAttribute.argtypes = [
+        ctypes.c_void_p, ctypes.c_uint32, ctypes.c_size_t, ctypes.c_void_p,
+        ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    kernel32.UpdateProcThreadAttribute.restype = ctypes.c_int
+    kernel32.DeleteProcThreadAttributeList.argtypes = [ctypes.c_void_p]
+    kernel32.DeleteProcThreadAttributeList.restype = None
+    kernel32.CreateProcessW.argtypes = [
+        ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_int, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_wchar_p,
+        ctypes.c_void_p, ctypes.POINTER(_ProcessInformation),
+    ]
+    kernel32.CreateProcessW.restype = ctypes.c_int
+    kernel32.TerminateProcess.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+    kernel32.TerminateProcess.restype = ctypes.c_int
+    kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    kernel32.WaitForSingleObject.restype = ctypes.c_uint32
+    kernel32.GetExitCodeProcess.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32),
+    ]
+    kernel32.GetExitCodeProcess.restype = ctypes.c_int
+    kernel32.GetCurrentProcess.argtypes = []
+    kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+    kernel32.DuplicateHandle.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_void_p), ctypes.c_uint32, ctypes.c_int,
+        ctypes.c_uint32,
+    ]
+    kernel32.DuplicateHandle.restype = ctypes.c_int
+    kernel32.CreateFileW.argtypes = [
+        ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+        ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+    ]
+    kernel32.CreateFileW.restype = ctypes.c_void_p
+    _KERNEL32 = kernel32
+    return kernel32
+
+
+def _create_kill_on_close_job() -> int | None:
+    """Create a Job Object that kills its processes when the handle closes."""
+    if sys.platform != "win32":
+        return None
+    try:
+        kernel32 = _kernel32()
+        job = kernel32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        info = _JobObjectExtendedLimitInformation()
+        info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        ok = kernel32.SetInformationJobObject(
+            job, _JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            ctypes.byref(info), ctypes.sizeof(info),
+        )
+        if not ok:
+            kernel32.CloseHandle(job)
+            return None
+        return int(job)
+    except (AttributeError, OSError):
+        return None
+
+
+def _assign_process_to_job(job: int | None, process: object) -> bool:
+    """Assign one owned child process to a Job Object. Never touches others.
+
+    Kept as a tested primitive only; the start path uses creation-time
+    membership (_spawn_native) instead, so a parent dying between spawn and
+    assignment cannot orphan the child.
+    """
+    if not job:
+        return False
+    handle = getattr(process, "_handle", None)
+    if not handle:
+        return False
+    try:
+        return bool(_kernel32().AssignProcessToJobObject(job, handle))
+    except (AttributeError, OSError):
+        return False
+
+
+class _JobObjectBasicProcessIdList(ctypes.Structure):
+    _fields_ = [
+        ("NumberOfAssignedProcesses", ctypes.c_uint32),
+        ("NumberOfProcessIdsInList", ctypes.c_uint32),
+        ("ProcessIdList", ctypes.c_uint32 * 256),
+    ]
+
+
+def _job_contains_process(job: int | None, pid: int) -> bool:
+    """Return True when the given PID is a member of the Job Object."""
+    if not job or sys.platform != "win32":
+        return False
+    try:
+        kernel32 = _kernel32()
+        info = _JobObjectBasicProcessIdList()
+        length = ctypes.c_uint32(0)
+        ok = kernel32.QueryInformationJobObject(
+            job, _JOBOBJECT_BASIC_PROCESS_ID_LIST,
+            ctypes.byref(info), ctypes.sizeof(info), ctypes.byref(length),
+        )
+        if not ok:
+            return False
+        return pid in info.ProcessIdList[: info.NumberOfProcessIdsInList]
+    except (AttributeError, OSError):
+        return False
+
+
+class _StartupInfo(ctypes.Structure):
+    _fields_ = [
+        ("cb", ctypes.c_uint32),
+        ("lpReserved", ctypes.c_wchar_p),
+        ("lpDesktop", ctypes.c_wchar_p),
+        ("lpTitle", ctypes.c_wchar_p),
+        ("dwX", ctypes.c_uint32),
+        ("dwY", ctypes.c_uint32),
+        ("dwXSize", ctypes.c_uint32),
+        ("dwYSize", ctypes.c_uint32),
+        ("dwXCountChars", ctypes.c_uint32),
+        ("dwYCountChars", ctypes.c_uint32),
+        ("dwFillAttribute", ctypes.c_uint32),
+        ("dwFlags", ctypes.c_uint32),
+        ("wShowWindow", ctypes.c_uint16),
+        ("cbReserved2", ctypes.c_uint16),
+        ("lpReserved2", ctypes.c_void_p),
+        ("hStdInput", ctypes.c_void_p),
+        ("hStdOutput", ctypes.c_void_p),
+        ("hStdError", ctypes.c_void_p),
+    ]
+
+
+class _StartupInfoEx(ctypes.Structure):
+    _fields_ = [
+        ("StartupInfo", _StartupInfo),
+        ("lpAttributeList", ctypes.c_void_p),
+    ]
+
+
+class _ProcessInformation(ctypes.Structure):
+    _fields_ = [
+        ("hProcess", ctypes.c_void_p),
+        ("hThread", ctypes.c_void_p),
+        ("dwProcessId", ctypes.c_uint32),
+        ("dwThreadId", ctypes.c_uint32),
+    ]
+
+
+class _Win32Process:
+    """Minimal Popen-compatible wrapper for a process born into a job.
+
+    The kernel handles are shared between the watcher thread (which waits
+    for the exit) and stop() (which terminates and closes). Every wait,
+    poll, and terminate duplicates the process handle first, so a
+    concurrent close can never invalidate an operation in progress; the
+    duplicate keeps the kernel object alive and is closed by its owner.
+    close() itself is guarded by a lock and idempotent, so two closers
+    cannot double-close. No lock is held during a wait, so terminate()
+    is never blocked by an unbounded wait.
+    """
+
+    def __init__(self, info: _ProcessInformation, command: list[str]) -> None:
+        self._handle = info.hProcess
+        self._thread_handle = info.hThread
+        self.pid = info.dwProcessId
+        self.args = command
+        self.returncode: int | None = None
+        self._close_lock = threading.Lock()
+
+    def _duplicate_process_handle(self) -> int | None:
+        """Return a private duplicate of the process handle, or None.
+
+        The duplicate is owned by the caller and must be closed. None
+        means the process was already closed; no kernel call is made then.
+        """
+        with self._close_lock:
+            handle = self._handle
+            if not handle:
+                return None
+            kernel32 = _kernel32()
+            current = kernel32.GetCurrentProcess()
+            duplicated = ctypes.c_void_p(0)
+            ok = kernel32.DuplicateHandle(
+                current, handle, current, ctypes.byref(duplicated),
+                0, False, 0x00000002,  # DUPLICATE_SAME_ACCESS, not inherited
+            )
+            if not ok:
+                raise OSError(f"DuplicateHandle failed: {ctypes.get_last_error()}")
+            return int(duplicated.value)
+
+    def poll(self) -> int | None:
+        if self.returncode is not None:
+            return self.returncode
+        duplicated = self._duplicate_process_handle()
+        if duplicated is None:
+            return self.returncode
+        try:
+            code = ctypes.c_uint32()
+            if not _kernel32().GetExitCodeProcess(duplicated, ctypes.byref(code)):
+                raise OSError(f"GetExitCodeProcess failed: {ctypes.get_last_error()}")
+            if code.value == _STILL_ACTIVE:
+                return None
+            self.returncode = code.value
+            return self.returncode
+        finally:
+            _kernel32().CloseHandle(duplicated)
+
+    def wait(self, timeout: float | None = None) -> int:
+        if self.returncode is not None:
+            return self.returncode
+        duplicated = self._duplicate_process_handle()
+        if duplicated is None:
+            raise OSError("native process handle is already closed")
+        try:
+            ms = _INFINITE if timeout is None else max(0, int(timeout * 1000))
+            result = _kernel32().WaitForSingleObject(duplicated, ms)
+            if result == _WAIT_TIMEOUT:
+                raise subprocess.TimeoutExpired(self.args, timeout)
+            if result != _WAIT_OBJECT_0:
+                raise OSError(f"WaitForSingleObject failed: {ctypes.get_last_error()}")
+            code = self.poll()
+            return code if code is not None else 0
+        finally:
+            _kernel32().CloseHandle(duplicated)
+
+    def terminate(self) -> None:
+        duplicated = self._duplicate_process_handle()
+        if duplicated is None:
+            raise OSError("native process handle is already closed")
+        try:
+            if not _kernel32().TerminateProcess(duplicated, 1):
+                raise OSError(f"TerminateProcess failed: {ctypes.get_last_error()}")
+        finally:
+            _kernel32().CloseHandle(duplicated)
+
+    def kill(self) -> None:
+        self.terminate()
+
+    def close(self) -> None:
+        # Take the handles and null them out under the lock, so a second
+        # closer (the watcher and stop() can race here) sees None and
+        # becomes a no-op. The CloseHandle calls run after the lock is
+        # released; the handles are owned by this close() call by then.
+        with self._close_lock:
+            handles = (self._thread_handle, self._handle)
+            self._thread_handle = None
+            self._handle = None
+        if sys.platform == "win32":
+            kernel32 = _kernel32()
+            for handle in handles:
+                if handle:
+                    kernel32.CloseHandle(handle)
+
+
+def _close_native_process(process: object) -> None:
+    """Close a Win32-spawned process handle; a no-op for Popen stand-ins."""
+    close = getattr(process, "close", None)
+    if callable(close) and isinstance(process, _Win32Process):
+        close()
+
+
+def _inheritable_duplicate(handle: int) -> int:
+    """Return an inheritable duplicate of a process/file handle."""
+    kernel32 = _kernel32()
+    current = kernel32.GetCurrentProcess()
+    duplicated = ctypes.c_void_p(0)
+    ok = kernel32.DuplicateHandle(
+        current, handle, current, ctypes.byref(duplicated),
+        0, True, 0x00000002,  # DUPLICATE_SAME_ACCESS
+    )
+    if not ok:
+        raise OSError(f"DuplicateHandle failed: {ctypes.get_last_error()}")
+    return int(duplicated.value)
+
+
+def _spawn_native(
+    command: list[str],
+    *,
+    env: dict[str, str],
+    log_handle,
+    cwd: str,
+    job: int | None,
+) -> _Win32Process:
+    """Spawn a native child already belonging to the manager Job Object.
+
+    CreateProcessW with PROC_THREAD_ATTRIBUTE_JOB_LIST makes the child a
+    job member at creation, so no window exists where a dying parent
+    orphans it. PROC_THREAD_ATTRIBUTE_HANDLE_LIST additionally limits
+    handle inheritance to the 2 dedicated handles (stdin NUL + log file);
+    no other inheritable parent handle reaches the child. A missing job,
+    a spawn failure, or a failed membership check is a start failure
+    (fail closed): the child is terminated and never published as ready.
+    If the child cannot be confirmed dead after a membership failure,
+    _UnconfirmedChildError carries the live process to the caller instead
+    of closing the only handle to it.
+    """
+    if sys.platform != "win32":
+        raise QdrantLaunchError("native runtimeはWindows専用です")
+    if not job:
+        raise QdrantLaunchError(
+            "native QdrantのJob Objectを作成できません。起動を中止します"
+        )
+    kernel32 = _kernel32()
+    import msvcrt
+
+    env_block = "".join(f"{key}={value}\0" for key, value in env.items()) + "\0"
+    env_buffer = ctypes.create_unicode_buffer(env_block)
+    log_handle_value = msvcrt.get_osfhandle(log_handle.fileno())
+    duplicated: list[int] = []
+    try:
+        out_handle = _inheritable_duplicate(log_handle_value)
+        duplicated.append(out_handle)
+        with open(os.devnull, "rb") as null_in:
+            in_handle = _inheritable_duplicate(msvcrt.get_osfhandle(null_in.fileno()))
+            duplicated.append(in_handle)
+            size = ctypes.c_size_t(0)
+            kernel32.InitializeProcThreadAttributeList(None, 2, 0, ctypes.byref(size))
+            attr_list = ctypes.create_string_buffer(size.value)
+            if not kernel32.InitializeProcThreadAttributeList(
+                attr_list, 2, 0, ctypes.byref(size)
+            ):
+                raise QdrantLaunchError(
+                    "Job Objectのattribute listを作成できません。起動を中止します"
+                )
+            try:
+                job_value = ctypes.c_void_p(job)
+                if not kernel32.UpdateProcThreadAttribute(
+                    attr_list, 0, _PROC_THREAD_ATTRIBUTE_JOB_LIST,
+                    ctypes.byref(job_value), ctypes.sizeof(job_value), None, None,
+                ):
+                    raise QdrantLaunchError(
+                        "Job Objectへの生成時所属を設定できません。起動を中止します"
+                    )
+                # Only the 2 dedicated handles (stdin NUL + log file) may be
+                # inherited: without HANDLE_LIST, bInheritHandles=True would
+                # also pass any other inheritable parent handle to the child.
+                handles = (ctypes.c_void_p * 2)(in_handle, out_handle)
+                if not kernel32.UpdateProcThreadAttribute(
+                    attr_list, 0, _PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                    ctypes.byref(handles), ctypes.sizeof(handles), None, None,
+                ):
+                    raise QdrantLaunchError(
+                        "継承handleの限定を設定できません。起動を中止します"
+                    )
+                startup = _StartupInfoEx()
+                startup.StartupInfo.cb = ctypes.sizeof(startup)
+                startup.StartupInfo.dwFlags = _STARTF_USESTDHANDLES
+                startup.StartupInfo.hStdInput = in_handle
+                startup.StartupInfo.hStdOutput = out_handle
+                startup.StartupInfo.hStdError = out_handle
+                startup.lpAttributeList = ctypes.cast(attr_list, ctypes.c_void_p)
+                info = _ProcessInformation()
+                cmdline = ctypes.create_unicode_buffer(subprocess.list2cmdline(command))
+                flags = (
+                    _EXTENDED_STARTUPINFO_PRESENT
+                    | _CREATE_UNICODE_ENVIRONMENT
+                    | _CREATE_NO_WINDOW
+                )
+                ok = kernel32.CreateProcessW(
+                    None, cmdline, None, None, True, flags,
+                    env_buffer, cwd, ctypes.byref(startup), ctypes.byref(info),
+                )
+                if not ok:
+                    raise QdrantLaunchError(
+                        "native Qdrant processを起動できません "
+                        f"(Win32 error {ctypes.get_last_error()})"
+                    )
+                process = _Win32Process(info, command)
+            finally:
+                kernel32.DeleteProcThreadAttributeList(attr_list)
+    finally:
+        for handle in duplicated:
+            kernel32.CloseHandle(handle)
+    if not _job_contains_process(job, process.pid):
+        try:
+            process.terminate()
+            process.wait(timeout=5)
+        except Exception as exc:  # noqa: BLE001 - death unconfirmed
+            # The child may still be alive: hand the live handle to the
+            # caller so a later stop() can verify and terminate it. Closing
+            # here would lose the only handle to a live process.
+            raise _UnconfirmedChildError(
+                "native Qdrant processをJob Objectへ所属させられず、"
+                "終了も確認できません。live handleを保持します",
+                process,
+            ) from exc
+        _close_native_process(process)
+        raise QdrantLaunchError(
+            "native Qdrant processをJob Objectへ所属させられません。起動を中止します"
+        )
+    return process
+
 # Readiness on the DrvFS storage took 17-33 s on 2026-10-30 and grows with the
 # collections; 30 s failed a restart.  The 85 supervisor allows 180 s per start.
 _READINESS_TIMEOUT_SECONDS = 90.0
@@ -71,6 +587,19 @@ class QdrantLaunchError(RuntimeError):
 class QdrantOwnershipError(QdrantLaunchError):
     """The inspected container no longer matches this manager's ownership."""
 
+class _UnconfirmedChildError(QdrantLaunchError):
+    """A child whose death could not be confirmed, carrying the process.
+
+    The caller must register the process as degraded (never close it)
+    so a later stop() can verify and terminate it.
+    """
+
+    def __init__(self, detail: str, process) -> None:
+        super().__init__(detail)
+        self.process = process
+
+
+
 
 @dataclass
 class _Lifetime:
@@ -83,10 +612,12 @@ class _Lifetime:
 
 @dataclass(frozen=True)
 class LaunchPlan:
-    image: str
+    image: str | None
     storage_path: str
     port: int
     wsl_distribution: str | None = None
+    runtime: str = "docker"
+    binary: str | None = None
 
     @property
     def endpoint(self) -> str:
@@ -94,6 +625,8 @@ class LaunchPlan:
 
     @property
     def docker(self) -> list[str]:
+        if self.runtime != "docker":
+            raise QdrantLaunchError("Docker command is only available for docker runtime plans")
         command = ["docker", "--host", _SOCKET]
         if self.wsl_distribution:
             prefix = ["wsl.exe", "--distribution", self.wsl_distribution, "--exec", "env"]
@@ -106,6 +639,252 @@ class LaunchPlan:
 def _environment_for_plan(plan: LaunchPlan) -> tuple[str, ...]:
     """Return the exact Qdrant environment owned by one launch plan."""
     return _ENVIRONMENT
+
+def _native_validate_storage(storage: str, *, repo_root: Path | None = None) -> None:
+    """Validate a Windows absolute storage directory for native runtime.
+
+    Storage is limited to a real directory strictly under the canonical
+    repo `data/` directory. Resolving the path first rejects junction and
+    symlink escapes out of the repo, and arbitrary Windows absolute paths
+    are refused. The repo root defaults to the repo holding this module.
+    """
+    if not isinstance(storage, str):
+        raise QdrantLaunchError("native storage_pathは正規化済みWindows絶対ディレクトリが必要です")
+    normalized = str(PureWindowsPath(storage))
+    parsed = PureWindowsPath(normalized)
+    if (
+        not parsed.is_absolute()
+        or not re.fullmatch(r"[A-Za-z]:", parsed.drive)
+        or ".." in parsed.parts
+        or any(c in normalized for c in (",", "\n", "\r", "\0", '"', "*", "?", "<", ">", "|"))
+    ):
+        raise QdrantLaunchError("native storage_pathは正規化済みWindows絶対ディレクトリが必要です")
+    if not Path(normalized).is_dir():
+        raise QdrantLaunchError("native storage_pathは既存ディレクトリで指定してください")
+    root = (repo_root or _native_repo_root()).resolve()
+    data_root = root / "data"
+    try:
+        resolved = Path(normalized).resolve(strict=True)
+    except OSError as exc:
+        raise QdrantLaunchError("native storage_pathは既存ディレクトリで指定してください") from exc
+    if resolved == data_root or not resolved.is_relative_to(data_root):
+        raise QdrantLaunchError("native storage_pathはrepo内のdata以下のディレクトリで指定してください")
+
+
+def _native_environment(plan: LaunchPlan) -> dict[str, str]:
+    """Return the exact Qdrant environment for a native Windows launch plan."""
+    storage = str(PureWindowsPath(plan.storage_path))
+    return {
+        "QDRANT__SERVICE__HOST": "127.0.0.1",
+        "QDRANT__SERVICE__HTTP_PORT": str(plan.port),
+        "QDRANT__SERVICE__ENABLE_TLS": "false",
+        "QDRANT__SERVICE__ENABLE_CORS": "false",
+        "QDRANT__CLUSTER__ENABLED": "false",
+        "QDRANT__TELEMETRY_DISABLED": "true",
+        "QDRANT__STORAGE__STORAGE_PATH": storage,
+        "QDRANT__STORAGE__SNAPSHOTS_PATH": storage + "\\snapshots",
+        "QDRANT__STORAGE__TEMP_PATH": storage + "\\temp",
+    }
+
+
+def _native_command(plan: LaunchPlan, *, binary: str | None = None, config_path: str | None = None) -> list[str]:
+    """Return the native qdrant.exe command for one launch plan."""
+    exe = binary if binary is not None else plan.binary
+    if exe is None:
+        raise QdrantLaunchError("native runtimeにはqdrant.exeのパスが必要です")
+    command = [exe]
+    if config_path is not None:
+        command += ["--config-path", config_path]
+    return command + ["--disable-telemetry"]
+
+
+def _native_binary_sha256(path: str) -> str:
+    """Stream-hash a binary without loading it fully into RAM."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+class _NativeBinaryLock:
+    """Hold a qdrant.exe open with share-read while it is verified.
+
+    On Windows, CreateFileW with FILE_SHARE_READ blocks other processes
+    from writing to or renaming the file while the handle is held, so the
+    verified binary cannot be swapped between the hash check and the
+    spawn. Reading and executing the file still work (verified by probe).
+    On other platforms this is a no-op context manager.
+    """
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self.handle: int | None = None
+
+    def __enter__(self) -> "_NativeBinaryLock":
+        if sys.platform == "win32":
+            handle = _kernel32().CreateFileW(
+                self.path, _GENERIC_READ, _FILE_SHARE_READ, None,
+                _OPEN_EXISTING, _FILE_ATTRIBUTE_NORMAL, None,
+            )
+            # CreateFileW fails with INVALID_HANDLE_VALUE (-1), which is
+            # truthy as c_void_p; only NULL/None would be falsy.
+            if not handle or handle == ctypes.c_void_p(-1).value:
+                raise QdrantLaunchError("native binaryを検証用に開けません")
+            self.handle = int(handle)
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        if self.handle:
+            _kernel32().CloseHandle(self.handle)
+            self.handle = None
+
+
+@contextmanager
+def _native_verified_binary(binary: str):
+    """Verify qdrant.exe under a share-read lock; yield the resolved path.
+
+    Order is deliberate: the SHA256 is confirmed BEFORE --version is ever
+    executed, so an unverified binary is never run. The lock is held from
+    before the hash until the caller spawns, closing the window where the
+    verified file could be swapped before startup.
+    """
+    if not isinstance(binary, str) or PureWindowsPath(binary).name.lower() != _QDRANT_NATIVE_EXE_NAME:
+        raise QdrantLaunchError("native binaryはqdrant.exeのパスで指定してください")
+    try:
+        resolved = Path(binary).resolve(strict=True)
+    except OSError as exc:
+        raise QdrantLaunchError("native binaryのqdrant.exeが見つかりません。prepareを先に行ってください") from exc
+    if resolved.name.lower() != _QDRANT_NATIVE_EXE_NAME or not resolved.is_file():
+        raise QdrantLaunchError("native binaryは検証済みqdrant.exeの実体パスで指定してください")
+    with _NativeBinaryLock(str(resolved)):
+        if _native_binary_sha256(str(resolved)) != _QDRANT_NATIVE_EXE_SHA256:
+            raise QdrantLaunchError("native binaryのSHA256が検証済み公式qdrant.exeと一致しません")
+        version = _native_binary_version(str(resolved))
+        if version != f"qdrant {_QDRANT_NATIVE_VERSION}":
+            raise QdrantLaunchError(f"native binaryのversionが{_QDRANT_NATIVE_VERSION}ではありません: {version}")
+        yield str(resolved)
+
+
+def _native_temp_dir(plan: LaunchPlan | None) -> str:
+    """Repo-internal dedicated temp for a native child.
+
+    The managed storage temp for a launch plan; a repo-internal fallback
+    for the --version probe, which has no plan. The directory is created
+    so TEMP/TMP never points at a missing path.
+    """
+    if plan is not None:
+        temp = Path(plan.storage_path) / "temp"
+    else:
+        temp = _native_repo_root() / "data" / "qdrant-temp"
+    temp.mkdir(parents=True, exist_ok=True)
+    return str(PureWindowsPath(str(temp)))
+
+
+def _native_child_env(plan: LaunchPlan | None = None) -> dict[str, str]:
+    """Return the OS environment a native child may inherit.
+
+    Allowlist only: SystemRoot/TEMP/TMP/PATH for DLL and temp resolution.
+    API keys, tokens, and unapproved QDRANT__* values are never inherited;
+    Qdrant needs no credentials. The --version probe and the spawn share
+    this helper so neither path leaks a secret. TEMP/TMP are never
+    inherited from the parent (they could point Qdrant's generic temp at
+    D:/Temp or AppData); they are set explicitly to the repo-internal
+    dedicated temp, the same directory QDRANT__STORAGE__TEMP_PATH uses.
+    """
+    environment = {
+        key: value
+        for key, value in os.environ.items()
+        if key.upper() in _NATIVE_ENV_ALLOWLIST
+    }
+    if plan is not None:
+        environment.update(_native_environment(plan))
+    temp = _native_temp_dir(plan)
+    environment["TEMP"] = temp
+    environment["TMP"] = temp
+    return environment
+
+
+def _native_binary_version(path: str) -> str:
+    """Return the first line of `qdrant.exe --version` output."""
+    try:
+        result = subprocess.run(
+            [path, "--version"], capture_output=True, text=True, timeout=30,
+            env=_native_child_env(),
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise QdrantLaunchError(f"native binaryのversionを確認できません: {type(exc).__name__}") from exc
+    if result.returncode != 0:
+        raise QdrantLaunchError("native binaryのversion確認が失敗しました")
+    lines = result.stdout.strip().splitlines()
+    if not lines:
+        raise QdrantLaunchError("native binaryのversion出力が空です")
+    return lines[0].strip()
+
+
+def _native_verify_binary(binary: str) -> str:
+    """Verify a qdrant.exe immediately before execution; return its resolved path.
+
+    This is the same locked check as _native_verified_binary: the path is
+    normalized (resolving symlinks/junctions), the resolved name must
+    still be qdrant.exe, the SHA256 is confirmed against the verified
+    official release, and only then is `--version` run (an unverified
+    binary is never executed). A share-read lock is held from before the
+    hash until the version check returns, so the verified file cannot be
+    swapped between the hash and the version call; the spawn path holds
+    the same lock until the child is created, leaving no re-check-only
+    race in the whole verify -> version -> spawn window.
+    """
+    with _native_verified_binary(binary) as resolved:
+        return resolved
+
+
+def _native_repo_root() -> Path:
+    """Return the canonical repo root holding this module."""
+    return HOME_ROOT
+
+
+def _native_config_yaml(plan: LaunchPlan) -> str:
+    """Return the exact owned YAML for one native launch plan.
+
+    Paths are JSON double-quoted scalars (valid YAML): a `#` in a path
+    stays a path character instead of starting a comment, quotes and
+    backslashes are escaped, and non-ASCII (e.g. Japanese) is kept
+    literally and written as UTF-8.
+    """
+    storage = str(PureWindowsPath(plan.storage_path)).replace("\\", "/")
+    quoted = json.dumps(storage, ensure_ascii=False)
+    snapshots = json.dumps(f"{storage}/snapshots", ensure_ascii=False)
+    temp = json.dumps(f"{storage}/temp", ensure_ascii=False)
+    return (
+        "# Managed by AoiTalk; do not edit. Regenerated on every native start.\n"
+        "service:\n"
+        "  host: 127.0.0.1\n"
+        f"  http_port: {plan.port}\n"
+        "  grpc_port: null\n"
+        "  enable_tls: false\n"
+        "  enable_cors: false\n"
+        "cluster:\n"
+        "  enabled: false\n"
+        "telemetry_disabled: true\n"
+        "storage:\n"
+        f"  storage_path: {quoted}\n"
+        f"  snapshots_path: {snapshots}\n"
+        f"  temp_path: {temp}\n"
+    )
+
+
+def _native_write_config(plan: LaunchPlan) -> str:
+    """Write the owned YAML atomically into storage; return its path."""
+    target = Path(plan.storage_path) / "qdrant-managed.yaml"
+    content = _native_config_yaml(plan)
+    try:
+        tmp = target.with_name(target.name + ".tmp")
+        tmp.write_text(content, encoding="utf-8")
+        tmp.replace(target)
+    except OSError as exc:
+        raise QdrantLaunchError("native Qdrantのowned設定を書き込めません") from exc
+    return str(target)
 
 
 def _uses_wsl_drvfs_storage(plan: LaunchPlan) -> bool:
@@ -179,6 +958,43 @@ def _effective_config(config: object | None) -> dict:
     return snapshot
 
 
+def _native_launch_plan(raw: dict, *, is_windows: bool) -> LaunchPlan:
+    """Build a native Windows launch plan; never falls back to WSL/Docker."""
+    if not is_windows:
+        raise QdrantLaunchError("native runtimeはWindowsのみ対応します")
+    if raw.get("api_key"):
+        raise QdrantLaunchError("local-managedは認証情報を生成/受渡ししません。api_key設定はexternalで管理してください")
+    missing = [name for name in ("host", "port", "binary", "storage_path") if raw.get(name) in (None, "")]
+    if missing:
+        raise QdrantLaunchError("local-managed(native)の明示設定が不足: " + ", ".join(missing))
+    if raw["host"] != "127.0.0.1":
+        raise QdrantLaunchError("local-managedのhostは127.0.0.1のみ対応します（HTTP）")
+    port = raw["port"]
+    if type(port) is not int or not 1024 <= port <= 65535:
+        raise QdrantLaunchError("local-managedのportは1024〜65535の整数で指定してください")
+    if raw.get("image") is not None:
+        raise QdrantLaunchError("native runtimeではimageを指定しません")
+    if raw.get("wsl_distribution") is not None:
+        raise QdrantLaunchError("native runtimeではwsl_distributionを指定しません。WSLへ暗黙fallbackしません")
+    binary = raw["binary"]
+    if not isinstance(binary, str) or PureWindowsPath(binary).name.lower() != _QDRANT_NATIVE_EXE_NAME:
+        raise QdrantLaunchError("native binaryはqdrant.exeのパスで指定してください")
+    if not Path(binary).is_file():
+        raise QdrantLaunchError("native binaryのqdrant.exeが見つかりません。prepareを先に行ってください")
+    storage = raw["storage_path"]
+    if not isinstance(storage, str):
+        raise QdrantLaunchError("native storage_pathは正規化済みWindows絶対ディレクトリが必要です")
+    _native_validate_storage(storage)
+    return LaunchPlan(
+        None,
+        str(PureWindowsPath(storage)),
+        port,
+        None,
+        runtime="native",
+        binary=str(PureWindowsPath(binary)),
+    )
+
+
 def launch_plan(config: object | None, *, is_windows: bool) -> LaunchPlan | None:
     rag = _effective_config(config).get("rag", {})
     if not isinstance(rag, dict):
@@ -193,6 +1009,11 @@ def launch_plan(config: object | None, *, is_windows: bool) -> LaunchPlan | None
         raise QdrantLaunchError("rag.qdrant.mode は external / local-managed のいずれかです")
     if raw.get("local_path") is not None:
         raise QdrantLaunchError("local-managed と embedded local_path は併用できません")
+    runtime = raw.get("runtime", "docker")
+    if runtime not in ("docker", "native"):
+        raise QdrantLaunchError("rag.qdrant.runtime は docker / native のいずれかです")
+    if runtime == "native":
+        return _native_launch_plan(raw, is_windows=is_windows)
     missing = [name for name in ("host", "port", "image", "storage_path") if raw.get(name) in (None, "")]
     if missing:
         raise QdrantLaunchError("local-managedの明示設定が不足: " + ", ".join(missing))
@@ -322,6 +1143,28 @@ def _ready(plan: LaunchPlan) -> bool:
         return False
 
 
+def _native_listen_owned(plan: LaunchPlan, pid: int) -> bool:
+    """Return True when the owned child PID LISTENs on 127.0.0.1:port.
+
+    An HTTP ready response alone is not enough: after the port-free check
+    another Qdrant could bind the port, and its ready would be accepted as
+    ours. The owned child PID must hold the LISTEN socket itself.
+    """
+    try:
+        process = psutil.Process(pid)
+        for connection in process.net_connections(kind="inet"):
+            local = connection.laddr
+            if (
+                connection.status == "LISTEN"
+                and local.ip == "127.0.0.1"
+                and local.port == plan.port
+            ):
+                return True
+    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess, OSError):
+        return False
+    return False
+
+
 class ManagedQdrant:
     def __init__(self) -> None:
         self.owner = uuid.uuid4().hex  # Not a credential; lifecycle identity only.
@@ -339,6 +1182,13 @@ class ManagedQdrant:
         self._generation = 0
         self._supervisor_recovery_used = 0
         self._ownership_unknown = False
+        self._native_process: subprocess.Popen | _Win32Process | None = None
+        self._native_created: float | None = None
+        self._native_running = False
+        self._native_ready = False
+        self._native_recovery_used = 0
+        self._native_log_handle = None
+        self._native_job_handle: int | None = None
 
     @property
     def lifetime_error(self) -> str | None:
@@ -352,6 +1202,15 @@ class ManagedQdrant:
             and not lifetime.stopping.is_set()
             and lifetime.process.poll() is None
         )
+        if self.plan is not None and self.plan.runtime == "native":
+            # Popen alive alone is not healthy: readiness is published only
+            # after the HTTP readiness probe and the ownership re-check.
+            return bool(
+                self._native_process is not None
+                and self._native_process.poll() is None
+                and self._native_ready
+                and not self.lifetime_error
+            )
         return bool(
             self.container_id
             and self.plan
@@ -383,10 +1242,23 @@ class ManagedQdrant:
                 if plan
                 else "none"
             )
+            native_process = self._native_process
+            native_running = bool(
+                native_process is not None and native_process.poll() is None
+            )
             if self._configured_mode != "local-managed":
                 state = "external" if self._configured_mode == "external" else "unknown"
             elif self._failure:
                 state = "degraded"
+            elif plan is not None and plan.runtime == "native":
+                if native_process is None:
+                    state = "stopped"
+                elif not native_running:
+                    state = "degraded"
+                elif self.healthy:
+                    state = "ready"
+                else:
+                    state = "starting"
             elif not self.container_id or not plan:
                 state = "stopped"
             elif plan.wsl_distribution and lifetime and lifetime.process.poll() is not None:
@@ -405,19 +1277,33 @@ class ManagedQdrant:
                 and lifetime.process.poll() is not None
             ):
                 reason = "WSL Qdrant foreground supervisorが終了し、container状態を再確認中です"
+            if (
+                reason is None
+                and state == "degraded"
+                and plan is not None
+                and plan.runtime == "native"
+                and native_process is not None
+                and not native_running
+            ):
+                reason = "native Qdrant processが終了しました。WAL回復のためAoiTalkを正常終了して再起動してください"
             ownership = (
                 "unknown"
                 if self._ownership_unknown
                 else "owned"
-                if self.container_id and plan
+                if (self.container_id or native_process is not None) and plan
                 else "none"
             )
             return {
                 "mode": self._configured_mode or "unknown",
                 "state": state,
                 "endpoint": plan.endpoint if plan else None,
+                "runtime": plan.runtime if plan else None,
                 "container_owned": bool(self.container_id and plan),
                 "container_running": self._container_running,
+                "native_pid": native_process.pid if native_process is not None else None,
+                "native_running": native_running,
+                "native_ready": bool(self._native_ready),
+                "native_recovery_used": self._native_recovery_used,
                 "ownership": ownership,
                 "supervisor": supervisor_state,
                 "error": reason,
@@ -438,7 +1324,7 @@ class ManagedQdrant:
                 or lifetime.generation != self._generation
             ):
                 return None
-            if self.plan is None or self.container_id is None:
+            if self.plan is None or (self.container_id is None and self._native_process is None):
                 return None
             return self.plan, self.container_id, self._generation
 
@@ -449,6 +1335,10 @@ class ManagedQdrant:
             self.plan = None
             self.image_id = None
             self._container_running = None
+            self._native_process = None
+            self._native_created = None
+            self._native_running = False
+            self._native_ready = False
             if ownership_unknown:
                 self._ownership_unknown = True
             if error:
@@ -829,7 +1719,7 @@ class ManagedQdrant:
                 raise QdrantLaunchError(self._failure)
             plan = launch_plan(config, is_windows=is_windows)
             if plan is None:
-                if self.container_id:
+                if self.container_id or self._native_process is not None:
                     raise QdrantLaunchError("稼働中のmanaged設定を切り替えず、AoiTalkを正常終了してから再起動してください")
                 with self._lock:
                     self._configured_mode = "external"
@@ -838,6 +1728,10 @@ class ManagedQdrant:
                 self._configured_mode = "local-managed"
             if plan.port in (reserved_ports or set()):
                 raise QdrantLaunchError("Qdrant portがAoiTalkのFastAPI/frontend/Caddy用portと重複しています")
+            if plan.runtime == "native":
+                return self._start_native(plan, timeout)
+            if self._native_process is not None:
+                raise QdrantLaunchError("native Qdrantが稼働中です。設定変更はAoiTalkを正常終了してから再起動してください")
             if self.container_id:
                 if plan != self.plan:
                     raise QdrantLaunchError("同一AoiTalk実行中のQdrant設定変更は再起動が必要です")
@@ -954,13 +1848,23 @@ class ManagedQdrant:
     def stop(self) -> None:
         # Publish shutdown intent before waiting for a recovery transition.
         # A watcher blocked in bounded Docker I/O will observe the generation
-        # fence and skip reattach/cleanup when it returns.
+        # fence and skip reattach/cleanup when it returns. The intent is
+        # published before waiting for the lifecycle lock: a stop issued
+        # while the watcher is inside slow recovery must fence it now, not
+        # after the lock is released. Start and stop share one lifecycle
+        # lock, so a stop during a native start cannot race the readiness
+        # publication (the native branch runs inside it).
         with self._lock:
             lifetime = self._lifetime
             if lifetime:
                 lifetime.stopping.set()
             self._generation += 1
         with self._lifecycle_lock:
+            with self._lock:
+                native = self.plan is not None and self.plan.runtime == "native"
+            if native:
+                self._stop_native()
+                return
             with self._lock:
                 lifetime = self._lifetime
             if not self.container_id or not self.plan:
@@ -1006,6 +1910,327 @@ class ManagedQdrant:
             if self._failure:
                 logger.info("所有Qdrantのcleanupを完了しました。異常状態は保持され、新しいAoiTalkプロセスでの再起動が必要です")
 
+    def _close_native_log(self) -> None:
+        """Close the owned native process log handle, if any."""
+        with self._lock:
+            handle = self._native_log_handle
+            self._native_log_handle = None
+        if handle is not None:
+            try:
+                handle.close()
+            except OSError:
+                pass
+
+    def _watch_native(self, process: subprocess.Popen | _Win32Process, generation: int) -> None:
+        """Record an unexpected native process exit as a lifetime failure.
+
+        A native process has no supervisor to reattach. An exit that is not
+        covered by a newer generation (stop() or a new start) means the next
+        start needs a new AoiTalk process, so WAL recovery is explicit.
+        If the watcher cannot confirm the exit (wait() failed and the
+        process is still alive), the live handle and the degraded state
+        are kept so a later stop() can still verify and terminate the
+        child; the state is never discarded while survival is unknown.
+        """
+        exited = True
+        try:
+            code = process.wait()
+            detail = f"exit={code}"
+        except Exception as exc:  # noqa: BLE001 - record any watcher failure
+            detail = type(exc).__name__
+            exited = False
+        with self._lock:
+            if self._native_process is not process or self._generation != generation:
+                return
+            if not exited:
+                try:
+                    alive = process.poll() is None
+                except Exception as exc:  # noqa: BLE001 - poll failure is unknown
+                    # Death is unconfirmed: keep the handle and the plan so
+                    # a later stop() can verify and terminate the child.
+                    # Ready is cleared and the failure recorded; the state
+                    # is never discarded while survival is unknown.
+                    self._failure = (
+                        "native Qdrant processの生存を確認できません "
+                        f"({type(exc).__name__})。live handleを保持し、停止照合が可能です"
+                    )
+                    self._native_ready = False
+                    logger.error("%s", self._failure)
+                    return
+                if alive:
+                    self._failure = (
+                        "native Qdrant processの終了を確認できません "
+                        f"({detail})。live handleを保持し、停止照合が可能です"
+                    )
+                    logger.error("%s", self._failure)
+                    return
+            self._failure = (
+                "native Qdrant processが予期せず終了しました "
+                f"({detail})。WAL回復のためAoiTalkを正常終了して再起動してください"
+            )
+            logger.error("%s", self._failure)
+        self._close_native_log()
+        self._discard_local_state(ownership_unknown=False)
+        _close_native_process(process)
+
+    def _start_native(self, plan: LaunchPlan, timeout: float) -> bool:
+        """Start the owned native qdrant.exe process and wait for readiness.
+
+        The spawn generation is captured before the spawn and never bumped
+        by this start: a stop() published while spawning is detected after
+        the spawn, the unregistered child is terminated, and the start
+        aborts instead of publishing ready and losing the stop.
+        """
+        if plan.binary is None:
+            raise QdrantLaunchError("native runtimeにはqdrant.exeのパスが必要です")
+        if not Path(plan.binary).is_file():
+            raise QdrantLaunchError("native binaryのqdrant.exeが見つかりません。prepareを先に行ってください")
+        _native_validate_storage(plan.storage_path)
+        with self._lock:
+            existing = self._native_process
+            if existing is not None and existing.poll() is None:
+                if plan != self.plan:
+                    raise QdrantLaunchError("同一AoiTalk実行中のQdrant設定変更は再起動が必要です")
+                if not _ready(plan) or not _native_listen_owned(plan, existing.pid):
+                    raise QdrantLaunchError("所有Qdrant serverがreadyではありません")
+                # Re-entry on the same owned child: it is ready now.
+                self._native_ready = True
+                return False
+            if existing is not None:
+                # A previous native process died without a watcher handoff.
+                # This start performs WAL recovery; count it explicitly.
+                self._native_recovery_used += 1
+                self._native_process = None
+                self._native_created = None
+                self._native_running = False
+                self._native_ready = False
+                logger.warning(
+                    "前回native Qdrant processの異常終了を検出しました。WAL回復を伴う再起動です"
+                )
+            # Capture the generation before the spawn; it is the fence for
+            # a stop() published while the child is being created.
+            spawn_generation = self._generation
+        with socket.socket() as probe:
+            probe.settimeout(0.3)
+            if probe.connect_ex(("127.0.0.1", plan.port)) == 0:
+                raise QdrantLaunchError(f"Qdrant port {plan.port} は既に使用中です。既存processは操作しません")
+        # Job creation failure is a start failure (fail closed): without a
+        # job, an abnormal parent exit would orphan the child.
+        job = self._native_job_object()
+        if job is None:
+            raise QdrantLaunchError(
+                "native QdrantのJob Objectを作成できません。起動を中止します"
+            )
+        log_path = Path(plan.storage_path) / "qdrant-native.log"
+        try:
+            log_handle = open(log_path, "ab")
+        except OSError as exc:
+            raise QdrantLaunchError("native Qdrant logを開けません") from exc
+        # Owned config first, then verify the binary under a share-read
+        # lock and spawn inside the same lock, so the verified file cannot
+        # be swapped before startup.
+        config_path = _native_write_config(plan)
+        # OS environment allowlist (same helper as the --version probe):
+        # only what the child needs for DLL and temp resolution. API keys,
+        # tokens, and unapproved QDRANT__* values are never inherited.
+        environment = _native_child_env(plan)
+        try:
+            with _native_verified_binary(plan.binary) as verified_binary:
+                process = _spawn_native(
+                    _native_command(plan, binary=verified_binary, config_path=config_path),
+                    env=environment,
+                    log_handle=log_handle,
+                    cwd=plan.storage_path,
+                    job=job,
+                )
+        except _UnconfirmedChildError as exc:
+            # Death unconfirmed: keep the child registered as degraded
+            # (self.plan set) so a later stop() can verify and terminate
+            # it. The log handle stays owned by the manager.
+            with self._lock:
+                self.plan = plan
+                self._native_process = exc.process
+                self._native_log_handle = log_handle
+                self._native_ready = False
+                self._failure = str(exc)
+            logger.error("%s", exc)
+            raise
+        except QdrantLaunchError:
+            log_handle.close()
+            raise
+        except OSError as exc:
+            log_handle.close()
+            raise QdrantLaunchError(f"native Qdrant processを起動できません: {type(exc).__name__}") from exc
+        with self._lock:
+            if self._generation != spawn_generation:
+                # A stop was published while spawning: terminate the child
+                # that was never registered, instead of losing the stop.
+                try:
+                    process.terminate()
+                    process.wait(timeout=_NATIVE_STOP_TIMEOUT_SECONDS)
+                except Exception:  # noqa: BLE001 - keep the child for stop()
+                    self.plan = plan
+                    self._native_process = process
+                    self._native_log_handle = log_handle
+                    self._native_ready = False
+                    self._failure = (
+                        "起動中の停止によりspawnしたnative Qdrant processの"
+                        "終了を確認できません。live handleを保持します"
+                    )
+                    logger.error("%s", self._failure)
+                    raise QdrantLaunchError("AoiTalkの停止要求により、Qdrantの起動を中止しました")
+                _close_native_process(process)
+                log_handle.close()
+                raise QdrantLaunchError("AoiTalkの停止要求により、Qdrantの起動を中止しました")
+            self.plan = plan
+            self._native_process = process
+            self._native_created = time.monotonic()
+            self._native_running = True
+            self._native_ready = False
+            self._native_log_handle = log_handle
+            self._ownership_unknown = False
+        threading.Thread(
+            target=self._watch_native, args=(process, spawn_generation),
+            name="aoitalk-qdrant-native-watch", daemon=True,
+        ).start()
+        started = time.monotonic()
+        deadline = started + timeout
+        try:
+            while time.monotonic() < deadline:
+                with self._lock:
+                    if self._generation != spawn_generation:
+                        raise QdrantLaunchError("AoiTalkの停止要求により、Qdrantの起動を中止しました")
+                if process.poll() is not None:
+                    raise QdrantLaunchError(
+                        f"所有native Qdrant processがreadiness前に終了しました (exit={process.poll()})"
+                    )
+                if _ready(plan):
+                    # Ownership guard: publish ready only after confirming
+                    # the same owned child (same object, same generation)
+                    # is still alive after the HTTP readiness probe AND
+                    # holds the LISTEN socket on 127.0.0.1:port itself.
+                    # An HTTP ready from another server bound to the port
+                    # after the port-free check is never accepted.
+                    with self._lock:
+                        if (
+                            self._native_process is not process
+                            or process.poll() is not None
+                            or self._generation != spawn_generation
+                            or not _native_listen_owned(plan, process.pid)
+                        ):
+                            raise QdrantLaunchError(
+                                "ready確認後にnative Qdrant processの所有を確認できません"
+                            )
+                        self._native_ready = True
+                    logger.info("Qdrant ready (native): %.1fs", time.monotonic() - started)
+                    return True
+                time.sleep(0.2)
+            raise QdrantLaunchError(f"Qdrant readiness timeout: {plan.endpoint}。storageを確認してください")
+        except BaseException:
+            try:
+                self._stop_native()
+            except QdrantLaunchError as cleanup:
+                logger.warning("native Qdrantの起動失敗後のcleanupに失敗しました: %s", cleanup)
+            raise
+
+    def _native_job_object(self) -> int | None:
+        """Return the manager-owned Job Object handle, creating it once."""
+        with self._lock:
+            if self._native_job_handle is None:
+                self._native_job_handle = _create_kill_on_close_job()
+            return self._native_job_handle
+
+    def _stop_native(self) -> None:
+        """Terminate only the native process started by this manager.
+
+        qdrant.exe does not exit cleanly on Ctrl+Break, so stop is a
+        terminate (then kill), never a graceful shutdown claim. WAL recovery
+        on the next start is the safety net.
+
+        Ownership rule: the live handle and the plan are cleared only after
+        the process is confirmed dead. If terminate/kill raises or times
+        out, the handle and the degraded state are kept and the error is
+        raised; cleanup is never reported complete while survival is
+        unknown.
+        """
+        with self._lock:
+            # Fence the native watcher before touching the process: an
+            # exit observed after this bump is a stop, not a lifetime
+            # failure. Without the bump, the watcher could record a
+            # spurious failure for a stop-initiated terminate.
+            self._generation += 1
+            process = self._native_process
+        if process is None:
+            self._close_native_log()
+            with self._lock:
+                self.plan = None
+                self.image_id = None
+                self._container_running = None
+                self._native_ready = False
+            return
+        failure: str | None = None
+        terminated = False
+        if process.poll() is None:
+            try:
+                process.terminate()
+                terminated = True
+            except OSError as exc:
+                failure = (
+                    "native Qdrant processのterminateに失敗しました "
+                    f"({type(exc).__name__})。live handleを保持し、cleanupは未完了です"
+                )
+            else:
+                try:
+                    process.wait(timeout=_NATIVE_STOP_TIMEOUT_SECONDS)
+                except (subprocess.TimeoutExpired, TimeoutError):
+                    logger.warning("native Qdrant processのterminateがtimeoutしたためkillします")
+                    try:
+                        process.kill()
+                    except OSError as exc:
+                        failure = (
+                            "native Qdrant processのkillに失敗しました "
+                            f"({type(exc).__name__})。live handleを保持し、cleanupは未完了です"
+                        )
+                    else:
+                        try:
+                            process.wait(timeout=_NATIVE_KILL_TIMEOUT_SECONDS)
+                        except (subprocess.TimeoutExpired, TimeoutError):
+                            failure = (
+                                "native Qdrant processのkill後も終了を確認できません。"
+                                "live handleを保持し、cleanupは未完了です"
+                            )
+                except OSError as exc:
+                    failure = (
+                        "native Qdrant processの終了待機に失敗しました "
+                        f"({type(exc).__name__})。live handleを保持し、cleanupは未完了です"
+                    )
+        if failure is not None or process.poll() is None:
+            detail = failure or (
+                "native Qdrant processの終了を確認できません。"
+                "live handleを保持し、cleanupは未完了です"
+            )
+            with self._lock:
+                self._failure = detail
+                self._native_ready = False
+            logger.error("%s", detail)
+            raise QdrantLaunchError(detail)
+        if terminated:
+            logger.info(
+                "native Qdrant processをterminateで停止しました（graceful終了ではありません）。"
+                "次回起動時にWAL回復を確認します"
+            )
+        self._close_native_log()
+        _close_native_process(process)
+        with self._lock:
+            self._native_process = None
+            self._native_created = None
+            self._native_running = False
+            self._native_ready = False
+            self.plan = None
+            self.image_id = None
+            self._container_running = None
+        if self._failure:
+            logger.info("所有Qdrantのcleanupを完了しました。異常状態は保持され、新しいAoiTalkプロセスでの再起動が必要です")
 
 _managed_qdrant = ManagedQdrant()
 

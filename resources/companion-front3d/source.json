@@ -1,0 +1,10 @@
+{
+  "source": "108_AoiMotion hime-l（B版: Opus 5.6単独版、衣装L）",
+  "version": "v001",
+  "commit": "4881959a1acdb8dac7eada6dcdf4ad3575db91d3",
+  "three": "0.187.0",
+  "sha256": {
+    "engine.js": "46f7c7fd43d50b2d52796f28c443b2cd2de1c123275e1de1cc69508153f2e388",
+    "model.js": "3773f057033ba7a97dff082bb8f6a9dfaac7500871689df8bebfb23f78d298f1"
+  }
+}

@@ -1,8 +1,8 @@
 """
-FastAPI WebSocket API module
+AoiTalk HTTP and WebSocket operations
 
 `create_web_interface` は遅延 import する。
-このパッケージを eager import すると `web_interface` 経由で voice / Discord など
+このパッケージを eager import すると `web_interface` 経由で追加機能などの
 optional 依存を含むサーバー全体（約3500モジュール）が読み込まれ、
 `from src.api.apps_routes import ...` のようなサブモジュール import だけでも
 optional 依存が未インストールの環境では失敗してしまうため。

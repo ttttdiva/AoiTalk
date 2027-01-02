@@ -13,6 +13,11 @@ from uuid import UUID
 
 from sqlalchemy import select
 
+from ...services.record_values import (
+    materialize_record_row as _materialize_record_row,
+    record_field_key as _record_field_key,
+)
+
 
 
 def _run_async(coro):
@@ -108,16 +113,51 @@ def _project_reference_match_score(project: dict[str, Any], reference: str) -> i
     return 0
 
 
-_DATE_ONLY_INPUT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+class TaskToolInputError(ValueError):
+    """Task tool input error carrying a fixed machine-readable safe_code and safe_hint."""
+
+    def __init__(self, message: str, *, safe_code: str, safe_hint: str = ""):
+        super().__init__(message)
+        self.safe_code = safe_code
+        self.safe_hint = safe_hint
+
+
+_DATE_ONLY_INPUT_RE = re.compile(r"^\d{4}[-/]\d{1,2}[-/]\d{1,2}$")
+_FLEXIBLE_DATETIME_RE = re.compile(
+    r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[T\s]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$"
+)
+
+
+def _normalize_datetime_text(value: str) -> str:
+    text = (value or "").strip()
+    if not text:
+        return ""
+    match = _FLEXIBLE_DATETIME_RE.fullmatch(text)
+    if match:
+        year, month, day, hour, minute, second = match.groups()
+        date_part = f"{int(year):04d}-{int(month):02d}-{int(day):02d}"
+        if hour is None:
+            return date_part
+        if second is None:
+            return f"{date_part}T{int(hour):02d}:{int(minute):02d}"
+        return f"{date_part}T{int(hour):02d}:{int(minute):02d}:{int(second):02d}"
+    return text
 
 
 def _parse_wall_clock_datetime_value(value: str) -> datetime | None:
-    value = (value or "").strip()
+    value = _normalize_datetime_text(value)
     if not value:
         return None
     if value.endswith("Z"):
         value = value[:-1]
-    parsed = datetime.fromisoformat(value)
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError as exc:
+        raise TaskToolInputError(
+            f"Invalid datetime value: {value}",
+            safe_code="task_datetime_invalid",
+            safe_hint="YYYY-MM-DD または ISO-8601 YYYY-MM-DDTHH:MM:SS 形式で指定してください。",
+        ) from exc
     if parsed.tzinfo is not None:
         parsed = parsed.replace(tzinfo=None)
     return parsed
@@ -191,7 +231,11 @@ async def _assert_project_permission(
 
     project = await ProjectRepository.get_by_id(session, project_id)
     if project is None:
-        raise ValueError("Project not found.")
+        raise TaskToolInputError(
+            "Project not found.",
+            safe_code="task_project_not_found",
+            safe_hint="指定されたプロジェクトが見つかりません。list_projects で有効なプロジェクトを確認してください。",
+        )
 
     user = await session.get(User, user_id)
     if user is None:
@@ -343,11 +387,17 @@ async def _resolve_project(
                 operator_user_id,
                 permission,
             )
-        raise ValueError(
-            f"Project reference is ambiguous: {target_project_ref}"
+        raise TaskToolInputError(
+            f"Project reference is ambiguous: {target_project_ref}",
+            safe_code="task_project_ambiguous",
+            safe_hint="プロジェクト名が複数に一致しました。list_projects で確認し、一意なプロジェクト名または ID を指定してください。",
         )
 
-    raise ValueError(f"Project not found: {target_project_ref}")
+    raise TaskToolInputError(
+        f"Project not found: {target_project_ref}",
+        safe_code="task_project_not_found",
+        safe_hint="指定されたプロジェクトが見つかりません。list_projects で有効なプロジェクトを確認してください。",
+    )
 
 
 async def _resolve_actor_and_project(
@@ -427,7 +477,20 @@ def _parse_ids(value: str) -> list[UUID]:
     text = (value or "").strip()
     if not text:
         return []
-    return [UUID(part.strip()) for part in text.split(",") if part.strip()]
+    ids: list[UUID] = []
+    for part in text.split(","):
+        cleaned = part.strip()
+        if not cleaned:
+            continue
+        try:
+            ids.append(UUID(cleaned))
+        except ValueError as exc:
+            raise TaskToolInputError(
+                f"Invalid UUID value: {cleaned}",
+                safe_code="task_uuid_invalid",
+                safe_hint="ID には UUID 形式を指定してください。",
+            ) from exc
+    return ids
 
 
 def _json(data: Any) -> str:
@@ -462,11 +525,18 @@ def _one_of(value: Any, allowed: set[str], fallback: str) -> str:
     return text if text in allowed else fallback
 
 
-def _parse_optional_uuid(value: str) -> UUID | None:
+def _parse_optional_uuid(value: str | None) -> UUID | None:
     text = (value or "").strip()
     if not text:
         return None
-    return UUID(text)
+    try:
+        return UUID(text)
+    except ValueError as exc:
+        raise TaskToolInputError(
+            f"Invalid UUID value: {text}",
+            safe_code="task_uuid_invalid",
+            safe_hint="ID には UUID 形式を指定してください。",
+        ) from exc
 
 
 def _parse_json_array(payload: str, field_name: str) -> list[Any]:
@@ -482,14 +552,6 @@ def _parse_json_array(payload: str, field_name: str) -> list[Any]:
 def _normalize_record_field_type(value: Any) -> str:
     field_type = str(value or "text").strip()
     return field_type if field_type in record_field_types else "text"
-
-
-def _record_field_key(label: str) -> str:
-    import re
-
-    key = re.sub(r"[^a-zA-Z0-9_\-\u3040-\u30ff\u3400-\u9fff]+", "_", label)
-    key = key.strip("_").lower()
-    return key or f"field_{datetime.utcnow().timestamp():.0f}"
 
 
 async def _unique_record_field_key(
@@ -553,20 +615,6 @@ def _normalize_record_columns(
         {"label": label, "field_type": "text"}
         for label in (inferred or ["Title"])
     ]
-
-
-def _materialize_record_row(values: dict[str, Any], fields: list[Any]) -> dict[str, Any]:
-    title_field = next((field for field in fields if field.is_title), None)
-    if title_field is None and fields:
-        title_field = fields[0]
-    title_value = values.get(title_field.key) if title_field else None
-    title = None if title_value in (None, "") else str(title_value)[:500]
-    search_text = " ".join(
-        str(values.get(field.key))
-        for field in fields
-        if values.get(field.key) not in (None, "")
-    )[:8000]
-    return {"title": title, "search_text": search_text}
 
 
 def _row_payload_to_values(row: Any, fields: list[Any]) -> dict[str, Any]:

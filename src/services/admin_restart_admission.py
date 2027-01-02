@@ -43,6 +43,12 @@ def reserve_admin_restart(server: Any) -> bool:
         return True
 
 
+def admin_restart_pending(server: Any) -> bool:
+    lock, _ = _admission_state(server)
+    with lock:
+        return bool(server._admin_restart_pending)
+
+
 def release_admin_restart(server: Any) -> None:
     lock, _ = _admission_state(server)
     with lock:

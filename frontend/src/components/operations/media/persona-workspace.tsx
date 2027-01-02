@@ -40,7 +40,8 @@ function PersonaOverviewGrid({ personas, ownerUserId }: { personas: MediaPersona
         <Link href={workspaceHref(persona.id)} className="flex h-full min-w-0 flex-col gap-2 rounded-xl border bg-card p-3 transition-colors hover:border-primary/50 hover:bg-muted/40">
           <span className="break-words text-sm font-semibold">{persona.current_revision.display_name}</span>
           <span className="flex flex-wrap gap-1">{owned.map(account => <AccountConnectionChip key={account.id} ownerUserId={ownerUserId} account={account} />)}
-            {!accounts.isLoading && !accounts.error && owned.length === 0 && <span className="text-[11px] text-muted-foreground">X・YouTube 枠なし</span>}</span>
+            {!accounts.isLoading && !accounts.error && owned.length === 0 && <span className="text-[11px] text-muted-foreground">X・YouTube 枠なし</span>}
+            {accounts.error ? <span role="alert" className="text-xs text-destructive">接続状態を読み込めませんでした。<button type="button" className="ml-1 font-medium text-primary underline-offset-2 hover:underline" onClick={event => { event.preventDefault(); event.stopPropagation(); void accounts.mutate(); }}>再読み込み</button></span> : null}</span>
           <span className="mt-auto text-xs text-muted-foreground">{stock.data ? `制作物 ${items.length}件${waiting ? `（未採用 ${waiting}）` : ""}` : "制作物を確認中…"}</span>
         </Link>
       </li>;

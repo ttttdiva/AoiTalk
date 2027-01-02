@@ -11,6 +11,7 @@ depends_on = None
 
 def upgrade():
     op.add_column("external_actions", sa.Column("browser_preparation_id", UUID(as_uuid=True), nullable=True))
+    # edition:personal begin sns
     op.create_table("media_browser_preparations",
         sa.Column("id", UUID(as_uuid=True), primary_key=True),
         sa.Column("action_id", UUID(as_uuid=True), sa.ForeignKey("external_actions.id", ondelete="CASCADE"), nullable=False),
@@ -32,10 +33,13 @@ def upgrade():
         sa.CheckConstraint("length(payload_hash)=64 AND length(command_hash)=64 AND length(text_sha256)=64", name="ck_media_browser_preparation_hash"),
         sa.CheckConstraint("platform IN ('x','youtube')", name="ck_media_browser_preparation_platform"))
     op.create_index("ix_media_browser_preparations_action_id", "media_browser_preparations", ["action_id"])
+    # edition:personal end sns
 
 
 def downgrade():
+    # edition:personal begin sns
     if op.get_bind().execute(sa.text("SELECT 1 FROM media_browser_preparations LIMIT 1")).first():
         raise RuntimeError("Browser preparation evidence must be retained")
     op.drop_table("media_browser_preparations")
+    # edition:personal end sns
     op.drop_column("external_actions", "browser_preparation_id")

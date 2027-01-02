@@ -10,6 +10,11 @@ import {
   sanitizeChatCommandCapabilities,
   type ChatCommandCapability,
 } from "./chat-commands";
+import {
+  jobQuestionReplyPayload,
+  sanitizeJobQuestionReply,
+  type JobQuestionReply,
+} from "./job-question-reply";
 
 export const PENDING_DISPATCH_METADATA_KEY = "pending_dispatch";
 export const PENDING_DISPATCH_VERSION = 1 as const;
@@ -29,6 +34,8 @@ export type PendingDispatchPayload = {
   command_capabilities?: ChatCommandCapability[];
   tools_required?: boolean;
   attachments?: ChatAttachmentMetadata[];
+  /** 「この質問に回答」で送る Job の質問参照。再送でも同じ質問に回答する。 */
+  job_question_reply?: JobQuestionReply;
   client_message_id: string;
 };
 
@@ -65,6 +72,7 @@ type PendingDispatchInput = {
   responseModel?: ChatResponseModelSelection;
   commandCapabilities?: ChatCommandCapability[];
   attachments?: Array<ChatAttachmentMetadata | Record<string, unknown>>;
+  jobQuestionReply?: JobQuestionReply | null;
 };
 
 function optionalString(value: unknown): string | undefined {
@@ -103,6 +111,7 @@ function storedPayloadOf(
   const commandCapabilities = sanitizeChatCommandCapabilities(
     record.command_capabilities,
   );
+  const jobQuestionReply = sanitizeJobQuestionReply(record.job_question_reply);
   return {
     message: record.message,
     ...(projectId ? { project_id: projectId } : {}),
@@ -126,6 +135,7 @@ function storedPayloadOf(
     ...(sanitizeChatAttachmentMetadata(record.attachments).length
       ? { attachments: sanitizeChatAttachmentMetadata(record.attachments) }
       : {}),
+    ...(jobQuestionReply ? { job_question_reply: jobQuestionReply } : {}),
   };
 }
 
@@ -134,6 +144,7 @@ function freezePayload(
 ): StoredPendingDispatchPayload {
   if (payload.response_model) Object.freeze(payload.response_model);
   if (payload.command_capabilities) Object.freeze(payload.command_capabilities);
+  if (payload.job_question_reply) Object.freeze(payload.job_question_reply);
   return Object.freeze(payload);
 }
 
@@ -182,6 +193,9 @@ export function buildPendingDispatchMetadata(
     ...(sanitizeChatAttachmentMetadata(input.attachments).length
       ? { attachments: sanitizeChatAttachmentMetadata(input.attachments) }
       : {}),
+    ...(jobQuestionReplyPayload(input.jobQuestionReply)
+      ? { job_question_reply: { ...jobQuestionReplyPayload(input.jobQuestionReply)! } }
+      : {}),
   });
   const snapshot = Object.freeze({
     version: PENDING_DISPATCH_VERSION,
@@ -212,6 +226,10 @@ export function buildPendingDispatchMetadata(
       : {}),
     ...(payload.attachments?.length
       ? { attachments: sanitizeChatAttachmentMetadata(payload.attachments) }
+      : {}),
+    // 送信待ちの発言でも「質問への回答」と分かるよう、保存済み発言と同じ key で持つ。
+    ...(payload.job_question_reply
+      ? { job_question_reply: { ...payload.job_question_reply } }
       : {}),
   };
 }
@@ -252,6 +270,7 @@ export function replacePendingDispatchMessage(
       responseModel: payload.response_model,
       commandCapabilities: payload.command_capabilities,
       attachments: payload.attachments,
+      jobQuestionReply: payload.job_question_reply,
     }),
     direct_error: null,
     delivery_error: null,
@@ -272,6 +291,9 @@ export function pendingDispatchPayload(
         ? [...stored.command_capabilities]
         : undefined,
       tools_required: stored.tools_required,
+      job_question_reply: stored.job_question_reply
+        ? { ...stored.job_question_reply }
+        : undefined,
       client_message_id: message.id,
     };
   }
@@ -300,6 +322,7 @@ export function pendingDispatchPayload(
     metadata.attachments == null
       ? []
       : sanitizeChatAttachmentMetadata(metadata.attachments);
+  const jobQuestionReply = sanitizeJobQuestionReply(metadata.job_question_reply);
   return {
     message: message.content,
     ...(projectId ? { project_id: projectId } : {}),
@@ -323,6 +346,7 @@ export function pendingDispatchPayload(
       ? { command_capabilities: commandCapabilities, tools_required: true }
       : {}),
     ...(attachments.length ? { attachments } : {}),
+    ...(jobQuestionReply ? { job_question_reply: jobQuestionReply } : {}),
     client_message_id: message.id,
   };
 }

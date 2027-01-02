@@ -238,6 +238,27 @@ class StorageRoot:
 
 
 @dataclass(frozen=True)
+class MediaRoot(StorageRoot):
+    """追加ストレージ上に置ける管理フォルダ。未設定の既定フォルダは初回に作る。"""
+
+    mount: StorageRoot | None = None
+    legacy_default: bool = False
+
+    def require_online(self, *, write: bool = False) -> Path:
+        if self.mount is not None:
+            self.mount.require_online(write=write)
+        if self.legacy_default:
+            # Preserve existing no-configuration first-run behavior only.
+            assert_no_links(self.path, allow_missing=True)
+            self.path.mkdir(parents=True, exist_ok=True)
+        return super().require_online(write=write)
+
+    @property
+    def io_key(self) -> str:
+        return self.mount.io_key if self.mount else super().io_key
+
+
+@dataclass(frozen=True)
 class RegistrySnapshot:
     roots: tuple[StorageRoot, ...]
     revision: str

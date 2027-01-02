@@ -1,3 +1,4 @@
+import { workspacePalette } from "../../components/workspace-palette";
 import React, { useCallback, useMemo, useState, useEffect } from "react";
 import { Pressable, ScrollView, StyleSheet, View } from "react-native";
 import { useFocusEffect, useRouter } from "expo-router";
@@ -364,7 +365,7 @@ export default function ReportTimelineScreen() {
 }
 
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: "#11111b" },
+  container: { flex: 1, backgroundColor: workspacePalette.background },
   scroll: { flex: 1 },
   headerActions: {
     flexDirection: "row",
@@ -385,12 +386,12 @@ const styles = StyleSheet.create({
     justifyContent: "space-between",
     gap: 12,
   },
-  toggleLabel: { color: "#cdd6f4", fontSize: 13, flex: 1, minWidth: 0 },
-  chip: { backgroundColor: "#313244", minHeight: 44 },
+  toggleLabel: { color: workspacePalette.text, fontSize: 13, flex: 1, minWidth: 0 },
+  chip: { backgroundColor: workspacePalette.raised, minHeight: 44 },
   chipActive: { backgroundColor: "#4c1d95" },
-  chipText: { color: "#cdd6f4" },
+  chipText: { color: workspacePalette.text },
   content: { padding: 16, gap: 12, paddingBottom: 32 },
-  card: { backgroundColor: "#1e1e2e", borderRadius: 12, padding: 16 },
+  card: { backgroundColor: workspacePalette.surface, borderRadius: 12, padding: 16 },
   scheduleCard: {
     borderWidth: 1,
     borderStyle: "dashed",
@@ -403,8 +404,8 @@ const styles = StyleSheet.create({
     fontWeight: "700",
     marginBottom: 10,
   },
-  bodyText: { color: "#cdd6f4", fontSize: 13, lineHeight: 19 },
-  entryTitle: { color: "#cdd6f4", fontSize: 14, fontWeight: "700" },
+  bodyText: { color: workspacePalette.text, fontSize: 13, lineHeight: 19 },
+  entryTitle: { color: workspacePalette.text, fontSize: 14, fontWeight: "700" },
   scheduleTitle: { color: "#89b4fa" },
   kindBadge: {
     alignSelf: "flex-start",
@@ -417,14 +418,14 @@ const styles = StyleSheet.create({
     overflow: "hidden",
   },
   actualBadge: {
-    color: "#1e1e2e",
+    color: workspacePalette.surface,
     backgroundColor: "#f9e2af",
   },
   scheduleBadge: {
     color: "#89b4fa",
-    backgroundColor: "#11111b",
+    backgroundColor: workspacePalette.background,
   },
-  projectText: { color: "#bac2de", fontSize: 12, marginTop: 4 },
-  entryMeta: { color: "#a6adc8", fontSize: 12, marginTop: 4, marginBottom: 6 },
+  projectText: { color: workspacePalette.secondary, fontSize: 12, marginTop: 4 },
+  entryMeta: { color: workspacePalette.muted, fontSize: 12, marginTop: 4, marginBottom: 6 },
   noteText: { color: "#89b4fa", fontSize: 12, marginTop: 6 },
 });

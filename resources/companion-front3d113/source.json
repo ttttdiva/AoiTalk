@@ -1,0 +1,15 @@
+{
+  "source": "113_Opus5.6_TurntableVideo3D（ターンテーブル動画方式）",
+  "branch": "main",
+  "commit": "465714b8704670006b66570d885c2ede713aaf23",
+  "glbSha256": "22c2ee4d09c20128bc95a091e03a4f2f0d3ad7be7792c4eaad5c9205b6a8f675",
+  "room": {
+    "source": "117_Opus5.6_3DStudio/rooms/hime（部屋）",
+    "commit": "44054523be6466e79d17ebabbda970dc3cbd87c5"
+  },
+  "sha256": {
+    "engine.js": "56e469288416e902dee3ca100cda40949986e4cdf49fbba275c194d3ad50a6a0",
+    "model.js": "525cf84540b61e5bca6b384bfe69c4b65a2ad43904598bf0a7d69e1be45459d3",
+    "model2.js": "f7b529c3b7be3b86f37643f2086a3847d82c7414951840452f23b9cc31af057a"
+  }
+}

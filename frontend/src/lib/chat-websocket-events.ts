@@ -5,9 +5,13 @@ type WebSocketSessionMessage = {
 };
 
 const GLOBAL_WEBSOCKET_EVENT_TYPES = new Set([
+  "aoidots.message",
+  "aoidots.state",
+  "aoidots.stream",
   "bgm_change",
   "chat_cleared",
   "llm_mode_change",
+  "job.updated",
   "rms_update",
 ]);
 
@@ -102,6 +106,62 @@ export function getWebSocketMessageClientMessageId(
 ): string | null {
   const record = messageRecord(message);
   const value = record.client_message_id;
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+export function getWebSocketMessageRole(
+  message: WebSocketSessionMessage,
+): string | null {
+  const record = messageRecord(message);
+  const value = record.role;
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+export function getWebSocketMessageSenderType(
+  message: WebSocketSessionMessage,
+): string | null {
+  const record = messageRecord(message);
+  const value = record.sender_type;
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+export function getWebSocketMessageSenderId(
+  message: WebSocketSessionMessage,
+): string | null {
+  const record = messageRecord(message);
+  const value = record.sender_id;
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+export function getWebSocketMessageSenderDisplayName(
+  message: WebSocketSessionMessage,
+): string | null {
+  const record = messageRecord(message);
+  const value = record.sender_display_name;
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+export function getWebSocketMessageCreatedAt(
+  message: WebSocketSessionMessage,
+): string | null {
+  const record = messageRecord(message);
+  const value = record.created_at;
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+export function getWebSocketMessageState(
+  message: WebSocketSessionMessage,
+): string | null {
+  const record = messageRecord(message);
+  const value = record.state;
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+export function getWebSocketMessageReason(
+  message: WebSocketSessionMessage,
+): string | null {
+  const record = messageRecord(message);
+  const value = record.reason;
   return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 

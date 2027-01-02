@@ -4,7 +4,9 @@ from datetime import datetime, timedelta
 import threading
 from .base import BaseSession
 from .local_session import LocalSession
+# edition:personal begin voice
 from .discord_session import DiscordSession
+# edition:personal end voice
 
 
 class SessionManager:
@@ -29,7 +31,7 @@ class SessionManager:
         """ローカルセッションを作成
         
         Args:
-            character: 使用するキャラクター名
+            character: 使用する担当の名前
             
         Returns:
             作成されたLocalSession
@@ -62,6 +64,7 @@ class SessionManager:
         else:
             raise RuntimeError("Failed to initialize local session")
             
+    # edition:personal begin voice
     async def create_discord_session(self,
                                    user,
                                    guild=None,
@@ -73,7 +76,7 @@ class SessionManager:
             user: Discordユーザー
             guild: Discordギルド
             channel: Discord音声チャンネル
-            character: 使用するキャラクター名
+            character: 使用する担当の名前
             
         Returns:
             作成されたDiscordSession
@@ -119,6 +122,7 @@ class SessionManager:
             return session
         else:
             raise RuntimeError("Failed to initialize Discord session")
+    # edition:personal end voice
             
     def get_session(self, session_id: str) -> Optional[BaseSession]:
         """セッションIDでセッションを取得
@@ -139,7 +143,7 @@ class SessionManager:
         """アクティブなセッションのリストを取得
         
         Args:
-            mode: フィルタリングするモード（local, discord等）
+            mode: フィルタリングするモード（local, web等）
             
         Returns:
             アクティブなセッションのリスト

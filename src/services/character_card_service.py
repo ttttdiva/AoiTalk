@@ -110,7 +110,9 @@ def _v2_to_character_data(v2: dict) -> dict:
         "negative_tags": ext.get("negative_tags", ""),
         "image_gen_engine": ext.get("image_gen_engine", ""),
         "auto_image_gen": ext.get("auto_image_gen", False),
-        "avatar_image_path": ext.get("avatar_image_path", ""),
+        # Card-supplied avatar paths/URLs are untrusted (Vellium characters.ts import):
+        # a local path would be read by the PNG export, a URL is a tracking pixel.
+        "avatar_image_path": "",
     }
 
     return result
@@ -121,22 +123,34 @@ def _v2_to_character_data(v2: dict) -> dict:
 # ────────────────────────────────────────────
 
 
-async def export_character_card_v2(character_id: str) -> dict:
+async def _with_lorebook(v2: dict, char: dict, owner_id: Optional[str]) -> dict:
+    """書出す利用者の既定の LoreBook を character_book として含める（Vellium の原版どおり）。"""
+    if owner_id and char.get("id"):
+        from .character_engine.lorebooks import card_book
+
+        book = await card_book(owner_id, uuid.UUID(str(char["id"])))
+        if book is not None:
+            v2["data"]["character_book"] = book
+    return v2
+
+
+async def export_character_card_v2(character_id: str, owner_id: Optional[str] = None) -> dict:
     """キャラクターを Character Card V2 JSON としてエクスポートする。
 
     Args:
         character_id: キャラクターID (UUID文字列)
+        owner_id: 指定時はこの利用者の既定の LoreBook を含める
 
     Returns:
         Character Card V2 形式の辞書
     """
-    from .character_service import get_character, CharacterNotFoundError
+    from .character_service import get_character
 
     char = await get_character(character_id)
-    return _character_to_v2(char)
+    return await _with_lorebook(_character_to_v2(char), char, owner_id)
 
 
-async def export_as_png(character_id: str) -> bytes:
+async def export_as_png(character_id: str, owner_id: Optional[str] = None) -> bytes:
     """キャラクターを Character Card V2 PNG としてエクスポートする。
 
     アバター画像（存在する場合）または1x1デフォルト画像の
@@ -151,7 +165,7 @@ async def export_as_png(character_id: str) -> bytes:
     from .character_service import get_character
 
     char = await get_character(character_id)
-    v2_json = _character_to_v2(char)
+    v2_json = await _with_lorebook(_character_to_v2(char), char, owner_id)
 
     # V2 JSON を Base64 エンコード
     json_bytes = json.dumps(v2_json, ensure_ascii=False).encode("utf-8")
@@ -169,16 +183,31 @@ async def export_as_png(character_id: str) -> bytes:
 # ────────────────────────────────────────────
 
 
-async def import_character_card_v2(data: Union[dict, bytes]) -> dict:
+async def import_character_card_v2(data: Union[dict, bytes], owner_id: Optional[str] = None) -> dict:
     """Character Card V2 データからキャラクターを作成する。
 
     Args:
         data: V2 JSON 辞書、または PNG バイト列
+        owner_id: 指定時、カードの character_book をこの利用者の LoreBook として作る
 
     Returns:
-        作成されたキャラクターの辞書
+        作成されたキャラクターの辞書（LoreBook を作った場合は ``lorebook_id`` を含む）
     """
     from .character_service import create_character
+
+    raw_json: Optional[str] = None
+    replacement = None
+    if isinstance(data, dict) and isinstance(data.get("rawJson"), str):
+        # Vellium characters.ts import: {rawJson, replaceIfUnchanged?}. The exact bytes are kept.
+        from .character_engine.chats import valid_replacement
+
+        replacement = data.get("replaceIfUnchanged")
+        if replacement is not None and not valid_replacement(replacement):
+            raise ValueError("Invalid card replacement")
+        raw_json = data["rawJson"]
+        data = json.loads(raw_json)
+        if not isinstance(data, dict) or data.get("spec") != SPEC:
+            raise ValueError("Invalid spec — expected chara_card_v2")
 
     if isinstance(data, (bytes, bytearray)):
         # PNG からtEXtチャンク "chara" を読み取る
@@ -193,8 +222,26 @@ async def import_character_card_v2(data: Union[dict, bytes]) -> dict:
     else:
         raise ValueError(f"サポートされていないデータ型: {type(data)}")
 
+    if replacement is not None and owner_id:
+        from .character_engine.chats import upgrade_card
+
+        return await upgrade_card(owner_id, replacement, raw_json, v2_dict)
     char_data = _v2_to_character_data(v2_dict)
-    return await create_character(char_data)
+    char = await create_character(char_data)
+    if owner_id and char.get("id"):
+        from .character_engine.chats import remember_card
+
+        # characters.card_json: the bundled-update baseline and the card's scene defaults.
+        await remember_card(owner_id, uuid.UUID(str(char["id"])),
+                            raw_json if raw_json is not None else json.dumps(v2_dict, ensure_ascii=False))
+        # characters.ts import: character_book は取込者の本になり、キャラクター表は変えない。
+        from .character_engine.lorebooks import create_from_card
+
+        card = v2_dict.get("data", v2_dict)
+        book = await create_from_card(owner_id, uuid.UUID(str(char["id"])), card if isinstance(card, dict) else {})
+        if book is not None:
+            char = {**char, "lorebook_id": book["id"]}
+    return char
 
 
 # ────────────────────────────────────────────
@@ -203,13 +250,18 @@ async def import_character_card_v2(data: Union[dict, bytes]) -> dict:
 
 
 def _get_avatar_png(avatar_path: str) -> bytes:
-    """アバター画像を読み込む。見つからなければ1x1透明PNGを返す。"""
+    """アバター画像を読み込む。見つからなければ1x1透明PNGを返す。
+
+    旧版の行が持つ任意のパスでも PNG 以外のファイルは読まない（書出しへ埋め込まない）。
+    """
     if avatar_path:
         import os
 
-        if os.path.isfile(avatar_path):
+        if os.path.isfile(avatar_path) and os.path.getsize(avatar_path) <= 20 * 1024 * 1024:
             with open(avatar_path, "rb") as f:
-                return f.read()
+                data = f.read()
+            if data.startswith(b"\x89PNG\r\n\x1a\n"):
+                return data
 
     # 1x1 透明 PNG を生成
     return _create_minimal_png()

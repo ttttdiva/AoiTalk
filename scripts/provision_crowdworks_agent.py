@@ -59,7 +59,7 @@ REVISION_PAYLOAD: dict[str, Any] = {
     "capability_ceiling": CAPABILITY_CEILING,
     "model_overrides": MODEL_OVERRIDES,
     "tool_ids": ["crowdworks"],
-    "delegate_policy": {"agents": [], "workers": []},
+    "delegate_policy": {"agents": []},
 }
 
 
@@ -326,7 +326,7 @@ async def _inspect(client: Any) -> dict[str, Any]:
             "operational_instructions": OPERATIONAL_INSTRUCTIONS,
             "tool_ids": ["crowdworks"],
             "capability_ceiling": CAPABILITY_CEILING,
-            "delegate_policy": {"agents": [], "workers": []},
+            "delegate_policy": {"agents": []},
             "model_overrides": MODEL_OVERRIDES,
         },
     }
@@ -536,36 +536,6 @@ def _safe_display_text(value: Any) -> str:
 
 def _failed_assistant_message() -> str:
     return "応答生成に失敗しました。承認待ちの応募案は作成されていません。"
-
-
-async def _work_failure_code(client: Any, work_item_id: str | None) -> str | None:
-    if work_item_id is None:
-        return None
-    try:
-        envelope = await _request_json(
-            client,
-            "GET",
-            f"/api/agent-work/{work_item_id}",
-            expected_statuses={200},
-            stage="chat_work_diagnostic",
-        )
-    except ProvisionError:
-        return None
-    item = _envelope(envelope, "item", stage="chat_work_diagnostic")
-    for key in ("safe_error_code", "blocker_code"):
-        value = item.get(key)
-        if isinstance(value, str) and SAFE_CODE_RE.fullmatch(value):
-            return value
-    events = item.get("events")
-    if isinstance(events, list):
-        for event in reversed(events):
-            if not isinstance(event, dict):
-                continue
-            for key in ("safe_error_code", "error_code"):
-                value = event.get(key)
-                if isinstance(value, str) and SAFE_CODE_RE.fullmatch(value):
-                    return value
-    return None
 
 
 async def _action_summaries(client: Any, calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -822,7 +792,7 @@ async def _chat(client: Any, agent_id: str, request_text: str) -> dict[str, Any]
         failure_reason_code = (
             raw_code
             if isinstance(raw_code, str) and SAFE_CODE_RE.fullmatch(raw_code)
-            else await _work_failure_code(client, work_item_id)
+            else None
         ) or "run_failed"
         failure_reason_code = _provider_failure_code(assistant_text) or failure_reason_code
         assistant_text = _failed_assistant_message()

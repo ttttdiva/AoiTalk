@@ -13,7 +13,6 @@ import logging
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
 import threading
@@ -38,9 +37,9 @@ from .chatgpt_web_selectors import (
     STOP_BUTTON_SELECTORS,
     UPLOAD_MENU_NAMES,
 )
+from ..services.system_chrome import resolve_system_chrome
 from ..security.browser_scope import (
     _DIRECTOR_SCOPE_CAPABILITY,
-    _agent_team_role_bound,
     create_director_browser_scope,
 )
 from ..services.outbound_privacy_service import (
@@ -116,39 +115,6 @@ def resolve_chatgpt_profile_dir(config: Any) -> Path:
     return Path(expanded).resolve()
 
 
-def resolve_system_chrome() -> Path | None:
-    """手動ログインに使う通常のChromeを探す。"""
-
-    candidates: list[Path] = []
-    if sys.platform == "win32":
-        for env_name in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
-            base = os.environ.get(env_name)
-            if base:
-                candidates.append(
-                    Path(base) / "Google" / "Chrome" / "Application" / "chrome.exe"
-                )
-    elif sys.platform == "darwin":
-        candidates.append(
-            Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")
-        )
-
-    for candidate in candidates:
-        if candidate.is_file():
-            return candidate
-
-    for command in (
-        "google-chrome",
-        "google-chrome-stable",
-        "chrome",
-        "chromium",
-        "chromium-browser",
-    ):
-        executable = shutil.which(command)
-        if executable:
-            return Path(executable)
-    return None
-
-
 def _director_launch_options() -> dict[str, Any]:
     """Director用ブラウザの露骨な自動化識別を減らす起動設定。"""
 
@@ -191,15 +157,6 @@ class _ProfileCoordinator:
         self.profile_dir: str | None = None
 
     async def acquire(self, mode: str, profile_dir: Path) -> None:
-        # Agent Team children are leaf workers.  They must never acquire the
-        # ChatGPT profile, whether they ask for the Director operation or the
-        # settings/login browser.  The role is request-scoped and checked
-        # here, at the process-global lock boundary, rather than relying on a
-        # prompt or on callers choosing a safe mode string.
-        if _agent_team_role_bound():
-            raise ChatGPTWebBusyError(
-                "Agent Team workers cannot access the Director browser or profile."
-            )
         if mode not in {"director", "settings"}:
             raise ChatGPTWebBusyError(f"unsupported ChatGPT browser mode: {mode!r}")
         if mode == "director":
@@ -1108,13 +1065,6 @@ class ChatGPTWebCloudAdvisorAdapter:
         operation, so a blocked request cannot touch the ChatGPT profile.
         """
 
-        if _agent_team_role_bound():
-            # Keep the same error family as the profile coordinator.  This
-            # defence-in-depth check runs before any privacy callback or
-            # provider factory supplied by an untrusted child can execute.
-            raise ChatGPTWebBusyError(
-                "Agent Team workers cannot access the Cloud Advisor browser."
-            )
         if not isinstance(query, str) or not query.strip():
             raise ValueError("Cloud Advisor query must be non-empty text")
         if attachments:

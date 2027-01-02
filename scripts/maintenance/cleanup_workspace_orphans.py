@@ -27,7 +27,8 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
 from src.memory.database import get_database_manager
-from src.memory.models import KnowledgeAttachment, Project, User
+from src.memory.models import ContactMediaAsset, DocsAlbumAsset, KnowledgeAttachment, Project, User
+from src.services.docs_media_storage import docs_media_root
 from src.services.workspace_gc import (
     WorkspaceGcReport,
     apply_workspace_gc,
@@ -88,7 +89,7 @@ async def run(
             # writers do not take it. Re-read DB ownership immediately before
             # moving so a just-committed upload/project/user is not moved
             # from a stale first snapshot. Operators should still run --apply
-            # while the service is stopped (see docs/workspace_storage_cleanup.md).
+            # while the service is stopped (see engineering/workspace_storage_cleanup.md).
             fresh_report = await _load_report(session, root)
             if _report_signature(report) != _report_signature(fresh_report):
                 payload.update(
@@ -117,14 +118,27 @@ async def _load_report(session, root: Path) -> WorkspaceGcReport:
     attachment_references = list(
         (await session.execute(select(KnowledgeAttachment.file_path))).scalars().all()
     )
+    attachment_references.extend(
+        (await session.execute(select(ContactMediaAsset.file_path))).scalars().all()
+    )
     project_ids = list((await session.execute(select(Project.id))).scalars().all())
     user_ids = list((await session.execute(select(User.id))).scalars().all())
     references = await load_workspace_reference_inventory(
         session,
         workspace_root=root,
         repository_root=ROOT_DIR,
-        qa_manifest_path=os.environ.get("AOITALK_EMPLOYEE_QA_MANIFEST") or None,
+        qa_manifest_path=os.environ.get("AOITALK_AGENT_QA_MANIFEST") or None,
     )
+    external_root = None
+    album_assets = ()
+    if os.environ.get("AOITALK_DOCS_MEDIA_ROOT", "").strip():
+        external_root = docs_media_root(root)
+        if external_root.resolve() == root.resolve():
+            external_root = None
+        else:
+            album_assets = (await session.execute(
+                select(DocsAlbumAsset.docs_library_id, DocsAlbumAsset.sha256)
+            )).all()
     return audit_workspace(
         workspace_root=root,
         attachment_references=(
@@ -133,6 +147,8 @@ async def _load_report(session, root: Path) -> WorkspaceGcReport:
         ),
         project_ids=(*project_ids, *references.project_ids),
         user_ids=(*user_ids, *references.user_ids),
+        external_media_root=external_root,
+        album_assets=album_assets,
     )
 
 
@@ -144,6 +160,7 @@ def _report_signature(report: WorkspaceGcReport) -> tuple[tuple[str, ...], ...]:
             report.project_orphans,
             report.user_orphans,
             report.empty_dirs,
+            report.external_media_unreferenced,
         )
     )
 

@@ -18,6 +18,7 @@ import {
   type ShellChromeContextValue,
   useShellChrome,
 } from "./shell-context";
+import { AoiDotsProvider, useAoiDots } from "@/components/aoidots/aoidots-context";
 import { AoiDotsPanel } from "@/components/aoidots/aoidots-panel";
 
 export type SharedAppShellProps = {
@@ -80,6 +81,7 @@ function SharedAppShellInner({
   contextRail,
 }: SharedAppShellProps) {
   const pathname = usePathname();
+  const { workspaceActive } = useAoiDots();
   const { state, isMobile, openMobile, setOpen, setOpenMobile } = useSidebar();
   const isCompactDesktop = useCompactDesktopViewport(isMobile);
   const {
@@ -127,7 +129,7 @@ function SharedAppShellInner({
   const resolvedContextRail =
     contextRail !== undefined ? contextRail : registeredContextRail;
   const hasWorkspaceNavigation =
-    resolvedWorkspaceNavigation != null &&
+    !workspaceActive && resolvedWorkspaceNavigation != null &&
     !(isAppsRoute &&
       workspaceNavigation === undefined &&
       registeredWorkspaceNavigation === undefined);
@@ -203,32 +205,11 @@ function SharedAppShellInner({
   }, [isCompactDesktop, isDesktopPersistentWorkspaceNavigation, isMobile, setOpen, state]);
 
   useEffect(() => {
-    if (contextRailPresentation) return;
-    if (!contextRailOpen) return;
-    // Context Rail is the only shell surface that replaces workspace
-    // navigation. Runtime is a fixed utility popup anchored to the global
-    // header and can coexist with the chat/sidebar navigation, including at
-    // compact desktop and mobile breakpoints.
-    if (isMobile) {
-      if (openMobile) setOpenMobile(false);
-    } else if (
-      isCompactDesktop &&
-      !isDesktopPersistentWorkspaceNavigation &&
-      state !== "collapsed"
-    ) {
-      setOpen(false);
-    }
-  }, [
-    contextRailOpen,
-    contextRailPresentation,
-    isCompactDesktop,
-    isDesktopPersistentWorkspaceNavigation,
-    isMobile,
-    openMobile,
-    setOpen,
-    setOpenMobile,
-    state,
-  ]);
+    // Desktop rails have independent geometry. Opening the right rail must
+    // never collapse the left navigation or move the main canvas.
+    if (contextRailPresentation || !contextRailOpen || !isMobile) return;
+    if (openMobile) setOpenMobile(false);
+  }, [contextRailOpen, contextRailPresentation, isMobile, openMobile, setOpenMobile]);
 
   useEffect(() => {
     const closeWorkspaceNavigation = () => {
@@ -323,7 +304,7 @@ function SharedAppShellInner({
                     現在のワークスペースのナビゲーションメニューです。
                   </SheetDescription>
                 </SheetHeader>
-                {resolvedWorkspaceNavigation}
+                {!workspaceActive ? resolvedWorkspaceNavigation : null}
               </SheetContent>
             </Sheet>
           ) : (
@@ -336,7 +317,7 @@ function SharedAppShellInner({
               data-sidebar-persistent={isDesktopPersistentWorkspaceNavigation ? "true" : "false"}
               data-mobile-open="true"
             >
-              {resolvedWorkspaceNavigation}
+              {!workspaceActive ? resolvedWorkspaceNavigation : null}
             </div>
           )}
 
@@ -354,18 +335,17 @@ function SharedAppShellInner({
 
           <main
             ref={mainCanvasRef}
-            className="ao-main-canvas ao-main-panel flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+            className={`ao-main-canvas ao-main-panel relative min-h-0 min-w-0 flex-1 flex-col overflow-hidden ${workspaceActive ? "hidden" : "flex"}`}
+            inert={workspaceActive}
             data-shell-region="main-canvas"
           >
-            <div className="ao-main-scroll min-h-0 min-w-0 flex-1 overflow-auto">
+            <div className={`ao-main-scroll min-h-0 min-w-0 flex-1 overflow-auto ${workspaceActive ? "hidden" : ""}`} inert={workspaceActive}>
               {children}
             </div>
           </main>
 
-          {resolvedContextRail != null &&
-            (showContextRail ||
-              contextRailPresentation !== undefined ||
-              isDesktopPersistentContextRail) && (
+          {!workspaceActive && resolvedContextRail != null &&
+            (!isMobile || showContextRail || contextRailPresentation !== undefined) && (
             <ResizableContextRail
               mainRef={mainCanvasRef}
               isMobile={isMobile}
@@ -374,16 +354,15 @@ function SharedAppShellInner({
               temporary={contextRailPresentation !== undefined}
               onClose={() => setContextRailOpen(false)}
             >
-              {resolvedContextRail}
+              {(showContextRail || isDesktopPersistentContextRail || contextRailPresentation !== undefined)
+                ? resolvedContextRail : null}
             </ResizableContextRail>
           )}
+          {/* Keep the sole resident view outside the clipped Chat canvas. In
+              workspace mode it is the flex canvas; otherwise it overlays the rail. */}
+          <AoiDotsPanel />
         </div>
       </div>
-
-      {/* AoiDots owns an independent root/session controller. Keep it mounted
-          while closed so draft, socket metadata, and pending Work survive UI
-          toggles and route changes. */}
-      <AoiDotsPanel />
 
     </div>
   );
@@ -395,9 +374,12 @@ function SharedAppShellInner({
  * domain state owners.
  */
 export function SharedAppShell(props: SharedAppShellProps) {
+  const pathname = usePathname();
   return (
     <ShellChromeProvider>
-      <SharedAppShellInner {...props} />
+      <AoiDotsProvider pathname={pathname}>
+        <SharedAppShellInner {...props} />
+      </AoiDotsProvider>
     </ShellChromeProvider>
   );
 }

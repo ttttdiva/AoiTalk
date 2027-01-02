@@ -1,0 +1,7 @@
+/* タスク画面・モーダル等で共有する青系アクセントトークン */
+.accentBlue {
+  --primary: light-dark(#1d4ed8, #7db4ff);
+  --primary-foreground: light-dark(#ffffff, #0b1a30);
+  --accent: light-dark(#dbeafe, #1e3a5f);
+  --accent-foreground: light-dark(#1e3a8a, #b9d7ff);
+}

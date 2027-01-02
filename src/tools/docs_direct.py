@@ -29,7 +29,10 @@ from uuid import UUID
 from sqlalchemy import select
 
 from .core import tool
+from ..exact_search_skip import exact_match_skip_reason
 from ..services.agent_run_service import get_current_agent_run_id
+from ..services.task_management._shared import localize_record_times
+from ..services.supplemental_search_hook import format_lines, related_records
 from ..llm.generation_cancellation import (
     GenerationCancelled,
     GenerationMutationBlocked,
@@ -46,9 +49,13 @@ DOCS_READ_TOOL_NAMES = {
     "docs_read",
     "docs_query",
     "docs_overview",
+    "docs_ledger_query",
 }
 
 DOCS_MUTATION_TOOL_NAMES = {
+    # edition:personal begin personal
+    "docs_ingest_personal_document",
+    # edition:personal end personal
     "docs_attach_workspace_file",
     "docs_place_workspace_file",
     "docs_ensure_inbox",
@@ -58,6 +65,9 @@ DOCS_MUTATION_TOOL_NAMES = {
     "inbox_update_item",
     "docs_move_node",
     "docs_archive_node",
+    "docs_delete_node",
+    "docs_ledger_record",
+    "docs_ledger_set_budget",
 }
 
 
@@ -72,7 +82,7 @@ def _run_async(coro):
 
 
 def _json(data: Any) -> str:
-    return json.dumps(data, ensure_ascii=False, indent=2, default=str)
+    return json.dumps(localize_record_times(data), ensure_ascii=False, indent=2, default=str)
 
 
 def _assert_generation_mutation_allowed() -> None:
@@ -213,7 +223,30 @@ def _docs_error_envelope(
     message = str(exc or "").strip()
     lowered = message.casefold()
     from ..services.docs_consistency import DocsConflict, DocsContractUnavailable
-    if isinstance(exc, GenerationMutationBlocked):
+    from ..services.docs_mutation_service import DocsChangesetValidationError
+    if getattr(exc, "safe_code", "") == "docs_canonical_section_protected":
+        from .core import classify_tool_exception
+        failure = classify_tool_exception(exc, tool_name=operation)
+        code = failure.code
+        user_message = failure.hint
+        retryable = False
+    elif operation == "docs_read" and (getattr(exc, "safe_code", "") == "docs_cursor_invalid" or (isinstance(exc, DocsConflict) and ("continuation token" in lowered)) or (isinstance(exc, ValueError) and "cursor" in lowered)):
+        code = "docs_cursor_invalid"
+        user_message = "cursor は、直前の同じ対象・同じ見方の結果の next_cursor を、そのまま渡してください。無ければ cursor を外して読み直してください。"
+        retryable = False
+    elif operation == "docs_mutate" and isinstance(exc, DocsChangesetValidationError):
+        code = "docs_validation"
+        user_message = message
+        retryable = False
+    elif operation in {"docs_archive_node", "docs_delete_node"} and isinstance(exc, ValueError) and ("正本" in message or "canonical" in lowered or "projectが参照する" in lowered):
+        code = "docs_protected_root"
+        user_message = (
+            "案件情報の正本を含むノードは削除できません。"
+            if operation == "docs_delete_node"
+            else "案件情報の正本を含むノードはアーカイブできません。"
+        )
+        retryable = False
+    elif isinstance(exc, GenerationMutationBlocked):
         code = "docs_mutation_blocked"
         user_message = "Stopped or settled AgentRun cannot commit Docs changes."
         retryable = False
@@ -236,6 +269,10 @@ def _docs_error_envelope(
                 "Docs changed, the edit lease expired, or operation_id is already bound; read view='edit' again and use a new operation_id."
             )
             retryable = False
+    elif operation == "docs_mutate" and isinstance(exc, ValueError):
+        code = "docs_validation"
+        user_message = 'target、write_token、operation_id は UUID、changes_json は {"intent":"revise_section","operations":[{"op":"update","node_id":"UUID","title":"新しい題名"}]} の形で指定してください。単一ノードのアーカイブには docs_archive_node を使ってください。'
+        retryable = False
     elif isinstance(exc, PermissionError) and "system-managed" in lowered:
         code = "docs_managed_domain"
         user_message = "Use the owning Inbox/Mail/Memory tool for this managed document; generic Docs mutation is not allowed."
@@ -313,6 +350,7 @@ def _docs_error_envelope(
             "success": False,
             "error": user_message,
             "error_code": code,
+            **({"safe_code": code, "safe_hint": user_message} if code == "docs_canonical_section_protected" else {}),
             "retryable": retryable,
             "failure_stage": safe_stage,
             "diagnostic_code": diagnostic_code,
@@ -707,7 +745,7 @@ async def _resolve_authorized_project_for_write(
     """
 
     try:
-        return await _resolve_authorized_project(
+        project = await _resolve_authorized_project(
             session,
             service,
             project_ref,
@@ -717,7 +755,20 @@ async def _resolve_authorized_project_for_write(
     except TypeError as exc:
         if "required_permission" not in str(exc):
             raise
-        return await _resolve_authorized_project(session, service, project_ref, user_id)
+        project = await _resolve_authorized_project(session, service, project_ref, user_id)
+
+    # Explicit names and slugs become comparable only after resolution.
+    # Keep writes in the Project selected for the current Job/turn.
+    from ..services.turn_context import get_turn_context
+    context = get_turn_context()
+    selected = getattr(context, "project_id", None) if getattr(context, "strict_project_scope", False) else None
+    try:
+        selected_project_id = UUID(str(selected)) if selected else None
+    except (TypeError, ValueError, AttributeError):
+        selected_project_id = None
+    if project is not None and selected_project_id is not None and selected_project_id != project.id:
+        raise PermissionError("project is outside the selected Project scope")
+    return project
 
 
 async def _resolve_docs_tool_workspace(
@@ -991,6 +1042,18 @@ def _scope_node_id_for_ref(ref: str, allowed_ids: set[UUID]) -> UUID | None:
     return matches[0] if matches else None
 
 
+def _ledger_turn_dedupe_key(*values: Any) -> str | None:
+    """Idempotent retry of the same transaction within the same chat message."""
+    from ..services.turn_context import get_turn_context
+
+    context = get_turn_context()
+    message = context.message_id or context.client_message_id
+    if not message:
+        return None
+    payload = json.dumps([context.session_id, message, *values], ensure_ascii=False, default=str)
+    return "turn:" + hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
 def build_docs_direct_tools() -> list:
     """Build root-level Docs tools used by chat agents."""
 
@@ -1059,7 +1122,7 @@ def build_docs_direct_tools() -> list:
                         "project_name": candidate.project_name,
                         "title": candidate.title,
                         "canonical_path": (
-                            "案件情報 / "
+                            "プロジェクト / "
                             f"{candidate.project_name} / Inbox / {candidate.title}"
                         ),
                         "score": item.score,
@@ -1102,6 +1165,12 @@ def build_docs_direct_tools() -> list:
         `short_id | title | #tags | project | ⤷ parent`. Use `docs_read` to open a
         hit with view='document' for canonical content. Set expand=true for an authorized local section around hits. This searches Docs only; use `search_past_chats` for past
         conversations.
+        For a contact, search existing Contact and Person nodes before writing;
+        read candidates and ask the user if the identity remains ambiguous.
+        For a request to record project information, search once (at most twice),
+        read the best hit, and add missing facts under it with docs_create_nodes;
+        if no suitable node exists, use patch_project_information_doc append.
+        Incomplete coverage is not a reason to repeat the same search.
         """
         from ..memory.database import get_database_manager
         from ..memory.models import KnowledgeNode
@@ -1159,10 +1228,21 @@ def build_docs_direct_tools() -> list:
                         turn_project_id=_docs_query_turn_project_id(),
                     )
                     libraries, allowed_ids = [library.id], None
+                # 完全一致で十分なら意味検索の推論を省略する。判定は
+                # ACL・スコープ・メール可視性適用後の文字検索結果に対して行う。
+                permitted_lexical = [
+                    node for node in lexical
+                    if await _email_node_allowed_in_turn(session, node)
+                ]
+                exact_skip_reason = (
+                    exact_match_skip_reason(query, permitted_lexical)
+                    if semantic_enabled
+                    else None
+                )
                 semantic_nodes = []
                 semantic_ids = []
                 index_telemetry = None
-                for library_id in libraries:
+                for library_id in (() if exact_skip_reason else libraries):
                     ids, lane_telemetry = await _semantic_docs_hits(
                         library_id, query, project_id if docs_scope is None else None, limit,
                         session=session, user_id=user_id, allowed_node_ids=allowed_ids, tag=tag,
@@ -1182,7 +1262,6 @@ def build_docs_direct_tools() -> list:
                     semantic_nodes.extend(by_id[nid] for nid in ids if nid in by_id)
                     semantic_ids.extend(nid for nid in ids if nid in by_id)
                 failure_stage["value"] = "render"
-                permitted_lexical = [node for node in lexical if await _email_node_allowed_in_turn(session, node)]
                 permitted_semantic = [node for node in semantic_nodes if await _email_node_allowed_in_turn(session, node)]
                 merged = _fuse_docs_hits(permitted_lexical, permitted_semantic, query=query, limit=limit)
                 _record_generation_docs_resolution([node.id for node in merged])
@@ -1194,6 +1273,7 @@ def build_docs_direct_tools() -> list:
                     latency_ms=(time.perf_counter() - started) * 1000.0,
                     index=index_telemetry,
                     docs_rag_enabled=semantic_enabled,
+                    semantic_skipped_exact=bool(exact_skip_reason),
                 )
                 telemetry_info = os.getenv("AOITALK_DOCS_SEARCH_TELEMETRY_INFO", "")
                 if telemetry_info.strip().casefold() == "true":
@@ -1203,12 +1283,32 @@ def build_docs_direct_tools() -> list:
                 render_scope = {"include_parent_titles": docs_scope is None} if hasattr(
                     service, "_query_reference_visible"
                 ) else {}
+
+                async def _related() -> list[dict[str, Any]]:
+                    # 本人の範囲を絞らない検索にだけ添える（Projectの会話へは混ぜない）。
+                    if docs_scope is not None or project_obj is not None or tag:
+                        return []
+                    return await related_records(user_id, query, limit=8)
+
                 if expand:
                     from ..services.docs_retrieval_context import expand_docs_hits
-                    return json.dumps(await expand_docs_hits(service, merged, actor_id=user_id,
-                        scope_ids=allowed_ids, turn_project_id=_docs_query_turn_project_id()),
-                        ensure_ascii=False, separators=(",", ":"))
-                return await service.format_search_results(merged, user_id=user_id, **render_scope)
+                    payload = await expand_docs_hits(service, merged, actor_id=user_id,
+                        scope_ids=allowed_ids, turn_project_id=_docs_query_turn_project_id())
+                    result = json.dumps(localize_record_times(payload), ensure_ascii=False, separators=(",", ":"))
+                    from ..services.turn_docs_visibility import note_docs_seen, projection_node_ids
+                    note_docs_seen([*(node.id for node in merged), *projection_node_ids(payload)])
+                    records = await _related()
+                    if records:
+                        result = json.dumps(
+                            {**json.loads(result), "related_records": records},
+                            ensure_ascii=False, separators=(",", ":"),
+                        )
+                    return result
+                result = await service.format_search_results(merged, user_id=user_id, **render_scope)
+                from ..services.turn_docs_visibility import note_docs_seen, rendered_search_node_ids
+                note_docs_seen(rendered_search_node_ids(merged, result))
+                extra = format_lines(await _related())
+                return "\n".join([result, *extra]) if extra else result
             finally:
                 await session.close()
 
@@ -1402,9 +1502,13 @@ def build_docs_direct_tools() -> list:
 
                 if view == "neighborhood":
                     from ..services.docs_neighborhood import read_docs_neighborhood
-                    return json.dumps(await read_docs_neighborhood(service, root, user_id,
+                    payload = await read_docs_neighborhood(service, root, user_id,
                         scope_ids=_scope_node_ids(docs_scope) if docs_scope is not None else None,
-                        turn_project_id=_docs_query_turn_project_id()), ensure_ascii=False, separators=(",", ":"))
+                        turn_project_id=_docs_query_turn_project_id())
+                    result = json.dumps(localize_record_times(payload), ensure_ascii=False, separators=(",", ":"))
+                    from ..services.turn_docs_visibility import note_docs_seen, projection_node_ids
+                    note_docs_seen([root.id, *projection_node_ids(payload)])
+                    return result
                 if view in {"document", "record", "edit"}:
                     from ..services.docs_protocol_orchestration import (
                         read_docs_edit_page,
@@ -1447,7 +1551,7 @@ def build_docs_direct_tools() -> list:
                             depth=depth,
                             page_chars=page_chars,
                         )
-                    result = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+                    result = json.dumps(localize_record_times(payload), ensure_ascii=False, separators=(",", ":"))
                     if view == "edit":
                         # The durable edit-read session deliberately stores no
                         # canonical body/plaintext response.  Keep continuation
@@ -1469,6 +1573,8 @@ def build_docs_direct_tools() -> list:
                         )
                     else:
                         _record_generation_docs_resolution([root.id], context=[result])
+                    from ..services.turn_docs_visibility import note_docs_seen, projection_node_ids
+                    note_docs_seen([root.id, *projection_node_ids(payload)])
                     return result
 
                 if docs_scope is not None:
@@ -1496,11 +1602,13 @@ def build_docs_direct_tools() -> list:
                     for node in await service.get_backlinks(root, user_id=user_id)
                     if await node_filter(node)
                 ]
+                outline_node_ids = []
                 outline = await service.outline_lines(
                     root=root,
                     depth=depth,
                     node_filter=node_filter,
                     user_id=user_id,
+                    returned_node_ids=outline_node_ids,
                 )
 
                 failure_stage["value"] = "render"
@@ -1533,6 +1641,8 @@ def build_docs_direct_tools() -> list:
                 sections.append("\n## outline\n" + "\n".join(outline))
                 result = "\n".join(sections)
                 _record_generation_docs_resolution([root.id], context=[result])
+                from ..services.turn_docs_visibility import note_docs_seen
+                note_docs_seen([root.id, *outline_node_ids, *(node.id for node in backlinks)])
                 return result
             finally:
                 await session.close()
@@ -1591,7 +1701,10 @@ def build_docs_direct_tools() -> list:
                 result = await controller.read_page(run_id=identifier, actor_id=actor,
                     binding=binding, cursor=continuation, page_chars=page_chars)
                 await session.commit()
-                return json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+                rendered = json.dumps(localize_record_times(result), ensure_ascii=False, separators=(",", ":"))
+                from ..services.turn_docs_visibility import note_docs_seen, projection_node_ids
+                note_docs_seen(projection_node_ids(result))
+                return rendered
             except BaseException:
                 await session.rollback()
                 raise
@@ -1803,9 +1916,12 @@ def build_docs_direct_tools() -> list:
                     service, "_query_reference_visible"
                 ) else {}
                 if not group_by.strip():
-                    return header + "\n" + machine_metadata + "\n" + await service.format_search_results(
+                    result = header + "\n" + machine_metadata + "\n" + await service.format_search_results(
                         nodes, user_id=user_id, **render_scope
                     )
+                    from ..services.turn_docs_visibility import note_docs_seen, rendered_search_node_ids
+                    note_docs_seen(rendered_search_node_ids(nodes, result))
+                    return result
 
                 # Group the bounded rows for rendering, while using the
                 # service's pre-limit group totals for exact aggregation.
@@ -1840,7 +1956,10 @@ def build_docs_direct_tools() -> list:
                                 members, user_id=user_id, **render_scope
                             )
                         )
-                return "\n".join(blocks)
+                result = "\n".join(blocks)
+                from ..services.turn_docs_visibility import note_docs_seen, rendered_search_node_ids
+                note_docs_seen(rendered_search_node_ids(nodes, result))
+                return result
             finally:
                 await session.close()
 
@@ -1934,6 +2053,12 @@ def build_docs_direct_tools() -> list:
 
         One node per non-empty line; leading tabs (or 4 spaces) set depth. Inline
         `#tags` are attached and `Field:: value` tokens set fields.
+        For a request to record project facts, read the best search hit and add
+        only missing facts below it; if already present, report its location.
+        For contacts, use #Contact for the person, #ContactAccount for each known
+        account, and #ContactInteraction for each interaction or shared source.
+        Reference the person's Docs node; preserve original material separately
+        from summaries and do not infer identities or collect private data.
 
         Args:
             parent: Existing Docs KnowledgeNode UUID, short id, or title; `today` selects the default day node and `project`/`案件` selects the selected Project's canonical Docs page. A Project UUID is not a Docs node id and must not be passed as `parent`.
@@ -1944,9 +2069,6 @@ def build_docs_direct_tools() -> list:
         from ..memory.database import get_database_manager
         from ..services.docs_graph_service import DocsGraphService
 
-        # _run_async runs the coroutine in a copied context; capture the
-        # durable run id before crossing that boundary for atomic receipts.
-        agent_run_id = get_current_agent_run_id()
         failure_stage = {"value": "database_manager"}
 
         async def _create():
@@ -1954,8 +2076,6 @@ def build_docs_direct_tools() -> list:
             db = get_database_manager()
             failure_stage["value"] = "open_session"
             session = await db.get_session()
-            atomic_prepared = None
-            approved_execution = None
             try:
                 failure_stage["value"] = "authorization_scope"
                 user_id = await _resolve_operator_user_id(session, require_context=True)
@@ -1989,53 +2109,6 @@ def build_docs_direct_tools() -> list:
                     [parent_node.id],
                     pending_destination_parent_id=parent_node.id,
                 )
-                # Reserve the approved-plan receipt before any node creation.
-                # Non-plan calls intentionally keep the existing commit path.
-                if agent_run_id:
-                    failure_stage["value"] = "approval_receipt"
-                    try:
-                        from ..services.planning_runtime import (
-                            get_active_approved_action_execution,
-                        )
-                    except ImportError:
-                        get_active_approved_action_execution = None
-                    if get_active_approved_action_execution is not None:
-                        approved_execution = get_active_approved_action_execution(
-                            "docs_create_nodes"
-                        )
-                        if approved_execution is None:
-                            # Never fall back to a direct side effect while an
-                            # approved cursor exists but its call binding is
-                            # missing or mismatched.
-                            from ..services.planning_runtime import (
-                                get_approved_action_directive,
-                            )
-
-                            if get_approved_action_directive() is not None:
-                                raise ValueError(
-                                    "approved action binding unavailable"
-                                )
-                if approved_execution is not None:
-                    from ..services.agent_run_service import AgentRunService
-
-                    atomic_prepared = await AgentRunService().prepare_approved_mutation_receipt(
-                        session,
-                        run_id=agent_run_id or "",
-                        tool_name="docs_create_nodes",
-                        tool_call_id=str(
-                            approved_execution.get("call_id") or ""
-                        ).strip(),
-                        arguments=dict(approved_execution.get("arguments") or {}),
-                        metadata=approved_execution,
-                    )
-                    if not atomic_prepared.owned:
-                        from ..services.agent_run_service import (
-                            approved_mutation_receipt_result,
-                        )
-
-                        return approved_mutation_receipt_result(
-                            atomic_prepared.receipt
-                        )
                 failure_stage["value"] = "mutation"
                 nodes = await service.create_nodes_from_outline(
                     docs_library_id=library.id,
@@ -2062,20 +2135,6 @@ def build_docs_direct_tools() -> list:
                         for node in nodes
                     ],
                 }
-                if atomic_prepared is not None:
-                    failure_stage["value"] = "approval_receipt"
-                    from ..services.agent_run_service import AgentRunService
-
-                    result_text = _json(result)
-                    await AgentRunService().finalize_approved_mutation_receipt(
-                        session,
-                        atomic_prepared,
-                        arguments=dict(approved_execution.get("arguments") or {}),
-                        result=result_text,
-                        success=True,
-                        mutation_confirmed=True,
-                        metadata=approved_execution,
-                    )
                 _assert_generation_mutation_allowed()
                 failure_stage["value"] = "commit"
                 await session.commit()
@@ -2094,6 +2153,112 @@ def build_docs_direct_tools() -> list:
                 operation="docs_create_nodes",
                 stage=failure_stage["value"],
             )
+
+    # edition:personal begin personal
+    @tool
+    def docs_ingest_personal_document(file_paths_json: str, target: str = "", note: str = "") -> str:
+        """Read and organize the user's explicitly selected personal documents in Docs.
+
+        Use this when the user requests archiving a photo/PDF, receipt, ID,
+        contract, or document from Chat. Recognition uses the verified free
+        OpenAI document route, not the chat model. Keep one logical document
+        (possibly multiple pages) per call. Use actual uploaded workspace
+        paths from the attachment context; never invent paths.
+
+        Args:
+            file_paths_json: JSON array of existing personal workspace file paths (1-12).
+            target: Optional existing personal document record/category UUID. Empty uses the personal document archive and auto-classifies.
+            note: Optional user-specified memo. Do not copy OCR or personal identifiers here.
+        """
+        from ..config import Config
+        from ..memory.database import get_database_manager
+        from ..memory.models import DocsLibrary, KnowledgeNode
+        from ..services.turn_context import get_turn_context, is_owner_chat_turn
+        from ..services.clip_ingest.private_documents import ARCHIVE_KEY, archive_scope
+        from ..services.clip_ingest_storage import ClipIngestStorage
+        from ..services.docs_ingest_service import DocsIngestService
+        from ..services.clip_ingest.writer import ClipIngestConflict
+        from .file_explorer.file_explorer_tools import _authorized_workspace_path
+        from .os_operations.tools import _get_user_files_root
+        from starlette.datastructures import UploadFile, Headers
+        import mimetypes
+
+        async def ingest():
+            turn=get_turn_context()
+            if not is_owner_chat_turn(turn) or not turn.user_id or (turn.project_id and turn.include_project_context is not False):
+                raise PermissionError("個人書類は個人Chatからのみ取り込めます")
+            paths=json.loads(file_paths_json)
+            if not isinstance(paths,list) or not 1 <= len(paths) <= 12 or any(not isinstance(x,str) or not x.strip() for x in paths):
+                raise ValueError("添付ファイルのパスを1〜12件指定してください")
+            db=get_database_manager()
+            storage=ClipIngestStorage(workspace_root=_get_user_files_root(), defer_staging_cleanup=True)
+            async with await db.get_session() as session:
+                user_id=await _resolve_operator_user_id(session, require_context=True)
+                root=(await session.execute(select(KnowledgeNode).join(
+                    DocsLibrary, KnowledgeNode.docs_library_id==DocsLibrary.id
+                ).where(DocsLibrary.owner_user_id==user_id, DocsLibrary.library_type=="personal",
+                        KnowledgeNode.system_key==ARCHIVE_KEY, KnowledgeNode.archived_at.is_(None)))).scalars().one_or_none()
+                if root is None:
+                    raise ValueError("個人書類ページが存在しません")
+                destination=UUID(target) if target else root.id
+                scope=await archive_scope(session,user_id=user_id,target_node_id=destination)
+                if scope is None or scope.root_id!=root.id:
+                    raise PermissionError("個人書類の保存先を指定してください")
+            owner_root=(storage.workspace_root / "_users" / ("user_"+str(user_id))).resolve()
+            files=[]
+            for path in paths:
+                resolved,error=_authorized_workspace_path(path,"読み取り")
+                if error or not resolved:
+                    raise PermissionError("添付ファイルにアクセスできません")
+                file=Path(resolved).resolve()
+                if not file.is_relative_to(owner_root) or not file.is_file():
+                    raise PermissionError("自分の個人ファイルを指定してください")
+                mime=mimetypes.guess_type(file.name)[0] or ""
+                if not (mime.startswith("image/") or mime=="application/pdf"):
+                    raise ValueError("写真またはPDFを指定してください")
+                files.append((file,mime))
+            config=Config()
+            staged=[]
+            result=None
+            commit_started=False
+            try:
+                for file,mime in files:
+                    with file.open("rb") as stream:
+                        upload=UploadFile(stream,filename=file.name,headers=Headers({"content-type":mime}))
+                        staged.append(await storage.stage_upload(user_id,upload))
+                service=DocsIngestService(config=config,storage=storage,plan_session_factory=db.get_session)
+                for attempt in range(2):
+                    _assert_generation_mutation_allowed()
+                    prepared=await service.prepare(user_id=user_id,source=note,plan_llm=None,
+                        uploads=staged,target_node_id=destination,require_private_document=True,
+                        source_channel="chat_direct")
+                    async with await db.get_session() as session:
+                        try:
+                            result=await DocsIngestService(session,config=config,storage=storage).finalize(
+                                user_id=user_id,prepared=prepared)
+                        except ClipIngestConflict:
+                            if attempt==0:
+                                continue
+                            raise
+                        _assert_generation_mutation_allowed()
+                        await _fence_docs_agent_run(session)
+                        commit_started=True
+                        await session.commit()
+                        break
+                return {"success":True,"action":result.action,"node_id":result.open_node_id,
+                        "node_title":result.open_node_title,"attachments":len(result.attachments),
+                        "unconfirmed":result.unconfirmed}
+            finally:
+                # On an ambiguous commit, do not delete any potentially referenced originals.
+                if result is not None and not commit_started:
+                    storage.cleanup_promoted(getattr(result,"_clip_ingest_promoted_paths",[]))
+                await storage.cleanup_uploads(user_id,[item.upload_id for item in staged])
+
+        try:
+            return _json(_run_async(ingest()))
+        except Exception as exc:
+            return _docs_error_envelope(exc,operation="docs_ingest_personal_document",stage="mutation")
+    # edition:personal end personal
 
     @tool
     def docs_attach_workspace_file(
@@ -2433,12 +2598,24 @@ def build_docs_direct_tools() -> list:
         after an uncertain response. Conflicts require a fresh edit read and
         a new operation ID. No implicit replacement/deletion of omitted nodes.
 
-        changes_json: {"intent":"revise_section"|"upsert_record"|"reorganize_subtree",
-        "operations":[...]}. Operations: update(node_id,title?,description?,content?);
-        create(ref="local:name",parent_id,title,block_type?,content?);
-        set_fields(node_id,values={Field UUID:value}); add_tag/remove_tag(node_id,tag_id);
-        move(node_id,parent_id,leave_reference?); archive(node_id). New local
-        references may be used by later operations. Maximum 100 operations.
+        changes_json is a JSON object, not an array. It contains intent (revise_section, upsert_record, or
+        reorganize_subtree) and operations (1-100). Each operation uses op:
+        {"op":"update","node_id":"...","title":"...","description":"...","content":"..."}
+        {"op":"create","ref":"local:name","parent_id":"...","title":"...","block_type":"markdown","content":"..."}
+        {"op":"set_fields","node_id":"...","values":{"field-uuid":"value"}}
+        {"op":"add_tag","node_id":"...","tag_id":"tag-uuid"}
+        {"op":"remove_tag","node_id":"...","tag_id":"tag-uuid"}
+        System tags/fields can be referenced by system_key instead of UUID:
+        {"op":"add_tag","node_id":"...","tag_system_key":"model_benchmark"}
+        {"op":"set_fields","node_id":"...","values":{"model_benchmark_tokens_per_second":123.4}}
+        {"op":"move","node_id":"...","parent_id":"...","leave_reference":false}
+        {"op":"archive","node_id":"..."}
+        Adding a tag such as #archived does not archive a node. Archive using
+        docs_archive_node; if that operation is unavailable
+        or not authorized in this conversation, say that you cannot archive it.
+        Update properties except node_id are optional; create description,
+        block_type and content are optional. Create content requires markdown or
+        code block_type. Local references can be used by later operations.
         Managed Inbox/Mail/Memory must use their existing owning domain tools.
         """
         from ..memory.database import get_database_manager
@@ -2458,6 +2635,8 @@ def build_docs_direct_tools() -> list:
                     graph, docs_library_id=None, ref=str(root_id),
                     project_id=selected.id if selected else None, user_id=actor, required="write",
                 )
+                from ..services.tool_mutation_resource_guard import validate_docs_changeset_targets
+                validate_docs_changeset_targets(root.id, payload)
                 from ..services.docs_protocol_orchestration import apply_docs_changeset
 
                 result = await apply_docs_changeset(
@@ -2500,6 +2679,9 @@ def build_docs_direct_tools() -> list:
         defined by one of the node's tags; empty value clears). `add_tags` /
         `remove_tags` are comma-separated tag names; adding `#Task` binds a native
         task, removing it unlinks without deleting.
+        Adding a tag such as #archived does not archive a node. Archive using
+        docs_archive_node; if that operation is unavailable
+        or not authorized in this conversation, say that you cannot archive it.
 
         Args:
             node_id: Existing Docs KnowledgeNode UUID, short id, or title. A Project UUID is not a Docs node id; read the canonical Docs page first and use the returned node id.
@@ -2998,9 +3180,58 @@ def build_docs_direct_tools() -> list:
                 stage=failure_stage["value"],
             )
 
+    async def _resolve_single_node_lifecycle_target(
+        session: Any,
+        service: Any,
+        *,
+        node_id: str,
+        operation: str,
+        failure_stage: dict[str, str],
+        strict_uuid: bool = False,
+    ) -> tuple[UUID, Any]:
+        ref = str(node_id or "").strip()
+        expected_uuid: UUID | None = None
+        if strict_uuid:
+            failure_stage["value"] = "argument_resolution"
+            try:
+                expected_uuid = UUID(ref)
+            except (TypeError, ValueError, AttributeError):
+                raise ValueError(
+                    "node_id には単一のノードUUIDを指定してください（題名やあいまいな指定、複数一括は受け付けません）。"
+                ) from None
+            ref = str(expected_uuid)
+
+        failure_stage["value"] = "authorization_scope"
+        user_id = await _resolve_operator_user_id(session, require_context=True)
+        project_ref = _reject_wildcard_mutation_project_ref()
+        failure_stage["value"] = "workspace_resolution"
+        project_obj = await _resolve_authorized_project_for_write(
+            session, service, project_ref, user_id
+        )
+        library = await _resolve_docs_tool_workspace(
+            session, service, user_id, project_obj, write=True
+        )
+        failure_stage["value"] = "node_resolution"
+        node = await _resolve_docs_tool_node(
+            service,
+            docs_library_id=_node_library_scope(
+                library, ref, project_obj=project_obj
+            ),
+            ref=ref,
+            project_id=project_obj.id if project_obj else None,
+            user_id=user_id,
+            required="write",
+        )
+        if expected_uuid is not None and node.id != expected_uuid:
+            raise ValueError(
+                "node_id には単一のノードUUIDを指定してください（題名やあいまいな指定、複数一括は受け付けません）。"
+            )
+        await _assert_generic_mutation_allowed(session, node, operation)
+        return user_id, node
+
     @tool
     def docs_archive_node(node_id: str) -> str:
-        """Archive a Docs node and its subtree without hard-deleting it."""
+        """Docs のノードをアーカイブする（一覧から隠すだけで残る。消してと言われた時には使わない）。タグ #archived を付けることはアーカイブではない。子孫も対象になる。案件情報の正本の節そのものはアーカイブできない。"""
         from ..memory.database import get_database_manager
         from ..services.docs_graph_service import DocsGraphService
 
@@ -3012,33 +3243,18 @@ def build_docs_direct_tools() -> list:
             failure_stage["value"] = "open_session"
             session = await db.get_session()
             try:
-                failure_stage["value"] = "authorization_scope"
-                user_id = await _resolve_operator_user_id(session, require_context=True)
-                project_ref = _reject_wildcard_mutation_project_ref()
-                failure_stage["value"] = "workspace_resolution"
                 service = DocsGraphService(session)
-                project_obj = await _resolve_authorized_project_for_write(
-                    session, service, project_ref, user_id
-                )
-                library = await _resolve_docs_tool_workspace(
-                    session, service, user_id, project_obj, write=True
-                )
-                node = await _resolve_docs_tool_node(
+                user_id, node = await _resolve_single_node_lifecycle_target(
+                    session,
                     service,
-                    docs_library_id=_node_library_scope(
-                        library, node_id, project_obj=project_obj
-                    ),
-                    ref=node_id,
-                    project_id=project_obj.id if project_obj else None,
-                    user_id=user_id,
-                    required="write",
-                )
-                await _assert_generic_mutation_allowed(
-                    session, node, "docs_archive_node"
+                    node_id=node_id,
+                    operation="docs_archive_node",
+                    failure_stage=failure_stage,
+                    strict_uuid=False,
                 )
                 # node だけ archive すると、outline から消えたのに検索へ残る孤児ができる。
                 failure_stage["value"] = "mutation"
-                await service.archive_subtree(root=node, user_id=user_id)
+                archived = await service.archive_subtree(root=node, user_id=user_id)
                 _assert_generation_mutation_allowed()
                 failure_stage["value"] = "commit"
                 await session.commit()
@@ -3046,6 +3262,8 @@ def build_docs_direct_tools() -> list:
                     "success": True,
                     "id": str(node.id),
                     "title": node.title,
+                    "archived_count": len(archived),
+                    "archived_titles": [item.title for item in archived[:5]],
                     "archived_at": node.archived_at,
                     "updated_at": node.updated_at,
                 }
@@ -3064,6 +3282,325 @@ def build_docs_direct_tools() -> list:
                 stage=failure_stage["value"],
             )
 
+    @tool
+    def docs_delete_node(node_id: str) -> str:
+        """Docs のノードを完全に削除する（利用者が消してと言った時はこちら。元に戻せない。子孫も消える）。指定された1つの node_id（UUID）とその子孫だけを削除し、題名やあいまいな指定・複数一括は受け付けない。案件情報の正本の節は削除できない。"""
+        from ..memory.database import get_database_manager
+        from ..services.docs_graph_service import DocsGraphService
+
+        failure_stage = {"value": "database_manager"}
+
+        async def _delete():
+            failure_stage["value"] = "database_manager"
+            db = get_database_manager()
+            failure_stage["value"] = "open_session"
+            session = await db.get_session()
+            try:
+                service = DocsGraphService(session)
+                user_id, node = await _resolve_single_node_lifecycle_target(
+                    session,
+                    service,
+                    node_id=node_id,
+                    operation="docs_delete_node",
+                    failure_stage=failure_stage,
+                    strict_uuid=True,
+                )
+                target_id = str(node.id)
+                target_title = str(node.title or "")
+                failure_stage["value"] = "mutation"
+                deleted_ids = await service.delete_subtree_permanently(
+                    root=node, user_id=user_id
+                )
+                _assert_generation_mutation_allowed()
+                failure_stage["value"] = "commit"
+                await session.commit()
+                return {
+                    "success": True,
+                    "id": target_id,
+                    "title": target_title,
+                    "deleted": True,
+                    "deleted_count": len(deleted_ids),
+                    "deleted_ids": [str(nid) for nid in deleted_ids],
+                }
+            except Exception:
+                await session.rollback()
+                raise
+            finally:
+                await session.close()
+
+        try:
+            return _json(_run_async(_delete()))
+        except Exception as exc:
+            return _docs_error_envelope(
+                exc,
+                operation="docs_delete_node",
+                stage=failure_stage["value"],
+            )
+
+
+    # edition:personal begin personal
+    @tool
+    def docs_ledger_record(
+        title: str = "",
+        amount: int = 0,
+        date: str = "",
+        kind: str = "",
+        category: str = "",
+        merchant: str = "",
+        payment_method: str = "",
+        memo: str = "",
+        related_node: str = "",
+        receipt_path: str = "",
+        dedupe_key: str = "",
+        entry_id: str = "",
+    ) -> str:
+        """家計簿（DocsのSupertagレコード）に支出・収入を登録、または既存レコードを訂正する。
+
+        - 新規登録: title（取引内容）、amount（整数円）、date（YYYY-MM-DD、省略時は今日）、kind（支出/収入）、categoryを指定する。
+        - 訂正・編集: entry_id（既存ノードUUID）を指定し、変更したい項目だけを渡す。
+        - 不明な店舗名・支払い方法・メモは推測で補完せず空文字のままにする。
+        - 再送信や重複実行は同一メッセージと同一引数で防止する。同じメッセージ内の別々の同額取引は個別の dedupe_key を指定する。
+        - レシート画像がある場合は receipt_path にワークスペース内パスを渡すと添付される。
+        """
+        _assert_generation_mutation_allowed()
+
+        async def _run():
+            from ..memory.database import get_database_manager
+            from ..services import docs_ledger_service as ledger_service
+            from ..services.docs_graph_service import DocsGraphService
+            from .file_explorer.file_explorer_tools import _authorized_workspace_path
+            from .os_operations.tools import _get_user_files_root
+
+            db = get_database_manager()
+            session = await db.get_session()
+            try:
+                await _fence_docs_agent_run(session)
+                user_id = await _resolve_operator_user_id(session, require_context=True)
+
+                related_uuid: UUID | None = None
+                if related_node.strip():
+                    parsed_rel = _parse_uuid_ref(related_node)
+                    if parsed_rel is not None:
+                        related_uuid = parsed_rel
+                    else:
+                        service = DocsGraphService(session)
+                        library = await _resolve_docs_tool_workspace(session, service, user_id, None, write=False)
+                        resolved = await _resolve_docs_tool_node(
+                            service,
+                            docs_library_id=library.id,
+                            ref=related_node.strip(),
+                            project_id=None,
+                            user_id=user_id,
+                            required="read",
+                        )
+                        related_uuid = resolved.id
+
+                if entry_id.strip():
+                    target_uuid = UUID(entry_id.strip())
+                    entry = await ledger_service.update_ledger_entry(
+                        session,
+                        user_id,
+                        target_uuid,
+                        title=title if title.strip() else None,
+                        amount=amount if amount > 0 else None,
+                        entry_date=date if date.strip() else None,
+                        kind=kind if kind.strip() else None,
+                        category=category if category.strip() else None,
+                        merchant=merchant if merchant != "" else None,
+                        payment_method=payment_method if payment_method != "" else None,
+                        memo=memo if memo != "" else None,
+                        related_node_id=related_uuid,
+                    )
+                    created = False
+                else:
+                    if not title.strip():
+                        raise ValueError("新規登録では title（取引内容）を指定してください")
+                    if amount <= 0:
+                        raise ValueError("新規登録では amount（1円以上の整数）を指定してください")
+                    entry, created = await ledger_service.create_ledger_entry(
+                        session,
+                        user_id,
+                        title=title.strip(),
+                        amount=amount,
+                        entry_date=date.strip() or None,
+                        kind=kind.strip() or "支出",
+                        category=category.strip() or ("給与・収入" if kind.strip() == "収入" else "その他"),
+                        merchant=merchant.strip(),
+                        payment_method=payment_method.strip(),
+                        memo=memo.strip(),
+                        related_node_id=related_uuid,
+                        dedupe_key=dedupe_key.strip() or _ledger_turn_dedupe_key(title, amount, date, kind, category, merchant, payment_method, memo, related_node),
+                    )
+
+                receipt_info = None
+                if receipt_path.strip():
+                    resolved_file, path_error = _authorized_workspace_path(receipt_path.strip(), "読取")
+                    if path_error or not resolved_file:
+                        raise ValueError(f"レシート画像のパスを解決できません: {receipt_path}")
+                    file_p = Path(resolved_file)
+                    if not file_p.is_file():
+                        raise ValueError(f"レシート画像ファイルが見つかりません: {receipt_path}")
+                    workspace_root = _get_user_files_root().resolve()
+                    receipt_info = await ledger_service.attach_receipt(
+                        session,
+                        user_id,
+                        node_id=UUID(entry["id"]),
+                        file_name=file_p.name,
+                        source=file_p,
+                        mime_type=None,
+                        workspace_root=workspace_root,
+                    )
+                    entry["receipts"] = [*entry.get("receipts", []), receipt_info]
+
+                await session.commit()
+                _record_generation_docs_resolution([entry["id"]])
+                return _json({
+                    "success": True,
+                    "created": created,
+                    "deduplicated": (not created and not entry_id.strip()),
+                    "entry": entry,
+                })
+            except Exception as exc:
+                await session.rollback()
+                return _docs_error_envelope(exc, operation="docs_ledger_record")
+            finally:
+                await session.close()
+
+        return _run_async(_run())
+
+    @tool
+    def docs_ledger_query(
+        month: str = "",
+        date: str = "",
+        date_from: str = "",
+        date_to: str = "",
+        category: str = "",
+        kind: str = "",
+        related_node: str = "",
+        query: str = "",
+        compare_previous_month: bool = False,
+        limit: int = 100,
+    ) -> str:
+        """家計簿（DocsのSupertagレコード）の集計・検索・前月比較・イベント別合計を取得する。
+
+        - 月別集計や前月比較: month（YYYY-MM、省略時は今月）と compare_previous_month=True を指定。
+        - カテゴリ別・期間別・キーワード検索: category / date / date_from / date_to / query を指定。
+        - 特定イベントやDocsノードで使った合計: related_node（ノードUUIDまたはタイトル）を指定。
+        """
+        async def _run():
+            from ..memory.database import get_database_manager
+            from ..services import docs_ledger_service as ledger_service
+            from ..services.docs_graph_service import DocsGraphService
+
+            db = get_database_manager()
+            session = await db.get_session()
+            try:
+                user_id = await _resolve_operator_user_id(session, require_context=True)
+                related_uuid: UUID | None = None
+                if related_node.strip():
+                    parsed_rel = _parse_uuid_ref(related_node)
+                    if parsed_rel is not None:
+                        related_uuid = parsed_rel
+                    else:
+                        service = DocsGraphService(session)
+                        library = await _resolve_docs_tool_workspace(session, service, user_id, None, write=False)
+                        resolved = await _resolve_docs_tool_node(
+                            service,
+                            docs_library_id=library.id,
+                            ref=related_node.strip(),
+                            project_id=None,
+                            user_id=user_id,
+                            required="read",
+                        )
+                        related_uuid = resolved.id
+
+                has_narrow_filter = bool(
+                    date.strip() or date_from.strip() or date_to.strip()
+                    or category.strip() or kind.strip() or query.strip() or related_uuid
+                )
+                entries = await ledger_service.list_ledger_entries(
+                    session,
+                    user_id,
+                    month=month.strip() or (None if date.strip() or date_from.strip() or date_to.strip() or related_uuid else ledger_service.parse_month(None)),
+                    day=date.strip() or None,
+                    date_from=date_from.strip() or None,
+                    date_to=date_to.strip() or None,
+                    kind=kind.strip() or None,
+                    category=category.strip() or None,
+                    related_node_id=related_uuid,
+                    q=query.strip() or None,
+                    limit=None,
+                )
+                expense_total = sum(int(e["amount"]) for e in entries if e["kind"] != "収入")
+                income_total = sum(int(e["amount"]) for e in entries if e["kind"] == "収入")
+
+                payload: dict[str, Any] = {
+                    "success": True,
+                    "count": len(entries),
+                    "expense_total_yen": expense_total,
+                    "income_total_yen": income_total,
+                    "balance_yen": income_total - expense_total,
+                    "entries": entries[:max(1, min(int(limit or 100), 500))],
+                    "returned_count": min(len(entries), max(1, min(int(limit or 100), 500))),
+                }
+                if compare_previous_month or not has_narrow_filter or month.strip():
+                    summary = await ledger_service.get_ledger_summary(
+                        session,
+                        user_id,
+                        month=month.strip() or None,
+                        related_node_id=related_uuid,
+                    )
+                    payload["summary"] = summary
+                return _json(payload)
+            except Exception as exc:
+                return _docs_error_envelope(exc, operation="docs_ledger_query")
+            finally:
+                await session.close()
+
+        return _run_async(_run())
+
+    @tool
+    def docs_ledger_set_budget(
+        category: str,
+        amount: int,
+        month: str = "",
+    ) -> str:
+        """家計簿の月別・カテゴリ別予算（または全体予算）を設定・更新する。
+
+        - category: カテゴリ名（例: '食費', '趣味・娯楽', '全体'）
+        - amount: 予算額（0以上の整数円）
+        - month: 対象月（YYYY-MM、または毎月の既定予算なら 'default'。省略時は今月）
+        """
+        _assert_generation_mutation_allowed()
+
+        async def _run():
+            from ..memory.database import get_database_manager
+            from ..services import docs_ledger_service as ledger_service
+
+            db = get_database_manager()
+            session = await db.get_session()
+            try:
+                await _fence_docs_agent_run(session)
+                user_id = await _resolve_operator_user_id(session, require_context=True)
+                budget = await ledger_service.upsert_ledger_budget(
+                    session,
+                    user_id,
+                    category=category.strip() or "全体",
+                    amount=amount,
+                    month=month.strip() or None,
+                )
+                await session.commit()
+                _record_generation_docs_resolution([budget["id"]])
+                return _json({"success": True, "budget": budget})
+            except Exception as exc:
+                await session.rollback()
+                return _docs_error_envelope(exc, operation="docs_ledger_set_budget")
+            finally:
+                await session.close()
+
+        return _run_async(_run())
+    # edition:personal end personal
+
     tools = [
         inbox_search_items,
         docs_search,
@@ -3072,6 +3609,9 @@ def build_docs_direct_tools() -> list:
         docs_overview,
         docs_ensure_inbox,
         docs_create_nodes,
+        # edition:personal begin personal
+        docs_ingest_personal_document,
+        # edition:personal end personal
         docs_attach_workspace_file,
         docs_place_workspace_file,
         docs_update_node,
@@ -3079,6 +3619,12 @@ def build_docs_direct_tools() -> list:
         inbox_update_item,
         docs_move_node,
         docs_archive_node,
+        docs_delete_node,
+        # edition:personal begin personal
+        docs_ledger_record,
+        docs_ledger_query,
+        docs_ledger_set_budget,
+        # edition:personal end personal
     ]
 
     # `project` is the canonical Docs Project selector. `project_id` is only

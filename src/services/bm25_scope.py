@@ -36,6 +36,8 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable, Iterator, Mapping, MutableMapping, Sequence
 from uuid import UUID
 
+from src.runtime_paths import HOME_ROOT
+
 logger = logging.getLogger(__name__)
 
 
@@ -243,7 +245,22 @@ _CACHE_FORMAT = 2
 _ManifestFingerprint = tuple[int, int, str, int, int, int, str]
 
 
-class Bm25ScopeUnbound(PermissionError):
+class Bm25ScopeError(ValueError):
+    def __init__(self, message: str, safe_code: str, safe_hint: str = "") -> None:
+        super().__init__(message)
+        self.safe_code = safe_code
+        self.safe_hint = safe_hint
+
+
+class Bm25PathDenied(Bm25ScopeError, PermissionError):
+    pass
+
+
+class Bm25PathNotFound(Bm25ScopeError, FileNotFoundError):
+    pass
+
+
+class Bm25PermissionDenied(PermissionError):
     """The requested scope has no server-bound identity in this run.
 
     ``safe_code`` is a fixed, secret-free reason that callers may surface; the
@@ -253,6 +270,10 @@ class Bm25ScopeUnbound(PermissionError):
     def __init__(self, message: str, safe_code: str) -> None:
         super().__init__(message)
         self.safe_code = safe_code
+
+
+class Bm25ScopeUnbound(Bm25PermissionDenied):
+    """The requested scope has no bound identity."""
 
 
 def _lock_for(key: str) -> threading.RLock:
@@ -409,17 +430,19 @@ def _safe_path(path: Path, root: Path) -> Path:
         lexical = Path(os.path.abspath(os.fspath(candidate)))
         lexical.relative_to(root_abs)
     except (OSError, ValueError) as exc:
-        raise PermissionError("BM25対象が許可されたroot外です") from exc
+        raise Bm25PathDenied("BM25対象が許可されたroot外です", "bm25_path_outside_root") from exc
     current = root_abs
     try:
         for component in lexical.relative_to(root_abs).parts:
             current = current / component
             if current.exists() and _component_is_reparse(current):
-                raise PermissionError("symlink/reparse pathはBM25対象外です")
+                raise Bm25PathDenied("symlink/reparse pathはBM25対象外です", "bm25_reparse_forbidden")
         resolved = lexical.resolve(strict=False)
         resolved.relative_to(root_abs.resolve(strict=False))
+    except Bm25ScopeError:
+        raise
     except (OSError, ValueError) as exc:
-        raise PermissionError("BM25対象pathのroot escapeを検出しました") from exc
+        raise Bm25PathDenied("BM25対象pathのroot escapeを検出しました", "bm25_path_outside_root") from exc
     return resolved
 
 
@@ -430,7 +453,7 @@ def _reject_reparse_components(path: Path) -> None:
     for part in absolute.parts[1:] if absolute.anchor else absolute.parts:
         current = current / part
         if current.exists() and _component_is_reparse(current):
-            raise PermissionError("BM25 pathにsymlink/junction/reparse componentがあります")
+            raise Bm25PathDenied("BM25 pathにsymlink/junction/reparse componentがあります", "bm25_reparse_forbidden")
 
 
 def _is_private_name(path: str) -> bool:
@@ -920,7 +943,7 @@ class Bm25ScopeService:
             self.workspace_root = Path(root_value).absolute()
         else:
             # This is the application workspaces root, never Path.cwd() itself.
-            self.workspace_root = (Path(__file__).resolve().parents[2] / "workspaces").absolute()
+            self.workspace_root = (HOME_ROOT / "workspaces").absolute()
         self.cache_dir = Path(cache_dir or os.getenv("AOITALK_BM25_CACHE_DIR") or (self.workspace_root / ".aoitalk_bm25_cache")).absolute()
         self.max_files = max(1, int(max_files))
         self.max_file_bytes = max(1, int(max_file_bytes))
@@ -1030,6 +1053,31 @@ class Bm25ScopeService:
             logger.debug("Fresh Project ACL check unavailable", exc_info=True)
             return False
 
+    async def _fresh_readable_project_ids(self, user_id: str) -> list[tuple[str, str]]:
+        """Read current user and project permissions from the canonical database."""
+        from sqlalchemy import select
+        from src.memory.database import get_database_manager
+        from src.memory.models import User
+        from src.memory.project_repository import ProjectRepository
+
+        session = await get_database_manager().get_session()
+        try:
+            uid = UUID(user_id)
+            active = await session.scalar(select(User.is_active).where(User.id == uid).limit(1))
+            if active is not True:
+                raise Bm25PermissionDenied("利用者を確認できません", "bm25_user_missing")
+            projects = await ProjectRepository.get_user_projects(session, uid)
+            result = []
+            for project in projects:
+                project_id = _safe_uuid(project.get("id"))
+                if project_id and await ProjectRepository.has_permission(session, UUID(project_id), uid, "read"):
+                    result.append((project_id, str(project.get("name") or "")))
+                    if len(result) >= 50:
+                        break
+            return result
+        finally:
+            await session.close()
+
     async def _fresh_app_acl(self, scope: ScopeContext) -> bool:
         """Resolve App permission through the canonical AppService path."""
         try:
@@ -1115,10 +1163,10 @@ class Bm25ScopeService:
 
     def _authorize(self, scope: ScopeContext) -> None:
         if scope.scope_type in {"project_files", "user_files", "app"} and not scope.user_id:
-            raise PermissionError("認証済みuser_idなしでBM25 scopeを参照できません")
+            raise Bm25PermissionDenied("認証済みuser_idなしでBM25 scopeを参照できません", "bm25_user_missing")
         checker = self.app_auth_checker if scope.scope_type == "app" else self.auth_checker
         if not self._invoke_checker(checker, scope):
-            raise PermissionError("BM25対象を参照する権限がありません")
+            raise Bm25PermissionDenied("BM25対象を参照する権限がありません", "bm25_scope_checker_denied")
 
         if scope.scope_type == "project_files":
             allowed = self._context_value("project_ids", "readable_project_ids", default=()) or ()
@@ -1134,33 +1182,33 @@ class Bm25ScopeService:
                 except (ImportError, AttributeError):
                     allowed = ()
             if allowed and str(scope.project_id) not in {str(item) for item in allowed}:
-                raise PermissionError("Project Filesを参照する権限がありません")
+                raise Bm25PermissionDenied("Project Filesを参照する権限がありません", "bm25_project_hint_denied")
             if self.auth_checker is None:
                 # Context project lists and admin flags are descriptive
                 # request hints, never proof of current committed ACL state.
                 # An unavailable DB remains fail-closed.
                 if not _run_maybe_awaitable(self._fresh_project_acl(scope)):
-                    raise PermissionError("Project ACLを確認できません")
+                    raise Bm25PermissionDenied("Project ACLを確認できません", "bm25_project_acl_denied")
         elif scope.scope_type == "app":
             active = self._app_id()
             if active and active != scope.app_id:
-                raise PermissionError("active App identityと一致しません")
+                raise Bm25PermissionDenied("active App identityと一致しません", "bm25_app_identity_mismatch")
             app_context = self.context.get("app_context")
             if isinstance(app_context, Mapping) and app_context.get("id"):
                 bound_active = _safe_uuid(app_context.get("id"))
                 if bound_active and bound_active != scope.app_id:
-                    raise PermissionError("App contextのidentity substitutionを検出しました")
+                    raise Bm25PermissionDenied("App contextのidentity substitutionを検出しました", "bm25_app_context_mismatch")
             permission_value = self._app_context_value("app_permission", "permission", default=None)
             if self.app_auth_checker is None:
                 # ``permission`` in a prompt context is descriptive metadata;
                 # the canonical AppService query remains the authority.
                 if not _run_maybe_awaitable(self._fresh_app_acl(scope)):
-                    raise PermissionError("App permissionを確認できません")
+                    raise Bm25PermissionDenied("App permissionを確認できません", "bm25_app_acl_denied")
             permission = str(permission_value or "viewer").casefold()
             if permission not in {"viewer", "runner", "developer", "maintainer", "admin", "owner"}:
-                raise PermissionError("App viewer権限がありません")
+                raise Bm25PermissionDenied("App viewer権限がありません", "bm25_app_role_denied")
             if self._context_value("binding_enabled", default=True) is False:
-                raise PermissionError("ProjectでAppが有効化されていません")
+                raise Bm25PermissionDenied("ProjectでAppが有効化されていません", "bm25_app_binding_disabled")
 
     # ---- scope resolution ----------------------------------------------
 
@@ -1181,7 +1229,7 @@ class Bm25ScopeService:
             else:
                 raise Bm25ScopeUnbound("scope/pathを明示してください（cwdをBM25対象にはしません）", "bm25_scope_unbound")
         if requested not in {"project_files", "user_files", "external", "app"}:
-            raise ValueError(f"未対応のBM25 scopeです: {requested}")
+            raise Bm25ScopeError("未対応のBM25 scopeです", "bm25_scope_invalid")
 
         if requested == "project_files":
             if not project_id:
@@ -1190,10 +1238,10 @@ class Bm25ScopeService:
             root = _safe_path(target, self.workspace_root)
             relative = path or ""
             if Path(relative).is_absolute() or "\x00" in relative:
-                raise PermissionError("Project Files pathは安全な相対pathのみ指定できます")
+                raise Bm25PathDenied("Project Files pathは安全な相対pathのみ指定できます", "bm25_path_absolute_forbidden", "path にはスコープ内の相対パスを指定するか、空文字にしてください。")
             selected = _safe_path(root / relative, root)
             if relative and not selected.exists():
-                raise FileNotFoundError("Project Files pathが見つかりません")
+                raise Bm25PathNotFound("Project Files pathが見つかりません", "bm25_path_not_found", "指定された path は存在しません。path を空にして再検索するか、list_directory で確認してください。")
             canonical = str(selected if selected.is_file() else root)
             context = ScopeContext(
                 "project_files", canonical, f"project:{project_id}", user_id=user_id,
@@ -1208,10 +1256,10 @@ class Bm25ScopeService:
             target = self.workspace_root / "_users" / f"user_{user_id}"
             root = _safe_path(target, self.workspace_root)
             if Path(path).is_absolute() or "\x00" in path:
-                raise PermissionError("User Files pathは安全な相対pathのみ指定できます")
+                raise Bm25PathDenied("User Files pathは安全な相対pathのみ指定できます", "bm25_path_absolute_forbidden", "path にはスコープ内の相対パスを指定するか、空文字にしてください。")
             selected = _safe_path(root / (path or ""), root)
             if path and not selected.exists():
-                raise FileNotFoundError("User Files pathが見つかりません")
+                raise Bm25PathNotFound("User Files pathが見つかりません", "bm25_path_not_found", "指定された path は存在しません。path を空にして再検索するか、list_directory で確認してください。")
             context = ScopeContext(
                 "user_files",
                 str(selected if selected.is_file() else root),
@@ -1223,10 +1271,10 @@ class Bm25ScopeService:
 
         if requested == "external":
             if not path:
-                raise PermissionError("external scopeには明示的な絶対pathが必要です")
+                raise Bm25PathDenied("external scopeには明示的な絶対pathが必要です", "bm25_external_not_allowed")
             raw = Path(path)
             if not raw.is_absolute() or "\x00" in path:
-                raise PermissionError("external scopeはcwdでなく絶対pathを指定してください")
+                raise Bm25PathDenied("external scopeはcwdでなく絶対pathを指定してください", "bm25_external_not_allowed")
             selected = raw.absolute()
             # Explicit allowlist is required.  AOITALK_ALLOWED_PATHS is used by
             # FileEditor; mirror it here without making cwd an implicit root.
@@ -1235,10 +1283,10 @@ class Bm25ScopeService:
             if env_values:
                 allowed_values.extend(Path(item).absolute() for item in re.split(r"[;,]", env_values) if item.strip())
             if not allowed_values:
-                raise PermissionError("external pathのallowlistが未設定です")
+                raise Bm25PathDenied("external pathのallowlistが未設定です", "bm25_external_not_allowed")
             resolved = selected.resolve(strict=False)
             if not any(_is_relative_to(resolved, root.resolve(strict=False)) for root in allowed_values):
-                raise PermissionError("external pathがallowlist外です")
+                raise Bm25PathDenied("external pathがallowlist外です", "bm25_external_not_allowed")
             # Use the selected directory as its own safe boundary.
             root = selected if selected.is_dir() else selected.parent
             safe_selected = _safe_path(selected, root)
@@ -1255,7 +1303,7 @@ class Bm25ScopeService:
 
         # App source: path is virtual relative path for both dev and release.
         if not app_id:
-            raise PermissionError("active App identityが必要です")
+            raise Bm25PathDenied("active App identityが必要です", "bm25_app_unbound")
         mode = str(self._app_context_value("binding_mode", "app_binding_mode", default="development")).casefold()
         if mode in {"installed", "release", "pinned"}:
             mode = "installed"
@@ -1335,19 +1383,19 @@ class Bm25ScopeService:
                 from src.services.app_storage import resolve_app_artifact_file  # type: ignore
 
                 bundle_path = str(resolve_app_artifact_file(UUID(app_id), UUID(release_id), Path(bundle_path).name, workspace_root=str(self.workspace_root)))
-            except (ImportError, ValueError, TypeError, OSError):
-                bundle_path = str(self.workspace_root / "_app_artifacts" / f"app_{app_id}" / f"release_{release_id}" / Path(bundle_path).name)
+            except (ImportError, ValueError, TypeError, OSError) as exc:
+                raise Bm25PathDenied("AppのRelease保存先を確認できません", "bm25_app_unbound") from exc
         if mode == "installed" and not bundle_path:
-            raise PermissionError("installed Appのpinned Source Bundleがありません")
+            raise Bm25PathDenied("installed Appのpinned Source Bundleがありません", "bm25_app_unbound")
         if mode == "installed" and (not release_id or not artifact_sha):
-            raise PermissionError("installed AppのRelease identity/integrity metadataがありません")
+            raise Bm25PathDenied("installed AppのRelease identity/integrity metadataがありません", "bm25_app_unbound")
         if Path(path).is_absolute() or "\x00" in path or any(part == ".." for part in PurePosixPath(path.replace("\\", "/")).parts):
-            raise PermissionError("App source pathは安全な相対pathのみ指定できます")
+            raise Bm25PathDenied("App source pathは安全な相対pathのみ指定できます", "bm25_path_absolute_forbidden", "path にはスコープ内の相対パスを指定するか、空文字にしてください。")
         if mode == "development":
             root = self._app_workspace_root(app_id)
             selected = _safe_path(root / (path or ""), root)
             if path and not selected.exists():
-                raise FileNotFoundError("App source pathが見つかりません")
+                raise Bm25PathNotFound("App source pathが見つかりません", "bm25_path_not_found", "指定された path は存在しません。path を空にして再検索するか、list_directory で確認してください。")
             target = str(selected if selected.is_file() else root)
         else:
             # Virtual archive root; selected is only used for display and is
@@ -1472,9 +1520,9 @@ class Bm25ScopeService:
                     self.max_total_bytes,
                 )
             if scope.artifact_size is not None and len(data) != scope.artifact_size:
-                raise PermissionError("Source Bundle size検証に失敗しました")
+                raise Bm25PathDenied("Source Bundle size検証に失敗しました", "bm25_app_unbound")
             if scope.artifact_sha256 and _sha256_bytes(data) != scope.artifact_sha256.casefold():
-                raise PermissionError("Source Bundle integrity検証に失敗しました")
+                raise Bm25PathDenied("Source Bundle integrity検証に失敗しました", "bm25_app_unbound")
             # Parse exactly the verified same-handle bytes.  Reopening the
             # pathname here would permit a verified bundle to be replaced by
             # a different archive before indexing.
@@ -1518,7 +1566,7 @@ class Bm25ScopeService:
                         *bundle_fingerprint[3:],
                     )
         except (OSError, zipfile.BadZipFile) as exc:
-            raise PermissionError("pinned Source Bundleを読み込めません") from exc
+            raise Bm25PathDenied("pinned Source Bundleを読み込めません", "bm25_app_unbound") from exc
 
     def _documents(
         self,
@@ -1606,7 +1654,7 @@ class Bm25ScopeService:
         index = self._new_index(identity)
         stats = index.refresh(documents.values())
         if bool(getattr(stats, "failed", False)) or str(getattr(stats, "status", "")).casefold() == "failed":
-            raise RuntimeError(str(getattr(stats, "error", "BM25 index refresh failed")))
+            raise Bm25ScopeError("BM25 index refresh failed", "bm25_index_refresh_failed")
         return index, stats
 
     def _lookup_or_refresh(self, scope: ScopeContext, selected: Path) -> tuple[_CacheEntry, bool]:
@@ -1822,6 +1870,42 @@ class Bm25ScopeService:
                 "error": None,
             }
         limit = max(1, min(int(max_results or self.default_max_results), 100))
+        requested = _normalise_scope(scope)
+        user_id = self._user_id()
+        if user_id and not self._project_id() and (requested in {"project_files", "readable_projects"} or (requested == "auto" and not self._app_id())):
+            projects = _run_maybe_awaitable(self._fresh_readable_project_ids(user_id))
+            results = []
+            truncated = False
+            if requested == "auto":
+                own = self.search(query_text, scope="user_files", path=path, max_results=limit)
+                results.extend(own["results"])
+                truncated = own["truncated"]
+            for project_id, project_name in projects:
+                context = dict(self.context)
+                context["project_id"] = project_id
+                child = Bm25ScopeService(context, workspace_root=self.workspace_root, auth_checker=self.auth_checker,
+                    app_auth_checker=self.app_auth_checker, source_bundle_resolver=self.source_bundle_resolver,
+                    external_roots=self.external_roots, cache_dir=self.cache_dir, max_files=self.max_files,
+                    max_file_bytes=self.max_file_bytes, max_total_bytes=self.max_total_bytes,
+                    max_depth=self.max_depth, max_results=self.default_max_results, max_snippet_chars=self.max_snippet_chars)
+                part = child.search(query_text, scope="project_files", path=path, max_results=limit)
+                for hit in part["results"]:
+                    hit.update(project_id=project_id, project_name=project_name)
+                results.extend(part["results"])
+                truncated = truncated or part["truncated"]
+            current = dict(_run_maybe_awaitable(self._fresh_readable_project_ids(user_id)))
+            results = [hit for hit in results if "project_id" not in hit or hit["project_id"] in current]
+            results.sort(key=lambda hit: hit["score"], reverse=True)
+            truncated = truncated or len(results) > limit
+            results = results[:limit]
+            for rank, hit in enumerate(results, 1):
+                hit["rank"] = rank
+            result = {"success": True, "query": query_text, "scope": requested, "results": results,
+                "total_returned": len(results), "truncated": truncated,
+                "total_chars": sum(len(hit["snippet"]) for hit in results), "error": None}
+            if requested != "auto" and not projects:
+                result["note"] = "参照可能なプロジェクトがありません。"
+            return result
         scope_context, selected = self._resolve_scope(scope, str(path or ""))
         self._authorize(scope_context)
         entry, _cache_hit = self._lookup_or_refresh(scope_context, selected)
@@ -1900,7 +1984,7 @@ def build_bm25_search_tool_definition(
         function=bm25_search,
         parameters=[
             ToolParam("query", "string", "検索語", required=True),
-            ToolParam("scope", "string", "auto/project_files/app（external/user_filesはAPI/CLIで明示指定）", required=False, default="auto", enum=["auto", "project_files", "app"]),
+            ToolParam("scope", "string", "通常はauto（省略）を使用。pathは省略可、指定時は相対パスのみ。", required=False, default="auto", enum=["auto", "project_files", "user_files", "app"]),
             ToolParam("path", "string", "scope内の相対path。externalのみ明示絶対path", required=False, default=""),
             ToolParam("max_results", "integer", "最大候補数（1-100）", required=False, default=10),
         ],

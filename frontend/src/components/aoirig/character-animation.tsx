@@ -4,9 +4,10 @@ import { useState } from "react";
 import Image from "next/image";
 import useSWR from "swr";
 import { SeeThroughCanvas } from "./seethrough-canvas";
-import { rigFetch, rigUrl, type RigView } from "@/lib/seethrough-rig/api";
+import { RIG_MODEL_MISSING_MESSAGE, isPackageLost, rigFetch, rigUrl, type RigView } from "@/lib/seethrough-rig/api";
 import { useRigPlaybackSettings } from "@/lib/seethrough-rig/playback-settings";
 import type { PlaybackSettings } from "@aoitalk/seethrough-rig-runtime";
+import type { RigLoadState } from "@/lib/seethrough-rig/api";
 import type { ConversationState } from "@/lib/aoirig/conversation";
 import type { ReactionCue } from "@/lib/aoirig/reactions";
 
@@ -30,6 +31,7 @@ type RigCanvasProps = {
   fallback?: React.ReactNode;
   playbackSettings?: PlaybackSettings;
   onCapabilities?: (value: Record<string, unknown>) => void;
+  onLoadState?: (state: RigLoadState) => void;
 };
 
 function storedFormat(value: string | null | undefined): string | undefined {
@@ -54,23 +56,28 @@ export function CharacterAnimation({ character, state = "idle", cue }: { charact
   const [focus, setFocus] = useState<"face" | "full">("face");
   const [reported, setReported] = useState<{ key: string; caps: Record<string, unknown> } | null>(null);
   const { data } = useSWR(character ? rigUrl(character) : null, rigFetch, { revalidateOnFocus: true, shouldRetryOnError: false, keepPreviousData: false });
-  const { data: playback } = useRigPlaybackSettings(data?.character_id ?? character ?? "", data?.active_revision);
+  // A version whose stored files are known to be gone is never requested (manifest, preview, playback settings).
+  const activeLost = isPackageLost(data?.builds.find((build) => build.id === data.active_revision));
+  const { data: playback } = useRigPlaybackSettings(data?.character_id ?? character ?? "", activeLost ? null : data?.active_revision);
   const revisionKey = `${character ?? ""}:${data?.active_revision ?? ""}`;
   const caps = reported?.key === revisionKey ? reported.caps : {};
   if (!character || !data || (!data.has_source && !data.has_model && !data.active_revision)) return null;
   const base = rigUrl(character);
   const activeBuild = data.builds.find((build) => build.id === data.active_revision);
   const modelFormat = storedFormat(activeBuild?.model_format ?? data.active_format);
-  const activeSeethrough = Boolean(data.active_revision && modelFormat === "seethrough-rig");
+  const activeSeethrough = Boolean(data.active_revision && modelFormat === "seethrough-rig" && !activeLost);
   const still = activeSeethrough || !data.has_source ? null : `${base}/source.png`;
   const fallback = activeSeethrough
     ? null
-    : still
-      ? <Image src={still} alt={character} width={320} height={400} unoptimized className="ao-chat-character-still max-h-72 h-auto w-full object-contain" />
-      : <p className="text-xs text-muted-foreground">取り込んだモデルを設定で選択してください。</p>;
+    : <>
+      {still
+        ? <Image src={still} alt={character} width={320} height={400} unoptimized className="ao-chat-character-still max-h-72 h-auto w-full object-contain" />
+        : !activeLost && <p className="text-xs text-muted-foreground">取り込んだモデルを設定で選択してください。</p>}
+      {activeLost && <p role="status" className="text-xs text-muted-foreground">{RIG_MODEL_MISSING_MESSAGE}</p>}
+    </>;
   const views = activeSeethrough ? viewNames(caps) : [];
   return <section className="ao-chat-character shrink-0 border-b border-border-subtle px-4 py-3" aria-label="キャラクター">
-    {data.active_revision ? <>
+    {data.active_revision && !activeLost ? <>
       <RigCanvas interactive pointerTracking={pointerTracking} playbackSettings={playback?.editable ? playback.effective as PlaybackSettings : undefined} modelFormat={modelFormat} url={`${base}/assets/${data.active_revision}`} character={character} state={state} cue={cue} focus={focus} faceZoomScale={0.72} fallback={fallback} onCapabilities={(value) => setReported({ key: revisionKey, caps: value })} />
       {(views.includes("face") || views.includes("full") || caps.gaze === true) && <div className="mt-1 flex justify-end gap-2 text-xs text-muted-foreground">
         {caps.gaze === true && <button type="button" aria-label="カーソルへの視線追従" aria-pressed={pointerTracking} title="チャット中のカーソル追従を切り替え" onClick={() => setPointerTracking(value => !value)}>視線</button>}

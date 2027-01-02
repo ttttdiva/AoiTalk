@@ -8,7 +8,7 @@ import React, {
   useRef,
   useState,
 } from "react";
-import { Alert, FlatList, Keyboard, Pressable, ScrollView, StyleSheet, TextInput, View, type ScrollViewProps } from "react-native";
+import { Alert, BackHandler, FlatList, Keyboard, Pressable, ScrollView, StyleSheet, TextInput, View, type ScrollViewProps } from "react-native";
 import {
   Button,
   Dialog,
@@ -31,12 +31,29 @@ import {
 import type { DocsNode } from "../../types/api";
 import { createOutlineEnterMeasurement, createOutlineInputMeasurement,
   type OutlineEnterMeasurement, type OutlineInputMeasurement } from "./outline-input-measurement";
-import { calculateInsertSortOrder, flattenVisibleOutline, placePendingOutlineRows, sortOutlineNodes } from "./outline-editor-model";
+import { calculateInsertSortOrder, flattenVisibleOutline, placePendingOutlineRows, projectOutlineSelection, sortOutlineNodes, type OutlineReference } from "./outline-editor-model";
+import { OutlineReferenceRow } from "./outline-reference-row";
 import { showOutlineInputKeyboard } from "./outline-native-keyboard";
-import { OutlineNativeInput, outlineNativeInputAvailable, type OutlineNativeInputHandle } from "./outline-native-input";
+import { OutlineNativeInput, outlineNativeInputAvailable, type OutlineNativeInputHandle, OutlineNativeSelection, type OutlineSelectionRequest, type OutlineSelectionSeed } from "./outline-native-input";
 import { OutlineNativeSession, type NativeOutlineValue } from "./outline-native-session";
 import { DocBlockEditor, isDocBlockNode } from "./verbatim-blocks";
 import { DocBlockDraftStore, serializeDocsNodeEdit, type DocBlockDraft } from "./doc-block-drafts";
+import { readDocBlock } from "./doc-block-drafts";
+import { DocBodySelectionContext, projectDocBodyText, type DisplayedDocBody } from "./doc-body-selection";
+
+type SelectionSource = { segmentId: string; nodeId: string; text: string;
+  format: "plain" | "markdown" | "code"; scope: string } | null;
+const nodeSelectionScope = (node: DocsNode) => JSON.stringify([
+  node.id, node.workspace_id, node.project_id, node.access, node.read_only, node.archived_at,
+]);
+const bodySelectionKey = (body: DisplayedDocBody) => JSON.stringify([
+  nodeSelectionScope(body.node), body.content, readDocBlock(body.node)?.type, body.editing, body.auth,
+]);
+
+function selectionAuthScope(): string | null {
+  const token = getCachedToken();
+  return token ? getTokenAuthScope(token) : null;
+}
 
 function isProtectedProjectNode(node: Pick<DocsNode, "system_key">) {
   const key = String(node.system_key ?? "").trim();
@@ -58,6 +75,7 @@ type Props = {
   onMoveRequest: (nodeId: string) => void;
   onChanged?: () => void;
   listHeader?: React.ReactElement;
+  hiddenNodeIds?: ReadonlySet<string>;
   readOnly?: boolean;
   onInputMeasurement?: (measurement: OutlineInputMeasurement) => void;
   onEnterMeasurement?: (measurement: OutlineEnterMeasurement) => void;
@@ -109,6 +127,7 @@ export const OutlineEditor = forwardRef<OutlineEditorHandle, Props>(
       onMoveRequest,
       onChanged,
       listHeader,
+      hiddenNodeIds,
       readOnly = false,
       onInputMeasurement = logInputMeasurement,
       onEnterMeasurement = logEnterMeasurement,
@@ -117,6 +136,7 @@ export const OutlineEditor = forwardRef<OutlineEditorHandle, Props>(
     ref,
   ) {
     const [nodes, setNodes] = useState<DocsNode[]>([]);
+    const [references, setReferences] = useState<OutlineReference[]>([]);
     const [loading, setLoading] = useState(true);
     const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
     const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -127,11 +147,34 @@ export const OutlineEditor = forwardRef<OutlineEditorHandle, Props>(
     const [saveErrors, setSaveErrors] = useState<Record<string, string>>({});
     const nativeInputEnabled = useMemo(outlineNativeInputAvailable, []);
     const nativeInputRef = useRef<OutlineNativeInputHandle | null>(null);
+    const selectionSequence = useRef(0);
+    const selectionIntentRef = useRef(0);
+    const [selectionIntent, setSelectionIntent] = useState(0);
+    const selectionWidthRef = useRef<number | null>(null);
+    const selectionModelAuthRef = useRef<string | null>(null);
+    const displayedBodiesRef = useRef(new Map<string, DisplayedDocBody>());
+    const selectionRef = useRef<{
+      request: OutlineSelectionRequest; root: string; auth: string | null;
+      sources: string;
+      readOnly: boolean; reload: number;
+    } | null>(null);
+    const [selectionUI, setSelectionUI] = useState<{
+      request: OutlineSelectionRequest; top: number; height: number;
+    } | null>(null);
+    const cancelSelection = useCallback(() => {
+      setSelectionIntent(++selectionIntentRef.current);
+      ++selectionSequence.current; // Also invalidates pending asynchronous measurements.
+      selectionRef.current = null;
+      setSelectionUI(null);
+    }, []);
     const nativeSessionRef = useRef<OutlineNativeSession | null>(null);
     const nativeScopesRef = useRef(new Map<number, OutlineDraftScope & { rootId: string }>());
     const nativeCacheScopeRef = useRef<{ key: string | null; sequence: number }>({ key: null, sequence: 0 });
     const [nativeCacheScope, setNativeCacheScope] = useState(0);
     const [nativeValue, setNativeValue] = useState<NativeOutlineValue>({ epoch: 0, generation: 0, eventCount: 0, text: "" });
+    const [tapSeed, setTapSeed] = useState<{ epoch: number; generation: number; time: number; x: number; y: number; nodeId: string; rootId: string } | null>(null);
+    const tapSeedRef = useRef(tapSeed);
+    tapSeedRef.current = tapSeed;
     const [nativeRect, setNativeRect] = useState<{ x: number; y: number; width: number; nodeId: string } | null>(null);
     const [nativeHeight, setNativeHeight] = useState(30);
     const nativeHeightRef = useRef(nativeHeight);
@@ -263,14 +306,26 @@ export const OutlineEditor = forwardRef<OutlineEditorHandle, Props>(
       const requestedRootId = rootNodeId;
       if (activeRootIdRef.current !== requestedRootId) return;
       const requestId = ++loadRequestRef.current;
+      const selectionLoadAuth = selectionAuthScope();
+      const previousSelectionAuth = selectionModelAuthRef.current;
+      selectionModelAuthRef.current = null;
+      cancelSelection();
       const editRevision = editRevisionRef.current;
       try {
         const loadedNodes = await docsRepo.listOutline(requestedRootId, true);
+        const loadedReferences = await docsRepo.listOutlineReferences(requestedRootId, [requestedRootId, ...loadedNodes.map((node) => node.id)]).catch(() => []);
         if (
           activeRootIdRef.current === requestedRootId &&
           requestId === loadRequestRef.current &&
           editRevision === editRevisionRef.current
         ) {
+          setReferences(loadedReferences);
+          // This stamps selection eligibility only; normal editing/save behavior is untouched.
+          const noRetainedDrafts = !blockDrafts.pending && draftsRef.current.size === 0
+            && savingTitlesRef.current.size === 0 && pendingCreatesRef.current.size === 0;
+          selectionModelAuthRef.current = selectionLoadAuth !== null
+            && selectionLoadAuth === selectionAuthScope()
+            && (previousSelectionAuth === selectionLoadAuth || noRetainedDrafts) ? selectionLoadAuth : null;
           const loadedIds = new Set(loadedNodes.map((node) => node.id));
           // A list read can omit a newly created/edited row while its local
           // write is still pending. Keep that row and its draft visible.
@@ -307,6 +362,7 @@ export const OutlineEditor = forwardRef<OutlineEditorHandle, Props>(
             && pendingCreatesRef.current.size === 0
         ) {
           setNodes([]);
+          setReferences([]);
         }
       } finally {
         if (
@@ -316,11 +372,13 @@ export const OutlineEditor = forwardRef<OutlineEditorHandle, Props>(
           setLoading(false);
         }
       }
-    }, [blockDrafts, rootNodeId]);
+    }, [blockDrafts, cancelSelection, rootNodeId]);
 
     useEffect(() => {
       loadRequestRef.current += 1;
+      selectionModelAuthRef.current = null;
       setNodes([]);
+      setReferences([]);
       setSaveErrors({});
       setExpandedIds(new Set());
       setLoading(true);
@@ -361,8 +419,8 @@ export const OutlineEditor = forwardRef<OutlineEditorHandle, Props>(
     }, []);
 
     const rows = useMemo(
-      () => flattenVisibleOutline(nodes, rootNodeId, expandedIds, showArchived),
-      [expandedIds, nodes, rootNodeId, showArchived],
+      () => flattenVisibleOutline(nodes, rootNodeId, expandedIds, showArchived, references, hiddenNodeIds),
+      [expandedIds, hiddenNodeIds, nodes, references, rootNodeId, showArchived],
     );
     visibleRowCountRef.current = rows.length;
     rowsRef.current = rows;
@@ -381,7 +439,7 @@ export const OutlineEditor = forwardRef<OutlineEditorHandle, Props>(
     }, []);
 
     const scrollToOutlineRow = useCallback((nodeId: string) => {
-      const index = rowsRef.current.findIndex((row) => row.node.id === nodeId);
+      const index = rowsRef.current.findIndex((row) => !row.placementId && row.node.id === nodeId);
       if (index < 0 || readOnlyRef.current) return;
       const native = nativeInputEnabled && !isDocBlockNode(rowsRef.current[index].node);
       if (native && (editingIdRef.current !== nodeId
@@ -441,6 +499,7 @@ export const OutlineEditor = forwardRef<OutlineEditorHandle, Props>(
     }, [scrollToOutlineRow]);
 
     const cancelPendingFocus = useCallback(() => {
+      cancelSelection();
       scrollRequestRef.current = null;
       nativeInputRef.current?.cancelFocus();
       focusGenerationRef.current += 1;
@@ -452,7 +511,7 @@ export const OutlineEditor = forwardRef<OutlineEditorHandle, Props>(
       keyboardFocusRef.current = null;
       tapMeasurementRef.current?.measurement.cancel();
       tapMeasurementRef.current = null;
-    }, []);
+    }, [cancelSelection]);
 
     const registerInput = useCallback((nodeId: string, input: OutlineInput | null) => {
       if (!input) {
@@ -738,7 +797,7 @@ export const OutlineEditor = forwardRef<OutlineEditorHandle, Props>(
       return next;
     }, [blockDrafts, ensureCreated, notifyPending, readOnly, rootNodeId]);
 
-    const beginNativeEditing = useCallback((node: DocsNode) => {
+    const beginNativeEditing = useCallback((node: DocsNode, tap?: { time: number; x: number; y: number }) => {
       const cachedToken = typeof getCachedToken === "function" ? getCachedToken() : undefined;
       const scopeKey = cachedToken === undefined ? null : `${rootNodeId}:${getTokenAuthScope(cachedToken)}`;
       const cacheScope = nativeCacheScopeRef.current;
@@ -753,6 +812,9 @@ export const OutlineEditor = forwardRef<OutlineEditorHandle, Props>(
         draftAuthRef.current.set(node.id, scope);
       }
       const value = nativeSessionRef.current!.begin(node.id, node.title);
+      const seed = tap ? { ...tap, epoch: value.epoch, generation: value.generation, nodeId: node.id, rootId: rootNodeId } : null;
+      tapSeedRef.current = seed;
+      setTapSeed(seed);
       nativeScopesRef.current.set(value.epoch, { ...scope, rootId: rootNodeId });
       // A fresh native epoch must remeasure even when the same row ID is
       // reopened; otherwise the retained rect can briefly revive an old
@@ -763,7 +825,7 @@ export const OutlineEditor = forwardRef<OutlineEditorHandle, Props>(
       setNativeHeight(30);
     }, [rootNodeId]);
 
-    const beginEditing = useCallback((nodeId: string) => {
+    const beginEditing = useCallback((nodeId: string, tap?: { time: number; x: number; y: number }) => {
       cancelPendingFocus();
       void blockDrafts.flush().catch(() => undefined);
       const previousId = editingIdRef.current;
@@ -792,7 +854,7 @@ export const OutlineEditor = forwardRef<OutlineEditorHandle, Props>(
       setSelectedId(nodeId);
       editingIdRef.current = nodeId;
       if (nativeInputEnabled && !isDocBlockNode(node)) {
-        beginNativeEditing(node);
+        beginNativeEditing(node, tap);
       }
       setEditingId(nodeId);
     }, [beginNativeEditing, blockDrafts, cancelPendingFocus, flushDraft, nativeInputEnabled, onInputMeasurement, onOpen, queueNativeSave, rootNodeId]);
@@ -817,7 +879,7 @@ export const OutlineEditor = forwardRef<OutlineEditorHandle, Props>(
         openingIdsRef.current.add(nodeId);
         try {
           await waitForNodeSave(nodeId);
-          if (activeRootIdRef.current !== actionRootId) return;
+          if (!mountedRef.current || activeRootIdRef.current !== actionRootId) return;
           onOpen(nodeId);
         } finally {
           openingIdsRef.current.delete(nodeId);
@@ -870,7 +932,7 @@ export const OutlineEditor = forwardRef<OutlineEditorHandle, Props>(
 
     useEffect(() => {
       if (!pendingFocusId) return;
-      const index = rows.findIndex((row) => row.node.id === pendingFocusId);
+      const index = rows.findIndex((row) => !row.placementId && row.node.id === pendingFocusId);
       if (index < 0) return;
       const generation = focusGenerationRef.current;
       const focusRootId = rootNodeId;
@@ -1222,7 +1284,7 @@ export const OutlineEditor = forwardRef<OutlineEditorHandle, Props>(
     }, [flushDraft]);
 
     useEffect(() => {
-      if (!nativeInputEnabled || !editingId || loading || rows.some((row) => row.node.id === editingId)) return;
+      if (!nativeInputEnabled || !editingId || loading || rows.some((row) => !row.placementId && row.node.id === editingId)) return;
       // A collapsed/removed row no longer owns a visible editing surface.
       // The retained input needs the focus cleanup that row unmount used to do.
       cancelPendingFocus();
@@ -1253,9 +1315,141 @@ export const OutlineEditor = forwardRef<OutlineEditorHandle, Props>(
       setMoreTargetId(nodeId);
     }, [cancelPendingFocus]);
 
-    const selectedRow = rows.find((row) => row.node.id === selectedId) ?? null;
+    // No body traversal, join or native full-document prop while idle/typing.
+    const selectionText = useCallback((node: DocsNode) => draftsRef.current.get(node.id)
+      ?? savingTitlesRef.current.get(node.id) ?? node.title, []);
+    // Snapshot only this pane's flattened rows and its actually displayed root
+    // body. Collapsed descendants, reference targets and legacy metadata never enter it.
+    const selectionSources = useCallback((): SelectionSource[] => {
+      const auth = selectionAuthScope();
+      const bodySource = (node: DocsNode, root = false): SelectionSource => {
+        const block = readDocBlock(node);
+        if (!block) return null;
+        const display = displayedBodiesRef.current.get(node.id);
+        if (root && !display) return null;
+        if (display && (display.editing || display.auth !== auth
+          || nodeSelectionScope(display.node) !== nodeSelectionScope(node))) return null;
+        // The header owns its own draft store. Do not create a second root session.
+        const draft = display ? undefined : blockDrafts.get(node);
+        return { segmentId: `body:${node.id}`, nodeId: node.id,
+          text: display?.content ?? (draft?.pending ? draft.draft : block.content), format: block.type,
+          scope: nodeSelectionScope(node) };
+      };
+      const sources: SelectionSource[] = [];
+      const rootBody = displayedBodiesRef.current.get(activeRootIdRef.current);
+      if (rootBody) sources.push(bodySource(rootBody.node, true));
+      for (const { node, placementId, depth } of rowsRef.current) {
+        const source = placementId ? null : isDocBlockNode(node) ? bodySource(node)
+          : { segmentId: `title:${node.id}`, nodeId: node.id, text: selectionText(node),
+            format: "plain" as const, scope: nodeSelectionScope(node) };
+        sources.push(source ? { ...source, scope: JSON.stringify([source.scope, depth]) } : null);
+      }
+      return sources;
+    }, [blockDrafts, selectionText]);
+    const registerBodySelection = useCallback((body: DisplayedDocBody) => {
+      const previous = displayedBodiesRef.current.get(body.node.id);
+      displayedBodiesRef.current.set(body.node.id, body);
+      if (!previous || bodySelectionKey(previous) !== bodySelectionKey(body)) cancelSelection();
+      return () => {
+        // An effect replacement can register the same surface in this commit.
+        // Ignore harmless metadata echoes, but invalidate a real unmount.
+        queueMicrotask(() => {
+          if (displayedBodiesRef.current.get(body.node.id) !== body) return;
+          displayedBodiesRef.current.delete(body.node.id);
+          if (mountedRef.current) cancelSelection();
+        });
+      };
+    }, [cancelSelection]);
+    const beginSelection = useCallback((nodeId: string, point: { pageX: number; pageY: number } | null,
+      native?: OutlineSelectionSeed, body = false) => {
+      if (!nativeInputEnabled || loading) return;
+      const getAnchor = () => body ? displayedBodiesRef.current.get(nodeId)?.anchor : rowAnchorsRef.current.get(nodeId);
+      const anchor = getAnchor();
+      const container = containerRef.current;
+      if (!anchor || !container || !listFrameRef.current) return;
+      cancelPendingFocus();
+      const sequence = ++selectionSequence.current;
+      const root = activeRootIdRef.current;
+      const auth = selectionAuthScope();
+      if (auth === null || selectionModelAuthRef.current !== auth) {
+        // A prior actor's pending drafts can prevent a load from being stamped.
+        // Once they are gone, refresh the displayed model before allowing copy.
+        if (auth !== null && !blockDrafts.pending && draftsRef.current.size === 0
+          && savingTitlesRef.current.size === 0 && pendingCreatesRef.current.size === 0) void load();
+        return;
+      }
+      const read = readOnlyRef.current;
+      const loadRevision = loadRequestRef.current;
+      const segmentId = `${body ? "body" : "title"}:${nodeId}`;
+      const sources = selectionSources();
+      const sourceKey = JSON.stringify(sources);
+      const source = sources.find((entry) => entry?.segmentId === segmentId);
+      if (!source) return;
+      const valid = () => sequence === selectionSequence.current && root === activeRootIdRef.current
+        && auth === selectionAuthScope() && selectionModelAuthRef.current === auth
+        && read === readOnlyRef.current && loadRevision === loadRequestRef.current
+        && getAnchor() === anchor && containerRef.current === container
+        && JSON.stringify(selectionSources()) === sourceKey;
+      // measure() and RN pageX/Y share the RN root coordinate space. No screen/window subtraction.
+      anchor.measure((_ax, _ay, width, height, pageX, pageY) => {
+        if (!valid() || ![width, height, pageX, pageY].every(Number.isFinite) || width <= 8 || height <= 0) return;
+        container.measure((_cx, _cy, _cw, _ch, containerX, containerY) => {
+          if (!valid() || ![containerX, containerY].every(Number.isFinite)) return;
+          const frame = listFrameRef.current;
+          if (!frame || frame.height <= 0) return;
+          const x = native?.x ?? ((point?.pageX ?? pageX) - pageX);
+          const y = native?.y ?? ((point?.pageY ?? pageY) - pageY);
+          if (x < 0 || x > width || y < 0 || y > height) return;
+          const document = projectOutlineSelection(sources.map((entry) => entry && ({
+            segmentId: entry.segmentId, nodeId: entry.nodeId,
+            text: entry.segmentId === segmentId && native ? native.text
+              : entry.format === "plain" ? entry.text : projectDocBodyText(entry.text, entry.format),
+          })), segmentId);
+          if (!document.rows.length) return;
+          const request: OutlineSelectionRequest = { ...document, requestId: sequence,
+            seed: { segmentId, nodeId, x, y, width, height, left: pageX - containerX,
+              top: pageY - containerY - frame.y,
+              ...(native ? { offset: native.offset, lineCenter: native.lineCenter } : {}) } };
+          selectionRef.current = { request, root, auth, sources: sourceKey, readOnly: read, reload: reloadToken };
+          setSelectionUI({ request, top: frame.y, height: frame.height });
+        });
+      });
+    }, [blockDrafts, cancelPendingFocus, load, loading, nativeInputEnabled, reloadToken, selectionSources]);
+    const bodySelectionContext = useMemo(() => nativeInputEnabled ? {
+      register: registerBodySelection,
+      begin: (nodeId: string, point: { pageX: number; pageY: number }) => beginSelection(nodeId, point, undefined, true),
+    } : null, [beginSelection, nativeInputEnabled, registerBodySelection]);
+    const nativeSelectionSeed = (seed: OutlineSelectionSeed) => {
+      const session = nativeSessionRef.current;
+      const current = session?.currentValue;
+      const nodeId = session?.currentNodeId;
+      if (!current || !nodeId || editingIdRef.current !== nodeId || readOnlyRef.current
+        || seed.intent !== selectionIntentRef.current
+        || seed.epoch !== current.epoch || seed.generation !== current.generation
+        || seed.eventCount < current.eventCount) return;
+      // Reuse the accepted native event barrier before snapshotting a possibly one-event-behind row.
+      session.change(seed);
+      beginSelection(nodeId, null, seed);
+    };
+    useEffect(() => {
+      const selected = selectionRef.current;
+      if (!selected) return;
+      // Metadata-only save echoes are harmless; changed visible content/order/ACL is not.
+      if (selected.root !== rootNodeId || selected.auth !== selectionAuthScope()
+        || selected.auth !== selectionModelAuthRef.current
+        || selected.readOnly !== readOnly || selected.reload !== reloadToken
+        || selected.sources !== JSON.stringify(selectionSources())) cancelSelection();
+    });
+    useEffect(() => {
+      if (!selectionUI) return;
+      const listener = BackHandler.addEventListener("hardwareBackPress", () => { cancelSelection(); return true; });
+      return () => listener.remove();
+    }, [cancelSelection, selectionUI]);
+    useEffect(() => () => { ++selectionSequence.current; selectionRef.current = null; }, []);
+
+    const selectedRow = rows.find((row) => !row.placementId && row.node.id === selectedId) ?? null;
     const moreTargetRow =
-      rows.find((row) => row.node.id === moreTargetId) ?? null;
+      rows.find((row) => !row.placementId && row.node.id === moreTargetId) ?? null;
 
     const nativeEditor = nativeInputEnabled ? (
       <View
@@ -1271,12 +1465,27 @@ export const OutlineEditor = forwardRef<OutlineEditorHandle, Props>(
           ref={nativeInputRef}
           testID="outline-native-input"
           value={nativeValue}
+          tapSeed={tapSeed}
+          selectionIntent={selectionIntent}
+          onSelectionSeed={nativeSelectionSeed}
           scope={nativeCacheScope}
           active={Boolean(editingId && !readOnly)}
           accessibilityHint="改行で同じ階層に新しい行を作成"
           style={StyleSheet.absoluteFill}
-          onChangeValue={(value) => nativeSessionRef.current?.change(value)}
-          onSubmitValue={(value) => nativeSessionRef.current?.submit(value)}
+          onChangeValue={(value) => { tapSeedRef.current = null; setTapSeed(null); nativeSessionRef.current?.change(value); }}
+          onSubmitValue={(value) => { tapSeedRef.current = null; setTapSeed(null); nativeSessionRef.current?.submit(value); }}
+          onDoubleTapValue={(value) => {
+            const seed = tapSeedRef.current;
+            tapSeedRef.current = null;
+            setTapSeed(null);
+            const session = nativeSessionRef.current;
+            if (!seed || !mountedRef.current || readOnlyRef.current || seed.rootId !== activeRootIdRef.current
+              || seed.nodeId !== editingIdRef.current || seed.nodeId !== session?.currentNodeId
+              || value.epoch !== seed.epoch || value.generation !== seed.generation
+              || session.currentValue?.epoch !== value.epoch || session.currentValue?.generation !== value.generation
+              || Date.now() - seed.time < 0 || Date.now() - seed.time > 750) return;
+            requestOpenNode(seed.nodeId);
+          }}
           onFocusValue={(value) => {
             if (value.epoch !== nativeSessionRef.current?.currentValue?.epoch) return;
             const nodeId = nativeSessionRef.current.currentNodeId;
@@ -1289,6 +1498,8 @@ export const OutlineEditor = forwardRef<OutlineEditorHandle, Props>(
               tapMeasurementRef.current?.measurement.focused();
               tapMeasurementRef.current = null;
             } else {
+              tapSeedRef.current = null;
+              setTapSeed(null);
               drainNativeSaves();
               void flushDraft(nodeId).catch(() => undefined);
               editingIdRef.current = null;
@@ -1305,7 +1516,13 @@ export const OutlineEditor = forwardRef<OutlineEditorHandle, Props>(
     ) : null;
 
     return (
-      <View ref={containerRef} style={styles.container} onLayout={() => {
+      <DocBodySelectionContext.Provider value={bodySelectionContext}>
+      <View ref={containerRef} style={styles.container} onLayout={(event) => {
+        const width = event?.nativeEvent.layout.width;
+        if (width !== undefined) {
+          if (selectionWidthRef.current !== null && selectionWidthRef.current !== width) cancelSelection();
+          selectionWidthRef.current = width;
+        }
         const container = containerRef.current;
         const rootId = activeRootIdRef.current;
         container?.measureInWindow((_x, y, _width, height) => {
@@ -1329,9 +1546,10 @@ export const OutlineEditor = forwardRef<OutlineEditorHandle, Props>(
           testID="outline-list"
           ref={listRef}
           data={rows}
-          keyExtractor={(row) => row.node.id}
+          keyExtractor={(row) => row.placementId ? `placement:${row.placementId}` : `node:${row.node.id}`}
           keyboardShouldPersistTaps="always"
           keyboardDismissMode="on-drag"
+          scrollEnabled={!selectionUI}
           removeClippedSubviews={nativeInputEnabled ? false : undefined}
           renderScrollComponent={nativeInputEnabled ? (scrollProps) => (
             <NativeOutlineScrollView {...scrollProps}
@@ -1342,10 +1560,17 @@ export const OutlineEditor = forwardRef<OutlineEditorHandle, Props>(
           onContentSizeChange={nativeInputEnabled ? positionNativeInput : undefined}
           onLayout={(event) => {
             const { y, height } = event.nativeEvent.layout;
+            if (listFrameRef.current && listFrameRef.current.y !== y) cancelSelection();
             listFrameRef.current = { y, height };
+            // IME hide may grow height; origin stays fixed, and the seed line remains anchored.
+            setSelectionUI((current) => current && (current.top !== y || current.height !== height)
+              ? { ...current, top: y, height } : current);
             positionNativeInput();
           }}
           onScrollBeginDrag={() => {
+            tapSeedRef.current = null;
+            setTapSeed(null);
+            cancelSelection();
             cancelPendingFocus();
             if (nativeInputEnabled && editingIdRef.current) nativeInputRef.current?.blur();
             else Keyboard.dismiss();
@@ -1368,7 +1593,9 @@ export const OutlineEditor = forwardRef<OutlineEditorHandle, Props>(
               </Pressable>
             )
           }
-          renderItem={({ item: row }) => (
+          renderItem={({ item: row }) => row.placementId ? (
+            <OutlineReferenceRow node={row.node} depth={row.depth} onOpen={requestOpenNode} />
+          ) : (
             <OutlineRowView
               node={row.node}
               depth={row.depth}
@@ -1386,6 +1613,7 @@ export const OutlineEditor = forwardRef<OutlineEditorHandle, Props>(
               showMore={showMore}
               requestOpenNode={requestOpenNode}
               beginEditing={beginEditing}
+              beginSelection={beginSelection}
               registerInput={registerInput}
               onTitleChange={handleTitleChange}
               onInputFocus={handleInputFocus}
@@ -1398,6 +1626,12 @@ export const OutlineEditor = forwardRef<OutlineEditorHandle, Props>(
             />
           )}
         />
+
+        {selectionUI ? <OutlineNativeSelection key={selectionUI.request.requestId}
+          testID="outline-native-selection" request={selectionUI.request}
+          style={{ position: "absolute", left: 0, right: 0, top: selectionUI.top, height: selectionUI.height,
+            backgroundColor: "#1e1e2e", zIndex: 20 }}
+          onEnd={(id) => { if (selectionRef.current?.request.requestId === id) cancelSelection(); }} /> : null}
 
         {keyboardVisible && selectedRow ? (
           <Surface style={styles.toolbar} elevation={3}>
@@ -1535,6 +1769,7 @@ export const OutlineEditor = forwardRef<OutlineEditorHandle, Props>(
           </Dialog>
         </Portal>
       </View>
+      </DocBodySelectionContext.Provider>
     );
   },
 );
@@ -1555,7 +1790,8 @@ type RowProps = {
   toggleExpanded: (nodeId: string) => void;
   showMore: (nodeId: string) => void;
   requestOpenNode: (nodeId: string) => void;
-  beginEditing: (nodeId: string) => void;
+  beginEditing: (nodeId: string, tap?: { time: number; x: number; y: number }) => void;
+  beginSelection: (nodeId: string, point: { pageX: number; pageY: number }) => void;
   registerInput: (nodeId: string, input: OutlineInput | null) => void;
   onTitleChange: (nodeId: string, title: string) => void;
   onInputFocus: (nodeId: string, input: OutlineInput | null) => void;
@@ -1569,11 +1805,12 @@ type RowProps = {
 
 const OutlineRowView = memo(function OutlineRowView({
   node, depth, hasChildren, selected, editing, nativeEditing, nativeHeight, registerRowAnchor, onRowLayout, expanded, readOnly,
-  cancelPendingFocus, toggleExpanded, showMore, requestOpenNode, beginEditing,
+  cancelPendingFocus, toggleExpanded, showMore, requestOpenNode, beginEditing, beginSelection,
   registerInput, onTitleChange, onInputFocus, onInputLayout, onInputBlur, addSibling, onBlockSaved, blockDraft, beginBlockEditing,
 }: RowProps) {
   const protectedNode = isProtectedProjectNode(node);
   const displayTitle = node.title || (node.is_explicit_blank ? " " : "メモ");
+  const pressStart = useRef<{ time: number; x: number; y: number } | null>(null);
   return (
     <View
       testID={`outline-row-${node.id}`}
@@ -1639,9 +1876,33 @@ const OutlineRowView = memo(function OutlineRowView({
           accessibilityRole="button"
           accessibilityLabel={`編集: ${node.title || "空のノード"}`}
           style={styles.displayTitle}
-          onPress={() => protectedNode
+          onPressIn={(event) => {
+            const { pageX, pageY } = event?.nativeEvent ?? {};
+            pressStart.current = Number.isFinite(pageX) && Number.isFinite(pageY)
+              ? { time: Date.now(), x: pageX, y: pageY } : null;
+          }}
+          onTouchMove={(event) => {
+            const start = pressStart.current;
+            if (start && (Math.abs(event.nativeEvent.pageX - start.x) > 24
+              || Math.abs(event.nativeEvent.pageY - start.y) > 24)) pressStart.current = null;
+          }}
+          onTouchCancel={() => { pressStart.current = null; }}
+          onLongPress={(event) => {
+            pressStart.current = null;
+            beginSelection(node.id, { pageX: event.nativeEvent.pageX, pageY: event.nativeEvent.pageY });
+          }}
+          onPress={(event) => protectedNode
             ? requestOpenNode(node.id)
-            : beginEditing(node.id)}
+            : (() => {
+              const start = pressStart.current;
+              pressStart.current = null;
+              const now = Date.now();
+              const { pageX, pageY } = event.nativeEvent;
+              const tap = !readOnly && start && now >= start.time && now - start.time <= 200
+                && Math.abs(pageX - start.x) <= 24 && Math.abs(pageY - start.y) <= 24
+                ? { time: now, x: pageX, y: pageY } : undefined;
+              beginEditing(node.id, tap);
+            })()}
         >
           <Text
             style={

@@ -77,6 +77,10 @@ type ArchiveSettings = {
   latestCommitOnly: boolean;
 };
 
+const FWREQUEST_APP_ID = "621c55e1-8027-40cd-bad4-83125f1dc103";
+
+const FWREQUEST_QUICK_SCOPE = ["data", "src", "templates", "run.bat", "Start-FWRequest.ps1"] as const;
+
 const DEFAULT_SETTINGS: ArchiveSettings = { includePaths: null, exclusions: {}, latestCommitOnly: false };
 const STORAGE_PREFIX = "aoitalk-app-archive-download:";
 const SETTINGS_EVENT = "aoitalk-app-archive-download-settings";
@@ -117,6 +121,14 @@ function normalizeFilePath(value: unknown): string {
 
 function pathKey(value: string): string {
   return normalizeFilePath(value).toLowerCase();
+}
+
+function isFwMacroScope(settings: ArchiveSettings): boolean {
+  const scope = settings.includePaths;
+  return scope !== null && scope.length === FWREQUEST_QUICK_SCOPE.length
+    && FWREQUEST_QUICK_SCOPE.every((root) => scope.some((path) => pathKey(path) === pathKey(root)))
+    && !settings.latestCommitOnly
+    && !ARCHIVE_OPTIONS.some(({ key }) => settings.exclusions[key] === true);
 }
 
 const ARCHIVE_DEPENDENCY_PARTS = new Set([
@@ -399,8 +411,7 @@ function selectedFilesForScope(filePaths: string[], includePaths: string[] | nul
   return new Set(filePaths.filter((path) => includePaths.some((scope) => pathMatchesScope(path, scope))));
 }
 
-function compressSelectedFiles(selectedFiles: Set<string>, tree: ArchiveTreeNode[], allFileCount: number): string[] | null {
-  if (selectedFiles.size === allFileCount) return null;
+function compressSelectedFiles(selectedFiles: Set<string>, tree: ArchiveTreeNode[]): string[] {
   const compress = (nodes: ArchiveTreeNode[]): string[] => nodes.flatMap((node) => {
     const selectedCount = node.files.filter((path) => selectedFiles.has(path)).length;
     if (selectedCount === 0) return [];
@@ -500,6 +511,7 @@ function AppArchiveDownloadDialogState({
   target,
   settingsStorageKey: key,
 }: AppArchiveDownloadDialogProps & { settingsStorageKey: string }) {
+  const isFwRequest = appId.toLowerCase() === FWREQUEST_APP_ID;
   const [settings, setSettings] = useState<ArchiveSettings>(() => readSettings(key));
   const [draft, setDraft] = useState<ArchiveSettings>(() => readSettings(key));
   const [open, setOpen] = useState(false);
@@ -532,23 +544,26 @@ function AppArchiveDownloadDialogState({
     [files, manifest, target],
   );
   const fileListAvailable = !filesLoading && !filesError;
-  const presetLabel = minimumPackage.sourcePackage ? "動作に必要なファイルを選択" : "マクロの動作に最低限必要なものだけON";
-  const minimumPresetAvailable = fileListAvailable && minimumPackage.requiredSelectablePaths.length > 0;
+  const presetLabel = isFwRequest ? "マクロ本体のみ" : "基本ファイルと非認証の必須設定を選択";
+  // The FW roots are a fixed contract, not a guess based on the current file listing.
+  const minimumPresetAvailable = isFwRequest || (fileListAvailable && minimumPackage.requiredSelectablePaths.length > 0);
   const selectedCount = ARCHIVE_OPTIONS.filter(({ key: optionKey }) => draft.exclusions[optionKey]).length;
-  const downloadUrl = useMemo(
-    () => appsApi.downloadArchive(appId, projectId, settings.exclusions, settings.includePaths ?? undefined, settings.latestCommitOnly),
-    [appId, projectId, settings.exclusions, settings.includePaths, settings.latestCommitOnly],
+  const primaryDownloadUrl = useMemo(
+    () => appsApi.downloadArchive(appId, projectId, settings.exclusions, settings.includePaths ?? undefined, settings.latestCommitOnly, isFwRequest && isFwMacroScope(settings)),
+    [appId, projectId, settings, isFwRequest],
   );
+  const primaryIsDiff = settings.latestCommitOnly;
   const scopePaths = settings.includePaths === null
     ? "全階層"
     : settings.includePaths.length
       ? settings.includePaths.join(", ")
       : "選択なし";
   const scopeSummary = settings.latestCommitOnly ? `最新コミットの差分 / ${scopePaths}` : scopePaths;
-  const allChecked = fileListAvailable && (filePaths.length === 0 || selectedFiles.size === filePaths.length);
+  const allChecked = fileListAvailable && draft.includePaths === null;
   const allIndeterminate = fileListAvailable && !allChecked && selectedFiles.size > 0;
 
   const openSettings = () => {
+    try { void Promise.resolve(onRetryFiles?.()).catch(() => {}); } catch { /* The existing file-list error remains visible. */ }
     setDraft(settings);
     setExpandedPaths(new Set());
     setMinimumPreset(false);
@@ -584,7 +599,7 @@ function AppArchiveDownloadDialogState({
         if (checked) selected.add(path);
         else selected.delete(path);
       }
-      return { ...current, includePaths: compressSelectedFiles(selected, tree, filePaths.length) };
+      return { ...current, includePaths: compressSelectedFiles(selected, tree) };
     });
   };
   const selectAll = (checked: boolean) => {
@@ -594,15 +609,22 @@ function AppArchiveDownloadDialogState({
   const toggleMinimumPreset = (checked: boolean) => {
     if (!checked) {
       setMinimumPreset(false);
+      if (isFwRequest) setDraft((current) => ({ ...current, includePaths: [] }));
       return;
     }
     if (!minimumPresetAvailable) return;
     setMinimumPreset(true);
-    setDraft((current) => ({
-      ...current,
-      includePaths: minimumPackage.requiredSelectablePaths,
-      exclusions: { ...current.exclusions, credentials: true },
-    }));
+    if (isFwRequest) {
+      // Select complete subtrees, including files added after the tree was loaded.
+      // This preset is complete, even if exclusions or diff-only were saved before.
+      setDraft({ includePaths: [...FWREQUEST_QUICK_SCOPE], exclusions: {}, latestCommitOnly: false });
+    } else {
+      setDraft((current) => ({
+        ...current,
+        includePaths: minimumPackage.requiredSelectablePaths,
+        exclusions: { ...current.exclusions, credentials: true },
+      }));
+    }
   };
   const toggleExclusion = (optionKey: keyof AppArchiveExclusions, checked: boolean) => {
     setMinimumPreset(false);
@@ -627,7 +649,7 @@ function AppArchiveDownloadDialogState({
     }
   };
 
-  const downloadArchive = async () => {
+  const downloadArchive = async (url: string, latest: boolean) => {
     if (downloadRequest.current) return;
     const controller = new AbortController();
     downloadRequest.current = controller;
@@ -635,8 +657,8 @@ function AppArchiveDownloadDialogState({
     setDownloadError(null);
     try {
       await explorerDownloadResource(
-        downloadUrl,
-        `${appName}${settings.latestCommitOnly ? "_latest-commit" : ""}.zip`,
+        url,
+        `${appName}${latest ? "_latest-commit" : ""}.zip`,
         {
           expectedContentType: "application/zip",
           requireAttachment: true,
@@ -656,10 +678,10 @@ function AppArchiveDownloadDialogState({
 
   return <div className="flex min-w-0 flex-wrap items-center gap-1">
     <a
-      href={downloadUrl}
+      href={primaryDownloadUrl}
       onClick={(event) => {
         event.preventDefault();
-        void downloadArchive();
+        void downloadArchive(primaryDownloadUrl, primaryIsDiff);
       }}
       aria-disabled={downloading || undefined}
       aria-busy={downloading || undefined}
@@ -672,7 +694,7 @@ function AppArchiveDownloadDialogState({
         className: compact ? "h-7 px-2 text-[11px]" : "h-8 px-3",
       })}
     >
-      {downloading ? <Loader2 className="size-3.5 animate-spin" /> : <Download className="size-3.5" />} {downloading ? (settings.latestCommitOnly ? "差分ZIPを作成中…" : "ZIPを取得中…") : settings.latestCommitOnly ? `${label}（最新差分）` : label}
+      {downloading ? <Loader2 className="size-3.5 animate-spin" /> : <Download className="size-3.5" />} {downloading ? (primaryIsDiff ? "差分ZIPを作成中…" : "ZIPを取得中…") : primaryIsDiff ? `${label}（最新差分）` : label}
     </a>
     {downloadError && <p role="alert" className="w-full break-words text-xs text-destructive">{downloadError}</p>}
     <Dialog open={open} onOpenChange={(next) => { if (next) openSettings(); else setOpen(false); }}>
@@ -696,7 +718,7 @@ function AppArchiveDownloadDialogState({
           <section className="shrink-0 rounded-lg border p-3">
             <div className="flex items-start gap-3">
               <Checkbox id="app-archive-latest-commit" checked={draft.latestCommitOnly}
-                onCheckedChange={(value) => setDraft((current) => ({ ...current, latestCommitOnly: value === true }))}
+                onCheckedChange={(value) => { setMinimumPreset(false); setDraft((current) => ({ ...current, latestCommitOnly: value === true })); }}
                 aria-label="最新コミットで差分があるファイルだけダウンロード" className="mt-0.5" />
               <label htmlFor="app-archive-latest-commit" className="min-w-0 cursor-pointer">
                 <span className="block text-sm font-medium">最新コミットで差分があるファイルだけダウンロード</span>
@@ -708,12 +730,12 @@ function AppArchiveDownloadDialogState({
           <section className="shrink-0 space-y-2 [@media(max-height:900px)]:space-y-1">
             <div>
               <h3 className="text-sm font-medium">クイック選択</h3>
-              <p className="mt-1 text-xs leading-5 text-muted-foreground [@media(max-height:900px)]:hidden">実行に必要なファイルだけを選び、資格情報は除外します。</p>
+              <p className="mt-1 text-xs leading-5 text-muted-foreground [@media(max-height:900px)]:hidden">{isFwRequest ? "マクロの実行に必要なファイル一式を選びます。" : "基本ファイルを選び、資格情報は除外します。"}</p>
             </div>
             <div className="flex min-w-0 items-start gap-3 rounded-lg border border-primary/30 bg-primary/5 p-3 [@media(max-height:900px)]:p-2">
               <Checkbox
                 id="app-archive-minimum-preset"
-                checked={minimumPreset}
+                checked={isFwRequest ? isFwMacroScope(draft) : minimumPreset}
                 disabled={!minimumPresetAvailable}
                 onCheckedChange={(value) => toggleMinimumPreset(value === true)}
                 className="mt-0.5"
@@ -722,7 +744,9 @@ function AppArchiveDownloadDialogState({
               <label htmlFor="app-archive-minimum-preset" className="min-w-0 cursor-pointer">
                 <span className="block truncate text-sm font-medium" title={presetLabel}>{presetLabel}</span>
                 <span className="mt-0.5 block text-xs leading-5 text-muted-foreground">
-                  {minimumPresetAvailable
+                  {isFwRequest
+                    ? "data・src・templatesの全階層と、run.bat・Start-FWRequest.ps1のみ。認証設定も含め、差分限定・除外なしで取得します。"
+                    : minimumPresetAvailable
                     ? minimumPackage.sourcePackage
                       ? `${minimumPackage.requiredSelectablePaths.length}件を選択。既知の不要物・認証情報を除き、依存ファイルは広めに残します。`
                       : `${minimumPackage.requiredSelectablePaths.length}件の必要ファイルを選択します。サーバー側の暗黙追加はなく、生成物・credentialは含めません。`

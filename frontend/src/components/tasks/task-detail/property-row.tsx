@@ -13,8 +13,8 @@ export function PropertyRow({
   children: React.ReactNode;
 }) {
   return (
-    <div className="flex items-center gap-2 py-2 min-h-[36px]">
-      <div className="flex items-center gap-1.5 w-24 shrink-0 text-[11px] font-medium text-muted-foreground">
+    <div className="flex min-h-9 min-w-0 items-center gap-2 py-1.5">
+      <div className="flex w-24 shrink-0 items-center gap-1.5 text-xs font-medium text-muted-foreground">
         {icon}
         <span>{label}</span>
       </div>

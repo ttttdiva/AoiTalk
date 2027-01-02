@@ -141,7 +141,7 @@ export async function POST(
   // descendant root_page_id and silently invalidate canonical identities.
   if (String(access.node.systemKey ?? "").trim() === "project_information_root") {
     return NextResponse.json(
-      { detail: "案件情報hubは通常のDocs moveでは移動できません" },
+      { detail: "プロジェクトルートは通常のDocs moveでは移動できません" },
       { status: 409 },
     );
   }
@@ -187,7 +187,7 @@ export async function POST(
       return NextResponse.json({ detail: "アーカイブ済みnodeの下には移動できません" }, { status: 409 });
     }
     if (String(parentRow.systemKey ?? "").trim() === "project_information_root") {
-      return NextResponse.json({ detail: "案件情報hub直下への通常のDocs moveはできません" }, { status: 409 });
+      return NextResponse.json({ detail: "プロジェクトルート直下への通常のDocs moveはできません" }, { status: 409 });
     }
     parent = parentRow;
     const parentAccess = await requireDocsNode(parent.id, user, "write");
@@ -379,7 +379,7 @@ export async function POST(
           throw new DocsMoveInvariantError("アーカイブ済みnodeの下には移動できません");
         }
         if (String(lockedParent.systemKey ?? "").trim() === "project_information_root") {
-          throw new DocsMoveInvariantError("案件情報hub直下への通常のDocs moveはできません");
+          throw new DocsMoveInvariantError("プロジェクトルート直下への通常のDocs moveはできません");
         }
         if (lockedParent.projectId !== access.node.projectId) {
           throw new DocsMoveInvariantError("ProjectをまたぐDocs node移動はできません");

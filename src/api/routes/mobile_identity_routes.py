@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import JSONResponse
+from src.api.operations import Application, Query
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import JSONResponse
 
 from ...services.mobile_server_identity import (
     MobileServerIdentityAliasNotApproved,
@@ -21,7 +23,7 @@ IDENTITY_PROBE_HEADER = "x-aoitalk-sdk-gateway"
 IDENTITY_PROBE_HEADER_VALUE = "identity-probe-v1"
 
 
-def register_mobile_identity_routes(app: FastAPI, server: "WebChatServer") -> None:
+def register_mobile_identity_routes(app: Application, server: "WebChatServer") -> None:
     """Register the unauthenticated nonce proof used before JWT transport."""
 
     service = MobileServerIdentityService(

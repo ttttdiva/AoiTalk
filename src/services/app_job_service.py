@@ -23,6 +23,7 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import select
 
+from src.runtime_paths import HOME_ROOT
 from ..memory.models import App, AppArtifact, AppJob, AppRelease, AppTarget, ProjectApp, User
 from .app_service import AppService, permission_at_least
 from .app_manifest_service import AppManifestError, parse_manifest_text
@@ -48,6 +49,8 @@ from .app_storage import (
     ensure_app_workspace,
     get_app_instance_path,
     get_app_workspace_path,
+    get_workspaces_root,
+    logical_app_storage_path,
     resolve_app_artifact_file,
     normalize_app_relative_path,
     verify_file_integrity,
@@ -131,6 +134,7 @@ def _safe_env(input_json: dict[str, Any], extra: dict[str, str] | None = None) -
         "PATHEXT",
         "SYSTEMROOT",
         "WINDIR",
+        "PROGRAMDATA",
         "TEMP",
         "TMP",
         "USERPROFILE",
@@ -150,7 +154,7 @@ def _safe_env(input_json: dict[str, Any], extra: dict[str, str] | None = None) -
     # repository's declared dependencies live in its virtualenv.  Prefer that
     # project-local runtime when it exists, then retain the active interpreter
     # directory as a fallback for packaged deployments.
-    repo_root = Path(__file__).resolve().parents[2]
+    repo_root = HOME_ROOT
     # The source tree convention is <repo>/venv/<bin-dir>.
     project_venv_bin = repo_root / "venv" / ("Scripts" if os.name == "nt" else "bin")
     if project_venv_bin.is_dir():
@@ -645,13 +649,10 @@ def _cleanup_owned_runtime_sandbox(
     if _contains_reparse_entry(runtime_root):
         return False
 
-    result_json = getattr(job, "result_json", None)
-    if _value_references_path(result_json, runtime_root):
-        return False
-    if _value_references_path(referenced_inputs, runtime_root):
-        return False
-    log_path = getattr(job, "log_path", None)
-    if _value_references_path(log_path, runtime_root):
+    workspace = get_workspaces_root(workspace_root)
+    logical_root = workspace.joinpath(*logical_app_storage_path(runtime_root.relative_to(workspace).parts))
+    references = (getattr(job, "result_json", None), referenced_inputs, getattr(job, "log_path", None))
+    if any(_value_references_path(references, path) for path in {runtime_root, logical_root}):
         return False
 
     try:
@@ -1189,7 +1190,7 @@ async def _execute_app_job(
             or not permission_at_least(actual_permission, required_permission)
         ):
             job.status = "cancelled"
-            job.result_json = {"error": "Job開始者のProject/App権限が失われました"}
+            job.result_json = {"error": "処理を開始した人のProject/App権限が失われました"}
             job.ended_at = datetime.utcnow()
             await session.commit()
             _clear_job_cancellation(job_id)

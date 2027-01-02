@@ -1,0 +1,60 @@
+.board { display:flex; min-width:0; min-height:0; flex:1; }
+.history { --text-body:14px; --text-item:13px; --text-support:12px; container: history / inline-size; }
+.history > div:first-child { padding-inline:0; gap:2px; min-height:44px; }
+.history > div:first-child > button { min-height:30px; width:30px; height:30px; }
+.history > div:first-child > button[hidden] { display:none; }
+.history > div:first-child > button.view { flex:1; width:auto; justify-content:flex-start; gap:5px; font-size:13px; white-space:nowrap; }
+.history > div:first-child > button.view svg { flex:none; }
+.history > div:first-child > button[aria-haspopup] { color:var(--primary); }
+.history .filters:not([hidden]) { display:grid; grid-template-columns:minmax(0,1fr); gap:5px; max-height:45%; overflow:auto; }
+.history .filters > button { width:100%; min-height:30px; }
+/* AoiDots一覧の3つのフィルター欄を、プロジェクト選択ComboBoxの入力欄と同じ幅・高さ・枠・角丸・矢印・文字位置に揃える。 */
+.history .filters > button[aria-haspopup="listbox"] {
+  gap: 8px;
+  padding: 5px 10px;
+  border: 1px solid var(--input);
+  border-radius: var(--radius);
+  background: var(--background);
+  font-size: var(--text-item);
+  line-height: 1.45;
+  text-align: start;
+}
+.history .filters > button[aria-haspopup="listbox"] > svg { width: 16px; height: 16px; }
+.history .filters > button[aria-haspopup="listbox"]:enabled:hover { border-color: var(--primary); background: var(--muted); }
+.history .filters > button[aria-haspopup="listbox"]:is(:focus-visible,[aria-expanded="true"]) {
+  border-color: var(--primary);
+  background: var(--control-focus);
+  outline-offset: -2px;
+}
+.history h3 { font-size:12px; margin:12px 8px 4px; }
+.history .wrap:not(:focus-within) { content-visibility:auto; contain-intrinsic-block-size:auto 50px; }
+.history button.entry { min-height:44px; padding:6px 12px; font-size:14px; }
+.summary { display:grid; grid-template-columns:minmax(0,1fr); flex:1; min-width:0; gap:2px; }
+.title,.line { min-width:0; display:flex; align-items:center; gap:4px; }
+.title { line-height:20px; }
+.title > span[title],.line > span[title] { flex:1; min-width:0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+.wrap:is(:hover,:focus-within) .title { padding-right:24px; }
+.history input[type=search] { min-width:0; font-size:13px; }
+.title i { width:6px; height:6px; flex:none; background:var(--primary); border-radius:50%; }
+.title b { flex:none; min-width:16px; padding:0 4px; border-radius:8px; font:600 11px/16px system-ui; text-align:center; color:var(--primary-foreground); background:var(--primary); }
+.title span[role=img] { line-height:0; color:var(--primary); }
+.title svg { width:12px; height:12px; }
+.title span.state { flex:none; display:inline-flex; align-items:center; justify-content:center; width:16px; height:16px; border-radius:4px; line-height:0; }
+.title span.state > span { width:15px; height:15px; }
+.title span.state svg { width:15px; height:15px; }
+.title span.state[data-state=asking] { background:color-mix(in srgb, light-dark(#8a5700,#ffda68) 14%, transparent); }
+.line { color:var(--muted-foreground); font-size:12px; min-height:20px; line-height:18px; }
+.line time { white-space:nowrap; font-variant-numeric:tabular-nums; }
+.pause { display:flex; align-items:center; flex-wrap:wrap; gap:4px 8px; padding:4px 6px; font-size:13px; }
+.pause button { min-height:30px; padding:3px 8px; }
+.unavailable { color:var(--muted-foreground); padding:8px; font-size:13px; }
+.history .entryMenu { top:3px; right:2px; height:28px; width:28px; }
+.menu { margin:0; border:1px solid var(--border); border-radius:var(--radius); padding:4px; background:var(--sidebar); color:var(--foreground); }
+.history .menu button { width:100%; justify-content:flex-start; min-height:34px; padding:4px 8px; font-size:14px; }
+@container history (max-width:210px) {
+  .history > div:first-child > button.view svg { display:none; }
+  .history > div:first-child > button { width:27px; }
+}
+@media (hover:none) {
+  .title { padding-right:24px; }
+}

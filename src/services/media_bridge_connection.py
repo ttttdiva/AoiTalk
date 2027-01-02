@@ -233,8 +233,8 @@ class MediaBridgeConnectionService:
             account.connection_id = connection.id
             account.status = "active"
             content = {k: current.to_safe_dict()[k] for k in ("display_name", "publish_capability", "media_capability",
-                "analytics_capability", "credential_status", "remote_url", "locale", "timezone", "supported_content_modes",
-                "disclosure_defaults", "rating_defaults", "adapter_ref")}
+                "analytics_capability", "credential_status", "remote_url",
+                "adapter_ref")}
             content.update(publish_capability="unknown", media_capability="unknown", analytics_capability="unknown",
                 credential_status="not_configured", adapter_ref="bridge_manual:v1")
             revision = self.setup._build_platform_revision(account=account, version=current.version + 1,

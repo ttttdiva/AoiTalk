@@ -3,6 +3,7 @@
 server.py から移設。ロジックは一切変更していない。
 """
 
+from src.runtime_paths import HOME_ROOT
 from ..server_shared import *  # noqa: F401,F403
 
 
@@ -139,7 +140,7 @@ class MobileCommandsMixin:
         elif use_venv:
             # Use venv Python from AoiTalk project
             venv_python = (
-                Path(__file__).parent.parent.parent / "venv" / "Scripts" / "python.exe"
+                HOME_ROOT / "venv" / "Scripts" / "python.exe"
             )
             if not venv_python.exists():
                 logger.warning(
@@ -245,7 +246,7 @@ class MobileCommandsMixin:
                 python_exe = python_executable_override
             elif use_venv:
                 venv_python = (
-                    Path(__file__).parent.parent.parent
+                    HOME_ROOT
                     / "venv"
                     / "Scripts"
                     / "python.exe"

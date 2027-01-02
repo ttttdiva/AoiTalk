@@ -7,16 +7,18 @@ import os
 import platform
 from typing import Any, Callable
 
-from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import JSONResponse
+from src.api.operations import Operations, Depends
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import JSONResponse
 
 logger = logging.getLogger(__name__)
 
 
-def build_mcp_router(app_instance: Any, require_auth: Callable[..., Any]) -> APIRouter:
+def build_mcp_router(app_instance: Any, require_auth: Callable[..., Any]) -> Operations:
     """MCP 管理の APIRouter を構築する。"""
 
-    mcp_router = APIRouter(
+    mcp_router = Operations(
         prefix="/api/mcp",
         tags=["mcp"],
     )

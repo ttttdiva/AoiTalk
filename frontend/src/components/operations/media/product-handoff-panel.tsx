@@ -13,6 +13,7 @@ import { ActionPackagePanel } from "../action-package-panel";
 import { ActionReceiptPanel } from "../action-receipt-panel";
 import { ProductRevenuePanel } from "./product-revenue-panel";
 import { ProductDeliverablePanel } from "./product-deliverable-panel";
+import { describeSettingsSaveError } from "@/components/settings/settings-connection";
 
 export function ProductHandoffPanel({ scope, revision, account }: { scope: PersonaWorkspaceScope; revision: ContentVariantRevision; account: PlatformAccount }) {
   const [action, setAction] = useState<PublicationAction | null>(null);
@@ -26,7 +27,7 @@ export function ProductHandoffPanel({ scope, revision, account }: { scope: Perso
   const run = async (work: () => Promise<void>) => {
     if (pending.current) return;
     pending.current = true; setBusy(true); setError("");
-    try { await work(); } catch (e) { if (active.current) setError(e instanceof Error ? e.message : "商品準備の保存状態を確認できません。"); }
+    try { await work(); } catch (e) { if (active.current) setError(describeSettingsSaveError(e, "商品準備の保存状態を確認できません。")); }
     finally { pending.current = false; if (active.current) setBusy(false); }
   };
   const load = async (id: string) => {

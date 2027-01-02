@@ -37,7 +37,7 @@ CAUSE_CODES = frozenset({
     "send_response_uncorrelated", "send_cancelled_local", "outbound_privacy_gate_required",
     "outbound_privacy_denied", "dedicated_home_required", "role_context_invalid",
     "role_revision_mismatch", "current_authorization_mismatch", "thread_binding_invalid",
-    "remote_gateway_error", "remote_timeout", "invalid_provider_response", "cli_process_failed",
+    "remote_gateway_error", "remote_rate_limited", "remote_timeout", "invalid_provider_response", "cli_process_failed",
 })
 STDERR_CLASSES = frozenset({
     "empty", "process_timeout", "python_exception", "auth_check_http", "hatch_token_http", "api_session_http",
@@ -226,6 +226,10 @@ def _classify_traceback(body: str) -> dict[str, Any]:
             phase = "other"
         if code is not None:
             out["curl_code"] = code
+            if stage == "ws_connect" and code == 22:
+                refused = re.search(r"refused websocket upgrade[^\n]*?\b(502|503|504)\b", text)
+                if refused:
+                    out["http_status"] = int(refused[1])
         out["phase_class"] = phase
     return out
 
@@ -257,6 +261,39 @@ def sanitize_cause(value: Any) -> dict[str, Any] | None:
     if isinstance(value.get("timed_out"), bool):
         out["timed_out"] = value["timed_out"]
     return out or None
+
+
+def muse_curl56_cause_matches(value: Any) -> bool:
+    """Match the closed Muse diagnostic for the known ambiguous send failure."""
+
+    return bool(
+        isinstance(value, Mapping)
+        and value.get("cause_code") == "cli_process_failed"
+        and value.get("command") == "send"
+        and value.get("stage") == "api_call"
+        and value.get("phase_class") == "handshake"
+        and value.get("exception_type") == "curl_cffi.curl.CurlError"
+        and type(value.get("curl_code")) is int
+        and value.get("curl_code") == 56
+        and type(value.get("returncode")) is int
+        and value.get("returncode") == 1
+        and value.get("timed_out") is False
+    )
+
+
+def sanitize_reconcile_cause(value: Any) -> dict[str, Any] | None:
+    """Keep only the closed diagnostic fields allowed in Job recovery state."""
+    safe = sanitize_cause(value)
+    if not safe:
+        return None
+    allowed = {"cause_code", "command", "returncode", "timed_out", "stage",
+               "exception_type", "curl_code", "http_status"}
+    return {key: item for key, item in safe.items() if key in allowed} or None
+
+
+def safe_reconcile_error(value: Any) -> str:
+    allowed = CAUSE_CODES | {"muse_reconciliation_unconfirmed", "muse_reconciliation_mismatch"}
+    return value if isinstance(value, str) and value in allowed else "muse_reconciliation_unconfirmed"
 
 
 def build_cause(

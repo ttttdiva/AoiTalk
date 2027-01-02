@@ -7,6 +7,8 @@ type UpdateInfo = {
   url: string;
   notes: string;
   date: string;
+  /** APK size in bytes, when supplied by the public release metadata. */
+  bytes?: unknown;
 };
 
 type LatestJson = {
@@ -19,6 +21,8 @@ export type UpdateCheckResult = {
   version?: string;
   url?: string;
   notes?: string;
+  /** Trusted APK size in bytes, omitted for legacy or malformed metadata. */
+  bytes?: number;
   /**
    * 更新チェックが失敗した場合の理由。
    * 値が入っている場合は「最新です」ではなく、通信/取得失敗として扱う。
@@ -36,6 +40,13 @@ function isNewerVersion(current: string, latest: string): boolean {
     if (latestValue < currentValue) return false;
   }
   return false;
+}
+
+function readApkBytes(value: unknown): number | undefined {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value <= 0) {
+    return undefined;
+  }
+  return value;
 }
 
 async function installApk(url: string): Promise<void> {
@@ -59,13 +70,18 @@ export async function checkForUpdate(): Promise<UpdateCheckResult> {
     const data = (await response.json()) as LatestJson;
     const info = data.mobile;
     if (info && isNewerVersion(currentVersion, info.version)) {
-      return {
+      const result: UpdateCheckResult = {
         available: true,
         currentVersion,
         version: info.version,
         url: info.url,
         notes: info.notes,
       };
+      const bytes = readApkBytes(info.bytes);
+      if (bytes !== undefined) {
+        result.bytes = bytes;
+      }
+      return result;
     }
     return { available: false, currentVersion };
   } catch (error) {
@@ -80,9 +96,15 @@ export async function checkForUpdate(): Promise<UpdateCheckResult> {
 
 export function showUpdateAlert(result: UpdateCheckResult): void {
   if (!result.available || !result.version || !result.url) return;
+  const bytes = readApkBytes(result.bytes);
+  const sizeMessage =
+    Platform.OS === 'android' && bytes !== undefined
+      ? `\n約 ${Math.ceil(bytes / 1_000_000)} MB`
+      : '';
+  const versionMessage = `v${result.currentVersion} → v${result.version}${sizeMessage}`;
   const message = result.notes
-    ? `v${result.currentVersion} → v${result.version}\n\n${result.notes}`
-    : `v${result.currentVersion} → v${result.version}`;
+    ? `${versionMessage}\n\n${result.notes}`
+    : versionMessage;
 
   Alert.alert('アプリの更新があります', message, [
     { text: '後で', style: 'cancel' },
@@ -92,10 +114,6 @@ export function showUpdateAlert(result: UpdateCheckResult): void {
         try {
           if (Platform.OS === 'android') {
             await installApk(result.url!);
-            Alert.alert(
-              'ダウンロード開始',
-              '通知バーにダウンロードの進捗が表示されます。\n完了後、通知をタップしてインストールしてください。',
-            );
           } else {
             await Linking.openURL(result.url!);
           }

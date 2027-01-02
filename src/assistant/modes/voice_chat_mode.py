@@ -48,10 +48,11 @@ from ...services.agent_run_service import (
 )
 from ...services.turn_context import (
     override_turn_context,
+    get_turn_context,
     reset_turn_context,
     set_turn_context,
 )
-from src.tools.keyword.character_manager import get_character_manager
+from src.persona_slot import switch_manager as get_character_manager
 from src.utils.logging_config import FILE_ONLY_LOG_EXTRA
 
 
@@ -111,8 +112,8 @@ class VoiceChatMode(BaseAssistant):
         }.get(provider, (f"{provider}.model",))
 
     def _clone_config_for_response_model(self, provider: str, model: str):
-        cloned = copy.copy(self.config)
-        cloned.config = copy.deepcopy(self.config.config)
+        from ...llm.manager import TargetConfig
+        cloned = TargetConfig(self.config, {})
         cloned.set("llm_provider", provider)
         cloned.set("llm_model", model)
         cloned.set("response_model_selection_active", True)
@@ -149,13 +150,20 @@ class VoiceChatMode(BaseAssistant):
         effort = response_model.get("reasoning_effort") if response_model else None
         # An explicit turn effort must not reuse/mutate the shared active client.
         session_id = current_response_model_cache_session()
-        cache_key = response_model_cache_key(session_id, provider, model, effort)
+        from ...llm.route_billing import apply_route_billing, paid_send_permitted
+        from ...services.free_team_service import openai_billing_mode
+        route = dict(response_model or {})
+        route["provider"] = provider
         if effort is None and base_llm_client and self._active_client_matches_response_model(
-            base_llm_client,
-            provider,
-            model,
+            base_llm_client, provider, model
         ):
-            return base_llm_client
+            active_config = getattr(base_llm_client, "config", self.config)
+            active_paid = paid_send_permitted(active_config, provider, model)
+            openai_paid = provider == "openai" and openai_billing_mode(active_config, model) == "paid"
+            if (not active_paid and not openai_paid) or (route.get("billing") == "paid" and active_paid):
+                return base_llm_client
+        cache_key = (*response_model_cache_key(session_id, provider, model, effort),
+                     "billing:paid" if route.get("billing") == "paid" else "billing:free")
 
         cached = cached_response_model_client(self, cache_key)
         if cached is not None:
@@ -168,7 +176,7 @@ class VoiceChatMode(BaseAssistant):
             from ...llm.response_model_effort import apply_response_model_effort
 
             effort = apply_response_model_effort(config, provider, model, effort)
-        client = create_llm_client(config)
+        client = create_llm_client(apply_route_billing(config, route))
         if effort is not None and hasattr(client, "set_llm_mode"):
             client.set_llm_mode(effort)
         personality = self.character_config.get("personality", {})
@@ -263,9 +271,14 @@ class VoiceChatMode(BaseAssistant):
         role: str,
         message_id: Optional[str] = None,
         agent_run_id: Optional[str] = None,
+        created_at: Any = None,
+        client_message_id: Optional[str] = None,
     ) -> None:
-        if not self.web_interface or not session_id:
+        from ...utils.datetime_utils import utc_isoformat
+
+        if not self.web_interface or not session_id or not message_id:
             return
+        persisted_at = utc_isoformat(created_at)
         broadcaster = getattr(self.web_interface, "broadcast_stream_event", None)
         if not broadcaster:
             return
@@ -275,6 +288,8 @@ class VoiceChatMode(BaseAssistant):
                 "session_id": session_id,
                 "role": role,
                 "message_id": message_id,
+                "created_at": persisted_at,
+                "client_message_id": client_message_id,
                 "agent_run_id": agent_run_id,
             },
         )
@@ -756,10 +771,16 @@ class VoiceChatMode(BaseAssistant):
         agent_run_context_token = (
             set_current_agent_run_id(agent_run_id) if agent_run_id else None
         )
+        incoming_turn = get_turn_context()
         turn_context_token = set_turn_context(
             user_id=sender_user_id,
+            job_id=incoming_turn.job_id,
+            step_id=incoming_turn.step_id,
+            attempt_id=incoming_turn.attempt_id,
+            strict_project_scope=incoming_turn.strict_project_scope,
             project_id=project_id,
             include_project_context=bool(include_project_context),
+            memory_capture_target=get_turn_context().memory_capture_target,
             session_id=session_id,
             message_id=persisted_user_message_id,
             client_message_id=client_message_id,
@@ -776,6 +797,13 @@ class VoiceChatMode(BaseAssistant):
             cloud_advisor_assessment=cloud_advisor_assessment,
         )
         persisted_message_context_token = None
+        agent_context_token = None
+        agent_tool_scope_token = None
+        agent_client_owned = False
+        agent_execution_context = None
+        agent_workspace_scope_token = None
+        agent_run_scope_token = None
+        original_handler_client = None
         pending_titles: list = []
         index_memory_manager = None
         llm_client = None
@@ -833,15 +861,21 @@ class VoiceChatMode(BaseAssistant):
                             message_id=str(user_message.id),
                             agent_run_id=str(agent_run_id),
                             client_message_id=client_message_id,
+                            **({"memory_capture_target": "project"} if get_turn_context().memory_capture_target == "project" else {}),
                         )
                     await self._broadcast_conversation_persisted(
                         session_id=session_id,
                         role="user",
                         message_id=str(user_message.id) if user_message else None,
+                        created_at=getattr(user_message, "created_at", None),
+                        client_message_id=client_message_id,
                         agent_run_id=agent_run_id,
                     )
                 except Exception as e:
                     print(f"[VoiceChatMode] ユーザーメッセージ保存エラー: {e}")
+
+            character_turn = None
+            character_reply_id = None
 
             async def persist_assistant_reply(
                 reply: Optional[str],
@@ -851,6 +885,7 @@ class VoiceChatMode(BaseAssistant):
                 if not reply or not session_id:
                     return
                 async def _persist() -> None:
+                    nonlocal character_reply_id
                     if agent_run_id:
                         fence_checker = getattr(
                             self.web_interface, "_is_fenced_generation_run", None
@@ -886,6 +921,10 @@ class VoiceChatMode(BaseAssistant):
                             metadata["agent_run_id"] = agent_run_id
                         if search_tool_results:
                             metadata["tool_results"] = list(search_tool_results)
+                        if character_turn is not None:
+                            from ...services.character_engine.provider import public_reply_metadata
+
+                            metadata = public_reply_metadata(metadata)
                         assistant_message = await chat_persistence.save_assistant_message(
                             session_id=session_id,
                             content=reply,
@@ -897,6 +936,8 @@ class VoiceChatMode(BaseAssistant):
                                 llm_client, "current_assistant_message_id", None
                             ),
                         )
+                        if character_turn is not None and assistant_message is not None:
+                            character_reply_id = str(assistant_message.id)
                         await self._broadcast_conversation_persisted(
                             session_id=session_id,
                             role="assistant",
@@ -904,6 +945,8 @@ class VoiceChatMode(BaseAssistant):
                                 str(assistant_message.id) if assistant_message else None
                             ),
                             agent_run_id=agent_run_id,
+                            created_at=getattr(assistant_message, "created_at", None),
+                            client_message_id=client_message_id,
                         )
                         # 題名は画面に本文を出したあとで、このターンのモデルだけを使う。
                         if llm_client is not None:
@@ -1069,11 +1112,160 @@ class VoiceChatMode(BaseAssistant):
                     if hasattr(self.response_handler, "llm_client")
                     else None
                 )
-                with response_model_cache_session(session_id):
-                    llm_client = self._get_response_model_client(
-                        response_model,
-                        base_llm_client,
+                agent_execution = None
+                if session_id and agent_run_id:
+                    from ...services.agent_run_service import AgentRunService
+                    from ...services.chat_execution_adapter import (
+                        build_agent_chat_turn_client,
+                        execution_technical_scope_kwargs,
+                        resolve_chat_agent_execution,
                     )
+                    from ...services.scoped_agent_work_turn import build_chat_client_with_frozen_preflight
+
+                    agent_run_service = AgentRunService(config=getattr(self, "config", None))
+                    run = await agent_run_service.get_run(str(agent_run_id))
+                    if run is None:
+                        raise RuntimeError("AgentRun not found for voice Chat")
+                    if run is not None:
+                        agent_execution = await resolve_chat_agent_execution(
+                            session_id=session_id, run=run,
+                            config=getattr(self, "config", None), run_id=str(agent_run_id),
+                            session_route_override=response_model,
+                        )
+                    if agent_execution is not None:
+                        human_turn = False
+                        try:
+                            from ...memory.conversation_repository import (
+                                ConversationRepository as SessionAccessConversationRepository,
+                            )
+                            from ...services.human_chat_turn import verified_human_chat_turn
+
+                            repo = chat_persistence.memory_manager.repository
+                            if not callable(getattr(repo, "user_has_session_access", None)):
+                                repo = SessionAccessConversationRepository()
+                            source = user_message
+                            if skip_user_persistence and persisted_user_message_id:
+                                source = await chat_persistence.load_message(persisted_user_message_id)
+                                if source is None and callable(getattr(repo, "get_message_by_id", None)):
+                                    source = await repo.get_message_by_id(persisted_user_message_id)
+                            human_turn = await verified_human_chat_turn(
+                                incoming_turn, source, repo, run,
+                                sender_user_id=sender_user_id, session_id=session_id,
+                                new_message=not skip_user_persistence,
+                            )
+                        except Exception as exc:
+                            logger.warning(
+                                "Human voice chat provenance check failed (%s)",
+                                type(exc).__name__,
+                            )
+                        agent_context_token = override_turn_context(
+                            agent_id=agent_execution.agent_id,
+                            agent_revision_id=agent_execution.agent_revision_id,
+                            agent_execution_binding=agent_execution.binding,
+                            default_chat_agent=agent_execution.default_chat_agent,
+                            human_turn=human_turn,
+                            agent_role=agent_execution.route.role,
+                            agent_execution_config=getattr(self, "config", None),
+                        )
+                        from ...llm.tool_policy import set_current_agent_tool_scope
+                        from ...services.agent_authority_guard import guard_agent_tool_call_sync
+
+                        def revalidate_tool(name, args, definition):
+                            return guard_agent_tool_call_sync(
+                                name, args, tool_definition=definition,
+                                config=getattr(self, "config", None),
+                            ).allowed
+
+                        agent_tool_scope_token = set_current_agent_tool_scope(
+                            agent_execution.binding.capability_ceiling,
+                            **execution_technical_scope_kwargs(agent_execution),
+                            tool_ids=agent_execution.binding.tool_ids,
+                            consulting_chat=agent_execution.consulting_chat,
+                            delegate_policy=agent_execution.delegate_policy,
+                            permission_controls_enabled=agent_execution.permission_controls_enabled,
+                            revalidate=revalidate_tool,
+                        )
+                        from ...services.agent_authority_guard import (
+                            refresh_agent_tool_scope_denials_async,
+                        )
+
+                        await refresh_agent_tool_scope_denials_async(
+                            config=getattr(self, "config", None)
+                        )
+                        issued_scope = None
+                        from ...services.pricing.providers import is_cli_provider
+                        from ...security.agent_run_scope import bind_run_scope, get_current_run_scope
+                        provider = str(agent_execution.route.provider)
+                        model = str(agent_execution.route.model or "")
+                        if is_cli_provider(agent_execution.route.provider):
+                            from ...services.agent_run_scope_service import issue_interactive_agent_run_scope
+                            from ...services.chat_execution_adapter import (
+                                preflight_chat_agent_native_provider, persist_interactive_native_run_route,
+                            )
+                            await preflight_chat_agent_native_provider(
+                                provider, allow_host_probe=get_current_run_scope() is None
+                            )
+                            await persist_interactive_native_run_route(agent_run_service, str(agent_run_id), agent_execution)
+                            issued_scope = await issue_interactive_agent_run_scope(
+                                run_id=str(agent_run_id), work_item_id=str(run.get("work_item_id") or ""),
+                                session_id=str(session_id), agent_id=str(agent_execution.agent_id),
+                                agent_revision_id=str(agent_execution.agent_revision_id),
+                                binding_id=str(getattr(agent_execution.binding, "binding_id", "") or ""),
+                                binding_snapshot_hash=str(getattr(agent_execution.binding, "snapshot_hash", "") or ""),
+                                owner_id=str(run.get("user_id") or sender_user_id or ""), project_id=project_id,
+                                provider_id=provider, model_id=model,
+                                workspace_path=None,
+                                db_manager=agent_run_service._get_db_manager(), config=getattr(self, "config", None),
+                            )
+                            agent_run_scope_token = bind_run_scope(issued_scope.scope)
+                        else:
+                            agent_run_scope_token = bind_run_scope(None)
+                        agent_execution = await resolve_chat_agent_execution(
+                            session_id=session_id, run=run,
+                            config=getattr(self, "config", None), run_id=str(agent_run_id),
+                            session_route_override=response_model,
+                            default_chat_agent=agent_execution.default_chat_agent,
+                        )
+                        from ...services.chat_execution_adapter import bind_chat_agent_execution
+                        pending_agent_execution_context = bind_chat_agent_execution(
+                            agent_execution, user_id=sender_user_id, session_id=session_id,
+                            project_id=project_id, message_id=persisted_user_message_id,
+                            client_message_id=client_message_id, config=getattr(self, "config", None),
+                        )
+                        await pending_agent_execution_context.__aenter__()
+                        agent_execution_context = pending_agent_execution_context
+                        source_markers = {
+                            name: (hasattr(base_llm_client, name), getattr(base_llm_client, name, None))
+                            for name in ("_agent_run_id", "current_session_id", "current_project_id")
+                        }
+                        base_llm_client._agent_run_id = str(agent_run_id)
+                        base_llm_client.current_session_id = str(session_id)
+                        base_llm_client.current_project_id = project_id
+                        try:
+                            llm_client = await build_chat_client_with_frozen_preflight(
+                                build_agent_chat_turn_client, base_llm_client,
+                                getattr(self, "config", None), agent_execution,
+                                session_id=str(session_id), project_id=project_id,
+                                run_id=str(agent_run_id),
+                            )
+                        finally:
+                            for name, (existed, value) in source_markers.items():
+                                if existed:
+                                    setattr(base_llm_client, name, value)
+                                else:
+                                    try:
+                                        delattr(base_llm_client, name)
+                                    except AttributeError:
+                                        pass
+                        llm_client._agent_run_id = str(agent_run_id)
+                        if issued_scope is not None:
+                            llm_client._agent_native_scope_proof = issued_scope
+                        agent_client_owned = llm_client is not base_llm_client
+                if agent_execution is None:
+                    with response_model_cache_session(session_id):
+                        llm_client = self._get_response_model_client(
+                            response_model, base_llm_client,
+                        )
                 response_model_cache_use = begin_response_model_use(
                     self,
                     llm_client,
@@ -1095,12 +1287,23 @@ class VoiceChatMode(BaseAssistant):
                         if user_message
                         else persisted_user_message_id
                     )
-                    prompt_history = await chat_persistence.load_prompt_history(
-                        session_id=session_id,
-                        exclude_message_id=exclude_message_id,
-                    )
                     session_character_name = (
                         await chat_persistence.resolve_session_character_name(session_id)
+                        if agent_execution is None or agent_execution.default_chat_agent
+                        else None
+                    )
+                    if session_character_name and not command_capabilities:
+                        from ...services.character_engine.service import prepare_turn
+
+                        character_turn = await prepare_turn(
+                            session_id, sender_user_id, session_character_name, exclude_message_id,
+                            client=llm_client, images=bool(image_data),
+                        )
+                    prompt_history = (
+                        character_turn.history if character_turn is not None
+                        else await chat_persistence.load_prompt_history(
+                            session_id=session_id, exclude_message_id=exclude_message_id,
+                        )
                     )
                     if session_character_name:
                         current_character_name = str(
@@ -1182,6 +1385,19 @@ class VoiceChatMode(BaseAssistant):
                     )
                     llm_client._hold_cross_session_index = True
 
+                    if agent_execution is not None:
+                        from ...llm.harness_instructions import with_common_harness_instructions
+
+                        prompt = agent_execution.system_prompt
+                        if agent_execution.default_chat_agent:
+                            getter = (getattr(llm_client, "_build_effective_system_prompt", None)
+                                      or getattr(llm_client, "_build_effective_instructions", None))
+                            base_prompt = str(getter() if callable(getter) else getattr(llm_client, "system_prompt", "") or "").strip()
+                            prompt = "\n\n".join(part for part in (base_prompt, prompt) if part)
+                        setter = (getattr(llm_client, "set_isolated_system_prompt", None)
+                                  or getattr(llm_client, "set_system_prompt", None))
+                        if callable(setter):
+                            setter(with_common_harness_instructions(prompt))
                 # ストリーミングコールバック: WebSocket経由でフロントエンドにイベントを配信
                 stream_callback = None
                 steering_callback = None
@@ -1218,11 +1434,23 @@ class VoiceChatMode(BaseAssistant):
                         return result or []
                     steering_callback = _steering_callback
 
-                if supports_streaming and self.web_interface and hasattr(self.web_interface, 'broadcast_stream_event'):
+                if self.web_interface and hasattr(self.web_interface, 'broadcast_stream_event'):
                     web_iface = self.web_interface
+                    content_stream_events = {
+                        "stream_start",
+                        "stream_token",
+                        "stream_end",
+                        "stream_cancelled",
+                    }
                     async def _stream_callback(event_type: str, data: dict):
                         nonlocal used_streaming
-                        used_streaming = True
+                        if not supports_streaming:
+                            if event_type in content_stream_events and not (
+                                event_type == "stream_end" and data.get("status") == "failed"
+                            ):
+                                return
+                        elif event_type in content_stream_events:
+                            used_streaming = True
                         try:
                             event_data = dict(data)
                             if session_id:
@@ -1264,12 +1492,15 @@ class VoiceChatMode(BaseAssistant):
                             generation_kwargs["steering_callback"] = steering_callback
                     except (TypeError, ValueError):
                         pass
-                    response = await self.response_handler._generate_response_only(
-                        task_id,
-                        llm_message,
-                        "web",
-                        **generation_kwargs,
-                    )
+                    from ...services.character_engine.provider import speaker_response
+
+                    with speaker_response(character_turn):
+                        response = await self.response_handler._generate_response_only(
+                            task_id,
+                            llm_message,
+                            "web",
+                            **generation_kwargs,
+                        )
                 finally:
                     if memory_character_context_token is not None:
                         try:
@@ -1299,6 +1530,10 @@ class VoiceChatMode(BaseAssistant):
 
                 if response:
                     await persist_assistant_reply(response)
+                    if character_turn is not None:
+                        from ...services.character_engine.service import finish_turn
+
+                        await finish_turn(character_turn, character_reply_id, getattr(self, "config", None))
 
                 # ストリーミング未使用時のみnew_messageで応答を送信
                 if response and self.web_interface and not used_streaming:
@@ -1375,6 +1610,8 @@ class VoiceChatMode(BaseAssistant):
                                     else None
                                 ),
                                 agent_run_id=agent_run_id,
+                                created_at=getattr(assistant_message, "created_at", None),
+                                client_message_id=client_message_id,
                             )
                         else:
                             print(
@@ -1414,6 +1651,17 @@ class VoiceChatMode(BaseAssistant):
                     name="conversation-title",
                 )
             end_response_model_use(self, response_model_cache_use)
+            if agent_client_owned:
+                if self.response_handler is not None and original_handler_client is not None:
+                    self.response_handler.llm_client = original_handler_client
+                cleanup = getattr(llm_client, "cleanup", None)
+                if callable(cleanup):
+                    try:
+                        cleanup_result = cleanup()
+                        if inspect.isawaitable(cleanup_result):
+                            await cleanup_result
+                    except Exception as exc:
+                        print(f"[VoiceChatMode] Agent client cleanup failed: {exc}")
             schedule_deferred_session_index(index_memory_manager, session_id)
             schedule_deferred_session_index(
                 getattr(llm_client, "memory_manager", None),
@@ -1421,6 +1669,19 @@ class VoiceChatMode(BaseAssistant):
             )
             if llm_client is not None:
                 llm_client._hold_cross_session_index = False
+            if agent_execution_context is not None:
+                await agent_execution_context.__aexit__(None, None, None)
+            if agent_workspace_scope_token is not None:
+                from ...llm.tool_policy import reset_current_agent_workspace_scope
+                reset_current_agent_workspace_scope(agent_workspace_scope_token)
+            if agent_run_scope_token is not None:
+                from ...security.agent_run_scope import reset_run_scope
+                reset_run_scope(agent_run_scope_token)
+            if agent_tool_scope_token is not None:
+                from ...llm.tool_policy import reset_current_agent_tool_scope
+                reset_current_agent_tool_scope(agent_tool_scope_token)
+            if agent_context_token is not None:
+                reset_turn_context(agent_context_token)
             if persisted_message_context_token is not None:
                 reset_turn_context(persisted_message_context_token)
             reset_turn_context(turn_context_token)

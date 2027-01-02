@@ -226,6 +226,9 @@ export async function sendWithTransportAuth<T>(
     getCredentialIdentityRevision(),
     options.signal,
   );
+  if (options.identityRevision !== undefined && before !== options.identityRevision) {
+    throw new TransportCredentialRevisionError();
+  }
   const headers = await getTransportAuthHeaders(target, options);
   const after = await awaitTransport(
     getCredentialIdentityRevision(),
@@ -233,6 +236,8 @@ export async function sendWithTransportAuth<T>(
   );
   if (options.signal?.aborted) throw transportAbortError();
   assertNetworkSnapshotStable(networkSnapshot);
-  if (before !== after) throw new TransportCredentialRevisionError();
+  if (before !== after || (options.identityRevision !== undefined && after !== options.identityRevision)) {
+    throw new TransportCredentialRevisionError();
+  }
   return send(headers);
 }

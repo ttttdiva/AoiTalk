@@ -10,6 +10,7 @@ Docs: https://code.claude.com/docs/en/headless
 ``result`` フィールドだけを採用する。
 """
 
+import inspect
 import json
 import logging
 import os
@@ -22,6 +23,7 @@ import time
 import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
+from pathlib import Path
 from typing import List, Dict, Any, Optional, Tuple
 from ...utils.subprocess_env import build_aoitalk_subprocess_env
 from ..cli_native_capabilities import NATIVE_EDIT, NATIVE_READ, NATIVE_SHELL
@@ -67,12 +69,6 @@ def reset_stream_json_support() -> None:
     _set_stream_json_supported(True)
 
 
-# Agent Team CLI-native opt-in (mirrors ``codex.agent_team_cli_context``).
-_active_agent_team_cli: ContextVar[dict[str, Any] | None] = ContextVar(
-    "claude_active_agent_team_cli",
-    default=None,
-)
-
 # CLI approval prompts are always bypassed by the backend. Scoped AoiTalk
 # tool exposure and workspace execution boundaries remain independent.
 _FORMAL_AGENT_CHILD_ENV_NAMES = frozenset(
@@ -88,6 +84,7 @@ _FORMAL_AGENT_CHILD_ENV_NAMES = frozenset(
         "AOITALK_AGENT_AUTHORITY_DIGEST",
         "AOITALK_AGENT_LEASE_OWNER",
         "AOITALK_AGENT_LEASE_TOKEN",
+        "AOITALK_AGENT_NATIVE_MCP_EPOCH",
         "POSTGRES_HOST",
         "POSTGRES_PORT",
         "POSTGRES_DB",
@@ -137,23 +134,6 @@ def _mcp_secret_env_name(name: str) -> bool:
     )
 
 
-@contextmanager
-def agent_team_cli_context(*, workspace_access: str = "read"):
-    """Mark a Claude Code invocation as an Agent Team CLI-native child.
-
-    The workspace ceiling still governs AoiTalk's scoped tool exposure;
-    CLI permission approval prompts are independently bypassed.
-    """
-    access = str(workspace_access or "read").strip().lower()
-    if access not in {"read", "write"}:
-        access = "read"
-    token = _active_agent_team_cli.set({"workspace_access": access})
-    try:
-        yield
-    finally:
-        _active_agent_team_cli.reset(token)
-
-
 def _scope_allows_write(scope: Any) -> bool:
     return str(getattr(scope, "workspace_access_level", "") or "") == "write"
 
@@ -168,14 +148,13 @@ def _scope_allows_write(scope: Any) -> bool:
 # silently falls back to an older model instead of failing; the table lets
 # AoiTalk warn about that instead of guessing.
 CLAUDE_CODE_MODEL_MIN_VERSIONS: Dict[str, Tuple[int, int, int]] = {
-    "claude-opus-5-5": (2, 1, 280),
-    "claude-fable-5-1": (2, 1, 257),
-    "fable": (2, 1, 257),
+    "claude-opus-5-6": (2, 1, 354),
+    "claude-sonnet-5-6": (2, 1, 354),
     "claude-opus-5": (2, 1, 219),
     "claude-sonnet-5": (2, 1, 197),
 }
 # The alias that users pick for "latest Opus" and the model it must reach.
-CLAUDE_CODE_ALIAS_TARGETS: Dict[str, str] = {"opus": "claude-opus-5-5"}
+CLAUDE_CODE_ALIAS_TARGETS: Dict[str, str] = {"opus": "claude-opus-5-6"}
 # ``--effort ultracode`` requires Claude Code v2.1.203 or later.
 CLAUDE_CODE_EFFORT_MIN_VERSIONS: Dict[str, Tuple[int, int, int]] = {
     "ultracode": (2, 1, 203),
@@ -568,6 +547,42 @@ def _summarize_permission_denials(denials: Any, observed_cwd: str = "") -> Dict[
     return {"count": len(items_in), "items": items}
 
 
+_WINDOWS_TEXT_LANE: ContextVar[bool] = ContextVar("claude_windows_text_lane", default=False)
+
+
+def windows_text_lane_supported() -> bool:
+    return os.name == "nt"
+
+
+def claude_windows_text_lane_for_client(client: Any) -> bool:
+    try:
+        from ...security.agent_run_scope import get_current_run_scope
+
+        if not windows_text_lane_supported() or not isinstance(getattr(client, "cli_backend", None), ClaudeCLIBackend):
+            return False
+        config = getattr(client, "config", None)
+        if config is not None and config.get("runtime.aoidots_desk_text_only", False) is True:
+            # The desk requests the same strict tool-free, empty-MCP command as a text Job.
+            return True
+        proof = getattr(client, "_agent_native_scope_proof", None)
+        scope = get_current_run_scope()
+        return proof is not None and scope is not None and scope is getattr(proof, "scope", None)
+    except Exception:
+        return False
+
+
+@contextmanager
+def claude_windows_text_lane(active: bool):
+    if not active:
+        yield
+        return
+    token = _WINDOWS_TEXT_LANE.set(True)
+    try:
+        yield
+    finally:
+        _WINDOWS_TEXT_LANE.reset(token)
+
+
 class ClaudeCLIBackend(CLIBackendBase):
     """Claude Code CLI backend implementation"""
 
@@ -680,11 +695,10 @@ class ClaudeCLIBackend(CLIBackendBase):
         """Classify native tools within AoiTalk's trusted repository boundary.
 
         Claude bypasses its own approval prompts, but the issued workspace
-        scope and the Agent Team read ceiling remain authoritative.
+        scope remains authoritative.
         """
         capabilities = {NATIVE_READ}
-        team = _active_agent_team_cli.get()
-        if _scope_allows_write(scope) and (team is None or team.get("workspace_access") == "write"):
+        if _scope_allows_write(scope):
             capabilities.update({NATIVE_EDIT, NATIVE_SHELL})
         return frozenset(capabilities)
 
@@ -696,7 +710,7 @@ class ClaudeCLIBackend(CLIBackendBase):
         """Expose only the filesystem tools granted to a scoped Agent turn.
 
         Claude's deny-list alone is future-tool permissive.  ``--tools`` is
-        therefore the primary Agent boundary; web, browser, delegation, and
+        therefore the primary Agent boundary; browser, delegation, and
         unknown provider tools remain absent even if Claude adds them later.
         """
 
@@ -708,6 +722,8 @@ class ClaudeCLIBackend(CLIBackendBase):
             tools.extend(("Write", "Edit", "MultiEdit", "NotebookEdit"))
         if "shell" in selected:
             tools.append("Bash")
+        if "web" in selected:
+            tools.extend(("WebSearch", "WebFetch"))
         for server_name in mcp_servers or ():
             normalized = str(server_name or "").strip()
             if normalized and re.fullmatch(r"[A-Za-z0-9_-]+", normalized):
@@ -822,7 +838,17 @@ class ClaudeCLIBackend(CLIBackendBase):
             return "Claude Code CLI did not return a final result event"
         return None
 
+    @staticmethod
+    def _active_run_scope():
+        if _WINDOWS_TEXT_LANE.get():
+            return None
+        return CLIBackendBase._active_run_scope()
+
     def execute_prompt(self, *args: Any, **kwargs: Any):
+        if _WINDOWS_TEXT_LANE.get():
+            bound = inspect.signature(CLIBackendBase.execute_prompt).bind(self, *args, **kwargs)
+            bound.arguments["extra_args"] = list(WINDOWS_TEXT_LANE_ARGS)
+            args, kwargs = bound.args[1:], bound.kwargs
         self._reset_stream_state()
         success, output = super().execute_prompt(*args, **kwargs)
         if (
@@ -938,10 +964,10 @@ class ClaudeCLIBackend(CLIBackendBase):
             agent_turn = getattr(get_turn_context(), "agent_execution_binding", None) is not None
         except Exception:
             agent_turn = False
-        if allowed_tools and not agent_turn:
+        if allowed_tools and not agent_turn and not _WINDOWS_TEXT_LANE.get():
             cmd.extend(["--allowedTools", allowed_tools])
 
-        if options is not None and options.allowed_capabilities is not None:
+        if not _WINDOWS_TEXT_LANE.get() and options is not None and options.allowed_capabilities is not None:
             cmd.extend(self.capability_ceiling_args(options.allowed_capabilities))
 
         return cmd
@@ -979,22 +1005,10 @@ class ClaudeCLIBackend(CLIBackendBase):
     def get_scoped_provider_auth(self) -> Optional[Tuple[str, str]]:
         """Use the selected Windows Claude OAuth profile for scoped WSL runs."""
 
-        workspace = None
-        try:
-            from ...services.agent_dialogue_workspace import (
-                get_current_agent_dialogue_workspace,
-            )
+        from ...security.agent_run_scope import get_current_run_scope
 
-            workspace = get_current_agent_dialogue_workspace()
-        except Exception:
-            workspace = None
-        if workspace is None or not bool(workspace.native_allowed):
-            # A plain repository-scoped/tool-free compatibility call has no
-            # native provider authority and therefore must not receive a
-            # credential.  The issued interactive Agent workspace takes the
-            # authenticated branch below.
+        if get_current_run_scope() is None:
             return None
-        workspace.assert_provider_entry()
         if self.get_scoped_provider_env() and not self.formal_mcp_configuration_supported():
             raise RuntimeError("Claude strict MCP configuration was not preflight-confirmed")
         from ...security.claude_provider_credentials import (
@@ -1028,26 +1042,27 @@ class ClaudeCLIBackend(CLIBackendBase):
     def get_scoped_guest_env(self) -> Dict[str, str]:
         """Expose only the server-derived Claude cache mount to the guest."""
 
-        workspace = None
-        try:
-            from ...services.agent_dialogue_workspace import (
-                get_current_agent_dialogue_workspace,
-            )
-            from ...security.agent_run_scope import get_current_run_scope
+        from ...security.agent_run_scope import get_current_run_scope
 
-            workspace = get_current_agent_dialogue_workspace()
-            scope = get_current_run_scope()
-        except Exception:
-            workspace = None
-            scope = None
-        if workspace is None or scope is None or not bool(workspace.native_allowed):
+        scope = get_current_run_scope()
+        if scope is None:
             return {}
-        cache_root = workspace.working_directory / ".aoitalk-provider-cache"
-        from ...security.wsl_bwrap_backend import scoped_scratch_guest_path
+        cache_root = scope.canonical_root / ".aoitalk-provider-cache"
+        from ...security.wsl_bwrap_backend import (
+            CLAUDE_EPHEMERAL_CONFIG_DIR,
+            scoped_scratch_guest_path,
+        )
 
-        guest_root = scoped_scratch_guest_path(scope, cache_root)
+        if cache_root in tuple(Path(root) for root in scope.scratch_roots):
+            guest_root = scoped_scratch_guest_path(scope, cache_root)
+            config_dir = f"{guest_root}/claude"
+        else:
+            # The sandbox supplies an isolated writable /tmp even for a
+            # read-only workspace; no extra host scratch mount is required.
+            # The guest-env validator accepts exactly this path.
+            config_dir = CLAUDE_EPHEMERAL_CONFIG_DIR
         return {
-            "CLAUDE_CONFIG_DIR": f"{guest_root}/claude",
+            "CLAUDE_CONFIG_DIR": config_dir,
             # The OAuth token is intentionally placed in the provider process
             # only.  A tmpfs mounted at /proc prevents Claude Read and all
             # formal MCP descendants from inspecting environment aliases.
@@ -1062,25 +1077,20 @@ class ClaudeCLIBackend(CLIBackendBase):
         # which need python-dotenv to load the normal project .env.  The
         # generic builder's dotenv kill-switch is meant for MCP children only.
         env.pop("PYTHON_DOTENV_DISABLED", None)
+        if _WINDOWS_TEXT_LANE.get():
+            return env
         options = self.get_invocation_options()
         if options is not None and options.provider_state_root is not None:
             # The manual lane's explicit root is authoritative.  Do not let
-            # an ambient AgentDialogue workspace silently replace it.
+            # an ambient run scope silently replace it.
             return env
-        try:
-            from ...services.agent_dialogue_workspace import (
-                get_current_agent_dialogue_workspace,
-            )
+        from ...security.agent_run_scope import get_current_run_scope
 
-            workspace = get_current_agent_dialogue_workspace()
-            if workspace is not None and bool(workspace.native_allowed):
-                cache_root = workspace.working_directory / ".aoitalk-provider-cache" / "claude"
-                cache_root.mkdir(parents=True, exist_ok=True)
-                env["CLAUDE_CONFIG_DIR"] = str(cache_root)
-        except Exception:
-            # The native gate performs the authoritative denial; this helper
-            # must not invent a fallback provider home on an unbound turn.
-            logger.debug("Claude Agent provider cache root unavailable", exc_info=True)
+        scope = get_current_run_scope()
+        if scope is not None:
+            cache_root = scope.canonical_root / ".aoitalk-provider-cache" / "claude"
+            cache_root.mkdir(parents=True, exist_ok=True)
+            env["CLAUDE_CONFIG_DIR"] = str(cache_root)
         return env
 
     @staticmethod
@@ -1319,6 +1329,20 @@ class ClaudeCLIBackend(CLIBackendBase):
             )
             output = _block_text(block.get("content"))
             is_error = bool(block.get("is_error"))
+            # AoiTalk's scoped read MCP tools return an application-level
+            # success flag even when the MCP transport itself succeeds.
+            # Inspect only the known envelope, not arbitrary tool/file text.
+            if not is_error and tool_name in {
+                "mcp__aoitalk_job__read_file",
+                "mcp__aoitalk_job__list_directory",
+                "mcp__aoitalk_job__search_files",
+            }:
+                try:
+                    envelope = json.loads(output)
+                except (ValueError, TypeError):
+                    envelope = None
+                if isinstance(envelope, dict) and envelope.get("success") is False:
+                    is_error = True
             emit_tool_end(
                 event_callback,
                 tool=tool_name,
@@ -1358,6 +1382,8 @@ class ClaudeCLIBackend(CLIBackendBase):
         is_windows = platform.system() == "Windows"
         platform_key = "windows" if is_windows else "linux"
 
+        from src.mcp_server_entry import bundled_command
+
         claude_mcp_servers = {}
         self._formal_mcp_child_env = {}
         self._formal_mcp_context_key = None
@@ -1391,7 +1417,8 @@ class ClaudeCLIBackend(CLIBackendBase):
                 context_key = (
                     str(formal_context.get("run_id") or ""),
                     str(formal_context.get("session_id") or ""),
-                    str(formal_context.get("binding_id") or ""),
+                    str(formal_context.get("agent_id") or ""),
+                    str(formal_context.get("agent_revision_id") or ""),
                 )
                 if not all(context_key) or (
                     self._formal_mcp_context_key is not None
@@ -1433,25 +1460,17 @@ class ClaudeCLIBackend(CLIBackendBase):
                         env_resolved[env_key] = literal
 
             if is_formal:
-                # The MCP process must re-read Work/Revision/authority using
-                # these exact values. Opaque lease and DB values are sent via
-                # the protected scoped child channel, never in MCP argv.
+                # The MCP process loads the Chat Run and revision using these IDs.
                 for key, value in (
                     ("AOITALK_AGENT_RUN_ID", formal_context.get("run_id")),
-                    ("AOITALK_AGENT_WORK_ITEM_ID", formal_context.get("work_item_id")),
                     ("AOITALK_AGENT_SESSION_ID", formal_context.get("session_id")),
                     ("AOITALK_AGENT_ID", formal_context.get("agent_id")),
                     ("AOITALK_AGENT_REVISION_ID", formal_context.get("agent_revision_id")),
-                    ("AOITALK_AGENT_BINDING_ID", formal_context.get("binding_id")),
-                    ("AOITALK_AGENT_BINDING_SNAPSHOT_HASH", formal_context.get("binding_snapshot_hash")),
-                    ("AOITALK_AGENT_CAPABILITY_MANIFEST_DIGEST", formal_context.get("capability_manifest_digest")),
-                    ("AOITALK_AGENT_AUTHORITY_DIGEST", formal_context.get("authority_digest")),
-                    ("AOITALK_AGENT_LEASE_OWNER", formal_context.get("lease_owner")),
-                    ("AOITALK_AGENT_LEASE_TOKEN", formal_context.get("lease_token")),
                 ):
                     if value not in (None, ""):
                         self._set_formal_mcp_child_env(str(key), str(value))
 
+            command, args = bundled_command(command, args)
             claude_mcp_servers[name] = {
                 "command": command,
                 "args": args,
@@ -1483,3 +1502,6 @@ class ClaudeCLIBackend(CLIBackendBase):
         if previous is not None and previous != value:
             raise ValueError("formal Agent MCP child environment changed")
         self._formal_mcp_child_env[key] = value
+
+
+WINDOWS_TEXT_LANE_ARGS = (*ClaudeCLIBackend.tool_free_args, "--mcp-config", '{"mcpServers":{}}', "--strict-mcp-config")

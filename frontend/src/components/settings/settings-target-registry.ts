@@ -52,7 +52,7 @@ export const SETTINGS_CATEGORIES: readonly SettingsCategory[] = [
   {
     id: "conversation",
     label: "会話・AI応答",
-    description: "カスタム指示、メモリ、モデル配置",
+    description: "カスタム指示、キャラクター、メモリ、モデル",
     icon: MessageSquareText,
   },
   {
@@ -70,19 +70,25 @@ export const SETTINGS_CATEGORIES: readonly SettingsCategory[] = [
   {
     id: "input",
     label: "入力・操作",
-    description: "ショートカット、スニペット、端末コマンド",
+    description: "スニペット、ファイル転送、ショートカット",
     icon: Keyboard,
   },
   {
     id: "notifications",
     label: "通知・予定",
-    description: "タスク通知、予定、リモート接続",
+    description: "タスク通知、予定、期限候補、外部のサーバー",
     icon: Bell,
+  },
+  {
+    id: "account",
+    label: "アカウント",
+    description: "パスワード、履歴、利用状況",
+    icon: KeyRound,
   },
   {
     id: "knowledge",
     label: "ナレッジ・検索",
-    description: "検索、取り込み、クローラー",
+    description: "検索、他の PC、取り込み、クローラー",
     icon: Search,
   },
   {
@@ -98,15 +104,9 @@ export const SETTINGS_CATEGORIES: readonly SettingsCategory[] = [
     icon: ShieldCheck,
   },
   {
-    id: "account",
-    label: "アカウント",
-    description: "パスワード、履歴、利用状況",
-    icon: KeyRound,
-  },
-  {
     id: "admin",
     label: "管理・運用",
-    description: "ユーザー、エクスポート、Skills",
+    description: "ユーザー、データ、Skills、端末コマンド",
     icon: UserCog,
     adminOnly: true,
   },
@@ -120,19 +120,23 @@ export const SETTINGS_CATEGORIES: readonly SettingsCategory[] = [
 ] as const;
 
 export type SettingsTargetId =
+  | "agent-composition"
+  | "agent-team"
   | "task-notifications"
+  | "personal-deadline-chat-draft"
   | "restart-shortcut"
   | "web-search"
   | "user-memory"
   | "google-calendar"
+  | "google-drive-health"
   | "webex"
   | "snippets"
   | "integrations"
   | "custom-instructions"
   | "characters"
+  | "shared-characters"
   | "pet"
   | "llm-model"
-  | "autonomous-task-execution"
   | "embed-card"
   | "mobile-commands"
   | "knowledge-sources"
@@ -143,6 +147,7 @@ export type SettingsTargetId =
   | "yomi-linter"
   | "yomi-dictionary"
   | "yomi-candidates"
+  | "drama3-runtime"
   | "editor-settings"
   | "file-transfer-compatibility"
   | "chat-background-animation"
@@ -155,16 +160,16 @@ export type SettingsTargetId =
   | "remote-server"
   | "spotify"
   | "comfyui"
+  | "gpt-dots"
   | "cookie-management"
   | "password"
   | "login-history"
+  | "provider-usage-limits"
   | "cost-dashboard"
   | "user-management"
   | "user-export"
   | "skills"
-  | "heartbeats"
   | "verification-data"
-  | "command-workspace-unconfined"
   | "feedback";
 
 export type SettingsTargetDefinition = {
@@ -185,29 +190,34 @@ export type SettingsTargetDefinition = {
 };
 
 export const SETTINGS_TARGET_REGISTRY: readonly SettingsTargetDefinition[] = [
+  { id: "agent-composition", targetId: "agent-composition", category: "conversation", label: "Agent Map（エージェント編成）", icon: Workflow, adminOnly: true, keywords: ["Agent Map", "エージェント編成", "AoiDots", "システムプロンプト", "指示文", "委任", "依頼できる相手", "コネクタ", "実行手段", "契約", "仕事", "Agent Map", "Agent Maps", "チーム", "Chat のモデル", "会話のモデル", "担当の配置", "利用枠"] },
+  { id: "agent-team", targetId: "agent-composition", category: "conversation", label: "Agent Map（Agent Team）", icon: Workflow, adminOnly: true, keywords: ["チーム", "Agent", "Agent Maps", "Agent Team"] },
   { id: "task-notifications", targetId: "task-notifications", category: "notifications", label: "タスク通知", icon: Bell, keywords: ["通知", "予定"] },
+  { id: "personal-deadline-chat-draft", targetId: "personal-deadline-chat-draft", category: "notifications", label: "個人Agentの期限候補", icon: Bell, keywords: ["期限", "期限候補", "締め切り", "下書き", "個人Agent", "private Chat"] },
   { id: "restart-shortcut", targetId: "restart-shortcut", category: "input", label: "ショートカット", icon: Keyboard, adminOnly: true },
   { id: "web-search", targetId: "search-provider", category: "knowledge", label: "検索プロバイダ", icon: Search, keywords: ["検索", "Web検索"] },
   { id: "user-memory", targetId: "memory", category: "conversation", label: "メモリ", icon: Database, keywords: ["記憶"] },
   { id: "google-calendar", targetId: "google-calendar", category: "notifications", label: "Google Calendar", icon: CalendarDays, keywords: ["カレンダー", "予定"] },
+  { id: "google-drive-health", targetId: "google-drive-health", category: "integrations", label: "Google Drive（健康データ）", icon: Database, keywords: ["Health Sync", "健康", "睡眠", "心拍", "スマートウォッチ"] },
   { id: "webex", targetId: "webex", category: "integrations", label: "Webex", icon: MessageSquareText },
   { id: "snippets", targetId: "snippets", category: "input", label: "スニペット", icon: Keyboard, keywords: ["定型文", "ショートカット"] },
   { id: "integrations", targetId: "integrations", category: "integrations", label: "外部連携", icon: Plug, openDisclosure: false },
   { id: "custom-instructions", targetId: "custom-instructions", category: "conversation", label: "会話カスタム指示", icon: MessageSquareText, keywords: ["指示", "プロンプト"] },
+  { id: "shared-characters", targetId: "shared-characters", category: "conversation", label: "共有キャラクター", icon: MessageSquareText },
   { id: "characters", targetId: "characters", category: "conversation", label: "キャラクター", icon: MessageSquareText },
   { id: "pet", targetId: "pet", category: "appearance", label: "ペット", icon: Eye, keywords: ["ペット表示", "マスコット"], capability: "entertainment" },
-  { id: "llm-model", targetId: "llm-model", category: "conversation", label: "言語モデル", icon: MessageSquareText, keywords: ["LLM", "モデル"] },
-  { id: "autonomous-task-execution", targetId: "autonomous-task-execution", category: "tool-permissions", label: "自律タスク実行", icon: Workflow, keywords: ["自動実行"] },
+  { id: "llm-model", targetId: "llm-model", category: "conversation", label: "言語モデル", icon: MessageSquareText, keywords: ["LLM", "モデル", "接続", "ローカル", "認識", "生成", "Free Team", "提供元"] },
   { id: "embed-card", targetId: "editor-settings", category: "appearance", label: "埋め込みカード", icon: Keyboard, keywords: ["表示", "カード"] },
-  { id: "mobile-commands", targetId: "mobile-commands", category: "input", label: "モバイルコマンド", icon: Smartphone, adminOnly: true, keywords: ["端末", "コマンド"] },
+  { id: "mobile-commands", targetId: "mobile-commands", category: "admin", label: "モバイルコマンド", icon: Smartphone, adminOnly: true, keywords: ["端末", "コマンド"] },
   { id: "knowledge-sources", targetId: "knowledge-sources", category: "knowledge", label: "ナレッジソース", icon: Database, keywords: ["知識", "ソース"] },
   { id: "crawler-status", targetId: "crawler-status", category: "knowledge", label: "クローラーステータス", icon: Bug, keywords: ["クローラー"] },
   { id: "tool-permissions", targetId: "tool-permissions", category: "tool-permissions", label: "ツール権限", icon: ShieldCheck, keywords: ["権限"] },
   { id: "account-security", targetId: "password", category: "account", label: "アカウント", icon: KeyRound, keywords: ["個人設定", "セキュリティ"] },
   { id: "memory", targetId: "memory", category: "conversation", label: "メモリ", icon: Database },
   { id: "yomi-linter", targetId: "yomi-linter", category: "tts-yomi", label: "読み検出", icon: AudioLines },
-  { id: "yomi-dictionary", targetId: "yomi-dictionary", category: "tts-yomi", label: "読み辞書", icon: AudioLines },
-  { id: "yomi-candidates", targetId: "yomi-candidates", category: "tts-yomi", label: "読み候補", icon: AudioLines },
+  { id: "yomi-dictionary", targetId: "yomi-dictionary", category: "tts-yomi", label: "読み辞書", icon: AudioLines, adminOnly: true },
+  { id: "yomi-candidates", targetId: "yomi-candidates", category: "tts-yomi", label: "読み候補", icon: AudioLines, adminOnly: true },
+  { id: "drama3-runtime", targetId: "drama3-runtime", category: "tts-yomi", label: "Drama3-Japaneseサービス", icon: AudioLines, keywords: ["Drama3", "Drama 3", "GGUF", "TTS", "launcher", "サービスURL"] },
   { id: "editor-settings", targetId: "editor-settings", category: "appearance", label: "エディタ", icon: Keyboard, keywords: ["表示", "編集"] },
   {
     id: "file-transfer-compatibility",
@@ -234,16 +244,16 @@ export const SETTINGS_TARGET_REGISTRY: readonly SettingsTargetDefinition[] = [
   { id: "remote-server", targetId: "remote-server", category: "notifications", label: "外部AoiTalkサーバー", icon: Plug },
   { id: "spotify", targetId: "spotify", category: "integrations", label: "Spotify", icon: Plug },
   { id: "comfyui", targetId: "comfyui", category: "integrations", label: "ComfyUI", icon: Plug },
+  { id: "gpt-dots", targetId: "gpt-dots", category: "integrations", label: "GPT dots", icon: Plug, adminOnly: true, keywords: ["Slack", "DM", "dots", "GPT"] },
   { id: "cookie-management", targetId: "cookie-management", category: "integrations", label: "Cookie管理", icon: FileKey2 },
   { id: "password", targetId: "password", category: "account", label: "パスワード変更", icon: KeyRound },
   { id: "login-history", targetId: "login-history", category: "account", label: "ログイン履歴", icon: KeyRound, adminOnly: true },
+  { id: "provider-usage-limits", targetId: "provider-usage-limits", category: "account", label: "AI利用枠", icon: KeyRound, keywords: ["利用枠", "上限", "レート制限", "Codex", "Claude Code", "Grok", "Antigravity", "OpenAI", "OpenRouter", "無料枠", "quota"] },
   { id: "cost-dashboard", targetId: "cost-dashboard", category: "account", label: "利用状況", icon: KeyRound },
   { id: "user-management", targetId: "user-management", category: "admin", label: "ユーザー管理", icon: UserCog, adminOnly: true },
   { id: "user-export", targetId: "user-export", category: "admin", label: "ユーザーデータ", icon: UserCog, adminOnly: true },
   { id: "skills", targetId: "skills", category: "admin", label: "Skills", icon: UserCog, adminOnly: true },
-  { id: "heartbeats", targetId: "heartbeats", category: "admin", label: "Heartbeats", icon: UserCog, adminOnly: true },
-  { id: "verification-data", targetId: "verification-data", category: "admin", label: "Verification / Test Data", icon: UserCog, adminOnly: true },
-  { id: "command-workspace-unconfined", targetId: "command-workspace-unconfined", category: "admin", label: "コマンド作業場所の制限解除", icon: ShieldCheck, adminOnly: true, keywords: ["workspace", "allowlist", "harness"] },
+  { id: "verification-data", targetId: "verification-data", category: "admin", label: "検証・テストデータ", icon: UserCog, adminOnly: true, keywords: ["Verification", "Test Data", "検証データ"] },
   { id: "feedback", targetId: "feedback", category: "support", label: "フィードバック", icon: CircleHelp, adminOnly: true },
 ] as const;
 

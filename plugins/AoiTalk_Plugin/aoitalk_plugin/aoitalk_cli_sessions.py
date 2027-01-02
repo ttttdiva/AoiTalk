@@ -10,7 +10,6 @@ from __future__ import annotations
 import json
 import math
 import re
-import unicodedata
 from typing import Annotated, Any, Literal
 
 import httpx
@@ -21,13 +20,12 @@ from . import aoitalk, aoitalk_auth
 
 SESSION_ID_PATTERN = r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-5][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$"
 SESSION_ID_RE = re.compile(SESSION_ID_PATTERN)
-CURSOR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._~:/+=-]{0,511}$")
+CURSOR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._~:/+=-]{0,32767}$")
 MUSE_REMOTE_PROVIDER = "muse-remote"
 MUSE_REMOTE_EXECUTION_TARGET = "remote_muse"
 MUSE_REMOTE_SANDBOX = "remote_uncontrolled"
 PROVIDERS = {"codex-cli", "claude-cli", "grok-cli", "antigravity-cli", MUSE_REMOTE_PROVIDER}
 REMOTE_UNSUPPORTED_CREATE_FIELDS = frozenset({
-    "working_directory",
     "permission_mode",
     "allowed_capabilities",
     "model",
@@ -198,9 +196,9 @@ MESSAGES = {
     "agent_revision_pin_unavailable": "Agent revisionを固定できません。",
     "agent_revision_binding_required": "Agent revisionに対応するbindingが必要です。",
     "agent_revision_id_invalid": "agent_revision_idが無効です。",
-    "agent_route_mismatch": "provider/model/effortがAgentの正準routeと一致しません。",
+    "agent_route_mismatch": "provider/model/effortがAgentの正準routeと一致しません。Museはaoitalk_cli_session_listのmuse_agentsを確認してください。",
     "agent_scope_invalid": "Agentの実行scopeを検証できません。",
-    "agent_selection_denied": "Agentの選択権限を確認してください。",
+    "agent_selection_denied": "Agentの選択権限を確認してください。Museはaoitalk_cli_session_listのmuse_agentsで現在の候補を確認できます。",
     "agent_authority_unavailable": "Agent権限を確認できません。",
     "agent_authority_denied": "Agent authorityが拒否しました。",
     "agent_binding_denied": "Agent bindingを作成できません。",
@@ -428,6 +426,10 @@ def _session_error(exc: aoitalk.ClipError) -> CliSessionError:
                            local_hold=exc.local_hold)
 
 
+class _RawAttemptOutput(dict):
+    """Response containing the unmodified Attempt output stream."""
+
+
 async def _session(fn):
     try:
         settings = aoitalk.load_settings()
@@ -436,7 +438,12 @@ async def _session(fn):
     async with aoitalk_auth.client_for(CliSessionClient, settings, lambda c: c.login_cli_session(),
                                        _session_error,
                                        lambda e: isinstance(e, CliSessionError) and e.http_status == 401) as client:
-        return _sanitize(await fn(client), settings)
+        result = await fn(client)
+        clean = _sanitize(result, settings)
+        if isinstance(result, _RawAttemptOutput):
+            if "live_output" in result:
+                clean["live_output"] = result["live_output"]
+        return clean
 
 
 def _safe_key(value: Any) -> str | None:
@@ -729,21 +736,18 @@ async def aoitalk_cli_session_create(
         list[Literal["command_execute", "workspace_read", "workspace_write"]] | None,
         Field(min_length=1, max_length=3),
     ] = _MISSING,
-    execution_profile_id: Annotated[str | None, Field(min_length=1, max_length=64)] = None,
     role_context_mode: Literal["raw", "agent_role"] | None = None,
     agent_revision_id: Annotated[str | None, Field(min_length=36, max_length=36)] = None,
 ) -> dict[str, Any]:
     """Create a durable AoiTalk CLI continuation session; never starts a local CLI here.
 
     ``muse-remote`` is a server-owned remote route.  It accepts only the common
-    identity/idempotency fields plus optional title, execution profile, and role
+    identity/idempotency fields and working directory plus optional title and role
     context mode, and an optional explicit revision pin; the remote route fields
     are rejected when supplied, including explicit nulls.
     allowed_capabilities optionally narrows the session to a nonempty subset of the Agent's
     capability ceiling; omit it to keep the service default.
-    execution_profile_id optionally selects an AoiTalk execution profile by opaque id (1-64 chars, no
-    whitespace, sent exactly as given); omit it (or pass null) to keep the service default.
-    The Gateway only forwards it."""
+"""
     state = {"idempotency_key": idempotency_key if isinstance(idempotency_key, str) else None}
     attempted = False
     try:
@@ -762,7 +766,6 @@ async def aoitalk_cli_session_create(
 
         if provider == MUSE_REMOTE_PROVIDER:
             candidate_fields = {
-                "working_directory": working_directory,
                 "permission_mode": permission_mode,
                 "allowed_capabilities": allowed_capabilities,
                 "model": model,
@@ -785,14 +788,15 @@ async def aoitalk_cli_session_create(
                 "provider": provider,
                 "idempotency_key": key,
             }
+            if working_directory is not _MISSING and working_directory is not None:
+                body["working_directory"] = _absolute_directory(working_directory)
         else:
+            if working_directory is _MISSING or working_directory is None:
+                raise CliSessionError("invalid_input", detail="working_directory is required")
+            workspace = _absolute_directory(working_directory)
             if model is _MISSING or model is None:
                 raise CliSessionError("invalid_input", detail="model is required for local providers")
-            if working_directory is _MISSING or working_directory is None:
-                raise CliSessionError(
-                    "invalid_input", detail="working_directory is required for local providers")
             _bounded_text(model, "model", 160)
-            workspace = _absolute_directory(working_directory)
             effective_permission_mode = (
                 "native_default" if permission_mode is _MISSING else permission_mode
             )
@@ -815,14 +819,6 @@ async def aoitalk_cli_session_create(
                 raise CliSessionError("invalid_input",
                                       detail="allowed_capabilities must be 1-3 known capabilities")
             body["allowed_capabilities"] = list(allowed_capabilities)
-        if execution_profile_id is not None:
-            if not isinstance(execution_profile_id, str):
-                raise CliSessionError("invalid_input", detail="execution_profile_id must be a string")
-            if any(char.isspace() or unicodedata.category(char) == "Cc" for char in execution_profile_id):
-                raise CliSessionError("invalid_input",
-                                      detail="execution_profile_id must not contain whitespace or control characters")
-            body["execution_profile_id"] = _bounded_text(
-                execution_profile_id, "execution_profile_id", 64, allow_newlines=False)
         if role_context_mode is not None:
             body["role_context_mode"] = role_context_mode
         if agent_revision_id is not None:
@@ -852,7 +848,10 @@ async def aoitalk_cli_session_send(
     idempotency_key: Annotated[str, Field(min_length=1, max_length=128)],
     muse_tool_loop_opt_in: StrictBool = False,
 ) -> dict[str, Any]:
-    """Submit one raw user message; Muse scoped tools require explicit opt-in."""
+    """Submit a message and return its card ID using the server's current permissions.
+
+    muse_tool_loop_opt_in is a deprecated compatibility no-op.
+    """
     state = {"session_id": session_id, "idempotency_key": idempotency_key}
     attempted = False
     try:
@@ -864,9 +863,6 @@ async def aoitalk_cli_session_send(
         raw = _bounded_text(message, "message", MAX_MESSAGE_CHARS, allow_newlines=True)
         key = _key(idempotency_key)
         body: dict[str, Any] = {"message": raw, "idempotency_key": key}
-        # Keep the legacy wire body when opt-in is absent or explicitly false.
-        if muse_tool_loop_opt_in is True:
-            body["muse_tool_loop_opt_in"] = True
 
         async def send(client: CliSessionClient) -> dict[str, Any]:
             nonlocal attempted
@@ -890,7 +886,7 @@ async def aoitalk_cli_session_list(
         "waiting_approval", "disconnected", "interrupted", "cancelling", "cancelled",
     ] | None = None,
 ) -> dict[str, Any]:
-    """List durable CLI sessions without loading a provider or starting a turn."""
+    """List sessions and authorized muse_agents for muse-remote create. Historical session IDs do not establish current eligibility."""
     try:
         count = _limit(limit, 1, 200, "limit")
         params: dict[str, Any] = {"limit": count}
@@ -911,7 +907,7 @@ async def aoitalk_cli_session_list(
 
 
 async def aoitalk_cli_session_status(session_id: SessionId) -> dict[str, Any]:
-    """Read one CLI session status; this never reconnects or retries a provider turn."""
+    """Read session status and card ID without reconnecting or retrying a turn."""
     state = {"session_id": session_id}
     try:
         sid = _session_id(session_id)
@@ -959,25 +955,23 @@ async def aoitalk_cli_session_collect(
 
 async def aoitalk_cli_session_tail(
     session_id: SessionId,
-    after: Annotated[str | None, Field(max_length=512)] = None,
+    after: Annotated[str | None, Field(max_length=32768)] = None,
     limit: Annotated[int, Field(ge=1, le=500)] = 100,
 ) -> dict[str, Any]:
-    """Read a bounded event tail after an opaque per-session cursor."""
+    """Read the turns' events from a cursor. A finished turn's event holds its answer; live_output is the newest text of a running one."""
     state = {"session_id": session_id}
     try:
         sid = _session_id(session_id)
         cursor = _cursor(after)
-        count = _limit(limit, 1, 500, "limit")
-        params: dict[str, Any] = {"limit": count}
+        params: dict[str, Any] = {"limit": _limit(limit, 1, 500, "limit")}
         if cursor is not None:
             params["after"] = cursor
 
         async def read(client: CliSessionClient) -> dict[str, Any]:
             _, data = await client.call("GET", f"/api/cli-sessions/{sid}/events", params=params)
-            events = data.get("events")
-            if not isinstance(events, list):
+            if not isinstance(data.get("events"), list):
                 raise CliSessionError("server_error", detail="events must be an array")
-            return _public_success(data, session_id=sid, events=events[:count])
+            return _RawAttemptOutput(_public_success(data, session_id=sid, events=data["events"][:params["limit"]]))
 
         return await _session(read)
     except CliSessionError as exc:
@@ -985,7 +979,7 @@ async def aoitalk_cli_session_tail(
 
 
 async def aoitalk_cli_session_cancel(session_id: SessionId) -> dict[str, Any]:
-    """Request cancellation; a successful request is not terminal completion."""
+    """Cancel the running turn; a successful request is not terminal completion."""
     state = {"session_id": session_id}
     attempted = False
     try:

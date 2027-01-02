@@ -54,7 +54,7 @@ function buildMarkdown(pageId, nodesByParent, depth = 0) {
 }
 
 loadEnvFiles();
-const sql = postgres(getConnectionString(), { max: 1 });
+const sql = postgres(getConnectionString(), { max: 1, connection: { jit: "off" } });
 
 try {
   const pages = await sql`

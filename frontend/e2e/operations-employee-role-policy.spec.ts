@@ -1,7 +1,7 @@
 import { expect, test, type Page } from "@playwright/test";
 import { addAuthCookie, mockAuthenticatedApis } from "./support/auth";
 import { mockPersonaWorkspace } from "./support/persona-workspace-fixture";
-import type { EmployeeRevision } from "../src/lib/agent-employees-api";
+import type { AgentRevision } from "../src/lib/agents-api";
 
 const agent = { id: "role-employee", display_name: "広報社員", slug: "role-employee", state: "draft" };
 const endpoint = `/api/python-proxy/agents/${agent.id}/revisions`;
@@ -19,9 +19,9 @@ for (const width of [1440, 390]) {
   test(`role revisions preserve unset policies until explicitly edited at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: 900 });
     await addAuthCookie(page); await mockAuthenticatedApis(page); await mockPersonaWorkspace(page);
-    let revisions: EmployeeRevision[] = [{ id: "rev1", agent_id: agent.id, version: 1, display_name: agent.display_name,
+    let revisions: AgentRevision[] = [{ id: "rev1", agent_id: agent.id, version: 1, display_name: agent.display_name,
       mission: "提供資料の整理", responsibility_summary: "資料読取", operational_instructions: "根拠を確認",
-      legacy: { agent_team_id: "employee", execution_profile_id: "manual", allowed_subagent_ids: ["operator"] }, capability_ceiling: [],
+      capability_ceiling: [],
       budget_policy: {}, concurrency_policy: {}, wake_policy: { mode: "manual" } }];
     const writes: Record<string, unknown>[] = []; const errors: string[] = [];
     page.on("pageerror", error => errors.push(error.message));
@@ -30,7 +30,7 @@ for (const width of [1440, 390]) {
       if (path === endpoint) {
         if (request.method() === "POST") {
           const body = request.postDataJSON(); writes.push(body);
-          const saved = { ...body, id: `rev${body.version}`, agent_id: agent.id } as EmployeeRevision;
+          const saved = { ...body, id: `rev${body.version}`, agent_id: agent.id } as AgentRevision;
           revisions = [...revisions, saved];
           return route.fulfill({ status: 201, json: { revision: saved } });
         }

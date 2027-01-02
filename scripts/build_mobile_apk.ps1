@@ -503,12 +503,23 @@ function Write-ProcessOutput([psobject]$Response) {
 }
 
 function Invoke-Checked([string]$Executable, [string[]]$Arguments, [string]$WorkingDirectory = "", [switch]$LiveOutput) {
-    $response = Invoke-Process $Executable $Arguments $WorkingDirectory -LiveOutput:$LiveOutput
-    Write-ProcessOutput $response
-    if (-not $response.DrainComplete) { Stop-Launcher "Child command output drain timed out after its root exited" }
-    if (@($response.OwnedCleanupErrors).Count -gt 0) { Stop-Launcher ("Owned child cleanup failed: " + ($response.OwnedCleanupErrors -join "; ")) }
-    if ($response.ExitCode -ne 0) {
-        Stop-Launcher "Child command failed with exit code $($response.ExitCode)"
+    # Windows can temporarily retain a handle to a new Gradle transform.
+    # Retry in this same private snapshot only, before signing or publishing.
+    $isAssembly = [IO.Path]::GetFileName($Executable) -ieq 'gradlew.bat' -and
+        ':app:assembleRelease' -in $Arguments -and ':app:lintRelease' -in $Arguments -and
+        ':app:testReleaseUnitTest' -in $Arguments -and '--no-daemon' -in $Arguments
+    for ($attempt = 1; $attempt -le 4; $attempt++) {
+        $response = Invoke-Process $Executable $Arguments $WorkingDirectory -LiveOutput:($LiveOutput -and !$isAssembly)
+        Write-ProcessOutput $response
+        if (-not $response.DrainComplete) { Stop-Launcher "Child command output drain timed out after its root exited" }
+        if (@($response.OwnedCleanupErrors).Count -gt 0) { Stop-Launcher ("Owned child cleanup failed: " + ($response.OwnedCleanupErrors -join "; ")) }
+        if ($response.ExitCode -eq 0) { return }
+        if (!$isAssembly -or $attempt -eq 4 -or
+            $response.Stderr -notmatch 'Could not move temporary workspace .*[/\\]transforms[/\\].* to immutable location') {
+            Stop-Launcher "Child command failed with exit code $($response.ExitCode)"
+        }
+        [Console]::Error.WriteLine("[WARN] Gradle transform rename failed. Retrying all verification tasks in the same snapshot.")
+        Start-Sleep -Seconds (3 * $attempt)
     }
 }
 
@@ -532,60 +543,55 @@ function Invoke-GitUnchecked([string]$GitExe, [string]$Root, [string[]]$Argument
     return $response.ExitCode
 }
 
-function Assert-MobileExpo([psobject]$Expo, [string]$SourceLabel) {
-    if ($null -eq $Expo) { Stop-Launcher "Mobile app.json has no expo section: $SourceLabel" }
-    $version = [string]$Expo.version
-    if ($version -notmatch '^\d+\.\d+\.\d+$') {
-        Stop-Launcher "Mobile app.json has an invalid release version: $SourceLabel"
+function Assert-MobileConfig([psobject]$Config, [string]$SourceLabel) {
+    if ($null -eq $Config -or $Config.applicationId -cne 'com.aoitalk.mobile' -or
+        $Config.versionName -isnot [string] -or $Config.versionName -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+$') {
+        Stop-Launcher "Invalid Android identity at $SourceLabel"
     }
-    $versionCodeValue = $Expo.android.versionCode
-    $isJsonInteger = $versionCodeValue -is [System.SByte] -or $versionCodeValue -is [System.Byte] -or
-        $versionCodeValue -is [System.Int16] -or $versionCodeValue -is [System.UInt16] -or
-        $versionCodeValue -is [System.Int32] -or $versionCodeValue -is [System.UInt32] -or
-        $versionCodeValue -is [System.Int64] -or $versionCodeValue -is [System.UInt64]
-    if (-not $isJsonInteger -or $versionCodeValue -lt 1 -or $versionCodeValue -gt [int32]::MaxValue) {
-        Stop-Launcher "Mobile app.json versionCode must be a positive 32-bit JSON integer: $SourceLabel"
+    $code = $Config.versionCode
+    if (($code -isnot [int] -and $code -isnot [long]) -or $code -lt 1 -or $code -gt 2100000000) {
+        Stop-Launcher "Invalid Android versionCode at $SourceLabel"
     }
-    $package = [string]$Expo.android.package
-    if ($package -notmatch '^[A-Za-z][A-Za-z0-9_]*(?:\.[A-Za-z][A-Za-z0-9_]*)+$') {
-        Stop-Launcher "Mobile app.json has an invalid Android package: $SourceLabel"
-    }
-    return $Expo
+    return $Config
 }
 
-function Get-AppExpo([string]$GitExe, [string]$Root, [string]$Revision) {
-    $spec = "{0}:mobile/app.json" -f $Revision
-    $raw = Invoke-Git $GitExe $Root @("show", $spec)
-    try { $expo = ($raw | ConvertFrom-Json).expo } catch {
-        Stop-Launcher "mobile/app.json at $Revision is invalid"
+function Get-ReleaseConfig([string]$GitExe, [string]$Root, [string]$Revision, [switch]$Historical) {
+    $path = 'apps/mobile/release.json'
+    if ($Historical -and !(Invoke-Git $GitExe $Root @('ls-tree','--name-only',$Revision,'--',$path))) {
+        # Historical baselines predate the native Android project.
+        $raw = Invoke-Git $GitExe $Root @('show',($Revision + ':mobile/app.json'))
+        $old = ($raw | ConvertFrom-Json).expo
+        return Assert-MobileConfig ([pscustomobject]@{
+            applicationId = $old.android.package
+            versionName = $old.version
+            versionCode = $old.android.versionCode
+        }) $Revision
     }
-    return Assert-MobileExpo $expo $Revision
+    $raw = Invoke-Git $GitExe $Root @('show',($Revision + ':' + $path))
+    return Assert-MobileConfig ($raw | ConvertFrom-Json) $Revision
 }
 
-function Get-AppExpoFromFile([string]$Root) {
-    $path = Join-Path $Root "mobile\app.json"
-    try {
-        $expo = ((Get-Content -LiteralPath $path -Raw -Encoding UTF8) | ConvertFrom-Json).expo
-    } catch {
-        Stop-Launcher "Snapshot mobile/app.json is invalid"
-    }
-    return Assert-MobileExpo $expo $path
+function Get-ReleaseConfigFromFile([string]$Root) {
+    $path = Join-Path $Root 'apps\mobile\release.json'
+    Assert-RegularFile $path
+    $config = Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json
+    return Assert-MobileConfig $config $path
 }
 
 function Select-AutomaticBase([string]$GitExe, [string]$Root, [string]$Target) {
-    $targetExpo = Get-AppExpo $GitExe $Root $Target
+    $targetConfig = Get-ReleaseConfig $GitExe $Root $Target
     try {
-        $targetVersion = [version]$targetExpo.version
-        $targetCode = [int]$targetExpo.android.versionCode
+        $targetVersion = [version]$targetConfig.versionName
+        $targetCode = [int]$targetConfig.versionCode
     } catch {
-        Stop-Launcher "Snapshot mobile/app.json has an invalid release version"
+        Stop-Launcher "Snapshot apps/mobile/release.json has an invalid release version"
     }
     $revisions = (Invoke-Git $GitExe $Root @("rev-list", "--first-parent", $Target)).Split([Environment]::NewLine, [StringSplitOptions]::RemoveEmptyEntries)
     foreach ($revision in @($revisions | Select-Object -Skip 1)) {
         try {
-            $expo = Get-AppExpo $GitExe $Root $revision
-            $version = [version]$expo.version
-            $code = [int]$expo.android.versionCode
+            $config = Get-ReleaseConfig $GitExe $Root $revision -Historical
+            $version = [version]$config.versionName
+            $code = [int]$config.versionCode
         } catch {
             Stop-Launcher "Could not inspect the first-parent Mobile release base candidate $revision"
         }
@@ -761,6 +767,60 @@ function Assert-WorkspaceIdentity([psobject]$Workspace) {
     return $marker
 }
 
+function Recover-AbandonedWorkspace([string]$RepositoryRoot, [string]$LocalRoot, $Roles, [string]$LockPath) {
+    # Only recover the launcher-owned layout, never an unmarked directory or
+    # another live invocation. The original exclusive lock must be acquirable.
+    $markerPath = Join-Path $Roles.Temp ".aoitalk-launcher-owner.json"
+    if (-not (Test-Path -LiteralPath $markerPath -PathType Leaf)) { return }
+    foreach ($path in @($Roles.Values)) {
+        Assert-SafeOwnedPath $path $LocalRoot $RepositoryRoot
+        Assert-NoReparseAncestors $path
+    }
+    Assert-RegularFile $markerPath
+    Assert-RegularFile $LockPath
+    try {
+        $lock = [System.IO.File]::Open($LockPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+    } catch {
+        Stop-Launcher "Another Mobile launcher owns the serialized temporary workspace"
+    }
+    try {
+        if ($lock.Length -ne 0) { Stop-Launcher "Abandoned Mobile launcher lock is not an owned empty lock" }
+        $marker = Get-Content -LiteralPath $markerPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($marker.nonce -notmatch '^[0-9a-f]{32}$' -or $marker.cleanup -ne "exact-owned-roots-only" -or [int]$marker.parent_pid -le 0) {
+            Stop-Launcher "Abandoned Mobile launcher identity is invalid"
+        }
+        $workspace = [pscustomobject]@{
+            RepositoryRoot = Full-Path $RepositoryRoot
+            LocalRoot = Full-Path $LocalRoot
+            Temp = Full-Path $Roles.Temp
+            Gradle = Full-Path $Roles.Gradle
+            Npm = Full-Path $Roles.Npm
+            Snapshot = Full-Path $Roles.Snapshot
+            LockPath = Full-Path $LockPath
+            MarkerPath = Full-Path $markerPath
+            Nonce = [string]$marker.nonce
+        }
+        [void](Assert-WorkspaceIdentity $workspace)
+        $processes = @(Get-CimInstance -ClassName Win32_Process -ErrorAction Stop)
+        if ($processes.Count -eq 0) { Stop-Launcher "Cannot verify abandoned Mobile launcher processes" }
+        $ownerPid = [int]$marker.parent_pid
+        foreach ($process in $processes) {
+            if ([int]$process.ProcessId -eq $ownerPid -or [int]$process.ParentProcessId -eq $ownerPid -or
+                ([int]$process.ProcessId -ne $PID -and
+                 ([string]$process.CommandLine).IndexOf($LocalRoot, [StringComparison]::OrdinalIgnoreCase) -ge 0)) {
+                Stop-Launcher "Abandoned Mobile launcher still has a live owner or workspace user"
+            }
+        }
+        foreach ($path in @($Roles.Snapshot, $Roles.Npm, $Roles.Gradle, $Roles.Temp)) {
+            Remove-OwnedTree $path
+        }
+        [Console]::Out.WriteLine("[INFO] Recovered abandoned Mobile launcher workspace")
+    } finally {
+        $lock.Dispose()
+    }
+    Remove-Item -LiteralPath $LockPath -Force -ErrorAction Stop
+}
+
 function New-Workspace([string]$RepositoryRoot) {
     $resolver = Join-Path $RepositoryRoot "scripts\resolve_release_work_root.ps1"
     Assert-RegularFile $resolver
@@ -776,6 +836,7 @@ function New-Workspace([string]$RepositoryRoot) {
         Snapshot = Join-Path $localRoot "as"
     }
     $lockPath = Join-Path $localRoot "at.lock"
+    Recover-AbandonedWorkspace $RepositoryRoot $localRoot $roles $lockPath
     foreach ($path in @($roles.Values)) {
         Assert-SafeOwnedPath $path $localRoot $RepositoryRoot
         if ($null -ne (Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue)) {
@@ -818,6 +879,7 @@ function New-Workspace([string]$RepositoryRoot) {
         Write-Utf8NoBom $markerPath (($marker | ConvertTo-Json -Depth 4) + [Environment]::NewLine)
         $env:TEMP = Full-Path $roles.Temp
         $env:TMP = Full-Path $roles.Temp
+        $env:TMPDIR = Full-Path $roles.Temp
         $script:JobTrackingReady = $true
         return [pscustomobject]@{
             RepositoryRoot = Full-Path $RepositoryRoot
@@ -893,7 +955,10 @@ function Prepare-Snapshot([psobject]$Workspace, [string]$RepositoryRoot, [string
         if ($branchCheck.ExitCode -ne 0) { Stop-Launcher "QA candidate branch name is invalid" }
         if ($QaRevision -notmatch $script:Sha40Pattern) { Stop-Launcher "QA source revision must be a complete SHA" }
     }
-    $cloneArguments = @("clone", "--quiet", "--no-checkout", "--no-tags", "--no-local", "--dissociate", "--single-branch", "--branch", "main")
+    # Git 2.49+ can fetch a fixed revision without creating a local main ref.
+    # This is a read-only release snapshot, not a checkout for integration.
+    # Keep the Job ref guard enabled even while building from the snapshot.
+    $cloneArguments = @("clone", "--quiet", "--no-checkout", "--no-tags", "--no-local", "--dissociate", "--revision", "refs/heads/main")
     if (Test-Path -LiteralPath $RepositoryRoot -PathType Container) {
         $cloneArguments += @("--reference-if-able", $RepositoryRoot)
     }
@@ -960,8 +1025,37 @@ function Prepare-Snapshot([psobject]$Workspace, [string]$RepositoryRoot, [string
     }
 }
 
+# CLI agent runners can omit standard Windows environment variables. Resolve
+# only the well-known OS installation folders needed by the child build;
+# never import arbitrary parent environment variables or credentials.
+function Initialize-WindowsBuildFolders {
+    $folders = @{
+        'ProgramFiles' = 'ProgramFiles'
+        'ProgramFiles(x86)' = 'ProgramFilesX86'
+        'ProgramW6432' = 'ProgramFiles'
+        'CommonProgramFiles' = 'CommonProgramFiles'
+        'CommonProgramFiles(x86)' = 'CommonProgramFilesX86'
+        'CommonProgramW6432' = 'CommonProgramFiles'
+        'LOCALAPPDATA' = 'LocalApplicationData'
+        'SystemRoot' = 'Windows'
+    }
+    foreach ($name in $folders.Keys) {
+        if (-not [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name, 'Process'))) {
+            continue
+        }
+        $folder = [Environment]::GetFolderPath([Environment+SpecialFolder]$folders[$name])
+        if (-not [string]::IsNullOrWhiteSpace($folder) -and (Test-Path -LiteralPath $folder -PathType Container)) {
+            [Environment]::SetEnvironmentVariable($name, $folder, 'Process')
+        }
+    }
+}
+
 function Set-ChildBuildEnvironment([psobject]$Workspace, [string]$RepositoryRoot, [string]$GitExe, [psobject]$Snapshot, [string]$PythonPath, [string]$ReleaseBase) {
+    Initialize-WindowsBuildFolders
     if ([string]::IsNullOrWhiteSpace($env:JAVA_HOME)) {
+        if ([string]::IsNullOrWhiteSpace($env:ProgramFiles)) {
+            Stop-Launcher "ProgramFiles could not be resolved; specify JAVA_HOME"
+        }
         $microsoftRoot = Join-Path $env:ProgramFiles "Microsoft"
         $javaCandidates = @()
         if (Test-Path -LiteralPath $microsoftRoot -PathType Container) {
@@ -1002,18 +1096,15 @@ function Set-ChildBuildEnvironment([psobject]$Workspace, [string]$RepositoryRoot
     $env:AOITALK_TEMP_BASE = $Workspace.Temp
     $env:TEMP = $Workspace.Temp
     $env:TMP = $Workspace.Temp
+    $env:TMPDIR = $Workspace.Temp
     $env:GRADLE_USER_HOME = $Workspace.Gradle
     $env:npm_config_cache = $Workspace.Npm
     $env:NPM_CONFIG_CACHE = $Workspace.Npm
     $env:AOITALK_MOBILE_RELEASE_BASE = $ReleaseBase
     $env:AOITALK_BUILD_ONLY = "1"
     $env:RELEASE_TARGET = "main"
-    if ([string]::IsNullOrWhiteSpace($env:REACT_NATIVE_ARCHITECTURES)) {
-        $env:REACT_NATIVE_ARCHITECTURES = "arm64-v8a"
-    }
-    $env:NODE_ENV = "production"
     $jdkTmp = (Full-Path $Workspace.Temp).Replace('\', '/')
-    $jdkTmpOption = '-Djdk.net.unixdomain.tmpdir="' + $jdkTmp + '"'
+    $jdkTmpOption = '-Djdk.net.unixdomain.tmpdir="' + $jdkTmp + '" -Djava.io.tmpdir="' + $jdkTmp + '"'
     $env:_JAVA_OPTIONS = $jdkTmpOption
     $env:GRADLE_OPTS = $jdkTmpOption
 }
@@ -1082,236 +1173,58 @@ function Invoke-CanonicalPython([string]$PythonPath, [string]$ScriptPath, [strin
     Invoke-Checked $PythonPath (@($ScriptPath) + $Arguments)
 }
 
-function Invoke-StageRuntime([string]$PythonPath, [string]$SourceRoot, [string]$BuildRoot) {
-    $scriptPath = Join-Path $SourceRoot "scripts\stage_mobile_runtime.py"
-    Invoke-CanonicalPython $PythonPath $scriptPath @("--source-root", (Join-Path $SourceRoot "resources\seethrough-rig\runtime"), "--build-root", $BuildRoot)
-}
-
-function Invoke-StageChatBackground([string]$PythonPath, [string]$SourceRoot, [string]$BuildRoot) {
-    $scriptPath = Join-Path $SourceRoot "scripts\stage_chat_background.py"
-    Invoke-CanonicalPython $PythonPath $scriptPath @("--source-root", (Join-Path $SourceRoot "resources\chat-background"), "--build-root", $BuildRoot)
-}
-
-function Invoke-StageShared([string]$PythonPath, [string]$SourceRoot, [string]$BuildRoot) {
-    $scriptPath = Join-Path $SourceRoot "scripts\stage_mobile_shared.py"
-    Invoke-CanonicalPython $PythonPath $scriptPath @("--source-root", (Join-Path $SourceRoot "shared"), "--build-root", $BuildRoot)
-}
-
-function Replace-TextFile([string]$Path, [scriptblock]$Transform) {
-    Assert-RegularFile $Path
-    $content = Get-Content -LiteralPath $Path -Raw -Encoding UTF8
-    $newContent = & $Transform $content
-    Write-Utf8NoBom $Path ([string]$newContent)
-}
-
 function Invoke-NativeSnapshotBuild([string]$SourceRoot, [psobject]$Workspace, [string]$PythonPath, [string]$GitExe, [psobject]$Snapshot) {
     Assert-InternalIdentity $SourceRoot $GitExe
-    $mobileDir = Join-Path $SourceRoot "mobile"
-    $buildRoot = Join-Path $Workspace.Temp "m"
-    $androidDir = Join-Path $buildRoot "android"
-    $stage = Join-Path $Workspace.Temp "k"
-    $apkName = $script:ApkName
-    $expo = Get-AppExpoFromFile $SourceRoot
-    $version = [string]$expo.version
-    $versionCode = [string]$expo.android.versionCode
+    $android = Join-Path $SourceRoot 'apps\mobile'
+    $config = Get-ReleaseConfigFromFile $SourceRoot
+    $version = $config.versionName
+    $code = [string]$config.versionCode
     $artifactDir = Join-Path $SourceRoot ("artifacts\releases\mobile\v{0}" -f $version)
-    $apkPath = Join-Path $artifactDir $apkName
-    [Console]::Out.WriteLine(("[INFO] Mobile APK stage: version={0} versionCode={1}" -f $version, $versionCode))
-    if (-not (Test-Path -LiteralPath $artifactDir -PathType Container)) { Ensure-Directory $artifactDir }
-    Invoke-CanonicalPython $PythonPath (Join-Path $SourceRoot "scripts\mobile_release_manifest.py") @("preflight", "--project-root", $SourceRoot, "--apk-path", (Join-Path $artifactDir "__preflight__.apk"))
-    Invoke-CanonicalPython $PythonPath (Join-Path $SourceRoot "scripts\mobile_release_manifest.py") @("invalidate", "--project-root", $SourceRoot, "--apk-path", $apkPath)
-
-    $robocopy = Resolve-TrustedTool "robocopy" $SourceRoot
-    $exclude = Join-Path $mobileDir "modules\apk-installer\android\build"
-    [Console]::Out.WriteLine("[INFO] Mobile APK stage: copy source workspace")
-    $copyResponse = Invoke-Process $robocopy @($mobileDir, $buildRoot, "/E", "/XD", "node_modules", ".expo", $exclude) -LiveOutput
-    Write-ProcessOutput $copyResponse
-    $copyCode = $copyResponse.ExitCode
-    if ($copyCode -ge 8) { Stop-Launcher "Mobile workspace copy failed with robocopy exit code $copyCode" }
-    Assert-RegularFile (Join-Path $buildRoot "modules\apk-installer\android\src\main\java\expo\modules\apkinstaller\ApkInstallerModule.kt")
-    Invoke-StageRuntime $PythonPath $SourceRoot $Workspace.Temp
-    Invoke-StageChatBackground $PythonPath $SourceRoot $Workspace.Temp
-    Invoke-StageShared $PythonPath $SourceRoot $Workspace.Temp
-
-    $npm = Resolve-TrustedTool "npm" $SourceRoot
-    $npx = Resolve-TrustedTool "npx" $SourceRoot
-    [Console]::Out.WriteLine("[INFO] Mobile APK stage: install dependencies and generate Android project")
-    Invoke-Checked $npm @("ci") $buildRoot -LiveOutput
-    Invoke-Checked $npx @("expo", "prebuild", "--platform", "android", "--clean") $buildRoot -LiveOutput
-
-    if ($null -ne (Get-Item -LiteralPath $stage -Force -ErrorAction SilentlyContinue)) { Remove-OwnedTree $stage }
-    Ensure-Directory $stage
-    $autolinking = Join-Path $buildRoot "node_modules\@react-native\gradle-plugin\react-native-gradle-plugin\src\main\kotlin\com\facebook\react\tasks\GenerateAutolinkingNewArchitecturesFileTask.kt"
-    Replace-TextFile $autolinking { param($content) $content.Replace('${libraryName}_autolinked_build', '${libraryName.take(12)}_autolinked_build') }
-
-    $nodeModules = Join-Path $buildRoot "node_modules"
-    $cmakeSourceStage = '${CMAKE_CURRENT_SOURCE_DIR}/.aoitalk-cmake-stage'
-    $keyboard = Join-Path $buildRoot "node_modules\react-native-keyboard-controller\android\src\main\jni\CMakeLists.txt"
-    $keyboardStageDir = Join-Path (Split-Path -Parent $keyboard) ".aoitalk-cmake-stage"
-    if (-not (Is-Under $keyboardStageDir $nodeModules) -or (Test-Path -LiteralPath $keyboardStageDir)) { Stop-Launcher "Keyboard-controller relative CMake stage is outside the owned package root or already exists" }
-    Replace-TextFile $keyboard {
-        param($content)
-        $needle = 'file(GLOB LIB_CODEGEN_SRCS CONFIGURE_DEPENDS ${LIB_ANDROID_GENERATED_JNI_DIR}/*.cpp ${LIB_ANDROID_GENERATED_COMPONENTS_DIR}/*.cpp)'
-        if (-not $content.Contains($needle)) { Stop-Launcher "Keyboard-controller CMake marker was not found" }
-        $custom = $cmakeSourceStage + '/custom'
-        $codegen = $cmakeSourceStage + '/codegen'
-        $nl = [Environment]::NewLine
-        $q = [char]34
-        $block = $needle + $nl + $nl + 'file(GLOB LIB_CUSTOM_HEADERS CONFIGURE_DEPENDS ${LIB_COMMON_COMPONENTS_DIR}/*.h)' + $nl + 'file(GLOB LIB_CODEGEN_HEADERS CONFIGURE_DEPENDS ${LIB_ANDROID_GENERATED_JNI_DIR}/*.h ${LIB_ANDROID_GENERATED_COMPONENTS_DIR}/*.h)' + $nl + ('file(MAKE_DIRECTORY ' + $q + $custom + $q + ' ' + $q + $codegen + $q + ')') + $nl + ('file(COPY ${LIB_CUSTOM_SRCS} ${LIB_CUSTOM_HEADERS} DESTINATION ' + $q + $custom + $q + ')') + $nl + ('file(COPY ${LIB_CODEGEN_SRCS} ${LIB_CODEGEN_HEADERS} DESTINATION ' + $q + $codegen + $q + ')') + $nl + ('file(GLOB LIB_CUSTOM_SRCS CONFIGURE_DEPENDS ' + $q + $custom + '/*.cpp' + $q + ')') + $nl + ('file(GLOB LIB_CODEGEN_SRCS CONFIGURE_DEPENDS ' + $q + $codegen + '/*.cpp' + $q + ')')
-        return $content.Replace($needle, $block)
+    $apk = Join-Path $artifactDir $script:ApkName
+    $manifest = Join-Path $SourceRoot 'scripts\mobile_release_manifest.py'
+    $verify = Join-Path $SourceRoot 'scripts\verify_mobile_apk.ps1'
+    $sign = Join-Path $SourceRoot 'scripts\sign_mobile_apk.ps1'
+    $wrapper = Join-Path $android 'gradlew.bat'
+    $properties = Join-Path $android 'gradle\wrapper\gradle-wrapper.properties'
+    foreach ($file in @($manifest,$verify,$sign,$wrapper,$properties,(Join-Path $android 'gradle\wrapper\gradle-wrapper.jar'))) {
+        Assert-RegularFile $file
     }
+    $distribution = @(Get-Content -LiteralPath $properties -Encoding UTF8 | Where-Object { $_ -match '^distributionUrl=' })
+    $checksum = @(Get-Content -LiteralPath $properties -Encoding UTF8 | Where-Object { $_ -match '^distributionSha256Sum=' })
+    if ($distribution.Count -ne 1 -or $distribution[0] -cne 'distributionUrl=https\://services.gradle.org/distributions/gradle-8.14.3-bin.zip' -or
+        $checksum.Count -ne 1 -or $checksum[0] -cne 'distributionSha256Sum=bd71102213493060956ec229d946beee57158dbd89d0e62b91bca0fa2c5f3531') {
+        Stop-Launcher 'Compose Gradle wrapper version or distribution checksum differs from the approved snapshot.'
+    }
+    Assert-NoReparseAncestors $artifactDir
+    Ensure-Directory $artifactDir
+    if ($null -ne (Get-Item -LiteralPath $apk -Force -ErrorAction SilentlyContinue)) {
+        Stop-Launcher 'Signed APK path already exists in the build snapshot.'
+    }
+    $baseArguments = @('--project-root',$SourceRoot,'--apk-path',$apk)
+    Invoke-CanonicalPython $PythonPath $manifest (@('preflight') + $baseArguments)
+    Invoke-CanonicalPython $PythonPath $manifest (@('invalidate') + $baseArguments)
+    [Console]::Out.WriteLine(("[INFO] Compose release version={0} versionCode={1}" -f $version,$code))
+    Invoke-Checked $wrapper @(':app:lintRelease',':app:testReleaseUnitTest',':app:assembleRelease',
+        '--no-daemon','--max-workers=2','--console=plain','-Pandroid.builder.sdkDownload=false') $android -LiveOutput
 
-    $workletsGradle = Join-Path $nodeModules "react-native-worklets\android\build.gradle"
-    $workletsCmakeStage = Join-Path $stage "worklets-cmake"
-    $workletsModuleBuild = Join-Path $nodeModules "react-native-worklets\android\build"
-    if (-not (Is-Under $workletsCmakeStage $stage) -or (Is-Under $workletsCmakeStage $workletsModuleBuild)) { Stop-Launcher "Worklets CMake staging directory is outside the owned short staging root" }
-    $workletsCmakeStage = (Full-Path $workletsCmakeStage).Replace('\', '/')
-    Replace-TextFile $workletsGradle {
-        param($content)
-        if ([regex]::Matches($content, '(?m)^android\s*\{').Count -ne 1 -or [regex]::Matches($content, '(?i)\bbuildStagingDirectory\b').Count -ne 0) { Stop-Launcher "Worklets Gradle Android marker was not found or a staging override already exists" }
-        $newline = if ($content.Contains(([string][char]13) + ([string][char]10))) { ([string][char]13) + ([string][char]10) } else { [string][char]10 }
-        if (-not $content.EndsWith($newline)) { $content += $newline }
-        $stagePathGradle = "'" + $workletsCmakeStage.Replace("'", "\'") + "'"
-        $block = @(
-            'android {'
-            '    externalNativeBuild {'
-            '        cmake {'
-            ('            buildStagingDirectory ' + $stagePathGradle)
-            '        }'
-            '    }'
-            '}'
-        ) -join $newline
-        return $content + $block + $newline
-    }
-
-    $reanimatedGradle = Join-Path $nodeModules "react-native-reanimated\android\build.gradle"
-    $reanimatedCmakeStage = Join-Path $stage "reanimated-cmake"
-    $reanimatedModuleBuild = Join-Path $nodeModules "react-native-reanimated\android\build"
-    if (-not (Is-Under $reanimatedCmakeStage $stage) -or (Is-Under $reanimatedCmakeStage $reanimatedModuleBuild)) { Stop-Launcher "Reanimated CMake staging directory is outside the owned short staging root" }
-    $reanimatedCmakeStage = (Full-Path $reanimatedCmakeStage).Replace('\', '/')
-    Replace-TextFile $reanimatedGradle {
-        param($content)
-        if ([regex]::Matches($content, '(?m)^android\s*\{').Count -ne 1 -or [regex]::Matches($content, '(?i)\bbuildStagingDirectory\b').Count -ne 0) { Stop-Launcher "Reanimated Gradle Android marker was not found or a staging override already exists" }
-        $newline = if ($content.Contains(([string][char]13) + ([string][char]10))) { ([string][char]13) + ([string][char]10) } else { [string][char]10 }
-        if (-not $content.EndsWith($newline)) { $content += $newline }
-        $stagePathGradle = "'" + $reanimatedCmakeStage.Replace("'", "\'") + "'"
-        $block = @(
-            'android {'
-            '    externalNativeBuild {'
-            '        cmake {'
-            ('            buildStagingDirectory ' + $stagePathGradle)
-            '        }'
-            '    }'
-            '}'
-        ) -join $newline
-        return $content + $block + $newline
-    }
-
-    $expoModulesCoreGradle = Join-Path $nodeModules "expo-modules-core\android\build.gradle"
-    $expoModulesCoreCmakeStage = Join-Path $stage "expo-modules-core-cmake"
-    $expoModulesCoreModuleBuild = Join-Path $nodeModules "expo-modules-core\android\build"
-    if (-not (Is-Under $expoModulesCoreCmakeStage $stage) -or (Is-Under $expoModulesCoreCmakeStage $expoModulesCoreModuleBuild)) { Stop-Launcher "Expo-modules-core CMake staging directory is outside the owned short staging root" }
-    $expoModulesCoreCmakeStage = (Full-Path $expoModulesCoreCmakeStage).Replace('\', '/')
-    Replace-TextFile $expoModulesCoreGradle {
-        param($content)
-        if ([regex]::Matches($content, '(?m)^android\s*\{').Count -ne 1 -or [regex]::Matches($content, '(?i)\bbuildStagingDirectory\b').Count -ne 0) { Stop-Launcher "Expo-modules-core Gradle Android marker was not found or a staging override already exists" }
-        $newline = if ($content.Contains(([string][char]13) + ([string][char]10))) { ([string][char]13) + ([string][char]10) } else { [string][char]10 }
-        if (-not $content.EndsWith($newline)) { $content += $newline }
-        $stagePathGradle = "'" + $expoModulesCoreCmakeStage.Replace("'", "\'") + "'"
-        $block = @(
-            'android {'
-            '    externalNativeBuild {'
-            '        cmake {'
-            ('            buildStagingDirectory ' + $stagePathGradle)
-            '        }'
-            '    }'
-            '}'
-        ) -join $newline
-        return $content + $block + $newline
-    }
-    foreach ($target in @(
-        @((Join-Path $nodeModules "react-native-safe-area-context\android\src\main\jni\CMakeLists.txt"), "safeareacontext"),
-        @((Join-Path $nodeModules "react-native-screens\android\src\main\jni\CMakeLists.txt"), "rnscreens")
-    )) {
-        $path = [string]$target[0]
-        $label = [string]$target[1]
-        $moduleStageDir = Join-Path (Split-Path -Parent $path) ".aoitalk-cmake-stage"
-        if (-not (Is-Under $moduleStageDir $nodeModules) -or (Test-Path -LiteralPath $moduleStageDir)) { Stop-Launcher "${label} relative CMake stage is outside the owned package root or already exists" }
-        Replace-TextFile $path {
-            param($content)
-            $needle = if ($label -eq "rnscreens") { 'file(GLOB LIB_CODEGEN_SRCS CONFIGURE_DEPENDS ${LIB_ANDROID_GENERATED_COMPONENTS_DIR}/*.cpp)' } else { 'file(GLOB LIB_CODEGEN_SRCS CONFIGURE_DEPENDS ${LIB_ANDROID_GENERATED_JNI_DIR}/*.cpp ${LIB_ANDROID_GENERATED_COMPONENTS_DIR}/*.cpp)' }
-            if (-not $content.Contains($needle)) { Stop-Launcher "Codegen CMake marker was not found: $path" }
-            $custom = $cmakeSourceStage + '/' + $label + '-custom'
-            $codegen = $cmakeSourceStage + '/' + $label + '-codegen'
-            $nl = [Environment]::NewLine
-            $q = [char]34
-            $block = $needle + $nl + $nl + 'file(GLOB LIB_CUSTOM_HEADERS CONFIGURE_DEPENDS *.h ${LIB_COMMON_DIR}/react/renderer/components/${LIB_LITERAL}/*.h ${LIB_COMMON_DIR}/react/renderer/components/${LIB_LITERAL}/utils/*.h)' + $nl + 'file(GLOB LIB_CODEGEN_HEADERS CONFIGURE_DEPENDS ${LIB_ANDROID_GENERATED_JNI_DIR}/*.h ${LIB_ANDROID_GENERATED_COMPONENTS_DIR}/*.h)' + $nl + ('file(MAKE_DIRECTORY ' + $q + $custom + $q + ' ' + $q + $codegen + $q + ')') + $nl + ('file(COPY ${LIB_CUSTOM_SRCS} ${LIB_CUSTOM_HEADERS} DESTINATION ' + $q + $custom + $q + ')') + $nl + ('file(GLOB LIB_CUSTOM_SRCS CONFIGURE_DEPENDS ' + $q + $custom + '/*.cpp' + $q + ')') + $nl + ('include_directories(' + $q + $custom + $q + ')') + $nl + ('file(COPY ${LIB_CODEGEN_SRCS} ${LIB_CODEGEN_HEADERS} DESTINATION ' + $q + $codegen + $q + ')') + $nl + ('file(GLOB LIB_CODEGEN_SRCS CONFIGURE_DEPENDS ' + $q + $codegen + '/*.cpp' + $q + ')')
-            return $content.Replace($needle, $block)
-        }
-    }
-
-    $gradleProperties = Join-Path $androidDir "gradle.properties"
-    Replace-TextFile $gradleProperties {
-        param($content)
-        $jdkTmp = (Full-Path $Workspace.Temp).Replace('\', '/')
-        $content = [regex]::Replace($content, '(?m)^org\.gradle\.jvmargs=.*$', ('org.gradle.jvmargs=-Xmx4g -Djdk.net.unixdomain.tmpdir="' + $jdkTmp + '"'))
-        $line = 'android.packagingOptions.pickFirsts=**/libreactnative.so'
-        if ($content -notmatch '(?m)^android\.packagingOptions\.pickFirsts=\*\*/libreactnative\.so$') {
-            if (-not $content.EndsWith([Environment]::NewLine)) { $content += [Environment]::NewLine }
-            $content += $line + [Environment]::NewLine
-        }
-        return $content
-    }
-    $appGradle = Join-Path $androidDir "app\build.gradle"
-    $appCmakeStage = Join-Path $stage "app-cmake"
-    $appModuleBuild = Join-Path $androidDir "app\build"
-    if (-not (Is-Under $appCmakeStage $stage) -or (Is-Under $appCmakeStage $appModuleBuild)) { Stop-Launcher "App CMake staging directory is outside the owned short staging root" }
-    $appCmakeStage = (Full-Path $appCmakeStage).Replace('\', '/')
-    Replace-TextFile $appGradle {
-        param($content)
-        if ([regex]::Matches($content, '(?m)^android\s*\{').Count -ne 1 -or [regex]::Matches($content, '(?i)\bbuildStagingDirectory\b').Count -ne 0) { Stop-Launcher "App Gradle Android marker was not found or a staging override already exists" }
-        $newline = if ($content.Contains(([string][char]13) + ([string][char]10))) { ([string][char]13) + ([string][char]10) } else { [string][char]10 }
-        if (-not $content.EndsWith($newline)) { $content += $newline }
-        $content = [regex]::Replace($content, '(?m)^\s*cliFile = new File\(\["node", "--print", "require\.resolve\(''@expo/cli'', \{ paths: \[require\.resolve\(''expo/package\.json''\) \]\}\)"\]\.execute\(null, rootDir\)\.text\.trim\(\)\)$', '    cliFile = new File(rootDir, "../node_modules/expo/node_modules/@expo/cli/build/bin/cli")')
-        $content += $newline + ('android.defaultConfig.externalNativeBuild.cmake.arguments.add(' + [char]34 + '-DCMAKE_OBJECT_PATH_MAX=128' + [char]34 + ')') + $newline
-        $stagePathGradle = "'" + $appCmakeStage.Replace("'", "\'") + "'"
-        $block = @(
-            'android {'
-            '    externalNativeBuild {'
-            '        cmake {'
-            ('            buildStagingDirectory ' + $stagePathGradle)
-            '        }'
-            '    }'
-            '}'
-        ) -join $newline
-        return $content + $block + $newline
-    }
-    $wrapper = Join-Path $androidDir "gradle\wrapper\gradle-wrapper.properties"
-    Replace-TextFile $wrapper {
-        param($content)
-        $matches = [regex]::Matches($content, '(?m)^distributionUrl=(?<url>[^\r\n]+)\r?$')
-        $expected = 'https\://services.gradle.org/distributions/gradle-8.14.3-bin.zip'
-        if ($matches.Count -ne 1 -or $matches[0].Groups['url'].Value -cne $expected) { Stop-Launcher "Unexpected generated Gradle wrapper distribution; refusing an unreviewed upgrade" }
-        $content = [regex]::Replace($content, '(?m)^distributionSha256Sum=[^\r\n]*(?:\r?\n|$)', '')
-        $content = [regex]::Replace($content, '(?m)^distributionUrl=[^\r\n]+', 'distributionUrl=https\://services.gradle.org/distributions/gradle-9.1.0-bin.zip')
-        $newline = if ($content.Contains(([string][char]13) + ([string][char]10))) { ([string][char]13) + ([string][char]10) } else { [string][char]10 }
-        $content = [regex]::Replace($content, '[\r\n]*$', '') + $newline
-        return $content + 'distributionSha256Sum=a17ddd85a26b6a7f5ddb71ff8b05fc5104c0202c6e64782429790c933686c806' + $newline
-    }
-
-    $gradlew = Join-Path $androidDir "gradlew.bat"
-    $arch = $env:REACT_NATIVE_ARCHITECTURES
-    [Console]::Out.WriteLine(("[INFO] Mobile APK stage: Gradle assembleRelease architectures={0}" -f $arch))
-    Invoke-Checked $gradlew @("assembleRelease", "--stacktrace", "--no-daemon", "--max-workers=1", "-Pkotlin.incremental=false", "-PreactNativeArchitectures=$arch") $androidDir -LiveOutput
-    $builtApk = Join-Path $androidDir "app\build\outputs\apk\release\app-release.apk"
-    Assert-RegularFile $builtApk
-    $powershell = Resolve-TrustedTool "powershell" $SourceRoot
-    Invoke-Checked $powershell @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", (Join-Path $SourceRoot "scripts\verify_mobile_apk.ps1"), "-ApkPath", $builtApk, "-ExpectedVersion", $version, "-ExpectedVersionCode", $versionCode)
-    if (-not (Test-Path -LiteralPath $artifactDir -PathType Container)) { Ensure-Directory $artifactDir }
-    Copy-Item -LiteralPath $builtApk -Destination $apkPath -Force
-    Invoke-Checked $powershell @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", (Join-Path $SourceRoot "scripts\verify_mobile_apk.ps1"), "-ApkPath", $apkPath, "-ExpectedVersion", $version, "-ExpectedVersionCode", $versionCode)
-    Invoke-CanonicalPython $PythonPath (Join-Path $SourceRoot "scripts\mobile_release_manifest.py") @("write", "--project-root", $SourceRoot, "--apk-path", $apkPath)
-    return [pscustomobject]@{ Version = $version; VersionCode = [int]$versionCode; ApkPath = $apkPath; ManifestPath = "$apkPath.manifest.json"; QaPath = "$apkPath.qa-approved.json" }
+    $unsigned = Join-Path $android 'app\build\outputs\apk\release\app-release-unsigned.apk'
+    Assert-RegularFile $unsigned
+    $unsignedSha256 = Get-JsonSha256 $unsigned
+    $pwsh = Resolve-TrustedTool 'pwsh' $SourceRoot
+    $inspection = @('-NoProfile','-NonInteractive','-File',$verify,'-ApkPath',$unsigned,
+        '-ExpectedVersion',$version,'-ExpectedVersionCode',$code,'-VerificationPython',$PythonPath,'-RequireUnsigned')
+    Invoke-Checked $pwsh $inspection $SourceRoot
+    Assert-RegularFile $unsigned
+    if ((Get-JsonSha256 $unsigned) -cne $unsignedSha256) { Stop-Launcher 'Unsigned APK changed during inspection.' }
+    Assert-InternalIdentity $SourceRoot $GitExe
+    Invoke-CanonicalPython $PythonPath $manifest (@('preflight') + $baseArguments)
+    Assert-RegularFile $unsigned
+    if ((Get-JsonSha256 $unsigned) -cne $unsignedSha256) { Stop-Launcher 'Unsigned APK changed before signing.' }
+    Invoke-Checked $pwsh @('-NoProfile','-NonInteractive','-File',$sign,
+        '-UnsignedApk',$unsigned,'-UnsignedSha256',$unsignedSha256,'-ApkPath',$apk) $SourceRoot
+    Assert-RegularFile $apk
+    Invoke-CanonicalPython $PythonPath $manifest (@('write') + $baseArguments)
+    return [pscustomobject]@{ Version = $version; VersionCode = [int]$code; ApkPath = $apk; ManifestPath = "$apk.manifest.json"; QaPath = "$apk.qa-approved.json" }
 }
 
 function Read-ArtifactManifest([string]$Path, [string]$SourceRoot, [string]$SourceSha) {
@@ -1408,8 +1321,8 @@ function Copy-ArtifactTransaction([psobject]$Workspace, [string]$OriginalRoot, [
 function Invoke-PublishOnly([psobject]$Workspace, [string]$OriginalRoot, [string]$GitExe, [string]$PythonPath, [psobject]$Snapshot) {
     if ($env:AOITALK_BUILD_ONLY -eq "1") { Stop-Launcher "-PublishOnly cannot be combined with AOITALK_BUILD_ONLY=1" }
     if ($env:AOITALK_MOBILE_QA_BUILD -eq "1") { Stop-Launcher "QA branch-build cannot be combined with -PublishOnly" }
-    $expo = Get-AppExpo $GitExe $Workspace.Snapshot $Snapshot.SourceSha
-    $version = [string]$expo.version
+    $config = Get-ReleaseConfig $GitExe $Workspace.Snapshot $Snapshot.SourceSha
+    $version = [string]$config.versionName
     $sourceDir = Join-Path $Workspace.Snapshot ("artifacts\releases\mobile\v{0}" -f $version)
     Ensure-Directory $sourceDir
     $originalDir = Join-Path $OriginalRoot ("artifacts\releases\mobile\v{0}" -f $version)
@@ -1424,7 +1337,39 @@ function Invoke-PublishOnly([psobject]$Workspace, [string]$OriginalRoot, [string
     Copy-Item -LiteralPath $originalApk -Destination (Join-Path $sourceDir $script:ApkName) -Force
     Copy-Item -LiteralPath $originalManifest -Destination (Join-Path $sourceDir "$script:ApkName.manifest.json") -Force
     Copy-Item -LiteralPath $originalQa -Destination (Join-Path $sourceDir "$script:ApkName.qa-approved.json") -Force
-    Invoke-CanonicalPython $PythonPath (Join-Path $Workspace.Snapshot "scripts\mobile_release_manifest.py") @("validate", "--project-root", $Workspace.Snapshot, "--apk-path", (Join-Path $sourceDir $script:ApkName))
+    $apk = Join-Path $sourceDir $script:ApkName
+    $validator = Join-Path $Workspace.Snapshot "scripts\mobile_release_manifest.py"
+    Assert-RegularFile $validator
+    $output = Invoke-Captured $PythonPath @('-B', $validator, 'validate', '--project-root', $Workspace.Snapshot, '--apk-path', $apk) $Workspace.Snapshot
+    $lines = @($output -split '\r?\n')
+    if ($lines.Count -ne 2 -or $lines[1] -cne 'MOBILE_ARTIFACT_VALIDATED=True') {
+        Stop-Launcher 'The canonical release validator did not confirm approval.'
+    }
+    $approval = $lines[0] | ConvertFrom-Json
+    $verifiedDigest = $approval.artifact_sha256
+    $verifiedSize = $approval.bytes
+    if ($verifiedDigest -isnot [string] -or $verifiedDigest -cnotmatch '^[a-f0-9]{64}\z' -or
+        ($verifiedSize -isnot [long] -and $verifiedSize -isnot [int]) -or $verifiedSize -le 0 -or
+        $approval.version -cne $version -or $approval.version_code -ne $config.versionCode -or
+        $approval.current_validated_revision -cne $Snapshot.SourceSha) {
+        Stop-Launcher 'Invalid or stale Mobile approval evidence.'
+    }
+
+    # The validator bound these values to both the immutable manifest and QA
+    # approval. Never promote a later read of the path to a new trust anchor.
+    Assert-RegularFile $apk
+    $guard = [IO.File]::Open($apk, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+    try {
+        if ($guard.Length -ne $verifiedSize -or (Get-JsonSha256 $apk) -cne $verifiedDigest) {
+            Stop-Launcher 'APK differs from the approved digest or byte count.'
+        }
+        Publish-ApprovedPackage $apk $version $verifiedDigest $verifiedSize $OriginalRoot $Workspace.Snapshot
+    } finally {
+        $guard.Dispose()
+    }
+}
+
+function Publish-ApprovedPackage([string]$apk, [string]$version, [string]$verifiedDigest, [long]$verifiedSize, [string]$OriginalRoot, [string]$SourceRoot) {
     $gh = Resolve-TrustedTool "gh" $OriginalRoot
     Invoke-Checked $gh @("auth", "status", "-h", "github.com")
     $releaseView = Invoke-Process $gh @("release", "view", ("v{0}" -f $version), "--repo", $script:ReleaseRepo)
@@ -1436,17 +1381,38 @@ function Invoke-PublishOnly([psobject]$Workspace, [string]$OriginalRoot, [string
     }
     $releaseExists = $releaseView.ExitCode -eq 0
     if ($releaseExists -and $env:ALLOW_SAME_VERSION_RELEASE -ne "1") { Stop-Launcher "Release v$version already exists; explicit same-version overwrite is required" }
-    $apk = Join-Path $sourceDir $script:ApkName
+    if ((Get-Item -LiteralPath $apk).Length -ne $verifiedSize -or (Get-JsonSha256 $apk) -cne $verifiedDigest) {
+        Stop-Launcher 'APK changed before upload.'
+    }
     if ($releaseExists) {
         Invoke-Checked $gh @("release", "upload", ("v{0}" -f $version), $apk, "--clobber", "--repo", $script:ReleaseRepo)
     } else {
         $releaseLabel = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String("44Oq44Oq44O844K5"))
         $releaseNotes = ("v{0} {1}" -f $version, $releaseLabel)
+        if (-not [string]::IsNullOrWhiteSpace($env:NOTES_FILE)) {
+            Assert-RegularFile $env:NOTES_FILE
+            $releaseNotes = (Get-Content -LiteralPath $env:NOTES_FILE -Encoding UTF8 -Raw).Trim()
+            if (-not $releaseNotes) { Stop-Launcher 'Release notes must not be empty.' }
+        }
         Invoke-Checked $gh @("release", "create", ("v{0}" -f $version), $apk, "--repo", $script:ReleaseRepo, "--target", "main", "--title", ("v{0}" -f $version), "--notes", $releaseNotes)
     }
+    # Never advertise the new version if the release asset did not reach
+    # GitHub intact. The REST digest is computed by the receiving side.
+    $tag = "v$version"
+    $expectedUrl = "https://github.com/$script:ReleaseRepo/releases/download/$tag/$script:ApkName"
+    $released = Invoke-Captured $gh @('api', "repos/$script:ReleaseRepo/releases/tags/$tag") | ConvertFrom-Json
+    $published = @($released.assets | Where-Object { $_.name -ceq $script:ApkName })
+    if ($released.tag_name -cne $tag -or $published.Count -ne 1 -or
+        $published[0].state -cne 'uploaded' -or
+        ($published[0].size -isnot [long] -and $published[0].size -isnot [int]) -or
+        $published[0].size -ne $verifiedSize -or (Get-Item -LiteralPath $apk).Length -ne $verifiedSize -or
+        $published[0].digest -cne "sha256:$verifiedDigest" -or $published[0].browser_download_url -cne $expectedUrl -or
+        (Get-JsonSha256 $apk) -cne $verifiedDigest) {
+        Stop-Launcher 'Uploaded APK differs from the verified local package. latest.json was not updated.'
+    }
     $today = (Get-Date -Format yyyy-MM-dd)
-    $publisher = Join-Path $Workspace.Snapshot "scripts\publish_latest_json.ps1"
-    $publisherArguments = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $publisher, "-Version", $version, "-Repo", $script:ReleaseRepo, "-ApkName", $script:ApkName, "-Today", $today)
+    $publisher = Join-Path $SourceRoot "scripts\publish_latest_json.ps1"
+    $publisherArguments = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $publisher, "-Version", $version, "-Repo", $script:ReleaseRepo, "-ApkName", $script:ApkName, "-Today", $today, "-ApkPath", $apk)
     if (-not [string]::IsNullOrWhiteSpace($env:NOTES_FILE)) {
         Assert-RegularFile $env:NOTES_FILE
         $publisherArguments += @("-NotesFile", $env:NOTES_FILE)
@@ -1457,6 +1423,14 @@ function Invoke-PublishOnly([psobject]$Workspace, [string]$OriginalRoot, [string
     try {
         $env:PATH = $trustedGhDirectory + [System.IO.Path]::PathSeparator + $oldPath
         Invoke-Checked $publisherPowerShell $publisherArguments
+        $content = Invoke-Captured $gh @('api', "repos/$script:ReleaseRepo/contents/latest.json?ref=main", '--jq', '.content')
+        $latest = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($content)) | ConvertFrom-Json
+        $mobile = $latest.mobile
+        if ($mobile.version -cne $version -or $mobile.url -cne $expectedUrl -or
+            $mobile.date -cne $today -or [string]::IsNullOrWhiteSpace($mobile.notes) -or
+            ($mobile.bytes -isnot [int] -and $mobile.bytes -isnot [long]) -or $mobile.bytes -ne $verifiedSize) {
+            Stop-Launcher 'Published latest.json does not match the verified release asset.'
+        }
     } finally {
         $env:PATH = $oldPath
     }
@@ -1507,8 +1481,6 @@ if ($InternalBuild) {
 }
 
 $pythonPath = Join-Path $originalRoot "venv\Scripts\python.exe"
-Assert-RegularFile $pythonPath
-
 $workspace = $null
 $result = 1
 try {
@@ -1524,6 +1496,7 @@ try {
     $qaBranch = if ($qaBuild) { [string]$env:AOITALK_MOBILE_QA_BRANCH } else { "" }
     $qaRevision = if ($qaBuild) { [string]$env:AOITALK_MOBILE_QA_SOURCE_REVISION } else { "" }
     if ($qaBuild -and ([string]::IsNullOrWhiteSpace($qaBranch) -or [string]::IsNullOrWhiteSpace($qaRevision))) { Stop-Launcher "QA branch-build requires an explicit branch and source revision" }
+    Assert-RegularFile $pythonPath
     if ($qaBuild) { Assert-QALaunchCheckout $gitExe $originalRoot $qaBranch $qaRevision }
     $workspace = New-Workspace $originalRoot
     $origin = (Invoke-Git $gitExe $originalRoot @("config", "--local", "--get", "remote.origin.url")).Trim()
@@ -1545,8 +1518,8 @@ try {
         if (@($childResponse.OwnedCleanupErrors).Count -gt 0) { $result = 1; Stop-Launcher ("Fixed snapshot APK child cleanup failed: " + ($childResponse.OwnedCleanupErrors -join "; ")) }
         $childCode = $childResponse.ExitCode
         if ($childCode -ne 0) { $result = $childCode; Stop-Launcher "Fixed snapshot APK build failed with exit code $childCode" }
-        $expo = Get-AppExpoFromFile $workspace.Snapshot
-        $artifact = Copy-ArtifactTransaction $workspace $originalRoot $workspace.Snapshot ([string]$expo.version) $snapshot.SourceSha $qaBuild
+        $config = Get-ReleaseConfigFromFile $workspace.Snapshot
+        $artifact = Copy-ArtifactTransaction $workspace $originalRoot $workspace.Snapshot ([string]$config.versionName) $snapshot.SourceSha $qaBuild
         Write-Output ("Built and verified local APK: " + $artifact)
     }
     $result = 0

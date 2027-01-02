@@ -17,6 +17,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Separator } from "@/components/ui/separator";
+import { describeSettingsSaveError } from "@/components/settings/settings-connection";
 import { formatBytes } from "@/lib/utils";
 
 interface OllamaStatus {
@@ -88,9 +89,7 @@ export function OllamaSection() {
       try {
         return await pyFetch<OllamaModelsResponse>("/ollama/models");
       } catch (error) {
-        toast.error(
-          error instanceof Error ? error.message : "Failed to load Ollama models",
-        );
+        toast.error("Ollama のモデル一覧を取得できませんでした");
         return dataRef.current;
       }
     },
@@ -138,16 +137,15 @@ export function OllamaSection() {
         if (next.done) {
           setPulling(false);
           if (next.error) {
-            toast.error(next.error);
+            toast.error(describeSettingsSaveError(new Error(next.error), "モデルのダウンロードに失敗しました"));
           } else {
-            toast.success(`${next.model} downloaded`);
+            toast.success(`${next.model} をダウンロードしました`);
             void loadModels();
           }
         }
       } catch (error) {
         setPulling(false);
-        const message =
-          error instanceof Error ? error.message : "Failed to poll Ollama pull";
+        const message = "ダウンロードの状況を取得できませんでした";
         setTask((current) =>
           current?.task_id === task.task_id
             ? { ...current, status: "error", message, done: true, error: message }
@@ -169,12 +167,10 @@ export function OllamaSection() {
         body: JSON.stringify({ model }),
       });
       setTask(started);
-      toast.success(`Started downloading ${model}`);
+      toast.success(`${model} のダウンロードを開始しました`);
     } catch (error) {
       setPulling(false);
-      toast.error(
-        error instanceof Error ? error.message : "Failed to start download",
-      );
+      toast.error(describeSettingsSaveError(error, "ダウンロードを開始できませんでした"));
     }
   }, [modelInput]);
 
@@ -241,14 +237,13 @@ export function OllamaSection() {
               <RefreshCcw
                 className={`mr-1 size-3 ${loading ? "animate-spin" : ""}`}
               />
-              Refresh
+              更新
             </Button>
           </div>
 
           {status && !status.available && (
             <p className="text-xs text-destructive">
-              Ollama is not reachable at {status.base_url}
-              {status.error ? `: ${status.error}` : ""}
+              Ollama に接続できません（{status.base_url}）
             </p>
           )}
 
@@ -257,7 +252,7 @@ export function OllamaSection() {
               <div className="flex items-center justify-between gap-3 text-xs">
                 <span className="font-medium">{task.model}</span>
                 <Badge variant={task.error ? "destructive" : "secondary"}>
-                  {task.status}
+                  {task.error ? "失敗" : task.done ? "完了" : "ダウンロード中"}
                 </Badge>
               </div>
               <div className="h-2 overflow-hidden rounded bg-muted">
@@ -267,14 +262,14 @@ export function OllamaSection() {
                 />
               </div>
               <div className="flex justify-between gap-3 text-xs text-muted-foreground">
-                <span>{task.message || task.status}</span>
+                <span>{/[぀-ヿ㐀-鿿]/.test(task.message ?? "") ? task.message : ""}</span>
                 <span>
                   {percent}% {formatBytes(task.completed)} /{" "}
                   {formatBytes(task.total)}
                 </span>
               </div>
               {task.error && (
-                <p className="text-xs text-destructive">{task.error}</p>
+                <p className="text-xs text-destructive">{describeSettingsSaveError(new Error(task.error), "ダウンロードに失敗しました")}</p>
               )}
             </div>
           )}

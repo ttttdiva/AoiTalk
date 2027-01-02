@@ -3,7 +3,8 @@
     [Parameter(Mandatory = $true)][string]$Repo,
     [Parameter(Mandatory = $true)][string]$ApkName,
     [Parameter(Mandatory = $true)][string]$Today,
-    [string]$NotesFile = ""
+    [string]$NotesFile = "",
+    [Parameter(Mandatory = $true)][string]$ApkPath
 )
 
 $ErrorActionPreference = "Stop"
@@ -16,13 +17,25 @@ if ($NotesFile -and (Test-Path -LiteralPath $NotesFile)) {
     $notes = "v$Version リリース"
 }
 
-$payload = @{
-    mobile = @{
-        version = $Version
-        url     = "https://github.com/$Repo/releases/download/v$Version/$ApkName"
-        notes   = $notes
-        date    = $Today
-    }
+$mobile = [ordered]@{
+    version = $Version
+    url     = "https://github.com/$Repo/releases/download/v$Version/$ApkName"
+    notes   = $notes
+    date    = $Today
+}
+
+if (-not (Test-Path -LiteralPath $ApkPath -PathType Leaf)) {
+    throw "APK path does not point to a regular file: $ApkPath"
+}
+$apkFile = Get-Item -LiteralPath $ApkPath -Force
+$apkBytes = [int64]$apkFile.Length
+if ($apkBytes -le 0) {
+    throw "APK must contain a positive byte count: $ApkPath"
+}
+$mobile.bytes = $apkBytes
+
+$payload = [ordered]@{
+    mobile = $mobile
 }
 $json = $payload | ConvertTo-Json -Depth 3
 $bytes = [System.Text.Encoding]::UTF8.GetBytes($json)

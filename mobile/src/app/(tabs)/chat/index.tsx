@@ -1,4 +1,6 @@
+import { workspacePalette } from "../../../components/workspace-palette";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { jobWorkSessionOf } from "../../../features/jobs/work-session";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import {
   BackHandler,
@@ -54,7 +56,7 @@ import {
   toggleSessionSelection,
 } from "../../../features/conversation/session-selection";
 import type { ConversationSession } from "../../../types/api";
-import { chatApi, type ConversationSearchResult } from "../../../lib/chat-api";
+import { chatApi, type ConversationSearchResult, type GroupUserCandidate } from "../../../lib/chat-api";
 import { ConversationHistoryFilter } from "../../../components/conversation-history-filter";
 
 const CHAT_HISTORY_FILTER_KEY = "aoitalk-chat-history-status";
@@ -114,7 +116,17 @@ export default function ChatListScreen() {
   const [groupSelectedCharacters, setGroupSelectedCharacters] = useState<string[]>([]);
   const [groupCreating, setGroupCreating] = useState(false);
   const groupCreatingRef = useRef(false);
+  const [groupUsers, setGroupUsers] = useState<GroupUserCandidate[]>([]);
+  const [groupSelectedUsers, setGroupSelectedUsers] = useState<string[]>([]);
+  const [groupTotalUsers, setGroupTotalUsers] = useState(0);
+  const [groupProjectReadable, setGroupProjectReadable] = useState(true);
+  const [groupProjectDetached, setGroupProjectDetached] = useState(false);
+  // Project付きでの作成失敗（actor read-only等）。失敗後に行き止まりに
+  // せず、同じ選択のままProjectを外して作成できる導線を示す。
+  const [groupCreateFailedWithProject, setGroupCreateFailedWithProject] =
+    useState(false);
   const loadRequestRef = useRef(0);
+  const invitationRefreshInFlight = useRef(false);
   const focusedRef = useRef(false);
   const screenEpochRef = useRef(0);
   const reloadAfterDeleteRef = useRef(false);
@@ -270,6 +282,16 @@ export default function ChatListScreen() {
         if (requestId !== loadRequestRef.current) return;
       }
 
+      if (localSessions?.length && !invitationRefreshInFlight.current) {
+        // A new invitation has no existing local row to update. Refresh in
+        // the background without waiting for unrelated global sync tasks.
+        invitationRefreshInFlight.current = true;
+        void conversationsRepo.listSessions(selectedProjectId, { forceRefresh: true })
+          .then(applyList)
+          .catch(() => { /* Keep the local list available offline. */ })
+          .finally(() => { invitationRefreshInFlight.current = false; });
+      }
+
       syncTaskRef.current = scheduleSyncAfterInteractions(async () => {
         if (requestId !== loadRequestRef.current) return;
         try {
@@ -293,7 +315,20 @@ export default function ChatListScreen() {
         void loadSessions({ localOnly: true });
       });
       void loadSessions();
+      let active = true;
+      // Membership invitations do not yet have a push event. Poll only while
+      // this screen is focused; repository checks connectivity and token.
+      const interval = setInterval(() => {
+        if (!active || deletingRef.current || invitationRefreshInFlight.current) return;
+        invitationRefreshInFlight.current = true;
+        void conversationsRepo.listSessions(selectedProjectId, { forceRefresh: true })
+          .then(() => { if (active) void loadSessions({ localOnly: true }); })
+          .catch(() => { /* Keep the local history while offline. */ })
+          .finally(() => { invitationRefreshInFlight.current = false; });
+      }, 30_000);
       return () => {
+        active = false;
+        clearInterval(interval);
         unsubscribe();
         focusedRef.current = false;
         screenEpochRef.current += 1;
@@ -311,7 +346,7 @@ export default function ChatListScreen() {
         syncTaskRef.current = null;
         clearSelection();
       };
-    }, [loadSessions, clearSelection]),
+    }, [loadSessions, clearSelection, selectedProjectId]),
   );
 
   const onRefresh = async () => {
@@ -379,6 +414,37 @@ export default function ChatListScreen() {
     }
   }, [router, selectedProjectId]);
 
+  const reloadGroupUsers = useCallback((projectId: string | null) => {
+    setGroupPickerLoading(true);
+    setGroupPickerError(null);
+    void chatApi
+      .listGroupUserCandidates(projectId)
+      .then((candidates) => {
+        setGroupUsers(candidates.users);
+        setGroupTotalUsers(candidates.total);
+        setGroupProjectReadable(candidates.project_readable);
+      })
+      .catch((error) =>
+        setGroupPickerError(
+          error instanceof Error
+            ? error.message
+            : "ユーザー候補を取得できませんでした。",
+        ),
+      )
+      .finally(() => setGroupPickerLoading(false));
+  }, []);
+
+  const detachGroupProject = useCallback(() => {
+    setGroupProjectDetached(true);
+    setGroupCreateFailedWithProject(false);
+    reloadGroupUsers(null);
+  }, [reloadGroupUsers]);
+
+  const attachGroupProject = useCallback(() => {
+    setGroupProjectDetached(false);
+    reloadGroupUsers(selectedProjectId ?? null);
+  }, [reloadGroupUsers, selectedProjectId]);
+
   const openGroupPicker = useCallback(() => {
     if (!isAuthenticated) {
       setCreateChatError("グループチャットにはログインが必要です。");
@@ -389,7 +455,13 @@ export default function ChatListScreen() {
     setGroupPickerError(null);
     setGroupCharacters([]);
     setGroupSelectedCharacters([]);
-    void characterApi
+    setGroupUsers([]);
+    setGroupSelectedUsers([]);
+    setGroupProjectDetached(false);
+    setGroupCreateFailedWithProject(false);
+    setGroupTotalUsers(0);
+    setGroupProjectReadable(true);
+    const loadCharacters = characterApi
       .list()
       .catch(() => characterApi.getOfflineList(false))
       .then((characters) => {
@@ -402,7 +474,6 @@ export default function ChatListScreen() {
           ),
         );
         setGroupCharacters(slugs);
-        setGroupSelectedCharacters(slugs.slice(0, 2));
       })
       .catch((error) =>
         setGroupPickerError(
@@ -410,9 +481,25 @@ export default function ChatListScreen() {
             ? error.message
             : "キャラクター一覧を取得できませんでした。",
         ),
-      )
-      .finally(() => setGroupPickerLoading(false));
-  }, [isAuthenticated]);
+      );
+    const loadUsers = chatApi
+      .listGroupUserCandidates(selectedProjectId ?? null)
+      .then((candidates) => {
+        setGroupUsers(candidates.users);
+        setGroupTotalUsers(candidates.total);
+        setGroupProjectReadable(candidates.project_readable);
+      })
+      .catch((error) =>
+        setGroupPickerError(
+          error instanceof Error
+            ? error.message
+            : "ユーザー候補を取得できませんでした。",
+        ),
+      );
+    void Promise.all([loadCharacters, loadUsers]).finally(() =>
+      setGroupPickerLoading(false),
+    );
+  }, [isAuthenticated, selectedProjectId]);
 
   const createGroupChat = useCallback(async () => {
     if (groupCreatingRef.current) return;
@@ -421,15 +508,34 @@ export default function ChatListScreen() {
         groupSelectedCharacters.map((item) => item.trim()).filter(Boolean),
       ),
     );
+    const selectedUsers = Array.from(
+      new Set(groupSelectedUsers.map((item) => item.trim()).filter(Boolean)),
+    );
     if (!isAuthenticated) {
       setGroupPickerError("グループチャットにはログインが必要です。");
       return;
     }
-    if (selectedCharacters.length < 2) {
+    // 自分が自動参加するため、自分+招待1名で2名になる。
+    if (selectedCharacters.length + selectedUsers.length < 1) {
       setGroupPickerError(
-        "グループチャットには2人以上のキャラクターを選択してください。",
+        "グループチャットには自分以外に1人以上の参加者が必要です。キャラクターまたはユーザーを選択してください。",
       );
       return;
+    }
+    const effectiveProjectId = groupProjectDetached
+      ? null
+      : (selectedProjectId ?? null);
+    if (effectiveProjectId) {
+      const ineligible = groupUsers.filter(
+        (user) =>
+          selectedUsers.includes(user.id) && user.eligible === false,
+      );
+      if (ineligible.length > 0) {
+        setGroupPickerError(
+          `選択中の${ineligible[0].display_name || ineligible[0].username}はこのProjectでは送信できません。Projectを外して開始してください。`,
+        );
+        return;
+      }
     }
 
     groupCreatingRef.current = true;
@@ -438,7 +544,8 @@ export default function ChatListScreen() {
     try {
       const result = await chatApi.createGroupSession(
         selectedCharacters,
-        selectedProjectId ?? null,
+        effectiveProjectId,
+        selectedUsers,
       );
       await applyForegroundConversationSessions([result.session]);
       setSessions((previous) => [
@@ -457,11 +564,22 @@ export default function ChatListScreen() {
       setGroupPickerError(
         error instanceof Error ? error.message : "グループチャットの作成に失敗しました。",
       );
+      if (effectiveProjectId) {
+        setGroupCreateFailedWithProject(true);
+      }
     } finally {
       groupCreatingRef.current = false;
       setGroupCreating(false);
     }
-  }, [groupSelectedCharacters, isAuthenticated, router, selectedProjectId]);
+  }, [
+    groupSelectedCharacters,
+    groupSelectedUsers,
+    groupUsers,
+    groupProjectDetached,
+    isAuthenticated,
+    router,
+    selectedProjectId,
+  ]);
 
   const handleDelete = async () => {
     if (deletingRef.current || !focusedRef.current) return;
@@ -679,7 +797,7 @@ export default function ChatListScreen() {
       <Checkbox.Android
         status={selectedSessionIds.has(sessionId) ? "checked" : "unchecked"}
         color="#c4b5fd"
-        uncheckedColor="#a6adc8"
+        uncheckedColor={workspacePalette.muted}
         disabled={deleting}
       />
     </View>
@@ -707,7 +825,7 @@ export default function ChatListScreen() {
     const anchor = (
       <IconButton
         icon="dots-vertical"
-        iconColor="#a6adc8"
+        iconColor={workspacePalette.muted}
         size={22}
         accessibilityLabel={`${item.title || "無題の会話"}の操作`}
         onPress={(event) => {
@@ -810,7 +928,7 @@ export default function ChatListScreen() {
     <List.Item
       {...sessionInteraction(item.id)}
       testID={`chat-session-${item.id}`}
-      title={item.title || "New conversation"}
+      title={`${jobWorkSessionOf(item) ? "[作業] " : ""}${item.title || "New conversation"}`}
       titleStyle={styles.sessionTitle}
       description={
         item.last_activity
@@ -848,6 +966,21 @@ export default function ChatListScreen() {
     />
   );
 
+  const groupSelectedTotal =
+    groupSelectedCharacters.length + groupSelectedUsers.length;
+  // 自分が自動参加するため、自分+招待1名で2名になる。
+  const groupCanCreate = groupSelectedTotal >= 1;
+  const groupEffectiveProjectId = groupProjectDetached
+    ? null
+    : (selectedProjectId ?? null);
+  const groupIneligibleSelected = groupUsers.filter(
+    (user) => groupSelectedUsers.includes(user.id) && user.eligible === false,
+  );
+  const groupHasIneligibleSelection =
+    groupEffectiveProjectId !== null && groupIneligibleSelected.length > 0;
+  const groupProjectUnreadable =
+    groupEffectiveProjectId !== null && !groupProjectReadable;
+
   return (
     <View style={styles.container}>
       <ScreenHeader
@@ -858,7 +991,7 @@ export default function ChatListScreen() {
         right={selectionMode ? (
           <IconButton
             icon="close"
-            iconColor="#cdd6f4"
+            iconColor={workspacePalette.text}
             style={styles.headerIconButton}
             accessibilityLabel="複数選択を終了"
             disabled={deleting}
@@ -873,7 +1006,7 @@ export default function ChatListScreen() {
             />
             <IconButton
               icon="account-multiple-plus-outline"
-              iconColor="#cdd6f4"
+              iconColor={workspacePalette.text}
               style={styles.headerIconButton}
               accessibilityLabel="新規グループチャット"
               disabled={!isAuthenticated || deleting}
@@ -881,7 +1014,7 @@ export default function ChatListScreen() {
             />
             <IconButton
               icon={searchVisible ? "magnify-close" : "magnify"}
-              iconColor="#cdd6f4"
+              iconColor={workspacePalette.text}
               style={styles.headerIconButton}
               accessibilityLabel="会話を検索"
               disabled={deleting}
@@ -902,7 +1035,7 @@ export default function ChatListScreen() {
             mode="android"
             position="leading"
             color="#c4b5fd"
-            uncheckedColor="#a6adc8"
+            uncheckedColor={workspacePalette.muted}
             labelStyle={styles.sessionTitle}
             style={styles.selectAll}
             disabled={deleting || visibleSessionIds.length === 0}
@@ -996,7 +1129,7 @@ export default function ChatListScreen() {
           onPress={() => void createRegularChat()}
           disabled={creatingChat}
           loading={creatingChat}
-          color="#cdd6f4"
+          color={workspacePalette.text}
           accessibilityLabel="新しいチャット"
         />
       ) : null}
@@ -1015,8 +1148,59 @@ export default function ChatListScreen() {
           <Dialog.ScrollArea>
             <ScrollView contentContainerStyle={styles.groupDialogContent}>
               <Text style={styles.dialogText}>
-                参加するキャラクターを2人以上選択してください。
+                参加するユーザー、AIキャラクターを選択してください。自分も自動で参加します。
               </Text>
+              {groupProjectDetached && selectedProjectId ? (
+                <Text style={styles.dialogText}>
+                  Projectなしで作成します（選択は保持しています）。
+                </Text>
+              ) : null}
+              {groupProjectDetached && selectedProjectId ? (
+                <Button onPress={attachGroupProject} disabled={groupCreating}>
+                  Project付きに戻す
+                </Button>
+              ) : null}
+              {groupProjectUnreadable ? (
+                <Text style={styles.dialogText}>
+                  このProjectの情報を確認できませんでした。
+                </Text>
+              ) : null}
+              {groupProjectUnreadable ? (
+                <Button onPress={detachGroupProject} disabled={groupCreating}>
+                  Projectを外して開始
+                </Button>
+              ) : null}
+              {groupHasIneligibleSelection ? (
+                <Text style={styles.dialogText}>
+                  選択中の
+                  {groupIneligibleSelected
+                    .slice(0, 3)
+                    .map((user) => user.display_name || user.username)
+                    .join("、")}
+                  はこのProjectでは送信できません
+                  {groupIneligibleSelected[0]?.ineligible_reason
+                    ? `（${groupIneligibleSelected[0].ineligible_reason}）`
+                    : ""}
+                  。
+                </Text>
+              ) : null}
+              {groupHasIneligibleSelection ? (
+                <Button onPress={detachGroupProject} disabled={groupCreating}>
+                  Projectを外して開始
+                </Button>
+              ) : null}
+              {groupCreateFailedWithProject &&
+              groupEffectiveProjectId !== null ? (
+                <Text style={styles.dialogText}>
+                  Project付きでの作成に失敗しました。Projectを外して作成することもできます（選択は保持しています）。
+                </Text>
+              ) : null}
+              {groupCreateFailedWithProject &&
+              groupEffectiveProjectId !== null ? (
+                <Button onPress={detachGroupProject} disabled={groupCreating}>
+                  Projectを外して開始
+                </Button>
+              ) : null}
               {groupPickerLoading ? (
                 <Text style={styles.dialogText}>読み込み中…</Text>
               ) : null}
@@ -1036,7 +1220,7 @@ export default function ChatListScreen() {
                         key={slug}
                         mode={selected ? "contained" : "outlined"}
                         buttonColor={selected ? "#7c3aed" : undefined}
-                        textColor="#cdd6f4"
+                        textColor={workspacePalette.text}
                         style={styles.groupCharacterButton}
                         onPress={() =>
                           setGroupSelectedCharacters((current) =>
@@ -1049,6 +1233,47 @@ export default function ChatListScreen() {
                       >
                         {slug}
                       </Button>
+                    );
+                  })
+                : null}
+              {!groupPickerLoading && groupTotalUsers > 0 ? (
+                <Text style={styles.dialogText}>
+                  ユーザー（全{groupTotalUsers}件中{groupUsers.length}件表示）
+                </Text>
+              ) : null}
+              {!groupPickerLoading && groupUsers.length === 0 ? (
+                <Text style={styles.dialogText}>
+                  招待可能なユーザーがいません。
+                </Text>
+              ) : null}
+              {!groupPickerLoading
+                ? groupUsers.map((user) => {
+                    const selected = groupSelectedUsers.includes(user.id);
+                    return (
+                      <View key={user.id} style={styles.groupUserRow}>
+                        <Button
+                          mode={selected ? "contained" : "outlined"}
+                          buttonColor={selected ? "#7c3aed" : undefined}
+                          textColor={workspacePalette.text}
+                          style={styles.groupCharacterButton}
+                          onPress={() =>
+                            setGroupSelectedUsers((current) =>
+                              selected
+                                ? current.filter((item) => item !== user.id)
+                                : [...current, user.id],
+                            )
+                          }
+                          disabled={groupCreating}
+                        >
+                          {user.display_name || user.username}
+                        </Button>
+                        <Text style={styles.dialogText}>
+                          @{user.username}
+                          {user.eligible === false && user.ineligible_reason
+                            ? `（${user.ineligible_reason}）`
+                            : ""}
+                        </Text>
+                      </View>
                     );
                   })
                 : null}
@@ -1067,7 +1292,9 @@ export default function ChatListScreen() {
               disabled={
                 groupPickerLoading ||
                 groupCreating ||
-                groupSelectedCharacters.length < 2
+                !groupCanCreate ||
+                groupHasIneligibleSelection ||
+                groupProjectUnreadable
               }
             >
               作成
@@ -1145,7 +1372,7 @@ export default function ChatListScreen() {
                 setSyncTarget(null);
                 setSyncError(null);
               }}
-              textColor="#a6adc8"
+              textColor={workspacePalette.muted}
               disabled={syncing}
             >
               キャンセル
@@ -1178,7 +1405,7 @@ export default function ChatListScreen() {
             </Text>
           </Dialog.Content>
           <Dialog.Actions>
-            <Button onPress={() => { if (!deletingRef.current) setDeleteTargets([]); }} textColor="#a6adc8" disabled={deleting}>
+            <Button onPress={() => { if (!deletingRef.current) setDeleteTargets([]); }} textColor={workspacePalette.muted} disabled={deleting}>
               キャンセル
             </Button>
             <Button
@@ -1230,7 +1457,7 @@ export default function ChatListScreen() {
 }
 
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: "#11111b" },
+  container: { flex: 1, backgroundColor: workspacePalette.background },
   headerActions: {
     width: "100%",
     maxWidth: "100%",
@@ -1243,21 +1470,21 @@ const styles = StyleSheet.create({
     gap: 2,
   },
   headerIconButton: { width: 44, height: 44, minWidth: 44, minHeight: 44, margin: 0 },
-  searchInput: { backgroundColor: "#1e1e2e", marginHorizontal: 12, marginBottom: 6 },
-  listItem: { backgroundColor: "#11111b", paddingVertical: 4 },
+  searchInput: { backgroundColor: workspacePalette.surface, marginHorizontal: 12, marginBottom: 6 },
+  listItem: { backgroundColor: workspacePalette.background, paddingVertical: 4 },
   selectedItem: { backgroundColor: "#302445" },
   selectionIndicator: { marginLeft: 12, justifyContent: "center" },
   selectionToolbar: {
     flexDirection: "row",
     alignItems: "center",
     paddingHorizontal: 8,
-    backgroundColor: "#1e1e2e",
+    backgroundColor: workspacePalette.surface,
   },
   selectAll: { flex: 1, paddingVertical: 4 },
   deleteError: { color: "#f38ba8", paddingHorizontal: 16, paddingVertical: 8 },
-  sessionTitle: { color: "#cdd6f4" },
-  sessionDesc: { color: "#a6adc8", fontSize: 12 },
-  divider: { backgroundColor: "#313244" },
+  sessionTitle: { color: workspacePalette.text },
+  sessionDesc: { color: workspacePalette.muted, fontSize: 12 },
+  divider: { backgroundColor: workspacePalette.raised },
   fab: {
     position: "absolute",
     right: 16,
@@ -1266,19 +1493,20 @@ const styles = StyleSheet.create({
   },
   empty: { alignItems: "center", paddingTop: 60 },
   emptyContainer: { flexGrow: 1 },
-  emptyText: { color: "#a6adc8", fontSize: 16 },
-  emptySubtext: { color: "#585b70", fontSize: 13, marginTop: 4 },
-  dialog: { backgroundColor: "#1e1e2e" },
-  dialogTitle: { color: "#cdd6f4" },
-  dialogText: { color: "#a6adc8" },
+  emptyText: { color: workspacePalette.muted, fontSize: 16 },
+  emptySubtext: { color: workspacePalette.dim, fontSize: 13, marginTop: 4 },
+  dialog: { backgroundColor: workspacePalette.surface },
+  dialogTitle: { color: workspacePalette.text },
+  dialogText: { color: workspacePalette.muted },
   syncIndicator: { marginTop: 12, alignSelf: "flex-start" },
   syncErrorText: { color: "#f38ba8", fontSize: 13, marginTop: 10 },
-  actionMenuContent: { backgroundColor: "#1e1e2e" },
-  actionMenuHint: { color: "#a6adc8", fontSize: 12, paddingHorizontal: 52, paddingBottom: 8 },
+  actionMenuContent: { backgroundColor: workspacePalette.surface },
+  actionMenuHint: { color: workspacePalette.muted, fontSize: 12, paddingHorizontal: 52, paddingBottom: 8 },
   dangerText: { color: "#f38ba8" },
   renameError: { color: "#f38ba8", fontSize: 12, marginTop: 8 },
   groupDialogContent: { paddingVertical: 8, gap: 8 },
   groupCharacterButton: { marginTop: 6 },
+  groupUserRow: { gap: 2 },
   groupErrorText: { color: "#f38ba8", fontSize: 13, marginTop: 8 },
-  snackbar: { backgroundColor: "#313244" },
+  snackbar: { backgroundColor: workspacePalette.raised },
 });

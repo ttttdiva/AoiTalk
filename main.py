@@ -22,52 +22,31 @@ from typing import TYPE_CHECKING, Optional, Union, Any
 from argparse import Namespace
 
 
-# A release path is an explicit opt-in supplied by the existing 85 source/cwd
-# bindings. Load only the stdlib-only guard before any src.* import or dotenv;
-# ordinary development starts keep the historical import and dotenv order.
-_runtime_release_context = None
-_runtime_source_binding = str(os.environ.get("GATEWAY_AOITALK_ROOT", "")).strip()
-_main_source_root = Path(__file__).absolute().parent
-_release_layout = (
-    _main_source_root.parent.name.lower() == "releases"
-    and _main_source_root.parent.parent.name.lower() == "artifacts"
-)
-if _runtime_source_binding or _release_layout:
-    _bound_source = Path(os.path.abspath(_runtime_source_binding))
-    _same_source = bool(_runtime_source_binding) and (
-        os.path.normcase(os.path.abspath(_bound_source))
-        == os.path.normcase(os.path.abspath(_main_source_root))
-    )
-    if _release_layout or not _same_source:
-        import importlib.util
+from src.runtime_paths import HOME_ROOT, SOURCE_ROOT, SOURCE_REVISION
 
-        _release_contract_path = _main_source_root / "src" / "runtime_release_contract.py"
-        _release_contract_spec = importlib.util.spec_from_file_location(
-            "_aoitalk_runtime_release_contract", _release_contract_path
-        )
-        if _release_contract_spec is None or _release_contract_spec.loader is None:
-            raise RuntimeError("Pinned AoiTalk runtime contract is unavailable")
-        _release_contract_module = importlib.util.module_from_spec(_release_contract_spec)
-        sys.modules[_release_contract_spec.name] = _release_contract_module
-        try:
-            _release_contract_spec.loader.exec_module(_release_contract_module)
-            _runtime_release_context = _release_contract_module.prepare_runtime_release(
-                __file__,
-                os.environ,
-                module_paths=sys.path,
-                python_executable=sys.executable,
-                python_prefix=sys.prefix,
-                loaded_modules=sys.modules,
-            )
-        except Exception:
-            sys.modules.pop(_release_contract_spec.name, None)
-            raise
 
 from dotenv import load_dotenv
 
 from src.utils.startup_timing import get_startup_timer
 from src.utils.startup_console import safe_startup_reason, startup_console
 from src.utils.logging_config import FILE_ONLY_LOG_EXTRA
+
+
+def _report_failure(error: BaseException) -> None:
+    if SOURCE_REVISION and os.environ.get("AOITALK_NATIVE_GENERATION"):
+        try:
+            marker = SOURCE_ROOT.with_suffix(".failed")
+            marker.write_text(f"{type(error).__name__}: {safe_startup_reason(error)}", encoding="utf-8")
+        except OSError:
+            pass
+
+
+if __name__ == "__main__":
+    def _uncaught(kind, error, tb):
+        _report_failure(error)
+        sys.__excepthook__(kind, error, tb)
+
+    sys.excepthook = _uncaught
 
 
 _startup_timer = get_startup_timer()
@@ -99,13 +78,7 @@ if sys.platform == 'win32':
     sys.stdout.reconfigure(encoding='utf-8', errors='replace')
     sys.stderr.reconfigure(encoding='utf-8', errors='replace')
 
-# Load the canonical environment only after a pinned source has passed its
-# read-only preflight; normal development preserves the original dotenv call.
-if _runtime_release_context is None:
-    load_dotenv()
-else:
-    load_dotenv(dotenv_path=_runtime_release_context.dotenv_file, override=False)
-    _release_contract_module.activate_runtime_paths(_runtime_release_context, os.environ)
+load_dotenv(dotenv_path=HOME_ROOT / ".env", override=False)
 
 # Materialize secret files and move the organization Usage API credential out
 # of os.environ before any runtime service can launch child processes.
@@ -149,23 +122,30 @@ if sys.platform.startswith("linux"):
         os.environ['LD_LIBRARY_PATH'] = f"{sqlite_lib_path}:{current_ld_path}" if current_ld_path else sqlite_lib_path
 
 # Add src directory to path
-sys.path.insert(0, str(Path(__file__).parent))
+sys.path.insert(0, str(SOURCE_ROOT))
 
-from src.runtime_features import runtime_feature_manager
+from src.runtime_features import runtime_feature_coordinator, runtime_feature_manager
+# edition:personal begin voice
 from src.bot.service import discord_bot_service
+# edition:personal end voice
 from src.utils.logging_config import setup_default_logging
 from src.utils.windows_optimization import apply_windows_optimizations
 
 if TYPE_CHECKING:
     from src.config import Config
     from src.assistant.modes.terminal_mode import TerminalMode
+    # edition:personal begin voice
     from src.assistant.modes.voice_chat_mode import VoiceChatMode
+    # edition:personal end voice
 
     # Keep the precise return type for static checkers without importing the
     # mode modules during normal startup.  At runtime ``AssistantMode`` is
     # intentionally an ``Any`` alias so ``typing.get_type_hints`` can still
     # resolve the future annotation without defeating lazy imports.
+    AssistantMode = Union[TerminalMode]
+    # edition:personal begin voice
     AssistantMode = Union[TerminalMode, VoiceChatMode]
+    # edition:personal end voice
 else:
     class _LazyConfigMeta(type):
         """Proxy the historical ``main.Config`` export without eager imports."""
@@ -211,10 +191,12 @@ def create_assistant(config: Config) -> Optional[AssistantMode]:
     Raises:
         ValueError: If mode is not supported
     """
+    # edition:personal begin voice
     if runtime_feature_manager.local_audio_enabled:
         from src.assistant.modes.voice_chat_mode import VoiceChatMode
 
         return VoiceChatMode(config)
+    # edition:personal end voice
     from src.assistant.modes.terminal_mode import TerminalMode
 
     return TerminalMode(config)
@@ -271,7 +253,7 @@ async def main() -> None:
     from src.utils.log_layout import get_log_layout
     from src.utils.log_housekeeping import run_log_housekeeping
 
-    project_root = Path(__file__).resolve().parent
+    project_root = HOME_ROOT
     layout = get_log_layout(project_root)
     timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
     log_file = layout.app_log_path(timestamp).resolve()
@@ -294,18 +276,24 @@ async def main() -> None:
         extra=FILE_ONLY_LOG_EXTRA,
     )
 
+    # Resolve both listener artifacts before touching any running service or
+    # migrating a database. An interrupted build must leave the current app live.
+    if not args.skip_services or os.getenv("AOITALK_NATIVE_STATIC_DIR"):
+        from src.service_manager._native_runtime import select_web_runtime
+
+        with _startup_timer.phase("startup.native.verify"):
+            select_web_runtime(project_root)
+
     # One boot at a time: a previous main.py that outlived its shutdown would
     # keep its background workers running next to this boot.
     from src.utils.aoitalk_processes import stop_previous_boot
 
     with _startup_timer.phase("startup.previous_boot"):
-        stop_previous_boot(
-            Path(__file__),
-            tuple(
-                int(os.getenv(name) or default)
-                for name, default in (("AOITALK_WEB_PORT", 3000), ("AOITALK_NEXT_PORT", 3002))
-            ),
+        boot_ports = tuple(
+            int(os.getenv(name) or default)
+            for name, default in (("AOITALK_WEB_PORT", 3000), ("AOITALK_NEXT_PORT", 3002))
         )
+        stop_previous_boot(Path(__file__), boot_ports, frontend_port=boot_ports[1])
 
     try:
         with _startup_timer.phase("startup.features.initialize"):
@@ -478,7 +466,7 @@ async def main() -> None:
             )
             logger.warning("PostgreSQL readiness check failed; continuing without memory", extra=FILE_ONLY_LOG_EXTRA)
 
-    # Frontend をDB準備後に起動し、Caddy は FastAPI readiness 後に起動する。
+    # DB とプロバイダーの準備後に両ポートを開き、起動確認後に Caddy を開始する。
     caddy_start_callback = None
     service_cleanup = None
     if not args.skip_services:
@@ -489,7 +477,7 @@ async def main() -> None:
             start_caddy,
             start_services,
         )
-        startup_console.stage("[START] Frontend")
+        startup_console.stage("[START] 連携サービス")
         try:
             with _startup_timer.phase("startup.services.start"):
                 start_services(config)
@@ -506,7 +494,7 @@ async def main() -> None:
             )
             logger.exception("Frontend/service startup failed", extra=FILE_ONLY_LOG_EXTRA)
             raise
-        startup_console.stage("[OK] Frontend")
+        startup_console.stage("[OK] 連携サービス")
         service_cleanup = kill_services
         atexit.register(service_cleanup)
 
@@ -521,6 +509,9 @@ async def main() -> None:
         startup_console.stage("[SKIP] Frontend services")
 
     runtime_feature_manager.configure(config)
+    runtime_feature_coordinator.bind_loop()
+    # edition:personal begin voice
+    discord_bot_service.bind_loop()
 
     discord_bot_service.configure(config)
     if runtime_feature_manager.discord_enabled:
@@ -535,6 +526,7 @@ async def main() -> None:
         else:
             startup_console.stage("Discord Botサービスをバックグラウンドで起動します")
             await discord_bot_service.ensure_started(config)
+    # edition:personal end voice
 
     # Create and run the always-on WebUI runtime with optional local audio.
     try:
@@ -546,9 +538,7 @@ async def main() -> None:
         if service_cleanup:
             service_cleanup()
             atexit.unregister(service_cleanup)
-        if require_database:
-            raise
-        return
+        raise
     if caddy_start_callback:
         assistant.set_web_interface_ready_callback(caddy_start_callback)
 
@@ -577,6 +567,7 @@ async def main() -> None:
         await assistant.run()
     except Exception as e:
         if getattr(assistant, "_startup_failed", False):
+            _report_failure(e)
             # _start_web_interface already emitted a concise actionable
             # startup error and retained the traceback in the app log. Do not
             # swallow it in Personal mode: run.bat must report failure.
@@ -586,7 +577,7 @@ async def main() -> None:
             "Assistant execution failed",
             extra=FILE_ONLY_LOG_EXTRA,
         )
-        if require_database:
+        if require_database or not args.skip_services:
             raise
     finally:
         try:
@@ -594,7 +585,10 @@ async def main() -> None:
                 await assistant.cleanup()
         finally:
             try:
+                # edition:personal begin voice
                 await discord_bot_service.stop()
+                # edition:personal end voice
+                pass
             finally:
                 if service_cleanup:
                     service_cleanup()
@@ -607,13 +601,15 @@ if __name__ == "__main__":
     """Entry point"""
     from src.utils.process_identity import backend_identity, set_own_console_title
 
-    set_own_console_title(backend_identity())
+    if os.getenv('AOITALK_UNIFIED_CONSOLE') != '1':
+        set_own_console_title(backend_identity())
     logger.info("%s", backend_identity())
     try:
         asyncio.run(main())
     except KeyboardInterrupt:
         print("\n👋 プログラムを終了します")
     except Exception as e:
+        _report_failure(e)
         startup_console.error(f"予期しないエラー: {safe_startup_reason(e)}")
         logger.exception("Unhandled AoiTalk startup/runtime error", extra=FILE_ONLY_LOG_EXTRA)
         sys.exit(1)

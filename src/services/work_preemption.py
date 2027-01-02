@@ -11,10 +11,6 @@ partially written external effect, billing, a migration - are wrapped in
 shutdown waits for it (briefly) and is refused, unchanged, if it does not end.
 A section must persist that its effect happened before it exits, because the
 work may be requeued right after it.
-
-A whole kind of work can be non-preemptible by default (``external_action``)
-or by ``metadata["preemptible"] = False`` on its WorkItem; the coordinator
-then runs the entire adapter inside one section.
 """
 
 from __future__ import annotations
@@ -23,16 +19,14 @@ import asyncio
 import contextvars
 import threading
 import time
-from collections.abc import Mapping
 from typing import Any
 
 # How long a restart waits for open non-preemptible sections before refusing.
 NON_PREEMPTIBLE_WAIT_SECONDS = 60.0
 
-# Execution adapters whose whole run is an external effect.
-NON_PREEMPTIBLE_ADAPTERS = frozenset({"external_action"})
-
 PREEMPTED_ERROR_CODE = "preempted"
+# Distinguish a cancellation sent by coordinator.stop() from other callers.
+SHUTDOWN_CANCEL = object()
 
 _lock = threading.Lock()
 _sections: dict[int, dict[str, Any]] = {}
@@ -52,23 +46,9 @@ class WorkPreempted(asyncio.CancelledError):
     """Raised instead of opening a section once the coordinator is stopping."""
 
 
-def claim_is_preemptible(claim: Any) -> bool:
-    adapter = str(getattr(claim, "execution_adapter", "") or "")
-    metadata = getattr(claim, "metadata", None)
-    if adapter in NON_PREEMPTIBLE_ADAPTERS:
-        return False
-    return not (isinstance(metadata, Mapping) and metadata.get("preemptible") is False)
-
-
-def bind_claim(claim: Any, stop_event: asyncio.Event | None) -> tuple[Any, Any]:
-    """Coordinator hook: mark the current context as running ``claim``."""
-    return _current_claim.set(claim), _current_stop.set(stop_event)
-
-
-def unbind_claim(tokens: tuple[Any, Any]) -> None:
-    claim_token, stop_token = tokens
-    _current_claim.reset(claim_token)
-    _current_stop.reset(stop_token)
+def shutdown_requested() -> bool:
+    stop = _current_stop.get()
+    return stop is not None and stop.is_set()
 
 
 class non_preemptible:
@@ -128,13 +108,3 @@ def active_sections() -> list[dict[str, Any]]:
             }
             for item in sections
         ]
-
-
-async def wait_for_sections(timeout: float) -> bool:
-    """Wait until no section is open; ``False`` if the timeout passed first."""
-    deadline = time.monotonic() + max(0.0, timeout)
-    while active_sections():
-        if time.monotonic() >= deadline:
-            return False
-        await asyncio.sleep(0.1)
-    return True

@@ -9,15 +9,18 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 import json
+import logging
 import math
 import os
 import re
 import secrets
 import threading
-from urllib.parse import urljoin, urlsplit, urlunsplit
+from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
 from .edge_cdp import BrokerWebSocketEndpoint, EdgeCdpError
+
+from .sites import FAILURE_CODES, OPEN_TARGET_URLS, READ_COMMANDS
 
 _REF = re.compile(r"e[1-9][0-9]{0,19}\Z")
 _TARGET = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
@@ -30,14 +33,33 @@ _SNAPSHOT_ROLES = frozenset({
     "navigation", "option", "paragraph", "radio", "region", "row", "searchbox", "switch",
     "tab", "table", "textbox", "treeitem",
 })
-_CROWDWORKS_ORIGINS = frozenset({"https://crowdworks.jp", "https://www.crowdworks.jp"})
-_CROWDWORKS_HREF = re.compile(r"https://crowdworks\.jp/public/jobs/[0-9]+\Z")
-_CROWDWORKS_TEXT_BYTES = 131_072
-_CROWDWORKS_CONTEXT_BYTES = 16_000
-_CROWDWORKS_TOTAL_BYTES = 524_288
+_logger = logging.getLogger(__name__)
+_EDGE_UA_VERSION = re.compile(r"Edg/(\d+)\.(\d+)\.(\d+)\.(\d+)")
+# Playwright's page event for a background tab normally arrives in well under a
+# second, but the broker shares one connection and one thread with every other
+# consumer, so a wait that is too short gives up while the tab is already there.
+# The wait is only for that event; a failed attempt closes its own target and
+# the caller retries once, because creating the session and the target is what
+# primes the attach.
+_BACKGROUND_PAGE_WAIT_MS = 12_000
+_BACKGROUND_PAGE_ATTEMPTS = 2
 
 
-class BrokeredPlaywrightRuntime:
+class _SiteCommands:
+    """サイト個別の読取コマンドの差し込み口。"""
+
+    def _site_command(self, args):
+        return None
+
+
+_SITE_MIXINS: tuple = ()
+# edition:personal begin crowdworks
+from .crowdworks_inspection import BrokeredInspection
+_SITE_MIXINS += (BrokeredInspection,)
+# edition:personal end crowdworks
+
+
+class BrokeredPlaywrightRuntime(*_SITE_MIXINS, _SiteCommands):
     """Synchronous command adapter backed by one owned Playwright client thread."""
 
     def __init__(self, endpoint: str, *, playwright_factory=None, session_id: str | None = None,
@@ -71,6 +93,7 @@ class BrokeredPlaywrightRuntime:
         self._playwright = None
         self._pages: dict[str, object] = {}
         self._page_ids: dict[int, str] = {}
+        self._ua_sessions: dict[int, tuple[object, object]] = {}
         self._selected_target: str | None = None
         self._references: dict[str, dict] = {}
         self._last_command_diagnostic = {
@@ -236,7 +259,7 @@ class BrokeredPlaywrightRuntime:
             return "navigate"
         if argv[:1] in {("verify",), ("resolve_tab",)}:
             return "verify"
-        if argv[:1] in {("snapshot",), ("crowdworks-inspect",), ("observe",)}:
+        if argv[:1] in {("snapshot",), ("observe",), *READ_COMMANDS}:
             return "read"
         if argv[:1] in {("act",), ("click",), ("type",), ("fill",), ("select",),
                         ("check",), ("uncheck",), ("press",)}:
@@ -347,7 +370,7 @@ class BrokeredPlaywrightRuntime:
                 # A monitor callback must never leak transport details or destabilize Playwright.
                 pass
 
-    def _install_event_monitor(self, emitter, event, code):
+    def _install_disconnect_listener(self, emitter, event, code):
         register = getattr(emitter, "on", None)
         if not callable(register):
             return False
@@ -378,10 +401,10 @@ class BrokeredPlaywrightRuntime:
             self._playwright = manager.start() if callable(getattr(manager, "start", None)) else manager
             self._browser = self._playwright.chromium.connect(
                 self.endpoint.url, timeout=max(1, int(timeout_seconds * 1000)))
-            if not self._install_event_monitor(
+            if not self._install_disconnect_listener(
                     self._browser, "disconnected", "edge_broker_browser_disconnected"):
                 self._close_on_worker()
-                return self._failure("edge_broker_event_monitor_unavailable")
+                return self._failure("edge_broker_disconnect_listener_unavailable")
             is_connected = getattr(self._browser, "is_connected", None)
             if callable(is_connected) and not is_connected():
                 self._notify_disconnect("edge_broker_browser_disconnected")
@@ -392,10 +415,10 @@ class BrokeredPlaywrightRuntime:
                 self._close_on_worker()
                 return self._failure("edge_broker_default_context_unavailable")
             self._context = contexts[0]
-            if not self._install_event_monitor(
+            if not self._install_disconnect_listener(
                     self._context, "close", "edge_broker_browser_context_closed"):
                 self._close_on_worker()
-                return self._failure("edge_broker_event_monitor_unavailable")
+                return self._failure("edge_broker_disconnect_listener_unavailable")
             context_is_closed = getattr(self._context, "is_closed", None)
             if callable(context_is_closed) and context_is_closed():
                 self._notify_disconnect("edge_broker_browser_context_closed")
@@ -410,10 +433,24 @@ class BrokeredPlaywrightRuntime:
             self._close_on_worker()
             return self._failure("edge_broker_client_connect_failed")
 
+    def _release_ua_session(self, page):
+        entry = self._ua_sessions.pop(id(page), None)
+        if entry is None:
+            return
+        try:
+            entry[1].detach()
+        except Exception:
+            pass
+
+    def _release_all_ua_sessions(self):
+        for page, _session in list(self._ua_sessions.values()):
+            self._release_ua_session(page)
+
     def _close_on_worker(self):
         self._mark_intentional_close()
         browser, playwright = self._browser, self._playwright
         self._browser = self._context = self._playwright = None
+        self._release_all_ua_sessions()
         self._pages.clear()
         self._page_ids.clear()
         self._references.clear()
@@ -474,6 +511,10 @@ class BrokeredPlaywrightRuntime:
             })
         self._pages = {key: self._pages[key] for key in live_ids}
         self._page_ids = {id(page): key for key, page in self._pages.items()}
+        live_page_ids = {id(page) for page in self._pages.values()}
+        for page, _session in list(self._ua_sessions.values()):
+            if id(page) not in live_page_ids:
+                self._release_ua_session(page)
         return pages
 
     def _tab_list_response(self):
@@ -484,12 +525,131 @@ class BrokeredPlaywrightRuntime:
         except Exception:
             return self._failure("edge_broker_client_command_failed")
 
+    def _create_background_page(self):
+        expect_page = getattr(self._context, "expect_page", None)
+        create_cdp = getattr(self._browser, "new_browser_cdp_session", None)
+        if callable(expect_page) and callable(create_cdp):
+            error = None
+            for _attempt in range(_BACKGROUND_PAGE_ATTEMPTS):
+                try:
+                    page = self._create_cdp_background_page(expect_page, create_cdp)
+                except Exception as exc:
+                    error = exc
+                    continue
+                self._align_user_agent_metadata(page)
+                return page
+            raise error
+        page = self._context.new_page()
+        self._align_user_agent_metadata(page)
+        return page
+
+    def _create_cdp_background_page(self, expect_page, create_cdp):
+        """Create one background tab over CDP and wait for Playwright to see it.
+
+        The wait is only for Playwright's page event: the CDP target exists as
+        soon as ``Target.createTarget`` returns.  The wait must therefore not
+        fail the open by itself while the tab is already open, and the caller
+        retries once when it does.
+        """
+        session = create_cdp()
+        created_target_id = None
+        try:
+            with expect_page(timeout=_BACKGROUND_PAGE_WAIT_MS) as page_info:
+                created = session.send("Target.createTarget", {"url": "about:blank", "background": True})
+                if isinstance(created, dict):
+                    target_id = created.get("targetId")
+                    if isinstance(target_id, str) and _TARGET.fullmatch(target_id):
+                        created_target_id = target_id
+            return page_info.value
+        except Exception:
+            # The expect_page wait gave up, but Target.createTarget may already
+            # have opened the tab: close that exact target or it leaks into the
+            # dedicated profile and confuses later target discovery.
+            if created_target_id is not None:
+                try:
+                    session.send("Target.closeTarget", {"targetId": created_target_id})
+                except Exception:
+                    pass
+            raise
+        finally:
+            try:
+                session.detach()
+            except Exception:
+                pass
+
+    def _align_user_agent_metadata(self, page):
+        """Align a new page's Client Hints metadata with its (already clean) UA.
+
+        The broker launches headless Edge with a ``--user-agent`` override, which
+        strips Headless from ``navigator.userAgent`` but leaves the UA-CH brands
+        reporting the browser's own version. Sending the matching
+        ``userAgentMetadata`` via ``Emulation.setUserAgentOverride`` makes
+        ``navigator.userAgentData`` (and therefore ``Sec-CH-UA``) agree with the
+        UA string. Best effort: any browser that refuses keeps its defaults.
+        """
+        try:
+            evaluate = getattr(page, "evaluate", None)
+            new_session = getattr(self._context, "new_cdp_session", None)
+            if not callable(evaluate) or not callable(new_session):
+                return
+            user_agent = evaluate("navigator.userAgent")
+            if not isinstance(user_agent, str) or "headless" in user_agent.lower():
+                return
+            match = _EDGE_UA_VERSION.search(user_agent)
+            if match is None:
+                return
+            major, full_version = match.group(1), match.group(0)[len("Edg/"):]
+            metadata = {
+                "brands": [
+                    {"brand": "Microsoft Edge", "version": major},
+                    {"brand": "Chromium", "version": major},
+                    {"brand": "Not A(Brand", "version": "24"},
+                ],
+                "fullVersionList": [
+                    {"brand": "Microsoft Edge", "version": full_version},
+                    {"brand": "Chromium", "version": full_version},
+                    {"brand": "Not A(Brand", "version": "24.0.0.0"},
+                ],
+                "platform": "Windows",
+                "platformVersion": "15.0.0",
+                "architecture": "x86",
+                "bitness": "64",
+                "mobile": False,
+                "model": "",
+                "wow64": False,
+            }
+            session = new_session(page)
+            try:
+                session.send(
+                    "Emulation.setUserAgentOverride",
+                    {"userAgent": user_agent, "userAgentMetadata": metadata},
+                )
+            except Exception:
+                try:
+                    session.detach()
+                except Exception:
+                    pass
+                raise
+            # Verified on a real Edge (temporary profile): detach() makes
+            # Chromium run EmulationHandler::Disable, which restores the
+            # browser's own UA/Client Hints (brands fell back from the aligned
+            # 158 set to the built-in 157 set) before the page even navigates.
+            # Keep the session for the page's whole lifetime instead, and
+            # detach it when the page closes or is pruned.
+            self._release_ua_session(page)
+            self._ua_sessions[id(page)] = (page, session)
+            try:
+                page.on("close", lambda _page=page: self._release_ua_session(_page))
+            except Exception:
+                pass
+        except Exception:
+            pass
+
     def _open_target(self, url, timeout_seconds):
-        """Open one fixed CrowdWorks origin in the already-bound broker context."""
+        """Open one fixed site origin in the already-bound broker context."""
         if self._context is None:
             return self._failure("connection_required")
-        if (not isinstance(url, str)
-                or url not in {"https://crowdworks.jp/", "https://www.crowdworks.jp/"}):
+        if not isinstance(url, str) or url not in OPEN_TARGET_URLS:
             return self._failure("agent_browser_target_open_scope_invalid", executed=False)
         try:
             origin = self._origin(url)
@@ -499,7 +659,7 @@ class BrokeredPlaywrightRuntime:
             )
             if existing:
                 return self._success({"opened": False, "match_count": existing})
-            page = self._context.new_page()
+            page = self._create_background_page()
             target = self._page_target_id(page)
             try:
                 page.goto(url, wait_until="domcontentloaded",
@@ -558,16 +718,22 @@ class BrokeredPlaywrightRuntime:
                 return self._snapshot(args[1:])
             if args == ("verify",) or args[:1] == ("verify",):
                 return self._verify(args[1:])
-            if args == ("crowdworks-inspect",):
-                return self._crowdworks_inspect()
+            handled = self._site_command(args)
+            if handled is not None:
+                return handled
             return self._page_command(args, timeout_seconds)
         except RuntimeError as exc:
             code = str(exc)
             return self._failure(code if code in {
                 "connection_required", "target_unavailable", "SAFE_SNAPSHOT_UNAVAILABLE",
-                "CROWDWORKS_SCOPE_UNSUPPORTED", "CROWDWORKS_SCOPE_OVERFLOW",
+                *FAILURE_CODES,
             } else "edge_broker_client_command_failed")
-        except Exception:
+        except Exception as exc:
+            _logger.warning(
+                "brokered command failed with %s (command=%s)",
+                type(exc).__name__,
+                args[0] if args else "",
+            )
             return self._failure("outcome_unknown", executed=None)
 
     def _snapshot(self, args):
@@ -717,94 +883,3 @@ class BrokeredPlaywrightRuntime:
         elif "--ref" in params:
             return self._failure("invalid_arguments")
         return self._success({"matched": bool(matched)})
-
-    def _crowdworks_inspect(self):
-        page = self._selected_page()
-        origin = self._origin(page.url)
-        if origin not in _CROWDWORKS_ORIGINS:
-            return self._failure("CROWDWORKS_SCOPE_UNSUPPORTED")
-        main = page.locator("main")
-        main_count = main.count()
-        if main_count > 1:
-            return self._failure("CROWDWORKS_SCOPE_UNSUPPORTED")
-        text_locator = main if main_count == 1 else page.locator("body")
-        text = text_locator.inner_text(timeout=5000).strip()
-        try:
-            text_bytes = len(text.encode("utf-8"))
-        except UnicodeError:
-            return self._failure("CROWDWORKS_SCOPE_UNSUPPORTED")
-        if text_bytes > _CROWDWORKS_TEXT_BYTES:
-            return self._failure("CROWDWORKS_SCOPE_OVERFLOW")
-        # One atomic read of every anchor: a page that re-renders between count() and
-        # nth() would otherwise make a vanished anchor wait out Playwright's 30 s timeout.
-        scan = page.locator("a[href]").evaluate_all("""elements => {
-          const selector = 'tr,[role="row"],li,[role="listitem"],article';
-          const jobPath = /^https:[/][/]crowdworks[.]jp[/]public[/]jobs[/][0-9]+$/;
-          const rows = [];
-          for (const element of elements) {
-            const raw = element.getAttribute('href');
-            if (typeof raw !== 'string') continue;
-            let resolved;
-            try {
-              const url = new URL(raw, location.href);
-              resolved = url.protocol + '//' + url.host + url.pathname;
-            } catch (error) { continue; }
-            if (!jobPath.test(resolved)) continue;
-            const label = element.innerText || '';
-            let context = label;
-            try {
-              let node = element;
-              context = null;
-              for (let depth = 0; node && depth < 8; depth += 1, node = node.parentElement) {
-                if (node.matches(selector)) { context = node.innerText || node.textContent || ''; break; }
-              }
-              if (context === null) {
-                context = element.parentElement?.innerText || element.parentElement?.textContent || element.innerText || '';
-              }
-            } catch (error) { context = label; }
-            rows.push({href: raw, label, context});
-          }
-          return {count: elements.length, rows};
-        }""")
-        if not isinstance(scan, dict) or not isinstance(scan.get("rows"), list) or type(scan.get("count")) is not int:
-            return self._failure("CROWDWORKS_SCOPE_UNSUPPORTED")
-        if scan["count"] > 4096:
-            return self._failure("CROWDWORKS_SCOPE_OVERFLOW")
-        candidates = {}
-        total_bytes = text_bytes
-        for row in scan["rows"]:
-            if not isinstance(row, dict) or not all(isinstance(row.get(k), str) for k in ("href", "label", "context")):
-                continue
-            try:
-                href = urljoin(page.url, row["href"])
-                parsed = urlsplit(href)
-                href = urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
-            except ValueError:
-                continue
-            if not _CROWDWORKS_HREF.fullmatch(href):
-                continue
-            label = row["label"].strip()
-            if len(label.encode("utf-8")) > 4096:
-                return self._failure("CROWDWORKS_SCOPE_OVERFLOW")
-            context = row["context"].strip()
-            if len(context.encode("utf-8")) > _CROWDWORKS_CONTEXT_BYTES:
-                return self._failure("CROWDWORKS_SCOPE_OVERFLOW")
-            total_bytes += len(href.encode("utf-8")) + len(label.encode("utf-8")) + len(context.encode("utf-8"))
-            if total_bytes > _CROWDWORKS_TOTAL_BYTES:
-                return self._failure("CROWDWORKS_SCOPE_OVERFLOW")
-            key = f"cw_{len(candidates)}"
-            candidates[key] = {"href": href, "label": label, "context": context}
-            if len(candidates) > 200:
-                return self._failure("CROWDWORKS_SCOPE_OVERFLOW")
-        projection = {
-            "origin": origin,
-            "candidates": candidates,
-            "text": text,
-            "coverage": {
-                "complete": True, "frame_scope": "main", "shadow_scope": "none",
-                "candidate_count": len(candidates), "truncated": False, "unscanned": False,
-            },
-        }
-        if len(json.dumps(projection, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) > 786_432:
-            return self._failure("CROWDWORKS_SCOPE_OVERFLOW")
-        return self._success(projection)

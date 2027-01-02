@@ -24,8 +24,14 @@ type AgentSelectorProps = {
   compact?: boolean;
 };
 
-function currentLabel(session: ConversationSession | null): string {
-  if (!session?.agent_id) return "Agentなし";
+function visibleAgentId(session: ConversationSession | null): string | null {
+  const id = session?.agent_id ?? null;
+  return id && !session?.agent_binding_pending && session?.context?.implicit_default_chat_agent_id === id ? null : id;
+}
+
+function currentLabel(session: ConversationSession | null, agents: ConversationAgent[]): string {
+  if (!visibleAgentId(session) || !session?.agent_id) return "既定のChat Agent";
+  if (agents.some(agent => agent.id === session.agent_id && agent.is_default_chat_agent)) return "既定のChat Agent";
   return session.agent_display_name?.trim() || `Agent ${session.agent_id.slice(0, 8)}`;
 }
 
@@ -46,13 +52,14 @@ export function AgentSelector({
   const [error, setError] = useState<string | null>(null);
   const unavailable = bindingLocked || !session || session.is_group_chat || runState !== "idle";
   const selectionLocked = pendingCount > 0;
+  const selectedAgentId = visibleAgentId(session);
   const knownCurrent = useMemo(
-    () => agents.some((agent) => agent.id === session?.agent_id),
-    [agents, session?.agent_id],
+    () => agents.some((agent) => agent.id === selectedAgentId),
+    [agents, selectedAgentId],
   );
 
   const select = async (agentId: string | null) => {
-    if (saving || unavailable || selectionLocked || agentId === (session?.agent_id ?? null)) return;
+    if (saving || unavailable || selectionLocked || agentId === selectedAgentId) return;
     setSaving(agentId ?? "none");
     setError(null);
     try {
@@ -69,7 +76,7 @@ export function AgentSelector({
     <>
       <Pressable
         accessibilityRole="button"
-        accessibilityLabel={`Agentを選択。現在は${currentLabel(session)}`}
+        accessibilityLabel={`Agentを選択。現在は${currentLabel(session, agents)}`}
         accessibilityState={{ disabled: unavailable }}
         disabled={unavailable}
         onPress={() => {
@@ -84,7 +91,7 @@ export function AgentSelector({
           numberOfLines={compact ? 1 : undefined}
           ellipsizeMode={compact ? "tail" : undefined}
         >
-          {currentLabel(session)}
+          {currentLabel(session, agents)}
         </Text>
         <Text style={styles.chevron}>⌄</Text>
       </Pressable>
@@ -99,7 +106,7 @@ export function AgentSelector({
           <Dialog.Title style={styles.title}>Agent主体を選択</Dialog.Title>
           <Dialog.Content>
             {bindingLocked ? (
-              <Text style={styles.help}>AoiDots root のAgent bindingは固定されています。</Text>
+              <Text style={styles.help}>この会話の Agent は変更できません。</Text>
             ) : session?.agent_binding_pending ? (
               <Surface style={styles.reasonCard} elevation={0}>
                 <Text style={styles.help}>Agent変更は保留中です。未送信メッセージは元の expected binding を保持しています。</Text>
@@ -132,29 +139,30 @@ export function AgentSelector({
               <ScrollView style={styles.list} contentContainerStyle={styles.listContent}>
               <Pressable
                 accessibilityRole="radio"
-                accessibilityState={{ selected: !session?.agent_id, disabled: Boolean(saving) || selectionLocked }}
+                accessibilityState={{ selected: !selectedAgentId, disabled: Boolean(saving) || selectionLocked }}
                 disabled={Boolean(saving) || selectionLocked}
                 onPress={() => void select(null)}
               >
-                <Surface style={[styles.card, !session?.agent_id ? styles.selected : null]} elevation={0}>
-                  <Text style={styles.name}>Agentなし</Text>
-                  <Text style={styles.meta}>{!session?.agent_id ? "✓ 使用中" : ""}</Text>
+                <Surface style={[styles.card, !selectedAgentId ? styles.selected : null]} elevation={0}>
+                  <Text style={styles.name}>既定のChat Agent</Text>
+                  <Text style={styles.meta}>{!selectedAgentId ? "✓ 使用中" : ""}</Text>
                 </Surface>
               </Pressable>
-              {agents.map((agent) => {
-                const selected = agent.id === session?.agent_id;
+              {agents.filter(agent => !agent.is_default_chat_agent || agent.id === selectedAgentId).map((agent) => {
+                const selected = agent.id === selectedAgentId;
+                const label = agent.is_default_chat_agent ? "既定のChat Agent（明示設定済み）" : agent.display_name;
                 return (
                   <Pressable
                     key={agent.id}
                     accessibilityRole="radio"
-                    accessibilityLabel={agent.display_name}
+                    accessibilityLabel={label}
                     accessibilityState={{ selected, disabled: Boolean(saving) || selectionLocked }}
                     disabled={Boolean(saving) || selectionLocked}
                     onPress={() => void select(agent.id)}
                   >
                     <Surface style={[styles.card, selected ? styles.selected : null]} elevation={0}>
                       <View style={styles.textWrap}>
-                        <Text style={styles.name}>{agent.display_name}</Text>
+                        <Text style={styles.name}>{label}</Text>
                         <Text style={styles.meta}>{agent.state || "状態未取得"}{agent.character_name ? ` · ${agent.character_name}` : ""}</Text>
                       </View>
                       <Text style={styles.meta}>{saving === agent.id ? "変更中…" : selected ? "✓ 使用中" : ""}</Text>
@@ -162,7 +170,7 @@ export function AgentSelector({
                   </Pressable>
                 );
               })}
-              {!knownCurrent && session?.agent_id ? (
+              {!knownCurrent && selectedAgentId ? (
                 <Text style={styles.help}>現在のAgentはオフライン一覧にありません。既存のbinding表示だけ保持しています。</Text>
               ) : null}
               {!agents.length ? <Text style={styles.help}>選択できるAgent一覧がありません。接続後に更新してください。</Text> : null}

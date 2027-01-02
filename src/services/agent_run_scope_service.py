@@ -3,7 +3,7 @@
 The filesystem path policy itself lives in :mod:`src.security.agent_run_scope`.
 This module owns the *trust boundary* around that policy: only a parent
 controller that supplies an explicit repository root may construct a scope and
-attach it to a child Agent Team turn.  A string in a model/project payload is
+attach it to a child Job Step attempt.  A string in a model/project payload is
 never promoted to a mutation authority.
 """
 
@@ -18,23 +18,17 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Literal, Mapping
 from uuid import UUID
 
 from ..security.agent_run_scope import AgentRunScope
 from ..security.git_publication_gate import RunSnapshot
-from ..security.harness_execution_scope import (
-    HarnessExecutionScope,
-    NetworkCapability,
-    ResourceLimits,
-)
 
 
 TRUSTED_PARENT_CONTEXT_KEY = "_trusted_agent_run_context"
 TRUSTED_PARENT_CAPABILITY_KEY = "_trusted_agent_run_capability"
 RUN_SCOPE_CONTEXT_KEY = "run_scope"
 REQUIRE_RUN_SCOPE_KEY = "require_run_scope"
-HARNESS_EXECUTION_SCOPE_CONTEXT_KEY = "_trusted_harness_execution_scope"
 
 
 class AgentRunScopeServiceError(RuntimeError):
@@ -54,8 +48,10 @@ class InteractiveAgentRunScopeDenied(AgentRunScopeServiceError):
 
     code = "agent_run_scope_denied"
 
-    def __init__(self, message: str, *, code: str | None = None) -> None:
+    def __init__(self, message: str, *, code: str | None = None,
+                 lease_subreason: Literal["expired", "incomplete"] | None = None) -> None:
         super().__init__(message)
+        self.lease_subreason = lease_subreason
         candidate = str(code or self.code).strip().casefold()
         self.code = (
             candidate
@@ -135,113 +131,23 @@ def _interactive_safe_workspace_root(
 ) -> tuple[Path, Path]:
     """Derive and create one deterministic server-owned session workspace."""
 
-    configured = workspace_root or os.environ.get("AOITALK_WORKSPACES_DIR")
-    base = Path(configured or (Path.cwd() / "workspaces")).expanduser()
-    if not base.is_absolute():
-        base = Path.cwd() / base
-    base = base.absolute()
-    base.mkdir(parents=True, exist_ok=True)
-    if base.is_symlink():
-        raise InteractiveAgentRunScopeDenied("workspace root cannot be a symlink")
+    from src.jobs.workspace import WorkspaceSafetyError, assert_path_within_root
+    from .agent_storage import agent_path
     agent_key = hashlib.sha256(agent_id.encode("utf-8")).hexdigest()[:32]
     session_key = hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:32]
-    selected = base / "_agent_dialogues" / f"agent_{agent_key}" / f"session_{session_key}"
-    if selected.exists() and selected.is_symlink():
-        raise InteractiveAgentRunScopeDenied("derived Agent session workspace is a symlink")
-    selected.mkdir(parents=True, exist_ok=True)
-    selected = selected.resolve()
+    parts = (f"agent_{agent_key}", f"session_{session_key}")
     try:
-        selected.relative_to(base.resolve())
-    except ValueError as exc:
-        raise InteractiveAgentRunScopeDenied(
-            "derived Agent session workspace escaped the server workspace root"
-        ) from exc
-    if selected.is_symlink():
-        raise InteractiveAgentRunScopeDenied("derived Agent session workspace is a symlink")
-    provider_cache = selected / ".aoitalk-provider-cache"
-    provider_cache.mkdir(parents=True, exist_ok=True)
-    if provider_cache.is_symlink():
-        raise InteractiveAgentRunScopeDenied("provider cache root cannot be a symlink")
-    return selected, provider_cache.resolve()
-
-
-def _interactive_limit(
-    policies: tuple[Mapping[str, Any], ...],
-    names: tuple[str, ...],
-    *,
-    default: int | float,
-    maximum: int | float,
-    integer: bool = False,
-) -> int | float:
-    candidate: Any = None
-    for policy in policies:
-        for name in names:
-            if name in policy and policy.get(name) is not None:
-                candidate = policy.get(name)
-                break
-        if candidate is not None:
-            break
-    try:
-        parsed = int(candidate) if integer else float(candidate)
-    except (TypeError, ValueError, OverflowError):
-        parsed = int(default) if integer else float(default)
-    if integer:
-        return max(1, min(int(parsed), int(maximum)))
-    if not math.isfinite(float(parsed)) or float(parsed) <= 0:
-        return float(default)
-    return min(float(parsed), float(maximum))
-
-
-def _interactive_resource_limits(
-    *,
-    revision: Any,
-    run: Any,
-    config: Any | None,
-) -> ResourceLimits:
-    """Derive finite runtime limits from server-owned revision/run policy."""
-
-    revision_policy = _interactive_mapping(
-        getattr(revision, "budget_policy_json", None)
-    )
-    run_metadata = _interactive_mapping(getattr(run, "run_metadata", None))
-    dialogue = _interactive_mapping(run_metadata.get("agent_dialogue"))
-    persisted_budget = _interactive_mapping(dialogue.get("budget"))
-    configured = _interactive_mapping(
-        _config_value(config, "agent_dialogue.resource_limits")
-    )
-    policies = (persisted_budget, revision_policy, configured)
-    values = {
-        "timeout_seconds": _interactive_limit(
-            policies, ("timeout_seconds", "max_seconds", "max_runtime_seconds"),
-            default=120, maximum=900,
-        ),
-        "max_processes": _interactive_limit(
-            # ``RLIMIT_NPROC`` counts native runtime threads on Linux. Bun
-            # needs more than a handful during HTTP client startup; keep the
-            # finite trusted ceiling aligned with ResourceLimits' standard
-            # Node/PowerShell-safe default instead of issuing ``ulimit -u 8``.
-            policies, ("max_processes",), default=64, maximum=64, integer=True,
-        ),
-        "max_output_bytes": _interactive_limit(
-            policies, ("max_output_bytes",), default=128 * 1024,
-            maximum=4 * 1024 * 1024, integer=True,
-        ),
-        "max_disk_bytes": _interactive_limit(
-            policies, ("max_disk_bytes",), default=256 * 1024 * 1024,
-            maximum=2 * 1024 * 1024 * 1024, integer=True,
-        ),
-        "max_cpu_seconds": _interactive_limit(
-            policies, ("max_cpu_seconds",), default=120, maximum=900,
-        ),
-        "max_memory_bytes": _interactive_limit(
-            policies, ("max_memory_bytes",), default=2 * 1024**3,
-            maximum=16 * 1024**3, integer=True,
-        ),
-        "max_background_seconds": _interactive_limit(
-            policies, ("max_background_seconds",), default=120, maximum=900,
-        ),
-    }
-    return ResourceLimits.from_values(values)
+        if workspace_root is None:
+            selected = agent_path("sessions", *parts)
+        else:
+            # An explicitly supplied sandbox keeps its callers' namespace.
+            base = Path(workspace_root).expanduser().absolute()
+            selected = assert_path_within_root(base.joinpath("_agent_sessions", *parts), base)
+        provider_cache = assert_path_within_root(selected / ".aoitalk-provider-cache", selected)
+        provider_cache.mkdir(parents=True, exist_ok=True)
+        return selected, assert_path_within_root(provider_cache, selected)
+    except WorkspaceSafetyError as exc:
+        raise InteractiveAgentRunScopeDenied(str(exc)) from exc
 
 
 @dataclass(frozen=True, slots=True)
@@ -254,7 +160,6 @@ class InteractiveAgentRunScope:
     """
 
     scope: AgentRunScope
-    execution_scope: HarnessExecutionScope
     run_id: str
     work_item_id: str
     session_id: str
@@ -268,20 +173,16 @@ class InteractiveAgentRunScope:
     authority_digest: str
     lease_owner: str
     lease_expires_at: datetime
-    resource_limits: ResourceLimits
     workspace_root: Path
     provider_cache_root: Path
     readonly: bool
     native_allowed: bool
     _lease_token: str = field(repr=False, compare=False)
+    permission_controls_enabled: bool = True
 
     @property
     def run_scope(self) -> AgentRunScope:
         return self.scope
-
-    @property
-    def harness_scope(self) -> HarnessExecutionScope:
-        return self.execution_scope
 
     @property
     def lease_token(self) -> str:
@@ -296,11 +197,19 @@ class InteractiveAgentRunScope:
             raise InteractiveAgentRunScopeDenied("interactive session scope mismatch")
 
     def assert_lease(self, *, now: datetime | None = None) -> None:
+        if getattr(self, "work_item_id", None) == "":
+            return
         if not self.lease_owner or not self._lease_token:
-            raise InteractiveAgentRunScopeDenied("interactive Work lease proof is incomplete")
+            raise InteractiveAgentRunScopeDenied(
+                "interactive Work lease proof is incomplete",
+                lease_subreason="incomplete",
+            )
         current = (now or _interactive_now()).astimezone(timezone.utc)
         if self.lease_expires_at.astimezone(timezone.utc) <= current:
-            raise InteractiveAgentRunScopeDenied("interactive Work lease has expired")
+            raise InteractiveAgentRunScopeDenied(
+                "interactive Work lease has expired",
+                lease_subreason="expired",
+            )
 
     def to_metadata(self) -> dict[str, Any]:
         return {
@@ -321,9 +230,7 @@ class InteractiveAgentRunScope:
             "native_allowed": self.native_allowed,
             "workspace_root": str(self.workspace_root),
             "provider_cache_root": str(self.provider_cache_root),
-            "resource_limits": self.resource_limits.to_dict(),
             "scope": self.scope.to_dict(),
-            "execution_scope": self.execution_scope.to_dict(),
         }
 
 
@@ -369,7 +276,6 @@ class TrustedParentRunContext:
     scope: AgentRunScope
     snapshot: RunSnapshot
     capability: ParentRunScopeCapability
-    execution_scope: HarnessExecutionScope | None = None
     # A Director parent may temporarily bind its immutable context while an
     # Operator/Agent-Team child run is active.  Child IDs are issued by that
     # parent (never by model/project text) and are therefore the only
@@ -391,37 +297,6 @@ class TrustedParentRunContext:
             raise TypeError("snapshot must be a RunSnapshot")
         if not isinstance(self.capability, ParentRunScopeCapability):
             raise TypeError("capability must be a ParentRunScopeCapability")
-        if self.execution_scope is not None:
-            if not isinstance(self.execution_scope, HarnessExecutionScope):
-                raise TypeError("execution_scope must be a HarnessExecutionScope")
-            expected = self.execution_scope.to_agent_run_scope()
-            roots_match = all(
-                {
-                    os.path.normcase(str(Path(item)))
-                    for item in getattr(expected, name, ()) or ()
-                }
-                == {
-                    os.path.normcase(str(Path(item)))
-                    for item in getattr(self.scope, name, ()) or ()
-                }
-                for name in (
-                    "read_roots",
-                    "write_roots",
-                    "delete_roots",
-                    "command_roots",
-                    "scratch_roots",
-                )
-            )
-            if (
-                expected.run_id != self.scope.run_id
-                or expected.repo_identity != self.scope.repo_identity
-                or expected.canonical_root != self.scope.canonical_root
-                or expected.workspace_access_level != self.scope.workspace_access_level
-                or not roots_match
-            ):
-                raise ParentRunScopeMismatchError(
-                    "HarnessExecutionScope does not match the parent AgentRunScope"
-                )
         if self.capability._token is not _CAPABILITY_TOKEN:
             raise UntrustedParentScopeError("invalid parent scope capability")
         if self.scope.run_id != parent_run_id:
@@ -508,7 +383,6 @@ class TrustedParentRunContext:
             scope=self.scope,
             snapshot=self.snapshot,
             capability=self.capability,
-            execution_scope=self.execution_scope,
             _bound_child_run_ids=self._bound_child_run_ids | {clean_child_id},
         )
 
@@ -551,8 +425,6 @@ class TrustedParentRunContext:
         context[TRUSTED_PARENT_CONTEXT_KEY] = self
         context[TRUSTED_PARENT_CAPABILITY_KEY] = self.capability
         context[RUN_SCOPE_CONTEXT_KEY] = self.scope
-        if self.execution_scope is not None:
-            context[HARNESS_EXECUTION_SCOPE_CONTEXT_KEY] = self.execution_scope
         context[REQUIRE_RUN_SCOPE_KEY] = True
         metadata = context.get("metadata")
         safe_metadata = dict(metadata) if isinstance(metadata, Mapping) else {}
@@ -639,43 +511,11 @@ def create_trusted_parent_run_context(
         canonical_root=scope.canonical_root,
         _token=_CAPABILITY_TOKEN,
     )
-    execution_scope = None
-    try:
-        from ..features import Features
-
-        enterprise = bool(Features.is_enterprise())
-    except Exception:
-        enterprise = True
-    if enterprise:
-        # This is an autonomous repository controller, not a chat principal.
-        # Preserve the parent-issued lower scope exactly while adding the
-        # finite Enterprise authority layer required by every process lane.
-        execution_scope = HarnessExecutionScope._issue(
-            user_id="agent-parent-system",
-            organization_id=None,
-            project_ids=(),
-            app_ids=(),
-            read_roots=scope.read_roots,
-            write_roots=scope.write_roots,
-            delete_roots=scope.delete_roots,
-            command_roots=scope.command_roots,
-            scratch_roots=scope.scratch_roots,
-            external_read_grants=(),
-            network_capability=NetworkCapability.NONE,
-            network_allowlist=(),
-            environment_capability_ids=(),
-            secret_capability_ids=(),
-            resource_limits=ResourceLimits(),
-            run_id=clean_parent_id,
-            audit_id=f"agent-parent:{clean_parent_id}",
-            root_identity=scope.repo_identity,
-        )
     return TrustedParentRunContext(
         parent_run_id=clean_parent_id,
         scope=scope,
         snapshot=snapshot,
         capability=capability,
-        execution_scope=execution_scope,
     )
 
 
@@ -764,7 +604,7 @@ async def issue_interactive_agent_run_scope(
     """
 
     selected_run_id = _interactive_id(run_id, label="run_id")
-    selected_work_id = _interactive_id(work_item_id, label="work_item_id")
+    selected_work_id = str(work_item_id or "").strip()
     selected_session_id = _interactive_id(session_id, label="session_id")
     selected_agent_id = _interactive_id(agent_id, label="agent_id")
     selected_revision_id = _interactive_id(agent_revision_id, label="agent_revision_id")
@@ -802,11 +642,11 @@ async def issue_interactive_agent_run_scope(
         )
 
         run = await _get(AgentRun, selected_run_id)
-        work = await _get(AgentWorkItem, selected_work_id)
+        work = await _get(AgentWorkItem, selected_work_id) if selected_work_id else None
         conversation = await _get(ConversationSession, selected_session_id)
         agent = await _get(Agent, selected_agent_id)
         revision = await _get(AgentRevision, selected_revision_id)
-        if run is None or work is None or conversation is None or agent is None or revision is None:
+        if run is None or (selected_work_id and work is None) or conversation is None or agent is None or revision is None:
             raise InteractiveAgentRunScopeDenied("interactive Agent authority row is unavailable")
 
         if not _interactive_id_equal(getattr(run, "id", None), selected_run_id):
@@ -824,42 +664,46 @@ async def issue_interactive_agent_run_scope(
             if not _interactive_id_equal(observed, expected):
                 raise InteractiveAgentRunScopeDenied(f"{label} binding mismatch")
 
-        if str(getattr(work, "state", "") or "").casefold() != _INTERACTIVE_WORK_STATE:
-            raise InteractiveAgentRunScopeDenied("interactive Work lease is not running")
-        for label, observed, expected in (
-            ("work.id", getattr(work, "id", None), selected_work_id),
-            ("work.active_agent_run_id", getattr(work, "active_agent_run_id", None), selected_run_id),
-            ("work.conversation_session_id", getattr(work, "conversation_session_id", None), selected_session_id),
-            ("work.assigned_agent_id", getattr(work, "assigned_agent_id", None), selected_agent_id),
-            ("work.agent_revision_id", getattr(work, "agent_revision_id", None), selected_revision_id),
-        ):
-            if not _interactive_id_equal(observed, expected):
-                raise InteractiveAgentRunScopeDenied(f"{label} binding mismatch")
-        if str(getattr(work, "source_type", "") or "") != _INTERACTIVE_WORK_SOURCE:
-            raise InteractiveAgentRunScopeDenied("interactive Work source is not Chat")
-        if str(getattr(work, "execution_adapter", "") or "") != _INTERACTIVE_WORK_ADAPTER:
-            raise InteractiveAgentRunScopeDenied("interactive Work adapter is not approved")
+        lease_owner = ""
+        lease_token = ""
+        lease_expires_at = datetime.max.replace(tzinfo=timezone.utc)
+        if selected_work_id:
+            if str(getattr(work, "state", "") or "").casefold() != _INTERACTIVE_WORK_STATE:
+                raise InteractiveAgentRunScopeDenied("interactive Work lease is not running")
+            for label, observed, expected in (
+                ("work.id", getattr(work, "id", None), selected_work_id),
+                ("work.active_agent_run_id", getattr(work, "active_agent_run_id", None), selected_run_id),
+                ("work.conversation_session_id", getattr(work, "conversation_session_id", None), selected_session_id),
+                ("work.assigned_agent_id", getattr(work, "assigned_agent_id", None), selected_agent_id),
+                ("work.agent_revision_id", getattr(work, "agent_revision_id", None), selected_revision_id),
+            ):
+                if not _interactive_id_equal(observed, expected):
+                    raise InteractiveAgentRunScopeDenied(f"{label} binding mismatch")
+            if str(getattr(work, "source_type", "") or "") != _INTERACTIVE_WORK_SOURCE:
+                raise InteractiveAgentRunScopeDenied("interactive Work source is not Chat")
+            if str(getattr(work, "execution_adapter", "") or "") != _INTERACTIVE_WORK_ADAPTER:
+                raise InteractiveAgentRunScopeDenied("interactive Work adapter is not approved")
 
-        lease_owner = _interactive_id(getattr(work, "lease_owner", None), label="lease_owner")
-        lease_token = _interactive_id(getattr(work, "lease_token", None), label="lease_token")
-        lease_expires_at = _interactive_utc(getattr(work, "lease_expires_at", None))
-        if lease_expires_at is None or lease_expires_at <= _interactive_now():
-            raise InteractiveAgentRunScopeDenied("interactive Work lease is expired")
+            lease_owner = _interactive_id(getattr(work, "lease_owner", None), label="lease_owner")
+            lease_token = _interactive_id(getattr(work, "lease_token", None), label="lease_token")
+            lease_expires_at = _interactive_utc(getattr(work, "lease_expires_at", None))
+            if lease_expires_at is None or lease_expires_at <= _interactive_now():
+                raise InteractiveAgentRunScopeDenied("interactive Work lease is expired")
 
-        def _claim_value(name: str) -> Any:
-            if isinstance(work_claim, Mapping):
-                return work_claim.get(name)
-            return getattr(work_claim, name, None) if work_claim is not None else None
+            def _claim_value(name: str) -> Any:
+                if isinstance(work_claim, Mapping):
+                    return work_claim.get(name)
+                return getattr(work_claim, name, None) if work_claim is not None else None
 
-        claim_work_id = _claim_value("work_item_id")
-        claim_owner = _claim_value("lease_owner")
-        claim_token = _claim_value("lease_token")
-        if claim_work_id and not _interactive_id_equal(claim_work_id, selected_work_id):
-            raise InteractiveAgentRunScopeDenied("WorkClaim identity mismatch")
-        if claim_owner and str(claim_owner) != lease_owner:
-            raise InteractiveAgentRunScopeDenied("WorkClaim lease owner changed")
-        if claim_token and str(claim_token) != lease_token:
-            raise InteractiveAgentRunScopeDenied("WorkClaim lease token changed")
+            claim_work_id = _claim_value("work_item_id")
+            claim_owner = _claim_value("lease_owner")
+            claim_token = _claim_value("lease_token")
+            if claim_work_id and not _interactive_id_equal(claim_work_id, selected_work_id):
+                raise InteractiveAgentRunScopeDenied("WorkClaim identity mismatch")
+            if claim_owner and str(claim_owner) != lease_owner:
+                raise InteractiveAgentRunScopeDenied("WorkClaim lease owner changed")
+            if claim_token and str(claim_token) != lease_token:
+                raise InteractiveAgentRunScopeDenied("WorkClaim lease token changed")
 
         if getattr(conversation, "deleted_at", None) is not None:
             raise InteractiveAgentRunScopeDenied("conversation session is deleted")
@@ -987,55 +831,90 @@ async def issue_interactive_agent_run_scope(
                 }
             )
         )
-        if "workspace_read" not in declared_capabilities:
-            raise InteractiveAgentRunScopeDenied(
-                "AgentRevision has no workspace_read capability",
-                code="agent_run_scope_capability_missing_workspace_read",
-            )
-
-        if authority_resolver is None:
-            try:
-                from .agent_authority import AgentAuthorityResolver
-
-                authority_resolver = AgentAuthorityResolver(
-                    db_manager=db_manager,
-                    config=config,
+        if not selected_work_id:
+            controls_off = False
+            if "workspace_read" not in declared_capabilities:
+                raise InteractiveAgentRunScopeDenied(
+                    "AgentRevision has no workspace_read capability",
+                    code="agent_run_scope_capability_missing_workspace_read",
                 )
-            except Exception as exc:
-                raise InteractiveAgentRunScopeDenied("Agent authority resolver is unavailable") from exc
+            from ..llm.cli_native_capabilities import (
+                CLI_NATIVE_EDIT_TOOL_NAMES,
+                CLI_NATIVE_SHELL_TOOL_NAMES,
+            )
+            from ..llm.tool_policy import agent_revision_tool_id_permits
 
-        resolve = getattr(authority_resolver, "resolve", None)
-        if not callable(resolve):
-            raise InteractiveAgentRunScopeDenied("Agent authority resolver is invalid")
-        read_decision = resolve(
-            agent_id=selected_agent_id,
-            revision_id=selected_revision_id,
-            project_id=selected_project_id,
-            required_capability="workspace_read",
-        )
-        read_decision = await read_decision if inspect.isawaitable(read_decision) else read_decision
-        if read_decision is None or not bool(getattr(read_decision, "allowed", False)):
-            raise InteractiveAgentRunScopeDenied("current Agent authority denies workspace_read")
-        write_decision = resolve(
-            agent_id=selected_agent_id,
-            revision_id=selected_revision_id,
-            project_id=selected_project_id,
-            required_capability="workspace_write",
-        )
-        write_decision = await write_decision if inspect.isawaitable(write_decision) else write_decision
-        writable = (
-            "workspace_write" in declared_capabilities
-            and write_decision is not None
-            and bool(getattr(write_decision, "allowed", False))
-        )
-        effective_capabilities = tuple(
-            sorted(
-                str(item)
-                for item in (
-                    getattr(read_decision, "capabilities", frozenset()) or frozenset()
+            route_snapshot = getattr(binding, "route_snapshot", None) or {}
+            revision_snapshot = route_snapshot.get("agent_revision_v2", {})
+            tool_ids = revision_snapshot.get("tool_ids") if isinstance(revision_snapshot, Mapping) else None
+            def permits_all(names: frozenset[str]) -> bool:
+                return all(
+                    agent_revision_tool_id_permits(name, tool_ids=tool_ids) is not False
+                    for name in names
+                )
+            writable = "workspace_write" in declared_capabilities and (
+                permits_all(CLI_NATIVE_EDIT_TOOL_NAMES)
+                or ("command_execute" in declared_capabilities and permits_all(CLI_NATIVE_SHELL_TOOL_NAMES))
+            )
+            effective_capabilities = declared_capabilities
+        else:
+            if authority_resolver is None:
+                try:
+                    from .agent_authority import AgentAuthorityResolver
+
+                    authority_resolver = AgentAuthorityResolver(
+                        db_manager=db_manager,
+                        config=config,
+                    )
+                except Exception as exc:
+                    raise InteractiveAgentRunScopeDenied("Agent authority resolver is unavailable") from exc
+
+            resolve = getattr(authority_resolver, "resolve", None)
+            if not callable(resolve):
+                raise InteractiveAgentRunScopeDenied("Agent authority resolver is invalid")
+            from .agent_authority import run_permission_controls_snapshot
+            verified_snapshot = run_permission_controls_snapshot(run)
+            read_decision = resolve(
+                session=db,
+                agent_id=selected_agent_id,
+                revision_id=selected_revision_id,
+                actor_user_id=run_owner,
+                permission_controls_snapshot=verified_snapshot,
+                project_id=selected_project_id,
+                required_capability="workspace_read",
+            )
+            read_decision = await read_decision if inspect.isawaitable(read_decision) else read_decision
+            if read_decision is None or not bool(getattr(read_decision, "allowed", False)):
+                raise InteractiveAgentRunScopeDenied("current Agent authority denies workspace_read")
+            controls_off = getattr(read_decision, "permission_controls_enabled", True) is False
+            if "workspace_read" not in declared_capabilities and not controls_off:
+                raise InteractiveAgentRunScopeDenied(
+                    "AgentRevision has no workspace_read capability",
+                    code="agent_run_scope_capability_missing_workspace_read",
+                )
+            write_decision = resolve(
+                session=db,
+                agent_id=selected_agent_id,
+                revision_id=selected_revision_id,
+                actor_user_id=run_owner,
+                permission_controls_snapshot=verified_snapshot,
+                project_id=selected_project_id,
+                required_capability="workspace_write",
+            )
+            write_decision = await write_decision if inspect.isawaitable(write_decision) else write_decision
+            writable = (
+                ("workspace_write" in declared_capabilities or controls_off)
+                and write_decision is not None
+                and bool(getattr(write_decision, "allowed", False))
+            )
+            effective_capabilities = tuple(
+                sorted(
+                    str(item)
+                    for item in (
+                        getattr(read_decision, "capabilities", frozenset()) or frozenset()
+                    )
                 )
             )
-        )
         authority_digest = _interactive_hash(
             {
                 "agent_id": selected_agent_id,
@@ -1065,36 +944,21 @@ async def issue_interactive_agent_run_scope(
                 raise InteractiveAgentRunScopeDenied(
                     "workspace_path is not the server-derived Agent session root"
                 )
-        resource_limits = _interactive_resource_limits(
-            revision=revision,
-            run=run,
-            config=config,
-        )
         scope_access = "write" if writable else "read"
         root_identity = "agent-session:" + hashlib.sha256(
             str(selected_workspace).encode("utf-8", "surrogatepass")
         ).hexdigest()[:32]
-        execution_scope = HarnessExecutionScope._issue(
-            user_id=f"agent:{selected_agent_id}",
-            organization_id=None,
-            project_ids=(),
-            app_ids=(),
+        scope = AgentRunScope.for_repository(
+            selected_workspace,
+            repository_identity=root_identity,
+            run_id=selected_run_id,
+            workspace_access_level=scope_access,
             read_roots=(selected_workspace, provider_cache),
             write_roots=(selected_workspace, provider_cache) if writable else (),
             delete_roots=(selected_workspace, provider_cache) if writable else (),
             command_roots=(selected_workspace, provider_cache),
             scratch_roots=(provider_cache,),
-            external_read_grants=(),
-            network_capability=NetworkCapability.NONE,
-            network_allowlist=(),
-            environment_capability_ids=(),
-            secret_capability_ids=(),
-            resource_limits=resource_limits,
-            run_id=selected_run_id,
-            audit_id=f"agent-dialogue:{selected_run_id}",
-            root_identity=root_identity,
         )
-        scope = execution_scope.to_agent_run_scope()
         if scope.workspace_access_level != scope_access:
             raise InteractiveAgentRunScopeDenied("issued scope access level is inconsistent")
         def _canonical_provider(value: Any) -> str:
@@ -1120,8 +984,7 @@ async def issue_interactive_agent_run_scope(
         }
         result = InteractiveAgentRunScope(
             scope=scope,
-            execution_scope=execution_scope,
-            run_id=selected_run_id,
+                run_id=selected_run_id,
             work_item_id=selected_work_id,
             session_id=selected_session_id,
             owner_id=selected_owner,
@@ -1134,12 +997,12 @@ async def issue_interactive_agent_run_scope(
             authority_digest=authority_digest,
             lease_owner=lease_owner,
             lease_expires_at=lease_expires_at,
-            resource_limits=resource_limits,
             workspace_root=selected_workspace,
             provider_cache_root=provider_cache,
             readonly=not writable,
             native_allowed=native_allowed,
             _lease_token=lease_token,
+            permission_controls_enabled=not controls_off,
         )
         result.assert_lease()
         return result
@@ -1169,7 +1032,13 @@ async def revalidate_interactive_agent_run_scope(
 
     if not isinstance(proof, InteractiveAgentRunScope):
         raise InteractiveAgentRunScopeDenied("native launch proof is invalid")
-    proof.assert_lease()
+    if not proof.work_item_id:
+        return proof
+    # A heartbeat can extend the authoritative Work lease while this immutable
+    # proof retains its earlier expiry.  Require the original fencing values,
+    # then let the full issuer verify the same live claim and pinned authority.
+    if not proof.lease_owner or not proof.lease_token:
+        raise InteractiveAgentRunScopeDenied("native launch lease proof is incomplete")
     fresh = await issue_interactive_agent_run_scope(
         run_id=proof.run_id,
         work_item_id=proof.work_item_id,
@@ -1328,7 +1197,6 @@ __all__ = [
     "ParentRunScopeMismatchError",
     "RUN_SCOPE_CONTEXT_KEY",
     "REQUIRE_RUN_SCOPE_KEY",
-    "HARNESS_EXECUTION_SCOPE_CONTEXT_KEY",
     "TRUSTED_PARENT_CAPABILITY_KEY",
     "TRUSTED_PARENT_CONTEXT_KEY",
     "TrustedParentRunContext",

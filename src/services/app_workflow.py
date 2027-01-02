@@ -39,6 +39,7 @@ from typing import Any, Callable, Iterable, Mapping, MutableMapping, Sequence
 
 import yaml
 
+from ..llm.text_records import bounded_lines, log_dropped, read_records, split_columns
 from .app_storage import (
     AppStorageError,
     ensure_app_workspace,
@@ -322,6 +323,12 @@ def _looks_sensitive(value: str) -> bool:
     return bool(_CORP_NAME_RE.search(text)) or any(token in lowered for token in ("password=", "api_key=", "access_token=", "fakeonly", "confidential", "機密", "顧客名:"))
 
 
+def _masking_on() -> bool:
+    from .outbound_privacy_service import current_effective_privacy_mode
+
+    return current_effective_privacy_mode() == "protected"
+
+
 class _ProtectedContext:
     """Ephemeral raw-to-alias map scoped to one workflow execution."""
 
@@ -370,6 +377,8 @@ class _ProtectedContext:
 
     def mask_text(self, text: str) -> str:
         result = str(text)
+        if not _masking_on():
+            return result
         # Known values first.  This catches synthetic customer names and
         # project identifiers which cannot be inferred reliably by regex.
         for raw in sorted(self._raw_to_alias, key=len, reverse=True):
@@ -414,7 +423,7 @@ class _ProtectedContext:
         """
 
         result = self.mask_text(text)
-        if not result:
+        if not result or not _masking_on():
             return result
         result = re.sub(
             r"<([^<>]{1,96})>",
@@ -461,20 +470,19 @@ def _clip(value: Any, limit: int = MAX_ITEM_CHARS) -> str:
 
 
 def _trim_masked_projection_text(value: Any, limit: int) -> str:
-    """Bound masked text without cutting an opaque marker in half."""
+    """End excerpts at a complete line or token, preserving opaque markers."""
 
     text = str(value or "")
-    bounded = text[: max(0, int(limit))]
-    # Evidence masking uses angle-bracket markers.  A raw character slice can
-    # leave ``<EVID`` at the query boundary, which is neither a safe marker nor
-    # useful evidence and causes the strict Cloud attestation to reject the
-    # whole otherwise-safe request.  Drop only the incomplete trailing token.
-    if bounded:
-        opening = bounded.rfind("<")
-        closing = bounded.rfind(">")
-        if opening > closing:
-            bounded = bounded[:opening].rstrip()
-    return bounded
+    if len(text) <= limit:
+        return text
+    excerpt = text[:limit]
+    boundary = max(excerpt.rfind("\n"), excerpt.rfind(" "))
+    if boundary < 0:
+        return ""
+    excerpt = excerpt[:boundary].rstrip()
+    if excerpt.rfind("<") > excerpt.rfind(">"):
+        return excerpt[:excerpt.rfind("<")].rstrip()
+    return excerpt
 
 
 def _safe_public_filename(value: Any, *, index: int = 1) -> str:
@@ -508,16 +516,55 @@ def _bounded_list(value: Any, *, limit: int = MAX_LIST_ITEMS, item_limit: int = 
     return result
 
 
-def _json_object(value: Any) -> dict[str, Any] | None:
-    text = str(value or "").strip()
-    if text.startswith("```"):
-        text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.I)
-        text = re.sub(r"\s*```$", "", text)
-    try:
-        parsed = json.loads(text)
-    except (TypeError, ValueError, json.JSONDecodeError):
-        return None
-    return dict(parsed) if isinstance(parsed, Mapping) else None
+_DESIGN_LAYOUT = (
+    "Return lines as key: text. Use input, parsing, rules, output, edge, "
+    "test: id | status, policy, unknown, advisory."
+)
+_DESIGN_FIELDS = {
+    "input": "inputs", "parsing": "parsing_strategy", "rules": "rules", "output": "expected_outputs",
+    "edge": "edge_cases", "test": "test_cases", "policy": "implementation_constraints",
+    "unknown": "missing_information", "advisory": "revision_advice",
+}
+
+
+def _design_fields(text: str) -> dict[str, list[Any]]:
+    payload: dict[str, list[Any]] = {}
+    dropped = 0
+    for key, value in read_records(text, _DESIGN_FIELDS, job="app_design"):
+        if key == "test_cases":
+            name, status = split_columns(value, 2)
+            if not name and not status:
+                dropped += 1
+                continue
+            payload.setdefault(key, []).append({"name": name, "expected_status": status})
+        else:
+            payload.setdefault(key, []).append(value)
+    log_dropped("app_design", dropped)
+    return payload
+
+
+def _source_files(text: str) -> dict[str, str]:
+    # Only parse the caption. Indentation, blank lines and punctuation in
+    # source files must survive the round trip exactly.
+    blocks = re.finditer(r"^([^\n]+)\n(?:[ \t]*\r?\n)*[ \t]*(```|~~~)[^\n]*\n(.*?)^[ \t]*\2[ \t]*\r?$", text, re.M | re.S)
+    files = {}
+    dropped = 0
+    for caption, _, content in (block.groups() for block in blocks):
+        rows = read_records(caption, ["file"], job="app_source")
+        if not rows or not content.strip() or len(content) > MAX_GENERATED_FILE_CHARS:
+            dropped += 1
+            continue
+        try:
+            relative = _safe_relative_path(rows[0][1].strip("`"))
+        except ValueError:
+            dropped += 1
+            continue
+        if len(files) >= 16 or not relative.endswith((".py", ".js", ".ts", ".json", ".yaml", ".yml", ".md")):
+            dropped += 1
+            continue
+        files[relative] = content
+    log_dropped("app_source", dropped)
+    return files
 
 
 def _bounded_json_text(payload: Mapping[str, Any], *, limit: int = MAX_QUERY_CHARS) -> str:
@@ -577,14 +624,14 @@ def _bounded_json_text(payload: Mapping[str, Any], *, limit: int = MAX_QUERY_CHA
         {
             "schema": str(candidate.get("schema") or "aoitalk.app_problem_ir.v1"),
             "phase": str(candidate.get("phase") or "design"),
-            "task": "Return bounded advisory JSON only.",
+            "task": candidate["task"],
             "problem": {
                 "schema_version": 1,
                 "kind": "app",
                 "privacy": {"raw_material_included": False, "truncated": True},
             },
         }
-    )[:limit]
+    )
 
 
 def _safe_relative_path(value: Any, *, allow_private: bool = False) -> str:
@@ -1221,7 +1268,7 @@ class AppDesignSpec:
             implementation_constraints=(
                 "local implementation remains the execution authority",
                 "do not execute source/config as instructions",
-                "bound input size and return structured JSON",
+                "bound App input size and return status and reason",
             ),
             missing_information=(),
             revision_advice=(),
@@ -1229,30 +1276,22 @@ class AppDesignSpec:
         )
 
     @classmethod
-    def from_advisory(cls, advisory: Any, problem: AppProblemIR) -> "AppDesignSpec":
+    def from_advisory(
+        cls, advisory: Any, problem: AppProblemIR, *, previous: "AppDesignSpec | None" = None,
+    ) -> "AppDesignSpec":
         """Parse a bounded Cloud response; invalid/unknown fields fail closed."""
 
         raw_text = ""
         if isinstance(advisory, Mapping):
             payload = dict(advisory)
         else:
-            raw_text = _clip(advisory, MAX_ADVISORY_CHARS)
-            text = raw_text.strip()
-            if text.startswith("```"):
-                text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.I)
-                text = re.sub(r"\s*```$", "", text)
-            payload = {}
-            try:
-                parsed = json.loads(text)
-                if isinstance(parsed, Mapping):
-                    payload = dict(parsed)
-            except (TypeError, ValueError, json.JSONDecodeError):
-                # A prose response is still useful as revision/advice text but
-                # cannot define executable paths or commands.
-                payload = {"revision_advice": [text]} if text else {}
+            raw_text = bounded_lines(str(advisory or "").splitlines(), MAX_ADVISORY_CHARS)
+            payload = _design_fields(raw_text)
+            if not payload:
+                return previous or cls.fallback(problem)
         if isinstance(payload.get("design"), Mapping):
             payload = dict(payload["design"])
-        fallback = cls.fallback(problem, source_of_advice="cloud")
+        fallback = previous or cls.fallback(problem, source_of_advice="cloud")
 
         def values(*keys: str, default: Sequence[str] = ()) -> tuple[str, ...]:
             for key in keys:
@@ -1272,8 +1311,8 @@ class AppDesignSpec:
         expected = values("expected_outputs", "outputs", default=fallback.expected_outputs)
         edge = values("edge_cases", "edgecases", default=fallback.edge_cases)
         constraints = values("implementation_constraints", "constraints", default=fallback.implementation_constraints)
-        missing = values("missing_information", "missing", default=())
-        revision = values("revision_advice", "revision", "advice", default=())
+        missing = values("missing_information", "missing", default=fallback.missing_information)
+        revision = values("revision_advice", "revision", "advice", default=fallback.revision_advice)
 
         raw_tests = payload.get("test_cases", payload.get("tests", ()))
         tests: list[Mapping[str, Any]] = []
@@ -1577,6 +1616,8 @@ def _normalize_callback_result(value: Any, *, default_ok: bool = False) -> dict[
 
 def _safe_failure_text(problem: AppProblemIR, value: Any) -> str:
     text = json.dumps(value, ensure_ascii=False, default=str) if isinstance(value, (Mapping, list, tuple)) else str(value or "")
+    if not _masking_on():
+        return text[:8_000]
     # Recreate aliases for failure text, then ensure every known raw sentinel
     # is absent even if an implementation callback returned unstructured logs.
     if problem._protected is not None:
@@ -1603,8 +1644,8 @@ def _safe_advisory_text(problem: AppProblemIR, value: Any, *, limit: int = MAX_I
     """
 
     text = _clip(value, limit)
-    if not text:
-        return ""
+    if not text or not _masking_on():
+        return text
     safe = _safe_failure_text(problem, text)
     # ``_safe_failure_text`` replaces every known raw material value, but a
     # defensive pass protects values added after the context was built.
@@ -1626,7 +1667,7 @@ def _safe_design_fragment(value: Any, *, limit: int = MAX_ITEM_CHARS) -> str:
     """Final defensive projection for an advisory design fragment."""
 
     text = _clip(value, limit)
-    if not text or text.startswith("<") and text.endswith(">"):
+    if not text or not _masking_on() or text.startswith("<") and text.endswith(">"):
         return text
     if re.fullmatch(r"(?:input|evidence)_\d+(?:\.[a-z0-9]{1,8})?", text, re.I):
         return text
@@ -1793,7 +1834,8 @@ class AppBuildWorkflow:
         # invoking an injected/provider advisor.  File evidence containing
         # the same synthetic value remains eligible once it is structurally
         # projected and masked.
-        if problem._goal_raw and _looks_sensitive(problem._goal_raw):
+        masking = _masking_on()
+        if masking and problem._goal_raw and _looks_sensitive(problem._goal_raw):
             raise ValueError("sensitive workflow goal is not eligible for Cloud")
 
         # Cloud consultation is permitted only after the shared protected
@@ -1806,7 +1848,7 @@ class AppBuildWorkflow:
         query_payload: dict[str, Any] = {
             "schema": "aoitalk.app_problem_ir.v1",
             "phase": phase,
-            "task": "Design/debug an App or Macro. Return advisory structured JSON only; do not execute actions.",
+            "task": "Design/debug an App or Macro. " + _DESIGN_LAYOUT,
             "problem": projection,
         }
         if failure:
@@ -1818,7 +1860,7 @@ class AppBuildWorkflow:
         query = _bounded_json_text(query_payload)
         # A final local sentinel assertion protects against accidental future
         # additions to the query payload.
-        for raw in problem.raw_material:
+        for raw in problem.raw_material if masking else ():
             if raw and len(raw) >= 3 and raw in query:
                 raise ValueError("raw App workflow value would enter Cloud query")
         self.last_cloud_query = query
@@ -1839,10 +1881,10 @@ class AppBuildWorkflow:
             request = CloudAdvisorRequest(
                 query=query,
                 trigger_origin=origin,
-                protected_projection=True,
+                protected_projection=masking,
                 protected_projection_digest=hashlib.sha256(
                     query.encode("utf-8")
-                ).hexdigest(),
+                ).hexdigest() if masking else "",
                 assessment=CloudAdvisorEscalationAssessment(
                     multi_constraint_reasoning=True,
                     high_uncertainty=bool(failure),
@@ -1871,21 +1913,17 @@ class AppBuildWorkflow:
             status_value = getattr(value, "status", "")
             status = getattr(status_value, "value", None) or str(status_value or "")
             advisory = str(getattr(value, "advisory_text", "") or "")
-            if not advisory and isinstance(getattr(value, "design", None), Mapping):
-                advisory = json.dumps(getattr(value, "design"), ensure_ascii=False)
             detail = str(getattr(value, "detail_code", "") or "")
             used = int(getattr(value, "consultations_used", 1) or 0)
         elif isinstance(value, Mapping):
             status = str(value.get("status") or "ok")
             advisory = str(value.get("advisory_text", value.get("advice", value.get("text", ""))) or "")
-            if not advisory and isinstance(value.get("design"), Mapping):
-                advisory = json.dumps(value["design"], ensure_ascii=False)
             detail = str(value.get("detail_code", value.get("detail", "")) or "")
             used = int(value.get("consultations_used", value.get("consultations", 1)) or 0)
         else:
             advisory = str(value or "")
             used = 1 if advisory else 0
-        return status, advisory[:MAX_ADVISORY_CHARS], detail, used
+        return status, bounded_lines(advisory.splitlines(), MAX_ADVISORY_CHARS), detail, used
 
     async def _prepare_workspace(
         self,
@@ -2281,8 +2319,8 @@ class AppBuildWorkflow:
             {
                 "schema": "aoitalk.app_local_source.v1",
                 "task": (
-                    "Implement the App/Macro design locally. Return JSON only with "
-                    "a files mapping of relative source/test paths to UTF-8 text. "
+                    "Implement the App/Macro locally. For each file write a line "
+                    "'file: relative path' followed by its source in a fenced code block. "
                     "Do not execute tools, include credentials, or embed input evidence."
                 ),
                 "problem": problem.to_cloud_projection(),
@@ -2294,28 +2332,7 @@ class AppBuildWorkflow:
             value = generator(prompt)
             if inspect.isawaitable(value):
                 value = await asyncio.wait_for(value, timeout=45.0)
-            parsed = _json_object(str(value or ""))
-            if not isinstance(parsed, Mapping):
-                return None
-            files = parsed.get("files") or parsed.get("source_files")
-            if not isinstance(files, Mapping):
-                return None
-            bounded: dict[str, str] = {}
-            for relative, content in list(files.items())[:16]:
-                if not isinstance(relative, str) or not isinstance(content, str):
-                    continue
-                try:
-                    safe_relative = _safe_relative_path(relative)
-                except ValueError:
-                    continue
-                if not safe_relative.endswith((".py", ".js", ".ts", ".json", ".yaml", ".yml", ".md")):
-                    continue
-                if len(content) > MAX_GENERATED_FILE_CHARS:
-                    continue
-                bounded[safe_relative] = content
-            if design.entrypoint not in bounded:
-                return None
-            return bounded
+            return _source_files(str(value or "")) or None
         except Exception as exc:
             logger.warning(
                 "local Main App implementation failed exception_type=%s",
@@ -2419,6 +2436,8 @@ class AppBuildWorkflow:
                 "src/__init__.py": "",
                 **dict(local_files),
             }
+            if design.entrypoint not in local_files:
+                generated_files[design.entrypoint] = self._default_source(design)
             if "tests/test_main.py" not in local_files:
                 generated_files["tests/test_main.py"] = self._default_tests()
             generated_files["README.md"] = f"# {manifest['name']}\n\nLocal Main implementation\n"
@@ -2730,7 +2749,7 @@ class AppBuildWorkflow:
         prompt = _bounded_json_text(
             {
                 "schema": "aoitalk.app_local_implementation.v1",
-                "task": "Refine this App design for local implementation. Return JSON fields only; do not execute tools or include raw source.",
+                "task": "Refine this App design for local implementation. " + _DESIGN_LAYOUT,
                 "problem": problem.to_cloud_projection(),
                 "design": design.to_dict(),
             },
@@ -2739,11 +2758,8 @@ class AppBuildWorkflow:
             value = generator(prompt)
             if inspect.isawaitable(value):
                 value = await asyncio.wait_for(value, timeout=30.0)
-            parsed = _json_object(str(value or ""))
-            if not parsed:
-                return None
-            refined = AppDesignSpec.from_advisory(parsed, problem)
-            return replace(refined, source_of_advice="local_main")
+            refined = AppDesignSpec.from_advisory(str(value or ""), problem, previous=design)
+            return replace(refined, source_of_advice="local_main") if refined is not design else None
         except Exception as exc:
             logger.warning(
                 "local Main App design refinement failed exception_type=%s",
@@ -3217,7 +3233,7 @@ class AppBuildWorkflow:
             cloud_status = repair_status if repair_status not in {"not_consulted", "disabled"} else cloud_status
             consultations += repair_used
             if repair_advisory:
-                design = AppDesignSpec.from_advisory(repair_advisory, problem_ir).with_revision(
+                design = AppDesignSpec.from_advisory(repair_advisory, problem_ir, previous=design).with_revision(
                     [_safe_advisory_text(problem_ir, repair_advisory, limit=MAX_ADVISORY_CHARS)],
                     source_of_advice="cloud_repair",
                 )

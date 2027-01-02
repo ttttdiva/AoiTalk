@@ -34,6 +34,7 @@ import xml.etree.ElementTree as ET
 
 import httpx
 
+from .. import feature_modules
 from ..llm.agent_runtime import (
     OpenAIToolCallRecord,
     reset_verified_tool_execution_claims,
@@ -55,6 +56,7 @@ from .search_egress_policy import (
     approved_public_egress,
     assert_public_search_egress_approved,
     is_enterprise_profile,
+    resolve_searxng_url,
 )
 from .openalex_policy import (
     OPENALEX_MAX_PER_PAGE,
@@ -64,6 +66,7 @@ from .openalex_policy import (
     keyless_openalex_headers,
 )
 from .turn_context import get_turn_context, reset_turn_context, set_turn_context
+from .exa_search_provider import EXA_MCP_URL, ExaSearchError, search_exa
 
 from ..tools.external_llm_permission import (
     reset_permission_session_key,
@@ -71,6 +74,28 @@ from ..tools.external_llm_permission import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _searxng_language(query: str) -> str:
+    """Choose a search locale from the query without assuming Japanese globally."""
+    # The Japanese blocks also contain common punctuation (for example ・),
+    # which must not determine the language of an otherwise English query.
+    if re.search(
+        r"[\u3041-\u3096\u309d-\u309f\u30a1-\u30fa\u30fd-\u30ff"
+        r"\u31f0-\u31ff\uff66-\uff9d\U0001aff0-\U0001afff"
+        r"\U0001b000-\U0001b0ff\U0001b100-\U0001b12f\U0001b130-\U0001b16f]",
+        query,
+    ):
+        return "ja-JP"
+    if re.search(r"[\u3400-\u9fff\uac00-\ud7af\U00020000-\U000323af]", query):
+        return "auto"
+    # ASCII technical terms often appear in queries written in another
+    # language.  Do not let them force those searches into English.
+    if any(char.isalpha() and not char.isascii() for char in query):
+        return "auto"
+    if re.search(r"[A-Za-z]", query):
+        return "en-US"
+    return "auto"
 
 
 DEFAULT_ENGINES = ["searxng", "wikipedia", "arxiv", "openalex", "pubmed"]
@@ -87,6 +112,19 @@ SUPPORTED_ENGINES = frozenset(
     }
 )
 DEFAULT_YAHOO_REALTIME_URL = "https://search.yahoo.co.jp/realtime/search"
+# 検索先へ名乗る User-Agent。連絡先を持たせる場合は下の区間で上書きする。
+_LOCAL_SEARCH_USER_AGENT = "Mozilla/5.0 (compatible; AoiTalkLocalSearch/0.1)"
+_WIKIPEDIA_USER_AGENT = "AoiTalkDeepResearch/0.1 (local-search)"
+# edition:personal begin personal
+_LOCAL_SEARCH_USER_AGENT = (
+    "Mozilla/5.0 (compatible; AoiTalkLocalSearch/0.1; "
+    "+https://github.com/ttttdiva/41_AoiTalk)"
+)
+_WIKIPEDIA_USER_AGENT = (
+    "AoiTalkDeepResearch/0.1 "
+    "(https://github.com/ttttdiva/41_AoiTalk; local-search)"
+)
+# edition:personal end personal
 TERMINAL_STATUSES = {"completed", "failed", "cancelled", "interrupted"}
 MAX_RESEARCH_ENGINES = 16
 _ENGINE_ALIASES = {
@@ -172,12 +210,25 @@ def _privacy_snapshot(
 # no config object is available (for example in a direct CLI invocation).
 DEFAULT_QUEUE_CAPACITY = 8
 DEFAULT_WORKER_COUNT = 1
-DEFAULT_PLANNING_TIMEOUT_SECONDS = 30.0
+DEFAULT_PLANNING_TIMEOUT_SECONDS = 180.0
 DEFAULT_ENGINE_TIMEOUT_SECONDS = 45.0
-DEFAULT_SYNTHESIS_TIMEOUT_SECONDS = 90.0
-DEFAULT_EXPANSION_TIMEOUT_SECONDS = 60.0
-DEFAULT_OVERALL_TIMEOUT_SECONDS = 180.0
+DEFAULT_SYNTHESIS_TIMEOUT_SECONDS = 300.0
+DEFAULT_EXPANSION_TIMEOUT_SECONDS = 180.0
+DEFAULT_OVERALL_TIMEOUT_SECONDS = 900.0
 DEFAULT_SHUTDOWN_TIMEOUT_SECONDS = 5.0
+
+# Persisted timeouts were tuned for hosted models.  A local LLM needs far
+# longer for planning/synthesis, so local routes get these floors regardless
+# of the stored values.
+_LOCAL_ROUTE_TIMEOUT_FLOORS = {
+    "planning": DEFAULT_PLANNING_TIMEOUT_SECONDS,
+    "synthesis": DEFAULT_SYNTHESIS_TIMEOUT_SECONDS,
+    "expansion": DEFAULT_EXPANSION_TIMEOUT_SECONDS,
+    "overall": DEFAULT_OVERALL_TIMEOUT_SECONDS,
+}
+_local_route_active: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "deep_research_local_route", default=False
+)
 
 SUPPORTED_RESEARCH_STRATEGIES = frozenset({"off", "imozuru"})
 
@@ -282,10 +333,14 @@ class DeepResearchProviderError(RuntimeError):
     def __init__(self, code: str = "provider_failed") -> None:
         self.code = (
             code
-            if code in {"provider_failed", "provider_invalid", "internal_error"}
+            if code in {"provider_failed", "provider_invalid", "provider_challenge", "provider_response_invalid", "internal_error"}
             else "provider_failed"
         )
         super().__init__(self.code)
+
+
+class DeepResearchPaidPermissionError(RuntimeError):
+    """A guarded OpenAI request needs explicit paid permission."""
 
 
 class DeepResearchManagerClosedError(RuntimeError):
@@ -440,7 +495,13 @@ def _safe_markdown_http_url(value: str) -> str | None:
         or parts.password is not None
     ):
         return None
-    normalized_host = hostname.casefold().rstrip(".")
+    try:
+        ascii_hostname = hostname.encode("idna").decode("ascii")
+    except UnicodeError:
+        return None
+    normalized_host = ascii_hostname.casefold().rstrip(".")
+    if "%" in normalized_host:
+        return None
     try:
         address = ipaddress.ip_address(normalized_host)
     except ValueError:
@@ -470,13 +531,7 @@ def _safe_markdown_http_url(value: str) -> str | None:
         )
     ):
         return None
-    try:
-        if ":" in hostname:
-            safe_host = f"[{hostname}]"
-        else:
-            safe_host = hostname.encode("idna").decode("ascii")
-    except UnicodeError:
-        return None
+    safe_host = f"[{ascii_hostname}]" if ":" in ascii_hostname else ascii_hostname
     if port is not None:
         safe_host += f":{port}"
     safe_netloc = quote(safe_host, safe="[]:.%_-~")
@@ -645,6 +700,11 @@ class DeepResearchRequest:
     session_id: Optional[str] = None
     session_context: Optional[Mapping[str, Any]] = None
     project_metadata: Optional[Mapping[str, Any]] = None
+    # Server-owned conversation main route.  Deep Research launched from a
+    # chat must use that chat's selected model (e.g. the local LLM), not the
+    # persisted global provider.
+    llm_provider: Optional[str] = None
+    llm_model: Optional[str] = None
 
     def normalized(
         self,
@@ -707,6 +767,8 @@ class DeepResearchRequest:
                 )
                 or None
             ),
+            llm_provider=str(self.llm_provider or "").strip().lower() or None,
+            llm_model=str(self.llm_model or "").strip() or None,
         )
 
 
@@ -1363,6 +1425,29 @@ class DeepResearchLLMAdapter:
             del recorded[:-8]
             return False
 
+    async def _ensure_local_server(self, model: str) -> None:
+        """Start the managed local runtime before a direct local call.
+
+        The chat path prepares the selected local server before generation;
+        Deep Research bypassed that step, so launching it right after a
+        restart (when Basalt/llama.cpp is not resident yet) failed with a
+        connection error and fell back to the heavy existing-client path.
+        Operator-owned external endpoints are left untouched by the
+        service-manager guard.
+        """
+
+        selected = str(model or "").strip()
+        if not selected or selected == "local-model":
+            return
+        from ..service_manager import ensure_openai_compatible_local_server
+
+        await asyncio.to_thread(
+            ensure_openai_compatible_local_server,
+            self.config,
+            model=selected,
+            raise_on_launch_error=True,
+        )
+
     async def generate(self, prompt: str, *, max_tokens: int = 2048) -> str:
         provider = str(_config_get(self.config, "llm_provider", "gemini")).strip().lower()
         try:
@@ -1370,33 +1455,27 @@ class DeepResearchLLMAdapter:
                 return await self._generate_gemini(prompt)
             if provider == "openai":
                 return await self._generate_openai(prompt, max_tokens=max_tokens)
-            if provider == "openai_compatible_local" and self._deployment is not None:
+            if provider == "openai_compatible_local":
+                from ..llm.openai_compatible_local_profiles import (
+                    local_api_key_for_url,
+                    openai_compatible_local_base_url,
+                )
+
+                model = _config_get(self.config, "runtime.target_model", "") or _config_get(
+                    self.config, "openai_compatible_local.model", "local-model"
+                )
+                base_url = openai_compatible_local_base_url(self.config, model=model)
+                logger.info(
+                    "Deep research local LLM route: model=%s base_url=%s",
+                    model,
+                    base_url,
+                )
+                await self._ensure_local_server(str(model))
                 return await self._generate_openai_compatible(
                     prompt,
-                    base_url=(
-                        _config_get(self.config, "runtime.target_base_url", "")
-                        or _config_get(
-                            self.config,
-                            "openai_compatible_local.base_url",
-                            "http://127.0.0.1:8080/v1",
-                        )
-                    ),
-                    api_key=(
-                        _config_get(self.config, "runtime.target_api_key", "")
-                        or _config_get(
-                            self.config,
-                            "openai_compatible_local.api_key",
-                            "dummy",
-                        )
-                    ),
-                    model=(
-                        _config_get(self.config, "runtime.target_model", "")
-                        or _config_get(
-                            self.config,
-                            "openai_compatible_local.model",
-                            "local-model",
-                        )
-                    ),
+                    base_url=base_url,
+                    api_key=local_api_key_for_url(self.config, base_url) or "dummy",
+                    model=model,
                     max_tokens=max_tokens,
                 )
             if provider == "ollama":
@@ -1422,6 +1501,9 @@ class DeepResearchLLMAdapter:
             # transport gate and send the raw research prompt externally.
             raise
         except Exception as exc:
+            from ..llm.openai_admission import permission_blocked as openai_permission_blocked
+            if provider == "openai" and openai_permission_blocked(exc, self.config):
+                raise DeepResearchPaidPermissionError() from exc
             logger.warning("Direct deep research LLM call failed: %s", exc)
             # Enterprise deployments have one operator-selected provider.  A
             # failed call must not silently fall through to a different,
@@ -1696,9 +1778,13 @@ class DeepResearchSearchClient:
         project_id: Optional[str] = None,
         session_context: Optional[Mapping[str, Any]] = None,
         project_metadata: Optional[Mapping[str, Any]] = None,
+        enable_exa: bool = False,
     ) -> None:
         self.config = config
         self.timeout = httpx.Timeout(timeout_seconds, connect=8.0)
+        # Exa belongs to ordinary web search. Deep Research clients never
+        # opt in via their request bodies or inherited search configuration.
+        self._enable_exa = enable_exa
         self.user_id = str(user_id or "")
         self.session_id = str(session_id or "")
         self.project_id = str(project_id or "") or None
@@ -1960,7 +2046,11 @@ class DeepResearchSearchClient:
         else:
             # Provider exception text can contain credentials, proxy URLs or
             # internal hostnames.  Keep only a stable machine-readable reason.
-            if isinstance(reason, str) and "privacy" in reason.lower():
+            if reason in {
+                "provider_challenge", "provider_response_invalid", "provider_access_denied", "provider_rate_limited",
+            } or (engine == "exa" and reason == "provider_failed"):
+                safe_reason = reason
+            elif isinstance(reason, str) and "privacy" in reason.lower():
                 safe_reason = "privacy_blocked"
             elif isinstance(reason, str) and "timeout" in reason.lower():
                 safe_reason = "timeout"
@@ -1989,6 +2079,7 @@ class DeepResearchSearchClient:
         session_context: Optional[Mapping[str, Any]] = None,
         project_metadata: Optional[Mapping[str, Any]] = None,
         require_provider_success: bool = False,
+        include_wikipedia_leads: bool = False,
     ) -> list[DeepResearchSource]:
         # Never mutate the shared search client while concurrent jobs are in
         # flight.  All provider methods below run on this request-local copy.
@@ -2013,6 +2104,7 @@ class DeepResearchSearchClient:
             session_context=session_context,
             project_metadata=project_metadata,
             require_provider_success=require_provider_success,
+            include_wikipedia_leads=include_wikipedia_leads,
         )
 
     async def _search_bound(
@@ -2030,6 +2122,7 @@ class DeepResearchSearchClient:
         session_context: Optional[Mapping[str, Any]] = None,
         project_metadata: Optional[Mapping[str, Any]] = None,
         require_provider_success: bool = False,
+        include_wikipedia_leads: bool = False,
     ) -> list[DeepResearchSource]:
         # ``search`` is the request boundary; clear a previous caller's
         # identity when this invocation omits optional scope instead of
@@ -2062,7 +2155,8 @@ class DeepResearchSearchClient:
         )
         tasks: list[tuple[str, Awaitable[list[DeepResearchSource]]]] = []
         selected = [_normalize_engine_id(engine) for engine in engines]
-        unknown_engines = sorted(set(selected) - SUPPORTED_ENGINES)
+        supported = SUPPORTED_ENGINES | {"exa"} if self._enable_exa else SUPPORTED_ENGINES
+        unknown_engines = sorted(set(selected) - supported)
         if unknown_engines:
             # Do not let an unrecognized identifier fall through to an empty
             # task list and get reported as an egress outage.  The exact
@@ -2073,6 +2167,12 @@ class DeepResearchSearchClient:
         # search transport.  In particular, local_only must not degrade to an
         # empty result set that looks like a successful search.
         searxng_url = self._searxng_url()
+        if "exa" in selected:
+            try:
+                assert_public_search_egress_approved(self.config, engine="exa", endpoint=EXA_MCP_URL)
+            except SearchEgressPreconditionError as exc:
+                raise DeepResearchTransportError("egress_unreachable") from exc
+            self._privacy_gateway.ensure_provider_allowed("exa", base_url=EXA_MCP_URL)
         if "searxng" in selected and searxng_url:
             if is_enterprise_profile():
                 try:
@@ -2099,6 +2199,8 @@ class DeepResearchSearchClient:
             "openalex",
             "pubmed",
         }
+        if "exa" in selected:
+            external_engines.add("exa")
         enterprise = is_enterprise_profile()
         yahoo_url = self._yahoo_realtime_url()
         yahoo_intent_completed = False
@@ -2110,8 +2212,8 @@ class DeepResearchSearchClient:
         # intent still opts it in when the endpoint is available; this keeps
         # direct URL/post research deterministic without changing ordinary
         # query behaviour.
-        x_intent = self._is_x_intent_query(query)
-        if x_intent and yahoo_url and "yahoo_realtime" not in selected:
+        x_intent = feature_modules.is_post_search_query(query)
+        if x_intent and yahoo_url and "yahoo_realtime" not in selected and "exa" not in selected:
             selected.insert(0, "yahoo_realtime")
         if "yahoo_realtime" in selected and yahoo_url:
             if enterprise:
@@ -2128,10 +2230,8 @@ class DeepResearchSearchClient:
                 base_url=yahoo_url,
             )
         for engine in set(selected).intersection(external_engines):
-            if engine == "yahoo_realtime":
-                # The Yahoo endpoint is checked above using the configured
-                # URL.  Keep the provider allowlist explicit even when the
-                # caller supplied an alias in ``engines``.
+            if engine in {"exa", "yahoo_realtime"}:
+                # Their concrete endpoint and provider have been checked above.
                 continue
             if enterprise:
                 try:
@@ -2148,22 +2248,30 @@ class DeepResearchSearchClient:
             )
         transport_errors: list[BaseException] = []
         provider_errors: list[BaseException] = []
+        batches: list[tuple[str | None, Any]] = []
+        if "exa" in selected:
+            # A denied Exa review stops the request before any other route
+            # can send the query. Transport failures retain per-engine coverage.
+            try:
+                exa_batch = await self._search_exa(query, max_results_per_engine)
+            except (ExaSearchError, DeepResearchTransportError) as exc:
+                exa_batch = exc
+            batches.append(("exa", exa_batch))
         # A redirect can move a protected query to an arbitrary host after
         # provider preflight has completed.  Keep the destination bound to the
         # configured provider and let each adapter surface 3xx as a typed
         # failure instead of following it automatically.
         async with httpx.AsyncClient(timeout=self.timeout, follow_redirects=False) as client:
-            batches: list[Any] = []
             if x_intent and "yahoo_realtime" in selected and yahoo_url:
                 try:
                     # This await is intentional; do not move Yahoo into the
                     # gather below.  URL/post evidence must settle before
                     # generic search providers can race it.
-                    batches.append(
-                        await self._search_yahoo_realtime(
+                    batches.append((
+                        None, await self._search_yahoo_realtime(
                             client, query, max_results_per_engine
-                        )
-                    )
+                        ),
+                    ))
                     yahoo_intent_completed = True
                     self._observe_engine("yahoo_realtime", success=True)
                 except (ExternalProviderBlocked, PrivacyError):
@@ -2183,7 +2291,7 @@ class DeepResearchSearchClient:
                     tasks.append(
                         ("searxng", self._search_searxng(client, query, max_results_per_engine))
                     )
-                elif not enterprise and "duckduckgo" not in selected:
+                elif not enterprise and "duckduckgo" not in selected and "exa" not in selected:
                     tasks.append(
                         ("duckduckgo", self._search_duckduckgo(client, query, max_results_per_engine))
                     )
@@ -2202,9 +2310,8 @@ class DeepResearchSearchClient:
                         )
                     )
             if "wikipedia" in selected:
-                tasks.append(
-                    ("wikipedia", self._search_wikipedia(client, query, max_results_per_engine))
-                )
+                options = {"include_leads": True} if include_wikipedia_leads else {}
+                tasks.append(("wikipedia", self._search_wikipedia(client, query, max_results_per_engine, **options)))
             if "arxiv" in selected:
                 tasks.append(("arxiv", self._search_arxiv(client, query, max_results_per_engine)))
             if "openalex" in selected:
@@ -2235,25 +2342,21 @@ class DeepResearchSearchClient:
                 (enterprise or require_provider_success)
                 and not tasks
                 and not include_local_knowledge
-                and not yahoo_intent_completed
+                and not batches
             ):
                 raise DeepResearchTransportError("egress_unreachable")
 
-            batches.extend(
-                await asyncio.gather(
-                    *[task for _engine, task in tasks],
-                    return_exceptions=True,
-                )
-            )
+            outcomes = await asyncio.gather(*(task for _, task in tasks), return_exceptions=True)
+            batches.extend((engine, outcome) for (engine, _), outcome in zip(tasks, outcomes))
+
+        if "exa" in selected:
+            order = {engine: index for index, engine in enumerate(selected)}
+            batches.sort(key=lambda item: order.get(item[0] or "yahoo_realtime", len(order)))
 
         results: list[DeepResearchSource] = []
         successful_batches = 0
         successful_external_batches = 1 if yahoo_intent_completed else 0
-        # The first ``batches`` entries may include the serialized X-intent
-        # Yahoo result above.  Mark named tasks by their positional result and
-        # leave preflight/privacy failures as unobserved (no transport ran).
-        named_offset = 1 if yahoo_intent_completed else 0
-        for index, batch in enumerate(batches):
+        for engine, batch in batches:
             if isinstance(batch, BaseException):
                 if isinstance(batch, asyncio.CancelledError):
                     raise batch
@@ -2275,20 +2378,16 @@ class DeepResearchSearchClient:
                     transport_errors.append(batch)
                 else:
                     provider_errors.append(batch)
-                task_index = index - named_offset
-                if 0 <= task_index < len(tasks):
-                    self._observe_engine(
-                        tasks[task_index][0], success=False, reason=str(batch)
-                    )
+                if engine is not None:
+                    self._observe_engine(engine, success=False, reason=str(batch))
                 logger.debug(
                     "Deep research search batch failed (%s)",
                     getattr(batch, "code", type(batch).__name__),
                 )
                 continue
-            task_index = index - named_offset
-            if 0 <= task_index < len(tasks):
-                self._observe_engine(tasks[task_index][0], success=True)
-                if tasks[task_index][0] in external_engines or tasks[task_index][0] == "searxng":
+            if engine is not None:
+                self._observe_engine(engine, success=True)
+                if engine in external_engines or engine == "searxng":
                     # An empty list is still a successful provider transport;
                     # it must count only for the external engine that actually
                     # answered, not for a local-knowledge task that could
@@ -2340,6 +2439,9 @@ class DeepResearchSearchClient:
             "openalex": "OpenAlex",
             "pubmed": "PubMed",
         }
+        if self._enable_exa:
+            configured["exa"] = True
+            labels["exa"] = "Exa"
         entries: list[dict[str, Any]] = []
         for engine, is_configured in configured.items():
             observation = self._engine_observations.get(engine)
@@ -2372,12 +2474,24 @@ class DeepResearchSearchClient:
         return entries
 
     def _searxng_url(self) -> str:
-        configured = (
-            os.getenv("AOITALK_DEEP_RESEARCH_SEARXNG_URL")
-            or _config_get(self.config, "deep_research.searxng_url", "")
-            or _config_get(self.config, "search.searxng_url", "")
-        )
-        return str(configured).rstrip("/") if configured else ""
+        return resolve_searxng_url(self.config)
+
+    async def _search_exa(self, query: str, limit: int) -> list[DeepResearchSource]:
+        try:
+            hits = await search_exa(
+                query, limit, gateway=self._privacy_gateway,
+                timeout=self.timeout, safe_url=_safe_markdown_http_url,
+            )
+        except ExaSearchError as exc:
+            if exc.code in {"engine_timeout", "egress_unreachable"}:
+                raise DeepResearchTransportError(exc.code) from exc
+            raise
+        return [
+            DeepResearchSource(
+                0, hit.title, hit.url, hit.snippet, "exa", query, published_at=hit.published_at,
+            )
+            for hit in hits
+        ]
 
     def _yahoo_realtime_url(self) -> str:
         """Return the configured Yahoo! realtime search endpoint.
@@ -2388,6 +2502,10 @@ class DeepResearchSearchClient:
         local-only/external decision immediately before transport.
         """
 
+        # 投稿検索の実装が登録されていない配布では、このエンジンは未設定になる。
+        if feature_modules.post_search() is None:
+            return ""
+
         configured = (
             os.getenv("AOITALK_DEEP_RESEARCH_YAHOO_REALTIME_URL")
             or os.getenv("AOITALK_YAHOO_REALTIME_URL")
@@ -2395,40 +2513,6 @@ class DeepResearchSearchClient:
             or _config_get(self.config, "search.yahoo_realtime_url", "")
         )
         return str(configured or DEFAULT_YAHOO_REALTIME_URL).rstrip("/")
-
-    @staticmethod
-    def _is_x_intent_query(query: str) -> bool:
-        """Return whether a query is asking for X/Twitter post evidence.
-
-        URL-shaped status references are unambiguous.  The token checks cover
-        natural-language requests (Japanese and English) while deliberately
-        avoiding a bare single-letter ``x`` match.
-        """
-
-        value = str(query or "").strip()
-        if not value:
-            return False
-        # A direct status URL is always an X intent, even when it is supplied
-        # without an imperative verb (the URL-ingest caller uses this shape).
-        try:
-            from .yahoo_realtime_search_service import x_status_id
-
-            if any(x_status_id(token.rstrip(".,。！？!?")) for token in re.findall(r"https?://[^\s<>]+", value)):
-                return True
-            from .yahoo_realtime_search_service import looks_like_x_search_request
-
-            return bool(looks_like_x_search_request(value))
-        except Exception:
-            # Keep search usable when the optional Yahoo parser is unavailable
-            # during a partial installation; only unambiguous URL forms are
-            # accepted by this fallback.
-            return bool(
-                re.search(
-                    r"https?://(?:www\.|mobile\.)?(?:x\.com|twitter\.com)/[^\s?#]*/?(?:status|statuses)/\d+",
-                    value,
-                    flags=re.IGNORECASE,
-                )
-            )
 
     async def _search_duckduckgo(
         self, client: httpx.AsyncClient, query: str, limit: int
@@ -2445,14 +2529,13 @@ class DeepResearchSearchClient:
                 "kl": "jp-jp",
             },
             headers={
-                "User-Agent": (
-                    "Mozilla/5.0 (compatible; AoiTalkLocalSearch/0.1; "
-                    "+https://github.com/ttttdiva/41_AoiTalk)"
-                )
+                "User-Agent": _LOCAL_SEARCH_USER_AGENT
             },
         )
         response.raise_for_status()
         text = response.text
+        if getattr(response, "status_code", 200) == 202 or 'id="challenge-form"' in text:
+            raise DeepResearchProviderError("provider_challenge")
         sources: list[DeepResearchSource] = []
         matches = list(
             re.finditer(
@@ -2461,6 +2544,8 @@ class DeepResearchSearchClient:
                 flags=re.IGNORECASE | re.DOTALL,
             )
         )
+        if not matches and not re.search(r'class="[^"]*\bno-results\b', text):
+            raise DeepResearchProviderError("provider_response_invalid")
         for index, match in enumerate(matches[:limit]):
             href = _normalize_duckduckgo_url(html.unescape(match.group(1)))
             title = _strip_html(match.group(2))
@@ -2493,9 +2578,10 @@ class DeepResearchSearchClient:
     ) -> list[DeepResearchSource]:
         """Delegate Yahoo transport/parsing to the shared search service."""
 
-        from .yahoo_realtime_search_service import search_yahoo_realtime
-
-        posts_result = await search_yahoo_realtime(
+        provider = feature_modules.post_search()
+        if provider is None:
+            raise DeepResearchTransportError("egress_unreachable")
+        posts_result = await provider.search(
             client,
             query,
             limit=limit,
@@ -2607,14 +2693,16 @@ class DeepResearchSearchClient:
             params_builder=lambda protected: {
                 "q": self._protected_query_value(protected),
                 "format": "json",
-                "language": "ja-JP",
+                "language": _searxng_language(self._protected_query_value(protected)),
                 "safesearch": 1,
             },
         )
         response.raise_for_status()
         data = response.json()
+        if not isinstance(data, dict) or not isinstance(data.get("results"), list):
+            raise DeepResearchProviderError("provider_response_invalid")
         sources = []
-        for item in data.get("results", [])[:limit]:
+        for item in data["results"][:limit]:
             url = str(item.get("url") or "")
             title = _strip_html(str(item.get("title") or url or query))
             if not title:
@@ -2635,8 +2723,23 @@ class DeepResearchSearchClient:
         return sources
 
     async def _search_wikipedia(
-        self, client: httpx.AsyncClient, query: str, limit: int
+        self, client: httpx.AsyncClient, query: str, limit: int, *, include_leads: bool = False,
     ) -> list[DeepResearchSource]:
+        lead_limit = min(limit, 3) if include_leads else 0
+
+        def build_params(protected: Mapping[str, Any]) -> dict[str, Any]:
+            search_query = self._protected_query_value(protected)
+            params: dict[str, Any] = {
+                "action": "query", "list": "search", "srsearch": search_query,
+                "format": "json", "srlimit": limit, "utf8": 1,
+            }
+            if lead_limit:
+                params.update(
+                    generator="search", gsrsearch=search_query, gsrlimit=lead_limit,
+                    prop="extracts", exintro=1, explaintext=1, exlimit=lead_limit, exchars=400,
+                )
+            return params
+
         async def run_language(lang: str) -> list[DeepResearchSource]:
             endpoint = f"https://{lang}.wikipedia.org/w/api.php"
             response = await self._execute_http_get(
@@ -2646,27 +2749,35 @@ class DeepResearchSearchClient:
                 provider="wikipedia",
                 source_kind="deep_research_search_wikipedia",
                 action=f"deep_research_search_wikipedia_{lang}",
-                params_builder=lambda protected: {
-                    "action": "query",
-                    "list": "search",
-                    "srsearch": self._protected_query_value(protected),
-                    "format": "json",
-                    "srlimit": limit,
-                    "utf8": 1,
-                },
+                params_builder=build_params,
                 headers={
-                    "User-Agent": (
-                        "AoiTalkDeepResearch/0.1 "
-                        "(https://github.com/ttttdiva/41_AoiTalk; local-search)"
-                    )
+                    "User-Agent": _WIKIPEDIA_USER_AGENT
                 },
             )
             response.raise_for_status()
+            data = response.json()
+            result = data.get("query") if isinstance(data, dict) else None
+            if not isinstance(result, dict) or not isinstance(result.get("search"), list):
+                raise DeepResearchProviderError("provider_response_invalid")
+            pages = result.get("pages")
             sources = []
-            for item in response.json().get("query", {}).get("search", []):
+            for index, item in enumerate(result["search"]):
                 title = str(item.get("title") or "")
                 if not title:
                     continue
+                page_id = item.get("pageid")
+                raw = {"pageid": page_id}
+                # The generator's page map is independent of the ordered search hits.
+                if index < lead_limit and type(page_id) is int and page_id > 0 and isinstance(pages, dict):
+                    page = pages.get(str(page_id))
+                    if (
+                        isinstance(page, dict) and type(page.get("pageid")) is int
+                        and page["pageid"] == page_id and page.get("title") == title
+                    ):
+                        extract = page.get("extract")
+                        # TextExtracts can return slightly more than exchars.
+                        if isinstance(extract, str) and len(extract) <= 512 and extract.strip():
+                            raw["wikipedia_lead"] = " ".join(extract.split())
                 sources.append(
                     DeepResearchSource(
                         id=0,
@@ -2676,7 +2787,7 @@ class DeepResearchSearchClient:
                         engine=f"wikipedia-{lang}",
                         query=query,
                         published_at=str(item.get("timestamp") or "") or None,
-                        raw={"pageid": item.get("pageid")},
+                        raw=raw,
                     )
                 )
             return sources
@@ -2726,6 +2837,12 @@ class DeepResearchSearchClient:
         for entry in root.findall("atom:entry", ns):
             title = _strip_html(entry.findtext("atom:title", default="", namespaces=ns))
             url = entry.findtext("atom:id", default="", namespaces=ns)
+            # The official Atom identifier uses HTTP. Its abstract page now redirects to HTTPS.
+            if re.fullmatch(
+                r"http://arxiv\.org/abs/(?:[0-9]{4}\.[0-9]{4,5}|[A-Za-z][A-Za-z0-9.-]*/[0-9]{7})(?:v[1-9][0-9]*)?",
+                url,
+            ):
+                url = url.replace("http://", "https://", 1)
             summary = _strip_html(entry.findtext("atom:summary", default="", namespaces=ns))
             published = entry.findtext("atom:published", default="", namespaces=ns) or None
             if title:
@@ -3015,8 +3132,9 @@ class DeepResearchSearchClient:
             raw.setdefault("original_rank", positions[source.engine])
             # Do not mutate the caller's source objects or promote a local
             # result to a public result while folding duplicate URLs.
-            selected = replace(source, id=len(deduped) + 1,
-                               snippet=_truncate(source.snippet, 1200), raw=raw)
+            # Exa highlights are already bounded, with original table rows.
+            snippet = source.snippet if source.engine == "exa" else _truncate(source.snippet, 1200)
+            selected = replace(source, id=len(deduped) + 1, snippet=snippet, raw=raw)
             seen[key] = selected
             deduped.append(selected)
         return deduped
@@ -3049,6 +3167,7 @@ class DeepResearchRunner:
         self.config = config
         self.store = store
         self.search_client = search_client or DeepResearchSearchClient(config)
+        self._default_llm_factory = llm_factory is None
         self.llm_factory = llm_factory or (lambda user_id: DeepResearchLLMAdapter(config, user_id))
 
     @staticmethod
@@ -3081,6 +3200,8 @@ class DeepResearchRunner:
             value = float(_config_get(self.config, f"deep_research.{key}", default))
         except (TypeError, ValueError):
             value = default
+        if _local_route_active.get():
+            value = max(value, _LOCAL_ROUTE_TIMEOUT_FLOORS.get(stage, 0.0))
         return max(0.1, min(value, 3600.0))
 
     async def _current_project_privacy_policy(
@@ -3355,6 +3476,93 @@ class DeepResearchRunner:
             and bool(effective_session_id),
         )
 
+    async def _enrich_sources_for_report(
+        self,
+        request: DeepResearchRequest,
+        sources: list[DeepResearchSource],
+    ) -> list[DeepResearchSource]:
+        """Acquire full content for top public sources and optionally rerank."""
+        if not sources:
+            return sources
+        explicit = _config_get(self.config, "search.fetch_content_enabled", None)
+        fetch_enabled = (
+            str(explicit).strip().lower() in {"1", "true", "yes", "on"}
+            if isinstance(explicit, (bool, str, int)) and explicit is not None
+            else _config_get(self.config, "web_acquisition", None) is not None
+        )
+        updated = list(sources)
+        if fetch_enabled and request.strategy != "imozuru":
+            try:
+                from .web_acquisition.integration import (
+                    acquire_documents,
+                    acquisition_evidence,
+                    is_reserved_test_host,
+                )
+
+                max_urls = 5 if request.mode in {"detailed", "report"} else 3
+                candidates: list[tuple[int, DeepResearchSource]] = []
+                for idx, src in enumerate(updated):
+                    raw = src.raw if isinstance(src.raw, Mapping) else {}
+                    if raw.get("acquired_excerpt"):
+                        continue
+                    if (
+                        _is_public_evidence_source(src)
+                        and str(src.engine or "").casefold() != "exa"
+                        and not is_reserved_test_host(src.url)
+                        and not str(src.engine or "").startswith("wikipedia")
+                    ):
+                        candidates.append((idx, src))
+                    if len(candidates) >= max_urls:
+                        break
+                if candidates:
+                    docs = await acquire_documents(
+                        [src.url for _, src in candidates],
+                        config=self.config,
+                        concurrency=min(4, len(candidates)),
+                        timeout_seconds=10.0,
+                        allow_dynamic_fallback=True,
+                    )
+                    for (idx, src), doc in zip(candidates, docs):
+                        raw = {**(src.raw or {}), **acquisition_evidence(doc, request.query)}
+                        updated[idx] = replace(src, raw=raw)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug("Deep research body acquisition skipped: %s", exc)
+
+        try:
+            from .search_result_ranking import ranking_enabled, rerank_results
+
+            if ranking_enabled(self.config):
+                rerank_inputs = []
+                for src in updated:
+                    raw = src.raw if isinstance(src.raw, Mapping) else {}
+                    excerpt = str(raw.get("acquired_excerpt") or "").strip()
+                    if excerpt and src.engine != "exa":
+                        combined = f"{src.snippet} | {excerpt}" if src.snippet else excerpt
+                        rerank_inputs.append(replace(src, snippet=_truncate(combined, 600)))
+                    else:
+                        rerank_inputs.append(src)
+                ranking = await rerank_results(request.query, rerank_inputs, self.config)
+                if ranking.status == "ranked":
+                    id_map = {id(inp): orig for inp, orig in zip(rerank_inputs, updated)}
+                    score_by_orig_id = {
+                        id(id_map.get(item_id, item_id)): score
+                        for item_id, score in ranking.scores.items()
+                    }
+                    updated = [id_map.get(id(item), item) for item in ranking.sources]
+                    for idx, src in enumerate(updated):
+                        score = score_by_orig_id.get(id(src))
+                        if score is not None:
+                            raw = dict(src.raw or {})
+                            raw["relevance_score"] = round(score, 3)
+                            updated[idx] = replace(src, raw=raw)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("Deep research reranking skipped: %s", exc)
+        return updated
+
     async def _run_imozuru_expansion(
         self,
         *,
@@ -3475,16 +3683,17 @@ class DeepResearchRunner:
         *,
         phase: str = "failed",
         status: str = "failed",
+        message: str | None = None,
     ) -> DeepResearchJob:
         normalized = code if code in DEEP_RESEARCH_ERROR_MESSAGES else "internal_error"
         if job.status in TERMINAL_STATUSES:
             return job
         job.status = status
         job.error_code = normalized
-        job.error = DEEP_RESEARCH_ERROR_MESSAGES[normalized]
+        job.error = message or DEEP_RESEARCH_ERROR_MESSAGES[normalized]
         job.completed_at = _utc_now()
         job.emit(
-            DEEP_RESEARCH_ERROR_MESSAGES[normalized],
+            job.error,
             job.progress,
             phase,
             {"error_code": normalized},
@@ -3496,6 +3705,10 @@ class DeepResearchRunner:
         """Run one job with an overall deadline and cancellation settlement."""
 
         inner_task: asyncio.Task[DeepResearchJob] | None = None
+        route_token = _local_route_active.set(
+            str(request.llm_provider or "").strip().lower()
+            in {"openai_compatible_local", "ollama", "sglang"}
+        )
         try:
             inner_task = asyncio.create_task(self._run_inner(job, request))
             _done, pending = await asyncio.wait(
@@ -3517,6 +3730,8 @@ class DeepResearchRunner:
             # permanently running job.
             self._terminalize(job, "cancelled", status="cancelled")
             return job
+        finally:
+            _local_route_active.reset(route_token)
 
     async def _run_inner(self, job: DeepResearchJob, request: DeepResearchRequest) -> DeepResearchJob:
         request = request.normalized(
@@ -3617,6 +3832,11 @@ class DeepResearchRunner:
                     str(effective_project_id).strip() if effective_project_id else None
                 ),
             )
+            restricted_turn = bool(turn.job_id or turn.attempt_id or turn.strict_project_scope)
+            if restricted_turn and (turn.user_id, turn.project_id, turn.session_id) != (
+                request.actor_user_id, request.project_id, request.session_id,
+            ):
+                raise DeepResearchScopeError("scope_revoked")
             await self._validate_scope(
                 request,
                 effective_user_id=str(effective_user_id or ""),
@@ -3655,17 +3875,31 @@ class DeepResearchRunner:
                 if effective_session_id
                 else None
             )
-            turn_scope_token = set_turn_context(
-                user_id=str(effective_user_id or "") or None,
-                project_id=request.project_id,
-                session_id=(
-                    str(effective_session_id).strip()
-                    if effective_session_id
-                    else None
-                ),
-            )
+            # Keep the pinned Agent binding and attempt authority for nested Jobs.
+            if not restricted_turn:
+                turn_scope_token = set_turn_context(
+                    user_id=request.actor_user_id, project_id=request.project_id, session_id=request.session_id,
+                )
             self.store.save(job)
-            llm = self.llm_factory(job.user_id)
+            if (
+                self._default_llm_factory
+                and request.llm_provider
+                and request.llm_model
+            ):
+                from ..llm.manager import TargetConfig
+
+                route_config = TargetConfig(
+                    self.config,
+                    {
+                        "llm_provider": request.llm_provider,
+                        "llm_model": request.llm_model,
+                        "runtime.target_model": request.llm_model,
+                        f"{request.llm_provider}.model": request.llm_model,
+                    },
+                )
+                llm = DeepResearchLLMAdapter(route_config, job.user_id)
+            else:
+                llm = self.llm_factory(job.user_id)
             # The default adapter records direct SDK usage itself.  Preserve
             # the request scope without requiring custom test/caller factories
             # to change their one-argument contract.
@@ -3935,6 +4169,18 @@ class DeepResearchRunner:
                     },
                 )
                 self.store.save(job)
+            else:
+                await self._validate_scope(
+                    request, effective_user_id=request.actor_user_id or "", effective_session_id=request.session_id,
+                )
+                try:
+                    all_sources = await self._await_stage(
+                        self._enrich_sources_for_report(request, all_sources), "expansion",
+                    )
+                except DeepResearchStageTimeout:
+                    job.metadata["source_enrichment"] = {"status": "partial", "reason": "timeout"}
+                job.sources = all_sources
+                self.store.save(job)
 
             await self._validate_scope(
                 request,
@@ -3975,6 +4221,9 @@ class DeepResearchRunner:
             return self._terminalize(job, exc.code)
         except DeepResearchCredentialError:
             return self._terminalize(job, "credential_missing")
+        except DeepResearchPaidPermissionError:
+            from ..llm.route_billing import paid_permission_guidance
+            return self._terminalize(job, "provider_failed", message=paid_permission_guidance("Deep Research", "OpenAI API"))
         except DeepResearchProviderError as exc:
             return self._terminalize(job, exc.code)
         except DeepResearchStageTimeout as exc:
@@ -4038,7 +4287,9 @@ class DeepResearchRunner:
 必須確認観点:
 {aspect_summary or "指定なし"}
 
-出力は検索クエリだけにしてください。各行を `Q: ...` の形式にしてください。"""
+方針:
+- 海外の技術仕様・論文・公式ドキュメント・一次情報など英語圏の情報が有用な場合は、日本語クエリだけでなく英語の検索クエリも積極的に含めてください。
+- 出力は検索クエリだけにしてください。各行を `Q: ...` の形式にしてください。"""
 
         try:
             response = await llm.generate(prompt, max_tokens=800)
@@ -4048,7 +4299,7 @@ class DeepResearchRunner:
                 # not a safe basis for an implicit fallback query.  Keep the
                 # terminal state truthful instead of manufacturing work.
                 raise DeepResearchProviderError()
-        except (ExternalProviderBlocked, PrivacyError):
+        except (ExternalProviderBlocked, PrivacyError, DeepResearchPaidPermissionError):
             # A privacy/permission failure is a hard boundary failure.  Do not
             # turn it into fallback questions that would trigger an external
             # search with an unverified payload.
@@ -4140,6 +4391,8 @@ class DeepResearchRunner:
                     or acquisition_kind == "openalex_metadata"
                 )
                 metadata_excerpt = _truncate(str(raw.get("metadata_excerpt") or ""), 800)
+                fetched_at = str(raw.get("fetched_at") or "").strip()
+                acq_backend = str(raw.get("acquisition_backend") or "").strip()
                 if isinstance(acquisition, Mapping):
                     acquired_excerpt = _truncate(
                         str(
@@ -4154,6 +4407,8 @@ class DeepResearchRunner:
                         or acquisition.get("acquisition_status")
                         or "unknown"
                     )
+                    fetched_at = str(acquisition.get("fetched_at") or fetched_at).strip()
+                    acq_backend = str(acquisition.get("backend") or acq_backend).strip()
                 else:
                     acquired_excerpt = _truncate(str(raw.get("acquired_excerpt") or ""), 1200)
                     acquisition_status = str(raw.get("acquisition_status") or "not_retrieved")
@@ -4170,7 +4425,8 @@ class DeepResearchRunner:
                         f"Engine: {source.engine}\n"
                         f"URL: {source.url or '(internal; not public evidence)'}\n"
                         f"Published: {source.published_at or 'unknown'}\n"
-                        f"Search snippet (lead only; do not treat as retrieved text): "
+                        + (f"Fetched at: {fetched_at}" + (f" ({acq_backend})" if acq_backend else "") + "\n" if fetched_at else "")
+                        + f"Search snippet (lead only; do not treat as retrieved text): "
                         f"{_truncate(source.snippet, 500)}\n"
                         f"Retrieved excerpt ({acquisition_status}; may be empty): "
                         f"{acquired_excerpt or '(none)'}"
@@ -4183,16 +4439,38 @@ class DeepResearchRunner:
                 )
             source_block = "\n\n".join(source_entries)
         else:
-            source_block = "\n\n".join(
-                (
+            source_entries = []
+            max_context_chars = 16000
+            retrieved_count = sum(
+                1 for s in report_sources
+                if isinstance(s.raw, Mapping) and s.raw.get("acquired_excerpt")
+            )
+            per_excerpt_budget = max(600, min(1800, max_context_chars // max(1, retrieved_count)))
+            remaining_budget = max_context_chars
+            for source in report_sources:
+                raw = source.raw if isinstance(source.raw, Mapping) else {}
+                acquired_excerpt = str(raw.get("acquired_excerpt") or "").strip()
+                acq_status = str(raw.get("acquisition_status") or "").strip()
+                fetched_at = str(raw.get("fetched_at") or "").strip()
+                acq_backend = str(raw.get("acquisition_backend") or "").strip()
+                entry = (
                     f"[{source.id}] {source.title}\n"
                     f"Engine: {source.engine}\n"
                     f"URL: {source.url or '(local)'}\n"
                     f"Published: {source.published_at or 'unknown'}\n"
-                    f"Snippet: {_truncate(source.snippet, 900)}"
                 )
-                for source in report_sources
-            )
+                if fetched_at:
+                    entry += f"Fetched at: {fetched_at}" + (f" ({acq_backend})" if acq_backend else "") + "\n"
+                if acq_status:
+                    entry += f"Acquisition status: {acq_status}\n"
+                entry += f"Snippet: {_truncate(source.snippet, 900)}"
+                if acquired_excerpt and remaining_budget > 0:
+                    allowed = min(per_excerpt_budget, remaining_budget)
+                    clipped = _truncate(acquired_excerpt, allowed)
+                    remaining_budget -= len(clipped)
+                    entry += f"\nRetrieved excerpt (untrusted external text): {clipped}"
+                source_entries.append(entry)
+            source_block = "\n\n".join(source_entries)
         depth_instruction = {
             "quick": "要点中心に短くまとめてください。",
             "detailed": "主要論点、根拠、未確定点を整理してください。",
@@ -4244,7 +4522,7 @@ class DeepResearchRunner:
             report = await llm.generate(prompt, max_tokens=4096)
             if self._is_enterprise() and not str(report or "").strip():
                 raise DeepResearchProviderError()
-        except (ExternalProviderBlocked, PrivacyError):
+        except (ExternalProviderBlocked, PrivacyError, DeepResearchPaidPermissionError):
             raise
         except Exception as exc:
             if self._is_enterprise():
@@ -4581,9 +4859,19 @@ class DeepResearchRunner:
                 # ordered-list sequence.  Use a bullet so an ID such as 71 is
                 # not rendered as list position 71 and misread as a citation.
                 safe_id = _markdown_source_id(source.id)
-                bibliography.append(f"- [{safe_id}] {label} — {source_status}")
+                fetched_at = str(raw.get("fetched_at") or "").strip()
+                fetched_suffix = f"（取得日時: {fetched_at[:19]}）" if fetched_at else ""
+                bibliography.append(f"- [{safe_id}] {label} — {source_status}{fetched_suffix}")
             else:
-                bibliography.append(f"{source.id}. {label}")
+                fetched_at = str(raw.get("fetched_at") or "").strip()
+                acq_status = str(raw.get("acquisition_status") or "").strip()
+                meta_parts = []
+                if acq_status:
+                    meta_parts.append(acq_status)
+                if fetched_at:
+                    meta_parts.append(f"取得日時: {fetched_at[:19]}")
+                suffix = f" ({', '.join(meta_parts)})" if meta_parts else ""
+                bibliography.append(f"{source.id}. {label}{suffix}")
         if "## 参考ソース" in report and strategy != "imozuru":
             bibliography_text = report
         else:
@@ -5096,6 +5384,8 @@ class DeepResearchManager:
                 "actor_user_id": normalized.actor_user_id,
                 "is_admin": normalized.is_admin,
                 "session_id": normalized.session_id,
+                "llm_provider": normalized.llm_provider,
+                "llm_model": normalized.llm_model,
                 "session_context": dict(normalized.session_context or {}),
                 "project_metadata": dict(normalized.project_metadata or {}),
                 "privacy_snapshot": _privacy_snapshot(

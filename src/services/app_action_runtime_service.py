@@ -64,6 +64,7 @@ from .app_storage import (
     AppStorageError,
     normalize_app_relative_path,
     resolve_app_artifact_file,
+    resolve_recorded_app_path,
     verify_file_integrity,
 )
 
@@ -1420,7 +1421,7 @@ class AppActionRuntimeService:
         raw = str(getattr(run, "log_path", "") or "")
         if not raw:
             return self._typed_logs(None)
-        path = Path(raw).resolve()
+        path = resolve_recorded_app_path(raw, workspace_root=self.workspace_root)
         # Logs are worker-owned run files.  Keep the root narrow even when a
         # legacy row contains an absolute path.
         allowed_roots = []

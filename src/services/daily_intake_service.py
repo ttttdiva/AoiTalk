@@ -4,9 +4,6 @@
 不明点があれば逆質問(clarifying_questions)を返して保存しない。
 情報が揃えば整理案(draft)を提示し、ユーザーOKで既存の
 Docs正本 / Q&A / タスク / record table へ反映する。
-
-雛形: project_information_organizer.py。LLM呼び出し・JSON抽出・Docs反映の
-パターンをそのまま流用している。
 """
 
 from __future__ import annotations
@@ -16,7 +13,7 @@ import logging
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
-from uuid import UUID, uuid4
+from uuid import UUID
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -25,6 +22,7 @@ from ..agents.project_management.common import (
     _materialize_record_row,
     _normalize_task_schedule_inputs,
 )
+from ..llm.text_records import bounded_lines, log_dropped, read_records, split_columns
 from ..memory.models import (
     Project,
     ProjectQaEntry,
@@ -33,6 +31,7 @@ from ..memory.models import (
     RecordTable,
     RecordView,
 )
+from .model_fallback import answer, main_model
 from .project_information_docs import (
     PROJECT_INFORMATION_SECTIONS,
     ensure_project_information_doc,
@@ -41,7 +40,6 @@ from .project_information_docs import (
 from .project_information_organizer import (
     LLMUsageContext,
     _apply_llm_usage_context,
-    _parse_json_object,
 )
 from .project_qa_candidate_service import (
     _normalized_question_hash,
@@ -146,13 +144,13 @@ def _draft_to_dict(draft: DailyIntakeDraft) -> dict[str, Any]:
     }
 
 
-def _draft_from_llm_json(
+def _draft_from_fields(
     value: dict[str, Any],
     *,
     intake_date: str = "",
     raw_input: str = "",
 ) -> DailyIntakeDraft:
-    """LLMまたはフロントから渡ったJSONを堅牢にdraftへ変換する。"""
+    """読み取った項目またはフロントの編集結果から整理案を作る。"""
 
     tasks: list[IntakeTask] = []
     for item in value.get("task_candidates", []):
@@ -202,49 +200,61 @@ def _draft_from_llm_json(
 
 
 def _build_prompt(project_name: str, raw_input: str, clarification_answers: str, intake_date: str) -> str:
-    answers_block = (
-        f"\n補足回答(前回の逆質問への回答):\n{clarification_answers.strip()}\n"
-        if clarification_answers.strip()
-        else ""
-    )
     return f"""
-あなたは案件運営を支援する日次インテーク整理エージェントです。
-プロジェクト「{project_name}」について、ユーザーがその日やったことを雑に書いた自由文を読み、
-8軸に構造化してください。
+案件「{project_name}」の{intake_date}のメモを1件1行で整理してください。
+要約: その日の概要
+実施: やったこと
+決定: 決定事項
+確認: 確認して確定したこと
+照会: 回答待ちの問い合わせ
+課題: 懸念
+作業: 今後の作業名 | 詳細 | 判明した期日 YYYY-MM-DD | low/medium/high/urgent
+追記: 案件に残す恒久的事実 | {"/".join(PROJECT_INFORMATION_SECTIONS)} | 出典
+質問: 保存前に確認が必要な点があれば質問
 
-対象日: {intake_date}
-
-自由文:
-{raw_input.strip()}
-{answers_block}
-重要:
-- 事実として確定していないこと、担当・期日・対象が曖昧でDocs正本やタスクに書くと誤りになるものは、
-  勝手に補完せず clarifying_questions に日本語の質問として並べてください。
-- clarifying_questions が非空のときは保存しません。逆に情報が十分なら clarifying_questions は空にしてください。
-- decisions は案件として決まったこと、confirmations は相手に確認して確定した事項、
-  issues は課題・懸念、inquiries は自分から相手へ問い合わせて回答待ちの事項です。
-- docs_updates は案件情報Docs正本へ追記すべき恒久的な事実です。section_heading は次のいずれか:
-  {"/".join(PROJECT_INFORMATION_SECTIONS)}
-- task_candidates は今後やるべき作業。due_date は分かる場合のみ YYYY-MM-DD。priority は low/medium/high/urgent。
-- done_items はその日実施した作業の記録(作業ログ)です。
-
-返答はJSONのみ:
-{{
-  "summary_md": "その日の短い要約",
-  "done_items": ["実施した作業"],
-  "decisions": ["決定事項"],
-  "confirmations": ["確認して確定した事項"],
-  "inquiries": ["相手へ問い合わせ中で回答待ちの事項"],
-  "issues": ["課題・懸念"],
-  "task_candidates": [
-    {{"title": "作業名", "description": "詳細", "due_date": "YYYY-MM-DD", "priority": "medium"}}
-  ],
-  "docs_updates": [
-    {{"content": "Docs正本へ追記する恒久的事実", "section_heading": "概要", "source_ref": ""}}
-  ],
-  "clarifying_questions": ["曖昧で確認が必要な点の質問"]
-}}
+メモ:
+{bounded_lines(raw_input.strip().splitlines(), 24_000)}
+補足回答:
+{bounded_lines(clarification_answers.strip().splitlines(), 8_000)}
 """.strip()
+
+
+def _read_intake(text: str) -> dict[str, Any]:
+    fields = {
+        "要約": "summary_md", "実施": "done_items", "決定": "decisions",
+        "確認": "confirmations", "照会": "inquiries", "課題": "issues",
+        "作業": "task_candidates", "追記": "docs_updates", "質問": "clarifying_questions",
+    }
+    result: dict[str, Any] = {}
+    dropped = 0
+    for key, value in read_records(text, fields, job="daily_intake"):
+        if value.rstrip("。") in {"なし", "該当なし"}:
+            continue
+        if key == "summary_md":
+            result[key] = value
+            continue
+        item: Any = value
+        if key == "task_candidates":
+            title, description, due, priority = split_columns(value, 4)
+            if not title:
+                dropped += 1
+                continue
+            if due:
+                try:
+                    datetime.strptime(due, "%Y-%m-%d")
+                except ValueError:
+                    due = ""
+                    dropped += 1
+            item = {"title": title, "description": description, "due_date": due, "priority": priority}
+        elif key == "docs_updates":
+            content, section, source = split_columns(value, 3)
+            if not content:
+                dropped += 1
+                continue
+            item = {"content": content, "section_heading": section, "source_ref": source}
+        result.setdefault(key, []).append(item)
+    log_dropped("daily_intake", dropped)
+    return result
 
 
 async def _generate_draft_with_llm(
@@ -265,16 +275,24 @@ async def _generate_draft_with_llm(
         _apply_llm_usage_context(client, usage_context)
         return client.generate_response(prompt, stream=False)
 
+    parsed: dict[str, Any] = {}
+
+    def usable(text: str) -> None:
+        nonlocal parsed
+        parsed = _read_intake(text)
+        if not parsed:
+            raise ValueError("no usable project items")
+
     try:
-        response = await asyncio.to_thread(_generate)
+        await answer(
+            prompt, first=lambda _prompt: asyncio.to_thread(_generate), model=main_model(config), check=usable,
+            owner=getattr(usage_context, "user_id", None), project_id=getattr(usage_context, "project_id", None),
+        )
     except Exception as exc:
         logger.warning("Daily intake LLM generation failed: %s", exc)
         return None
 
-    parsed = _parse_json_object(response)
-    if not parsed:
-        return None
-    return _draft_from_llm_json(parsed, intake_date=intake_date, raw_input=raw_input)
+    return _draft_from_fields(parsed, intake_date=intake_date, raw_input=raw_input)
 
 
 async def _ensure_work_record_table(
@@ -378,6 +396,10 @@ async def apply_daily_intake(
         if not items:
             continue
         append_text = "\n".join(f"- {item}" for item in items)
+        extra_kwargs: dict[str, Any] = {}
+        if section_heading == "決定事項":
+            extra_kwargs["decided_on"] = intake_date
+            extra_kwargs["approval_state"] = "user_approved"
         node = await update_project_information_doc(
             session,
             project=project,
@@ -387,10 +409,15 @@ async def apply_daily_intake(
             operation="append",
             change_summary=change_summary,
             source_refs=source_refs,
+            **extra_kwargs,
         )
 
     # Docs反映候補 → 指定セクションへ追記
     for item in draft.docs_updates:
+        extra_kwargs = {}
+        if item.section_heading == "決定事項":
+            extra_kwargs["decided_on"] = intake_date
+            extra_kwargs["approval_state"] = "user_approved"
         node = await update_project_information_doc(
             session,
             project=project,
@@ -400,6 +427,7 @@ async def apply_daily_intake(
             operation="append",
             change_summary=change_summary,
             source_refs=source_refs,
+            **extra_kwargs,
         )
 
     # 問い合わせ → ProjectQaEntry(status=unanswered, review_state=candidate) として登録
@@ -526,7 +554,7 @@ async def run_daily_intake(  # noqa: PLR0913
 
     # apply確定時にフロントから渡されたdraftを正とする
     if apply and draft_override:
-        draft = _draft_from_llm_json(
+        draft = _draft_from_fields(
             draft_override,
             intake_date=intake_date,
             raw_input=raw_input,

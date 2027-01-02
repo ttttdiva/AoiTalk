@@ -237,7 +237,11 @@ export class DocBlockDraft {
             if (!this.canEdit || checkAuth.token !== originalAuth.token
               || checkAuth.revision !== originalAuth.revision) throw new Error(readOnlyMessage);
             const updated = block.content === content ? current : await docsRepo.updateNode(current.id, {
-              bodyJson: { ...current.body_json, content },
+              bodyJson: {
+                ...current.body_json,
+                label: typeof current.body_json?.label === "string" ? current.body_json.label : block.label,
+                content,
+              },
             }, {
               auth: originalAuth, workspaceId: current.workspace_id, projectId: current.project_id,
             });

@@ -6,122 +6,16 @@ validates/persists that data; it does not implement motion or physics.
 from __future__ import annotations
 
 import copy
-import hashlib
 import json
 import math
-import os
-from pathlib import Path
-import stat
 from typing import Literal
 
 from pydantic import ConfigDict, Field, create_model, field_validator
 
+from src.runtime_paths import SOURCE_ROOT
 from .spec import Record
 
-_PROJECT_ROOT = Path(__file__).resolve().parents[2]
-_SCHEMA_RELATIVE_PATH = Path("resources/seethrough-rig/runtime/web/js/runtime/playback-settings.schema.json")
-_RUNTIME_ENV_PATH = _PROJECT_ROOT.parent / "85_CaddyGateway/config/private/runtime.env"
-
-
-def _is_reparse_point(path: Path) -> bool:
-    info = path.lstat()
-    return stat.S_ISLNK(info.st_mode) or bool(
-        getattr(info, "st_file_attributes", 0) & 0x400
-    )
-
-
-def _registered_release_root(project_root: Path) -> Path | None:
-    """Read only the registered release path; never inspect runtime secrets."""
-    bindings: list[str] = []
-    try:
-        with _RUNTIME_ENV_PATH.open(encoding="utf-8-sig") as stream:
-            for line in stream:
-                key, separator, value = line.strip().partition("=")
-                if separator and key.strip().upper() == "GATEWAY_AOITALK_ROOT":
-                    value = value.strip()
-                    if len(value) >= 2 and value[0] in {"'", '"'} and value[-1] == value[0]:
-                        value = value[1:-1]
-                    bindings.append(value)
-        if len(bindings) != 1:
-            return None
-        candidate = Path(bindings[0])
-        if not candidate.is_absolute():
-            return None
-        root = project_root.resolve(strict=True)
-        candidate = Path(os.path.abspath(candidate))
-        releases = root / "artifacts" / "releases"
-        relative = candidate.relative_to(releases)
-        if not relative.parts:
-            return None
-        current = root
-        for part in (candidate / "main.py").relative_to(root).parts:
-            current /= part
-            if _is_reparse_point(current):
-                return None
-        if not (candidate / "main.py").is_file():
-            return None
-        return candidate
-    except (OSError, UnicodeError, ValueError, RuntimeError):
-        return None
-
-
-def resolve_schema_path(
-    project_root: Path | None = None,
-    *,
-    registered_release_root: Path | None = None,
-) -> Path:
-    """Use the source asset, or its checksum-verified registered-release copy.
-
-    Some worktrees intentionally omit the generated third-party runtime copy.
-    Its validated, immutable release may supply the exact schema without
-    restoring files into or changing the worktree.
-    """
-    root = (project_root or _PROJECT_ROOT).resolve()
-    source_schema = root / _SCHEMA_RELATIVE_PATH
-    if source_schema.is_file():
-        return source_schema
-
-    release_root = registered_release_root or _registered_release_root(root)
-    if release_root is None:
-        return source_schema
-    try:
-        releases = root / "artifacts" / "releases"
-        release_root = Path(os.path.abspath(release_root))
-        release_root.relative_to(releases)
-        runtime_root = release_root / "resources" / "seethrough-rig" / "runtime"
-        candidate = runtime_root / _SCHEMA_RELATIVE_PATH.relative_to("resources/seethrough-rig/runtime")
-        manifest_path = runtime_root / "runtime-provenance.json"
-        for path in (release_root, runtime_root, candidate, manifest_path):
-            resolved = path
-            chain = [resolved]
-            chain.extend(resolved.parents)
-            if any(_is_reparse_point(part) for part in reversed(chain) if part.exists()):
-                return source_schema
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        if manifest.get("package") != "@aoitalk/seethrough-rig-runtime":
-            return source_schema
-        entries = [
-            entry for entry in manifest.get("files", [])
-            if isinstance(entry, dict)
-            and entry.get("path") == "web/js/runtime/playback-settings.schema.json"
-        ]
-        if len(entries) != 1 or not candidate.is_file():
-            return source_schema
-        expected = entries[0].get("sha256")
-        actual = hashlib.sha256(candidate.read_bytes()).hexdigest()
-        if (
-            not isinstance(expected, str)
-            or len(expected) != 64
-            or actual != expected.lower()
-            or candidate.stat().st_size != entries[0].get("size")
-        ):
-            return source_schema
-        return candidate
-    except (OSError, UnicodeError, ValueError, KeyError, TypeError, AttributeError, RuntimeError):
-        return source_schema
-
-
-SCHEMA_PATH = resolve_schema_path()
+SCHEMA_PATH = SOURCE_ROOT / "resources/seethrough-rig/runtime/web/js/runtime/playback-settings.schema.json"
 SCHEMA = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
 VERSION = SCHEMA["version"]
 GROUPS = {group["id"]: {field["id"]: field for field in group["fields"]} for group in SCHEMA["groups"]}

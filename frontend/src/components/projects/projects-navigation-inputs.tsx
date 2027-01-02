@@ -9,6 +9,7 @@ import {
 } from "react";
 
 import { AppSelect } from "@/components/ui/app-select";
+import type { Repository } from "@/lib/apps-repositories-api";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -52,6 +53,7 @@ export type ProjectCreatePayload = {
 
 export type ProjectUpdatePayload = ProjectCreatePayload & {
   id: string;
+  repository_id?: string | null;
   metadata: {
     workspace_tools_enabled: boolean;
   };
@@ -434,11 +436,15 @@ export function ProjectEditForm({
   spaces,
   onUpdated,
   onCancel,
+  canEditRepository = false,
+  repositories = [],
 }: {
   project: ProjectNavigationProject;
   spaces: ProjectNavigationSpace[];
   onUpdated: ProjectNavigationAsyncCallback<ProjectUpdatePayload>;
   onCancel: () => void;
+  canEditRepository?: boolean;
+  repositories?: Repository[];
 }) {
   const [name, setName] = useState(project.name);
   const [description, setDescription] = useState(project.description || "");
@@ -451,7 +457,12 @@ export function ProjectEditForm({
   const [workspaceToolsEnabled, setWorkspaceToolsEnabled] = useState(
     project.metadata?.workspace_tools_enabled === true,
   );
+  const initialRepository = typeof project.metadata?.repository_id === "string"
+    ? project.metadata.repository_id
+    : project.metadata?.repo_path ? "__legacy_path__" : "";
+  const [repository, setRepository] = useState(initialRepository);
   const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState("");
   const runWithLock = useAsyncSubmitLock();
 
   const submit = useCallback(async () => {
@@ -465,6 +476,7 @@ export function ProjectEditForm({
     try {
       await runWithLock(async () => {
         setSaving(true);
+        setSaveError("");
         try {
           await onUpdated({
             id: project.id,
@@ -474,6 +486,9 @@ export function ProjectEditForm({
             color: color ? color.toLowerCase() : null,
             estimated_hours: estimatedHours ? parseFloat(estimatedHours) : null,
             space_id: spaceId || null,
+            ...(canEditRepository && repository !== initialRepository
+              ? { repository_id: repository || null }
+              : {}),
             metadata: {
               workspace_tools_enabled: workspaceToolsEnabled,
             },
@@ -484,15 +499,19 @@ export function ProjectEditForm({
       });
     } catch (error) {
       console.error("プロジェクト更新失敗:", error);
+      setSaveError(error instanceof Error ? error.message : "プロジェクトを保存できませんでした。");
     }
   }, [
     aliases,
+    canEditRepository,
     color,
     description,
     estimatedHours,
     name,
+    initialRepository,
     onUpdated,
     project.id,
+    repository,
     runWithLock,
     saving,
     spaceId,
@@ -544,6 +563,21 @@ export function ProjectEditForm({
           </option>
         ))}
       </AppSelect>
+      {canEditRepository && (
+        <label className="grid gap-1 text-xs">
+          リポジトリ
+          <AppSelect aria-label="リポジトリ" className="h-7 w-full rounded border border-input bg-background px-2" value={repository} onValueChange={setRepository}>
+            <option value="">選択しない</option>
+            {repository && !repositories.some((item) => item.id === repository) && (
+              <option value={repository} disabled>現在の登録を利用できません</option>
+            )}
+            {repositories.filter((item) => item.kind !== "parent").map((item) => (
+              <option key={item.id} value={item.id}>{item.name} · {item.path}</option>
+            ))}
+          </AppSelect>
+        </label>
+      )}
+      {saveError && <p role="alert" className="text-xs text-destructive">{saveError}</p>}
       <label className="flex cursor-pointer items-start gap-2 rounded border border-amber-500/30 bg-amber-500/5 p-2">
         <Checkbox
           checked={workspaceToolsEnabled}

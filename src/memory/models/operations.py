@@ -882,16 +882,8 @@ class ExternalAction(_OperationModel, Base):
     application_draft_id = Column(UUID(as_uuid=True), ForeignKey("application_drafts.id", ondelete="RESTRICT"), nullable=True, index=True)
     application_draft_version = Column(Integer, nullable=False, default=1, server_default="1")
     action_type = Column(String(80), nullable=False, default="engagement.submit_application", server_default="engagement.submit_application")
-    authorization_mode = Column(String(24), nullable=False, default="human_approval", server_default="human_approval")
-    action_policy_id = Column(UUID(as_uuid=True), ForeignKey("agent_action_policies.id", ondelete="RESTRICT"), nullable=True)
-    action_policy_revision_id = Column(UUID(as_uuid=True), ForeignKey("agent_action_policy_revisions.id", ondelete="RESTRICT"), nullable=True)
-    action_policy_hash = Column(String(64), nullable=True)
-    automation_rule_revision_id = Column(UUID(as_uuid=True), ForeignKey("agent_automation_rule_revisions.id", ondelete="RESTRICT"), nullable=True)
-    dedupe_key = Column(String(255), nullable=True, index=True)
     registry_schema_version = Column(String(32), nullable=True)
     credential_revision = Column(Integer, nullable=True)
-    source_event_id = Column(UUID(as_uuid=True), ForeignKey("agent_automation_events.id", ondelete="RESTRICT"), nullable=True)
-    action_position = Column(Integer, nullable=True)
     idempotency_key = Column(String(255), nullable=False)
     payload_json = Column("payload", JSON, nullable=False, default=dict, server_default="{}")
     payload_hash = Column(String(64), nullable=False, index=True)
@@ -956,17 +948,7 @@ class ExternalAction(_OperationModel, Base):
             "length(trim(action_type)) BETWEEN 1 AND 80 AND action_type = lower(action_type) AND action_type = trim(action_type) AND action_type NOT LIKE '% %'",
             name="ck_external_actions_type",
         ),
-        CheckConstraint("authorization_mode IN ('human_approval','bounded_policy')", name="ck_external_actions_authorization_mode"),
         CheckConstraint("credential_revision IS NULL OR credential_revision > 0", name="ck_external_actions_credential_revision"),
-        CheckConstraint("action_position IS NULL OR action_position >= 0", name="ck_external_actions_action_position"),
-        CheckConstraint(
-            "authorization_mode <> 'bounded_policy' OR (action_policy_id IS NOT NULL "
-            "AND action_policy_revision_id IS NOT NULL AND action_policy_hash IS NOT NULL "
-            "AND length(action_policy_hash) = 64 AND origin_agent_id IS NOT NULL "
-            "AND origin_agent_run_id IS NOT NULL "
-            "AND (automation_rule_revision_id IS NULL OR origin_work_item_id IS NOT NULL))",
-            name="ck_external_actions_bounded_provenance",
-        ),
         CheckConstraint(
             "execution_mode IN ('manual', 'provider')",
             name="ck_external_actions_execution_mode",
@@ -1011,7 +993,6 @@ class ExternalAction(_OperationModel, Base):
             sqlite_where=text("project_id IS NOT NULL"),
         ),
         Index("ix_external_actions_owner_project", "owner_user_id", "project_id"),
-        Index("ix_external_actions_policy_dedupe_created", "action_policy_id", "dedupe_key", "created_at"),
     )
 
     def to_safe_dict(self) -> Dict[str, Any]:
@@ -1057,15 +1038,7 @@ class ExternalAction(_OperationModel, Base):
             "origin_agent_id": _uuid(self.origin_agent_id),
             "origin_agent_run_id": _uuid(self.origin_agent_run_id),
             "origin_work_item_id": _uuid(self.origin_work_item_id),
-            "authorization_mode": self.authorization_mode or "human_approval",
             "legacy_evidence_incomplete": bool(self.legacy_evidence_incomplete),
-            "action_policy_id": _uuid(self.action_policy_id),
-            "action_policy_revision_id": _uuid(self.action_policy_revision_id),
-            "action_policy_hash": self.action_policy_hash,
-            "automation_rule_revision_id": _uuid(self.automation_rule_revision_id),
-            "source_event_id": _uuid(self.source_event_id),
-            "action_position": self.action_position,
-            "dedupe_key": self.dedupe_key,
             "registry_schema_version": self.registry_schema_version,
             "created_at": _dt(self.created_at),
             "updated_at": _dt(self.updated_at),
@@ -1322,6 +1295,102 @@ class OperationEvent(_OperationModel, Base):
     to_dict = to_safe_dict
 
 
+# edition:personal begin crowdworks
+class CrowdWorksScanItem(_OperationModel, Base):
+    """One opportunity seen by one CrowdWorks scan run (one automation run).
+
+    The row joins the run's listing, candidate and detail-read facts with the
+    assessment (adopted / rejected / pending, reason, deadline, AI usage, reward,
+    required materials and personal-information needs).  Rejected
+    opportunities are stored as well; a run that saw nothing has no rows.
+    """
+
+    __tablename__ = "crowdworks_scan_items"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    owner_user_id = Column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    connection_id = Column(
+        UUID(as_uuid=True), ForeignKey("external_connections.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    scan_job_id = Column(
+        UUID(as_uuid=True), nullable=True, index=True  # A run from before the automations; the row is history.
+    )
+    automation_run_id = Column(
+        UUID(as_uuid=True), ForeignKey("automation_runs.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    opportunity_id = Column(
+        UUID(as_uuid=True), ForeignKey("opportunities.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    listed = Column(Boolean, nullable=False, default=False, server_default=text("false"))
+    candidate = Column(Boolean, nullable=False, default=False, server_default=text("false"))
+    detail_read = Column(Boolean, nullable=False, default=False, server_default=text("false"))
+    decision = Column(String(16), nullable=True)
+    reason_code = Column(String(64), nullable=True)
+    reason = Column(Text, nullable=True)
+    deadline_at = Column(String(64), nullable=True)
+    deadline_status = Column(String(32), nullable=True)
+    ai_usage = Column(String(16), nullable=True)
+    ai_usage_evidence = Column(Text, nullable=True)
+    reward_yen = Column(Float, nullable=True)
+    reward_type = Column(String(16), nullable=True)
+    required_materials = Column(JSON, nullable=False, default=list, server_default="[]")
+    personal_info_required = Column(String(16), nullable=True)
+    personal_info_items = Column(JSON, nullable=False, default=list, server_default="[]")
+    evaluation_id = Column(
+        UUID(as_uuid=True), ForeignKey("opportunity_evaluations.id", ondelete="SET NULL"), nullable=True
+    )
+    assessed_by = Column(String(16), nullable=True)
+    assessed_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    updated_at = Column(DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    __table_args__ = (
+        UniqueConstraint("scan_job_id", "opportunity_id", name="uq_crowdworks_scan_items_run_opportunity"),
+        UniqueConstraint("automation_run_id", "opportunity_id", name="uq_crowdworks_scan_items_automation_opportunity"),
+        CheckConstraint("(scan_job_id IS NULL) <> (automation_run_id IS NULL)", name="ck_crowdworks_scan_items_one_run"),
+        CheckConstraint("decision IS NULL OR decision IN ('adopted', 'rejected', 'pending')", name="ck_crowdworks_scan_items_decision"),
+        CheckConstraint("ai_usage IS NULL OR ai_usage IN ('allowed', 'forbidden', 'unknown')", name="ck_crowdworks_scan_items_ai_usage"),
+        CheckConstraint(
+            "personal_info_required IS NULL OR personal_info_required IN ('required', 'not_required', 'unknown')",
+            name="ck_crowdworks_scan_items_personal_info",
+        ),
+        Index("ix_crowdworks_scan_items_owner_run", "owner_user_id", "scan_job_id"),
+    )
+
+    def to_safe_dict(self) -> Dict[str, Any]:
+        return {
+            "id": _uuid(self.id),
+            "run_id": _uuid(self.automation_run_id or self.scan_job_id),
+            "connection_id": _uuid(self.connection_id),
+            "opportunity_id": _uuid(self.opportunity_id),
+            "listed": bool(self.listed),
+            "candidate": bool(self.candidate),
+            "detail_read": bool(self.detail_read),
+            "decision": self.decision,
+            "reason_code": self.reason_code,
+            "reason": self.reason,
+            "deadline_at": self.deadline_at,
+            "deadline_status": self.deadline_status,
+            "ai_usage": self.ai_usage,
+            "ai_usage_evidence": self.ai_usage_evidence,
+            "reward_yen": self.reward_yen,
+            "reward_type": self.reward_type,
+            "required_materials": list(self.required_materials or []),
+            "personal_info_required": self.personal_info_required,
+            "personal_info_items": list(self.personal_info_items or []),
+            "evaluation_id": _uuid(self.evaluation_id),
+            "assessed_by": self.assessed_by,
+            "assessed_at": _dt(self.assessed_at),
+            "created_at": _dt(self.created_at),
+            "updated_at": _dt(self.updated_at),
+        }
+
+    to_dict = to_safe_dict
+
+
+# edition:personal end crowdworks
 # Public aliases make the domain names convenient in services/tests while
 # retaining the explicit table-oriented names above.
 Opportunity = EngagementOpportunity
@@ -1349,6 +1418,9 @@ __all__ = [
     "ActionReceipt",
     "OperationEvent",
     "TimelineEvent",
+    # edition:personal begin crowdworks
+    "CrowdWorksScanItem",
+    # edition:personal end crowdworks
     "sanitize_source_url",
     "default_opportunity_title",
     "safe_opportunity_title",

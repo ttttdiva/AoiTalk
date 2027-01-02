@@ -73,7 +73,7 @@ export function RightPanel({
 }) {
   const heading =
     mode === "tags"
-      ? "Supertags"
+      ? "タグ・レコード設定"
       : "Related content";
   return (
     <div className="p-4">

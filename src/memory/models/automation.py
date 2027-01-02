@@ -82,6 +82,20 @@ class HeartbeatRunState(Base):
         "_cursor_json",
         "heartbeat_run_states.cursor_json",
     )
+    # Heartbeat-owned selection state (Project Steward: memory rotation position
+    # and the evidence-by-memory pager).  Deliberately NOT part of the cursor:
+    # the cursor's shape is read strictly by older code.  It is written in the
+    # same UPDATE as the cursor, only on success.  NULL for every heartbeat that
+    # does not use it.
+    _selection_state_json = Column(
+        "selection_state_json",
+        JSON,
+        nullable=True,
+    )
+    selection_state_json = _encrypted_json_property(
+        "_selection_state_json",
+        "heartbeat_run_states.selection_state_json",
+    )
     created_at = Column(
         DateTime,
         default=datetime.utcnow,

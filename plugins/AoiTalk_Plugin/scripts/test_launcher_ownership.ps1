@@ -23,7 +23,7 @@ function Assert-OwnershipFailure([scriptblock]$Action, [string]$Name) {
 }
 
 $repoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\..\.."))
-$scratchRoot = Join-Path $repoRoot (".local\launcher-ownership-" + [guid]::NewGuid().ToString("N"))
+$scratchRoot = Join-Path ([IO.Path]::GetTempPath()) ("launcher-ownership-" + [guid]::NewGuid().ToString("N"))
 $dataRoot = Join-Path $scratchRoot "data"
 $profileRoot = Join-Path $dataRoot "profiles"
 $identityPath = Join-Path $dataRoot "runtime-identity.json"
@@ -143,7 +143,8 @@ exit /b %ERRORLEVEL%
     $EnvFile = $selectedConfig
     $script:EnvFile = $selectedConfig
     $script:Python = $pythonFixturePath
-    $script:RealPython = Join-Path $PackageRoot "venv\Scripts\python.exe"
+    $script:RealPython = $env:AOITALK_TEST_PYTHON
+    if (-not $script:RealPython) { $script:RealPython = Join-Path $PackageRoot "venv\Scripts\python.exe" }
     $script:SelectedConfig = $selectedConfig
     $script:SelectedIdentity = $identityEnv
     $script:ObservedSettingsJson = ""
@@ -216,8 +217,12 @@ exit /b %ERRORLEVEL%
     $tunnelMismatch = $ownStatus | ConvertTo-Json -Depth 8 | ConvertFrom-Json
     $tunnelMismatch.tunnel_id = "tunnel_other_fixture"
     $tunnelMismatch | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $statusPath -Encoding UTF8
-    Assert-OwnershipFailure { Test-PortAvailable "127.0.0.1:58374" -AllowOwnedRuntime } "configured tunnel ID"
-    Write-Output "PASS: nested process identity and configured tunnel ID mismatches fail"
+    # .env is the sole source of truth for the tunnel ID: a stale copy in
+    # tunnel-client state is a rebind signal, not an ownership failure.
+    Assert-LocalAliasOwnership
+    Assert-True (-not (Test-StatusTunnelIdMatches $tunnelMismatch)) "A stale tunnel ID was reported as matching .env."
+    Assert-True (Test-StatusTunnelIdMatches ($ownStatus | ConvertTo-Json -Depth 8 | ConvertFrom-Json)) "The .env tunnel ID was not reported as matching."
+    Write-Output "PASS: nested process identity mismatch fails; stale tunnel ID is a rebind signal"
 
     $otherStatus = $ownStatus | ConvertTo-Json -Depth 8 | ConvertFrom-Json
     $otherStatus.profile_dir = Join-Path $scratchRoot "other-profile"
@@ -322,13 +327,12 @@ exit /b %ERRORLEVEL%
     $foreignIdStatus.tunnel_id = "tunnel_foreign_fixture"
     $foreignIdStatus | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $statusPath -Encoding UTF8
     Remove-Item -LiteralPath $callsPath -Force -ErrorAction SilentlyContinue
-    $foreignIdBlocked = $false
-    try { Stop-OwnRuntime }
-    catch { $foreignIdBlocked = $_.Exception.Message -like "AoiTalk runtime ownership mismatch: tunnel-client status tunnel_id*" }
-    $calls = @()
-    if (Test-Path -LiteralPath $callsPath) { $calls = @(Get-Content -LiteralPath $callsPath) }
-    Assert-True ($foreignIdBlocked -and $calls.Count -eq 0) "A foreign tunnel ID was stopped under the local alias marker."
-    Write-Output "PASS: configured tunnel ID mismatch prevents runtime stop"
+    # Ownership is repo/entry/alias/profile; stopping the owned runtime whose
+    # tunnel ID is stale is exactly how an .env change is rebound.
+    $staleStopped = Stop-OwnRuntime
+    $calls = @(Get-Content -LiteralPath $callsPath)
+    Assert-True ($staleStopped -and $calls.Count -eq 1 -and $calls[0] -eq "stop") "A stale-tunnel owned runtime could not be stopped for rebind."
+    Write-Output "PASS: stale tunnel ID owned runtime can be stopped for .env rebind"
 }
 finally {
     Remove-Item Env:AOITALK_TEST_STATUS,Env:AOITALK_TEST_LIST,Env:AOITALK_TEST_CALLS,

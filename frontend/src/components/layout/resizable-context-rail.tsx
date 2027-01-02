@@ -90,6 +90,19 @@ export function ResizableContextRail({
   };
 
   return (
+    // Keep the desktop slot at its measured width even when the rail is
+    // hidden. Temporary presentations (memory visualization) overlay their
+    // full-width canvas instead; mobile retains its existing drawer.
+    <div
+      data-testid="context-rail-slot"
+      className={isMobile ? "contents" : temporary
+        ? "absolute inset-y-0 right-0 z-40 flex min-h-0 shrink-0"
+        : "flex min-h-0 shrink-0"}
+      style={isMobile ? undefined : {
+        width,
+        ...(temporary && hidden ? { pointerEvents: "none" } : {}),
+      }}
+    >
     <aside
       className="ao-context-rail shrink-0 overflow-hidden border-l"
       aria-label={persistent ? "チャット情報レール" : "Context Rail"}
@@ -205,5 +218,6 @@ export function ResizableContextRail({
       )}
       <div id={id} className="ao-context-rail-content h-full min-h-0 overflow-auto">{children}</div>
     </aside>
+    </div>
   );
 }

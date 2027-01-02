@@ -1,4 +1,5 @@
 import { conversationMessageIdentity } from "./conversation-submissions";
+import { sortConversationMessagesByServerOrder } from "./realtime-chat-events";
 import type { ConversationMessage } from "../../types/api";
 import type {
   ConversationEvent,
@@ -141,8 +142,11 @@ export function selectVisibleMessages(
   messages: ConversationMessage[],
   branchSelections: Record<string, number>,
 ): ConversationMessage[] {
+  // Display order is the server-assigned (created_at, message_id) order,
+  // so simultaneous posts stay deterministic (contract §5).
+  const ordered = sortConversationMessagesByServerOrder(messages);
   const groups: Record<string, ConversationMessage[]> = {};
-  for (const message of messages) {
+  for (const message of ordered) {
     const key = groupMessageKey(message);
     if (!groups[key]) groups[key] = [];
     groups[key].push(message);
@@ -151,13 +155,15 @@ export function selectVisibleMessages(
     siblings.sort((a, b) => {
       const branchDiff = (a.branch_index ?? 0) - (b.branch_index ?? 0);
       if (branchDiff !== 0) return branchDiff;
-      return (a.created_at || "").localeCompare(b.created_at || "");
+      const createdDiff = (a.created_at || "").localeCompare(b.created_at || "");
+      if (createdDiff !== 0) return createdDiff;
+      return a.id.localeCompare(b.id);
     });
   }
 
   const result: ConversationMessage[] = [];
   const emitted = new Set<string>();
-  for (const message of messages) {
+  for (const message of ordered) {
     const key = groupMessageKey(message);
     const siblings = groups[key];
     if (key === "__root__" || !siblings || siblings.length <= 1) {

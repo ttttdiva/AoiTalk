@@ -18,11 +18,11 @@ AoiTalk 可以把配置好的语音合成角色作为 AI 助手的“声音与�
 
 - **VOICEROID2** — 可将 VOICEROID2 角色作为 AoiTalk 的语音使用
 - **Irodori-TTS** — 已集成本地 TTS。除默认的 v4.1 Small 外，还可按角色选择 v4.1 Anime、v3 VoiceDesign 等模型
-- **Gemini TTS** — 可按角色设置音色与朗读风格，使用 Gemini 3.8 Flash TTS / Flash-Lite TTS（[Gemini TTS 指南](docs/gemini_tts.md)）
+- **Gemini TTS** — 可按角色设置音色与朗读风格，使用 Gemini 3.8 Flash TTS / Flash-Lite TTS（[Gemini TTS 指南](engineering/gemini_tts.md)）
 - **其他 TTS** — VOICEVOX、AivisSpeech、A.I.VOICE、CeVIO、Nijivoice、Azure TTS、gTTS、MioTTS 等
 - **语音识别** — Whisper、Parakeet、Google Speech、Gemini 系 ASR 等
 
-有关 Irodori-TTS 的详细信息，请参阅 [Irodori-TTS 指南](docs/irodori_tts.md)。
+有关 Irodori-TTS 的详细信息，请参阅 [Irodori-TTS 指南](engineering/irodori_tts.md)。
 
 ### 让角色帮你管理任务和日程
 
@@ -65,7 +65,7 @@ AoiTalk 并不是只有一个聊天界面的应用。它可以组合 Agent 和�
 - **Web** — `frontend/` 下的 Next.js / React 应用
 - **Mobile** — `mobile/` 下的 Expo / React Native 原生应用。它不是简单的 WebView 包装，而是拥有本地数据库、同步和状态管理的 first-class client
 
-当前 Mobile 规格请参阅 [Mobile Product Contract / Conformance](docs/mobile_product_contract.md)。
+当前 Mobile 规格请参阅 [Mobile Product Contract / Conformance](engineering/mobile_product_contract.md)。
 
 ## 支持的 LLM 路径
 
@@ -88,7 +88,7 @@ AoiTalk 支持多种 LLM 使用方式，包括云端 API 与本地推理环境�
 - **Mobile**: `mobile/` — Expo + React Native 原生客户端。
 - **Audio / Bot**: `src/audio/`、`src/tts/`、`src/bot/`。
 
-文档索引以及“当前规格 / 设计记录”的区分请参阅 [docs/README.md](docs/README.md)。
+文档索引以及“当前规格 / 设计记录”的区分请参阅 [engineering/README.md](engineering/README.md)。
 
 ## 本仓库（41_AoiTalk）的责任范围
 
@@ -136,11 +136,11 @@ chmod +x setup.sh run.sh
 AOITALK_INSTALL_AUDIO_DEPS=true ./setup.sh
 ```
 
-外部数据库与平台相关详情请参阅 [安装指南](docs/setup_guide.md)。
+外部数据库与平台相关详情请参阅 [安装指南](engineering/setup_guide.md)。
 
 ### macOS
 
-Python 包本身考虑了 macOS，但 `setup.sh` 中部分步骤以 Debian / Ubuntu 的包管理方式为前提。在 macOS 上，请手动准备 Python 3.12+、Node.js、PostgreSQL、Python 虚拟环境和前端依赖，然后按照 [安装指南](docs/setup_guide.md) 执行 `scripts/init_db_schema.py` 与 production build。
+Python 包本身考虑了 macOS，但 `setup.sh` 中部分步骤以 Debian / Ubuntu 的包管理方式为前提。在 macOS 上，请手动准备 Python 3.12+、Node.js、PostgreSQL、Python 虚拟环境和前端依赖，然后按照 [安装指南](engineering/setup_guide.md) 执行 `scripts/init_db_schema.py` 与 production build。
 
 ## 默认服务端口
 
@@ -150,7 +150,7 @@ Python 包本身考虑了 macOS，但 `setup.sh` 中部分步骤以 Debian / Ubu
 | Next.js | `3002` |
 | 共享 Gateway（独立仓库） | `6002` |
 
-个人环境中的共享 Caddy、Cloudflare Worker、技术站点和搜索入口由 [`85_CaddyGateway`](https://github.com/ttttdiva/85_CaddyGateway) 管理。Windows `run.bat` 只启动 AoiTalk 的 FastAPI/Next.js，并默认使用 `/at` 公共前缀。Enterprise/Docker 分发继续使用本仓库中的 `caddy/Caddyfile.enterprise`。详情请参阅 [公共 Gateway 边界](docs/public_gateway.md)。
+个人环境中的共享 Caddy、Cloudflare Worker、技术站点和搜索入口由 [`85_CaddyGateway`](https://github.com/ttttdiva/85_CaddyGateway) 管理。Windows `run.bat` 只启动 AoiTalk 的 FastAPI/Next.js，并默认使用 `/at` 公共前缀。Enterprise/Docker 分发继续使用本仓库中的 `caddy/Caddyfile.enterprise`。详情请参阅 [公共 Gateway 边界](engineering/public_gateway.md)。
 
 ## 配置与数据库
 
@@ -171,11 +171,11 @@ Python 包本身考虑了 macOS，但 `setup.sh` 中部分步骤以 Debian / Ubu
 
 私有开发仓库与公开发布仓库是有意分离的。`scripts/publish_public.ps1` 会为 `ttttdiva/AoiTalk` 生成公开发布用 tree。
 
-- Mobile APK / 自动更新标准: [docs/mobile-auto-update-standard.md](docs/mobile-auto-update-standard.md)
+- Mobile APK / 自动更新标准: [engineering/mobile-auto-update-standard.md](engineering/mobile-auto-update-standard.md)
 - Enterprise handoff: `README.enterprise.md`
 
 ## License
 
 MIT
 
-- [功能名称与职责](docs/feature_terminology.md)
+- [功能名称与职责](engineering/feature_terminology.md)

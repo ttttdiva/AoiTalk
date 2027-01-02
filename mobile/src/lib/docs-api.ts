@@ -10,6 +10,7 @@ import {
   fetchApi,
   fetchApiAtServerFingerprint,
 } from "./api-client";
+import type { components as GeneratedApiComponents } from "../types/api-types.gen";
 import { getTokenAuthScope, getTokenSnapshot } from "./auth";
 import {
   applyRemoteDocsNodeSupertags,
@@ -318,8 +319,12 @@ async function applyDocsSnapshot(
   if (response.edges?.length) await guarded(() => applyRemoteDocsEdges(response.edges!));
 }
 
+type GeneratedClipIngestResult = GeneratedApiComponents["schemas"]["ClipIngestResultResponse"];
+type GeneratedDocsIngestBody = GeneratedApiComponents["schemas"]["DocsIngestBody"];
+
 /** `POST /api/docs/ingest` の実行結果。ローカル実行時も同じ形へ揃える。 */
-export interface ClipIngestResult {
+export interface ClipIngestResult
+  extends Partial<Pick<GeneratedClipIngestResult, "supertag" | "model_tier" | "decision_engine" | "preview_used">> {
   target_id: string;
   target_label: string;
   action: "create" | "append" | "duplicate_skip";
@@ -342,6 +347,8 @@ export interface ClipIngestJobRequest {
   upload_ids?: string[];
   skip_image_recognition?: boolean;
   enable_external_research?: boolean;
+  detail_level?: GeneratedDocsIngestBody["detail_level"];
+  quality?: GeneratedDocsIngestBody["quality"];
   target_node_id?: string | null;
 }
 

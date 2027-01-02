@@ -1,5 +1,5 @@
 import type { components } from "./api-types.gen";
-import { EmployeeApiError } from "./agent-employees-api";
+import { AgentApiError } from "./agents-api";
 import { withBasePath } from "./base-path";
 
 type S = components["schemas"];
@@ -12,7 +12,7 @@ async function request<T>(path: string, signal?: AbortSignal, body?: unknown): P
   const response = await fetch(withBasePath(`${base}${path}`), { credentials: "include", cache: "no-store", signal,
     ...(body === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }),
   });
-  if (!response.ok) throw new EmployeeApiError(response.status);
+  if (!response.ok) throw new AgentApiError(response.status);
   return response.json() as Promise<T>;
 }
 

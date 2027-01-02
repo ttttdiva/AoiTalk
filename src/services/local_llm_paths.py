@@ -18,7 +18,7 @@ from pathlib import Path
 from pathlib import PureWindowsPath
 from typing import Any, Iterable, Mapping
 
-from src.runtime_release_contract import CONFIG_ROOT_ENV, is_runtime_release_active
+from src.runtime_paths import HOME_ROOT
 
 
 _LOCAL_LLM_STORAGE_NAME = ".aoitalk-local-llm"
@@ -52,12 +52,7 @@ def llama_cpp_executable_setting(configured: Any = None) -> tuple[str, str]:
 def repository_root() -> Path:
     """Return the repository root independently of the process CWD."""
 
-    runtime_root = os.environ.get(CONFIG_ROOT_ENV, "").strip()
-    if is_runtime_release_active():
-        return Path(runtime_root).resolve(strict=True)
-
-    # ``src/services/local_llm_paths.py`` -> ``<repo>/src/services``.
-    return Path(__file__).resolve().parents[2]
+    return HOME_ROOT
 
 
 def local_llm_storage_root() -> Path:
@@ -184,6 +179,32 @@ def _raw_llama_settings(config: Any, settings: Mapping[str, Any] | None) -> dict
         # runtime manager) are an overlay, not a second source of truth.
         result.update({key: value for key, value in settings.items() if value is not None})
     return result
+
+
+def llama_cpp_profile_runtime_storage_key(profile_id: str) -> str:
+    """Encode the ID so config patches do not split literal dots."""
+    value = profile_id.strip()
+    return f"encoded_{value.encode('utf-8').hex()}" if value else ""
+
+
+def llama_cpp_saved_profile_settings(
+    settings: Mapping[str, Any], profile_id: str
+) -> Mapping[str, Any]:
+    if not isinstance(settings, Mapping):
+        return {}
+    store = settings.get("profile_runtime")
+    if not isinstance(store, Mapping):
+        return {}
+    for key in (llama_cpp_profile_runtime_storage_key(profile_id), profile_id):
+        if isinstance(entry := store.get(key), Mapping):
+            return entry
+    # Older dotted profile IDs could have been expanded by the config store.
+    entry = store
+    for part in profile_id.split("."):
+        entry = entry.get(part)
+        if not isinstance(entry, Mapping):
+            return {}
+    return entry
 
 
 def _text(value: Any) -> str:
@@ -404,9 +425,10 @@ def resolve_llama_cpp_model_root(
     settings: Mapping[str, Any] | None = None,
     explicit: str | Path | None = None,
     *,
+    profile_id: str | None = None,
     create: bool = False,
 ) -> ResolvedLocalLlmRoot:
-    """Resolve one canonical llama.cpp model root (env > config > default).
+    """Resolve a llama.cpp root (profile > global environment > global config).
 
     ``explicit`` is reserved for request-scoped overrides and therefore wins
     over environment/config.  Empty explicit/config values intentionally reset
@@ -424,12 +446,18 @@ def resolve_llama_cpp_model_root(
             _create_default(default, "model")
         return ResolvedLocalLlmRoot(default, "default", default, "")
 
+    raw = _raw_llama_settings(config, settings)
+    if profile_id:
+        profile_root = _text(llama_cpp_saved_profile_settings(raw, profile_id).get("model_root"))
+        if profile_root:
+            path = _canonicalize_model_root(profile_root, create=create)
+            return ResolvedLocalLlmRoot(path, "profile", default, profile_root)
+
     environment, _name = _env_value(_MODEL_ENV_NAMES)
     if environment:
         path = _canonicalize_model_root(environment, create=create)
         return ResolvedLocalLlmRoot(path, "environment", default, environment)
 
-    raw = _raw_llama_settings(config, settings)
     configured = _text(raw.get("model_root"))
     if configured:
         path = _canonicalize_model_root(configured, create=create)
@@ -454,6 +482,7 @@ def llama_cpp_model_discovery_roots(
     settings: Mapping[str, Any] | None = None,
     *,
     explicit: str | Path | None = None,
+    profile_id: str | None = None,
     create: bool = False,
 ) -> list[Path]:
     """Return the one canonical model root used by discovery/status/launch."""
@@ -462,6 +491,7 @@ def llama_cpp_model_discovery_roots(
         config,
         settings=settings,
         explicit=explicit,
+        profile_id=profile_id,
         create=create,
     )
     return [resolved.path]

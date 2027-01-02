@@ -36,7 +36,7 @@ ProviderCapabilityStatus = CapabilityStatus
 
 
 CAPABILITY_REGISTRY_VERSION = "2026-10-05"
-CAPABILITY_MATRIX_SOURCE = "docs/media_platform_capability_matrix.md"
+CAPABILITY_MATRIX_SOURCE = "engineering/media_platform_capability_matrix.md"
 
 CAPABILITY_OPERATIONS: tuple[str, ...] = (
     "identity",

@@ -1,0 +1,10 @@
+.irodori-tag-editor{position:relative;display:block;flex:1;min-width:0;width:100%}
+.irodori-tag-editor>textarea{width:100%;box-sizing:border-box}
+.irodori-tag-menu{position:absolute;left:0;right:0;top:calc(100% - 22px);z-index:80;background:#202329;color:#f0f1f3;border:1px solid #525965;border-radius:7px;box-shadow:0 8px 22px #0005;max-height:320px;overflow:auto;font-size:13px}
+.irodori-tag-option{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 10px;cursor:pointer;overflow-wrap:anywhere}
+.irodori-tag-option.is-active,.irodori-tag-option:hover{background:#394452}
+.irodori-tag-option small{font-size:11px;color:#c4c7cf;flex-shrink:0}
+.irodori-tag-option small[data-tier="1"]{color:#85dfa3}.irodori-tag-option small[data-tier="2"]{color:#90bdfa}
+.irodori-tag-tools{display:flex;flex-wrap:wrap;align-items:center;gap:4px;position:relative;font-size:11px;margin-top:3px}
+.irodori-tag-tools button,.irodori-tag-tools-panel button{font:inherit;cursor:pointer;border:1px solid currentColor;border-radius:4px;padding:3px 6px;background:transparent;color:inherit}
+.irodori-tag-tools-panel{display:flex;flex-wrap:wrap;gap:4px;align-items:center}

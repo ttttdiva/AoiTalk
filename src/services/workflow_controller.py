@@ -107,28 +107,14 @@ _DOCUMENT_ACTIONS = (
     "update",
     "adapt",
 )
-_APP_WORDS = (
-    "マクロ",
-    "macro",
-    "app",
-    "アプリ",
-    "判定",
-    "ログを読",
-    "config",
-    "設定を読",
-    "正常なら",
-    "異常なら",
-    "ok、",
-    "ng",
-)
-_APP_ACTIONS = (
-    "作って",
-    "作成",
-    "実装",
-    "生成",
-    "create",
-    "build",
-    "make",
+# Require the app/macro itself to be the requested output. Independent
+# mentions of a default app and implementation work are ordinary chat.
+_APP_CREATION = re.compile(
+    r"(?:アプリ(?:ケーション)?|マクロ|(?<![a-z0-9])(?:app|macro)(?![a-z0-9]))"
+    r"\s*を?\s*(?:新規)?(?:作って|(?:作成|実装|生成)(?=して|する|ください|をお願い|願い|頼む|[。！!？?\s]|$))"
+    r"|(?<![a-z0-9])(?:create|build|make)\s+(?:(?:an?|the|new|simple|small)\s+)*"
+    r"(?:app|macro)(?![a-z0-9])",
+    re.IGNORECASE,
 )
 
 
@@ -164,12 +150,7 @@ def detect_workflow_intent(
     if not text:
         return None
     has_attachments = bool(attachments)
-    explicit_app_kind = _has_any(text, ("マクロ", "macro", "app", "アプリ"))
-    if (
-        _has_any(text, _APP_WORDS)
-        and _has_any(text, _APP_ACTIONS)
-        and (has_attachments or explicit_app_kind)
-    ):
+    if _APP_CREATION.search(text):
         return WorkflowRoute(
             kind=WorkflowKind.APP,
             automatic=True,

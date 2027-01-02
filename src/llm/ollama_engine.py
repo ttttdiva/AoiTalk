@@ -24,8 +24,10 @@ from ..services.project_context import (
 from ..services.context_builder import ContextBuilder, ContextBundle
 from ..services.turn_context import (
     AOITALK_HELP_ISOLATED_SYSTEM_PROMPT,
+    plain_generation_requires_help_prompt,
     bind_context_to_iterator,
     get_turn_context,
+    usage_ledger_suppressed,
 )
 from ..services.user_settings_service import get_user_custom_instructions_sync
 from ..services.outbound_privacy_service import EgressDescriptor, OutboundPrivacyGateway, PrivacyError
@@ -48,7 +50,6 @@ from .agent_runtime import (
     build_tool_hint_context_sync,
     compose_tool_hint_user_message,
     guard_tool_execution_claims,
-    dialogue_provider_wire_max_output_tokens,
     run_openai_tool_call_loop,
 )
 from .prompts import build_unified_instructions
@@ -90,7 +91,7 @@ from .context_snapshot import (
     snapshot,
     without_text,
 )
-from .tool_exposure import filtered_registry_for_client
+from .tool_exposure import filtered_registry_for_client, is_review_generation
 from .tool_policy import (
     project_progress_review_active,
     get_current_user_input,
@@ -687,7 +688,7 @@ class OllamaClient:
             )
         except Exception as exc:
             logger.warning("[OllamaClient] Falling back to basic prompt: %s", exc)
-            return f"あなたは{self.character_name}です。"
+            return f"あなたは{self.character_name}です。" if str(self.character_name or "").strip() else "あなたは親切なAIアシスタントです。"
 
     def _build_effective_system_prompt(self) -> str:
         if bool(getattr(get_turn_context(), "suppress_automatic_context", False)):
@@ -914,24 +915,6 @@ class OllamaClient:
         max_tokens: Optional[int],
         tools_enabled: bool = True,
     ) -> Dict[str, Any]:
-        budget_user_input = next(
-            (
-                str(message.get("content") or "")
-                for message in reversed(messages)
-                if isinstance(message, dict)
-                and str(message.get("role") or "") == "user"
-            ),
-            "",
-        )
-        projected_max_tokens = dialogue_provider_wire_max_output_tokens(
-            self,
-            user_input=budget_user_input,
-            requested=max_tokens,
-        )
-        if projected_max_tokens is not None:
-            if projected_max_tokens <= 0:
-                raise ValueError("AgentDialogue provider budget is exhausted")
-            max_tokens = projected_max_tokens
         api_kwargs: Dict[str, Any] = {
             "model": self.model_name,
             "messages": messages,
@@ -981,19 +964,6 @@ class OllamaClient:
                 server_instance=str(self.session_metadata.get("server_instance") or "default-instance"),
             )
 
-        payload_cap = dialogue_provider_wire_max_output_tokens(
-            self,
-            user_input=budget_user_input,
-            requested=int(api_kwargs.get("max_tokens") or 0),
-            payload=api_kwargs,
-        )
-        if payload_cap is not None:
-            if payload_cap <= 0:
-                raise ValueError("AgentDialogue provider budget is exhausted")
-            api_kwargs["max_tokens"] = min(
-                int(api_kwargs.get("max_tokens") or payload_cap),
-                payload_cap,
-            )
         return api_kwargs
 
     def chat(
@@ -1080,7 +1050,8 @@ class OllamaClient:
         request_type: str = "memory_extraction",
     ) -> str:
         """Run side-effect-free extraction without touching turn/history state."""
-        if bool(getattr(get_turn_context(), "suppress_automatic_context", False)):
+        if (get_turn_context().suppress_automatic_context
+                and (request_type != "plain" or plain_generation_requires_help_prompt())):
             system_prompt = AOITALK_HELP_ISOLATED_SYSTEM_PROMPT
         def create_extraction() -> Any:
             started_at = time.monotonic()
@@ -1406,15 +1377,6 @@ class OllamaClient:
         image_data: Optional[Dict[str, Any]] = None,
         stream_callback: Any = None,
     ) -> Union[str, Generator[str, None, None]]:
-        projected_max_tokens = dialogue_provider_wire_max_output_tokens(
-            self,
-            user_input=user_input,
-            requested=max_tokens,
-        )
-        if projected_max_tokens is not None:
-            if projected_max_tokens <= 0:
-                raise ValueError("AgentDialogue provider budget is exhausted")
-            max_tokens = projected_max_tokens
         isolated_provider_state = (
             _snapshot_help_stream_provider_state(self)
             if bool(getattr(get_turn_context(), "suppress_automatic_context", False))
@@ -1446,6 +1408,7 @@ class OllamaClient:
         generation_policy_token = set_current_generation_policy(policy)
         try:
             self._last_tool_loop_messages = []
+            self._agentic_turn_tool_results = []
             self._last_context_snapshots = []
             # Reused provider instances must never carry a prior turn's
             # ContextBundle into this request.
@@ -1485,7 +1448,11 @@ class OllamaClient:
                 time.perf_counter() - tool_hint_started
             ) * 1000
             stable_context: list[tuple[str, str]] = []
+            from .manager_parts.context_building import current_datetime_context
+
             dynamic_context: list[tuple[str, str]] = []
+            if not suppress_automatic_context:
+                dynamic_context.append(("Current date and time", current_datetime_context()))
             stable_block, dynamic_block = (
                 self._current_context_bundle.render_partitioned_for_prompt()
                 if self._current_context_bundle
@@ -1531,6 +1498,12 @@ class OllamaClient:
                         max_tokens=max_tokens,
                         original_request=user_input,
                     ),
+                    run_review_once=lambda prompt: self._run_agentic_reviewer_only(
+                        prompt,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        original_request=user_input,
+                    ),
                     context=render_messages_for_review(
                         self._build_messages(
                             user_input,
@@ -1540,6 +1513,8 @@ class OllamaClient:
                     ),
                     user_input=user_input,
                     initial_response=response_text,
+                    tools_available=bool(filtered_registry_for_client(self, self._tool_registry)),
+                    audit_tool_calls_provider=lambda: list(self._agentic_turn_tool_results),
                 )
                 if not suppress_automatic_context:
                     self.history_manager.add_message("user", user_input)
@@ -1628,9 +1603,17 @@ class OllamaClient:
                         max_tokens=max_tokens,
                         original_request=user_input,
                     ),
+                    run_review_once=lambda prompt: self._run_agentic_reviewer_only(
+                        prompt,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        original_request=user_input,
+                    ),
                     context=render_messages_for_review(messages),
                     user_input=user_input,
                     initial_response=response_text,
+                    tools_available=bool(api_kwargs.get("tools")),
+                    audit_tool_calls_provider=lambda: list(self._agentic_turn_tool_results),
                 )
             self._record_model_transcript(messages, response_text)
             if not suppress_automatic_context:
@@ -1728,9 +1711,20 @@ class OllamaClient:
             return_result=True,
             restore_tool_arguments=self._privacy_gateway.restore_tool_arguments,
         )
+        if not is_review_generation(self):
+            if not hasattr(self, "_agentic_turn_tool_results"):
+                self._agentic_turn_tool_results = []
+            self._agentic_turn_tool_results.extend(result.tool_calls)
         return self._privacy_gateway.restore(
             guard_tool_execution_claims(result.final_output, result.tool_calls)
         )
+
+    def _run_agentic_reviewer_only(self, prompt: str, **kwargs: Any) -> str:
+        before = len(self._agentic_turn_tool_results)
+        try:
+            return self._run_agentic_review_once(prompt, **kwargs)
+        finally:
+            del self._agentic_turn_tool_results[before:]
 
     def _run_agentic_review_once(
         self,
@@ -1865,6 +1859,10 @@ class OllamaClient:
         self._last_tool_loop_messages = [
             dict(message) for message in getattr(result, "messages", [])
         ]
+        if not is_review_generation(self):
+            if not hasattr(self, "_agentic_turn_tool_results"):
+                self._agentic_turn_tool_results = []
+            self._agentic_turn_tool_results.extend(result.tool_calls)
         return guard_tool_execution_claims(result.final_output, result.tool_calls)
 
     def _stream_response(
@@ -1970,7 +1968,7 @@ class OllamaClient:
             run_budget = get_agent_run_budget(self, config=getattr(self, "config", None))
             if run_budget is not None:
                 run_budget.record_provider_response(stream_usage or None)
-            if stream_usage and not suppress_automatic_context:
+            if stream_usage and not usage_ledger_suppressed(suppressed=suppress_automatic_context):
                 persist_usage_sync(
                     self,
                     provider="ollama",

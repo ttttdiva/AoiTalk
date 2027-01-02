@@ -11,16 +11,24 @@ import os
 import shutil
 import stat
 import tempfile
+from datetime import UTC, datetime
 from os import PathLike
 from pathlib import Path, PurePosixPath
 from typing import Optional, List, Any, Literal
 from urllib.parse import quote
 from uuid import UUID, uuid4
-from fastapi import APIRouter, HTTPException, Request, Depends, UploadFile, File
-from fastapi.responses import FileResponse, JSONResponse
-from pydantic import BaseModel, Field, field_validator
+from src.api.operations import Operations, Depends
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import FileResponse, JSONResponse, Response
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
+
+from src.services.workspace_private_storage import private_directory
 
 from .router_helpers import await_task_completion_before_cancellation
+from . import prepared_downloads
+from .uploads import UploadSource, upload_source
+from ..services.upload_staging import workspace_upload_directory
 from src.services.turn_context import (
     get_turn_context,
     reset_turn_context,
@@ -56,6 +64,20 @@ class _TemporaryProjectFileResponse(FileResponse):
             # FileResponse closes its file before returning or propagating a
             # send error, so synchronous unlink is safe on Windows as well.
             remove_temp_download(Path(self.path))
+
+
+def _prepared_project_download(user_id, project_id: str, download: PreparedDownload) -> JSONResponse:
+    return JSONResponse(
+        prepared_downloads.register(
+            user_id=user_id,
+            scope=f"project:{project_id}",
+            path=download.path,
+            filename=download.filename,
+            mime_type=download.mime_type,
+            temporary=download.temporary,
+        ),
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 def _project_download_response(download: PreparedDownload) -> FileResponse:
@@ -115,6 +137,13 @@ async def _prepare_project_download_in_threadpool(function, *args):
 # ── Data Models ──────────────────────────────────────────────────────────
 
 
+class ProjectInformationCleanup(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    node_id: UUID | None = Field(default=None, validation_alias=AliasChoices("node_id", "nodeId"))
+    cascade: bool = Field(default=False, strict=True)
+    expected_updated_at: datetime | None = None
+
+
 class CreateProjectPayload(BaseModel):
     """Payload for creating a new project"""
     name: str
@@ -146,11 +175,14 @@ class ProjectKnowledgeRefCreate(BaseModel):
     node_id: UUID
     relation_type: Literal["related", "reference", "canonical"] = "related"
     priority: int = Field(default=100, ge=0, le=1_000_000)
+    expected_ref_id: UUID | None = None
+    expected_priority: int | None = Field(default=None, ge=0, le=1_000_000)
 
 
 class ProjectKnowledgeRefResponse(BaseModel):
     """Compact metadata for a Project Knowledge reference."""
 
+    ref_id: Optional[str] = None
     id: Optional[str] = None
     node_id: str
     title: str
@@ -197,6 +229,12 @@ class RejectJoinRequestPayload(BaseModel):
     reason: Optional[str] = None
 
 
+class ProjectFileEditPayload(BaseModel):
+    path: str
+    content: str
+    etag: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
 class ProjectFileCreateFolderPayload(BaseModel):
     """Payload for creating a project folder"""
     path: str = ""
@@ -232,6 +270,7 @@ class ProjectFileDownloadPayload(BaseModel):
     """Payload for downloading selected project files or folders."""
 
     paths: List[str] = Field(..., min_length=1, max_length=100)
+    prepare_only: bool = False
 
     @field_validator("paths")
     @classmethod
@@ -280,6 +319,7 @@ def _project_knowledge_item(
     )
     return {
         "id": item.get("id"),
+        "ref_id": item.get("ref_id") or (item.get("id") if "knowledge_node_id" in item else None),
         "node_id": str(item.get("knowledge_node_id") or node.get("id") or node.get("node_id")),
         "title": str(node.get("title") or "(untitled)"),
         "relation_type": relation_type,
@@ -403,7 +443,7 @@ def create_project_router(
     get_user_from_request,
     require_auth_dependency,
     workspace_root: str | PathLike[str] | None = None,
-) -> APIRouter:
+) -> Operations:
     """
     Create the project router with dependencies injected.
 
@@ -418,7 +458,7 @@ def create_project_router(
     Returns:
         APIRouter: Configured router with all project endpoints
     """
-    router = APIRouter(prefix="/api/projects", tags=["projects"])
+    router = Operations(prefix="/api/projects", tags=["projects"])
     
     # Import repository lazily to avoid circular imports
     from ..memory.project_repository import ProjectRepository
@@ -446,6 +486,7 @@ def create_project_router(
         get_file_info as get_workspace_file_info,
         get_preview as get_workspace_file_preview,
         get_full_content as get_workspace_file_content,
+        save_file as save_workspace_text,
         search_files as search_workspace_files,
         resolve_workspace_path as resolve_workspace_file_path,
         workspace_root_context,
@@ -697,6 +738,14 @@ def create_project_router(
                         raise HTTPException(status_code=404, detail="Space not found")
                     if not can_write:
                         raise HTTPException(status_code=403, detail="Space access denied")
+                from ..services.project_context import update_project_repository_metadata
+                from ..services.app_repository_service import RepositoryError
+                from ..services.project_board import check_board_metadata
+                try:
+                    metadata = await update_project_repository_metadata(session, UUID(user_info['id']), {}, payload.project_metadata)
+                    metadata = metadata and await check_board_metadata(session, None, metadata)
+                except (RepositoryError, ValueError) as exc:
+                    raise HTTPException(400, str(exc)) from exc
                 project = await ProjectRepository.create_project(
                     session,
                     owner_id=UUID(user_info["id"]),
@@ -708,9 +757,7 @@ def create_project_router(
                     is_completed=payload.is_completed,
                     allow_join_requests=payload.allow_join_requests,
                     storage_quota_mb=payload.storage_quota_mb,
-                    project_metadata=normalize_project_metadata(payload.project_metadata)
-                    if payload.project_metadata is not None
-                    else None,
+                    project_metadata=metadata,
                     commit=False,
                 )
 
@@ -767,12 +814,15 @@ def create_project_router(
             session = await db_manager.get_session()
             try:
                 user_id = UUID(user_info["id"])
-                await ProjectRepository.ensure_user_inbox_setup(session, user_id)
-                await session.commit()
+                await ProjectRepository.prepare_inbox_for_listing(session, user_id)
                 projects = await ProjectRepository.get_user_projects(
                     session,
                     user_id=user_id
                 )
+                for item in projects:
+                    if item.get('owner_id') != str(user_id) and item.get('metadata', {}).get('repository_id'):
+                        item['metadata'].pop('repo_path', None)
+                        item['metadata'].pop('repository_id', None)
                 return JSONResponse({
                     "projects": projects,
                     "total": len(projects)
@@ -783,6 +833,75 @@ def create_project_router(
             logger.error(f"Failed to list projects: {e}")
             raise HTTPException(status_code=500, detail=str(e))
     
+    async def project_information_cleanup(
+        request: Request, project_id: UUID, node_id: UUID | None,
+        payload: ProjectInformationCleanup | None = None,
+    ):
+        from sqlalchemy.exc import DBAPIError
+        from ..services.docs_graph_service import DocsGraphService
+        from ..services.docs_project_cleanup import CleanupError, cleanup, inspect_cleanup
+        from .docs_sync import serialize_docs_node
+
+        identity = await get_user_from_request(request)
+        if not identity or not identity.get("id"):
+            raise HTTPException(status_code=401, detail="認証が必要です。")
+        actor = UUID(str(identity["id"]))
+        db = get_db_manager()
+        if db is None:
+            raise HTTPException(status_code=503, detail="Database not available")
+        session = await db.get_session()
+        try:
+            if payload is None:
+                info, node, status, allowed = await inspect_cleanup(session, project_id, actor, node_id)
+                return JSONResponse({
+                    "status": status,
+                    "pointer_id": str(info.project.knowledge_node_id) if info.project.knowledge_node_id else None,
+                    "node": serialize_docs_node(node) if node else None,
+                    "stale_nodes": [serialize_docs_node(item) for item in info.candidates.values()
+                                    if info.is_identity(item)],
+                    "title_valid": bool(node and node.title == info.project.name.strip()),
+                    "can_cleanup": allowed,
+                }, headers={"Cache-Control": "private, no-store"})
+            stamp = payload.expected_updated_at
+            if stamp and stamp.tzinfo:
+                stamp = stamp.astimezone(UTC).replace(tzinfo=None)
+            result = await cleanup(
+                session, DocsGraphService(session, workspace_root=workspace_root), project_id,
+                actor, node_id, payload.cascade, stamp,
+            )
+            if result["node"] is not None:
+                result["node"] = serialize_docs_node(result["node"])
+            response = JSONResponse(result)
+            await session.commit()
+            return response
+        except CleanupError as exc:
+            await session.rollback()
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+        except DBAPIError as exc:
+            await session.rollback()
+            if getattr(exc.orig, "sqlstate", None) not in {"40001", "40P01", "55P03"}:
+                raise
+            raise HTTPException(status_code=409, detail="処理中に状態が変わりました。") from exc
+        except Exception:
+            await session.rollback()
+            raise
+        finally:
+            await session.close()
+
+    @router.get("/{project_id}/information/cleanup")
+    async def inspect_project_information(
+        request: Request, project_id: UUID, node_id: UUID | None = None,
+        _: None = Depends(require_auth_dependency),
+    ):
+        return await project_information_cleanup(request, project_id, node_id)
+
+    @router.api_route("/{project_id}/information/cleanup", methods=["POST", "DELETE"])
+    async def clean_project_information(
+        request: Request, project_id: UUID, payload: ProjectInformationCleanup,
+        _: None = Depends(require_auth_dependency),
+    ):
+        return await project_information_cleanup(request, project_id, payload.node_id, payload)
+
     @router.get("/{project_id}")
     async def get_project(
         project_id: str,
@@ -825,6 +944,9 @@ def create_project_router(
                 )
                 
                 result = project.to_dict()
+                if str(project.owner_id) != user_info['id'] and result['metadata'].get('repository_id'):
+                    result['metadata'].pop('repo_path', None)
+                    result['metadata'].pop('repository_id', None)
                 result["is_member"] = member is not None
                 if member:
                     result["membership"] = member.to_dict()
@@ -855,6 +977,7 @@ def create_project_router(
         try:
             payload = await resolve_project_knowledge(
                 project_id=project_id,
+                include_ref_ids=True,
                 actor_user_id=user_info["id"],
             )
             return _project_knowledge_response(payload)
@@ -885,6 +1008,8 @@ def create_project_router(
                 knowledge_node_id=payload.node_id,
                 relation_type=payload.relation_type,
                 priority=payload.priority,
+                expected_ref_id=payload.expected_ref_id,
+                expected_priority=payload.expected_priority,
                 actor_user_id=user_info["id"],
             )
             return _project_knowledge_item(
@@ -975,10 +1100,20 @@ def create_project_router(
                         detail="storage_quota_mb must be a non-negative integer",
                     )
                 if "project_metadata" in update_data:
-                    update_data["project_metadata"] = merge_project_metadata(
-                        existing_project.project_metadata,
-                        update_data["project_metadata"],
-                    )
+                    from ..services.project_context import update_project_repository_metadata
+                    from ..services.app_repository_service import RepositoryError
+                    from ..services.project_board import check_board_metadata
+                    try:
+                        metadata_changes = update_data['project_metadata'] = await check_board_metadata(
+                            session, existing_project.id, update_data['project_metadata'] or {})
+                    except ValueError as exc:
+                        raise HTTPException(400, str(exc)) from exc
+                    if str(existing_project.owner_id) != user_info['id'] and ('repository_id' in metadata_changes or (existing_project.project_metadata or {}).get('repository_id') and 'repo_path' in metadata_changes):
+                        raise HTTPException(403, 'リポジトリ設定は Project の所有者のみ変更できます')
+                    try:
+                        update_data['project_metadata'] = await update_project_repository_metadata(session, existing_project.owner_id, existing_project.project_metadata, update_data['project_metadata'])
+                    except RepositoryError as exc:
+                        raise HTTPException(400, str(exc)) from exc
                 if "space_id" in update_data and update_data["space_id"]:
                     try:
                         update_data["space_id"] = UUID(update_data["space_id"])
@@ -1021,10 +1156,11 @@ def create_project_router(
                         )
                     await session.commit()
                 
-                return JSONResponse({
-                    "success": True,
-                    "project": project.to_dict()
-                })
+                project_result = project.to_dict()
+                if str(project.owner_id) != user_info['id'] and project_result['metadata'].get('repository_id'):
+                    project_result['metadata'].pop('repo_path', None)
+                    project_result['metadata'].pop('repository_id', None)
+                return JSONResponse({"success": True, "project": project_result})
             finally:
                 await session.close()
         except HTTPException:
@@ -1637,16 +1773,23 @@ def create_project_router(
                     raise HTTPException(status_code=403, detail="Permission denied")
 
                 storage_root = await ProjectRepository.get_storage_path(UUID(project_id))
+            finally:
+                await session.close()
+
+            # Filesystem checks, enumeration and serialization can all block.
+            # Keep them off the HTTP loop and release the ACL session first.
+            def read_directory():
                 ensure_project_storage_root(storage_root)
                 result = run_workspace_operation(
                     list_workspace_directory,
                     normalize_project_member_path(storage_root, path),
+                    **({"details": False} if request.query_params.get("details") == "0" else {}),
                 )
                 if not result.get("success"):
                     raise HTTPException(status_code=400, detail=result.get("error", "Failed to list project files"))
                 return JSONResponse(serialize_project_file_listing(storage_root, result))
-            finally:
-                await session.close()
+
+            return await asyncio.to_thread(read_directory)
         except HTTPException:
             raise
         except Exception as e:
@@ -1682,6 +1825,10 @@ def create_project_router(
                     raise HTTPException(status_code=403, detail="Permission denied")
 
                 storage_root = await ProjectRepository.get_storage_path(UUID(project_id))
+            finally:
+                await session.close()
+
+            def read_files():
                 ensure_project_storage_root(storage_root)
                 result = run_workspace_operation(
                     get_workspace_file_info,
@@ -1691,8 +1838,8 @@ def create_project_router(
                     raise HTTPException(status_code=404, detail=result.get("error", "Project file not found"))
                 result["path"] = strip_project_storage_prefix(storage_root, result.get("path")) or ""
                 return JSONResponse(result)
-            finally:
-                await session.close()
+
+            return await asyncio.to_thread(read_files)
         except HTTPException:
             raise
         except Exception as e:
@@ -1728,6 +1875,10 @@ def create_project_router(
                     raise HTTPException(status_code=403, detail="Permission denied")
 
                 storage_root = await ProjectRepository.get_storage_path(UUID(project_id))
+            finally:
+                await session.close()
+
+            def read_files():
                 ensure_project_storage_root(storage_root)
                 result = run_workspace_operation(
                     get_workspace_file_preview,
@@ -1737,8 +1888,8 @@ def create_project_router(
                     raise HTTPException(status_code=400, detail=result.get("error", "Failed to preview project file"))
                 result["path"] = strip_project_storage_prefix(storage_root, result.get("path")) or ""
                 return JSONResponse(result)
-            finally:
-                await session.close()
+
+            return await asyncio.to_thread(read_files)
         except HTTPException:
             raise
         except Exception as e:
@@ -1771,6 +1922,10 @@ def create_project_router(
                 if not has_perm:
                     raise HTTPException(status_code=403, detail="Permission denied")
                 storage_root = await ProjectRepository.get_storage_path(UUID(project_id))
+            finally:
+                await session.close()
+
+            def read_files():
                 ensure_project_storage_root(storage_root)
                 result = run_workspace_operation(
                     get_workspace_file_content,
@@ -1780,8 +1935,8 @@ def create_project_router(
                     raise HTTPException(status_code=400, detail=result.get("error", "Failed to read file"))
                 result["path"] = strip_project_storage_prefix(storage_root, result.get("path")) or ""
                 return JSONResponse(result)
-            finally:
-                await session.close()
+
+            return await asyncio.to_thread(read_files)
         except HTTPException:
             raise
         except Exception as e:
@@ -1816,6 +1971,10 @@ def create_project_router(
                 if not has_perm:
                     raise HTTPException(status_code=403, detail="Permission denied")
                 storage_root = await ProjectRepository.get_storage_path(UUID(project_id))
+            finally:
+                await session.close()
+
+            def read_files():
                 ensure_project_storage_root(storage_root)
                 result = run_workspace_operation(
                     search_workspace_files,
@@ -1827,8 +1986,8 @@ def create_project_router(
                 for item in result.get("results", []):
                     item["path"] = strip_project_storage_prefix(storage_root, item.get("path")) or ""
                 return JSONResponse(result)
-            finally:
-                await session.close()
+
+            return await asyncio.to_thread(read_files)
         except HTTPException:
             raise
         except Exception as e:
@@ -1887,12 +2046,45 @@ def create_project_router(
     async def upload_project_file(
         project_id: str,
         request: Request,
-        file: UploadFile = File(...),
         path: str = "",
         overwrite: bool = False,
         _: None = Depends(require_auth_dependency),
     ):
         """Upload a file into project storage."""
+        user = await get_user_from_request(request)
+        if not user or not user.get("id"):
+            raise HTTPException(401, "Not authenticated")
+        directory = workspace_upload_directory(effective_workspace_root)
+        async with upload_source(request, user["id"], directory=directory) as source:
+            if source.relative_path:
+                raise HTTPException(400, "Use the project directory path")
+            return await publish_project_file(project_id, request, path, overwrite, file=source)
+
+    @router.put("/{project_id}/files/content")
+    async def save_project_file_content(
+        project_id: str,
+        request: Request,
+        payload: ProjectFileEditPayload,
+        _: None = Depends(require_auth_dependency),
+    ):
+        """Compare against the editor's original bytes under the same storage locks as upload."""
+        normalized = payload.path.replace("\\", "/")
+        folder, _, name = normalized.rpartition("/")
+        if not name or name in {".", ".."} or normalized.startswith("/"):
+            raise HTTPException(status_code=400, detail="Invalid file name")
+        return await publish_project_file(project_id, request, folder, True, edit=payload)
+
+    async def publish_project_file(
+        project_id: str,
+        request: Request,
+        path: str,
+        overwrite: bool,
+        *,
+        file: UploadSource | None = None,
+        edit: ProjectFileEditPayload | None = None,
+    ):
+        if (file is None) == (edit is None):
+            raise ValueError("Expected one project file operation")
         db_manager = get_db_manager()
         if db_manager is None:
             raise HTTPException(status_code=503, detail="Database not available")
@@ -1912,8 +2104,6 @@ def create_project_router(
                 )
                 if not has_perm:
                     raise HTTPException(status_code=403, detail="Permission denied")
-
-                await file.seek(0)
 
                 project = await ProjectRepository.get_by_id_for_update(
                     session, UUID(project_id)
@@ -1936,7 +2126,10 @@ def create_project_router(
                 storage_root = await ProjectRepository.get_storage_path(UUID(project_id))
                 storage_path = ensure_project_storage_root(storage_root)
                 upload_directory = normalize_project_member_path(storage_root, path)
-                upload_filename = file.filename or "unnamed_file"
+                upload_filename = (
+                    edit.path.replace("\\", "/").rsplit("/", 1)[-1]
+                    if edit is not None else file.name
+                )
                 upload_target, upload_target_error = run_workspace_operation(
                     resolve_workspace_upload_target,
                     upload_directory,
@@ -1947,6 +2140,9 @@ def create_project_router(
                         status_code=400,
                         detail=upload_target_error or "Invalid upload path",
                     )
+
+                if edit is not None and upload_target.name != upload_filename:
+                    raise HTTPException(status_code=400, detail="Invalid project text path")
 
                 async def persist_upload():
                     created_path = None
@@ -1959,8 +2155,9 @@ def create_project_router(
 
                     try:
                         if overwrite and upload_target.is_file():
-                            backup_root = effective_workspace_root / ".project-upload-backups"
-                            backup_root.mkdir(parents=True, exist_ok=True)
+                            backup_root = private_directory(
+                                effective_workspace_root, "project-upload-backups", create=True
+                            )
                             fd, backup_name = tempfile.mkstemp(
                                 prefix=f"project-{project_id}-",
                                 suffix=".tmp",
@@ -1982,18 +2179,26 @@ def create_project_router(
                                 backup_candidate.unlink(missing_ok=True)
                                 raise
                             backup_path = backup_candidate
-                        result = await asyncio.to_thread(
-                            run_workspace_operation,
-                            upload_workspace_file_stream,
-                            upload_directory,
-                            upload_filename,
-                            file.file,
-                            allow_overwrite=overwrite,
-                            _publication_observer=remember_upload_publication,
-                        )
+                        if edit is not None:
+                            result = await asyncio.to_thread(
+                                run_workspace_operation, save_workspace_text,
+                                f"{upload_directory}/{upload_filename}", edit.content,
+                                expected_etag=edit.etag,
+                                _publication_observer=remember_upload_publication,
+                            )
+                        else:
+                            result = await asyncio.to_thread(
+                                run_workspace_operation,
+                                upload_workspace_file_stream,
+                                upload_directory,
+                                upload_filename,
+                                file.path,
+                                allow_overwrite=overwrite,
+                                _publication_observer=remember_upload_publication,
+                            )
                         if not result.get("success"):
                             raise HTTPException(
-                                status_code=409 if result.get("code") == "already_exists" else 400,
+                                status_code=409 if result.get("code") in {"version_conflict", "already_exists"} else 400,
                                 detail={"code": "already_exists", "message": result.get("error")}
                                 if result.get("code") == "already_exists"
                                 else result.get("error", "Failed to upload file"),
@@ -2009,14 +2214,17 @@ def create_project_router(
                                     detail="Invalid uploaded project path",
                                 )
                             created_path = created_path.resolve(strict=False)
-                        final_usage = await asyncio.to_thread(
-                            calculate_storage_usage,
-                            storage_path,
-                            strict=True,
-                        )
-                        project.storage_used_mb = final_usage["total_bytes"] / (
-                            1024 * 1024
-                        )
+                        # Only a newly published, server-measured empty file
+                        # has a known zero delta without reading the old target.
+                        if overwrite or result.get("size_bytes") != 0:
+                            final_usage = await asyncio.to_thread(
+                                calculate_storage_usage,
+                                storage_path,
+                                strict=True,
+                            )
+                            project.storage_used_mb = final_usage["total_bytes"] / (
+                                1024 * 1024
+                            )
                         await session.commit()
                         if backup_path is not None:
                             try:
@@ -2103,7 +2311,7 @@ def create_project_router(
                     operation="project_file_upload",
                     project_id=project_id,
                     error=e,
-                    input_summary={"project_id": project_id, "filename": file.filename},
+                    input_summary={"project_id": project_id, "filename": file.name if file else None},
                 )
             except Exception:
                 logger.debug("Failed to record project file upload failure", exc_info=True)
@@ -2145,6 +2353,7 @@ def create_project_router(
                         storage_root, payload.path, allow_root=False
                     ),
                     payload.new_name,
+                    no_replace=True,
                 )
                 if not result.get("success"):
                     raise HTTPException(status_code=400, detail=result.get("error", "Failed to rename file"))
@@ -2754,6 +2963,7 @@ def create_project_router(
         project_id: str,
         request: Request,
         path: str,
+        prepare_only: bool = False,
         _: None = Depends(require_auth_dependency),
     ):
         """Download a file from project storage."""
@@ -2793,6 +3003,8 @@ def create_project_router(
                 if download is None:
                     raise HTTPException(status_code=404, detail="File not found")
 
+                if prepare_only:
+                    return _prepared_project_download(user_info["id"], project_id, download)
                 return _project_download_response(download)
             finally:
                 await session.close()
@@ -2858,7 +3070,10 @@ def create_project_router(
                 if download is None:
                     raise HTTPException(status_code=404, detail="File not found")
 
+                if payload.prepare_only:
+                    return _prepared_project_download(user_info["id"], project_id, download)
                 return _project_download_response(download)
+
             finally:
                 await session.close()
         except HTTPException:
@@ -2868,6 +3083,39 @@ def create_project_router(
         except Exception as e:
             logger.error(f"Failed to download selected project files: {e}")
             raise HTTPException(status_code=500, detail=str(e))
+
+    @router.get("/{project_id}/files/download/{ticket}")
+    async def download_project_prepared(
+        project_id: str,
+        ticket: str,
+        request: Request,
+        _: None = Depends(require_auth_dependency),
+    ):
+        user_info = await get_user_from_request(request)
+        entry = prepared_downloads.lookup(
+            ticket, user_id=(user_info or {}).get("id"), scope=f"project:{project_id}")
+        if entry is None or not entry["path"].is_file():
+            raise HTTPException(
+                status_code=404,
+                detail="ダウンロードの有効期限が切れました。もう一度お試しください")
+        return FileResponse(
+            path=entry["path"],
+            media_type=entry["mime_type"],
+            filename=entry["filename"],
+            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+        )
+
+    @router.delete("/{project_id}/files/download/{ticket}")
+    async def discard_project_prepared(
+        project_id: str,
+        ticket: str,
+        request: Request,
+        _: None = Depends(require_auth_dependency),
+    ):
+        user_info = await get_user_from_request(request)
+        prepared_downloads.drop(
+            ticket, user_id=(user_info or {}).get("id"), scope=f"project:{project_id}")
+        return Response(status_code=204, headers={"Cache-Control": "no-store"})
 
     @router.get("/{project_id}/storage-usage")
     async def get_project_storage_usage(

@@ -854,6 +854,7 @@ export default function TasksPage() {
             columnVisibility={columnVisibility}
             onColumnVisibilityChange={setColumnVisibility}
             columnWidths={columnWidths}
+            taskNameWidthFixed={preferences.taskNameWidthFixed}
             onColumnWidthChange={setColumnWidth}
             selectedTaskId={selectedTaskId}
             draftTask={draftTask}

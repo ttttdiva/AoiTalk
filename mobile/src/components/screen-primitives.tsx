@@ -17,6 +17,7 @@ export type ScreenShellProps = {
   children: React.ReactNode;
   /** Shared screen background and optional scroll container. */
   scroll?: boolean;
+  scrollRef?: React.RefObject<ScrollView | null>;
   contentContainerStyle?: StyleProp<ViewStyle>;
   style?: StyleProp<ViewStyle>;
   header?: React.ReactNode;
@@ -30,6 +31,7 @@ export type ScreenShellProps = {
 export function ScreenShell({
   children,
   scroll = false,
+  scrollRef,
   contentContainerStyle,
   style,
   header,
@@ -37,6 +39,7 @@ export function ScreenShell({
 }: ScreenShellProps) {
   const content = scroll ? (
     <ScrollView
+      ref={scrollRef}
       style={styles.content}
       contentContainerStyle={contentContainerStyle}
       keyboardShouldPersistTaps="handled"

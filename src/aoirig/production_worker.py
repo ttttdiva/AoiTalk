@@ -5,6 +5,8 @@ import asyncio
 import contextlib
 import hashlib
 import logging
+import os
+import shutil
 import uuid
 from pathlib import Path
 
@@ -69,47 +71,124 @@ def report(result):
     return output
 
 
-async def run_project_agent(workspace, build_id, owner):
-    """Use existing runner/settings and an enforced file scope; no host fallback.
+async def authoring_state(build_id, *, job_id=None, ready=False, clear=False):
+    """Keep the Job binding durable across worker restarts and manual resumes."""
+    async with await get_db_session() as db, db.begin():
+        build = (await db.execute(select(CharacterRigBuild).where(
+            CharacterRigBuild.id == build_id).with_for_update())).scalar_one()
+        config = dict(build.config or {})
+        if clear:
+            config.pop("authoring_card_id", None)
+            config.pop("authoring_workspace_ready", None)
+            config["authoring_generation"] = int(config.get("authoring_generation", 0)) + 1
+        elif job_id is not None:
+            config["authoring_card_id"] = str(job_id)
+        if ready:
+            config["authoring_workspace_ready"] = True
+        build.config = config
+        return config.get("authoring_card_id"), int(config.get("authoring_generation", 0)), bool(config.get("authoring_workspace_ready"))
 
-    No secret grants/network capability. The runner must fail closed if its
-    configured sandbox backend is unavailable. Never invokes a separate agent CLI.
-    """
-    from dataclasses import replace
-    from ..agent_harness.config import AgentHarnessSettings
-    from ..agent_harness.models import WorkItem
-    from ..agent_harness.runner import build_runner
-    from ..security.agent_run_scope import run_scope_context
-    from ..security.harness_execution_scope import ResourceLimits, harness_execution_scope_context
-    from ..services.harness_execution_scope_service import build_autonomous_agent_harness_scope
 
+def _check_tree(path: Path) -> None:
+    assert_no_links(path, allow_missing=False)
+    if path.is_dir():
+        for root, dirs, files in os.walk(path, followlinks=False):
+            for name in dirs + files:
+                assert_no_links(Path(root) / name, allow_missing=False)
+
+
+def prepare_authoring_workspace(project: Path, build_id, generation: int, *, required: bool = False) -> Path:
+    """Create one persistent, isolated project snapshot for each authoring card."""
+    _check_tree(project)
+    token = hashlib.sha256(str(build_id).encode("utf-8")).hexdigest()
+    parent = project.parent / ".aoitalk-authoring" / token
+    destination = parent / str(generation)
+    assert_no_links(destination, allow_missing=True)
+    parent.mkdir(parents=True, exist_ok=True)
+    if not destination.exists():
+        if required:
+            raise production.ProductionError("保存済みの製作作業領域が見つかりません", 409)
+        temporary = parent / f"{generation}.copying"
+        if temporary.exists():
+            _check_tree(temporary)
+            shutil.rmtree(temporary)
+        shutil.copytree(project, temporary)
+        temporary.rename(destination)
+    _check_tree(destination)
+    return destination
+
+
+def apply_authoring_outputs(workspace: Path, project: Path) -> None:
+    """Publish only the two editable project directories, never copied inputs."""
+    for name in ("recipe", "material"):
+        source, target = workspace / name, project / name
+        backup, staged = workspace.parent / f"{workspace.name}.{name}.backup", workspace.parent / f"{workspace.name}.{name}.staged"
+        for item in (source, target, backup, staged):
+            assert_no_links(item, allow_missing=True)
+            if item.exists():
+                _check_tree(item)
+                if not item.is_dir():
+                    raise production.ProductionError("製作成果の形式が不正です", 409)
+        if backup.exists():
+            if not target.exists():
+                backup.rename(target)
+            else:
+                shutil.rmtree(backup)
+        if staged.exists():
+            shutil.rmtree(staged)
+        if not source.exists():
+            continue
+        shutil.copytree(source, staged)
+        try:
+            if target.exists():
+                target.rename(backup)
+            staged.rename(target)
+        except Exception:
+            if backup.exists() and not target.exists():
+                backup.rename(target)
+            raise
+        if backup.exists():
+            shutil.rmtree(backup)
+
+
+async def run_project_agent(workspace: Path, build_id, owner: str):
+    """Run project authoring as a card and wait for its result."""
+    from ..services.aoidots_kanban import get_kanban
+
+    saved, generation, ready = await authoring_state(build_id)
+    project = workspace
+    workspace = await asyncio.to_thread(prepare_authoring_workspace, project, build_id, generation, required=ready or bool(saved))
+    if not ready:
+        await authoring_state(build_id, ready=True)
     config = await production.config_snapshot()
-    settings = AgentHarnessSettings.from_config(config, root_dir=production.REPO_ROOT)
-    if not settings.enabled:
-        raise production.ProductionError("既存のAgent Harnessが無効です。制作素材の準備には既存エージェント設定を有効にしてください", 409)
-    if not settings.execution_enabled:
-        raise production.ProductionError("製作agentの実行scopeが無効です", 503)
-    scope = build_autonomous_agent_harness_scope(
-        workspace_path=workspace, harness_workspace_root=workspace.parent,
-        resource_limits=ResourceLimits.from_values(settings.execution_resource_limits),
-        run_id=str(build_id), audit_id="rig-production:" + str(build_id))
-    mutable = tuple(workspace / name for name in ("recipe", "material", ".aoitalk-harness-scratch"))
-    scope = replace(scope, write_roots=mutable, delete_roots=mutable)
     instruction_file = workspace / "agent-instructions.md"
     assert_no_links(instruction_file, allow_missing=False)
     if instruction_file.stat().st_size > 65536:
         raise production.ProductionError("製作手順が大きすぎます", 409)
-    prompt = ("Work only inside the mounted project. Author recipe/material data using the existing project instructions. "
-              "Do not run integration commands outside the scope, access global87 source, change immutable input/source or project identity, "
-              "send images/data to external services, or claim artistic QA. The host runs trusted87 CLI stages. "
-              "Report missing artwork as needs_input.\n" + instruction_file.read_text(encoding="utf-8"))
-    item = WorkItem(id=str(build_id), identifier="rig:" + str(build_id), title="See-through project authoring",
-                    project_id=workspace.name, source_type="character_rig", metadata={"owner": owner})
-    with harness_execution_scope_context(scope), run_scope_context(scope.to_agent_run_scope()):
-        result = await build_runner(settings).run(work_item=item, workspace=workspace, prompt=prompt, attempt=1)
-    if not result.success:
-        raise production.ProductionError("製作agentが完了できません。scope/入力を確認してください", 503)
-    return result
+    prompt = ("Work only inside the project. Author recipe/material data using the existing project instructions. "
+              "Do not change immutable input/source or project identity, send images/data to external services, "
+              "or claim artistic QA. The host runs the 87 CLI stages. Report missing artwork as needs_input.\n"
+              + instruction_file.read_text(encoding="utf-8"))
+    board = get_kanban()
+    card = await board.get(owner, saved) if saved else await board.add(
+        owner, "アバターの製作素材の準備", prompt, key=f"rig-production:{build_id}:{generation}", source="rig",
+        source_ref=str(build_id), assignee="codex", folder=str(workspace),
+        options={"in_place": True, "quiet": True, "model": (config.get("codex_cli") or {}).get("model")})
+    if not saved:
+        await authoring_state(build_id, job_id=str(card.id))
+    try:
+        while card.status in ("queued", "running"):
+            card = await board.wait(owner, card.id, 30)
+    except asyncio.CancelledError:
+        if await asyncio.shield(cancellation(build_id)):
+            await asyncio.shield(board.cancel(owner, card.id))
+            await asyncio.shield(authoring_state(build_id, clear=True))
+        raise
+    if card.status != "done":
+        await authoring_state(build_id, clear=True)
+        raise production.ProductionError("製作素材の準備を完了できません。チャットを確認してください", 503)
+    await asyncio.to_thread(apply_authoring_outputs, workspace, project)
+    return card
 
 
 async def run_build(build_id):
@@ -184,9 +263,14 @@ async def run_build(build_id):
                     return
                 await agent_task
             finally:
+                if not agent_task.done():
+                    agent_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await agent_task
                 cancel_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError): await cancel_task
             state = await production.cli(path, "project-run", args, timeout=7200, cancel=cancel)
+            await authoring_state(build_id, clear=True)
         if state.get("status") in {"needs_input", "cancelled", "failed"}:
             await update(build_id, state["status"], report=report(state), error=None)
             return

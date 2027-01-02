@@ -22,7 +22,7 @@ export function parseContextRailVisibility(value: string | null): boolean | unde
 /**
  * Keep the persistent chat rail preference scoped to the authenticated user.
  *
- * The shell renders the rail by default until this hook hydrates the current
+ * The shell starts with the rail closed until this hook hydrates the current
  * user's value. A user change first resets the effective value to the default
  * and only then applies the new user's value, so a previous user's preference
  * cannot leak across an auth transition. Storage failures intentionally keep
@@ -37,7 +37,7 @@ export function useContextRailVisibility(userId: string | null | undefined): {
     () => (userId ? getContextRailVisibilityStorageKey(userId) : null),
     [userId],
   );
-  const [visible, setVisible] = useState(true);
+  const [visible, setVisible] = useState(false);
   const [hydratedStorageKey, setHydratedStorageKey] = useState<string | null>(null);
   const visibleRef = useRef(visible);
   useEffect(() => {
@@ -54,7 +54,7 @@ export function useContextRailVisibility(userId: string | null | undefined): {
       // hydration runs. The effective value is derived from the matching key,
       // so a previous user's preference cannot leak during the transition.
       // eslint-disable-next-line react-hooks/set-state-in-effect
-      setVisible(stored ?? true);
+      setVisible(stored ?? false);
       setHydratedStorageKey(storageKey);
     }
 
@@ -77,7 +77,7 @@ export function useContextRailVisibility(userId: string | null | undefined): {
   return {
     // During a user transition, the default is the safe visual fallback while
     // the registration waits for the matching user's preference.
-    visible: hydrated ? visible : true,
+    visible: hydrated ? visible : false,
     hydrated,
     toggle,
   };

@@ -16,6 +16,7 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.runtime_paths import HOME_ROOT
 from ..memory.models import App, AppArtifact, AppJob, AppRelease, AppTarget, User
 from .app_git_service import AppGitError, AppGitService
 from .app_job_execution_policy import (
@@ -35,6 +36,7 @@ from .app_storage import (
     AppStorageError,
     ensure_app_artifact,
     get_app_workspace_path,
+    logical_app_storage_path,
     get_workspaces_root,
     is_private_app_path,
     is_sensitive_app_path,
@@ -56,7 +58,7 @@ def _release_temp_dir(prefix: str) -> Path:
     task data, so it belongs in OS temp rather than repository scratch. A TEMP
     configured inside the repository is rejected before anything is created.
     """
-    repo_root = Path(__file__).resolve().parents[2]
+    repo_root = HOME_ROOT
     temp_root = Path(tempfile.gettempdir()).resolve()
     if temp_root == repo_root or repo_root in temp_root.parents:
         raise AppReleaseError("release staging temp is inside the repository")
@@ -243,7 +245,7 @@ async def create_app_release(
         )
         if active_job is not None:
             raise AppReleaseError(
-                "実行中または待機中のApp JobがあるためReleaseを作成できません。Jobを停止してから再試行してください"
+                "実行中または待機中のアプリの処理があるためReleaseを作成できません。処理を停止してから再試行してください"
             )
         return await _create_app_release_unlocked(
             session,
@@ -376,7 +378,7 @@ async def _create_app_release_unlocked(
         release_id=release.id,
         target_id=targets[0].id,
         artifact_type="source_bundle",
-        file_path=source_zip.relative_to(root).as_posix(),
+        file_path="/".join(logical_app_storage_path(source_zip.relative_to(root).parts)),
         filename=source_zip.name,
         sha256=sha256_file(source_zip),
         size_bytes=source_zip.stat().st_size,
@@ -453,7 +455,7 @@ async def _create_app_release_unlocked(
                 release_id=release.id,
                 target_id=target.id,
                 artifact_type="runtime_bundle",
-                file_path=runtime_zip.relative_to(root).as_posix(),
+                file_path="/".join(logical_app_storage_path(runtime_zip.relative_to(root).parts)),
                 filename=runtime_zip.name,
                 sha256=sha256_file(runtime_zip),
                 size_bytes=runtime_zip.stat().st_size,

@@ -9,16 +9,21 @@ returns successfully.
 from __future__ import annotations
 
 import copy
+import hashlib
+import re
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Mapping
 
 from sqlalchemy import and_, case, false, func, or_, select, true
+from sqlalchemy.orm import selectinload
 
 from ..memory.models import (
     ConversationMessage,
     ConversationSession,
+    ContextMemory,
+    AgentRun,
     KnowledgeNode,
     KnowledgeRevision,
     Project,
@@ -28,6 +33,9 @@ from ..memory.models import (
 )
 from .docs_acl import docs_readable_node_predicate
 from .docs_graph_service import docs_searchable_body_text
+from .privacy_masking_projection import is_privacy_masking_source
+from .scoped_memory_service import project_memory_evidence_ids
+from .task_management.effective_state import effective_states
 
 
 SOURCE_CHAT = "chat"
@@ -47,19 +55,6 @@ MAX_JSON_STRING_CHARS = 1000
 MAX_JSON_LIST_ITEMS = 32
 MAX_JSON_DICT_ITEMS = 32
 MAX_JSON_DEPTH = 4
-
-_SECRET_KEY_FRAGMENTS = (
-    "secret",
-    "token",
-    "password",
-    "passwd",
-    "api_key",
-    "apikey",
-    "authorization",
-    "cookie",
-    "credential",
-)
-
 
 class ProjectStewardCollectorError(RuntimeError):
     """Collector input/state cannot be handled safely."""
@@ -108,18 +103,13 @@ def _iso(value: datetime | None) -> str | None:
     return _naive_utc(value).isoformat()
 
 
-def _clip(value: Any, limit: int) -> str:
+def _excerpt(value: Any, limit: int) -> str:
     text = str(value or "").replace("\r\n", "\n").replace("\r", "\n")
     if len(text) <= limit:
         return text
-    if limit <= 3:
-        return text[:limit]
-    return text[: limit - 3].rstrip() + "..."
-
-
-def _is_secret_key(value: Any) -> bool:
-    key = str(value or "").strip().casefold()
-    return any(fragment in key for fragment in _SECRET_KEY_FRAGMENTS)
+    # Retain complete sentences or lines. A fragment can reverse a decision.
+    ends = re.compile(r"[\n。！？]|[.!?](?=\s)").finditer(text, 0, limit)
+    return text[:max((match.end() for match in ends), default=0)].rstrip()
 
 
 def _bounded_public_json(value: Any, *, depth: int = 0) -> Any:
@@ -130,7 +120,7 @@ def _bounded_public_json(value: Any, *, depth: int = 0) -> Any:
         return value
 
     if isinstance(value, str):
-        return _clip(value, MAX_JSON_STRING_CHARS)
+        return _excerpt(value, MAX_JSON_STRING_CHARS)
 
     if isinstance(value, Mapping):
         result: dict[str, Any] = {}
@@ -139,9 +129,9 @@ def _bounded_public_json(value: Any, *, depth: int = 0) -> Any:
         ):
             if index >= MAX_JSON_DICT_ITEMS:
                 break
-            if _is_secret_key(key):
+            if len(str(key)) > 120:
                 continue
-            result[str(key)[:120]] = _bounded_public_json(
+            result[str(key)] = _bounded_public_json(
                 item,
                 depth=depth + 1,
             )
@@ -153,7 +143,7 @@ def _bounded_public_json(value: Any, *, depth: int = 0) -> Any:
             for item in list(value)[:MAX_JSON_LIST_ITEMS]
         ]
 
-    return _clip(value, MAX_JSON_STRING_CHARS)
+    return _excerpt(value, MAX_JSON_STRING_CHARS)
 
 
 def _cursor_payload(position: _CursorPosition | None) -> dict[str, str] | None:
@@ -297,18 +287,18 @@ def _message_event_type(row: ConversationMessage) -> str:
     return "created"
 
 
-def _task_snapshot(row: Task | None) -> dict[str, Any] | None:
+def _task_snapshot(row: Task | None, state: Any) -> dict[str, Any] | None:
     if row is None:
         return None
-    return {
+    snapshot = {
         "id": str(row.id),
         "project_id": str(row.project_id),
-        "title": _clip(row.title, MAX_TASK_TITLE_CHARS),
-        "description": _clip(
+        "title": _excerpt(row.title, MAX_TASK_TITLE_CHARS),
+        "description": _excerpt(
             row.description,
             MAX_TASK_DESCRIPTION_CHARS,
         ),
-        "status": row.status,
+        "status": state.status,
         "priority": row.priority,
         "start_at": _iso(row.start_at),
         "end_at": _iso(row.end_at),
@@ -322,6 +312,14 @@ def _task_snapshot(row: Task | None) -> dict[str, Any] | None:
             else None
         ),
     }
+    if state.is_recurring:
+        snapshot.update(
+            is_recurring=True,
+            next_occurrence_at=_iso(state.next_occurrence_at),
+            last_occurrence_start_at=_iso(state.last_occurrence_start_at),
+            last_occurrence_status=state.last_occurrence_status,
+        )
+    return snapshot
 
 
 def _docs_node_snapshot(row: KnowledgeNode | None) -> dict[str, Any] | None:
@@ -344,10 +342,10 @@ def _docs_node_snapshot(row: KnowledgeNode | None) -> dict[str, Any] | None:
             if row.root_page_id is not None
             else None
         ),
-        "system_key": _clip(row.system_key, 500),
+        "system_key": _excerpt(row.system_key, 500),
         "node_type": row.node_type,
-        "title": _clip(row.title, MAX_DOC_TITLE_CHARS),
-        "body_text": _clip(
+        "title": _excerpt(row.title, MAX_DOC_TITLE_CHARS),
+        "body_text": _excerpt(
             docs_searchable_body_text(
                 row.body_text,
                 row.body_json,
@@ -375,6 +373,149 @@ class ProjectStewardCollector:
             )
         self._session = session
         self._batch_size = parsed_batch_size
+
+    async def collect_candidate_evidence(
+        self, *, project_id: str | uuid.UUID, owner_user_id: str | uuid.UUID,
+        cursor: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Collect one candidate independently of the incremental chat cursor.
+
+        Digests are server-only snapshots, never model input. Invalid candidates
+        advance the independent cursor; database errors do not advance it.
+        """
+        project_uuid = _uuid(project_id, field="project_id")
+        owner_uuid = _uuid(owner_user_id, field="owner_user_id")
+        project = await self._require_owner_project(project_uuid, owner_uuid)
+        if project.is_completed:
+            raise ProjectStewardScopeError("Project is outside live scope")
+        position = _parse_cursor_position(cursor, allowed_kinds=frozenset({"candidate"}))
+        changed = func.coalesce(ContextMemory.updated_at, ContextMemory.created_at)
+        rows = (await self._session.scalars(
+            select(ContextMemory).where(
+                ContextMemory.project_id == project_uuid,
+                ContextMemory.user_id == str(owner_uuid),
+                ContextMemory.scope_type == "project",
+                ContextMemory.scope_id == str(project_uuid),
+                ContextMemory.source_type == "learning_capture_auto",
+                ContextMemory.status == "candidate",
+                ContextMemory.task_id.is_(None),
+                _after_cursor_condition(changed_at_column=changed, id_column=ContextMemory.id,
+                                        kind="candidate", cursor=position),
+            ).order_by(changed.asc(), ContextMemory.id.asc()).limit(self._batch_size)
+        )).all()
+        for candidate in rows:
+            previous_position = position
+            position = _CursorPosition(_naive_utc(candidate.updated_at or candidate.created_at),
+                                       f"candidate:{candidate.id}")
+            if candidate.expires_at and _naive_utc(candidate.expires_at) <= datetime.utcnow():
+                continue
+            ids = sorted(project_memory_evidence_ids(candidate))
+            if not 2 <= len(ids) <= MAX_JSON_LIST_ITEMS or any(not x.startswith("chat:") for x in ids):
+                continue
+            evidence, snapshots, sessions, source_run_ids = [], {}, set(), {}
+            for identity in ids:
+                try:
+                    message_id = uuid.UUID(identity[5:])
+                except ValueError:
+                    break
+                row = (await self._session.execute(
+                    select(ConversationMessage, ConversationSession)
+                    .join(ConversationSession, ConversationSession.id == ConversationMessage.session_id)
+                    .where(ConversationMessage.id == message_id)
+                )).one_or_none()
+                if row is None:
+                    break
+                message, conversation = row
+                if (conversation.deleted_at is not None or conversation.project_id != project_uuid
+                    or str(conversation.user_id) != str(owner_uuid) or message.deleted_at is not None
+                    or str(message.role or "").casefold() != "user"
+                    or str(message.sender_id or "") != str(owner_uuid)
+                    or message.is_active_branch is False or is_privacy_masking_source(message)
+                    or not message.content or len(message.content) > MAX_CHAT_CONTENT_CHARS):
+                    break
+                source_rows = (await self._session.scalars(
+                    select(AgentRun).where(
+                        AgentRun.trigger_message_id == message.id,
+                        AgentRun.session_id == conversation.id,
+                        AgentRun.project_id == project_uuid,
+                        AgentRun.user_id == str(owner_uuid),
+                        AgentRun.run_type == "chat_turn",
+                    )
+                )).all()
+                matching = [run for run in source_rows
+                            if isinstance(run.run_metadata, Mapping)
+                            and run.run_metadata.get("memory_capture_target") in (None, "project")
+                            and run.run_metadata.get("include_project_context") is True]
+                if len(matching) != 1:
+                    break
+                if matching[0].status in {"queued", "running"}:
+                    return {"project_id": str(project_uuid), "candidate": None,
+                            "next_cursor": _cursor_payload(previous_position)}
+                if matching[0].status != "succeeded":
+                    break
+                sessions.add(message.session_id)
+                source_run_ids[identity] = str(matching[0].id)
+                snapshots[identity] = {"digest": hashlib.sha256(message.content.encode("utf-8")).hexdigest(),
+                                       "updated_at": message.updated_at.isoformat() if message.updated_at else None}
+                evidence.append({"source": SOURCE_CHAT, "kind": "message", "evidence_id": identity,
+                    "changed_at": _iso(message.updated_at or message.created_at),
+                    "event_type": _message_event_type(message), "session_id": str(message.session_id),
+                    "message_id": str(message.id), "role": message.role,
+                    "content": _excerpt(message.content, MAX_CHAT_CONTENT_CHARS),
+                    "created_at": _iso(message.created_at), "edited_at": _iso(message.updated_at),
+                    "deleted_at": None})
+            if len(evidence) != len(ids) or len(sessions) < 2:
+                continue
+            return {"project_id": str(project_uuid), "candidate": {
+                "id": str(candidate.id), "version": candidate.version,
+                "updated_at": candidate.updated_at.isoformat(), "evidence_ids": ids,
+                "evidence": evidence, "chat_snapshots": snapshots, "source_run_ids": source_run_ids,
+            }, "next_cursor": _cursor_payload(position)}
+        return {"project_id": str(project_uuid), "candidate": None,
+                "next_cursor": _cursor_payload(position)}
+
+    async def _collect_normal_chat_proofs(
+        self, *, project_id: uuid.UUID, owner_id: uuid.UUID, rows: list[dict[str, Any]],
+    ) -> dict[str, dict[str, Any]]:
+        """Capture server-only source versions for normal incremental evidence."""
+        proofs: dict[str, dict[str, Any]] = {}
+        for evidence in rows:
+            if evidence.get("role") != "user" or evidence.get("deleted_at"):
+                continue
+            message_uuid = _uuid(evidence.get("message_id"), field="message_id")
+            result = (await self._session.execute(
+                select(ConversationMessage, ConversationSession)
+                .join(ConversationSession, ConversationSession.id == ConversationMessage.session_id)
+                .where(ConversationMessage.id == message_uuid)
+                .execution_options(populate_existing=True)
+            )).one_or_none()
+            if result is None:
+                continue
+            message, conversation = result
+            if (conversation.deleted_at is not None or conversation.project_id != project_id
+                or str(conversation.user_id) != str(owner_id) or message.deleted_at is not None
+                or message.role != "user" or str(message.sender_id or "") != str(owner_id)
+                or message.is_active_branch is False or is_privacy_masking_source(message)
+                or not message.content or len(message.content) > MAX_CHAT_CONTENT_CHARS
+                or _excerpt(message.content, MAX_CHAT_CONTENT_CHARS) != evidence.get("content")
+                or _iso(message.updated_at) != evidence.get("edited_at")):
+                continue
+            runs = (await self._session.scalars(
+                select(AgentRun).where(AgentRun.trigger_message_id == message.id,
+                    AgentRun.session_id == conversation.id, AgentRun.project_id == project_id,
+                    AgentRun.user_id == str(owner_id), AgentRun.run_type == "chat_turn")
+            )).all()
+            matching = [run for run in runs if isinstance(run.run_metadata, Mapping)
+                        and run.run_metadata.get("memory_capture_target") in (None, "project")
+                        and run.run_metadata.get("include_project_context") is True]
+            if len(matching) != 1 or matching[0].status != "succeeded":
+                continue
+            proofs[evidence["evidence_id"]] = {
+                "digest": hashlib.sha256(message.content.encode("utf-8")).hexdigest(),
+                "updated_at": message.updated_at.isoformat() if message.updated_at else None,
+                "run_id": str(matching[0].id),
+            }
+        return proofs
 
     async def collect(
         self,
@@ -426,6 +567,9 @@ class ProjectStewardCollector:
             project.id,
             chat_cursor,
         )
+        chat_proofs = await self._collect_normal_chat_proofs(
+            project_id=project.id, owner_id=owner_uuid, rows=chat_evidence,
+        )
         task_evidence, next_tasks = await self._collect_tasks(
             project.id,
             task_cursor,
@@ -438,6 +582,7 @@ class ProjectStewardCollector:
 
         return {
             "project_id": str(project.id),
+            "_chat_proofs": chat_proofs,
             "evidence": {
                 SOURCE_CHAT: chat_evidence,
                 SOURCE_TASKS: task_evidence,
@@ -538,12 +683,12 @@ class ProjectStewardCollector:
                         "session_id": str(row.session_id),
                         "message_id": str(row.id),
                         "role": row.role,
-                        "content": _clip(
+                        "content": _excerpt(
                             row.content,
                             MAX_CHAT_CONTENT_CHARS,
                         ),
                         "sender_type": row.sender_type,
-                        "sender_display_name": _clip(
+                        "sender_display_name": _excerpt(
                             row.sender_display_name,
                             200,
                         ),
@@ -666,7 +811,7 @@ class ProjectStewardCollector:
                 for task in (
                     (
                         await self._session.execute(
-                            select(Task).where(
+                            select(Task).options(selectinload(Task.recurrence_rule)).where(
                                 Task.project_id == project_id,
                                 Task.id.in_(task_ids),
                             )
@@ -676,6 +821,7 @@ class ProjectStewardCollector:
                     .all()
                 )
             }
+            states = await effective_states(self._session, snapshots.values())
 
             for event in events:
                 if event.kind == "task_activity":
@@ -696,7 +842,7 @@ class ProjectStewardCollector:
                             "payload": _bounded_public_json(
                                 activity.payload or {}
                             ),
-                            "task": _task_snapshot(snapshot),
+                            "task": _task_snapshot(snapshot, states[snapshot.id]),
                         }
                     )
                 else:
@@ -713,7 +859,7 @@ class ProjectStewardCollector:
                             "evidence_id": event.event_id,
                             "changed_at": _iso(event.changed_at),
                             "task_id": str(task.id),
-                            "task": _task_snapshot(snapshot),
+                            "task": _task_snapshot(snapshot, states[snapshot.id]),
                         }
                     )
 
@@ -982,18 +1128,18 @@ class ProjectStewardCollector:
                             "changed_at": _iso(event.changed_at),
                             "revision_id": str(revision.id),
                             "node_id": str(revision.node_id),
-                            "title": _clip(
+                            "title": _excerpt(
                                 revision.title,
                                 MAX_DOC_TITLE_CHARS,
                             ),
-                            "body_text": _clip(
+                            "body_text": _excerpt(
                                 docs_searchable_body_text(
                                     revision.body_text,
                                     revision.body_json,
                                 ),
                                 MAX_DOC_BODY_CHARS,
                             ),
-                            "change_summary": _clip(
+                            "change_summary": _excerpt(
                                 revision.change_summary,
                                 MAX_CHANGE_SUMMARY_CHARS,
                             ),

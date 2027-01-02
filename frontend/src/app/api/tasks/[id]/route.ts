@@ -1,3 +1,4 @@
+import { isTaskAgentMetadataPatch, normalizeTaskAgentMetadata } from "@/lib/task-agent-assignees";
 import { measureTaskApi } from "@/lib/server/task-api-measure";
 import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/db";
@@ -582,6 +583,12 @@ export async function PATCH(
     ? String(body.project_id)
     : null;
   const hasExplicitProjectMoveIntent = body.project_move_intent === true;
+  const moveTree = body.project_move_tree === true;
+  if (moveTree && (!hasExplicitProjectMoveIntent || !requestedProjectId ||
+    Object.keys(body).some((key) => !["project_id", "project_move_intent", "project_move_tree", "parent_task_id"].includes(key)) ||
+    body.parent_task_id !== null)) {
+    return NextResponse.json({ detail: "子タスクを含む移動は移動先プロジェクトのみを指定してください" }, { status: 400 });
+  }
   const suppressProjectChange =
     willTriggerRecurrence &&
     requestedProjectId !== null &&
@@ -709,7 +716,20 @@ export async function PATCH(
     typeof body.metadata === "object" &&
     !Array.isArray(body.metadata)
   ) {
-    updateData.taskMetadata = body.metadata;
+    try {
+      if (isTaskAgentMetadataPatch(body.metadata)) {
+        const metadataPatch = normalizeTaskAgentMetadata(body.metadata);
+        updateData.taskMetadata = sql`COALESCE(${tasks.taskMetadata}::jsonb, '{}'::jsonb) || ${JSON.stringify(metadataPatch)}::jsonb`;
+      } else {
+        // Evaluate the reserved field against the locked current row, not the
+        // preflight snapshot. An older full-metadata editor cannot erase it.
+        const metadata = { ...body.metadata };
+        delete metadata.agent_assignees;
+        updateData.taskMetadata = sql`${JSON.stringify(metadata)}::jsonb || CASE WHEN COALESCE(${tasks.taskMetadata}::jsonb, '{}'::jsonb) ? 'agent_assignees' THEN jsonb_build_object('agent_assignees', ${tasks.taskMetadata}->'agent_assignees') ELSE '{}'::jsonb END`;
+      }
+    } catch {
+      return NextResponse.json({ detail: "エージェント担当の入力を確認してください" }, { status: 400 });
+    }
   }
   // Project moves are incompatible with a Docs binding.  Keep the
   // preflight identity so the transaction can reject a binding that appears
@@ -1189,12 +1209,72 @@ export async function PATCH(
           .from(tasks)
           .where(and(eq(tasks.parentTaskId, id), isNull(tasks.deletedAt)))
           .for("update");
-        if (children.length > 0) {
+        if (children.length > 0 && !moveTree) {
           throw new TaskProjectMoveInvariantError(
             409,
             "task_project_move_has_children",
             "子タスクがある親タスクは別のプロジェクトへ移動できません",
           );
+        }
+        if (moveTree) {
+          // The shared project locks serialize moves, reparenting and new children.
+          // Validate every descendant before making any changes.
+          const sourceId = String(priorTask.projectId);
+          const targetId = String(requestedProjectId);
+          const seen = new Set<string>([id]);
+          const queue = children.map((child) => child.id);
+          const descendants: string[] = [];
+          for (let index = 0; index < queue.length; index++) {
+            const childId = queue[index];
+            if (seen.has(childId)) {
+              throw new TaskProjectMoveInvariantError(409, "task_tree_cycle", "子タスクの構造が不正です");
+            }
+            seen.add(childId);
+            const child = await lockTaskProjectMoveAndAssertNoDependencies(tx, {
+              taskId: childId, expectedProjectId: sourceId, targetProjectId: targetId,
+            });
+            if (child.knowledgeNodeId) {
+              throw new TaskProjectMoveInvariantError(409, "task_project_move_docs_binding_changed", "Docs連携済みの子タスクがあります。先に連携を解除してください");
+            }
+            descendants.push(childId);
+            const next = await tx.select({ id: tasks.id }).from(tasks)
+              .where(and(eq(tasks.parentTaskId, childId), isNull(tasks.deletedAt))).for("update");
+            queue.push(...next.map((row) => row.id));
+          }
+          const treeIds = [id, ...descendants];
+          // Space tags must not be leaked into another space. Preserve same-space
+          // tags and require a matching destination tag before a cross-space move.
+          const [destination] = await tx.select({ spaceId: projects.spaceId }).from(projects)
+            .where(eq(projects.id, targetId)).limit(1);
+          const attached = await tx.select({ taskId: taskTags.taskId, tagId: taskTags.tagId, name: tags.name, spaceId: tags.spaceId })
+            .from(taskTags).innerJoin(tags, eq(taskTags.tagId, tags.id))
+            .where(inArray(taskTags.taskId, treeIds));
+          const foreign = attached.filter((tag) => tag.spaceId !== destination?.spaceId);
+          if (foreign.length) {
+            const destinationTags = destination?.spaceId
+              ? await tx.select({ id: tags.id, name: tags.name }).from(tags).where(eq(tags.spaceId, destination.spaceId))
+              : [];
+            const replacements = foreign.map((tag) => {
+              const matches = destinationTags.filter((candidate) => candidate.name === tag.name);
+              if (matches.length !== 1) {
+                throw new TaskProjectMoveInvariantError(409, "task_project_move_tag_missing", "移動先スペースに対応するタグがありません。移動前にタグを確認してください");
+              }
+              return { taskId: tag.taskId, oldTagId: tag.tagId, tagId: matches[0].id };
+            });
+            for (const tag of replacements) {
+              await tx.delete(taskTags).where(and(eq(taskTags.taskId, tag.taskId), eq(taskTags.tagId, tag.oldTagId)));
+              await tx.insert(taskTags).values({ taskId: tag.taskId, tagId: tag.tagId }).onConflictDoNothing();
+            }
+          }
+          if (descendants.length) {
+            await tx.update(tasks).set({ projectId: targetId, updatedAt: new Date() })
+              .where(inArray(tasks.id, descendants));
+            await tx.delete(taskSchedulePlacements).where(inArray(taskSchedulePlacements.taskId, descendants));
+            await tx.insert(taskActivities).values(descendants.map((taskId) => ({
+              taskId, userId: user.id, activityType: "project_changed",
+              payload: { from_project_id: sourceId, to_project_id: targetId },
+            })));
+          }
         }
         const [movedTask] = await tx
           .update(tasks)

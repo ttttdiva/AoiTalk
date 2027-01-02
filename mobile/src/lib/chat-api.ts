@@ -3,6 +3,7 @@
  */
 
 import { fetchApi } from "./api-client";
+import { captureConversationListScope } from "./conversation-list-scope";
 import { CHAT_TIMEOUT } from "../constants/config";
 import type {
   ChatResponseModelSelection,
@@ -152,6 +153,22 @@ export type GroupCharacterResponse = {
   content: string;
 };
 
+export type GroupUserCandidate = {
+  id: string;
+  username: string;
+  display_name?: string | null;
+  /** Project付きの場合のみ意味を持つ。Projectなしでは常に true。 */
+  eligible: boolean;
+  ineligible_reason?: string | null;
+};
+
+export type GroupUserCandidatesResponse = {
+  users: GroupUserCandidate[];
+  total: number;
+  has_more: boolean;
+  project_readable: boolean;
+};
+
 export type ChatAttachmentMetadata = {
   name: string;
   path?: string;
@@ -292,11 +309,34 @@ export const chatApi = {
     if (projectId) query.set("project_id", projectId);
     if (options?.appId) query.set("app_id", options.appId);
     if (options?.appTargetId) query.set("app_target_id", options.appTargetId);
-    const params = query.toString() ? `?${query.toString()}` : "";
-    const data = await fetchApi<CanonicalConversationHistoryResponse>(
-      `/api/conversations${params}`,
-    );
-    return data.conversations as unknown as ConversationSession[];
+    const scope = await captureConversationListScope();
+    const pageSize = 200;
+    const sessions: ConversationSession[] = [];
+    const seenIds = new Set<string>();
+    const seenOffsets = new Set<number>();
+    let offset = 0;
+    for (let page = 0; page < 100; page += 1) {
+      if (seenOffsets.has(offset)) throw new Error("会話一覧のページ指定が循環しました。");
+      seenOffsets.add(offset);
+      query.set("limit", String(pageSize));
+      query.set("offset", String(offset));
+      const data = await fetchApi<CanonicalConversationHistoryResponse & { has_more?: boolean; next_offset?: number | null }>(
+        `/api/conversations?${query.toString()}`,
+      );
+      await scope.assertCurrent();
+      const entries = data.conversations as unknown as ConversationSession[];
+      for (const item of entries) {
+        if (!seenIds.has(item.id)) { seenIds.add(item.id); sessions.push(item); }
+      }
+      // Older servers lack pagination metadata. Newer servers report the raw
+      // page boundary even when access control removes every visible entry.
+      const hasMore = data.has_more ?? entries.length === pageSize;
+      if (!hasMore) return sessions;
+      const next = data.next_offset ?? offset + pageSize;
+      if (!Number.isInteger(next) || next <= offset) throw new Error("会話一覧のページ指定が不正です。");
+      offset = next;
+    }
+    throw new Error("会話一覧が上限を超えました。");
   },
 
   /** 認証済みユーザーが利用できる安全なAgentカタログ。 */
@@ -555,7 +595,7 @@ export const chatApi = {
     data: {
       message: string;
       project_id?: string;
-      /** Optional project context hint for the projectless AoiDots root. */
+      /** Optional project context hint. */
       context_project_hint_id?: string | null;
       app_id?: string | null;
       app_target_id?: string | null;
@@ -570,6 +610,8 @@ export const chatApi = {
       expected_agent_id?: string | null;
       mentions?: Array<{ type: string; id: string; name: string }>;
       attachments?: Array<ChatAttachmentMetadata | Record<string, unknown>>;
+      /** 「この質問に回答」で返信した Job の質問。これを持つ発言だけが回答になる。 */
+      job_question_reply?: { job_id: string; step_id?: string | null } | null;
       client_message_id?: string;
     },
   ): Promise<{
@@ -579,9 +621,16 @@ export const chatApi = {
     user_message_id?: string;
     agent_run_id?: string;
   }> {
+    // An omitted expected_agent_id keeps the server's legacy (no CAS) dispatch
+    // semantics; an explicit null means "the session must still be unbound".
+    // Never turn an omitted snapshot into null: the server binds the owner's
+    // default Agent to a fresh Agent-less session, so a spurious null would be
+    // rejected as a changed binding.
     const body = {
       ...data,
-      expected_agent_id: data.expected_agent_id ?? null,
+      ...(data.expected_agent_id !== undefined
+        ? { expected_agent_id: data.expected_agent_id }
+        : {}),
       ...(data.attachments
         ? { attachments: sanitizeChatAttachmentMetadata(data.attachments) }
         : {}),
@@ -888,7 +937,56 @@ export const chatApi = {
     );
   },
 
-  /** 2人以上のキャラクターを参加させたグループセッションを作成。 */
+  /** グループ招待のユーザー候補を全ページ取得する。 */
+  async listGroupUserCandidates(
+    projectId?: string | null,
+  ): Promise<GroupUserCandidatesResponse> {
+    const users: GroupUserCandidate[] = [];
+    let offset = 0;
+    let total = 0;
+    let hasMore = true;
+    let projectReadable = true;
+    let pages = 0;
+    while (hasMore && pages < 50) {
+      const query = projectId
+        ? `project_id=${encodeURIComponent(projectId)}&`
+        : "";
+      const page = await fetchApi<GroupUserCandidatesResponse>(
+        `/api/conversations/participants/users?${query}limit=200&offset=${offset}`,
+      );
+      users.push(...(page.users ?? []));
+      total = page.total ?? users.length;
+      hasMore = page.has_more;
+      projectReadable = page.project_readable ?? true;
+      offset = users.length;
+      pages += 1;
+    }
+    return { users, total, has_more: hasMore, project_readable: projectReadable };
+  },
+
+  /**
+   * 既存グループにユーザーを追加する。サーバーが権限を検証する。
+   * detachProject を指定すると、会話のProject紐づけ解除を同じトランザクションで行う。
+   */
+  async inviteGroupUsers(
+    sessionId: string,
+    userIds: string[],
+    options: { detachProject?: boolean } = {},
+  ): Promise<{ success: boolean; added_user_ids: string[]; project_detached?: boolean }> {
+    return fetchApi(
+      `/api/conversations/${encodeURIComponent(sessionId)}/participants/users`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          user_ids: userIds,
+          ...(options.detachProject ? { detach_project: true } : {}),
+        }),
+      },
+      CHAT_TIMEOUT,
+    );
+  },
+
+  /** グループセッションを作成する。自分が自動参加するため、自分+招待1名で2名になる。 */
   async createGroupSession(
     characterNames: string[],
     projectId?: string | null,
@@ -901,7 +999,14 @@ export const chatApi = {
     const names = Array.from(
       new Set(characterNames.map((name) => name.trim()).filter(Boolean)),
     );
-    if (names.length + new Set(userIds).size + new Set(agentIds).size < 2) {
+    const invitedUserIds = Array.from(
+      new Set(userIds.map((id) => String(id).trim()).filter(Boolean)),
+    );
+    const invitedAgentIds = Array.from(
+      new Set(agentIds.map((id) => String(id).trim()).filter(Boolean)),
+    );
+    // Backend は自分を自動参加として数える（自分+招待1名=2名）。
+    if (names.length + invitedUserIds.length + invitedAgentIds.length + 1 < 2) {
       throw new Error("グループチャットには2人以上の参加者が必要です。");
     }
     return fetchApi(
@@ -910,8 +1015,8 @@ export const chatApi = {
         method: "POST",
         body: JSON.stringify({
           character_names: names.map((name) => requireCharacterSlug(name)),
-          user_ids: userIds,
-          agent_ids: agentIds,
+          user_ids: invitedUserIds,
+          agent_ids: invitedAgentIds,
           project_id: projectId ?? null,
         }),
       },

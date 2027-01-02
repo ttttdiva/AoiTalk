@@ -11,6 +11,7 @@ import os
 import time
 import threading
 from uuid import uuid4
+from . import cua_backend
 from .desktop_identity import control_identity, validate_identity, walk_controls, window_identity, monitor_layout, value_read_only
 
 
@@ -80,6 +81,8 @@ class DesktopController:
         self.target_identities = {}
         self.observation = None
         self._input_guard = None
+        self._cua_lock = threading.RLock()
+        self._cua_lease = None
         import pythoncom
         pythoncom.CoInitialize()
 
@@ -344,14 +347,176 @@ class DesktopController:
     def mouse(self, flag, data=0):
         self.send([INPUT(type=0, mi=MOUSEINPUT(0, 0, data & 0xFFFFFFFF, flag, 0, 0))])
 
+    def _release_cua(self, lease=None):
+        with self._cua_lock:
+            current = self._cua_lease
+            if current is None or (lease is not None and current is not lease):
+                return
+            self._cua_lease = None
+            current['timer'].cancel()
+            current['driver'].close()
+
+    def observe_cua(self, binary, hwnd, screenshot=True):
+        windows = self.windows()
+        owner = next((w for w in windows if w.get('window_id') == hwnd and 'pid' in w), None)
+        if not owner:
+            raise cua_backend.CuaError('computer_stale_window')
+        validate_identity(owner, self.window_identity(hwnd))
+        self._release_cua()
+        driver = cua_backend.Driver(binary, self.check_cancelled)
+        driver.__enter__()
+        try:
+            state, image = driver.observe(owner['pid'], hwnd, screenshot=screenshot, max_image_dimension=1600)
+            validate_identity(owner, self.window_identity(hwnd))
+        except BaseException:
+            driver.close()
+            raise
+        lease = {'driver': driver, 'state': state, 'hwnd': hwnd}
+        timer = threading.Timer(120, lambda: self._release_cua(lease))
+        timer.daemon = True
+        lease['timer'] = timer
+        with self._cua_lock:
+            self._cua_lease = lease
+            timer.start()
+        nonce = uuid4().hex
+        controls = {}
+        self.targets, self.target_identities = {}, {}
+        for element in state.get('elements', []):
+            rect = cua_backend.frame_rect(element.get('frame'))
+            if not rect or rect[0] >= rect[2] or rect[1] >= rect[3]:
+                continue
+            key = f'{nonce}:{len(controls)}'
+            role = element.get('role', '')
+            entry = {'label': element.get('label', ''), 'type': role, 'rect': rect,
+                     'enabled': element.get('enabled', True), 'depth': element.get('depth', 0),
+                     'actionable': bool(element.get('element_token')), 'actions': element.get('actions', [])}
+            self.target_identities[key] = element.get('element_token')
+            if role in ('Edit', 'Document') and not element.get('is_password', False):
+                if 'value' in element:
+                    entry['value'] = str(element['value'])[:2000]
+                entry['readonly'] = not any(a in ('set_value', 'setValue', 'set value') for a in entry['actions'])
+            controls[key] = entry
+        bounds = state.get('window_bounds') or {}
+        desktop = {'x': bounds['x'], 'y': bounds['y'], 'width': bounds['width'], 'height': bounds['height']}
+        result = {'windows': windows, 'foreground_window_id': int(self.u.GetForegroundWindow() or 0),
+                  'selected_window_id': hwnd, 'controls': controls, 'desktop': desktop,
+                  'accessibility_error': '', 'observation_id': nonce, 'foreground_identity': owner,
+                  'coverage': {'truncated': bool(state.get('truncated')), 'backend': 'CuaDriver',
+                               'returned_elements': len(controls)}, 'backend': 'CuaDriver'}
+        if screenshot:
+            if not image:
+                raise cua_backend.CuaError('cua_driver_screenshot_missing')
+            from PIL import Image
+            picture = Image.open(BytesIO(base64.b64decode(image['data'], validate=True))).convert('RGB')
+            output = BytesIO()
+            picture.save(output, format='JPEG', quality=78)
+            result['screenshot'] = {'mime_type': 'image/jpeg', 'width': picture.width, 'height': picture.height,
+                                    'data': base64.b64encode(output.getvalue()).decode('ascii')}
+        self.observation = {'id': nonce, 'owner': owner, 'windows': windows, 'desktop': self.bounds(),
+                            'monitors': monitor_layout(self.u), 'cua_controls': controls, 'cua_window': hwnd}
+        return result
+
+    def execute_cua(self, binary, action, params):
+        snapshot = self.observation
+        oid = params.get('observation_id')
+        if oid and (not snapshot or oid != snapshot['id']):
+            raise cua_backend.CuaError('computer_stale_observation')
+        if oid and (snapshot['monitors'] != monitor_layout(self.u) or snapshot['desktop'] != self.bounds()):
+            raise cua_backend.CuaError('computer_monitor_layout_changed')
+        hwnd = params.get('window_id')
+        if hwnd is None and snapshot and snapshot.get('owner') and (oid or params.get('target')):
+            hwnd = snapshot['owner']['window_id']
+        if hwnd is None:
+            return None  # Explicit desktop-scope operation keeps legacy semantics.
+        previous = None
+        if snapshot and oid:
+            previous = next((w for w in snapshot['windows'] if w.get('window_id') == hwnd and 'pid' in w), None)
+            if not previous:
+                raise cua_backend.CuaError('computer_stale_window')
+        owner = self.window_identity(hwnd)
+        if previous:
+            validate_identity(previous, owner)
+        target = None
+        ref = params.get('target')
+        if ref:
+            if not snapshot or snapshot['owner']['window_id'] != hwnd:
+                raise cua_backend.CuaError('computer_stale_target')
+            if 'cua_controls' in snapshot:
+                target = snapshot['cua_controls'].get(ref)
+                if not target or not target.get('actionable') or not target.get('enabled'):
+                    raise cua_backend.CuaError('computer_stale_target')
+            else:
+                item = self.targets.get(ref)
+                identity = self.target_identities.get(ref)
+                if item is None or not identity or identity != control_identity(item) or not item.is_enabled():
+                    raise cua_backend.CuaError('computer_stale_target')
+                target = {'label': identity['name'], 'type': identity['role'], 'rect': identity['rect'],
+                          'focused': bool(item.element_info.element.CurrentHasKeyboardFocus)}
+        def validate():
+            self.check_cancelled()
+            validate_identity(owner, self.window_identity(hwnd))
+            if oid and (snapshot['monitors'] != monitor_layout(self.u) or snapshot['desktop'] != self.bounds()):
+                raise cua_backend.CuaError('computer_monitor_layout_changed')
+            if ref and 'cua_controls' not in snapshot:
+                if self.target_identities.get(ref) != control_identity(self.targets[ref]):
+                    raise cua_backend.CuaError('computer_stale_target')
+        def perform(driver, state=None, token=None):
+            return cua_backend.perform(driver, pid=owner['pid'], hwnd=hwnd, action=action,
+                x=params.get('x'), y=params.get('y'), end_x=params.get('x2'), end_y=params.get('y2'),
+                text=params.get('text', ''), keys=params.get('keys'), delta_y=params.get('amount', -3)*120,
+                target=target, validate=validate, delivery_mode=params.get('delivery_mode', 'background'),
+                state=state, token=token)
+        if snapshot and 'cua_controls' in snapshot and (oid or ref):
+            with self._cua_lock:
+                lease = self._cua_lease
+                if not lease or lease['hwnd'] != hwnd:
+                    raise cua_backend.CuaError('cua_driver_snapshot_expired')
+                try:
+                    result = perform(lease['driver'], lease['state'], self.target_identities.get(ref))
+                finally:
+                    self._release_cua(lease)
+        else:
+            self._release_cua()
+            with cua_backend.Driver(binary, self.check_cancelled) as driver:
+                result = perform(driver)
+        return {**result, 'action': action, 'performed': True, 'observation_id': oid}
+
     def execute(self, action, params):
         self.check_cancelled()
+        binary = cua_backend.executable()
         if action == 'screenshot':
             return self.screenshot()
         if action == 'observe':
+            if binary and params.get('window_id') is not None:
+                return self.observe_cua(binary, params['window_id'], bool(params.get('screenshot', True)))
+            self._release_cua()
+            if params.get('window_id') is not None and int(self.u.GetForegroundWindow() or 0) != params['window_id']:
+                raise cua_backend.CuaError('cua_driver_required_for_background_window')
             return self.observe(bool(params.get('screenshot', True)))
+        if binary and action not in ('windows', 'focus') and params.get('delivery_mode') != 'legacy':
+            try:
+                result = self.execute_cua(binary, action, params)
+                if result is not None:
+                    return result
+            except cua_backend.CuaError as exc:
+                return {'action': action, 'performed': False, 'ok': False, 'success': False,
+                        'backend': 'CuaDriver', 'reason': exc.code,
+                        'execution_status': 'unknown' if exc.uncertain else 'refused',
+                        'verification': {'status': 'unknown'}, 'retry_policy': 'observe_before_retry'}
         if action == 'windows':
             return {'windows': self.windows()}
+        self._release_cua()
+        if (action != 'focus' and not binary and not cua_backend.legacy_enabled()
+                and params.get('delivery_mode') != 'legacy'
+                and (params.get('window_id') is not None or params.get('observation_id') or params.get('target'))):
+            return {'action': action, 'performed': False, 'ok': False, 'success': False,
+                    'backend': 'CuaDriver', 'reason': 'cua_driver_missing',
+                    'execution_status': 'refused', 'verification': {'status': 'unknown'}}
+        if self.observation and 'cua_controls' in self.observation:
+            # Legacy actions must use a new foreground observation; Cua refs
+            # cannot be interpreted by the old pywinauto controller.
+            if action != 'focus':
+                raise RuntimeError('computer_observe_foreground_before_legacy')
         self.guard_observation(action, params)
         target = params.get('target')
         if target:

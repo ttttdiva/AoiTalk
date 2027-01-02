@@ -21,8 +21,19 @@ const API_KEY_REQUIRED_PROVIDERS = new Set([
   "gemini",
   "deepseek",
   "deepinfra",
+  "hiapi",
+  "opencode-go",
+  "mistral",
   "kimi",
   "openrouter",
+  // Free-only cloud gateways that need an account key (mirrors frontend/src/lib/free-cloud-providers.ts).
+  "groq",
+  "zai",
+  "cloudflare",
+  "nvidia-nim",
+  "vercel-gateway",
+  "vercel-credits",
+  "cohere",
 ]);
 const STRICT_RUNTIME_PROVIDERS = new Set([
   "openai_compatible_local",
@@ -80,6 +91,10 @@ export function buildResponseModelOptions(
       !normalizedModel ||
       isForbiddenModelId(normalizedModel)
     ) return;
+    if (deployment?.fixed === true && (
+      !effectiveProvider || !effectiveModel ||
+      normalizeProviderId(normalizedProvider) !== effectiveProvider || normalizedModel !== effectiveModel
+    )) return;
     const key = `${normalizedProvider}:${normalizedModel}`;
     if (seen.has(key)) return;
 

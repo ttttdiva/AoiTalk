@@ -4,7 +4,9 @@ import asyncio
 import logging
 from typing import TYPE_CHECKING
 
-from fastapi import HTTPException, FastAPI, WebSocket, WebSocketDisconnect
+from src.api.operations import Application
+from starlette.exceptions import HTTPException
+from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from ...services.admin_restart_admission import AdminRestartPendingError
 from ..public_base_path import with_public_base_path
@@ -24,7 +26,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def register_websocket_routes(app: FastAPI, server: "WebChatServer") -> None:
+def register_websocket_routes(app: Application, server: "WebChatServer") -> None:
     """/ws と直接接続用の公開prefix付きエンドポイントを登録する"""
 
     @app.websocket("/ws")
@@ -88,6 +90,13 @@ def register_websocket_routes(app: FastAPI, server: "WebChatServer") -> None:
             session_id=ws_session_id,
             is_admin=bool(ws_user_info and ws_user_info.get("role") == "admin"),
             include_shared_history=server.auth_enabled is False,
+            initial_messages_factory=(
+                lambda: server._stream_resume_messages(
+                    ws_session_id,
+                    websocket.query_params.get("resume_epoch"),
+                    websocket.query_params.get("resume_seq"),
+                )
+            ) if ws_session_id else None,
         )
         server._permission_broadcast_loop = asyncio.get_running_loop()
 
@@ -109,7 +118,13 @@ def register_websocket_routes(app: FastAPI, server: "WebChatServer") -> None:
                     session_id=ws_session_id,
                 )
                 for replay_message in replay_messages:
-                    await websocket.send_json(replay_message)
+                    await server.manager.send(websocket, replay_message)
+
+            permissions = getattr(server, "_external_llm_permission_manager", None)
+            replay_resident = getattr(permissions, "resident_pending_events", None)
+            if ws_session_id and callable(replay_resident):
+                for replay_message in replay_resident(user_id=ws_user_id, session_id=ws_session_id):
+                    await server.manager.send(websocket, replay_message)
 
             while True:
                 # Receive message from client
@@ -176,8 +191,6 @@ def register_websocket_routes(app: FastAPI, server: "WebChatServer") -> None:
                         "persisted_user_message_id",
                         "skip_user_persistence",
                         "_dispatch_delivery_lifecycle",
-                        "agent_dialogue",
-                        "_dialogue_transport",
                     ):
                         message_data.pop(server_owned_field, None)
                     generation_status = server.get_conversation_generation_status(
@@ -187,7 +200,8 @@ def register_websocket_routes(app: FastAPI, server: "WebChatServer") -> None:
                         "cancellation_pending",
                         "cancellation_failed",
                     }:
-                        await websocket.send_json(
+                        await server.manager.send(
+                            websocket,
                             {
                                 "type": "error",
                                 "error": (
@@ -199,6 +213,14 @@ def register_websocket_routes(app: FastAPI, server: "WebChatServer") -> None:
                             }
                         )
                         continue
+                    # The client projection is never authority. Resolve the
+                    # owner-bound root row after authentication and write ACL.
+                    # Explicit planning choices pass through unchanged.
+                    from ...llm.planning_policy import (
+                        PlanningPolicy,
+                        resolve_planning_policy,
+                    )
+
                     message_data = {
                         **message_data,
                         "_sender_user_id": ws_user_id,
@@ -228,7 +250,8 @@ def register_websocket_routes(app: FastAPI, server: "WebChatServer") -> None:
                     try:
                         await server._handle_user_message(message_data)
                     except AdminRestartPendingError as exc:
-                        await websocket.send_json(
+                        await server.manager.send(
+                            websocket,
                             {
                                 "type": "error",
                                 "error": str(exc),
@@ -241,7 +264,8 @@ def register_websocket_routes(app: FastAPI, server: "WebChatServer") -> None:
                         server.auth_enabled
                         and (not ws_user_info or ws_user_info.get("role") != "admin")
                     ):
-                        await websocket.send_json(
+                        await server.manager.send(
+                            websocket,
                             {
                                 "type": "error",
                                 "error": "管理者のみ共有チャットをクリアできます",
@@ -406,7 +430,8 @@ def register_websocket_routes(app: FastAPI, server: "WebChatServer") -> None:
                         server.auth_enabled
                         and (not ws_user_info or ws_user_info.get("role") != "admin")
                     ):
-                        await websocket.send_json(
+                        await server.manager.send(
+                            websocket,
                             {
                                 "type": "error",
                                 "error": "管理者のみLLMモードを変更できます",
@@ -420,7 +445,7 @@ def register_websocket_routes(app: FastAPI, server: "WebChatServer") -> None:
                             data.get("data", {})
                         )
                     except HTTPException as exc:
-                        await websocket.send_json({"type": "error", "error": exc.detail})
+                        await server.manager.send(websocket, {"type": "error", "error": exc.detail})
                 else:
                     logger.warning(f"Unknown message type: {message_type}")
 

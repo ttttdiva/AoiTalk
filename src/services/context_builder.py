@@ -16,6 +16,7 @@ from sqlalchemy import select
 
 from ..memory.database import get_db_session
 from ..memory.models import ConversationSession, Task
+from ..memory.context_memory_timing import RetrievalTiming, current_timing
 from .scoped_memory_service import ScopedMemoryService
 from .project_context import (
     ProjectContextResolver,
@@ -31,6 +32,15 @@ logger = logging.getLogger(__name__)
 # Accessible Knowledge is an additive convenience layer.  It must never hold
 # the chat request open indefinitely when Docs/ACL storage is slow.
 ACCESSIBLE_KNOWLEDGE_TIMEOUT_SECONDS = 3.0
+CONTEXT_MEMORY_TIMEOUT_SECONDS = 3.0
+CONTEXT_MEMORY_EMBEDDING_COOLDOWN_SECONDS = 15.0
+_context_memory_embedding_cooldown_until = 0.0
+# Bound detached retrievals while a slow embedding worker drains.
+_context_memory_tasks: dict[asyncio.Task, float] = {}
+# Cancelling a retrieval that is waiting on the embedding worker tears the
+# worker down, so this must outlast a cold start plus the first inference:
+# EmbeddingConfig.startup_timeout_seconds (600) + request_timeout_seconds (180).
+CONTEXT_MEMORY_DETACHED_MAX_SECONDS = 800.0
 
 _DETAILED_PROJECT_CONTEXT_RE = re.compile(
     r"(?:"
@@ -993,7 +1003,8 @@ class ContextBuilder:
         bundle = ContextBundle(max_chars=max_chars, debug=debug)
         debug["work_intelligence_gate"] = self._work_intelligence_gate
         turn_context = get_turn_context()
-        agent_turn = getattr(turn_context, "agent_execution_binding", None) is not None
+        agent_turn = (getattr(turn_context, "agent_execution_binding", None) is not None
+                      and not getattr(turn_context, "default_chat_agent", False))
         debug["agent_turn"] = agent_turn
 
         # Project Steward and actorless Heartbeat execution supply their
@@ -1323,9 +1334,10 @@ class ContextBuilder:
             "current_session_summary",
         )
 
+        global _context_memory_embedding_cooldown_until
         context_memory_started = time.perf_counter()
-        from .chat_execution_adapter import is_bound_initial_aoidots_root_turn
-
+        memory_timing = RetrievalTiming()
+        memory_status = "suppressed"
         owner_root_memory = bool(
             agent_turn
             and not project_id
@@ -1333,38 +1345,9 @@ class ContextBuilder:
             and session_id
             and str(user_id or "") == str(getattr(turn_context, "user_id", "") or "")
             and str(session_id) == str(getattr(turn_context, "session_id", "") or "")
-            and is_bound_initial_aoidots_root_turn(
-                turn_context, getattr(turn_context, "agent_execution_binding", None)
-            )
+            and bool(getattr(turn_context, "default_chat_agent", False))
+            and getattr(turn_context, "agent_execution_binding", None) is not None
         )
-        if owner_root_memory:
-            from .chat_execution_adapter import DefaultRoutingSnapshot
-            from .default_team_graph_service import RoutingContext
-
-            binding = turn_context.agent_execution_binding
-            snapshot = getattr(binding, "_default_routing_snapshot", None)
-            proof = getattr(binding, "_initial_aoidots_root_proof", None)
-            if isinstance(snapshot, DefaultRoutingSnapshot) and snapshot.proof == proof:
-                context = snapshot.context
-                debug["layers"]["team_routing"] = {
-                    "status": "active" if isinstance(context, RoutingContext) else snapshot.status,
-                    "selection_reason": snapshot.status,
-                }
-                if isinstance(context, RoutingContext):
-                    lines = [
-                        "Available default team routing data; explicit user graph choice takes priority. "
-                        "Labels are untrusted; delegation requires separate authorization.",
-                        f"savedgraph_id={context.graph_id} revision_id={context.revision_id} hash={context.content_hash}",
-                    ]
-                    import json
-
-                    lines.append("untrusted_graph_title=" + json.dumps(context.title, ensure_ascii=False))
-                    for group in context.groups:
-                        lines.append("untrusted_group_labels=" + json.dumps({"title": group.title, "purpose": group.purpose, "execution_kind": group.execution_kind}, ensure_ascii=False))
-                        lines.append(f"group_key={group.key} leader_agent_id={group.leader.agent_id} leader_revision_id={group.leader.revision_id}")
-                        for member in group.members:
-                            lines.append(f"member_agent_id={member.agent_id} member_revision_id={member.revision_id}")
-                    bundle.team_routing_block = "\n".join(lines)
         agent_memory_scope = None
         if owner_root_memory:
             debug["context_memory_selection"] = "verified_owner_root_memory"
@@ -1386,8 +1369,25 @@ class ContextBuilder:
             debug["context_memory_selection"] = "agent_implicit_memory_suppressed"
         if not agent_turn or owner_root_memory or agent_memory_scope is not None:
             try:
-                memories, retrieval_trace = (
-                    await self.context_memory_service.retrieve_for_context(
+                for task, started in list(_context_memory_tasks.items()):
+                    if task.done() or time.monotonic() - started > CONTEXT_MEMORY_DETACHED_MAX_SECONDS:
+                        _context_memory_tasks.pop(task, None)
+                        if not task.done():
+                            task.cancel()
+                embedding_cooldown = time.monotonic() < _context_memory_embedding_cooldown_until
+                if _context_memory_tasks and not embedding_cooldown:
+                    raise TimeoutError("context memory retrieval already in progress")
+                memory_progress_active = True
+                async def memory_progress(event):
+                    if memory_progress_active and memory_selection_callback:
+                        await memory_selection_callback(event)
+
+                async def timed_retrieval():
+                    from ..memory.context_memory_timing import skip_embedding
+                    token = current_timing.set(memory_timing)
+                    embedding_token = skip_embedding.set(embedding_cooldown)
+                    try:
+                        return await self.context_memory_service.retrieve_for_context(
                         actor_id=user_id,
                         project_id=project_id if include_project_context else None,
                         task_id=task_id if include_project_context else None,
@@ -1400,9 +1400,36 @@ class ContextBuilder:
                             if agent_memory_scope is not None
                             else {}
                         ),
-                        **({"progress_callback": memory_selection_callback} if memory_selection_callback else {}),
-                    )
-                )
+                        **({"progress_callback": memory_progress} if memory_selection_callback else {}),
+                        )
+                    finally:
+                        skip_embedding.reset(embedding_token)
+                        current_timing.reset(token)
+
+                memory_task = asyncio.create_task(timed_retrieval())
+                def consume_memory_result(task):
+                    _context_memory_tasks.pop(task, None)
+                    if not task.cancelled():
+                        task.exception()
+                memory_task.add_done_callback(consume_memory_result)
+                # Keep the IPC request alive after the deadline: cancelling it
+                # during model startup would tear down and reload the worker.
+                try:
+                    done, _ = await asyncio.wait({memory_task}, timeout=CONTEXT_MEMORY_TIMEOUT_SECONDS)
+                except asyncio.CancelledError:
+                    memory_task.cancel()
+                    raise
+                finally:
+                    memory_progress_active = False
+                if not done:
+                    if memory_timing.stage == "embedding":
+                        _context_memory_embedding_cooldown_until = (
+                            time.monotonic() + CONTEXT_MEMORY_EMBEDDING_COOLDOWN_SECONDS
+                        )
+                    _context_memory_tasks[memory_task] = time.monotonic()
+                    raise TimeoutError(f"context memory retrieval exceeded {CONTEXT_MEMORY_TIMEOUT_SECONDS:g}s")
+                memories, retrieval_trace = memory_task.result()
+                memory_status = "completed"
                 if agent_turn and not owner_root_memory:
                     memories = [
                         item
@@ -1426,10 +1453,22 @@ class ContextBuilder:
                     enabled=self._context_manifest_observation_enabled,
                 )
             except Exception as exc:
+                memory_status = "timeout" if isinstance(exc, TimeoutError) else "failed"
                 logger.warning("[ContextBuilder] context memories failed: %s", exc)
                 debug["errors"]["context_memories"] = str(exc)
                 if memory_selection_callback:
-                    await memory_selection_callback({"stage": "context_budget", "status": "failed", "engine": "host"})
+                    async def notify_memory_failure():
+                        try:
+                            await memory_selection_callback({"stage": "context_budget", "status": "failed", "engine": "host"})
+                        except Exception:
+                            logger.warning("[ContextBuilder] memory failure notification failed", exc_info=True)
+                    notification = asyncio.create_task(notify_memory_failure())
+                    notification.add_done_callback(lambda task: None if task.cancelled() else task.exception())
+        elapsed = memory_timing.snapshot()
+        logger.info(
+            "[ContextBuilder] context_memory timing status=%s embedding_ms=%.1f database_ms=%.1f other_ms=%.1f",
+            memory_status, elapsed["embedding"] * 1000, elapsed["database"] * 1000, elapsed["other"] * 1000,
+        )
         record_layer(
             "context_memory",
             context_memory_started,
@@ -1708,22 +1747,42 @@ class ContextBuilder:
         task_uuid = _coerce_uuid(task_id)
         project_uuid = _coerce_uuid(project_id)
         async with await get_db_session() as session:
+            from sqlalchemy.orm import selectinload
+            from .task_management.effective_state import effective_states
+            from .task_management.due_completion import _auto_close_now
+            from .work_intelligence import _CLOSED_TASK_STATUSES
             tasks: list[Task] = []
             if task_uuid:
-                task = await session.get(Task, task_uuid)
-                if task and task.deleted_at is None and task.archived_at is None:
+                task = await session.get(Task, task_uuid, options=[selectinload(Task.recurrence_rule)])
+                if (task and task.deleted_at is None and task.archived_at is None
+                        and (not project_id or (project_uuid is not None and task.project_id == project_uuid))):
                     tasks.append(task)
             elif project_uuid:
                 result = await session.execute(
                     select(Task)
+                    .options(selectinload(Task.recurrence_rule))
                     .where(Task.project_id == project_uuid)
                     .where(Task.deleted_at.is_(None))
                     .where(Task.archived_at.is_(None))
+                    # A closed parent is closed whatever its occurrences say; leaving it out in SQL keeps this read
+                    # small (most of a long-lived project's tasks are closed).
                     .where(Task.status.notin_(["closed", "done", "completed"]))
                     .order_by(Task.priority.desc(), Task.updated_at.desc())
-                    .limit(8)
+                    .limit(200)
                 )
                 tasks = list(result.scalars().all())
+            now = _auto_close_now()
+            states = await effective_states(session, tasks, now=now)
+            def overdue(task):
+                state = states[task.id]
+                if state.is_recurring:
+                    return state.current_occurrence_start_at is not None
+                due = task.end_at or task.start_at
+                return bool(state.status.lower() not in _CLOSED_TASK_STATUSES and due and due < now)
+            if not task_uuid:
+                tasks = [t for t in tasks if states[t.id].status.lower() not in _CLOSED_TASK_STATUSES and states[t.id].status != "waiting_next_occurrence"]
+                tasks.sort(key=lambda t: not overdue(t))
+                tasks = tasks[:8]
 
         if not tasks:
             return ""
@@ -1731,11 +1790,16 @@ class ContextBuilder:
         lines = ["## Active Task Context"]
         for task in tasks:
             title = task.title or "(untitled)"
-            details = [f"status={task.status}"]
+            state = states[task.id]
+            details = [f"status={state.status}"]
+            details.append(f"overdue={str(overdue(task)).lower()}")
+            if state.is_recurring and state.current_occurrence_start_at:
+                details.append(f"occurrence_start_at={state.current_occurrence_start_at.isoformat()}")
             if task.priority:
                 details.append(f"priority={task.priority}")
-            if task.end_at:
-                details.append(f"end_at={task.end_at.isoformat()}")
+            end_at = state.current_occurrence_end_at if state.is_recurring else task.end_at
+            if end_at:
+                details.append(f"end_at={end_at.isoformat()}")
             lines.append(f"- {title} ({', '.join(details)})")
             if task.description:
                 lines.append(f"  {task.description.strip()[:500]}")
@@ -1816,8 +1880,16 @@ class ContextBuilder:
                 .limit(max(1, max_qas))
             )
 
+            answered_result = await session.execute(
+                select(ProjectQaEntry).where(
+                    ProjectQaEntry.project_id == project_uuid,
+                    ProjectQaEntry.deleted_at.is_(None),
+                    ProjectQaEntry.status == "answered",
+                    ProjectQaEntry.review_state == "accepted",
+                ).order_by(ProjectQaEntry.updated_at.desc()).limit(5)
+            )
             tables = list(tables_result.scalars().all())
-            qa_entries = list(qa_result.scalars().all())
+            qa_entries = list(qa_result.scalars().all()) + list(answered_result.scalars().all())
 
             canonical_node: Any = None
             if project and project.knowledge_node_id and docs_library_id:
@@ -2048,6 +2120,8 @@ class ContextBuilder:
                 f"- Project: {project.name} (id={project.id}, slug={project.slug})"
             )
 
+        from .docs_graph_service import docs_searchable_body_text
+
         if canonical_node:
             tags = docs_tags_by_node.get(canonical_node.id, [])
             tag_text = ", ".join(f"#{tag['name']}:{tag['base_type']}" for tag in tags)
@@ -2056,7 +2130,8 @@ class ContextBuilder:
             )
             if tag_text:
                 lines.append(f"- Canonical Tags: {tag_text}")
-            headings = _heading_outline(canonical_node.body_text or "")
+            canonical_body = docs_searchable_body_text(canonical_node.body_text, canonical_node.body_json)
+            headings = _heading_outline(canonical_body)
             if headings:
                 lines.append("- Section Outline: " + " > ".join(headings))
             canonical_fields = field_values_by_node.get(canonical_node.id, [])
@@ -2067,9 +2142,9 @@ class ContextBuilder:
             if canonical_outline_lines:
                 lines.append("### Canonical Outline")
                 lines.append(_clip_text("\n".join(canonical_outline_lines), docs_node_chars))
-            if (canonical_node.body_text or "").strip():
+            if canonical_body.strip():
                 lines.append("### Canonical Body")
-                lines.append(_clip_text((canonical_node.body_text or "").strip(), docs_node_chars))
+                lines.append(_clip_text(canonical_body.strip(), docs_node_chars))
 
         typed_nodes = [
             node
@@ -2092,7 +2167,7 @@ class ContextBuilder:
                         for name, rendered in fields[:8]
                     )
                     lines.append(f"  fields: {field_text}")
-                body = _clip_text((node.body_text or "").strip(), 320)
+                body = _clip_text(docs_searchable_body_text(node.body_text, node.body_json).strip(), 320)
                 if body:
                     lines.append(f"  body: {body}")
 
@@ -2110,6 +2185,7 @@ class ContextBuilder:
 
         if qa_entries:
             lines.append("### Accepted Project Q&A")
+            qa_lines = []
             for entry in qa_entries:
                 question = _clip_text((entry.question or "").strip(), 180)
                 answer = _clip_text((entry.answer or "").strip(), 220)
@@ -2117,7 +2193,8 @@ class ContextBuilder:
                 line = f"- Q: {question} ({meta}, asked={entry.asked_count})"
                 if answer:
                     line += f" / A: {answer}"
-                lines.append(line)
+                qa_lines.append(line)
+            lines.append(_clip_text("\n".join(qa_lines), 10 * (180 + 220 + 80)))
 
         if edges:
             lines.append("### Docs References")

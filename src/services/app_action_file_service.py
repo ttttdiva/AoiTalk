@@ -35,7 +35,7 @@ from typing import Any, AsyncIterator, Iterable, Mapping
 from uuid import UUID
 
 from .app_operation_lock import AppOperationLock
-from .app_storage import _is_storage_link_or_reparse, ensure_workspaces_root, get_workspaces_root
+from .app_storage import AppStorageError, _is_storage_link_or_reparse, app_namespace_root, ensure_workspaces_root, get_workspaces_root
 
 
 FILE_PROTOCOL_VERSION = "1"
@@ -333,13 +333,21 @@ class AppActionFileService:
         if _is_storage_link_or_reparse(configured_path):
             raise AppActionFileUnavailable("workspace rootのsymlinkは利用できません", code="storage_root_invalid")
         self.workspace_root = get_workspaces_root(workspace_root)
-        self.root = self.workspace_root / "_app_action_files"
+        self.root = self._namespace_root()
         self.max_file_bytes = int(max_file_bytes)
         self.input_ttl_seconds = max(1, int(input_ttl_seconds))
         self.output_ttl_seconds = max(1, int(output_ttl_seconds))
         self._validate_roots()
 
+    def _namespace_root(self) -> Path:
+        try:
+            return app_namespace_root(self.workspace_root, "_app_action_files")
+        except AppStorageError as exc:
+            raise AppActionFileUnavailable("Action file rootが不正です", code="storage_root_invalid") from exc
+
     def _validate_roots(self) -> None:
+        if self._namespace_root() != self.root:
+            raise AppActionFileUnavailable("Action file rootが変更されました", code="storage_root_invalid")
         self._assert_safe_root(self.workspace_root)
         self._assert_storage_directory(self.root, "Action file rootが不正です")
         try:
@@ -357,7 +365,7 @@ class AppActionFileService:
     def _ensure_root(self) -> None:
         self._validate_roots()
         ensure_workspaces_root(self.workspace_root)
-        self.root.mkdir(exist_ok=True)
+        self.root.mkdir(parents=True, exist_ok=True)
         self._validate_roots()
 
     def _ensure_namespace(self, name: str) -> Path:

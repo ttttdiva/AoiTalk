@@ -4,11 +4,11 @@ RAG configuration management.
 
 import os
 import math
-from pathlib import Path
 from typing import List, Optional, Dict, Any
 from dataclasses import dataclass, field
 import yaml
 
+from src.runtime_paths import HOME_ROOT
 from .embedding_cache import resolve_embedding_cache
 
 
@@ -35,11 +35,21 @@ class QdrantConfig:
     collection_name: str = DEFAULT_COLLECTION_NAME
     api_key: Optional[str] = None
     local_path: Optional[str] = None  # If set, use local file storage instead of server
-    mode: str = "external"  # local-managed explicitly owns a local Docker server
+    mode: str = "external"  # local-managed explicitly owns a local server (docker or native)
     image: Optional[str] = None  # qdrant/qdrant:v1.16.3@sha256:<verified digest>
     storage_path: Optional[str] = None  # Existing absolute path inside Docker's host
     wsl_distribution: Optional[str] = None  # Required only for Windows + WSL Docker
-    
+    runtime: str = "docker"  # docker | native (Windows qdrant.exe)
+    binary: Optional[str] = None  # Native only: absolute path to qdrant.exe
+
+    def __post_init__(self) -> None:
+        # qdrant-client switches to HTTPS whenever ``api_key`` is not None, so a
+        # blank key saved by a settings UI ("") would make every request speak
+        # TLS to the plain-HTTP local server (SSL WRONG_VERSION_NUMBER).  Blank
+        # means "no API key".
+        if isinstance(self.api_key, str):
+            self.api_key = self.api_key.strip() or None
+
     def get_collection_name_for_project(self, project_id: Optional[str] = None) -> str:
         """Get collection name for a specific project.
         
@@ -63,6 +73,8 @@ class QdrantConfig:
             image=data.get('image'),
             storage_path=data.get('storage_path'),
             wsl_distribution=data.get('wsl_distribution'),
+            runtime=data.get('runtime', 'docker'),
+            binary=data.get('binary'),
         )
 
 
@@ -75,12 +87,24 @@ class EmbeddingConfig:
     local_files_only: bool = True
     worker_python: Optional[str] = None
     request_timeout_seconds: float = 180.0
+    # Cold model load (the worker's ``initialize``). It is measured separately
+    # from inference: a contended cold start on a slow cache disk took 150s+ and
+    # a timeout discards all load progress, so a single 180s allowance for both
+    # could never let such a start finish.
+    startup_timeout_seconds: float = 600.0
     idle_timeout_seconds: float = 300.0  # Zero keeps the worker until manual release/close.
+    # Per-process commit limit of the worker (GiB; 0 disables). Measured steady state is
+    # 4-5 GiB and one 8192-token text peaks near 8 GiB; an unbounded request once committed 195 GiB.
+    worker_commit_limit_gb: float = 16.0
 
     def __post_init__(self):
         self.cache_dir = resolve_embedding_cache(self.cache_dir)
         if not math.isfinite(self.idle_timeout_seconds) or self.idle_timeout_seconds < 0:
             raise ValueError("idle_timeout_seconds must be finite and non-negative")
+        if not math.isfinite(self.startup_timeout_seconds) or self.startup_timeout_seconds <= 0:
+            raise ValueError("startup_timeout_seconds must be finite and positive")
+        if not math.isfinite(self.worker_commit_limit_gb) or self.worker_commit_limit_gb < 0:
+            raise ValueError("worker_commit_limit_gb must be finite and non-negative")
 
     @property
     def model(self) -> str:
@@ -97,7 +121,11 @@ class EmbeddingConfig:
             local_files_only=bool(data.get('local_files_only', True)),
             worker_python=data.get('worker_python') or os.environ.get('AOITALK_EMBEDDING_WORKER_PYTHON'),
             request_timeout_seconds=max(1.0, float(data.get('request_timeout_seconds',180))),
+            startup_timeout_seconds=max(
+                1.0, float(data.get('startup_timeout_seconds', cls.startup_timeout_seconds))
+            ),
             idle_timeout_seconds=float(data.get('idle_timeout_seconds', cls.idle_timeout_seconds)),
+            worker_commit_limit_gb=float(data.get('worker_commit_limit_gb', cls.worker_commit_limit_gb)),
         )
 
 
@@ -238,12 +266,8 @@ def get_rag_config(config_path: Optional[str] = None) -> RagConfig:
     
     if _rag_config is None:
         if config_path is None:
-            # Default config path
-            from src.runtime_release_contract import config_path as runtime_config_path
+            config_path = str(HOME_ROOT / "config/config.yaml")
 
-            source_root = Path(__file__).parents[2]
-            config_path = str(runtime_config_path("config/config.yaml", source_root))
-        
         _rag_config = RagConfig.from_yaml(config_path)
     
     return _rag_config

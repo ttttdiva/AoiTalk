@@ -18,6 +18,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from src.llm.codex_models import CODEX_DEFAULT_MODEL
+from src.services.model_purpose import model_purposes
+from src.services import cli_account_models
+
 from src.llm.provider_mode_adapters import (
     FAST_THINKING_MODE_OPTIONS,
     ollama_mode_options_for_model,
@@ -34,6 +38,7 @@ from src.services.local_llm_paths import (
 )
 from src.llm.deployment_resolver import is_retired_model, resolve_llm_deployment
 from src.llm.sglang_url import enterprise_sglang_model, resolve_sglang_base_url
+from src.llm.basalt_profile import basalt_model_options, basalt_pack, basalt_pack_key, is_basalt_model
 from src.llm.openai_compatible_local_profiles import (
     FREETOKEN_DEFAULT_HOST,
     FREETOKEN_DEFAULT_PORT,
@@ -47,6 +52,11 @@ from src.llm.openai_compatible_local_profiles import (
     LLAMA_CPP_DEFAULT_HOST,
     LLAMA_CPP_DEFAULT_PORT,
     LLAMA_CPP_DEFAULT_READINESS_TIMEOUT,
+    LLAMA_CPP_QWEN4_MODEL_ALIAS,
+    # edition:personal begin personal
+    STRATA_QWEN4_UD_MODEL_ID,
+    # edition:personal end personal
+    STRATA_QWEN4_UNBOUND_MODEL_ID,
     llama_cpp_model_profile,
     llama_cpp_profile_capabilities,
     llama_cpp_model_profiles,
@@ -57,6 +67,7 @@ from src.llm.openai_compatible_local_profiles import (
     llama_cpp_thinking_mode,
     llama_cpp_runtime_declared,
     macos_openai_compatible_local_model_options,
+    local_api_key_for_url,
     local_server_profile_for_model,
     openai_compatible_local_base_url,
     openai_compatible_local_discovery_base_urls,
@@ -64,9 +75,9 @@ from src.llm.openai_compatible_local_profiles import (
 from src.llm.openai_model_context_registry import (
     openai_model_context_spec,
 )
-from src.services.agent_revision_v2 import (
-    revision_role_route_candidates,
-)
+from ..llm.opencode_go import catalog_models as opencode_go_catalog_models
+from ..llm.cli_backends.opencode_free import catalog_models as opencode_free_catalog_models
+from ..llm import provider_extensions
 
 LLM_PROVIDER_LABELS = {
     "gemini": "Gemini API",
@@ -74,15 +85,27 @@ LLM_PROVIDER_LABELS = {
     "openrouter": "OpenRouter",
     "deepseek": "DeepSeek API",
     "deepinfra": "DeepInfra",
+    # edition:personal begin free-team
+    "hiapi": "HiAPI",
+    # edition:personal end free-team
+    "opencode-go": "OpenCode Go",
+    "mistral": "Mistral API (included usage)",
     "kimi": "Kimi API",
+    # edition:personal begin free-team
+    **{pid: spec.label for pid, spec in provider_extensions.PROVIDERS.items()},
+    # edition:personal end free-team
     "ollama": "Ollama",
     "sglang": "SGLang",
-    "openai_compatible_local": "ローカルOpenAI互換サーバー",
+    "openai_compatible_local": "ローカルLLM",
     "codex-cli": "Codex CLI",
     "claude-cli": "Claude Code",
     "antigravity-cli": "Antigravity CLI",
     "grok-cli": "Grok Build CLI",
+    "mistral-vibe-cli": "Mistral Vibe CLI",
+    "opencode-free-cli": "OpenCode Free CLI",
+    # edition:personal begin personal-ai
     "grok-bot": "Grok Bot",
+    # edition:personal end personal-ai
 }
 
 LLM_ENGINE_OPTIONS = [
@@ -111,7 +134,15 @@ PROVIDER_MODEL_CONFIG_KEYS = {
     "openrouter": ("openrouter.model", "openrouter_model"),
     "deepseek": ("deepseek.model", "deepseek_model"),
     "deepinfra": ("deepinfra.model", "deepinfra_model"),
+    # edition:personal begin free-team
+    "hiapi": ("hiapi.model", "hiapi_model"),
+    # edition:personal end free-team
+    "opencode-go": ("opencode-go.model",),
+    "mistral": ("mistral.model",),
     "kimi": ("kimi.model", "kimi_model"),
+    # edition:personal begin free-team
+    **{pid: (spec.model_config,) for pid, spec in provider_extensions.PROVIDERS.items()},
+    # edition:personal end free-team
     "ollama": ("ollama.model", "ollama_model"),
     "sglang": ("sglang.model", "sglang_model"),
     "openai_compatible_local": (
@@ -122,6 +153,8 @@ PROVIDER_MODEL_CONFIG_KEYS = {
     "claude-cli": ("claude_cli.model", "claude_model"),
     "antigravity-cli": ("antigravity_cli.model", "antigravity_cli_model"),
     "grok-cli": ("grok_cli.model", "grok_cli_model"),
+    "mistral-vibe-cli": ("mistral_vibe.model",),
+    "opencode-free-cli": ("opencode_free.model",),
 }
 
 PROVIDER_ORDER = [
@@ -130,7 +163,15 @@ PROVIDER_ORDER = [
     "openrouter",
     "deepseek",
     "deepinfra",
+    # edition:personal begin free-team
+    "hiapi",
+    # edition:personal end free-team
+    "opencode-go",
+    "mistral",
     "kimi",
+    # edition:personal begin free-team
+    *provider_extensions.PROVIDER_IDS,
+    # edition:personal end free-team
     "ollama",
     "sglang",
     "openai_compatible_local",
@@ -138,6 +179,8 @@ PROVIDER_ORDER = [
     "claude-cli",
     "antigravity-cli",
     "grok-cli",
+    "mistral-vibe-cli",
+    "opencode-free-cli",
 ]
 
 # These providers have names users expect to find in Chat, but no supported
@@ -145,6 +188,7 @@ PROVIDER_ORDER = [
 # separate status projection so settings/model discovery does not treat them
 # as configured LLM engines.
 CHAT_PROVIDER_STATUS_CATALOG = (
+    # edition:personal begin personal-ai
     {
         "id": "gpt-dots",
         "label": "GPT dots",
@@ -153,7 +197,7 @@ CHAT_PROVIDER_STATUS_CATALOG = (
             "label": "未接続",
             "selectable": False,
             "message": (
-                "GPT dots連携は既定でOFFで、通常Chatから外部GPT dotsへ送る経路もありません。"
+                "GPT dotsはAoiDotsのカンバンの担当としてだけ使えます。通常Chatから送る経路はありません。"
             ),
             "required_configuration": (
                 "承認済みのChat送信経路と、このChatの所有者確認済みbindingが必要です。"
@@ -191,10 +235,12 @@ CHAT_PROVIDER_STATUS_CATALOG = (
             ),
         },
     },
+    # edition:personal end personal-ai
 )
 
 
 
+# edition:personal begin personal-ai
 def _grok_bot_chat_projection(
     cfg: Any, deployment: Any
 ) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
@@ -272,8 +318,10 @@ def _grok_bot_chat_projection(
         },
     }
     return payload, None
+# edition:personal end personal-ai
 
 
+# edition:personal begin personal-ai
 def _muse_chat_projection(
     cfg: Any, deployment: Any
 ) -> Tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
@@ -354,6 +402,7 @@ def _muse_chat_projection(
         },
     }
     return payload, None
+# edition:personal end personal-ai
 
 
 def model_supports_vision(provider: str, model: str) -> bool | None:
@@ -368,6 +417,9 @@ def model_supports_vision(provider: str, model: str) -> bool | None:
         return None
     if is_retired_model(model_id):
         return None
+    # The makers mark the models that take images with "VL".
+    if re.search(r"(^|[-_./])vl([-_.:]|$)", model_id) and provider_id not in {"sglang", "ollama", "openai_compatible_local"}:
+        return True
     if provider_id == "openai_compatible_local":
         capabilities = llama_cpp_profile_capabilities(model_id)
         media = capabilities.get("media") if isinstance(capabilities, dict) else None
@@ -376,14 +428,14 @@ def model_supports_vision(provider: str, model: str) -> bool | None:
         return None
     if provider_id in {"sglang", "ollama"}:
         return None
-    if provider_id == "gemini":
+    if provider_id == "gemini" or provider_id == "routing-profile" and model_id.startswith("gemini-free:"):
         return True
     # CLI backends use file attachments rather than the app's native image
     # payload, so let the media-recognition route prepare the attachment.
     if provider_id in {"codex-cli", "antigravity-cli"}:
         return None
     if provider_id == "openai":
-        if model_id.startswith(("gpt-4o", "gpt-4.1", "gpt-5", "o3", "o4")):
+        if model_id == "gpt-6.1-sol" or model_id.startswith(("gpt-4o", "gpt-4.1", "gpt-5", "o3", "o4")):
             return True
         return False
     if provider_id == "openrouter":
@@ -433,6 +485,7 @@ STATIC_MODEL_CATALOG = {
         },
     ],
     "openai": [
+        {"id": "gpt-6.1-sol", "label": "GPT-6.1 Sol"},
         {"id": "gpt-5.6-sol", "label": "GPT-5.6 Sol"},
         {"id": "gpt-5.6-terra", "label": "GPT-5.6 Terra"},
         {"id": "gpt-5.6-luna", "label": "GPT-5.6 Luna"},
@@ -474,6 +527,20 @@ STATIC_MODEL_CATALOG = {
             "supports_tools": True,
         },
     ],
+    # edition:personal begin free-team
+    "hiapi": [
+        {"id": "deepseek-v4.1-flash", "label": "DeepSeek V4.1 Flash (HiAPI)"},
+        {"id": "deepseek-v4-flash", "label": "DeepSeek V4 Flash (HiAPI)"},
+    ],
+    # edition:personal end free-team
+    "opencode-go": opencode_go_catalog_models(),
+    # edition:personal begin free-team
+    **{pid: provider_extensions.catalog_models(pid) for pid in provider_extensions.PROVIDER_IDS},
+    # edition:personal end free-team
+    "mistral": [
+        {"id": "deepseek-v4-1-flash-1017", "label": "DeepSeek V4.1 Flash 1017 (Mistral)", "supports_tools": True},
+        {"id": "zai-glm-5-3-flash", "label": "GLM 5.3 Flash (Mistral)", "supports_tools": True},
+    ],
     "kimi": [
         {
             "id": "kimi-k3",
@@ -486,8 +553,8 @@ STATIC_MODEL_CATALOG = {
     ],
     "deepseek": [
         {
-            "id": "deepseek-v4-flash",
-            "label": "DeepSeek V4 Flash",
+            "id": "deepseek-flash",
+            "label": "DeepSeek V4.1 Flash",
             "description": "DeepSeek公式APIの高速・低コスト推論モデル",
             "context_length": 1048576,
             "supports_reasoning": True,
@@ -559,24 +626,7 @@ STATIC_MODEL_CATALOG = {
         },
     ],
     "codex-cli": [
-        {
-            "id": "gpt-5-codex",
-            "label": "GPT-5-Codex",
-            "description": "Codex CLI 用の候補。CLIからの一覧取得ではありません。",
-        },
-        {
-            "id": "gpt-5.3-codex-spark",
-            "label": "GPT-5.3-Codex Spark",
-            "description": "Codex CLI 用の候補。CLIからの一覧取得ではありません。",
-        },
-        {"id": "gpt-5.5", "label": "GPT-5.5"},
-        {"id": "gpt-5.6-sol", "label": "GPT-5.6 Sol"},
-        {"id": "gpt-5.6-luna", "label": "GPT-5.6 Luna"},
-        {"id": "gpt-6.1-sol", "label": "GPT-6.1 Sol"},
-        {"id": "gpt-6-luna", "label": "GPT-6 Luna"},
-        {"id": "gpt-5.4", "label": "GPT-5.4"},
-        {"id": "gpt-5.4-mini", "label": "GPT-5.4 mini"},
-        {"id": "gpt-5-mini", "label": "GPT-5 mini"},
+        {"id": "gpt-6.3-astra", "label": "GPT-6.3 Astra", "context_length": 1050000, "max_output_tokens": 128000},
     ],
     "claude-cli": [
         {
@@ -587,12 +637,14 @@ STATIC_MODEL_CATALOG = {
         {
             "id": "opus",
             "label": "opus",
-            "description": "最新Opusを追従する alias（Anthropic APIでは Opus 5.5。Claude Code v2.1.280 以降）",
+            "description": "最新Opusを追従する alias（Anthropic APIでは Opus 5.6。Claude Code v2.1.354 以降）",
         },
         {
-            "id": "claude-opus-5-5",
-            "label": "Claude Opus 5.5",
-            "description": "Opus 5.5 を明示指定（Claude Code v2.1.280 以降）",
+            "id": "claude-opus-5-6",
+            "label": "Claude Opus 5.6",
+            "description": "Opus 5.6 を明示指定（Claude Code v2.1.354 以降）",
+            "context_length": 1000000,
+            "max_output_tokens": 128000,
         },
         {
             "id": "sonnet",
@@ -600,16 +652,16 @@ STATIC_MODEL_CATALOG = {
             "description": "最新Sonnetを追従する alias",
         },
         {
+            "id": "claude-sonnet-5-6",
+            "label": "Claude Sonnet 5.6",
+            "description": "Sonnet 5.6 を明示指定",
+        },
+        {
             "id": "claude-sonnet-5",
             "label": "Claude Sonnet 5",
             "description": "Sonnet 5 を明示指定（Claude Code v2.1.197 以降）",
         },
         {"id": "haiku", "label": "haiku", "description": "Claude Code alias"},
-        {
-            "id": "fable",
-            "label": "fable",
-            "description": "Fable 5.1（利用可能なアカウントのみ。Claude Code v2.1.257 以降）",
-        },
     ],
     "antigravity-cli": [
         {
@@ -617,16 +669,74 @@ STATIC_MODEL_CATALOG = {
             "label": "default",
             "description": "Antigravity CLI の既定モデルを使用します。",
         },
-        # Official CLI slugs, not Gemini API model IDs or display labels.
-        # https://antigravity.google/docs/cli/headless/ (2026-10-15)
+        # Official CLI slugs (`agy models`), not Gemini API model IDs or display labels.
+        {"id": "gemini-4-carbon-low", "label": "Gemini 4 Carbon (Low)", "description": "Antigravity CLI 公式モデル候補。実際の利用可否はCLIのバージョンとアカウントに依存します。"},
+        {"id": "gemini-4-carbon-medium", "label": "Gemini 4 Carbon (Medium)", "description": "Antigravity CLI 公式モデル候補。実際の利用可否はCLIのバージョンとアカウントに依存します。"},
+        {"id": "gemini-4-carbon-high", "label": "Gemini 4 Carbon (High)", "description": "Antigravity CLI 公式モデル候補。実際の利用可否はCLIのバージョンとアカウントに依存します。"},
+        # https://antigravity.google/docs/cli/headless/
+        {
+            "id": "gemini-4-neon-high",
+            "label": "Gemini 4 Neon (High)",
+            "description": "Antigravity CLI 公式モデル候補。実際の利用可否はCLIのバージョンとアカウントに依存します。",
+        },
+        {
+            "id": "gemini-4-neon-xhigh",
+            "label": "Gemini 4 Neon (XHigh)",
+            "description": "Antigravity CLI 公式モデル候補。実際の利用可否はCLIのバージョンとアカウントに依存します。",
+        },
+        {
+            "id": "gemini-4-neon-medium",
+            "label": "Gemini 4 Neon (Medium)",
+            "description": "Antigravity CLI 公式モデル候補。実際の利用可否はCLIのバージョンとアカウントに依存します。",
+        },
+        {
+            "id": "gemini-4-neon-low",
+            "label": "Gemini 4 Neon (Low)",
+            "description": "Antigravity CLI 公式モデル候補。実際の利用可否はCLIのバージョンとアカウントに依存します。",
+        },
+        {
+            "id": "gemini-4-argon-medium",
+            "label": "Gemini 4 Argon (Medium)",
+            "description": "Antigravity CLI 公式モデル候補。実際の利用可否はCLIのバージョンとアカウントに依存します。",
+        },
         {
             "id": "gemini-4-argon-high",
             "label": "Gemini 4 Argon (High)",
             "description": "Antigravity CLI 公式モデル候補。実際の利用可否はCLIのバージョンとアカウントに依存します。",
         },
         {
-            "id": "gemini-4-argon-medium",
-            "label": "Gemini 4 Argon (Medium)",
+            "id": "gemini-4-argon-low",
+            "label": "Gemini 4 Argon (Low)",
+            "description": "Antigravity CLI 公式モデル候補。実際の利用可否はCLIのバージョンとアカウントに依存します。",
+        },
+        {
+            "id": "gemini-helium-high",
+            "label": "Gemini Helium (High)",
+            "description": "Antigravity CLI 公式モデル候補。実際の利用可否はCLIのバージョンとアカウントに依存します。",
+        },
+        {
+            "id": "gemini-helium-xhigh",
+            "label": "Gemini Helium (XHigh)",
+            "description": "Antigravity CLI 公式モデル候補。実際の利用可否はCLIのバージョンとアカウントに依存します。",
+        },
+        {
+            "id": "gemini-helium-medium",
+            "label": "Gemini Helium (Medium)",
+            "description": "Antigravity CLI 公式モデル候補。実際の利用可否はCLIのバージョンとアカウントに依存します。",
+        },
+        {
+            "id": "gemini-helium-low",
+            "label": "Gemini Helium (Low)",
+            "description": "Antigravity CLI 公式モデル候補。実際の利用可否はCLIのバージョンとアカウントに依存します。",
+        },
+        {
+            "id": "gemini-pro-orchestrator-neon",
+            "label": "Orchestrator (Neon)",
+            "description": "Antigravity CLI 公式モデル候補。実際の利用可否はCLIのバージョンとアカウントに依存します。",
+        },
+        {
+            "id": "gemini-pro-orchestrator-g1-pro",
+            "label": "Orchestrator (Argon)",
             "description": "Antigravity CLI 公式モデル候補。実際の利用可否はCLIのバージョンとアカウントに依存します。",
         },
         {
@@ -640,38 +750,21 @@ STATIC_MODEL_CATALOG = {
             "description": "Antigravity CLI 公式モデル候補。実際の利用可否はCLIのバージョンとアカウントに依存します。",
         },
         {
-            "id": "Gemini 3.5 Flash (High)",
-            "label": "Gemini 3.5 Flash (High)",
-            "description": "Antigravity CLI 用の候補。agy models から取得できない環境向けの静的候補です。",
-        },
-        {
-            "id": "Gemini 3.5 Flash (Medium)",
-            "label": "Gemini 3.5 Flash (Medium)",
-            "description": "Antigravity CLI 用の候補。agy models から取得できない環境向けの静的候補です。",
-        },
-        {"id": "Gemini 3.5 Flash (Low)", "label": "Gemini 3.5 Flash (Low)"},
-        {"id": "Gemini 3.1 Pro (High)", "label": "Gemini 3.1 Pro (High)"},
-        {"id": "Gemini 3.1 Pro (Low)", "label": "Gemini 3.1 Pro (Low)"},
-        {
-            "id": "Claude Sonnet 4.6 (Thinking)",
-            "label": "Claude Sonnet 4.6 (Thinking)",
-        },
-        {
-            "id": "Claude Opus 4.6 (Thinking)",
-            "label": "Claude Opus 4.6 (Thinking)",
+            "id": "gemini-3.8-flash-low",
+            "label": "Gemini 3.8 Flash (Low)",
+            "description": "Antigravity CLI 公式モデル候補。実際の利用可否はCLIのバージョンとアカウントに依存します。",
         },
     ],
+    "opencode-free-cli": opencode_free_catalog_models(),
+    "mistral-vibe-cli": [
+        {"id": "mistral-large-4-0", "label": "Mistral Large 4 (Vibe)"},
+        {"id": "deepseek-v4-1-flash-1017", "label": "DeepSeek V4.1 Flash 1017 (Vibe)"},
+        {"id": "zai-glm-5-3-flash", "label": "GLM 5.3 Flash (Vibe)"},
+    ],
     "grok-cli": [
-        {
-            "id": "grok-build",
-            "label": "grok-build",
-            "description": "Grok Build CLI の既定コーディングモデル。",
-        },
-        {
-            "id": "grok-build-0.1",
-            "label": "grok-build-0.1",
-            "description": "Grok Build 0.1。CLI側の設定で利用可能な場合に指定します。",
-        },
+        {"id": "grok-4.7", "label": "Grok 4.7"},
+        {"id": "grok-4.7-build-fast", "label": "Grok 4.7 Build Fast（2倍消費）"},
+        {"id": "grok-4.6", "label": "grok-4.6"},
         {"id": "grok-4.5", "label": "grok-4.5"},
     ],
 }
@@ -837,6 +930,14 @@ PROVIDER_CAPABILITIES = {
         supports_response_format=False,
         supports_extra_body=True,
     ),
+    # edition:personal begin free-team
+    "hiapi": ProviderCapabilities(supports_stream=True, supports_tools=True),
+    # edition:personal end free-team
+    "opencode-go": ProviderCapabilities(supports_stream=True, supports_tools=True),
+    "mistral": ProviderCapabilities(supports_stream=True, supports_tools=True),
+    # edition:personal begin free-team
+    **{pid: ProviderCapabilities(supports_stream=True, supports_tools=True) for pid in provider_extensions.PROVIDER_IDS},
+    # edition:personal end free-team
     "kimi": ProviderCapabilities(
         supports_stream=True,
         supports_tools=True,
@@ -881,6 +982,8 @@ PROVIDER_CAPABILITIES = {
     "claude-cli": ProviderCapabilities(),
     "antigravity-cli": ProviderCapabilities(),
     "grok-cli": ProviderCapabilities(),
+    "mistral-vibe-cli": ProviderCapabilities(supports_tools=True),
+    "opencode-free-cli": ProviderCapabilities(supports_tools=True),
 }
 
 STATIC_SOURCE_BY_PROVIDER = {
@@ -1303,6 +1406,10 @@ def cached_provider_models(
         model_id = str(item.get("id") or item.get("model") or "").strip()
         if not model_id:
             continue
+        # Cached rows only feed the settings catalog. Chat visibility for
+        # local models requires live discovery or on-disk installation
+        # proof (see _cached_local_inventory), so a stale cache snapshot
+        # can never resurrect deleted weights there.
         next_item = dict(item)
         next_item["id"] = model_id
         next_item.setdefault("label", item.get("label") or model_id)
@@ -1389,7 +1496,7 @@ def update_model_catalog_cache(
         return cache if isinstance(cache, dict) else {}
 
     remote_models = [
-        dict(model)
+        {key: value for key, value in model.items() if key != "disabled_by"}
         for model in models
         if str(model.get("source") or "") in REMOTE_MODEL_SOURCES
     ]
@@ -1424,7 +1531,12 @@ def default_fetch_json(
     headers: Optional[Dict[str, str]] = None,
     timeout: float = 4.0,
 ) -> Dict[str, Any]:
-    request = urllib.request.Request(url, headers=headers or {})
+    request = urllib.request.Request(url)
+    for name, value in (headers or {}).items():
+        if name.lower() == "authorization":
+            request.add_unredirected_header(name, value)
+        else:
+            request.add_header(name, value)
     with urllib.request.urlopen(request, timeout=timeout) as response:
         return json.loads(response.read().decode("utf-8"))
 
@@ -1511,6 +1623,76 @@ def _config_get(config: Any, key: str, default: Any = None) -> Any:
     return default
 
 
+# Cache only the last observed file version; missing files are checked again.
+_codex_cli_account_cache = None
+
+
+def codex_cli_account_models() -> list[dict] | None:
+    from src.llm.codex_task_completion import _default_codex_home
+
+    global _codex_cli_account_cache
+    codex_home = os.environ.get("CODEX_HOME", "").strip()
+    path = (Path(codex_home) if codex_home else _default_codex_home(os.environ)) / "models_cache.json"
+    try:
+        stat = path.stat()
+        key = (path, stat.st_mtime_ns, stat.st_size)
+        if _codex_cli_account_cache is not None and _codex_cli_account_cache[0] == key:
+            return _codex_cli_account_cache[1]
+        data = json.loads(path.read_text(encoding="utf-8"))
+        entries = data.get("models") if isinstance(data, dict) else None
+        if not isinstance(entries, list):
+            result = None
+        else:
+            valid = [entry for entry in entries if isinstance(entry, dict)
+                     and entry.get("visibility") == "list"
+                     and isinstance(entry.get("slug"), str) and entry["slug"].strip()
+                     and not is_retired_model(entry["slug"])]
+            valid.sort(key=lambda entry: entry.get("priority") if isinstance(entry.get("priority"), (int, float)) else float("inf"))
+            result = []
+            for entry in valid:
+                slug = entry["slug"]
+                label = entry.get("display_name")
+                description = entry.get("description")
+                levels = entry.get("supported_reasoning_levels")
+                options = [level["effort"] for level in levels if isinstance(level, dict) and isinstance(level.get("effort"), str)] if isinstance(levels, list) else []
+                default = entry.get("default_reasoning_level")
+                modalities = entry.get("input_modalities")
+                context = entry.get("context_window")
+                result.append(model_option(
+                    slug, label if isinstance(label, str) and label else slug,
+                    description=description[:200] if isinstance(description, str) else None,
+                    reasoning_effort_options=options,
+                    reasoning_effort_default=default if default in options else None,
+                    media={"image": isinstance(modalities, list) and "image" in modalities, "audio": False},
+                    context_length=context if isinstance(context, int) and not isinstance(context, bool) else None,
+                    source="cli-account", source_label="CLIの一覧",
+                ))
+            result = result or None
+        _codex_cli_account_cache = (key, result)
+        return result
+    except (OSError, UnicodeError, ValueError):
+        return None
+
+
+def codex_astra_63_efforts() -> tuple[str, ...]:
+    """Only the active CLI account can confirm a rollout, never the suggested chat models."""
+    return tuple(dict.fromkeys(
+        effort for model in codex_cli_account_models() or () if model["id"] == "gpt-6.3-astra"
+        for effort in model.get("reasoning_effort_options") or ()
+        if isinstance(effort, str) and effort.strip()
+    ))
+
+
+def codex_astra_63_available(effort: str | None = None) -> bool:
+    available = codex_astra_63_efforts()
+    return bool(available) if effort is None else effort in available
+
+
+def codex_cli_account_model_ids() -> frozenset[str] | None:
+    models = codex_cli_account_models()
+    return frozenset(model["id"] for model in models) if models is not None else None
+
+
 def _static_models(provider: str) -> List[Dict[str, Any]]:
     source, source_label = STATIC_SOURCE_BY_PROVIDER.get(
         provider,
@@ -1524,6 +1706,7 @@ def _static_models(provider: str) -> List[Dict[str, Any]]:
             + _llama_cpp_model_catalog_entries()
             + _freetoken_model_catalog_entries()
             + _strata_model_catalog_entries()
+            + basalt_model_options()
         )
 
     models = []
@@ -1565,6 +1748,7 @@ def _openrouter_models(fetch_json: Callable[..., Dict[str, Any]]) -> List[Dict[s
                 context_length=item.get("context_length"),
                 source="provider-api",
                 source_label="API取得",
+                **({"architecture": item["architecture"]} if isinstance(item.get("architecture"), dict) else {}),
             )
         )
     return models
@@ -2412,7 +2596,13 @@ def _discovered_openai_compatible_model(
         if key in {"server", "server_label"}
     }
     profile_metadata: Dict[str, Any] = {}
-    if strata_profile:
+    if is_basalt_model(model_id):
+        profile_metadata = {
+            "supports_reasoning": True, "supports_tools": True,
+            "supports_media": True, "media": {"image": True, "audio": False},
+            "image": True, "context_length": basalt_pack(basalt_pack_key(model_id))["context_length"],
+        }
+    elif strata_profile:
         profile_metadata = {
             "runtime": "strata",
             "runtime_profile": strata_profile,
@@ -2478,45 +2668,55 @@ def _discover_openai_compatible_local_models(
     substituted here.
     """
 
-    api_key = (
-        _config_get(cfg, "openai_compatible_local.api_key")
-        or _config_get(cfg, "openai_compatible_local_api_key")
-        or os.environ.get("OPENAI_COMPATIBLE_LOCAL_API_KEY")
-        or "dummy"
-    )
-    models: List[Dict[str, Any]] = []
-    seen_ids: set[str] = set()
-    successful_response = False
-    errors: List[str] = []
-    endpoint_offline = True
-    for base_url in openai_compatible_local_discovery_base_urls(cfg):
+    urls = openai_compatible_local_discovery_base_urls(cfg)
+
+    def probe(base_url: str) -> Any:
         models_url = f"{base_url.rstrip('/')}/models"
-        if (
-            fetch_json is default_fetch_json
-            and _loopback_endpoint_unreachable(models_url)
-        ):
-            errors.append("endpoint_unreachable")
-            continue
+        if fetch_json is default_fetch_json and _loopback_endpoint_unreachable(models_url):
+            return ConnectionRefusedError()
         try:
-            data = fetch_json(
+            api_key = local_api_key_for_url(cfg, base_url)
+            return fetch_json(
                 models_url,
                 headers={"Authorization": f"Bearer {api_key}"} if api_key else {},
                 timeout=1.5,
             )
         except Exception as exc:
-            errors.append(type(exc).__name__)
-            endpoint_offline = endpoint_offline and _endpoint_offline_error(exc)
+            return exc
+
+    models: List[Dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    successful_response = False
+    errors: List[str] = []
+    endpoint_offline = True
+    with ThreadPoolExecutor(max_workers=8, thread_name_prefix="aoi-local-probe") as executor:
+        responses = list(executor.map(probe, urls))
+    for base_url, data in zip(urls, responses):
+        if isinstance(data, Exception):
+            errors.append(type(data).__name__)
+            endpoint_offline = endpoint_offline and _endpoint_offline_error(data)
             continue
         if not isinstance(data, dict) or not isinstance(data.get("data"), list):
             errors.append("invalid_response")
             endpoint_offline = False
             continue
         successful_response = True
-        for item in data["data"]:
-            if not isinstance(item, dict):
+        served_ids = [str(item.get("id") or "").strip() for item in data["data"] if isinstance(item, dict)]
+        prepared_ids = [STRATA_QWEN4_UNBOUND_MODEL_ID]
+        # edition:personal begin personal
+        prepared_ids.append(STRATA_QWEN4_UD_MODEL_ID)
+        # edition:personal end personal
+        internal_ids = {
+            strata_model_profile(profile_id)["canonical_model"]
+            for profile_id in prepared_ids
+            if profile_id in served_ids
+        }
+        for model_id in served_ids:
+            if not model_id or model_id in seen_ids or model_id in internal_ids:
                 continue
-            model_id = str(item.get("id") or "").strip()
-            if not model_id or model_id in seen_ids:
+            # ID is the persisted routing key. Only the endpoint inference
+            # would actually use may advertise it, regardless of probe order.
+            if openai_compatible_local_base_url(cfg, model=model_id).rstrip("/") != base_url.rstrip("/"):
                 continue
             seen_ids.add(model_id)
             models.append(_discovered_openai_compatible_model(model_id, base_url))
@@ -2649,6 +2849,40 @@ def _chat_available_models(
     return catalog_models, {"state": "catalog", "error": None}
 
 
+_LOCAL_SERVER_LABELS = {
+    "llama_cpp": "llama.cpp",
+    "strata": "Strata",
+    "freetoken": "freetoken",
+    "external": "外部OpenAI互換サーバー（手動設定）",
+}
+
+
+def _project_local_server(cfg: Any, item: Dict[str, Any], *, fixed: bool) -> Dict[str, Any]:
+    model_id = item["id"]
+    profile = {} if fixed else local_server_profile_for_model(model_id) or {}
+    server = "external" if fixed else (
+        profile.get("server") or managed_local_runtime_for_model(cfg, model_id) or "external"
+    )
+    server_label = profile.get("server_label") or _LOCAL_SERVER_LABELS[server]
+    label = str(item.get("label") or model_id)
+    if server == "basalt":
+        label = basalt_pack(basalt_pack_key(model_id))["label"]
+    elif not fixed and label == model_id:
+        known = (
+            llama_cpp_model_profile(model_id)
+            or strata_model_profile(model_id)
+            or freetoken_model_profile(model_id)
+            or {}
+        )
+        label = known.get("label") or label
+    return {
+        **item,
+        "server": server,
+        "server_label": server_label,
+        "label": label.removeprefix(f"{server_label} / ").removesuffix(" / FreeToken"),
+    }
+
+
 def _launchable_llama_cpp_models(
     cfg: Any,
     catalog_models: List[Dict[str, Any]],
@@ -2663,34 +2897,56 @@ def _launchable_llama_cpp_models(
     """
     from src.service_manager import resolve_llama_cpp_runtime
 
-    candidates = {str(profile["id"]) for profile in llama_cpp_model_profiles() + strata_model_profiles()}
+    candidates = {str(profile["id"]) for profile in llama_cpp_model_profiles()}
+    candidates.update(str(profile["id"]) for profile in strata_model_profiles())
+    candidates.update(str(profile["id"]) for profile in freetoken_model_profiles())
     saved_model = provider_saved_model("openai_compatible_local", cfg)
     if saved_model:
         candidates.add(saved_model)
-    launchable = []
-    for option in catalog_models:
+    def inspect_option(option: Dict[str, Any]) -> Dict[str, Any] | None:
         model_id = str(option.get("id") or "").strip()
-        if model_id not in candidates:
-            continue
+        if is_basalt_model(model_id):
+            from .llm_engine_switch_service import local_selection_state
+
+            state = local_selection_state(cfg, model_id, start=False)
+            if state == "not_installed":
+                return None
+            return {
+                **option,
+                "source": "managed-local",
+                "source_label": "インストール済み（選択時に自動起動）",
+                "installed": True,
+                "managed_runtime": True,
+                "runtime_state": state,
+            }
+        # An explicitly supplied compatibility profile may be absent from
+        # the public registry. The resolver still owns that route.
+        runtime = managed_local_runtime_for_model(cfg, model_id)
+        if runtime not in {"strata", "freetoken", "llama_cpp"} and model_id not in candidates:
+            return None
         if not provider_runtime_ownership(
             "openai_compatible_local", cfg, model=model_id
         ).managed_runtime:
-            continue
-        if strata_model_profile(model_id):
-            if not ManagedLocalRuntimeManager(cfg).status(model_id, "strata").get("prepared"):
-                continue
+            return None
+        if runtime in {"strata", "freetoken"}:
+            if not ManagedLocalRuntimeManager(cfg).status(model_id, runtime).get("prepared"):
+                return None
         else:
             resolved = resolve_llama_cpp_runtime(cfg, model=model_id)
             if not (resolved.get("managed") and resolved.get("auto_start") and resolved.get("state") == "ready"):
-                continue
-        launchable.append({
+                return None
+        return {
             **option,
             "source": "managed-local",
             "source_label": "インストール済み（送信時に自動起動）",
             "installed": True,
             "managed_runtime": True,
-        })
-    return launchable
+        }
+    # Independent, read-only filesystem validations previously incurred a
+    # serial realpath/status cost for every local profile on the first model
+    # catalogue request. map() keeps the established stable catalogue order.
+    with ThreadPoolExecutor(max_workers=8, thread_name_prefix="aoi-local-inventory") as executor:
+        return [item for item in executor.map(inspect_option, catalog_models) if item is not None]
 
 
 def _strata_static_catalog_settings(cfg: Any, model: str) -> Dict[str, Any]:
@@ -2701,12 +2957,12 @@ def _strata_static_catalog_settings(cfg: Any, model: str) -> Dict[str, Any]:
     owned by the explicit runtime status/setup paths.
     """
 
-    from src.services.strata_runtime import strata_external
+    from src.services.strata_runtime import strata_config_key, strata_external
 
     profile = strata_model_profile(model)
     if profile is None:
         raise ValueError("未対応のStrata profileです")
-    raw = _config_get(cfg, "openai_compatible_local.strata", {})
+    raw = _config_get(cfg, strata_config_key(model), {})
     raw = raw if isinstance(raw, dict) else {}
     ownership = provider_runtime_ownership(
         "openai_compatible_local", cfg, model=model
@@ -2720,12 +2976,13 @@ def _strata_static_catalog_settings(cfg: Any, model: str) -> Dict[str, Any]:
             return value
         return str(value).strip().lower() in {"1", "true", "yes", "on"}
 
+    default_port = profile.get("default_port", 8080)
     try:
-        port = int(raw.get("port", 8080))
+        port = int(raw.get("port", default_port))
     except (TypeError, ValueError):
-        port = 8080
+        port = default_port
     if not 1 <= port <= 65535:
-        port = 8080
+        port = default_port
     deepseek = str(profile.get("setup_family") or "").casefold() == "deepseek41"
     try:
         context_size = int(
@@ -2740,7 +2997,9 @@ def _strata_static_catalog_settings(cfg: Any, model: str) -> Dict[str, Any]:
     except (TypeError, ValueError):
         readiness_timeout = 600.0
     host = str(raw.get("host") or "127.0.0.1")
-    vision = "none" if deepseek else str(raw.get("vision") or "none")
+    vision = "none" if deepseek or profile.get("setup_family") == "qwen4-35b-a3b" else str(raw.get("vision") or "none")
+    if profile.get("offline_prepare"):
+        vision = str(raw.get("vision") or profile["default_vision"])
     auto_start = _bool_value(
         os.getenv("STRATA_AUTO_START", raw.get("auto_start")),
         True,
@@ -2753,6 +3012,7 @@ def _strata_static_catalog_settings(cfg: Any, model: str) -> Dict[str, Any]:
         "context_size": context_size,
         "vision": vision,
         "vision_enabled": vision != "none",
+        **({"mtp_enabled": raw.get("mtp_enabled", profile.get("default_mtp_enabled")) is True} if profile.get("offline_prepare") else {}),
         "auto_start": auto_start,
         "readiness_timeout": readiness_timeout,
         "runtime": "strata",
@@ -2780,7 +3040,7 @@ def _strata_catalog_settings(
 ) -> Dict[str, Any]:
     if not include_runtime_status:
         return _strata_static_catalog_settings(cfg, model)
-    from src.services.strata_runtime import strata_settings, strata_prepared_config
+    from src.services.strata_runtime import strata_settings, strata_prepared_config, strata_vision_enabled
 
     settings = strata_settings(cfg, model=model)
     ownership = provider_runtime_ownership("openai_compatible_local", cfg, model=model)
@@ -2794,9 +3054,9 @@ def _strata_catalog_settings(
     if status.get("prepared"):
         try:
             prepared = strata_prepared_config(settings)
-            vision = bool(prepared.get("vision"))
+            vision = strata_vision_enabled(settings, prepared)
             args = prepared.get("args", [])
-            for flag in ("--max-context", "--ctx-size", "-c", "--context"):
+            for flag in ("--max-context", "--max-ctx", "--ctx-size", "-c", "--context"):
                 if flag in args and args.index(flag) + 1 < len(args):
                     context = int(args[args.index(flag) + 1])
                     break
@@ -2928,6 +3188,162 @@ def _enrich_freetoken_catalog_models(
     return enriched
 
 
+def _local_profile_for_model(model_id: str) -> tuple[str | None, Dict[str, Any] | None]:
+    if is_basalt_model(model_id):
+        key = basalt_pack_key(model_id)
+        return "basalt", dict(basalt_pack(key)) if key else None
+    profile = strata_model_profile(model_id)
+    if profile is not None:
+        return "strata", profile
+    profile = freetoken_model_profile(model_id)
+    if profile is not None:
+        return "freetoken", profile
+    profile = llama_cpp_model_profile(model_id)
+    if profile is not None:
+        return "llama_cpp", profile
+    return None, None
+
+
+def _annotate_local_model_management(
+    cfg: Any,
+    models: List[Dict[str, Any]],
+    *,
+    checked: bool,
+    launchable_ids: set[str],
+) -> List[Dict[str, Any]]:
+    """Annotate settings rows with installation/management state.
+
+    ``installed`` is True/False only when the filesystem inventory was
+    actually checked (or for Basalt, whose pinned receipt is cheap);
+    otherwise it is None (unknown, inventory pending) rather than a
+    guessed False. ``installable``/``deletable`` drive the settings UI
+    buttons; the delete/prepare APIs re-validate everything server-side.
+    """
+    def annotate(item: Dict[str, Any]) -> Dict[str, Any]:
+        model_id = str(item.get("id") or "").strip()
+        runtime, profile = _local_profile_for_model(model_id)
+        if runtime is None or profile is None:
+            return {
+                **item,
+                "local_managed": False,
+                "installed": (
+                    None if item.get("source") == "provider-cache"
+                    else item.get("installed")
+                ),
+                "downloadable": False,
+                "installable": False,
+                "deletable": False,
+            }
+        downloadable = bool(
+            runtime in {"llama_cpp", "freetoken", "strata"}
+            and (profile.get("source_repository") or profile.get("model_repository"))
+            and (runtime != "llama_cpp" or profile.get("gguf_filename"))
+        )
+        manual_note = ""
+        if runtime == "basalt":
+            manual_note = "Basaltパックは手動配置です（設定からのダウンロードは未対応）。"
+        elif runtime == "llama_cpp" and not downloadable:
+            manual_note = "配布元が登録されていないため、GGUFの手動配置が必要です。"
+        elif profile.get("offline_prepare"):
+            manual_note = str(profile.get("setup_notice") or "配置済みファイルから生成します。")
+        installed: bool | None = None
+        runtime_state = item.get("runtime_state")
+        prepare_supported = downloadable or runtime == "strata"
+        managed = True
+        if runtime == "basalt":
+            # Basalt state was already resolved from its pinned receipt.
+            if isinstance(item.get("installed"), bool):
+                installed = bool(item["installed"])
+            elif checked:
+                installed = model_id in launchable_ids
+        elif checked:
+            try:
+                managed = provider_runtime_ownership(
+                    "openai_compatible_local", cfg, model=model_id
+                ).managed_runtime
+            except Exception:
+                managed = False
+            try:
+                status = ManagedLocalRuntimeManager(cfg).status_for_poll(
+                    model_id, runtime
+                )
+            except Exception:
+                status = {}
+            installed = bool(status.get("model_installed")) or model_id in launchable_ids
+            runtime_state = status.get("status") or runtime_state
+            if isinstance(status.get("prepare_supported"), bool):
+                prepare_supported = bool(status["prepare_supported"])
+        return {
+            **item,
+            "runtime": runtime,
+            "local_managed": True,
+            "managed_runtime": managed,
+            "installed": installed,
+            "runtime_state": runtime_state or ("not_installed" if installed is False else runtime_state),
+            "downloadable": bool(downloadable and installed is not True),
+            "installable": bool(
+                downloadable and prepare_supported and managed
+                and installed is False
+            ),
+            "deletable": bool(installed is True and managed),
+            "prepare_supported": bool(prepare_supported),
+            "manual_install_note": manual_note,
+            "download_gb": profile.get("download_gb"),
+        }
+
+    if checked and len(models) > 1:
+        with ThreadPoolExecutor(
+            max_workers=8, thread_name_prefix="aoi-local-management"
+        ) as executor:
+            return list(executor.map(annotate, models))
+    return [annotate(item) for item in models]
+
+
+def remove_model_from_catalog_cache(
+    model_id: str,
+    cache_path: Path | str = DEFAULT_MODEL_CATALOG_CACHE_PATH,
+) -> bool:
+    """Drop one local model from the persisted catalog cache, if present."""
+    cache = load_model_catalog_cache(cache_path)
+    providers = cache.get("providers") if isinstance(cache, dict) else None
+    if not isinstance(providers, dict):
+        return False
+    changed = False
+    for provider in ("openai_compatible_local", "ollama"):
+        entry = providers.get(provider)
+        if not isinstance(entry, dict) or not isinstance(entry.get("models"), list):
+            continue
+        kept = [
+            item for item in entry["models"]
+            if not (
+                isinstance(item, dict)
+                and str(item.get("id") or item.get("model") or "").strip().casefold()
+                == str(model_id or "").strip().casefold()
+            )
+        ]
+        if len(kept) != len(entry["models"]):
+            entry["models"] = kept
+            changed = True
+    if changed:
+        save_model_catalog_cache(cache, cache_path)
+    return changed
+
+
+def _cached_local_inventory(
+    cfg: Any, models: List[Dict[str, Any]], *, check_installation: bool = True,
+) -> List[Dict[str, Any]]:
+    """Cache alone never proves a local model is available.
+
+    Chat visibility for local models comes only from live endpoint
+    discovery or on-disk installation proof (_launchable_llama_cpp_models).
+    A months-old catalog cache entry for deleted weights must not
+    resurrect the model in chat, for managed and external endpoints alike.
+    The cached rows still feed the settings catalog, where installation
+    state is annotated separately.
+    """
+    return []
+
+
 def _verified_cached_local_models(
     models: List[Dict[str, Any]],
 ) -> List[Dict[str, Any]]:
@@ -2974,10 +3390,28 @@ def provider_models(
 ) -> Tuple[List[Dict[str, Any]], Optional[str]]:
     if isinstance(remote_state, dict):
         remote_state["status"] = "not_requested"
-    if provider == "deepinfra" and cached_authoritative:
+    if provider == "codex-cli":
+        # Account metadata wins when Astra is also in the CLI listing.
+        models = dedupe_models((codex_cli_account_models() or []) + _static_models(provider))
+    elif provider == "deepinfra" and cached_authoritative:
         models = dedupe_models(cached_models or [])
     else:
         models = dedupe_models((cached_models or []) + _static_models(provider))
+    if provider in {"antigravity-cli", "grok-cli"}:
+        cli_account_models.schedule_refresh_if_stale(provider)
+        discovered = cli_account_models.account_models(provider)
+        if discovered is not None:
+            static = _static_models(provider)
+            by_id = {item["id"]: item for item in static}
+            template = next((item for item in static if item["id"] != "default"), {})
+            models = [dict(by_id["default"])] if provider == "antigravity-cli" else []
+            for item in discovered:
+                if item["id"] == "default" and provider == "antigravity-cli":
+                    continue
+                merged = dict(by_id.get(item["id"], template))
+                merged.update(item)
+                models.append(merged)
+            models = dedupe_models(models)
     remote_error = None
 
     if include_remote:
@@ -3147,6 +3581,28 @@ def provider_models(
         }
         for model in dedupe_models(models)
     ]
+    if provider == "openrouter":
+        for model in annotated_models:
+            # Previous catalog versions persisted provider-wide false defaults.
+            # They are not evidence about an individual cached model.
+            media = dict(model.get("media") or {})
+            media.pop("image", None)
+            media.pop("audio", None)
+            architecture = model.get("architecture")
+            modalities = None
+            if isinstance(architecture, dict):
+                inputs = architecture.get("input_modalities")
+                if isinstance(inputs, list):
+                    modalities = {str(value).strip().lower() for value in inputs}
+                elif isinstance(architecture.get("modality"), str) and "->" in architecture["modality"]:
+                    modalities = {value.strip().lower() for value in architecture["modality"].split("->", 1)[0].split("+")}
+            if modalities is not None:
+                media.update({kind: kind in modalities for kind in ("image", "audio")})
+                if "video" in media:
+                    media["video"] = "video" in modalities
+            elif "video" in media:
+                media.pop("video")
+            model["media"] = media
     annotated_models = enrich_openai_model_context_metadata(provider, annotated_models)
     return sort_provider_models(provider, annotated_models), remote_error
 
@@ -3384,7 +3840,7 @@ def _llama_cpp_catalog_settings(cfg: Any, model: Optional[str] = None) -> Dict[s
             "auto_start": ("LLAMA_CPP_AUTO_START",),
             "readiness_timeout": ("LLAMA_CPP_READINESS_TIMEOUT",),
         }.get(key, ())
-        if key == "model_path" and llama_cpp_profile_legacy_kind(model_profile) == "muse":
+        if key == "model_path" and llama_cpp_profile_legacy_kind(model_profile) == "muse-glimmer":
             env_names = (*env_names, "MUSE_GLIMMER_MODEL_PATH")
         env_value = next(
             (
@@ -3607,21 +4063,23 @@ def _llama_cpp_catalog_settings(cfg: Any, model: Optional[str] = None) -> Dict[s
             )
         ),
         # Legacy names remain readable for existing clients only when the
-        # corresponding profile exists; never leak Muse values to another ID.
+        # corresponding profile exists; never leak those values to another ID.
+        # edition:personal begin personal-ai
         "muse_model_filename": (
             str(
                 profile_details.get("gguf_filename")
                 or profile_details.get("filename")
                 or ""
             )
-            if legacy_kind == "muse"
+            if legacy_kind == "muse-glimmer"
             else ""
         ),
         "muse_minimum_llama_cpp_build": (
             profile_details.get("minimum_llama_cpp_build")
-            if legacy_kind == "muse"
+            if legacy_kind == "muse-glimmer"
             else None
         ),
+        # edition:personal end personal-ai
     }
 
 
@@ -3649,7 +4107,15 @@ def provider_settings(
             cfg,
             selected_runtime_model,
         )
-        if runtime_identity == "strata":
+        if is_basalt_model(selected_runtime_model):
+            runtime_identity = "basalt"
+            runtime_settings = {
+                "runtime": runtime_identity,
+                "server_profile": runtime_identity,
+                "base_url": openai_compatible_local_base_url(cfg, model=selected_runtime_model),
+            }
+            selected_profile = None
+        elif runtime_identity == "strata":
             if include_runtime_status:
                 runtime_settings = _strata_catalog_settings(
                     cfg,
@@ -3737,7 +4203,7 @@ def provider_settings(
             "runtime": runtime_settings["runtime"],
             "runtime_settings": runtime_settings,
             "llama_cpp": (
-                runtime_settings if runtime_identity not in {"freetoken", "strata"} else {}
+                runtime_settings if runtime_identity not in {"freetoken", "strata", "basalt"} else {}
             ),
             "strata": runtime_settings if runtime_identity == "strata" else {},
             "freetoken": (
@@ -3860,6 +4326,34 @@ def provider_settings(
             "reasoning_effort_options": ["none", "low", "medium", "high"],
             "enable_tools": True,
         }
+    # edition:personal begin free-team
+    if provider in provider_extensions.PROVIDERS:
+        state = provider_extensions.setup_state(cfg, provider)
+        return {"base_url": provider_extensions.resolved_base_url(cfg, provider),
+                "api_key_configured": bool(state["key_configured"]),
+                "api_key_placeholder": "設定済み" if state["key_configured"] else "",
+                "enable_tools": True, "subscription_ready": state["available"],
+                "free_only": True, "key_required": state["key_required"],
+                "unavailable_reason": state["reason"], "limits": state["limits"],
+                "signup_url": state["signup_url"]}
+    # edition:personal end free-team
+    if provider == "mistral":
+        from ..llm.mistral_subscription import BASE_URL, available, configured_key
+        return {"base_url": BASE_URL, "api_key_configured": bool(configured_key(cfg)),
+                "api_key_placeholder": "configured" if configured_key(cfg) else "",
+                "enable_tools": True, "subscription_ready": available(cfg)}
+    if provider == "opencode-go":
+        from ..llm.opencode_go import BASE_URL, available, configured_key
+        return {"base_url": BASE_URL, "api_key_configured": bool(configured_key(cfg)),
+                "api_key_placeholder": "設定済み" if configured_key(cfg) else "",
+                "enable_tools": True, "subscription_ready": available(cfg)}
+    # edition:personal begin free-team
+    if provider == "hiapi":
+        api_key = _config_get(cfg, "hiapi_api_key") or os.environ.get("HIAPI_API_KEY", "")
+        return {"base_url": _config_get(cfg, "hiapi.base_url") or _config_get(cfg, "hiapi_base_url") or "https://api.hiapi.ai/v1",
+                "model": model or _config_get(cfg, "hiapi.model") or "deepseek-v4.1-flash",
+                "api_key_configured": bool(api_key), "api_key_placeholder": "設定済み" if api_key else "", "enable_tools": True}
+    # edition:personal end free-team
     if provider == "kimi":
         api_key = _config_get(cfg, "kimi_api_key") or os.environ.get(
             "MOONSHOT_API_KEY", ""
@@ -3887,8 +4381,8 @@ def provider_settings(
     if provider == "codex-cli":
         selected_model = str(
             model
-            or _config_get(cfg, "codex_cli.model", "gpt-5-codex")
-            or "gpt-5-codex"
+            or _config_get(cfg, "codex_cli.model", "")
+            or CODEX_DEFAULT_MODEL
         )
         return {
             "reasoning_effort": _config_get(
@@ -3960,8 +4454,11 @@ def reasoning_effort_options_for_model(
     model_id = _normalize_model_id_for_effort(model)
 
     if provider_id == "codex-cli":
-        if model_id == "gpt-6.1-sol":
-            return CODEX_GPT56_SOL_REASONING_EFFORT_OPTIONS
+        for account_model in codex_cli_account_models() or []:
+            if _normalize_model_id_for_effort(account_model["id"]) == model_id and account_model["reasoning_effort_options"]:
+                return account_model["reasoning_effort_options"]
+        if model_id == "gpt-6.3-astra":
+            return ["low", "medium", "high", "xhigh", "max"]
         if model_id == "gpt-5.6-sol" or model_id.startswith("gpt-5.6-sol-"):
             return CODEX_GPT56_SOL_REASONING_EFFORT_OPTIONS
         if model_id == "gpt-5.6-luna" or model_id.startswith("gpt-5.6-luna-"):
@@ -3978,6 +4475,8 @@ def reasoning_effort_options_for_model(
     if provider_id == "kimi" and model_id == "kimi-k3":
         return ["max"]
     if provider_id == "openai":
+        if model_id == "gpt-6.1-sol":
+            return ["low", "medium", "high", "xhigh", "max"]
         if "-codex" in model_id or model_id.startswith("codex"):
             return OPENAI_CODEX_REASONING_EFFORT_OPTIONS
         minor = _gpt5_minor_version(model_id)
@@ -4067,7 +4566,8 @@ def build_llm_mode_state(
     client: Any = None,
 ) -> Dict[str, Any]:
     provider = str(_config_get(cfg, "llm_provider", "openai") or "openai")
-    model = str(_config_get(cfg, "llm_model", "gpt-4o") or "gpt-4o")
+    default_model = CODEX_DEFAULT_MODEL if provider == "codex-cli" else "gpt-4o"
+    model = str(_config_get(cfg, "llm_model", "") or default_model)
     deployment = resolve_llm_deployment(cfg)
     if deployment is not None:
         provider = deployment.effective_provider
@@ -4140,7 +4640,7 @@ def _provider_source(models: List[Dict[str, Any]], refreshed: bool) -> str:
 
 def provider_saved_model(provider: str, cfg: Any) -> Optional[str]:
     current_p = _config_get(cfg, "llm_provider", "openai")
-    current_m = _config_get(cfg, "llm_model", "gpt-4o")
+    current_m = _config_get(cfg, "llm_model", "" if provider == "codex-cli" else "gpt-4o")
     if provider == current_p and current_m:
         candidate = str(current_m).strip()
         if candidate and not is_retired_model(candidate):
@@ -4157,53 +4657,16 @@ def provider_saved_model(provider: str, cfg: Any) -> Optional[str]:
 
 
 def model_role_models_by_provider(cfg: Any) -> Dict[str, List[Dict[str, str]]]:
-    """Return configured global role routes grouped for catalog projection.
-
-    The catalog has no Agent binding to inspect, so it uses a complete empty
-    v2 policy.  The canonical resolver then reads the primary Chat route,
-    ``model_roles`` role rows, and their Chat inheritance/fallback chain.  A
-    pool route is intentionally omitted here: the virtual Free Team provider
-    below owns its pool/candidate projection.
-    """
-
+    """Project only the saved, concrete routes of independently configured tasks."""
     result: Dict[str, List[Dict[str, str]]] = {}
-    revision = {
-        "model_overrides": {},
-        "tool_ids": [],
-        "delegate_policy": {},
-    }
-    configured_chat_model = str(_config_get(cfg, "llm_model", "") or "").strip()
-    configured_roles = _config_get(cfg, "model_roles.roles", {})
-    configured_roles = configured_roles if isinstance(configured_roles, Mapping) else {}
-    for role in ("chat", "summarize", "code", "review", "research"):
-        role_block = configured_roles.get(role)
-        # An empty/missing non-chat row inherits Chat at runtime, but there is
-        # no concrete primary model to advertise when the legacy write-through
-        # Chat setting itself is empty.  Explicit fallback/role rows remain
-        # visible below.
-        if not configured_chat_model and role == "chat":
-            skip_primary = True
-        elif not configured_chat_model and role != "chat" and not (
-            isinstance(role_block, Mapping)
-            and isinstance(role_block.get("routes"), list)
-            and role_block.get("routes")
-        ):
+    roles = _config_get(cfg, "model_roles.roles", {})
+    if not isinstance(roles, Mapping):
+        return result
+    for role in ("summarize", "code", "review", "research", "title"):
+        block = roles.get(role)
+        if not isinstance(block, Mapping) or not isinstance(block.get("routes"), list):
             continue
-        else:
-            skip_primary = False
-        try:
-            routes, _allow_paid_fallback, _source = revision_role_route_candidates(
-                cfg,
-                revision,
-                role,
-            )
-        except Exception:
-            # A malformed optional role must not make the entire settings
-            # catalog unavailable.  The runtime resolver remains fail-closed.
-            continue
-        for index, route in enumerate(routes):
-            if skip_primary and index == 0:
-                continue
+        for index, route in enumerate(block["routes"]):
             if not isinstance(route, Mapping):
                 continue
             if str(route.get("kind") or "").strip().lower() == "pool":
@@ -4239,7 +4702,7 @@ def build_model_catalog(
     include_installed_local_models: bool = False,
 ) -> Dict[str, Any]:
     current_p = _config_get(cfg, "llm_provider", "openai")
-    current_m = _config_get(cfg, "llm_model", "gpt-4o")
+    current_m = _config_get(cfg, "llm_model", CODEX_DEFAULT_MODEL if current_p == "codex-cli" else "gpt-4o")
     current_m = "" if is_retired_model(current_m) else str(current_m or "").strip()
     deployment = resolve_llm_deployment(cfg)
     role_models = model_role_models_by_provider(cfg)
@@ -4358,7 +4821,9 @@ def build_model_catalog(
                     and isinstance(provider_cache.get("models"), list)
                 ),
                 remote_state=remote_state,
-                ollama_model_manager=ollama_model_manager,
+                # A static first response must not probe the Ollama daemon.
+                # The background inventory and explicit refresh do so later.
+                ollama_model_manager=ollama_model_manager if (include_runtime_models or include_installed_local_models) else None,
                 ollama_installed_models=ollama_installed_models,
                 fetch_json=fetch_json,
                 include_runtime_status=False,
@@ -4404,30 +4869,9 @@ def build_model_catalog(
             # catalog build remains side-effect-free and preserves the full
             # static/download catalog for configuration screens.
             if provider == "openai_compatible_local":
-                cached_local_models = _verified_cached_local_models(models)
-                if not include_installed_local_models:
-                    chat_models = cached_local_models
-                else:
-                    # A normal inventory read is authoritative for an
-                    # AoiTalk-managed route, where a provider-cache entry can
-                    # be stale after a model/root switch. An explicit
-                    # operator-owned endpoint has no local disk inventory to
-                    # consult, so retain its verified last-known-good served
-                    # alias while the endpoint is merely slow or offline.
-                    selected_model = provider_saved_model(
-                        "openai_compatible_local",
-                        cfg,
-                    )
-                    ownership = provider_runtime_ownership(
-                        "openai_compatible_local",
-                        cfg,
-                        model=selected_model,
-                    )
-                    chat_models = (
-                        cached_local_models
-                        if not ownership.managed_runtime
-                        else []
-                    )
+                chat_models = _cached_local_inventory(
+                    cfg, models, check_installation=include_installed_local_models,
+                )
             else:
                 chat_models = []
             availability = (
@@ -4483,7 +4927,14 @@ def build_model_catalog(
             saved_model = _safe_model_id(enterprise_model)
         if provider == "ollama" and _is_ollama_incompatible_model(saved_model):
             saved_model = None
-        if saved_model and not any(m["id"] == saved_model for m in models):
+        # Settings ``models`` lists every registered local profile (plus
+        # cached/saved rows) with installation state annotated below.
+        # ``chat_models`` only carries live discovery plus launchable
+        # on-disk proof, added further down. A saved selection pointing at
+        # a not-installed model is kept verbatim and shown as such.
+        # Keep the saved selection visible as configured_model without
+        # turning stale Codex settings into selectable account models.
+        if provider != "codex-cli" and saved_model and not any(m["id"] == saved_model for m in models):
             server_profile = (
                 local_server_profile_for_model(saved_model)
                 if provider == "openai_compatible_local"
@@ -4503,7 +4954,7 @@ def build_model_catalog(
             )
         configured_role_models = (
             []
-            if enterprise_model or fixed_provider or not provider_available
+            if provider == "codex-cli" or enterprise_model or fixed_provider or not provider_available
             else role_models.get(provider, [])
         )
         for configured_role in reversed(configured_role_models):
@@ -4522,6 +4973,8 @@ def build_model_catalog(
                 ),
             )
         configured_provider_model = saved_model
+        if not configured_provider_model and provider == "codex-cli":
+            configured_provider_model = CODEX_DEFAULT_MODEL
         if not configured_provider_model and models:
             configured_provider_model = str(models[0]["id"])
         models = dedupe_models(models)
@@ -4533,12 +4986,41 @@ def build_model_catalog(
                 models,
                 include_runtime_status=include_runtime_models,
             )
-            if (
-                (include_runtime_models or include_installed_local_models)
-                and provider_available
-                and not fixed_provider
-            ):
-                launchable = _launchable_llama_cpp_models(cfg, models)
+            models = [_project_local_server(cfg, item, fixed=fixed_provider) for item in models]
+            chat_models = [_project_local_server(cfg, item, fixed=fixed_provider) for item in chat_models]
+            launchable_ids: set[str] = set()
+            if provider_available and not fixed_provider:
+                # Chat consumes the very first response, before the heavier
+                # installed-model scan finishes. A pinned receipt is cheap.
+                inventory = models if include_runtime_models or include_installed_local_models else [
+                    item for item in models
+                    if item["server"] == "basalt"
+                    # The configured/current local model must be selectable
+                    # in the very first (static) response too; checking its
+                    # pinned receipt is as cheap as the Basalt rows. Without
+                    # this a llama.cpp current model (e.g. edama) only
+                    # appears after the background inventory snapshot.
+                    or item["id"] == configured_provider_model
+                ]
+                launchable = _launchable_llama_cpp_models(cfg, inventory) if inventory else []
+                launchable_ids = {str(item["id"]) for item in launchable}
+                basalt_states = {
+                    item["id"]: item["runtime_state"]
+                    for item in launchable if is_basalt_model(item["id"])
+                }
+                for item in chat_models + models:
+                    if item["server"] == "basalt":
+                        state = basalt_states.get(item["id"], "not_installed")
+                        item["installed"] = state != "not_installed"
+                        item["runtime_state"] = state
+                # /models may list the alias before weights finish loading.
+                # Only a verified pack can pass the broker's preparation gate.
+                chat_models = [
+                    item for item in chat_models
+                    if item["server"] != "basalt" or item["installed"]
+                ]
+                if not chat_models and availability["state"] == "available":
+                    availability = {"state": "empty", "error": None}
                 if launchable:
                     # Keep served metadata authoritative for duplicates, while
                     # retaining other installed models for an on-demand switch.
@@ -4559,10 +5041,20 @@ def build_model_catalog(
                         availability = {
                             "state": "standby",
                             "error": None,
-                            "message": MANAGED_RUNTIME_STANDBY_MESSAGE,
+                            "message": (
+                                "停止中（選択時に自動起動）"
+                                if is_basalt_model(configured_provider_model)
+                                else MANAGED_RUNTIME_STANDBY_MESSAGE
+                            ),
                         }
                         if error == runtime_discovery.error:
                             error = None
+            models = _annotate_local_model_management(
+                cfg,
+                models,
+                checked=bool(include_runtime_models or include_installed_local_models),
+                launchable_ids=launchable_ids,
+            )
         if provider not in {"openai_compatible_local", "ollama", "sglang"}:
             # Cloud/CLI providers retain the established catalog semantics,
             # including explicitly configured custom models and model role
@@ -4586,6 +5078,10 @@ def build_model_catalog(
                 }
             )
         provider_source = _provider_source(models, should_refresh)
+        # edition:personal begin free-team
+        if provider == "hiapi":
+            provider_source = "static"
+        # edition:personal end free-team
         if (
             provider == "deepinfra"
             and should_refresh
@@ -4628,7 +5124,7 @@ def build_model_catalog(
                 }
             )
         ollama_status = None
-        if provider == "ollama" and ollama_model_manager is not None:
+        if provider == "ollama" and ollama_model_manager is not None and (include_runtime_models or include_installed_local_models):
             status_getter = getattr(ollama_model_manager, "status", None)
             if callable(status_getter):
                 try:
@@ -4641,40 +5137,25 @@ def build_model_catalog(
             ollama_status=ollama_status,
         )
         providers.append(provider_payload)
+    virtual_providers: list[dict] = []
+    # edition:personal begin free-team
     routing_provider_payload = {
         "id": "routing-profile",
         "label": "AoiTalk",
-        "disabled": not bool(
-            _config_get(cfg, "routing_profiles.free-team.enabled", True)
-        ),
+        "disabled": False,
         "selection_kind": "routing_profile",
         "models": [
             model_option(
                 "free-team",
-                "無料Team",
+                "Free Team",
                 description="複数の無料API枠・プロモーションクレジット・CLI枠を安全に自動使用します",
                 selection_kind="routing_profile",
                 routing_profile_id="free-team",
-            )
+            ),
         ],
-        "chat_models": [
-            model_option(
-                "free-team",
-                "無料Team",
-                description="複数の無料API枠・プロモーションクレジット・CLI枠を安全に自動使用します",
-                selection_kind="routing_profile",
-                routing_profile_id="free-team",
-            )
-        ],
-        "available_models": [
-            model_option(
-                "free-team",
-                "無料Team",
-                description="複数の無料API枠・プロモーションクレジット・CLI枠を安全に自動使用します",
-                selection_kind="routing_profile",
-                routing_profile_id="free-team",
-            )
-        ],
+        # Multi-model profiles are available for work, never for chat.
+        "chat_models": [],
+        "available_models": [],
         "availability": {"state": "available", "error": None},
         "configured_model": "free-team",
         "supports_custom_model": False,
@@ -4701,14 +5182,43 @@ def build_model_catalog(
                 "availability_reason": routing_reason,
             }
         )
+    virtual_providers.append(routing_provider_payload)
+    # edition:personal end free-team
+    # edition:personal begin personal-ai
     grok_bot_payload, grok_bot_status = _grok_bot_chat_projection(cfg, deployment)
     if grok_bot_payload is not None:
         providers.append(grok_bot_payload)
     muse_payload, muse_status = _muse_chat_projection(cfg, deployment)
     if muse_payload is not None:
         providers.append(muse_payload)
-    projected_status = {"grok-bot": grok_bot_status, "muse-remote": muse_status}
-    providers.insert(0, routing_provider_payload)
+    # edition:personal end personal-ai
+    # Copy the public projections; cached provider records retain architecture.
+    from ..jobs.harness_routes import executor_id_for_provider
+    from ..jobs.model_ledger import route_disabled_by
+    from .llm_engine_switch_service import local_selection_error
+
+    for entry in providers + virtual_providers:
+        executor = executor_id_for_provider(entry["id"])
+        entry["disabled_by"] = route_disabled_by(cfg, executor, entry["id"], None)
+        for key in ("models", "chat_models", "available_models"):
+            if isinstance(entry.get(key), list):
+                enriched = []
+                for model in entry[key]:
+                    option = dict(model)
+                    option["purposes"] = model_purposes(entry["id"], option)
+                    option["disabled_by"] = entry["disabled_by"] or route_disabled_by(
+                        cfg, executor, entry["id"], option["id"])
+                    if option.get("server") == "basalt" and option.get("runtime_state") == "failed":
+                        option["runtime_error"] = local_selection_error(option["id"])
+                    enriched.append(option)
+                entry[key] = enriched
+    projected_status = {
+        # edition:personal begin personal-ai
+        "grok-bot": grok_bot_status,
+        "muse-remote": muse_status,
+        # edition:personal end personal-ai
+    }
+    providers[:0] = virtual_providers
     result = {
         "current": {"provider": current_p, "model": current_m},
         "providers": providers,
@@ -4755,8 +5265,27 @@ def _has_provider_key(cfg: Any, provider: str) -> bool:
         "openrouter": ("openrouter_api_key", "OPENROUTER_API_KEY"),
         "deepseek": ("deepseek_api_key", "DEEPSEEK_API_KEY"),
         "deepinfra": ("deepinfra_api_key", "DEEPINFRA_TOKEN"),
+        # edition:personal begin free-team
+        "hiapi": ("hiapi_api_key", "HIAPI_API_KEY"),
+        # edition:personal end free-team
         "kimi": ("kimi_api_key", "MOONSHOT_API_KEY"),
     }
+    if provider == "opencode-free-cli":
+        from ..llm.cli_backends.opencode_free import available
+        return available(cfg)
+    if provider == "mistral-vibe-cli":
+        from ..llm.cli_backends.mistral_vibe import available
+        return available(cfg)
+    if provider == "mistral":
+        from ..llm.mistral_subscription import available
+        return available(cfg)
+    # edition:personal begin free-team
+    if provider in provider_extensions.PROVIDERS:
+        return provider_extensions.available(cfg, provider)
+    # edition:personal end free-team
+    if provider == "opencode-go":
+        from ..llm.opencode_go import available
+        return available(cfg)
     config_key, env_key = key_map.get(provider, ("", ""))
     if not config_key:
         return True
@@ -4771,7 +5300,7 @@ def configured_provider_model(
     """Return the one model currently assigned to a provider for header switching."""
 
     current_p = _config_get(cfg, "llm_provider", "openai")
-    current_m = _config_get(cfg, "llm_model", "gpt-4o")
+    current_m = _config_get(cfg, "llm_model", "" if provider == "codex-cli" else "gpt-4o")
     if provider == current_p and current_m:
         current_model = _safe_model_id(current_m)
         if not current_model:
@@ -4790,6 +5319,9 @@ def configured_provider_model(
                 continue
             return configured_model
 
+    if provider == "codex-cli":
+        return CODEX_DEFAULT_MODEL
+
     for model in models or []:
         model_id = _safe_model_id(model.get("id") or model.get("model"))
         if model_id:
@@ -4799,12 +5331,16 @@ def configured_provider_model(
 
 
 def header_engine_label(provider: str, model: str) -> str:
+    # edition:personal begin free-team
     if provider == "routing-profile" and model == "free-team":
-        return "無料Team"
+        return "Free Team"
+    # edition:personal end free-team
+    # edition:personal begin personal-ai
     if provider == "grok-bot" and model == "grok-bot":
         return "Grok Bot"
     if provider == "muse-remote" and model == "muse-chat":
         return "Muse"
+    # edition:personal end personal-ai
     provider_label = LLM_PROVIDER_LABELS.get(provider, provider)
     return f"{provider_label} ({model})" if model else provider_label
 
@@ -4842,7 +5378,22 @@ def build_engine_options(
                 # blocked provider remains visible in the full catalog with an
                 # availability reason, but must not be selectable here.
                 continue
-        if provider_id in {"openai", "gemini", "openrouter", "deepseek", "deepinfra", "kimi"} and not _has_provider_key(
+        if (provider_id in {
+            "openai",
+            "gemini",
+            "openrouter",
+            "deepseek",
+            "deepinfra",
+            # edition:personal begin free-team
+            "hiapi",
+            # edition:personal end free-team
+            "kimi",
+            "opencode-go",
+            "mistral",
+            "mistral-vibe-cli",
+            "opencode-free-cli",
+        }
+                or provider_id in provider_extensions.PROVIDERS) and not _has_provider_key(
             cfg,
             provider_id,
         ):
@@ -4874,17 +5425,24 @@ def build_engine_options(
                     if candidate:
                         explicit_model = candidate
                         break
-            if explicit_model:
+            if explicit_model or provider_id == "codex-cli":
                 continue
             first_model = models[0] if isinstance(models[0], dict) else {}
             model_id = str(first_model.get("id") or first_model.get("model") or "").strip()
         if not model_id:
             continue
-        option = {
-                "provider": provider_id,
-                "model": model_id,
-                "label": header_engine_label(provider_id, model_id),
-            }
+        row = next((item for item in models if item.get("id") == model_id), {})
+        reason = row.get("disabled_by")
+        if reason and (provider_id, model_id) != (current_p, current_m):
+            continue
+        label = header_engine_label(provider_id, model_id)
+        if provider_id == "openai_compatible_local":
+            if row.get("server_label"):
+                label = f"{LLM_PROVIDER_LABELS[provider_id]} / {row.get('label') or model_id} ({row['server_label']})"
+        option = {"provider": provider_id, "model": model_id, "label": label}
+        if reason:
+            option["disabled_by"] = reason
+            option["label"] += "（無効になっています）"
         if deployment is not None:
             option["available"] = True
             option["availability_reason"] = None
@@ -4896,4 +5454,3 @@ def build_engine_options(
     # local/profile models into the chat UI.
 
     return result
-

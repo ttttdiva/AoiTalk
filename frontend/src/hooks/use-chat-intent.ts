@@ -83,7 +83,7 @@ export function useChatIntent({ text, scopeKey, draftKey, sessionId, projectId, 
       if (current && !controller.signal.aborted && currentRequest.current === request) {
         openedKey.current = null;
         setError(error instanceof ChatIntentLookupError ? error.message
-          : "意図候補を取得できませんでした。接続とサーバーのJEV設定を確認してください。");
+          : "意図候補を取得できませんでした。接続とサーバーの Decision 設定を確認してください。");
       }
     }).finally(() => {
       clearTimeout(timeout);

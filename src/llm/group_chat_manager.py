@@ -2,7 +2,7 @@
 
 import asyncio
 import logging
-import os
+import re
 import time
 from typing import List, Dict, Any, Optional
 
@@ -11,11 +11,33 @@ from .prompts import build_unified_instructions
 from ..services.character_service import get_character_for_prompt, _run_sync
 from ..services.turn_context import get_turn_context
 from .conversation_context import normalize_usage, persist_usage_sync
-from .openai_compatible_local_profiles import openai_compatible_local_base_url
-from .sglang_url import resolve_sglang_base_url
 from .deployment_resolver import canonical_model_for_provider, is_retired_model
+from .native_transport import (
+    _NATIVE_GROUP_PROVIDERS,
+    _config_get,
+    _first_config_value,
+    _normalized_model,
+    _resolve_native_transport,
+)
+from .generation_error import GenerationErrorKind, classify_generation_error
 
 logger = logging.getLogger(__name__)
+
+
+class _GroupSpeaker:
+    """Expose the live manager identity and one immutable speaker choice."""
+
+    def __init__(self, manager: "GroupChatManager", slug: str) -> None:
+        self.manager = manager
+        self.character_name = slug
+
+    @property
+    def current_session_id(self):
+        return self.manager.current_session_id
+
+    @property
+    def session_user_id(self):
+        return self.manager.session_user_id
 
 
 class _GroupUsageClient:
@@ -38,62 +60,6 @@ class _GroupUsageClient:
         return self._user_id or "default_user"
 
 
-def _config_get(config: Any, key: str, default: Any = None) -> Any:
-    if isinstance(config, dict):
-        if key in config:
-            return config.get(key, default)
-        current: Any = config
-        for part in key.split("."):
-            if not isinstance(current, dict) or part not in current:
-                return default
-            current = current[part]
-        return current
-    getter = getattr(config, "get", None)
-    if callable(getter):
-        try:
-            return getter(key, default)
-        except Exception:
-            return default
-    return default
-
-
-def _first_config_value(
-    config: Any,
-    keys: tuple[str, ...],
-    *,
-    env_keys: tuple[str, ...] = (),
-    default: Any = None,
-) -> Any:
-    """Resolve a non-empty provider setting without exposing its value.
-
-    ``Config.get`` already supports dotted paths, while test and legacy
-    callers commonly pass a plain dictionary.  Keeping the lookup in this
-    small helper makes the transport resolver below follow the same
-    persisted-config/environment precedence used by the regular LLM factory.
-    """
-
-    for key in keys:
-        value = _config_get(config, key)
-        if value is not None and (
-            not isinstance(value, str) or value.strip()
-        ):
-            return value
-    for env_key in env_keys:
-        value = os.getenv(env_key)
-        if value is not None and (
-            not isinstance(value, str) or value.strip()
-        ):
-            return value
-    return default
-
-
-def _ensure_v1_base_url(value: Any, default: str) -> str:
-    clean = str(value or default).strip().rstrip("/")
-    if not clean.endswith("/v1"):
-        clean = f"{clean}/v1"
-    return clean
-
-
 def _provider_model(config: Any, provider: str, fallback: str = "") -> str:
     value = _first_config_value(
         config,
@@ -106,257 +72,97 @@ def _provider_model(config: Any, provider: str, fallback: str = "") -> str:
     return resolved or canonical_model_for_provider(config, provider)
 
 
-def _normalized_model(value: Any) -> str:
-    """Normalize Character/Main model strings before transport selection."""
+# Where the chat-selected route of a group turn came from.  Both rank below an
+# explicit Character route and above the runtime Main / provider default.
+GROUP_ROUTE_SOURCE_RESPONSE_MODEL = "response_model"
+GROUP_ROUTE_SOURCE_SESSION_MAIN = "session_main_route"
 
-    return str(value or "").strip()
+
+def resolve_group_chat_route(
+    session_context: Any = None,
+    response_model: Any = None,
+) -> tuple[dict[str, str] | None, str | None]:
+    """Return the route the user selected for this group chat, if any.
+
+    The route chosen in the composer for the turn (``response_model``) wins,
+    then the route persisted on the conversation (``Session effective`` in the
+    chat settings).  ``None`` means the chat has no explicit selection and the
+    runtime Main route applies.  A routing profile names no single model and
+    is ignored here, so the turn keeps using the Main route.
+    """
+    from .manager import TARGET_CLIENT_PROVIDERS
+
+    def _usable(raw: Any) -> dict[str, str] | None:
+        if not isinstance(raw, dict):
+            return None
+        provider = str(raw.get("provider") or "").strip().lower()
+        model = _normalized_model(raw.get("model"))
+        if (
+            not provider
+            or not model
+            or provider not in TARGET_CLIENT_PROVIDERS
+            or provider == "routing-profile"
+            or is_retired_model(model)
+        ):
+            return None
+        effort = str(
+            raw.get("reasoning_effort") or raw.get("effort") or ""
+        ).strip().lower()
+        route = {"provider": provider, "model": model}
+        if effort:
+            route["reasoning_effort"] = effort
+        return route
+
+    route = _usable(response_model)
+    if route is not None:
+        return route, GROUP_ROUTE_SOURCE_RESPONSE_MODEL
+    try:
+        from ..services.conversation_session_selection import (
+            read_session_llm_settings,
+            session_main_route_override_for_binding,
+        )
+
+        session_route = session_main_route_override_for_binding(
+            read_session_llm_settings(session_context)
+        )
+    except Exception:
+        logger.debug("Group chat session route could not be read", exc_info=True)
+        session_route = None
+    route = _usable(session_route)
+    if route is not None:
+        return route, GROUP_ROUTE_SOURCE_SESSION_MAIN
+    return None, None
 
 
-def _resolve_native_transport(
-    config: Any,
-    provider: str,
-    *,
-    model: str,
-    char_data: dict[str, Any] | None = None,
-) -> tuple[str, dict[str, Any]]:
-    """Resolve the exact OpenAI-compatible transport used by native runtime.
+def without_speaker(text: Any, *names: Any) -> str:
+    """The line alone: some models start it with the speaker's name, as the history shows it."""
+    known = "|".join(re.escape(str(name)) for name in names if name)
+    return re.sub(rf"^\s*(?:\[(?:{known})\]|(?:{known}))\s*[:：]\s*", "", str(text or ""), count=1) if known else str(text or "")
 
-    ``run_native_agent_once`` defaults to the official OpenAI transport.  The
-    group-chat path must therefore provide provider-specific credentials and
-    endpoint explicitly; otherwise an OpenRouter/DeepSeek (or local) request
-    would be sent to OpenAI while being billed as the configured provider.
-    Returned credentials are consumed only by the SDK call and are never put
-    in usage metadata or logs.
+
+def group_response_failure_text(
+    character_name: Any, error: BaseException, *, provider: Any = None
+) -> str:
+    """Build the in-chat text shown when a character's reply could not be made.
+
+    The reason (balance, rate limit, authentication, ...) is taken from the same
+    classification as the regular chat, so the provider name matches the one
+    that actually failed.  Unclassified errors keep the bare notice: their raw
+    detail is not shown to the other participants of the group.
     """
 
-    char_data = char_data or {}
-    if not _normalized_model(model) or is_retired_model(model):
-        raise ValueError(
-            "A safe model must be resolved before constructing a native transport"
-        )
-    requested = str(provider or "openai").strip().lower() or "openai"
-    # ``native_runtime`` implements chat-completions for these provider labels.
-    # Unknown/CLI labels cannot be dispatched by this function, so use the
-    # actual default OpenAI transport and persist that effective label instead
-    # of claiming that a CLI/backend request was made.
-    supported = {
-        "openai",
-        "gemini",
-        "openrouter",
-        "deepseek",
-        "deepinfra",
-        "kimi",
-        "ollama",
-        "sglang",
-        "openai_compatible_local",
-    }
-    if requested not in supported:
-        raise ValueError(
-            f"Unsupported group-chat provider '{requested}'; refusing to "
-            "fall back to the official OpenAI transport."
-        )
-    effective = requested
-
-    # Character-level endpoint/key overrides are accepted for deployments
-    # that attach provider settings to the character record.  They are read
-    # only for transport construction and never persisted.
-    char_api_key = char_data.get("api_key")
-    char_base_url = char_data.get("base_url")
-
-    if effective == "openrouter":
-        api_key = char_api_key or _first_config_value(
-            config,
-            ("openrouter_api_key",),
-            env_keys=("OPENROUTER_API_KEY",),
-        )
-        base_url = char_base_url or _first_config_value(
-            config,
-            ("openrouter.base_url", "openrouter_base_url"),
-            env_keys=("OPENROUTER_BASE_URL",),
-            default="https://openrouter.ai/api/v1",
-        )
-        site_url = _first_config_value(
-            config,
-            ("openrouter.site_url", "openrouter_site_url"),
-            env_keys=("OPENROUTER_SITE_URL", "OPENROUTER_HTTP_REFERER"),
-        )
-        app_name = _first_config_value(
-            config,
-            ("openrouter.app_name", "openrouter_app_name"),
-            env_keys=("OPENROUTER_APP_NAME",),
-            default="AoiTalk",
-        )
-        headers: dict[str, str] = {}
-        if site_url:
-            headers["HTTP-Referer"] = str(site_url)
-        if app_name:
-            headers["X-Title"] = str(app_name)
-        return effective, {
-            "api_key": api_key or "dummy",
-            "base_url": str(base_url).rstrip("/"),
-            "default_headers": headers or None,
-        }
-
-    if effective == "deepseek":
-        base_url = char_base_url or _config_get(config, "deepseek_base_url")
-        if not base_url:
-            base_url = os.getenv("DEEPSEEK_BASE_URL")
-        if not base_url:
-            base_url = _config_get(config, "deepseek.base_url")
-        return effective, {
-            "api_key": char_api_key
-            or _first_config_value(
-                config,
-                ("deepseek_api_key",),
-                env_keys=("DEEPSEEK_API_KEY",),
-                default="dummy",
-            ),
-            "base_url": str(base_url or "https://api.deepseek.com").rstrip("/"),
-            "default_headers": None,
-        }
-
-    if effective == "deepinfra":
-        return effective, {
-            "api_key": char_api_key
-            or _first_config_value(
-                config,
-                ("deepinfra_api_key",),
-                env_keys=("DEEPINFRA_TOKEN",),
-                default="dummy",
-            ),
-            "base_url": str(
-                char_base_url
-                or _first_config_value(
-                    config,
-                    ("deepinfra.base_url", "deepinfra_base_url"),
-                    env_keys=("DEEPINFRA_BASE_URL",),
-                    default="https://api.deepinfra.com/v1/openai",
-                )
-            ).rstrip("/"),
-            "default_headers": None,
-        }
-
-    if effective == "kimi":
-        base_url = char_base_url or _config_get(config, "kimi_base_url")
-        if not base_url:
-            base_url = os.getenv("MOONSHOT_BASE_URL")
-        if not base_url:
-            base_url = _config_get(config, "kimi.base_url")
-        return effective, {
-            "api_key": char_api_key
-            or _first_config_value(
-                config,
-                ("kimi_api_key",),
-                env_keys=("MOONSHOT_API_KEY",),
-                default="dummy",
-            ),
-            "base_url": str(base_url or "https://api.moonshot.ai/v1").rstrip("/"),
-            "default_headers": None,
-        }
-
-    if effective == "gemini":
-        # Gemini's OpenAI-compatible endpoint keeps this native path on the
-        # configured Gemini provider rather than silently falling back to
-        # OPENAI_API_KEY/default OpenAI base URL.
-        return effective, {
-            "api_key": char_api_key
-            or _first_config_value(
-                config,
-                ("gemini_api_key",),
-                env_keys=("GEMINI_API_KEY",),
-                default="dummy",
-            ),
-            "base_url": str(
-                char_base_url
-                or _first_config_value(
-                    config,
-                    ("gemini.base_url", "gemini_base_url"),
-                    env_keys=("GEMINI_BASE_URL",),
-                    default="https://generativelanguage.googleapis.com/v1beta/openai",
-                )
-            ).rstrip("/"),
-            "default_headers": None,
-        }
-
-    if effective == "ollama":
-        base_url = char_base_url or _config_get(config, "runtime.target_base_url")
-        if not base_url:
-            base_url = os.getenv("OLLAMA_BASE_URL")
-        if not base_url:
-            base_url = _config_get(config, "ollama_base_url")
-        if not base_url:
-            base_url = _config_get(config, "ollama.base_url")
-        api_key = char_api_key or _config_get(config, "runtime.target_api_key")
-        if not api_key:
-            api_key = os.getenv("OLLAMA_API_KEY")
-        if not api_key:
-            api_key = _config_get(config, "ollama_api_key")
-        if not api_key:
-            api_key = _config_get(config, "ollama.api_key")
-        return effective, {
-            "api_key": api_key or "ollama",
-            "base_url": _ensure_v1_base_url(
-                base_url, "http://127.0.0.1:11434/v1"
-            ),
-            "default_headers": None,
-        }
-
-    if effective == "sglang":
-        base_url = char_base_url or _first_config_value(
-            config,
-            ("runtime.target_base_url", "sglang_base_url", "sglang.base_url"),
-            env_keys=("SGLANG_BASE_URL",),
-        )
-        return effective, {
-            "api_key": char_api_key
-            or _first_config_value(
-                config,
-                ("runtime.target_api_key", "sglang_api_key"),
-                env_keys=("SGLANG_API_KEY",),
-                default="dummy",
-            ),
-            "base_url": (
-                _ensure_v1_base_url(base_url, "http://127.0.0.1:30000/v1")
-                if base_url
-                else resolve_sglang_base_url(config)
-            ),
-            "default_headers": None,
-        }
-
-    if effective == "openai_compatible_local":
-        base_url = char_base_url or _config_get(config, "runtime.target_base_url")
-        if not base_url:
-            base_url = openai_compatible_local_base_url(config, model=model)
-        return effective, {
-            "api_key": char_api_key
-            or _config_get(config, "runtime.target_api_key")
-            or os.getenv("OPENAI_COMPATIBLE_LOCAL_API_KEY")
-            or _config_get(config, "openai_compatible_local.api_key")
-            or "dummy",
-            "base_url": _ensure_v1_base_url(
-                base_url, "http://127.0.0.1:8080/v1"
-            ),
-            "default_headers": None,
-        }
-
-    # Official OpenAI.  The SDK itself also understands OPENAI_API_KEY, but
-    # passing the resolved value avoids accidentally using a different
-    # provider key when a custom base URL is configured.
-    return effective, {
-        "api_key": char_api_key
-        or _first_config_value(
-            config,
-            ("openai_api_key",),
-            env_keys=("OPENAI_API_KEY",),
-        ),
-        "base_url": char_base_url
-        or _first_config_value(
-            config,
-            ("openai.base_url", "openai_base_url"),
-            env_keys=("OPENAI_BASE_URL",),
-        ),
-        "default_headers": None,
-    }
+    notice = f"{character_name or '???'}の応答生成に失敗しました"
+    try:
+        failure = classify_generation_error(error, provider=provider)
+    except Exception:
+        failure = None
+    if (
+        failure is None
+        or failure.kind == GenerationErrorKind.UNKNOWN
+        or not failure.user_message
+    ):
+        return f"[{notice}]"
+    return f"[{notice}: {failure.user_message}]"
 
 
 class GroupChatManager:
@@ -370,10 +176,22 @@ class GroupChatManager:
         user_id: str | None = None,
         session_id: str | None = None,
         project_id: str | None = None,
+        chat_route: dict[str, str] | None = None,
+        chat_route_source: str | None = None,
     ):
         self.config = config
         self.character_slugs = character_slugs
+        # The model the user selected for this chat (see
+        # ``resolve_group_chat_route``).  Characters without a provider/model
+        # of their own answer with it.
+        self.chat_route = dict(chat_route) if chat_route else None
+        self.chat_route_source = (
+            (chat_route_source or GROUP_ROUTE_SOURCE_SESSION_MAIN)
+            if self.chat_route
+            else None
+        )
         self._character_cache = {}
+        self.failed_speakers: set[str] = set()
         # API callers predating explicit identity arguments continue to work;
         # request-scoped turn context is used as the fallback below.
         self.user_id = user_id
@@ -464,6 +282,7 @@ class GroupChatManager:
         user_message: str,
         history: List[Dict[str, Any]],
         strategy: str = "round_robin",
+        source_message_id: str | None = None,
     ) -> List[Dict[str, Any]]:
         """各キャラクターの応答を順番に生成する
 
@@ -472,20 +291,88 @@ class GroupChatManager:
         """
         turn_order = self._get_turn_order(strategy)
         responses = []
-        accumulated_context = list(history)
+        from ..services.character_engine.service import prepare_turn, shared_group_history
+        from ..services.character_engine.store import encoded
+
+        self.character_turns = {}
+        self.failed_speakers.clear()
 
         for slug in turn_order:
-            char_data = await self._get_character(slug)
-            if not char_data:
+            turn = await prepare_turn(self.session_id, self.user_id, slug, source_message_id)
+            if turn is not None and not turn.present:
                 continue
-
-            # このキャラ用のプロンプト構築
-            prompt = self._build_character_prompt(
-                char_data, accumulated_context, user_message, responses
-            )
+            vellium = turn is not None and turn.engine == "vellium"
+            if not vellium:
+                char_data = await self._get_character(slug)
+                if not char_data:
+                    continue
+                prompt = self._build_character_prompt(char_data, [], "", [])
+            # Never put generated dialogue in system instructions. The group
+            # transcript may include turns missed by this speaker.
+            observed = [
+                {"speaker": r["character_name"], "content": r["content"]}
+                for r in responses if r["character_slug"] not in self.failed_speakers
+            ]
+            if turn is not None:
+                visible = turn.history[-50:]
+            elif self.session_id:
+                visible = await shared_group_history(self.session_id, self.user_id, source_message_id, slug)
+            else:
+                visible = history[-50:]
+            current = encoded({
+                "current_message": user_message, "previous_replies": observed,
+                "witnessed_history": visible,
+            })
 
             # LLM呼び出し（native runtimeで直接API呼び出し）
-            content = await self._call_llm(char_data, prompt)
+            if vellium:
+                from ..services import character_service
+                from ..services.character_engine import provider
+                from ..services.character_engine.store import conflict
+
+                with provider.speaker_response(turn):
+                    window = provider.current_window()
+                    if window is None:
+                        raise conflict()
+                    client = _GroupSpeaker(self, slug)
+                    window.verify(client)
+                    # Only a present speaker keeps this message's attachment text.
+                    provider.remember_attachments(window, user_message)
+                    # A long-lived manager can retain a different card or model
+                    # for this slug. Read the current route for this speaker only.
+                    char_data = await character_service.get_character_for_prompt(slug)
+                    if not char_data:
+                        raise conflict()
+                    # LoreBook keys: the witnessed history sent below, this message and
+                    # the replies this speaker heard in this round, never another's view.
+                    prompt = await window.instructions(
+                        client, card=char_data, lore_start=max(0, len(window.history) - 50),
+                        lore_extra=tuple(str(item["content"]) for item in observed),
+                    )
+                    from ..services.character_engine.tools import render, respond
+
+                    if window.tools is not None and window.tools.results:
+                        from ..services.character_engine.tools import RESULT_LABEL, result_block
+
+                        # Only this speaker's own finished requests, as data.
+                        current = f"{current}\n\n[{RESULT_LABEL}]\n{result_block(window.tools.results)}"
+
+                    async def speak(system, extra, window=window, client=client,
+                                    char_data=char_data, current=current):
+                        await window.check_before_send(client)
+                        # The Vellium instructions already include private state.
+                        return await self._call_llm(
+                            char_data, system, current + "\n\n" + render(extra) if extra else current,
+                        )
+
+                    content = await respond(window.tools, self.config, prompt, speak)
+            else:
+                content = await self._call_llm(char_data, prompt, turn.prompt(current) if turn else current)
+            content = without_speaker(content, char_data.get("name"), slug)
+            if not content:
+                self.failed_speakers.add(slug)
+            if turn is not None and slug not in self.failed_speakers:
+                self.character_turns[slug] = turn
 
             response = {
                 "character_slug": slug,
@@ -493,13 +380,6 @@ class GroupChatManager:
                 "content": content,
             }
             responses.append(response)
-            # 次のキャラのコンテキストに含める
-            accumulated_context.append(
-                {
-                    "role": "assistant",
-                    "content": f"[{char_data.get('name', slug)}]: {content}",
-                }
-            )
 
         return responses
 
@@ -522,6 +402,7 @@ class GroupChatManager:
         name = char_data.get("name", "")
         description = char_data.get("description", "")
         personality = char_data.get("personality_summary", "")
+        tone = char_data.get("tone", "")
         scenario = char_data.get("scenario", "")
         example_messages = char_data.get("example_messages", "")
         system_prompt = char_data.get("system_prompt", "")
@@ -539,6 +420,8 @@ class GroupChatManager:
             sections.append(f"\n## キャラクター設定\n{description}")
         if personality:
             sections.append(f"\n## 性格\n{personality}")
+        if tone:
+            sections.append(f"\n## 口調\n{tone}")
         if scenario:
             sections.append(f"\n## シナリオ\n{scenario}")
         if example_messages:
@@ -555,8 +438,30 @@ class GroupChatManager:
 
         return "\n".join(sections)
 
-    async def _call_llm(self, char_data, prompt):
+    async def _call_client(self, config, provider, model, effort, prompt, user_input) -> str:
+        """A model without the native transport answers through its own chat client."""
+        from ..services.ephemeral_llm import generate_ephemeral_text_with_llm_client
+        from ..services.session_llm_generation import cleanup_ephemeral_llm_client
+        from .manager import create_llm_client_for_target
+        from .route_billing import apply_main_route_billing
+
+        client = await asyncio.to_thread(
+            create_llm_client_for_target,
+            apply_main_route_billing(config, {"provider": provider, "model": model}),
+            provider=provider, model=model, effort=effort or "",
+            provider_options={"enable_tools": False, "lightweight_client": True, "ephemeral_session_client": True},
+        )
+        try:
+            client.current_session_id, client.session_user_id = self.session_id, self.user_id
+            return await generate_ephemeral_text_with_llm_client(
+                client, user_input, system_prompt=prompt, timeout_seconds=180, max_requests=1, raise_on_error=True,
+            )
+        finally:
+            await cleanup_ephemeral_llm_client(client)
+
+    async def _call_llm(self, char_data, prompt, user_input=""):
         """LLM APIを直接呼び出して応答を生成"""
+        provider_hint: str | None = None
         try:
             from .native_runtime import (
                 AgentDefinition,
@@ -592,13 +497,29 @@ class GroupChatManager:
                 or is_retired_model(raw_main_model)
                 else raw_main_model
             )
-            provider_model = _provider_model(self.config, persisted_provider)
-            persisted_model = (
-                character_model
-                or main_model
-                or provider_model
-                or canonical_model_for_provider(self.config, persisted_provider)
+            # Precedence: the Character's own provider/model, then the model
+            # the user selected for this chat (turn selection, then the
+            # conversation's persisted route), then the runtime Main route and
+            # finally the provider default.
+            chat_route = (
+                self.chat_route
+                if self.chat_route
+                and not character_model
+                and not str(char_data.get("provider") or "").strip()
+                else None
             )
+            if chat_route is not None:
+                persisted_provider = chat_route["provider"]
+                persisted_model = chat_route["model"]
+            else:
+                provider_model = _provider_model(self.config, persisted_provider)
+                persisted_model = (
+                    character_model
+                    or main_model
+                    or provider_model
+                    or canonical_model_for_provider(self.config, persisted_provider)
+                )
+            provider_hint = persisted_provider
             if not persisted_model or is_retired_model(persisted_model):
                 raise RuntimeError(
                     f"No safe model is configured for provider '{persisted_provider}'"
@@ -606,7 +527,9 @@ class GroupChatManager:
             provider = persisted_provider
             model = _normalized_model(persisted_model)
             route_source = (
-                "explicit_character_model"
+                self.chat_route_source or GROUP_ROUTE_SOURCE_SESSION_MAIN
+                if chat_route is not None
+                else "explicit_character_model"
                 if character_model
                 else "main_inherit"
                 if main_model
@@ -614,6 +537,11 @@ class GroupChatManager:
             )
             runtime_config = self.config
             transport_char_data = dict(char_data or {})
+            if chat_route is not None:
+                # A chat-selected route is served by its own provider; stale
+                # per-character endpoint/credential fields never apply to it.
+                transport_char_data.pop("base_url", None)
+                transport_char_data.pop("api_key", None)
 
             # Group chat historically called ``run_native_agent_once`` directly
             # and therefore bypassed the deployment resolver used by the normal
@@ -687,6 +615,12 @@ class GroupChatManager:
 
                     runtime_config = TargetConfig(self.config, overrides)
 
+            if provider not in _NATIVE_GROUP_PROVIDERS:
+                self.route_metadata = {"provider": provider, "model": str(model), "route_source": route_source}
+                return await self._call_client(
+                    runtime_config, provider, str(model),
+                    (chat_route or {}).get("reasoning_effort"), prompt, user_input,
+                )
             effective_provider, transport = _resolve_native_transport(
                 runtime_config,
                 provider,
@@ -709,6 +643,14 @@ class GroupChatManager:
                 effort = str(
                     _config_get(runtime_config, "openai.reasoning_effort", "") or ""
                 ).strip().lower()
+                if (
+                    chat_route is not None
+                    and chat_route.get("reasoning_effort")
+                    and chat_route["provider"] == effective_provider
+                    and chat_route["model"] == str(model).strip()
+                ):
+                    # The effort the user picked next to the chat's model.
+                    effort = chat_route["reasoning_effort"]
                 model_leaf = str(model).strip().lower().rsplit("/", 1)[-1]
                 if not effort and model_leaf.startswith("gpt-5.6-luna"):
                     effort = "max"
@@ -756,7 +698,7 @@ class GroupChatManager:
             try:
                 result = await run_native_agent_once(
                     agent,
-                    "",
+                    user_input,
                     api_key=transport.get("api_key"),
                     base_url=transport.get("base_url"),
                     default_headers=transport.get("default_headers"),
@@ -779,10 +721,13 @@ class GroupChatManager:
                     model=str(model),
                     started_at=started_at,
                 )
-                return result.final_output or ""
+                return result.final_output
             finally:
                 if consumer_lease is not None:
                     consumer_lease.release()
         except Exception as e:
             logger.error(f"グループチャットLLM呼び出し失敗: {e}")
-            return f"[{char_data.get('name', '???')}の応答生成に失敗しました]"
+            self.failed_speakers.add(char_data.get("slug") or "")
+            return group_response_failure_text(
+                char_data.get("name", "???"), e, provider=provider_hint
+            )

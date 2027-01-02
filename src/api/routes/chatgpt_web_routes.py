@@ -5,8 +5,9 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING
 
-from fastapi import Depends, FastAPI, HTTPException
-from fastapi.responses import JSONResponse
+from src.api.operations import Depends, Application
+from starlette.exceptions import HTTPException
+from starlette.responses import JSONResponse
 
 from ...llm.chatgpt_web_provider import (
     ChatGPTWebBusyError,
@@ -25,7 +26,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def register_chatgpt_web_routes(app: FastAPI, server: "WebChatServer") -> None:
+def register_chatgpt_web_routes(app: Application, server: "WebChatServer") -> None:
     require_auth = cookie_auth_dependency(server._enforce_cookie_auth)
 
     shutdown_hooks = getattr(server, "_shutdown_background_tasks", None)

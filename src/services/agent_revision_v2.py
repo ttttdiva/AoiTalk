@@ -17,6 +17,16 @@ from typing import Any
 
 _MISSING = object()
 
+
+async def latest_restoration(session, agent_id):
+    from sqlalchemy import select
+    from ..memory.models import AgentRevision
+
+    return (await session.execute(select(AgentRevision).where(
+        AgentRevision.agent_id == agent_id,
+        AgentRevision.idempotency_key.startswith("admin-restore:"),
+    ).order_by(AgentRevision.version.desc()).limit(1))).scalars().first()
+
 # The P2 role names are deliberately small and stable.  Work-role aliases are
 # retained so old callers can ask for a Subagent while a v2 revision resolves
 # the corresponding role route.
@@ -37,37 +47,6 @@ WORK_ROLE_TO_MODEL_ROLE: dict[str, str] = {
     "research": "research",
     "review": "review",
 }
-
-# This is the compatibility projection used when an old Team/Subagent call
-# reaches a v2 revision.  The first role is the canonical role for a legacy
-# Subagent.  The resolver still applies the revision's tool/authority gates.
-LEGACY_SUBAGENT_TO_MODEL_ROLE: dict[str, str] = {
-    "architecture_planner": "research",
-    "general_researcher": "research",
-    "code_explorer": "code",
-    "code_implementer": "code",
-    "code_reviewer": "review",
-    "general_worker": "chat",
-    "employee_operator": "chat",
-    "docs_operator": "chat",
-    "workspace_operator": "chat",
-    "project_operator": "chat",
-    "personal_private_adapter": "chat",
-    "ui_qa_worker": "review",
-}
-
-_MODEL_ROLE_ALIASES = {
-    "main": "chat",
-    "conversation": "chat",
-    "worker": "chat",
-    "planner": "research",
-    "researcher": "research",
-    "explorer": "code",
-    "code_worker": "code",
-    "reviewer": "review",
-    "summarizer": "summarize",
-}
-
 
 def _read(revision: Any, *names: str) -> Any:
     """Read one of the migration's accepted ORM/mapping spellings."""
@@ -123,6 +102,9 @@ def revision_tool_ids(revision: Any) -> list[str] | None:
     return result
 
 
+DELEGATE_POLICY_FIELDS = ("agents",)
+
+
 def revision_delegate_policy(revision: Any) -> dict[str, Any] | None:
     """Return a detached v2 ``delegate_policy`` object, or ``None`` for NULL."""
 
@@ -131,7 +113,9 @@ def revision_delegate_policy(revision: Any) -> dict[str, Any] | None:
         return None
     if not isinstance(value, Mapping):
         return {}
-    return copy.deepcopy(dict(value))
+    # Only the agents allowlist is a policy field.  Older immutable revisions
+    # may still carry retired keys; they are not part of the projection.
+    return {key: copy.deepcopy(value[key]) for key in DELEGATE_POLICY_FIELDS if key in value}
 
 
 def revision_v2_fields_present(revision: Any) -> bool:
@@ -149,12 +133,7 @@ def revision_v2_fields_present(revision: Any) -> bool:
 
 def model_role_for_work_role(role: Any) -> str:
     clean = str(role or "").strip().casefold()
-    return WORK_ROLE_TO_MODEL_ROLE.get(clean, _MODEL_ROLE_ALIASES.get(clean, clean))
-
-
-def model_role_for_legacy_subagent(subagent_id: Any) -> str | None:
-    clean = str(subagent_id or "").strip().casefold()
-    return LEGACY_SUBAGENT_TO_MODEL_ROLE.get(clean)
+    return WORK_ROLE_TO_MODEL_ROLE.get(clean, clean)
 
 
 def _config_get(config: Any, key: str, default: Any = None) -> Any:
@@ -212,9 +191,10 @@ def _route_from_legacy_main(
         override.get("model") if override is not None else _config_get(config, "llm_model", "")
     )
     selection_kind = _clean(_config_get(config, "llm_selection_kind", "")).casefold()
-    if provider == "routing-profile" or model == "free-team" or selection_kind == "routing_profile":
+    # edition:personal begin free-team
+    if provider == "routing-profile" or model == "free-team" or (override is None and selection_kind == "routing_profile"):
         pool_id = _clean(
-            _config_get(config, "routing_profiles.free-team.main_pool_id", "coordinator")
+            _config_get(config, "free_team.pool_id", "coordinator")
         ) or "coordinator"
         return {
             "kind": "pool",
@@ -222,6 +202,7 @@ def _route_from_legacy_main(
             "provider": "routing-profile",
             "model": "free-team",
         }
+    # edition:personal end free-team
 
     if not provider:
         provider = "openai"
@@ -259,6 +240,18 @@ def _route_from_legacy_main(
     }
     if effort:
         route["effort"] = effort
+    from ..llm.route_billing import main_billing_matches
+    billing = override.get("billing") == "paid" if override is not None else main_billing_matches(config, provider, model)
+    if provider in {"openai", "openrouter"} and billing:
+        route["billing"] = "paid"
+    # edition:personal begin free-team
+    if provider == "hiapi" and override is not None:
+        from src.jobs.team_composition import hiapi_campaign_route
+        if hiapi_campaign_route({**override, "provider": provider, "model": model}):
+            route.update(billing="free", campaign="hiapi-bf2026")
+        elif override.get("billing") == "paid":
+            route["billing"] = "paid"
+    # edition:personal end free-team
     return route
 
 
@@ -270,18 +263,16 @@ def _global_role_block(config: Any, role: str) -> Mapping[str, Any] | None:
     return value if isinstance(value, Mapping) else None
 
 
-def _global_chat_routes(
-    config: Any,
-    main_route_override: Mapping[str, Any] | None = None,
-) -> tuple[list[Any], bool]:
-    primary = _route_from_legacy_main(config, main_route_override)
-    block = _global_role_block(config, "chat") or {}
-    fallback_value = block.get("fallbacks", [])
-    if fallback_value is None:
-        fallback_value = []
-    if not isinstance(fallback_value, (list, tuple)):
-        return [primary], False
-    return [primary, *list(fallback_value)], block.get("allow_paid_fallback") is True
+# Non-chat roles without an explicit route start on this shared pool.
+ROLE_FREE_POOL: Mapping[str, str] = {
+    # edition:personal begin free-team
+    "summarize": "light",
+    "review": "coordinator",
+    "code": "coding",
+    "research": "heavy",
+    # edition:personal end free-team
+}
+FREE_POOL_SOURCE = "global_free_pool"
 
 
 def _global_role_routes(
@@ -289,16 +280,24 @@ def _global_role_routes(
     model_role: str,
     main_route_override: Mapping[str, Any] | None = None,
 ) -> tuple[list[Any], bool, str]:
-    chat_routes, chat_allow_paid = _global_chat_routes(config, main_route_override)
     if model_role == "chat":
-        return chat_routes, chat_allow_paid, "global"
+        return [_route_from_legacy_main(config, main_route_override)], False, "global"
     block = _global_role_block(config, model_role)
     if block is not None and "routes" in block:
         routes = _route_items(block)
         if routes:
             return routes, block.get("allow_paid_fallback") is True, "global"
-    # P1 role rows that are empty inherit the complete Chat route chain.
-    return chat_routes, chat_allow_paid, "inherit_chat"
+    pool_id = ROLE_FREE_POOL.get(model_role)
+    pooled = [{"kind": "pool", "pool_id": pool_id}] if pool_id else []
+    # A configured Go subscription supplies coding-agent capacity only.
+    # Explicit role routes above always retain precedence.
+    if model_role == "code":
+        from ..llm.opencode_go import PROVIDER, available, coding_routes
+        from ..jobs.team_composition import is_enabled
+        if available(config) and is_enabled(config, "api_llm", PROVIDER):
+            routes = coding_routes()
+            return [*routes, *pooled], False, "global"
+    return pooled, False, FREE_POOL_SOURCE
 
 
 def _override_block(overrides: Mapping[str, Any], model_role: str) -> tuple[Any, bool]:
@@ -320,14 +319,18 @@ def _normalize_route(config: Any, raw: Any) -> dict[str, Any]:
             "kind": "pool",
             "pool_id": pool_id,
             "provider": "routing-profile",
+            # edition:personal begin free-team
             "model": "free-team",
+            # edition:personal end free-team
         }
     provider = _clean(raw.get("provider")).casefold()
     model = _clean(raw.get("model"))
     if not provider or not model:
         raise ValueError("agent route is missing provider/model")
+    # edition:personal begin personal-ai
     if provider == "muse-remote" and model != "muse-chat":
         raise ValueError("muse-remote routes require model muse-chat")
+    # edition:personal end personal-ai
     result: dict[str, Any] = {
         "kind": "llm",
         "provider": provider,
@@ -336,23 +339,21 @@ def _normalize_route(config: Any, raw: Any) -> dict[str, Any]:
     effort = _clean(raw.get("effort") or raw.get("reasoning_effort"))
     if effort:
         result["effort"] = effort
+    if provider in {"openai", "openrouter"} and raw.get("billing") == "paid":
+        result["billing"] = "paid"
+    stray_campaign = "campaign" in raw
+    # edition:personal begin free-team
+    if provider == "hiapi":
+        from src.jobs.team_composition import hiapi_campaign_route
+        if hiapi_campaign_route({**raw, "provider": provider, "model": model}):
+            result.update(billing="free", campaign="hiapi-bf2026")
+        elif raw.get("billing") == "paid":
+            result["billing"] = "paid"
+        stray_campaign = False
+    # edition:personal end free-team
+    if stray_campaign:
+        raise ValueError("campaign is not supported for this provider")
     return result
-
-
-def _acting_subagent_id(revision: Any, model_role: str, role: str) -> str:
-    allowed = _read(revision, "allowed_subagent_ids")
-    values = allowed if isinstance(allowed, (list, tuple, set, frozenset)) else ()
-    preferred = {
-        "research": ("architecture_planner", "general_researcher", "general_worker", "employee_operator"),
-        "code": ("code_explorer", "code_implementer", "workspace_operator", "general_worker", "employee_operator"),
-        "review": ("code_reviewer", "general_researcher", "architecture_planner", "employee_operator"),
-        "chat": ("employee_operator", "general_worker", "docs_operator", "workspace_operator", "employee_operator"),
-    }.get(model_role, ())
-    allowed_clean = {str(item).strip() for item in values if str(item).strip()}
-    for candidate in preferred:
-        if candidate in allowed_clean:
-            return candidate
-    return str(role or model_role).strip() or model_role
 
 
 def revision_role_fallback_policy(revision: Any, role: Any) -> tuple[str, ...] | None:
@@ -368,7 +369,10 @@ def revision_role_fallback_policy(revision: Any, role: Any) -> tuple[str, ...] |
     block, present = _override_block(overrides, model_role)
     if not present or not isinstance(block, Mapping):
         return None
-    return normalize_fallback_on(block.get("fallback_on"))
+    saved = block.get("fallback_on")
+    if isinstance(saved, list):
+        saved = [code for code in saved if code != "authentication"]
+    return normalize_fallback_on(saved)
 
 
 def revision_role_route_candidates(
@@ -384,6 +388,9 @@ def revision_role_route_candidates(
     if model_role not in {"chat", "summarize", "code", "review", "research"}:
         raise ValueError("unknown agent role")
     overrides = revision_model_overrides(revision)
+    if overrides is not None and isinstance(overrides.get("specialty_team"), str):
+        from src.jobs.team_composition import specialty_routes
+        return specialty_routes(config, overrides["specialty_team"]), False, "specialty_team"
     if overrides is not None:
         block, present = _override_block(overrides, model_role)
         if present:
@@ -405,37 +412,36 @@ def revision_role_route_candidates(
             routes, allow_paid, source = _global_role_routes(
                 config, model_role, main_route_override
             )
-            chat_block, chat_present = _override_block(overrides, "chat")
-            if source == "inherit_chat" and chat_present and _route_items(chat_block):
-                # An empty role inherits this Agent's chat model, not the
-                # global one, when the Agent overrides chat.
-                return revision_role_route_candidates(
-                    config, revision, "chat", main_route_override=main_route_override
-                )[0:2] + ("inherit_chat",)
     else:
         routes, allow_paid, source = _global_role_routes(
             config, model_role, main_route_override
         )
-    normalized = [_normalize_route(config, route) for route in routes]
+    normalized = [_normalize_route(config, raw) for raw in routes]
     if not normalized:
         raise ValueError("agent role has no routes")
+    if model_role == "chat" and source == "agent":
+        from .front_desk_routes import aoidots_order
+        normalized = aoidots_order(config, normalized)
     return normalized, allow_paid, source
 
 
-def revision_chat_route_candidates(
+def revision_role_primary_count(
     config: Any,
     revision: Any,
+    role: Any,
     *,
     main_route_override: Mapping[str, Any] | None = None,
-) -> tuple[list[dict[str, Any]], bool, str]:
-    """Return Chat candidates for the request-local LLM fallback boundary."""
-
-    return revision_role_route_candidates(
-        config,
-        revision,
-        "chat",
-        main_route_override=main_route_override,
+) -> int:
+    """Return the number of primary routes in the effective candidate list."""
+    candidates, _, source = revision_role_route_candidates(
+        config, revision, role, main_route_override=main_route_override
     )
+    count = 1
+    if source == "agent":
+        block, _ = _override_block(revision_model_overrides(revision), model_role_for_work_role(role))
+        if isinstance(block, Mapping):
+            count = block.get("primary_count", 1)
+    return min(count, len(candidates))
 
 
 def _strict_route(route: Mapping[str, Any]) -> dict[str, Any]:
@@ -455,6 +461,20 @@ def _strict_route(route: Mapping[str, Any]) -> dict[str, Any]:
     effort = _clean(route.get("effort") or route.get("reasoning_effort"))
     if effort:
         result["effort"] = effort
+    if provider in {"openai", "openrouter"} and route.get("billing") == "paid":
+        result["billing"] = "paid"
+    stray_campaign = "campaign" in route
+    # edition:personal begin free-team
+    if provider == "hiapi":
+        from src.jobs.team_composition import hiapi_campaign_route
+        if hiapi_campaign_route({**route, "provider": provider, "model": model_text}):
+            result.update(billing="free", campaign="hiapi-bf2026")
+        elif route.get("billing") == "paid":
+            result["billing"] = "paid"
+        stray_campaign = False
+    # edition:personal end free-team
+    if stray_campaign:
+        raise ValueError("campaign is not supported for this provider")
     return result
 
 
@@ -471,7 +491,7 @@ def resolve_agent_role_route_v2(
     callers receive ``(None, "legacy")`` and may display the legacy pins.
     Otherwise the first candidate is returned in the strict provider-neutral
     route shape and the source is one of ``agent``, ``global`` or
-    ``inherit_chat``.
+    ``global_free_pool``.
     """
     role_name = _clean(role).casefold()
     if not role_name:
@@ -502,6 +522,8 @@ def resolve_agent_role_route_v2(
         )
     except ValueError as exc:
         raise AgentModelRouteError("agent_route_model_unavailable") from exc
+    if not candidates:
+        raise AgentModelRouteError("agent_route_model_unavailable")
     primary = candidates[0]
     provider = _clean(primary.get("provider")).casefold()
     if provider not in ROUTABLE_PROVIDERS:
@@ -514,15 +536,15 @@ def resolve_agent_role_route_v2(
 
 
 __all__ = [
-    "LEGACY_SUBAGENT_TO_MODEL_ROLE",
+    "FREE_POOL_SOURCE",
+    "ROLE_FREE_POOL",
     "WORK_ROLE_TO_MODEL_ROLE",
-    "model_role_for_legacy_subagent",
     "model_role_for_work_role",
     "resolve_agent_role_route_v2",
-    "revision_chat_route_candidates",
     "revision_delegate_policy",
     "revision_model_overrides",
     "revision_role_route_candidates",
+    "revision_role_primary_count",
     "revision_role_fallback_policy",
     "revision_tool_ids",
     "revision_v2_fields_present",

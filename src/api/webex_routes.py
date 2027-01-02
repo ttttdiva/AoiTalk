@@ -6,8 +6,10 @@ from typing import Any, Optional
 from urllib.parse import urlparse
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import HTMLResponse
+from src.api.operations import Operations, Depends
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
 from ..services.webex_service import WebexService, WebexServiceError
@@ -29,8 +31,8 @@ def create_webex_router(
     get_user_from_request,
     require_auth_dependency,
     config: Any | None = None,
-) -> APIRouter:
-    router = APIRouter(prefix="/api/webex", tags=["webex"])
+) -> Operations:
+    router = Operations(prefix="/api/webex", tags=["webex"])
     service = WebexService(config=config)
 
     async def _current_user(request: Request) -> dict[str, Any]:

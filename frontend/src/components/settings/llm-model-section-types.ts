@@ -1,4 +1,5 @@
 import { formatBytes } from "@/lib/utils";
+import { FREE_CLOUD_KEYED_PROVIDERS, FREE_CLOUD_PROVIDERS } from "@/lib/free-cloud-providers";
 import type { LlmDeploymentMetadata } from "@/lib/llm-provider-visibility";
 export type { LlmDeploymentMetadata } from "@/lib/llm-provider-visibility";
 
@@ -1053,12 +1054,14 @@ export interface LlmModelCatalogResponse {
   deployment?: LlmDeploymentMetadata | null;
 }
 
-export interface LlmEngineResponse {
+/** POST /llm/provider-settings: 接続設定の保存結果。会話のモデル（main）は変わらない。 */
+export interface LlmProviderSettingsResponse {
   success?: boolean;
   provider: string;
   model: string;
+  applied_to_main?: boolean;
+  main?: { provider: string; model: string };
   llama_cpp?: LlamaCppModelRootState;
-  deployment?: LlmDeploymentMetadata | null;
   message?: string;
 }
 
@@ -1072,6 +1075,7 @@ export interface StrataSetupRequest {
     gguf_dir?: string;
     context_size?: number;
     vision?: "none" | "cpu" | "gpu";
+    mtp_enabled?: boolean;
     port?: number;
     auto_start?: boolean;
   };
@@ -1086,6 +1090,8 @@ export interface LocalRuntimeStatus {
     auto_start: boolean;
     operator_only: boolean;
     setup_notice: string;
+    offline_prepare?: boolean;
+    mtp_enabled?: boolean;
     source_revision: string;
     source_url: string;
   } | null;
@@ -1255,6 +1261,7 @@ export interface ModelRoutingSettings {
       api_key?: string;
     };
     clip_ingest?: ModelRouteSettings & { base_url?: string; api_key?: string };
+    clip_ingest_strong?: ModelRouteSettings & { base_url?: string; api_key?: string };
     project_automation?: ModelRouteSettings & { base_url?: string; api_key?: string };
     video?: ModelRouteSettings & { base_url?: string; api_key?: string };
   };
@@ -1378,6 +1385,12 @@ export const EXTERNAL_AGENT_PROVIDERS = new Set([
   "deepinfra",
   "gemini",
   "kimi",
+  "hiapi",
+  "opencode-go",
+  "mistral",
+  "mistral-vibe-cli",
+  "opencode-free-cli",
+  ...FREE_CLOUD_PROVIDERS,
   "antigravity-cli",
   "claude-cli",
   "codex-cli",
@@ -1385,6 +1398,7 @@ export const EXTERNAL_AGENT_PROVIDERS = new Set([
 ]);
 
 export const CONNECTION_SETTINGS_PROVIDERS = new Set([
+  ...FREE_CLOUD_KEYED_PROVIDERS,
   "ollama",
   "openai_compatible_local",
   "openrouter",
@@ -1392,6 +1406,7 @@ export const CONNECTION_SETTINGS_PROVIDERS = new Set([
   "deepinfra",
   "sglang",
   "kimi",
+  "hiapi",
 ]);
 
 export const REASONING_EFFORT_PROVIDERS = new Set([
@@ -1409,6 +1424,10 @@ export const API_KEY_REQUIRED_PROVIDERS = new Set([
   "deepseek",
   "deepinfra",
   "kimi",
+  "hiapi",
+  "opencode-go",
+  "mistral",
+  ...FREE_CLOUD_KEYED_PROVIDERS,
 ]);
 
 export const MODEL_PAGE_SIZE = 24;
@@ -1420,7 +1439,7 @@ export async function pyFetch<T = unknown>(path: string, init?: RequestInit): Pr
     ...init,
   });
   if (!res.ok) {
-    const detail: unknown = await res.json().catch(() => ({ detail: res.statusText }));
+    const detail: unknown = await res.json().catch(() => ({}));
     const asRecord = detail && typeof detail === "object" ? detail as Record<string, unknown> : {};
     const raw = asRecord.detail ?? asRecord.message ?? asRecord.errors;
     const message = typeof raw === "string"
@@ -1428,7 +1447,9 @@ export async function pyFetch<T = unknown>(path: string, init?: RequestInit): Pr
       : raw
         ? JSON.stringify(raw)
         : res.statusText;
-    throw new Error(message || `API Error: ${res.status}`);
+    const error = new Error(message || `API Error: ${res.status}`);
+    if (typeof asRecord.detail === "string") Object.assign(error, { detail: asRecord.detail });
+    throw error;
   }
   return res.json();
 }
@@ -1472,7 +1493,7 @@ export function modelSourceLabel(item: LlmModelOption): string | null {
 export function modelSummary(item: LlmModelOption): string {
   if (item.description) return item.description;
   if (item.server_label && item.base_url) return `${item.server_label} ${item.base_url}`;
-  if (item.context_length) return `context ${item.context_length}`;
+  if (item.context_length) return `扱える長さ ${Number(item.context_length).toLocaleString("ja-JP")} トークン`;
   if (item.details) {
     return `${item.details.parameter_size || "-"} / ${item.details.quantization_level || "-"} / ${formatBytes(item.size)}`;
   }
@@ -1523,11 +1544,6 @@ export function reasoningEffortOptionsForModel(
   const modelOptions = provider?.models.find((item) => item.id === modelId)?.reasoning_effort_options;
   if (modelOptions?.length) return modelOptions;
   return provider?.settings?.reasoning_effort_options ?? [];
-}
-
-export function modelOptionSettings(option: LlmModelOption | null | undefined): ProviderSettingsDraft | undefined {
-  if (!option?.base_url) return undefined;
-  return { base_url: option.base_url };
 }
 
 export function defaultModeForOptions(options: string[] | undefined, preferred = "medium"): string {
@@ -1595,3 +1611,7 @@ export function buildProjectAutomationDraft(
     inherit,
   };
 }
+
+/** Whether the local runtime setup has completed for the selected model. */
+export function localRuntimePrepared(status: LocalRuntimeStatus | null | undefined): boolean { return status?.prepared === true; }
+export function strataRuntimePrepared(status: LocalRuntimeStatus | null | undefined): boolean { return Boolean(status?.done && localRuntimePrepared(status)); }

@@ -98,7 +98,7 @@ test.describe(
             "link",
             {
               name:
-                /Connections/u,
+                /外部連携/u,
             },
           ),
         ).toHaveAttribute(

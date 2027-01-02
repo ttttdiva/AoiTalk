@@ -22,14 +22,16 @@ from typing import Any, AsyncIterator, Mapping
 import httpx
 
 from .outbound_privacy_service import EgressDescriptor, OutboundPrivacyGateway
+from .jev_usage import schedule_usage
 
 JEV_ENDPOINT = "https://api.typesafe.ai/v1/systemone"
-JEV_DEFAULT_MODEL = "jev-1.13.0"
+JEV_DEFAULT_MODEL = "jev-1.14.0"
 MAX_REQUEST_BYTES = 48_000
 MAX_STATE_QUESTION_BYTES = 24_000
 MAX_RESPONSE_BYTES = 131_072
 
 _PURPOSE_DESCRIPTORS = {
+    "clip_ingest": {"action": "jev_clip_ingest_decision", "tool": "clip_ingest", "source_kind": "clip_ingest_decision"},
     "verification": {
         "action": "jev_completion_verification",
         "tool": "agentic_completion",
@@ -50,16 +52,13 @@ _PURPOSE_DESCRIPTORS = {
         "tool": "load_tool_pack",
         "source_kind": "tool_pack_decision",
     },
-    "memory": {
-        "action": "jev_memory_relevance",
-        "tool": "scoped_memory",
-        "source_kind": "memory_relevance",
-    },
+    # edition:personal begin free-team
     "routing": {
         "action": "jev_model_route",
         "tool": "free_team",
         "source_kind": "free_team_routing",
     },
+    # edition:personal end free-team
     "chat_intent": {
         "action": "jev_chat_intent_candidates",
         "tool": "chat_intent_candidates",
@@ -346,14 +345,22 @@ class JevDecision:
     output_tokens: int = 0
 
 
-def parse_decision(data: Any, questions: dict[str, Any]) -> JevDecision:
+def parse_decision(
+    data: Any, questions: dict[str, Any], *, expected_model: str | None = None
+) -> JevDecision:
     """Validate every answer against the caller-owned closed answer space."""
     if not isinstance(data, dict) or not isinstance(data.get("answers"), dict):
         raise JevError("jev_invalid_response")
     if set(data["answers"]) != set(questions):
         raise JevError("jev_invalid_response")
     model = data.get("model")
-    if not isinstance(model, str) or not re.fullmatch(r"jev-[\w.\-]{1,72}", model):
+    if not isinstance(model, str):
+        raise JevError("jev_invalid_response")
+    if expected_model is None:
+        valid_model = re.fullmatch(r"jev-[\w.\-]{1,72}", model) is not None
+    else:
+        valid_model = model == expected_model
+    if not valid_model:
         raise JevError("jev_invalid_response")
     for key, question in questions.items():
         answer = data["answers"][key]
@@ -424,7 +431,14 @@ class JevDecisionService:
         transport: httpx.AsyncBaseTransport | None = None,
         purpose: str = "browser",
         client_pool: JevClientPool | None = None,
+        state_question_limit: int = MAX_STATE_QUESTION_BYTES,
     ) -> None:
+        if (
+            type(state_question_limit) is not int
+            or not MAX_STATE_QUESTION_BYTES <= state_question_limit <= MAX_REQUEST_BYTES
+        ):
+            raise JevError("jev_invalid_size_limit")
+        self.state_question_limit = state_question_limit
         if not isinstance(model, str) or not re.fullmatch(r"jev-[\w.\-]{1,72}", model):
             raise JevError("jev_invalid_model")
         if type(max_retries) is not int or not 0 <= max_retries <= 2:
@@ -507,6 +521,12 @@ class JevDecisionService:
                 yield client
 
     async def evaluate(self, state: Any, questions: dict[str, Any]) -> JevDecision:
+        # Metered self-pay stays off, but the confirmed monthly free
+        # campaign credit is not self-pay: admit inside that credit
+        # and close again once it is exhausted.
+        from .jev_usage import credit_admission
+        if not await credit_admission():
+            raise JevError("jev_metered_billing_disabled")
         key = str(os.environ.get("JEV_API_KEY", "")).strip()
         if not key:
             raise JevError("jev_credential_missing")
@@ -519,7 +539,7 @@ class JevDecisionService:
         payload = json.loads(
             _encoded({"model": self.model, "state": state, "questions": questions})
         )
-        self._validate_size(payload)
+        self._validate_size(payload, self.state_question_limit)
         purpose = _PURPOSE_DESCRIPTORS[self.purpose]
         descriptor = EgressDescriptor(
             action=purpose["action"],
@@ -559,7 +579,7 @@ class JevDecisionService:
                         original["criteria"]
                     ):
                         raise JevError("jev_egress_binding_changed")
-                self._validate_size(final)
+                self._validate_size(final, self.state_question_limit)
                 if key in _encoded(final).decode("utf-8"):
                     raise JevError("jev_credential_in_payload")
                 self.attempts += 1
@@ -660,6 +680,8 @@ class JevDecisionService:
                                 (perf_counter() - started) * 1000
                                 - (evaluation_provider_ms - previous_provider_ms),
                             )
+                    # Successful provider usage is billable even if local answer validation fails.
+                    schedule_usage(raw, requested_model=self.model, purpose=self.purpose)
                     decision = parse_decision(raw, questions)
                     self.input_tokens += decision.input_tokens
                     self.output_tokens += decision.output_tokens
@@ -680,12 +702,14 @@ class JevDecisionService:
         raise JevError("jev_retry_exhausted")
 
     @staticmethod
-    def _validate_size(payload: dict[str, Any]) -> None:
+    def _validate_size(
+        payload: dict[str, Any], limit: int = MAX_STATE_QUESTION_BYTES
+    ) -> None:
         if len(_encoded(payload)) > MAX_REQUEST_BYTES:
             raise JevError("jev_request_too_large")
         state_bytes = len(_encoded(payload["state"]))
         if any(
-            state_bytes + len(_encoded(q)) > MAX_STATE_QUESTION_BYTES
+            state_bytes + len(_encoded(q)) > limit
             for q in payload["questions"].values()
         ):
             raise JevError("jev_state_too_large")

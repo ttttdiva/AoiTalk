@@ -8,18 +8,31 @@ import {
 } from "@aoitalk/seethrough-rig-runtime";
 import { useCurrentUserId } from "@/components/providers/swr-global-provider";
 import { Button } from "@/components/ui/button";
-import { rigRequest } from "@/lib/seethrough-rig/api";
+import {
+  RigRequestError,
+  rigLoadFailure,
+  rigRequest,
+  type RigLoadFailure,
+} from "@/lib/seethrough-rig/api";
 import {
   playbackSettingsUrl,
   useRigPlaybackSettings,
   type PlaybackSettingsView,
 } from "@/lib/seethrough-rig/playback-settings";
 import { RigCanvas } from "./character-animation";
+import { PlaybackUnavailable } from "./playback-unavailable";
 
 type Props = {
   characterId: string;
   revision: string;
   canvas: ComponentProps<typeof RigCanvas>;
+  /** Bump to discard the session (for example after the model package is imported again). */
+  resetKey?: number;
+  /**
+   * The server said this model's files are gone or unusable (message), or the model
+   * loaded fine (null). Not called while the outcome is still unknown.
+   */
+  onUnavailable?: (message: string | null) => void;
 };
 type Draft = {
   settings: PlaybackSettings;
@@ -50,7 +63,9 @@ function SharedPlaybackControls({
     null,
   );
   const change = useRef(onChange);
-  change.current = onChange;
+  useEffect(() => {
+    change.current = onChange;
+  }, [onChange]);
   useEffect(() => {
     if (!container.current) return;
     const instance = createPlaybackSettingsPanel(container.current, {
@@ -80,7 +95,7 @@ export function PlaybackSettingsPreview(props: Props) {
   const owner = useCurrentUserId();
   return (
     <PlaybackSettingsPreviewSession
-      key={`${owner}:${props.characterId}:${props.revision}`}
+      key={`${owner}:${props.characterId}:${props.revision}:${props.resetKey ?? 0}`}
       {...props}
     />
   );
@@ -89,6 +104,7 @@ function PlaybackSettingsPreviewSession({
   characterId,
   revision,
   canvas,
+  onUnavailable,
 }: Props) {
   const {
     data,
@@ -100,8 +116,26 @@ function PlaybackSettingsPreviewSession({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [saved, setSaved] = useState(false);
+  const [canvasFailure, setCanvasFailure] = useState<RigLoadFailure | null>(null);
+  const [saveMissing, setSaveMissing] = useState<string | null>(null);
   const request = useRef<AbortController | null>(null);
   useEffect(() => () => request.current?.abort(), []);
+  // Definitive answers ("the files are gone") are told apart from a flaky connection:
+  // the first disables every use/save control, the second offers a reload.
+  const settingsFailure = loadError
+    ? rigLoadFailure(loadError, "再生設定を取得できません。再読込してください。")
+    : null;
+  const unavailableMessage =
+    (settingsFailure?.unavailable ? settingsFailure.message : null) ??
+    (canvasFailure?.unavailable ? canvasFailure.message : null) ??
+    saveMissing;
+  const report = useRef(onUnavailable);
+  useEffect(() => {
+    report.current = onUnavailable;
+  }, [onUnavailable]);
+  useEffect(() => {
+    if (unavailableMessage) report.current?.(unavailableMessage);
+  }, [unavailableMessage]);
   const settings = (draft?.settings ?? data?.effective) as
     | PlaybackSettings
     | undefined;
@@ -143,6 +177,8 @@ function PlaybackSettingsPreviewSession({
       setSaved(true);
     } catch (e) {
       if (!controller.signal.aborted) {
+        if (e instanceof RigRequestError && e.status === 404)
+          setSaveMissing(rigLoadFailure(e).message);
         setError(e instanceof Error ? e.message : "再生設定を保存できません");
         // Keep the unsaved preview/base revision. Cancel can adopt the latest saved version.
         void mutate();
@@ -162,6 +198,7 @@ function PlaybackSettingsPreviewSession({
     setSaved(false);
     setError("");
   }
+  if (unavailableMessage) return <PlaybackUnavailable message={unavailableMessage} />;
   return (
     <section aria-label="再生設定" className="min-w-0 space-y-3">
       <header className="space-y-1">
@@ -184,6 +221,11 @@ function PlaybackSettingsPreviewSession({
             onCapabilities={(value) => {
               setCaps(value as unknown as RuntimeCapabilities);
               canvas.onCapabilities?.(value);
+            }}
+            onLoadState={(state) => {
+              setCanvasFailure(state.ok ? null : state);
+              if (state.ok) report.current?.(null);
+              canvas.onLoadState?.(state);
             }}
           />
         </section>
@@ -280,9 +322,9 @@ function PlaybackSettingsPreviewSession({
             {draft ? "未保存の変更があります" : "再生設定を保存しました"}
           </p>
         )}
-        {(error || loadError) && (
+        {(error || settingsFailure) && (
           <p role="alert" className="text-xs text-destructive">
-            {error || "再生設定を取得できません"}{" "}
+            {error || settingsFailure?.message}{" "}
             <button type="button" onClick={() => void mutate()}>
               再読込
             </button>

@@ -28,8 +28,10 @@ from datetime import datetime
 from typing import Any, ClassVar, Dict, List, Optional, Tuple
 
 from .command_executor import (
+    broad_stop_refusal,
     build_process_group_kwargs,
-    build_shell_command,
+    host_command,
+    host_places,
     resolve_shell_name,
     terminate_process_tree,
 )
@@ -114,6 +116,10 @@ run_scope_fingerprint = compute_scope_fingerprint
 
 class BackgroundJobError(Exception):
     """バックグラウンドジョブ操作の失敗"""
+
+
+class BroadStopRefusedError(BackgroundJobError):
+    """名前などでプロセスをまとめて止めるコマンドなので起動しなかった"""
 
 
 class _RingBuffer:
@@ -474,20 +480,11 @@ class BackgroundJobRegistry:
         """
         try:
             from ...security.agent_run_scope import RunScopeViolation, get_current_run_scope
-            from ...security.harness_execution_scope import resolve_command_backend_kind
         except ImportError:  # pragma: no cover - defensive for stripped builds
             RunScopeViolation = None  # type: ignore[assignment]
             get_current_run_scope = lambda: None  # type: ignore[assignment]
-            resolve_command_backend_kind = lambda **_kwargs: None  # type: ignore[assignment]
 
         scope = get_current_run_scope()
-        upper = None
-        try:
-            from ...security.harness_execution_scope import get_current_harness_execution_scope
-
-            upper = get_current_harness_execution_scope()
-        except ImportError:  # pragma: no cover - defensive stripped builds
-            pass
         scoped_buffer_bytes = self.buffer_bytes
         scoped_owner_metadata: tuple[str, str, str] | None = None
         backend_kind = None
@@ -497,20 +494,7 @@ class BackgroundJobRegistry:
             # In particular, an empty/malformed run_id must fail closed rather
             # than being normalised into the legacy ``owner_run_id=None`` path.
             scoped_owner_metadata = self._scope_metadata(scope)
-            try:
-                backend_kind = resolve_command_backend_kind(
-                    run_scope=scope,
-                    harness_scope=upper,
-                )
-                limits = getattr(upper, "resource_limits", None)
-                scoped_buffer_bytes = min(
-                    self.buffer_bytes,
-                    max(1, int(getattr(limits, "max_output_bytes", self.buffer_bytes))),
-                )
-                raw_timeout = getattr(limits, "max_background_seconds", None)
-                timeout_seconds = max(0.1, float(raw_timeout)) if raw_timeout is not None else None
-            except (ImportError, TypeError, ValueError):
-                raise BackgroundJobError("scoped command backend selection failed") from None
+            backend_kind = scope.backend_kind
             # Launch-time narrowing by an active request-local command budget
             # (remaining absolute task deadline); never refreshed on reads.
             from ...llm.generation_budget import bounded_command_timeout
@@ -521,6 +505,7 @@ class BackgroundJobRegistry:
             except (TimeoutError, GenerationCancelled):
                 raise BackgroundJobError("タスクの制限時間を超過したため、バックグラウンド実行を起動しませんでした。") from None
         scoped_backend = None
+        trash_env: Dict[str, str] = {}
         if scope is not None:
             try:
                 cwd = str(scope.assert_command_cwd_allowed(cwd))
@@ -531,7 +516,7 @@ class BackgroundJobRegistry:
                     raise BackgroundJobError("native_windows background execution requires Windows")
                 try:
                     shell_name = resolve_shell_name(shell)
-                    argv = build_shell_command(command, shell)
+                    argv, trash_env = host_command(command, shell, scope)
                 except ValueError as exc:
                     raise BackgroundJobError(str(exc)) from exc
             elif backend_kind == "wsl_bwrap":
@@ -568,12 +553,15 @@ class BackgroundJobRegistry:
         else:
             try:
                 shell_name = resolve_shell_name(shell)
-                argv = build_shell_command(command, shell)
+                argv, trash_env = host_command(command, shell, scope)
             except ValueError as e:
                 raise BackgroundJobError(str(e)) from e
 
             if cwd is not None and not os.path.isdir(cwd):
                 raise BackgroundJobError(f"作業ディレクトリが存在しません: {cwd}")
+
+        if refused := broad_stop_refusal(command, shell):
+            raise BroadStopRefusedError(refused)
 
         with self._lock:
             running = self._running_count()
@@ -583,7 +571,7 @@ class BackgroundJobRegistry:
                     "stop_command で不要なジョブを停止してください。"
                 )
 
-        env = build_aoitalk_subprocess_env()
+        env = {**build_aoitalk_subprocess_env(inherit_keys=() if scoped_backend is not None else host_places(scope)), **trash_env}
         env["PYTHONUNBUFFERED"] = "1"
 
         # 停止時にプロセスツリーごと確実に殺せるよう、独立したグループで起動する
@@ -604,6 +592,8 @@ class BackgroundJobRegistry:
         try:
             if scoped_backend is not None:
                 scoped_scope, backend = scoped_backend
+                from ...services.shared_resources.command import mark_unowned_command_attempt
+                mark_unowned_command_attempt()
                 process = backend.spawn(
                     scoped_scope,
                     command,
@@ -619,7 +609,8 @@ class BackgroundJobRegistry:
                     },
                 )
             else:
-                process = subprocess.Popen(
+                from ...services.shared_resources.command import spawn_command_process
+                process = spawn_command_process(
                     argv,
                     cwd=cwd,
                     stdin=subprocess.PIPE,

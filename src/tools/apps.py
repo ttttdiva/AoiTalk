@@ -94,6 +94,7 @@ from ..services.app_storage import (
     remove_app_instance,
     remove_app_source_and_artifacts,
     resolve_app_artifact_file,
+    resolve_recorded_app_path,
     resolve_app_file,
     resolve_workspace_file,
     sha256_file,
@@ -595,10 +596,10 @@ def build_app_tool_definitions(
         requested_project_uuid = _uuid(requested_project_id, "project_id") if requested_project_id else None
         if job.project_id is None:
             if requested_project_uuid is not None:
-                raise PermissionError("JobのProject scopeが一致しません")
+                raise PermissionError("処理のProject scopeが一致しません")
             return
         if requested_project_uuid is not None and job.project_id != requested_project_uuid:
-            raise PermissionError("JobのProject scopeが一致しません")
+            raise PermissionError("処理のProject scopeが一致しません")
         app_service = AppService()
         if not await app_service.project_access(
             session,
@@ -606,7 +607,7 @@ def build_app_tool_definitions(
             user_id=_ctx_user_id(runtime_context),
             user_role=_ctx_user_role(runtime_context),
         ):
-            raise PermissionError("JobのProjectを閲覧できません")
+            raise PermissionError("処理のProjectを閲覧できません")
         binding = await session.scalar(select(ProjectApp).where(
             ProjectApp.project_id == job.project_id,
             ProjectApp.app_id == job.app_id,
@@ -1314,14 +1315,14 @@ def build_app_tool_definitions(
         async with _authorized_app(runtime_context, required="viewer") as (session, app, _permission):
             job = await session.scalar(select(AppJob).where(AppJob.id == _uuid(job_id, "job_id"), AppJob.app_id == app.id).limit(1))
             if not job:
-                return {"job_id": job_id, "logs": ""}
+                raise ValueError("Job not found")
             await _assert_job_scope(session, job)
             if not job.log_path:
                 return {"job_id": job_id, "logs": ""}
-            log_path = Path(job.log_path).resolve()
+            log_path = resolve_recorded_app_path(job.log_path, workspace_root=workspace_root)
             roots = [get_app_workspace_path(app.id, workspace_root=workspace_root).resolve()]
             if job.project_id:
-                roots.append(ensure_app_instance(job.project_id, app.id, workspace_root=workspace_root).resolve())
+                roots.append(get_app_instance_path(job.project_id, app.id, workspace_root=workspace_root).resolve())
             if not any(log_path == root or root in log_path.parents for root in roots):
                 raise PermissionError("Job log path is outside App scope")
             return {"job_id": job_id, "logs": log_path.read_text(encoding="utf-8") if log_path.exists() else ""}
@@ -1712,7 +1713,7 @@ def build_app_tool_definitions(
                     AppJob.status.in_({"queued", "running"}),
                 ).with_for_update().limit(1))
                 if active_job is not None:
-                    raise PermissionError("実行中または待機中のApp Jobがあるためbindingを変更できません")
+                    raise PermissionError("実行中または待機中のアプリの処理があるためbindingを変更できません")
                 if binding_mode not in {"development", "installed"}:
                     raise ValueError("binding_mode が不正です")
                 release_uuid = _uuid(installed_release_id, "installed_release_id") if installed_release_id else None
@@ -1794,7 +1795,7 @@ def build_app_tool_definitions(
                     AppJob.status.in_({"queued", "running"}),
                 ).with_for_update().limit(1))
                 if active_job is not None:
-                    raise PermissionError("実行中または待機中のApp JobがあるためProjectから外せません")
+                    raise PermissionError("実行中または待機中のアプリの処理があるためProjectから外せません")
                 await session.execute(delete(ProjectApp).where(ProjectApp.project_id == project_uuid, ProjectApp.app_id == app.id))
                 await session.commit()
                 remove_app_instance(project_uuid, app.id, workspace_root=workspace_root)
@@ -1881,7 +1882,149 @@ def build_app_tool_definitions(
                         raise
             return link.to_dict()
 
+    async def _repository_action(action: str, *, repository_id=None, payload=None, work_id=None):
+        import asyncio
+        from starlette.exceptions import HTTPException
+        from ..memory.models.users import User
+        from ..services.app_repository_service import RepositoryRegistry, RepositoryError
+        from ..services.app_repository_standard import RepositoryStandard, StandardError
+        from ..services import app_external_work_reporting as reporting
+        from ..api.routes.apps.repository_routes import RepositoryResponse
+        from ..api.routes.apps.external_work_routes import ExternalWorkResult
+        from ..api.routes.apps.repository_overview_routes import Preview, ApplyResult
+
+        owner = _ctx_user_id(runtime_context)
+        session = await get_database_manager().get_session()
+        try:
+            user = await session.get(User, owner)
+            if user is None or not user.is_active:
+                raise PermissionError("利用者を認証できません")
+            admin = str(user.role).lower() == 'admin'
+            reg = RepositoryRegistry(session, owner, workspace_root)
+            if action == 'list':
+                rows = await reg.list(include_external=admin)
+                result = [RepositoryResponse.model_validate(await reg.describe(row)).model_dump(mode='json') for row in rows]
+            elif action == 'register':
+                if not admin:
+                    raise HTTPException(403, 'サーバーファイルへの管理権限が必要です')
+                row = await reg.register(payload.kind, payload.path)
+                result = RepositoryResponse.model_validate(await reg.describe(row)).model_dump(mode='json')
+            elif action == 'delete':
+                if not admin:
+                    raise HTTPException(403, 'サーバーファイルへの管理権限が必要です')
+                await reg.delete(repository_id)
+                result = {'success': True}
+            else:
+                item = await reg.get(repository_id)
+                if item.kind != 'app' and not admin:
+                    raise HTTPException(403, 'サーバーファイルへの管理権限が必要です')
+                if action in ('report', 'link'):
+                    if not admin:
+                        raise HTTPException(403, 'サーバーファイルへの管理権限が必要です')
+                    turn = get_turn_context()
+                    project_id = _ctx_project_id(runtime_context)
+                    task_id = payload.task_id
+                    if task_id and project_id:
+                        task = await session.get(Task, task_id)
+                        if task is None or str(task.project_id) != str(project_id):
+                            raise PermissionError('TaskのProject scopeが一致しません')
+                    if turn and turn.job_id:
+                        from ..memory.models import KanbanCard
+                        from ..services.card_worktree import same_path
+                        card = await session.get(KanbanCard, _uuid(turn.job_id, 'job_id'))
+                        place = ((card.worktree or {}).get('repository') or card.folder) if card else None
+                        if (not card or str(card.owner_id) != str(owner)
+                                or str(card.project_id or '') != str(project_id or '')
+                                or not place or same_path(place) != same_path(item.path)):
+                            raise PermissionError('カードの作業フォルダとリポジトリが一致しません')
+                    if turn and (turn.strict_project_scope or turn.job_id):
+                        if not project_id:
+                            raise PermissionError('Project scopeが必要です')
+                        project = await session.get(Project, _uuid(project_id, 'project_id'))
+                        metadata = (project.project_metadata or {}) if project else {}
+                        if not project or str(project.owner_id) != str(owner) or str(metadata.get('repository_id') or '') != str(repository_id):
+                            raise PermissionError('リポジトリのProject scopeが一致しません')
+                        from ..memory.models.app_external_work import AppExternalWork
+                        query = select(AppExternalWork).where(
+                            AppExternalWork.repo_id == repository_id,
+                            AppExternalWork.owner_user_id == owner,
+                        )
+                        if action == 'link':
+                            query = query.where(AppExternalWork.id == work_id)
+                        else:
+                            query = query.where(AppExternalWork.branch == payload.branch,
+                                AppExternalWork.state.notin_(['done', 'investigation_only', 'no_change_needed', 'cancelled']))
+                        existing = await session.scalar(query.with_for_update())
+                        if existing and existing.task_id:
+                            previous_task = await session.get(Task, existing.task_id)
+                            if not previous_task or str(previous_task.project_id) != str(project_id):
+                                raise PermissionError('既存TaskのProject scopeが一致しません')
+                    rows = await reporting.prepare_rows(session, owner, reg, repository_id)
+                    if action == 'report':
+                        data = await reporting.report_work(session, owner, rows, repository_id, payload)
+                    else:
+                        data = await reporting.link_work(session, owner, rows, repository_id, work_id, payload)
+                    result = ExternalWorkResult.model_validate(data).model_dump(mode='json')
+                else:
+                    path = await reg.resolve(repository_id)
+                    standard = await asyncio.to_thread(RepositoryStandard, path)
+                    if action == 'preview':
+                        result = Preview.model_validate({'items': await asyncio.to_thread(standard.preview)}).model_dump(mode='json')
+                    else:
+                        data = await asyncio.to_thread(standard.apply, {k: v.model_dump() for k, v in payload.items.items()}, payload.selected)
+                        result = ApplyResult.model_validate(data).model_dump(mode='json')
+            await session.commit()
+            return result
+        except RepositoryError as exc:
+            await session.rollback()
+            raise HTTPException(400, str(exc)) from exc
+        except StandardError as exc:
+            await session.rollback()
+            raise HTTPException(400, str(exc)) from exc
+        except Exception:
+            await session.rollback()
+            raise
+        finally:
+            await session.close()
+
+    async def list_app_repositories() -> Any:
+        return await _repository_action('list')
+
+    async def register_app_repository(kind: str, path: str) -> Any:
+        from ..api.routes.apps.repository_routes import RepositoryCreate
+        return await _repository_action('register', payload=RepositoryCreate(kind=kind, path=path))
+
+    async def unregister_app_repository(repository_id: str) -> Any:
+        return await _repository_action('delete', repository_id=_uuid(repository_id, 'repository_id'))
+
+    async def report_app_external_work(repository_id: str, branch: str, worktree: str = '', task_id: str = '', agent: str = '', state: str = 'working', summary: str = '', reviewed_sha: str = '', verification: str = '') -> Any:
+        from ..api.routes.apps.external_work_routes import ExternalWorkReport
+        payload = ExternalWorkReport(branch=branch, worktree=worktree or None, task_id=_uuid(task_id, 'task_id') if task_id else None, agent=agent or None, state=state, summary=summary or None, reviewed_sha=reviewed_sha or None, verification=verification or None)
+        return await _repository_action('report', repository_id=_uuid(repository_id, 'repository_id'), payload=payload)
+
+    async def link_app_external_work(repository_id: str, work_id: str, task_id: str = '') -> Any:
+        from ..api.routes.apps.external_work_routes import ExternalWorkLink
+        payload = ExternalWorkLink(task_id=_uuid(task_id, 'task_id') if task_id else None)
+        return await _repository_action('link', repository_id=_uuid(repository_id, 'repository_id'), work_id=_uuid(work_id, 'work_id'), payload=payload)
+
+    async def preview_app_repository_standard(repository_id: str) -> Any:
+        return await _repository_action('preview', repository_id=_uuid(repository_id, 'repository_id'))
+
+    async def apply_app_repository_standard(repository_id: str, items: dict, selected: list) -> Any:
+        from ..api.routes.apps.repository_overview_routes import ApplyRequest
+        return await _repository_action('apply', repository_id=_uuid(repository_id, 'repository_id'), payload=ApplyRequest(items=items, selected=selected))
+
     common_app_id = ToolParam("app_id", "string", "App UUID。省略時は選択中App", required=False)
+    repository_id = ToolParam("repository_id", "string", "登録ID")
+    repository_definitions = [
+        _tool("list_app_repositories", "権限のある登録リポジトリを一覧する", list_app_repositories, []),
+        _tool("register_app_repository", "外部リポジトリまたは親フォルダを登録する", register_app_repository, [ToolParam("kind", "string", enum=["external", "parent"]), ToolParam("path", "string")], risk="high", side_effect="database", requires_approval=True, supports_parallel=False),
+        _tool("unregister_app_repository", "登録を解除する", unregister_app_repository, [repository_id], risk="high", side_effect="database", requires_approval=True, supports_parallel=False),
+        _tool("report_app_external_work", "外部作業を申告する", report_app_external_work, [repository_id, ToolParam("branch", "string"), *[ToolParam(x, "string", required=False, default="") for x in ("worktree", "task_id", "agent", "summary", "reviewed_sha", "verification")], ToolParam("state", "string", enum=["working", "implemented", "awaiting_integration"], required=False, default="working")], risk="high", side_effect="database", requires_approval=True, supports_parallel=False),
+        _tool("link_app_external_work", "外部作業とTaskを結び付ける", link_app_external_work, [repository_id, ToolParam("work_id", "string"), ToolParam("task_id", "string", required=False, default="")], risk="high", side_effect="database", requires_approval=True, supports_parallel=False),
+        _tool("preview_app_repository_standard", "標準の適用差分を確認する", preview_app_repository_standard, [repository_id]),
+        _tool("apply_app_repository_standard", "確認した標準の選択項目を適用する", apply_app_repository_standard, [repository_id, ToolParam("items", "object"), ToolParam("selected", "array", schema={"type": "array", "items": {"type": "string"}})], risk="high", side_effect="filesystem", requires_approval=True, supports_parallel=False),
+    ]
     definitions = [
         _tool("create_app", "永続的なAppを作成し、App workspaceとREADME/Manifestを初期化する", create_app, [ToolParam("name", "string"), ToolParam("slug", "string", required=False, default=""), ToolParam("description", "string", required=False, default="")], risk="medium", side_effect="database", supports_parallel=False),
         _tool("update_app", "選択中の同じAppの名前・説明・公開設定を更新する", update_app, [ToolParam("name", "string", required=False, default=""), ToolParam("description", "string", required=False, default=""), ToolParam("visibility", "string", enum=["private", "shared", "public"], required=False, default=""), ToolParam("default_target_key", "string", required=False, default=""), common_app_id], risk="medium", side_effect="database", requires_approval=True, supports_parallel=False),
@@ -1920,7 +2063,8 @@ def build_app_tool_definitions(
         _tool("link_app_to_task", "TaskへAppとrelation typeを登録する", link_app_to_task, [ToolParam("task_id", "string"), ToolParam("relation_type", "string", enum=["develops", "fixes", "tests", "releases", "uses", "related"], required=False, default="related"), ToolParam("target_id", "string", required=False, default=""), common_app_id], risk="medium", side_effect="database", supports_parallel=False),
     ]
 
-    bootstrap_names = {"create_app", "update_app", "list_apps"}
+    definitions.extend(repository_definitions)
+    bootstrap_names = {"create_app", "update_app", "list_apps"} | {item.name for item in repository_definitions}
     if not include_bootstrap:
         definitions = [item for item in definitions if item.name not in bootstrap_names]
     if not include_development:

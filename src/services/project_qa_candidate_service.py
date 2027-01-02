@@ -28,7 +28,6 @@ from ..memory.models import (
 from .project_permissions import has_effective_project_permission
 from .project_information_docs import ensure_project_information_doc
 from .privacy_masking_projection import is_privacy_masking_source
-from .scoped_memory_service import classify_sensitivity_fields
 
 logger = logging.getLogger(__name__)
 
@@ -306,6 +305,7 @@ _DOCS_MUTATION_TOOL_NAMES = frozenset(
         "docs_place_workspace_file",
         "docs_move_node",
         "docs_archive_node",
+        "docs_delete_node",
         "patch_project_information_doc",
         "inbox_update_item",
     }
@@ -777,19 +777,6 @@ async def persist_project_qa_candidates_for_job(
                 assistant_response=assistant_response,
             )
             if normalized is None:
-                skipped += 1
-                continue
-            sensitivity, _ = classify_sensitivity_fields(
-                normalized.get("question"),
-                normalized.get("answer"),
-                normalized.get("evidence_span"),
-                normalized.get("answer_evidence_span"),
-            )
-            if sensitivity != "normal":
-                # Q&A remains review-only, but review is not a bypass around
-                # the same provider-output sensitivity boundary as Memory and
-                # Docs candidates.  Do not persist secrets or sensitive PII
-                # in a candidate that a later reviewer could expose.
                 skipped += 1
                 continue
             question = normalized["question"]

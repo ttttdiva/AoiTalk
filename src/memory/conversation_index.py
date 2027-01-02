@@ -11,16 +11,18 @@ from .models import ConversationMessage
 from .cross_session_memory import NO_PROJECT_SCOPE, _canonical_character_slug, _memory_embedding_hash
 from ..services.privacy_masking_sql import privacy_masking_source_sql
 from ..services.search_sources import SourceRef, SourceUnavailable
+from ..rag.index_io import run_index_io
 
 
-def _mark(ledger, *args, **kwargs):
+async def _mark(ledger, *args, **kwargs):
+    # SQLite ledger writes wait on file locks; keep them off the event loop.
     if ledger is not None:
-        ledger.mark(*args, **kwargs)
+        await run_index_io(ledger.mark, *args, **kwargs)
 
 
-def _attempt(ledger, *args, **kwargs):
+async def _attempt(ledger, *args, **kwargs):
     if ledger is not None:
-        ledger.attempt(*args, **kwargs)
+        await run_index_io(ledger.attempt, *args, **kwargs)
 
 
 async def migrate_memory_unit(encoder, qdrant, resolver, ref, ledger=None):
@@ -74,7 +76,7 @@ async def migrate_memory_unit(encoder, qdrant, resolver, ref, ledger=None):
         raise
     if current_hash != input_hash:
         raise RuntimeError("Memory source changed during migration; rerun")
-    _mark(ledger, ref, "ready", completed=1, total=1, verified_hash=input_hash)
+    await _mark(ledger, ref, "ready", completed=1, total=1, verified_hash=input_hash)
 
 
 async def _remove_private_memory_points(qdrant, resolver, ledger, identifiers):
@@ -94,7 +96,7 @@ async def _remove_private_memory_points(qdrant, resolver, ledger, identifiers):
     if not private:
         return 0
     for identifier in private:
-        _mark(ledger, SourceRef("conversation_message", identifier), "running", error="privacy_derivative_cleanup")
+        await _mark(ledger, SourceRef("conversation_message", identifier), "running", error="privacy_derivative_cleanup")
     selector = models.Filter(must=[models.FieldCondition(key="doc_id", match=models.MatchAny(any=private))])
     try:
         await qdrant._io(qdrant.client.delete, collection_name=qdrant.config.collection_name,
@@ -105,12 +107,12 @@ async def _remove_private_memory_points(qdrant, resolver, ledger, identifiers):
             raise RuntimeError("Private memory derivative deletion was not verified")
     except BaseException:
         for identifier in private:
-            _mark(ledger, SourceRef("conversation_message", identifier), "failed", error="privacy_derivative_cleanup_incomplete")
+            await _mark(ledger, SourceRef("conversation_message", identifier), "failed", error="privacy_derivative_cleanup_incomplete")
         raise
     for identifier in private:
         ref = SourceRef("conversation_message", identifier)
-        _mark(ledger, ref, "excluded", error="privacy_masking_source")
-        _attempt(ledger, ref, resolver.scope.user_id, "excluded", "privacy_masking_source")
+        await _mark(ledger, ref, "excluded", error="privacy_masking_source")
+        await _attempt(ledger, ref, resolver.scope.user_id, "excluded", "privacy_masking_source")
     return len(private)
 
 
@@ -131,7 +133,8 @@ async def purge_private_memory_points(qdrant, resolver, ledger):
             break
     # READY without a point is also withdrawn; do not treat stale readiness
     # as evidence that a masked original may be reused on restart.
-    references = [ref.id for ref in ledger.ready() if ref.kind == "conversation_message"] if ledger is not None else []
+    ready = await run_index_io(ledger.ready) if ledger is not None else []
+    references = [ref.id for ref in ready if ref.kind == "conversation_message"]
     for start in range(0, len(references), 1000):
         removed += await _remove_private_memory_points(qdrant, resolver, ledger, references[start:start + 1000])
     return removed

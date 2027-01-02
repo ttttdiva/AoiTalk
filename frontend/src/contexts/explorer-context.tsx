@@ -1909,18 +1909,27 @@ export function ExplorerProvider({ children }: { children: React.ReactNode }) {
     setEditingFile(null);
   }, []);
 
+  const fetchDirectoryRef = useRef(fetchDirectory);
+  useEffect(() => {
+    fetchDirectoryRef.current = fetchDirectory;
+  }, [fetchDirectory]);
+
+  const selectedProjectSource = selectedProject?.source ?? null;
+  const selectedProjectRemoteServerId = selectedProject?.remote_server_id ?? null;
+  const selectedProjectResourceId = selectedProject?.resource_id ?? null;
+
   // プロジェクト変更時（初期ロード含む）にワークスペースタブなら自動ナビゲート
   useEffect(() => {
     if (!selectedProjectId) return;
     if (filerTab === "workspace") {
       clearNavigationHistory();
       const navigationEpoch = bumpNavigationEpoch();
-      fetchDirectory(
-        selectedProject?.source === "remote"
+      void fetchDirectoryRef.current(
+        selectedProjectSource === "remote"
           ? readLastPath("workspace", selectedProjectId) ??
             remoteWorkspacePath(
-              selectedProject.remote_server_id ?? "",
-              selectedProject.resource_id ?? "",
+              selectedProjectRemoteServerId ?? "",
+              selectedProjectResourceId ?? "",
             )
           : readLastPath("workspace", selectedProjectId) ??
             workspaceRoot(selectedProjectId),
@@ -1932,11 +1941,12 @@ export function ExplorerProvider({ children }: { children: React.ReactNode }) {
   }, [
     clearNavigationHistory,
     bumpNavigationEpoch,
-    selectedProject,
+    selectedProjectSource,
+    selectedProjectRemoteServerId,
+    selectedProjectResourceId,
     selectedProjectId,
     userId,
     filerTab,
-    fetchDirectory,
   ]);
 
   // 初期化
@@ -1957,11 +1967,11 @@ export function ExplorerProvider({ children }: { children: React.ReactNode }) {
         // from this mount cannot tag the response as anonymous.
         initDoneRef.current = true;
       } else if (tab === "workspace" && selectedProjectId) {
-        await fetchDirectory(
-          readLastPath("workspace", selectedProjectId) ??
-            workspaceRoot(selectedProjectId),
-          uid,
-        );
+        // The selectedProjectId effect above already owns the workspace root
+        // fetch (and re-runs if fetchUserInfo changes userId). Re-issuing
+        // fetchDirectory here from the mount closure can race with
+        // user-initiated navigation such as selectProjectForPath and revert to
+        // selectedProjectId.
         initDoneRef.current = true;
       }
       // workspace tab で selectedProjectId がまだnullの場合は

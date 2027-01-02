@@ -2,9 +2,9 @@
 
 The worker deliberately keeps the durable job lock short. Preparation (LLM,
 network and staging-file reads) runs without holding a database session; the
-read-only planner phase opens a short session through ``plan_session_factory``.
-The final Docs mutation owns only the target-node locks taken by
-``ClipIngestService``. A lease token fences every transition so a restarted
+read-only Docs phase opens a short session through ``plan_session_factory``.
+The final Docs mutation owns only the target-node locks taken by the
+ClipIngest v5 writer. A lease token fences every transition so a restarted
 worker cannot publish an old result.
 """
 
@@ -28,8 +28,11 @@ from typing import Any, Awaitable, Callable
 from sqlalchemy import and_, or_, select, text, update
 
 from ..memory.models import DocsClipIngestJob, DocsLibrary, KnowledgeNode
-from .clip_ingest_service import ClipIngestError
+from . import clip_intake_hook
+from .clip_ingest.models import ClipIngestError, ClipIngestNeedsReviewError
+from .clip_ingest.writer import ClipIngestConflict
 from .clip_ingest_storage import ClipIngestStorage
+from .outbound_privacy_service import clip_ingest_privacy_scope
 from .docs_ingest_service import (
     DocsIngestService,
     DocsIngestUnavailableError,
@@ -289,6 +292,7 @@ class DocsClipIngestWorker:
             "source": row.source_text,
             "upload_ids": list(getattr(row, "upload_ids_json", None) or []),
             "target_node_id": getattr(row, "target_node_id", None),
+            "retry_of_job_id": getattr(row, "retry_of_job_id", None),
             "request": request,
         }
 
@@ -351,7 +355,10 @@ class DocsClipIngestWorker:
             name=f"docs-clip-ingest-heartbeat:{job_id}",
         )
         try:
-            await self._execute(claim, token)
+            with clip_ingest_privacy_scope(), clip_intake_hook.handler_scope(
+                clip_intake_hook.get_handler()
+            ):
+                await self._execute(claim, token)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -431,6 +438,9 @@ class DocsClipIngestWorker:
         final_service: DocsIngestService | None = None
         result: Any = None
         commit_ambiguous = False
+        intake = None
+        dispatch = None
+        diverted_upload_ids: list[Any] = []
         try:
             if snapshot_target_id:
                 try:
@@ -450,26 +460,54 @@ class DocsClipIngestWorker:
             # supplemental research, image recognition, or planner LLM work:
             # those operations can block for an unbounded provider timeout.
             # Newer service versions receive a session factory and open a
-            # short-lived session only around the local ``prepare_plan`` read.
+            # short-lived session only around the local Docs reads.
             service_kwargs: dict[str, Any] = {
                 "config": self.config,
                 "session_context": dict(session_context) if session_context else None,
                 "project_metadata": dict(project_metadata) if project_metadata else None,
                 "storage": self.storage,
             }
-            # The preparation-boundary API is accepted by the service
-            # constructor in the current worker/service contract.  Keep the
-            # signature check so the worker can fail closed if an older
-            # service is accidentally imported instead of holding a session
-            # across external I/O.
-            try:
-                service_parameters = inspect.signature(DocsIngestService).parameters
-            except (TypeError, ValueError):
-                service_parameters = {}
-            if "plan_session_factory" in service_parameters:
-                service_kwargs["plan_session_factory"] = self._new_session
+            # Preparation opens only short read sessions through this
+            # factory; no DB connection is held across URL/Jev/LLM I/O.
+            service_kwargs["plan_session_factory"] = self._new_session
             prep_service = DocsIngestService(None, **service_kwargs)
             request_route = _safe_clip_ingest_route(request.get("clip_ingest_route"))
+            private_scope = (
+                await prep_service.private_document_scope(
+                    user_id=user_id, target_node_id=claim.get("target_node_id"),
+                )
+                if claim.get("target_node_id")
+                else None
+            )
+            private_document = private_scope is not None
+
+            intake = clip_intake_hook.get_handler()
+            if private_document or request.get("external_v5"):
+                intake = None
+            if intake is not None:
+                dispatch = await intake.dispatch(
+                    user_id=user_id,
+                    source=claim.get("source") or "",
+                    upload_ids=list(claim.get("upload_ids") or []),
+                    attachments=list(request.get("attachments") or []),
+                    storage=self.storage,
+                    force_docs=claim.get("target_node_id") is not None,
+                    is_retry=bool(claim.get("retry_of_job_id")),
+                    skip_image_recognition=bool(request.get("skip_image_recognition")),
+                    job_id=claim["id"],
+                    session_id=_string_or_none(scope.get("session_id")),
+                    project_id=_string_or_none(scope.get("project_id")),
+                )
+                if dispatch.result is not None:
+                    await self._complete_without_ingest(claim, token, dispatch.result)
+                    await self._cleanup_dispatched_uploads(user_id, claim.get("upload_ids"))
+                    return
+                diverted_upload_ids = [
+                    value for value in (claim.get("upload_ids") or [])
+                    if str(value) not in set(dispatch.upload_ids)
+                ]
+                claim = {**claim, "source": dispatch.source, "upload_ids": dispatch.upload_ids}
+                request = {**request, "attachments": dispatch.attachments}
 
             async def _prepare_with_llm(
                 llm: Any,
@@ -490,8 +528,13 @@ class DocsClipIngestWorker:
                     ),
                     "skip_image_recognition": bool(request.get("skip_image_recognition")),
                     "enable_external_research": bool(
-                        request.get("enable_external_research", True)
+                        request.get("enable_external_research", False)
                     ),
+                    "detail_level": _request_choice(
+                        request, "detail_level", {"brief", "detailed"}, "brief"
+                    ),
+                    "quality": _request_choice(request, "quality", {"auto", "high"}, "auto"),
+                    "is_retry": bool(claim.get("retry_of_job_id")),
                     "target_node_id": claim.get("target_node_id"),
                     "clip_ingest_route": route,
                     # Never read a client from the encrypted request snapshot.
@@ -500,143 +543,184 @@ class DocsClipIngestWorker:
                     # this runtime object.
                     "clip_ingest_client": clip_ingest_client,
                 }
-                prepare = prep_service.prepare
+                if private_document:
+                    prepare_kwargs["require_private_document"] = True
+                    if request.get("source_channel"):
+                        prepare_kwargs["source_channel"] = str(request["source_channel"])
+                if dispatch is not None and dispatch.fetch_source is not None:
+                    prepare_kwargs["fetch_source"] = dispatch.fetch_source
+                    prepare_kwargs["original_source"] = dispatch.original_source
+                    prepare_kwargs["prepare_post"] = dispatch.prepare_post
+                return await prep_service.prepare(**prepare_kwargs)
+
+            async def prepare_once():
+                if private_document:
+                    return await _prepare_with_llm(None)
+                return await self._with_plan_llm(
+                    user_id=user_id, scope=scope, session_context=session_context,
+                    project_metadata=project_metadata, callback=_prepare_with_llm,
+                )
+
+            async def prepare_or_hold():
                 try:
-                    parameters = inspect.signature(prepare).parameters
-                except (TypeError, ValueError):
-                    parameters = {}
-                if "plan_session_factory" in parameters:
-                    # Accept the alternate method-level API used by an
-                    # intermediate deployment; the constructor-level API
-                    # below remains the canonical path.
-                    prepare_kwargs["plan_session_factory"] = self._new_session
-                    return await prepare(**prepare_kwargs)
-
-                if (
-                    prep_service.session is None
-                    and callable(getattr(prep_service, "plan_session_factory", None))
-                ):
-                    return await prepare(**prepare_kwargs)
-                # Never fall back to opening a session around the whole
-                # ``prepare`` call: that would hold a DB connection across
-                # URL/research/LLM I/O and reintroduce the durable-worker
-                # lifecycle bug this boundary is intended to prevent.
-                raise ClipIngestError(
-                    "Docs planner用DB session factoryが設定されていません"
-                )
-
-            prepared = await self._with_plan_llm(
-                user_id=user_id,
-                scope=scope,
-                session_context=session_context,
-                project_metadata=project_metadata,
-                callback=_prepare_with_llm,
-            )
-
-            # Verify the lease without locking the job row. The target rows
-            # remain protected by ClipIngestService.apply_plan itself.
-            session = await self._new_session()
-            try:
-                valid = await session.scalar(
-                    select(DocsClipIngestJob.id).where(
-                        DocsClipIngestJob.id == claim["id"],
-                        DocsClipIngestJob.status == "running",
-                        DocsClipIngestJob.lease_token == token,
-                        DocsClipIngestJob.lease_expires_at > datetime.utcnow(),
-                    )
-                )
-                if valid is None:
-                    await session.rollback()
-                    raise _LeaseLostError("Docs ClipIngest lease expired")
-
-                await self._rebind_plan_nodes(prepared, session)
-                if explicit_target_id is not None:
-                    plan_target = getattr(getattr(prepared, "plan", None), "target", None)
-                    plan_target_id = getattr(plan_target, "node_id", None)
-                    try:
-                        plan_target_matches = (
-                            plan_target_id is not None
-                            and uuid.UUID(str(plan_target_id)) == explicit_target_id
-                        )
-                    except (TypeError, ValueError, AttributeError):
-                        plan_target_matches = False
-                    if not plan_target_matches:
-                        raise ClipIngestError("ClipIngest jobの保存先計画が変更されています")
-                # Legacy synchronous POST /api/docs/ingest takes the same
-                # advisory lock around its final mutation.  Keep preparation
-                # parallel, but serialize only this short apply/commit window
-                # so queued and legacy callers cannot race the same actor.
-                bind = getattr(session, "bind", None)
-                dialect = getattr(getattr(bind, "dialect", None), "name", None)
-                if dialect == "postgresql":
-                    await session.execute(
-                        text(
-                            "SELECT pg_advisory_xact_lock(hashtext('docs-ingest'), hashtext(:user_id))"
-                        ),
-                        {"user_id": str(user_id)},
-                    )
-                final_service = DocsIngestService(
-                    session,
-                    config=self.config,
-                    session_context=dict(session_context) if session_context else None,
-                    project_metadata=dict(project_metadata) if project_metadata else None,
-                    storage=self.storage,
-                )
-                result = await final_service.finalize(user_id=user_id, prepared=prepared)
-                snapshot = self._result_snapshot(result)
-                receipt_id = _uuid_or_none(
-                    getattr(result, "clip_ingest_receipt_id", None)
-                    or getattr(result, "receipt_id", None)
-                )
-                now = datetime.utcnow()
-                persisted = await session.execute(
-                    update(DocsClipIngestJob)
-                    .where(
-                        DocsClipIngestJob.id == claim["id"],
-                        DocsClipIngestJob.status == "running",
-                        DocsClipIngestJob.lease_token == token,
-                        DocsClipIngestJob.lease_expires_at > now,
-                    )
-                    .values(
-                        status="succeeded",
-                        result_json=snapshot,
-                        receipt_id=receipt_id,
-                        retryable=False,
-                        finished_at=now,
-                        updated_at=now,
-                        lease_owner=None,
-                        lease_token=None,
-                        lease_expires_at=None,
-                        heartbeat_at=None,
-                    )
-                )
-                if getattr(persisted, "rowcount", 1) == 0:
-                    await session.rollback()
-                    raise _LeaseLostError("Docs ClipIngest lease fenced before commit")
-                try:
-                    await session.commit()
-                except Exception:
-                    # The server may have committed the transaction before a
-                    # connection failure reached this worker.  Cleanup must
-                    # inspect durable state and otherwise retain files.
-                    commit_ambiguous = True
+                    return await prepare_once()
+                except ClipIngestNeedsReviewError as exc:
+                    if dispatch is not None and intake is not None and hasattr(intake, "hold_review"):
+                        review_result = await intake.hold_review(user_id, dispatch, exc)
+                        await self._complete_without_ingest(claim, token, review_result)
+                        await self._cleanup_dispatched_uploads(user_id, claim.get("upload_ids"))
+                        return None
                     raise
-                # Staging cleanup is intentionally outside the transaction:
-                # only after the successful commit may the worker delete the
-                # source sidecars/payloads.  Cleanup failure is fail-soft—the
-                # durable success row remains authoritative and a later GC
-                # pass can remove abandoned staging safely.
-                await self._cleanup_staging_after_commit(
-                    result,
-                    final_service or prep_service,
-                    user_id=user_id,
-                    upload_ids=claim.get("upload_ids") or [],
-                )
-            except Exception:
-                await session.rollback()
-                raise
-            finally:
-                await session.close()
+
+            prepared = await prepare_or_hold()
+            if prepared is None:
+                return
+
+            for attempt in range(2):
+                if attempt:
+                    prepared = await prepare_or_hold()
+                    if prepared is None:
+                        return
+                    prepared.clip.write_plan.allow_conflict_retry = False
+                # Verify the lease without locking the job row. The target rows
+                # remain protected by the v5 writer's row locks.
+                session = await self._new_session()
+                try:
+                    valid = await session.scalar(
+                        select(DocsClipIngestJob.id).where(
+                            DocsClipIngestJob.id == claim["id"],
+                            DocsClipIngestJob.status == "running",
+                            DocsClipIngestJob.lease_token == token,
+                            DocsClipIngestJob.lease_expires_at > datetime.utcnow(),
+                        )
+                    )
+                    if valid is None:
+                        await session.rollback()
+                        raise _LeaseLostError("Docs ClipIngest lease expired")
+
+                    if explicit_target_id is not None:
+                        plan_target_id = getattr(prepared, "target_node_id", None)
+                        try:
+                            plan_target_matches = (
+                                plan_target_id is not None
+                                and uuid.UUID(str(plan_target_id)) == explicit_target_id
+                            )
+                        except (TypeError, ValueError, AttributeError):
+                            plan_target_matches = False
+                        # edition:personal begin personal
+                        if not plan_target_matches and private_scope is not None:
+                            plan_write = getattr(getattr(prepared, "clip", None), "write_plan", None)
+                            plan_archive_root_id = getattr(plan_write, "archive_root_id", None)
+                            try:
+                                archive_matches = (
+                                    plan_archive_root_id is not None
+                                    and uuid.UUID(str(plan_archive_root_id)) == private_scope.root_id
+                                )
+                            except (TypeError, ValueError, AttributeError):
+                                archive_matches = False
+                            if archive_matches and plan_target_id is not None:
+                                from .clip_ingest.private_documents import (
+                                    archive_scope as resolve_archive_scope,
+                                )
+                                resolved_plan_scope = await resolve_archive_scope(
+                                    session,
+                                    user_id=user_id,
+                                    target_node_id=plan_target_id,
+                                )
+                                plan_target_matches = (
+                                    resolved_plan_scope is not None
+                                    and resolved_plan_scope.root_id == private_scope.root_id
+                                )
+                        # edition:personal end personal
+                        if not plan_target_matches:
+                            raise ClipIngestError("ClipIngest jobの保存先計画が変更されています")
+                    # Legacy synchronous POST /api/docs/ingest takes the same
+                    # advisory lock around its final mutation.  Keep preparation
+                    # parallel, but serialize only this short apply/commit window
+                    # so queued and legacy callers cannot race the same actor.
+                    bind = getattr(session, "bind", None)
+                    dialect = getattr(getattr(bind, "dialect", None), "name", None)
+                    if dialect == "postgresql":
+                        await session.execute(
+                            text(
+                                "SELECT pg_advisory_xact_lock(hashtext('docs-ingest'), hashtext(:user_id))"
+                            ),
+                            {"user_id": str(user_id)},
+                        )
+                    final_service = DocsIngestService(
+                        session,
+                        config=self.config,
+                        session_context=dict(session_context) if session_context else None,
+                        project_metadata=dict(project_metadata) if project_metadata else None,
+                        storage=self.storage,
+                    )
+                    try:
+                        result = await final_service.finalize(user_id=user_id, prepared=prepared)
+                    except ClipIngestConflict:
+                        if attempt:
+                            raise
+                        # Release the row/advisory locks before LLM I/O, then
+                        # re-prepare once against the latest duplicate topic.
+                        await session.rollback()
+                        continue
+                    snapshot = self._result_snapshot(result)
+                    receipt_id = _uuid_or_none(
+                        getattr(result, "clip_ingest_receipt_id", None)
+                        or getattr(result, "receipt_id", None)
+                    )
+                    now = datetime.utcnow()
+                    persisted = await session.execute(
+                        update(DocsClipIngestJob)
+                        .where(
+                            DocsClipIngestJob.id == claim["id"],
+                            DocsClipIngestJob.status == "running",
+                            DocsClipIngestJob.lease_token == token,
+                            DocsClipIngestJob.lease_expires_at > now,
+                        )
+                        .values(
+                            status="succeeded",
+                            result_json=snapshot,
+                            receipt_id=receipt_id,
+                            retryable=False,
+                            finished_at=now,
+                            updated_at=now,
+                            lease_owner=None,
+                            lease_token=None,
+                            lease_expires_at=None,
+                            heartbeat_at=None,
+                        )
+                    )
+                    if getattr(persisted, "rowcount", 1) == 0:
+                        await session.rollback()
+                        raise _LeaseLostError("Docs ClipIngest lease fenced before commit")
+                    try:
+                        await session.commit()
+                    except Exception:
+                        # The server may have committed the transaction before a
+                        # connection failure reached this worker.  Cleanup must
+                        # inspect durable state and otherwise retain files.
+                        commit_ambiguous = True
+                        raise
+                    # Staging cleanup is intentionally outside the transaction:
+                    # only after the successful commit may the worker delete the
+                    # source sidecars/payloads.  Cleanup failure is fail-soft—the
+                    # durable success row remains authoritative and a later GC
+                    # pass can remove abandoned staging safely.
+                    await self._cleanup_staging_after_commit(
+                        result,
+                        final_service or prep_service,
+                        user_id=user_id,
+                        upload_ids=claim.get("upload_ids") or [],
+                    )
+                    if dispatch is not None:
+                        await self._cleanup_dispatched_uploads(user_id, diverted_upload_ids)
+                        await self._complete_dispatch(claim, intake, dispatch, snapshot)
+                except Exception:
+                    await session.rollback()
+                    raise
+                finally:
+                    await session.close()
+                break
         except Exception as exc:
             # Once the token has been fenced, a replacement worker may already
             # own the same staged/promotion handles. Never remove its files
@@ -651,38 +735,89 @@ class DocsClipIngestWorker:
                     token=token,
                     commit_ambiguous=commit_ambiguous,
                 )
+            if dispatch is not None and not commit_ambiguous:
+                await intake.fail(user_id, dispatch, exc)
             raise
         finally:
             reset_privacy_policy_context(privacy_token)
             reset_turn_context(turn_token)
 
-    async def _rebind_plan_nodes(self, prepared: Any, session: Any) -> None:
-        """Replace detached preparation nodes with this session's identities."""
+    async def _complete_without_ingest(
+        self, claim: Mapping[str, Any], token: str, result: Mapping[str, Any]
+    ) -> None:
+        """前段のフックだけで完結したジョブを、leaseを確認して完了にする。"""
 
-        plan = getattr(prepared, "plan", None)
-        if plan is None:
+        session = await self._new_session()
+        try:
+            now = datetime.utcnow()
+            persisted = await session.execute(
+                update(DocsClipIngestJob)
+                .where(
+                    DocsClipIngestJob.id == claim["id"],
+                    DocsClipIngestJob.status == "running",
+                    DocsClipIngestJob.lease_token == token,
+                    DocsClipIngestJob.lease_expires_at > now,
+                )
+                .values(
+                    status="succeeded",
+                    result_json=dict(result),
+                    retryable=False,
+                    finished_at=now,
+                    updated_at=now,
+                    lease_owner=None,
+                    lease_token=None,
+                    lease_expires_at=None,
+                    heartbeat_at=None,
+                )
+            )
+            if getattr(persisted, "rowcount", 1) == 0:
+                await session.rollback()
+                raise _LeaseLostError("Docs ClipIngest lease fenced before commit")
+            await session.commit()
+        finally:
+            await session.close()
+
+    async def _complete_dispatch(
+        self, claim: Mapping[str, Any], intake: Any, dispatch: Any, snapshot: dict[str, Any]
+    ) -> None:
+        """取り込み成功後に前段の記録を確定し、公開結果へ追記する。
+
+        ジョブは既に成功しているため、ここでの失敗はジョブを失敗にしない。
+        """
+
+        try:
+            extra = await intake.complete(claim["actor_user_id"], dispatch, snapshot)
+            if not extra:
+                return
+            session = await self._new_session()
+            try:
+                await session.execute(
+                    update(DocsClipIngestJob)
+                    .where(
+                        DocsClipIngestJob.id == claim["id"],
+                        DocsClipIngestJob.status == "succeeded",
+                    )
+                    .values(result_json={**snapshot, **extra}, updated_at=datetime.utcnow())
+                )
+                await session.commit()
+            finally:
+                await session.close()
+        except Exception:
+            logger.exception("Docs ClipIngest follow-up failed: %s", claim["id"])
+
+    async def _cleanup_dispatched_uploads(self, user_id: Any, upload_ids: Any) -> None:
+        """前段が原本を保全し終えた添付の一時ファイルを消す。"""
+
+        ids = list(upload_ids or [])
+        cleanup = getattr(self.storage, "cleanup_uploads", None)
+        if not ids or not callable(cleanup):
             return
-        target = getattr(plan, "target", None)
-        target_id = getattr(target, "node_id", None)
-        if target is not None and target_id is not None:
-            target_node = await session.get(KnowledgeNode, target_id)
-            if target_node is None:
-                raise ClipIngestError("保存直前の取り込み先を確認できません")
-            target.node = target_node
-            target.docs_library_id = getattr(target_node, "docs_library_id", None)
-        existing_id = getattr(plan, "existing_node_id", None)
-        if existing_id is None:
-            existing = getattr(plan, "existing_node", None)
-            if existing is not None:
-                # Legacy lightweight plan objects only. Never invoke an ORM
-                # descriptor on a detached production node.
-                existing_id = existing.__dict__.get("id")
-        if existing_id is not None:
-            existing_node = await session.get(KnowledgeNode, existing_id)
-            if existing_node is None:
-                raise ClipIngestError("保存直前の追記先を確認できません")
-            plan.existing_node = existing_node
-            plan.existing_node_id = getattr(existing_node, "id", None)
+        try:
+            outcome = cleanup(user_id, ids)
+            if inspect.isawaitable(outcome):
+                await outcome
+        except Exception:
+            logger.warning("Docs ClipIngest staging cleanup failed", exc_info=True)
 
     async def _preflight_scope(
         self,
@@ -1230,6 +1365,12 @@ def _safe_clip_ingest_route(value: Any) -> dict[str, Any] | None:
         elif isinstance(raw_value, float) and math.isfinite(raw_value):
             safe[key] = raw_value
     return safe or None
+
+
+def _request_choice(request: Mapping[str, Any], key: str, allowed: set[str], default: str) -> str:
+    flags = request.get("flags") if isinstance(request.get("flags"), Mapping) else {}
+    value = str(flags.get(key, request.get(key, default)) or "").strip()
+    return value if value in allowed else default
 
 
 def _string_or_none(value: Any) -> str | None:

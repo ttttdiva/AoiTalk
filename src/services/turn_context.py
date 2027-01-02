@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 from contextvars import ContextVar, Token, copy_context
 from dataclasses import dataclass, replace
 from typing import Any, Iterable, Iterator, Mapping
@@ -43,126 +41,20 @@ class ResourceReference:
 
 
 @dataclass(frozen=True)
-class AgentDialogueContinuationTarget:
-    """Server-authored immutable target for one Human-answer continuation."""
-
-    dialogue_id: str
-    input_id: str
-    input_revision: int
-    control_revision: int
-    source_run_id: str
-    source_work_item_id: str
-    source_message_id: str
-    source_session_id: str
-    source_agent_id: str
-    source_agent_revision_id: str
-    answer_message_id: str
-    root_session_id: str
-    root_agent_id: str
-    root_agent_revision_id: str
-    root_run_id: str
-    root_work_item_id: str
-    target_digest: str
-
-    @classmethod
-    def from_mapping(cls, value: Any) -> "AgentDialogueContinuationTarget | None":
-        if not isinstance(value, Mapping):
-            return None
-        if value.get("target_kind") != "human_answer_continuation":
-            return None
-        required = (
-            "dialogue_id",
-            "input_id",
-            "source_run_id",
-            "source_work_item_id",
-            "source_message_id",
-            "source_session_id",
-            "source_agent_id",
-            "source_agent_revision_id",
-            "answer_message_id",
-            "root_session_id",
-            "root_agent_id",
-            "root_agent_revision_id",
-            "root_run_id",
-            "root_work_item_id",
-            "target_digest",
-        )
-        if any(not str(value.get(key) or "").strip() for key in required):
-            return None
-        try:
-            input_revision = int(value.get("input_revision"))
-            control_revision = int(value.get("control_revision"))
-        except (TypeError, ValueError, OverflowError):
-            return None
-        if input_revision < 1 or control_revision < 0:
-            return None
-        digest_material = {
-            str(key): value[key]
-            for key in value
-            if str(key) != "target_digest"
-        }
-        expected_digest = hashlib.sha256(
-            json.dumps(
-                digest_material,
-                ensure_ascii=False,
-                sort_keys=True,
-                separators=(",", ":"),
-            ).encode("utf-8")
-        ).hexdigest()
-        if str(value.get("target_digest") or "").casefold() != expected_digest:
-            return None
-        return cls(
-            dialogue_id=str(value["dialogue_id"]).strip(),
-            input_id=str(value["input_id"]).strip(),
-            input_revision=input_revision,
-            control_revision=control_revision,
-            source_run_id=str(value["source_run_id"]).strip(),
-            source_work_item_id=str(value["source_work_item_id"]).strip(),
-            source_message_id=str(value["source_message_id"]).strip(),
-            source_session_id=str(value["source_session_id"]).strip(),
-            source_agent_id=str(value["source_agent_id"]).strip(),
-            source_agent_revision_id=str(value["source_agent_revision_id"]).strip(),
-            answer_message_id=str(value["answer_message_id"]).strip(),
-            root_session_id=str(value["root_session_id"]).strip(),
-            root_agent_id=str(value["root_agent_id"]).strip(),
-            root_agent_revision_id=str(value["root_agent_revision_id"]).strip(),
-            root_run_id=str(value["root_run_id"]).strip(),
-            root_work_item_id=str(value["root_work_item_id"]).strip(),
-            target_digest=str(value["target_digest"]).strip().casefold(),
-        )
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "target_kind": "human_answer_continuation",
-            "dialogue_id": self.dialogue_id,
-            "input_id": self.input_id,
-            "input_revision": self.input_revision,
-            "control_revision": self.control_revision,
-            "source_run_id": self.source_run_id,
-            "source_work_item_id": self.source_work_item_id,
-            "source_message_id": self.source_message_id,
-            "source_session_id": self.source_session_id,
-            "source_agent_id": self.source_agent_id,
-            "source_agent_revision_id": self.source_agent_revision_id,
-            "answer_message_id": self.answer_message_id,
-            "root_session_id": self.root_session_id,
-            "root_agent_id": self.root_agent_id,
-            "root_agent_revision_id": self.root_agent_revision_id,
-            "root_run_id": self.root_run_id,
-            "root_work_item_id": self.root_work_item_id,
-            "target_digest": self.target_digest,
-        }
-
-
-@dataclass(frozen=True)
 class TurnContext:
     user_id: str | None = None
+    job_id: str | None = None
+    step_id: str | None = None
+    attempt_id: str | None = None
+    # The kanban card this work belongs to.
+    card_id: str | None = None
     # ``project_id`` is the UI-selected Project identity, not an instruction
     # to inject Project Context.  ``None`` keeps the historical behaviour for
     # callers that predate the explicit turn flag; Web/REST turns always pass
     # an explicit bool so OFF can be distinguished from a selected Project.
     project_id: str | None = None
     include_project_context: bool | None = None
+    memory_capture_target: str | None = None
     session_id: str | None = None
     quota_reservation_id: str | None = None
     billing_scope_id: str | None = None
@@ -185,6 +77,13 @@ class TurnContext:
     # Trusted background controllers may provide their complete bounded
     # context explicitly and prohibit the normal chat ContextBuilder layers.
     suppress_automatic_context: bool = False
+    # Only a server-owned, bounded plain generation may preserve its explicit
+    # instruction under context suppression; Help keeps its fixed prompt.
+    trusted_plain_generation: bool = False
+    # Set only by the route sweep, which expects a refusal and moves on to the
+    # next model.  A refusal of one route is then a step of that sweep, not a
+    # failure to report, so the sweep owns the one summary line.
+    route_sweep: bool = False
     # When set, read tools must remain on exactly ``project_id``. This is a
     # server-issued execution constraint, never a prompt/model-controlled flag.
     strict_project_scope: bool = False
@@ -208,20 +107,11 @@ class TurnContext:
     agent_id: str | None = None
     agent_revision_id: str | None = None
     agent_execution_binding: Any | None = None
+    default_chat_agent: bool = False
+    human_turn: bool = False
     agent_role: str | None = None
     agent_execution_config: Any | None = None
 
-    # A durable AgentDialogue turn is still an ordinary Chat turn.  These
-    # fields are server-derived references used to keep the worker's input,
-    # control revision, and human anchor separate from provider prose.
-    agent_dialogue_id: str | None = None
-    agent_dialogue_role: str | None = None
-    agent_dialogue_input_id: str | None = None
-    agent_dialogue_control_revision: int | None = None
-    agent_dialogue_human_anchor: str | None = None
-    agent_dialogue_continuation_target: AgentDialogueContinuationTarget | None = None
-    agent_dialogue_typed_resume_answer: str | None = None
-    agent_dialogue_typed_resume_answer_id: str | None = None
     context_project_hint_id: str | None = None
 
 
@@ -262,8 +152,13 @@ def bind_context_to_iterator(iterator: Iterator[Any]) -> Iterator[Any]:
 def set_turn_context(
     *,
     user_id: str | None = None,
+    job_id: str | None = None,
+    step_id: str | None = None,
+    attempt_id: str | None = None,
+    card_id: str | None = None,
     project_id: str | None = None,
     include_project_context: bool | None = None,
+    memory_capture_target: str | None = None,
     session_id: str | None = None,
     quota_reservation_id: str | None = None,
     billing_scope_id: str | None = None,
@@ -281,16 +176,10 @@ def set_turn_context(
     agent_id: str | None = None,
     agent_revision_id: str | None = None,
     agent_execution_binding: Any | None = None,
+    default_chat_agent: bool = False,
+    human_turn: bool = False,
     agent_role: str | None = None,
     agent_execution_config: Any | None = None,
-    agent_dialogue_id: str | None = None,
-    agent_dialogue_role: str | None = None,
-    agent_dialogue_input_id: str | None = None,
-    agent_dialogue_control_revision: int | None = None,
-    agent_dialogue_human_anchor: str | None = None,
-    agent_dialogue_continuation_target: AgentDialogueContinuationTarget | None = None,
-    agent_dialogue_typed_resume_answer: str | None = None,
-    agent_dialogue_typed_resume_answer_id: str | None = None,
     context_project_hint_id: str | None = None,
 ) -> Token:
     normalized_reference_ids = tuple(
@@ -381,7 +270,12 @@ def set_turn_context(
     return _current_turn_context.set(
         TurnContext(
             user_id=str(user_id).strip() if user_id else None,
+            job_id=str(job_id).strip() if job_id else None,
+            step_id=str(step_id).strip() if step_id else None,
+            attempt_id=str(attempt_id).strip() if attempt_id else None,
+            card_id=str(card_id).strip() if card_id else None,
             project_id=str(project_id).strip() if project_id else None,
+            memory_capture_target=memory_capture_target,
             include_project_context=(
                 bool(include_project_context)
                 if include_project_context is not None
@@ -412,47 +306,10 @@ def set_turn_context(
                 str(agent_revision_id).strip() if agent_revision_id else None
             ),
             agent_execution_binding=agent_execution_binding,
+            default_chat_agent=default_chat_agent,
+            human_turn=human_turn is True,
             agent_role=str(agent_role).strip() if agent_role else None,
             agent_execution_config=agent_execution_config,
-            agent_dialogue_id=(
-                str(agent_dialogue_id).strip() if agent_dialogue_id else None
-            ),
-            agent_dialogue_role=(
-                str(agent_dialogue_role).strip().casefold()
-                if agent_dialogue_role
-                else None
-            ),
-            agent_dialogue_input_id=(
-                str(agent_dialogue_input_id).strip() if agent_dialogue_input_id else None
-            ),
-            agent_dialogue_control_revision=(
-                max(0, int(agent_dialogue_control_revision))
-                if agent_dialogue_control_revision is not None
-                else None
-            ),
-            agent_dialogue_human_anchor=(
-                str(agent_dialogue_human_anchor).strip()[:131_072]
-                if agent_dialogue_human_anchor
-                else None
-            ),
-            agent_dialogue_continuation_target=(
-                agent_dialogue_continuation_target
-                if isinstance(
-                    agent_dialogue_continuation_target,
-                    AgentDialogueContinuationTarget,
-                )
-                else None
-            ),
-            agent_dialogue_typed_resume_answer=(
-                str(agent_dialogue_typed_resume_answer)
-                if agent_dialogue_typed_resume_answer is not None
-                else None
-            ),
-            agent_dialogue_typed_resume_answer_id=(
-                str(agent_dialogue_typed_resume_answer_id).strip()
-                if agent_dialogue_typed_resume_answer_id
-                else None
-            ),
             context_project_hint_id=(
                 str(context_project_hint_id).strip() if context_project_hint_id else None
             ),
@@ -464,32 +321,65 @@ def get_turn_context() -> TurnContext:
     return _current_turn_context.get()
 
 
-def is_agent_dialogue_worker(context: TurnContext | None = None) -> bool:
-    """Return whether the current turn is a server-bound dialogue worker.
+def usage_ledger_suppressed(turn: Any = None, *, suppressed: bool | None = None) -> bool:
+    """Whether provider usage must stay out of the token_usage ledger.
 
-    The explicit role is preferred.  The immutable binding projection is a
-    compatibility fallback for adapters that have not yet copied the fields
-    onto ``TurnContext``; arbitrary provider/model text is never inspected.
+    This decides token_usage recording only; it is separate from suppressing
+    the automatic context. Help and other isolated non-Job turns are excluded,
+    while a Job Step/Attempt turn (which also suppresses automatic context) is
+    recorded. ``suppressed`` replaces the turn's flag for callers that captured
+    the request's suppression value explicitly.
     """
+    turn = get_turn_context() if turn is None else turn
+    if suppressed is None:
+        suppressed = bool(getattr(turn, "suppress_automatic_context", False))
+    if not suppressed:
+        return False
+    return not any(getattr(turn, name, None) for name in ("job_id", "step_id", "attempt_id"))
 
-    current = context or get_turn_context()
-    role = str(current.agent_dialogue_role or "").strip().casefold()
-    if role:
-        return role == "worker"
-    binding = current.agent_execution_binding
-    if isinstance(binding, Mapping):
-        role = str(
-            binding.get("agent_dialogue_role")
-            or binding.get("dialogue_role")
-            or binding.get("role")
-            or ""
-        ).strip().casefold()
-        return role == "worker"
-    for name in ("agent_dialogue_role", "dialogue_role"):
-        role = str(getattr(binding, name, "") or "").strip().casefold()
-        if role:
-            return role == "worker"
-    return False
+
+def plain_generation_requires_help_prompt() -> bool:
+    """Distinguish isolated background inference from the Guide-only Help turn.
+
+    This flag is never populated from a request or prompt. Only the trusted
+    direct Automation generator sets it for the lifetime of one model call.
+    """
+    turn = get_turn_context()
+    return bool(getattr(turn, "suppress_automatic_context", False) and not (
+        getattr(turn, "strict_project_scope", False) and getattr(turn, "trusted_plain_generation", False)
+    ))
+
+
+def is_owner_chat_turn(turn: Any = None) -> bool:
+    """Is this the user's own chat turn (the owner's default chat Agent, or no Agent binding at all)?
+
+    Not a Job (``job_id`` / ``attempt_id``), not ``strict_project_scope``, and no other Agent: those keep exactly
+    their own Project scope, so nothing the guards relax for the user's chat ever applies to them.
+    """
+    turn = turn if turn is not None else get_turn_context()
+    if getattr(turn, "job_id", None) or getattr(turn, "step_id", None) or getattr(turn, "attempt_id", None):
+        return False
+    if getattr(turn, "strict_project_scope", False):
+        return False
+    if (getattr(turn, "agent_execution_binding", None) is not None
+            and not getattr(turn, "default_chat_agent", False)
+            and not getattr(turn, "human_turn", False)):
+        return False
+    return True
+
+
+def is_owner_root_memory_turn(turn: Any = None) -> bool:
+    """Personal memory is distinct from a named Agent's shared memory."""
+    turn = turn if turn is not None else get_turn_context()
+    return bool(
+        is_owner_chat_turn(turn)
+        and getattr(turn, "default_chat_agent", False)
+        and getattr(turn, "agent_execution_binding", None) is not None
+        and getattr(turn, "user_id", None)
+        and getattr(turn, "session_id", None)
+        and not getattr(turn, "project_id", None)
+        and not getattr(turn, "task_id", None)
+    )
 
 
 def override_turn_context(**changes: Any) -> Token:

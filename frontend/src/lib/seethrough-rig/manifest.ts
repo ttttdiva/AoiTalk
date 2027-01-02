@@ -1,4 +1,5 @@
 import type { RuntimeProfile } from '@aoitalk/seethrough-rig-runtime';
+import { rigErrorFromResponse } from './api';
 export type ImportedManifest = {
  schema_version:number; source_sha256?:string;project_id?:string;model_format:string; model_format_version:number;
  runtime:{abi:number;version:string;core_ref?:string;requires?:string[]};provenance?:{commit?:string;core_ref?:string};model:string;settings:string|null;preview:string;
@@ -19,6 +20,6 @@ export function parseManifest(value:unknown):ImportedManifest {
 }
 export async function fetchManifest(base:string, signal:AbortSignal):Promise<ImportedManifest>{
  const response=await fetch(base+'/manifest.json',{credentials:'include',cache:'no-store',signal});
- if(!response.ok)throw new Error('モデルの情報を取得できません');
+ if(!response.ok)throw await rigErrorFromResponse(response);
  return parseManifest(await response.json());
 }

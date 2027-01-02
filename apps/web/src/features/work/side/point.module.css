@@ -1,0 +1,35 @@
+.menu {
+  position:fixed; margin:auto; inset:0;
+  width:min(340px,calc(100vw - 16px)); max-height:calc(100dvh - 16px);
+  padding:14px; color:var(--foreground); background:var(--background);
+  border:1px solid var(--border); border-radius:12px; box-shadow:var(--menu-shadow);
+}
+.menu::backdrop { background:transparent; }
+.menu form { display:grid; grid-template-columns:minmax(0,1fr); gap:10px; }
+.menu strong,.menu small,.label { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.menu strong { font-size:14px; }
+.menu small { color:var(--muted-foreground); font-size:12px; direction:rtl; text-align:left; margin-top:-6px; }
+.snippet { font:13px/1.45 Consolas,monospace; white-space:pre-wrap; max-height:5.8em; overflow:auto; overflow-wrap:anywhere; }
+.menu input { width:100%; min-width:0; height:38px; font-size:14px; }
+.menu p { color:var(--destructive); margin:0; overflow-wrap:anywhere; }
+.actions { display:flex; align-items:center; gap:4px; }
+.actions { flex-wrap:wrap; }
+.actions button { min-height:34px; padding:6px 10px; }
+.actions button:last-child { margin-left:auto; }
+.frame,.label { position:fixed; z-index:2147483647; pointer-events:none; }
+.frame { outline:2px solid var(--primary); outline-offset:-1px; border-radius:4px; background:color-mix(in srgb,var(--primary) 7%,transparent); }
+.label {
+  left:50%; bottom:24px; height:max-content; padding:6px 10px; max-width:calc(100vw - 8px);
+  border-radius:6px; background:var(--foreground); color:var(--background); font-size:12px;
+}
+.label:not([style]) { transform:translateX(-50%); }
+.label[style] { bottom:auto; }
+.picking,.picking * { cursor:crosshair!important; }
+.picking :focus-visible { outline-color:transparent; }
+.picking iframe { pointer-events:none; }
+@media(max-width:760px) {
+  .menu { width:100%; max-width:none; margin:auto 0 0; padding:16px 16px calc(16px + env(safe-area-inset-bottom)); border-radius:14px 14px 0 0; }
+  .menu::backdrop { background:rgb(0 0 0 / .18); }
+  .actions button { min-height:44px; }
+  .menu input { height:44px; font-size:14px; }
+}

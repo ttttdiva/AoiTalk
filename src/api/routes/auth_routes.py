@@ -1,5 +1,6 @@
 """認証 (ログイン/ログアウト/トークン/履歴/パスワード変更) 系ルート (server.py から移設)"""
 
+import asyncio
 import logging
 import math
 import os
@@ -7,11 +8,14 @@ import secrets
 import inspect
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
-from typing import TYPE_CHECKING, Any, AsyncIterator, Optional
+from typing import TYPE_CHECKING, Any, AsyncIterator, Literal, Optional
 from uuid import UUID
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request
-from fastapi.responses import JSONResponse, Response
+from pydantic import BaseModel
+from src.api.operations import Depends, Application, Query
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
 import jwt
 
 from ...features import Features
@@ -56,6 +60,21 @@ LOGIN_BACKOFF_MAX_SECONDS = 60
 LOGIN_THROTTLED_FAILURE_REASON = "rate_limited"
 
 
+class SessionUser(BaseModel):
+    id: str
+    username: str
+    display_name: str
+    role: str
+    session_version: int
+    auth_source: Literal["active_directory", "local"]
+    password_reset_required: bool
+
+
+class SessionIdentity(BaseModel):
+    authenticated: Literal[True]
+    user: SessionUser
+
+
 def _safe_user_payload(user: Any, *, fallback_username: str = "") -> dict[str, Any]:
     """Serialize only non-sensitive authentication metadata.
 
@@ -85,6 +104,20 @@ def _safe_user_payload(user: Any, *, fallback_username: str = "") -> dict[str, A
         ),
         "auth_source": source,
     }
+
+
+def _require_storable_password(password: str) -> None:
+    # These two endpoints use the existing bcrypt credential store. Check
+    # UTF-8 bytes explicitly so older implementations cannot silently truncate.
+    try:
+        if len(password.encode("utf-8")) <= 72:
+            return
+    except UnicodeEncodeError:
+        pass
+    raise HTTPException(status_code=422, detail={
+        "code": "password_bytes",
+        "message": "新しいパスワードはUTF-8で72バイト以内にしてください。",
+    })
 
 
 def _authentication_error_code(exc: BaseException) -> str:
@@ -237,7 +270,7 @@ async def _login_attempt_guard(
                 logger.warning("Login backoff session close failed", exc_info=True)
 
 
-def register_auth_routes(app: FastAPI, server: "WebChatServer") -> None:
+def register_auth_routes(app: Application, server: "WebChatServer") -> None:
     """auth status / login / logout / refresh / 履歴 / パスワード変更ルートを登録する"""
     require_auth = cookie_auth_dependency(server._enforce_cookie_auth)
     require_password_change_auth = cookie_auth_dependency(
@@ -500,7 +533,8 @@ def register_auth_routes(app: FastAPI, server: "WebChatServer") -> None:
     @app.get("/api/auth/status")
     async def auth_status(request: Request):
         """Check whether the request is authenticated"""
-        authenticated = bool(server._is_request_authenticated(request))
+        # The session check is a synchronous database read: keep it off the event loop.
+        authenticated = bool(await asyncio.to_thread(server._is_request_authenticated, request))
         result: dict[str, Any] = {"authenticated": authenticated}
         # Expose source metadata only after resolving the already-authenticated
         # principal.  The whitelist avoids leaking provider identifiers or
@@ -558,10 +592,50 @@ def register_auth_routes(app: FastAPI, server: "WebChatServer") -> None:
         }
 
         response = JSONResponse(response_data)
+        if attach_interactive_session(
+            response, request, server, user_id=safe_user["id"],
+            session_version=response_data["session_version"],
+            password_reset_required=bool(safe_user["password_reset_required"]),
+        ):
+            return response
         server._set_session_cookie(
             response, session_id, request.url.scheme == "https"
         )
+        previous = getattr(server, "next_cookie_name", None)
+        if previous and previous != server.cookie_name:
+            for path in {public_cookie_path(), "/"}:
+                response.delete_cookie(previous, path=path)
         return response
+
+    @app.get("/api/v2/session", response_model=SessionIdentity)
+    async def workspace_identity(request: Request):
+        """Return only the authenticated subject needed by the active workspace."""
+        info = await server._get_user_info_from_request(
+            request, allow_password_reset=True, raise_on_db_error=True
+        )
+        if not info or not info.get("id"):
+            raise HTTPException(status_code=401, detail="Authentication required")
+        return JSONResponse(
+            {
+                "authenticated": True,
+                "user": {
+                    "id": str(info["id"]),
+                    "username": info.get("username") or "",
+                    "display_name": info.get("display_name") or info.get("username") or "",
+                    "role": info.get("role") or "user",
+                    "session_version": int(info.get("session_version") or 1),
+                    "auth_source": (
+                        "active_directory" if info.get("auth_source") in {"ad", "active_directory"} else "local"
+                    ),
+                    "password_reset_required": bool(info.get("is_password_reset_required")),
+                },
+            },
+            headers={"Cache-Control": "private, no-store"},
+        )
+
+    from ...security.handoff import attach_interactive_session, register_handoff
+
+    register_handoff(app, server, login)
 
     async def login_mobile(payload: LoginPayload, request: Request):
         """モバイルアプリ向けログイン — JWTトークンをレスポンスボディで返す"""
@@ -604,8 +678,10 @@ def register_auth_routes(app: FastAPI, server: "WebChatServer") -> None:
         else:
             raise HTTPException(status_code=500, detail="Auth service unavailable")
 
+    # edition:personal begin mobile
     if not Features.is_enterprise():
         app.post("/api/auth/login/mobile")(login_mobile)
+    # edition:personal end mobile
 
     async def refresh_token(request: Request):
         """アクセストークンのリフレッシュ"""
@@ -674,8 +750,10 @@ def register_auth_routes(app: FastAPI, server: "WebChatServer") -> None:
 
         return JSONResponse({"access_token": new_token})
 
+    # edition:personal begin mobile
     if not Features.is_enterprise():
         app.post("/api/auth/refresh")(refresh_token)
+    # edition:personal end mobile
 
     @app.post("/api/auth/logout")
     async def logout(request: Request):
@@ -773,6 +851,10 @@ def register_auth_routes(app: FastAPI, server: "WebChatServer") -> None:
             },
             status_code=status_code,
         )
+        if request.scope.get("aoitalk.gateway_entry") == "direct":
+            from ...security.handoff.browser import DIRECT_COOKIE
+            response.delete_cookie(DIRECT_COOKIE, path="/", secure=True, httponly=True, samesite="lax")
+            return response
         for cookie_name in {
             server.cookie_name,
             server.legacy_cookie_name,
@@ -903,23 +985,28 @@ def register_auth_routes(app: FastAPI, server: "WebChatServer") -> None:
                 detail="Password change is not available (database not configured)",
             )
 
-        # Get current user from FastAPI cookie or mobile Bearer JWT.
-        # The Next.js BFF has its own route; this backend path is used by mobile
-        # clients and direct FastAPI callers.
+        # Match the same credential precedence used for admission. Do not
+        # select an account from a cookie when a Bearer credential is supplied.
         try:
             user = None
             username = None
+            credential_version = None
             auth_header = request.headers.get("Authorization", "")
-            # Next.js BFF requests carry a verified internal key and the
-            # canonical user id.  Resolve that id through the repository just
-            # like cookie/Bearer callers instead of trusting a username or
-            # duplicating password mutation logic in the BFF.
-            forwarded_user_id = server._get_next_user_id_from_request(
+            supplied = "authorization" in request.headers
+            if supplied and (not auth_header.lower().startswith("bearer ") or not AUTH_SERVICE_AVAILABLE):
+                raise HTTPException(status_code=401, detail="Invalid authorization")
+            forwarded_user_id = None if supplied else server._get_next_user_id_from_request(
                 request,
                 allow_password_reset=True,
                 raise_on_db_error=Features.is_enterprise(),
             )
             if forwarded_user_id and server._db_manager is not None:
+                # A verified internal forward may have no browser cookie.
+                claims = server._decode_next_session_cookie(
+                    server._get_request_cookie(request, server.next_cookie_name)
+                )
+                if claims and str(claims.get("sub")) == str(forwarded_user_id):
+                    credential_version = claims.get("session_version", 1)
                 db_session = await server._db_manager.get_session()
                 try:
                     user = await UserRepository.get_by_id(
@@ -930,6 +1017,7 @@ def register_auth_routes(app: FastAPI, server: "WebChatServer") -> None:
             elif auth_header.lower().startswith("bearer ") and AUTH_SERVICE_AVAILABLE:
                 token_payload = get_auth_service().verify_token(auth_header[7:])
                 if token_payload and server._db_manager is not None:
+                    credential_version = token_payload.session_version
                     db_session = await server._db_manager.get_session()
                     try:
                         user = await UserRepository.get_by_id(
@@ -952,6 +1040,7 @@ def register_auth_routes(app: FastAPI, server: "WebChatServer") -> None:
                     # over the legacy username claim so an AD rename cannot
                     # resolve a different account during a password operation.
                     session_user_id = session_data.get("i")
+                    credential_version = session_data.get("v", 1)
                     if session_user_id:
                         db_session = await server._db_manager.get_session()
                         try:
@@ -973,6 +1062,11 @@ def register_auth_routes(app: FastAPI, server: "WebChatServer") -> None:
 
             if user is None or not user.is_active:
                 raise HTTPException(status_code=401, detail="Not authenticated")
+            expected_version = user.session_version
+            if credential_version is not None and (
+                type(credential_version) is not int or credential_version != expected_version
+            ):
+                raise HTTPException(status_code=401, detail="Session changed")
             if _is_ad_user(user):
                 # AD is the credential authority; local password mutation would
                 # create a shadow credential and violate the source boundary.
@@ -1003,24 +1097,29 @@ def register_auth_routes(app: FastAPI, server: "WebChatServer") -> None:
                         status_code=401, detail="Current password is incorrect"
                     )
 
-                # Update password
+                _require_storable_password(payload.new_password)
                 success = await UserRepository.update_password(
                     session=db_session,
                     user_id=user.id,
                     new_password=payload.new_password,
                     clear_reset_flag=True,
+                    expected_session_version=expected_version,
                 )
 
                 if not success:
-                    raise HTTPException(
-                        status_code=500, detail="Failed to update password"
-                    )
+                    raise HTTPException(status_code=401, detail="Session changed")
 
                 updated_user = await UserRepository.get_by_id(db_session, user.id)
                 if updated_user is None:
                     raise HTTPException(
                         status_code=500, detail="Failed to reload updated user"
                     )
+                if (
+                    updated_user.session_version != expected_version + 1
+                    or not updated_user.is_active
+                    or updated_user.is_password_reset_required
+                ):
+                    raise HTTPException(status_code=401, detail="Session changed")
                 logger.info(f"User changed own password: {user.username}")
                 response_data = {
                     "success": True,
@@ -1053,6 +1152,12 @@ def register_auth_routes(app: FastAPI, server: "WebChatServer") -> None:
                         }
                     )
                 response = JSONResponse(response_data)
+                if attach_interactive_session(
+                    response, request, server, user_id=updated_user.id,
+                    session_version=response_data["session_version"],
+                    password_reset_required=False,
+                ):
+                    return response
                 response.set_cookie(
                     key=server.cookie_name,
                     value=server._sign_session(
@@ -1126,6 +1231,7 @@ def register_auth_routes(app: FastAPI, server: "WebChatServer") -> None:
                                 status_code=403,
                                 detail="Active Directory accounts must change their password in Active Directory",
                             )
+                    _require_storable_password(payload.password)
                     user = await UserRepository.complete_password_reset(
                         session,
                         user_id,

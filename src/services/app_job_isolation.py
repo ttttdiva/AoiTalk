@@ -137,10 +137,10 @@ def require_isolation_contract(
 ) -> IsolationContract:
     contract = detect_isolation_contract(config)
     if contract is None:
-        raise AppJobIsolationError("App Job 用の隔離 backend を利用できません")
+        raise AppJobIsolationError("アプリ用の隔離 backend を利用できません")
     if _require_network_isolation(config) and not contract.network_isolated:
         raise AppJobIsolationError(
-            "この環境ではネットワーク隔離付きの App Job runner を提供できません"
+            "この環境ではネットワーク隔離付きのアプリ実行 を提供できません"
         )
     return contract
 
@@ -413,7 +413,7 @@ def spawn_isolated_process(
                 pass
             process.wait(timeout=5)
             raise AppJobIsolationError(
-                "Windows Job Object への割当に失敗したため App Job を開始できません"
+                "Windows Job Object への割当に失敗したため アプリの処理を開始できません"
             )
         try:
             _resume_windows_process(process)

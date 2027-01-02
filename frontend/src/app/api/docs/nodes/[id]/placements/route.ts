@@ -147,7 +147,7 @@ export async function POST(
     return NextResponse.json({ detail: "アーカイブ済みnodeには参照配置できません" }, { status: 409 });
   }
   if (String(parent.systemKey ?? "").trim() === "project_information_root" || String(parent.systemKey ?? "").trim().startsWith("project_information:")) {
-    return NextResponse.json({ detail: "案件情報hub直下には参照配置できません" }, { status: 409 });
+    return NextResponse.json({ detail: "プロジェクトルート直下には参照配置できません" }, { status: 409 });
   }
 
   const placement = await db.transaction(async (tx) => {

@@ -97,7 +97,14 @@ function Get-Setting([string]$Name, [string]$Default = "") {
 
 function Write-SafeLog([string]$Message) {
     $line = "{0} {1}" -f [DateTimeOffset]::Now.ToString("o"), $Message
-    Add-Content -LiteralPath $script:SupervisorLog -Value $line -Encoding UTF8
+    try {
+        $path = $script:SupervisorLog
+        if ([IO.File]::Exists($path) -and ([IO.FileInfo]$path).Length -ge 5MB) {
+            [IO.File]::Delete("$path.1")
+            [IO.File]::Move($path, "$path.1")
+        }
+        [IO.File]::AppendAllText($path, $line + [Environment]::NewLine)
+    } catch { }
 }
 
 . (Join-Path $PSScriptRoot "runtime_ownership.ps1")
@@ -119,6 +126,11 @@ function Write-Status($Status, [string]$State) {
         ui_url = if ($Status) { $Status.ui_url } else { $null }
     }
     $snapshot | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $script:StatusPath -Encoding UTF8
+    if ($Watch -and -not [Console]::IsOutputRedirected) {
+        if ($env:AOITALK_UNIFIED_CONSOLE -ne "1") { try { $Host.UI.RawUI.WindowTitle = "41_AoiTalk - Plugin MCP watcher" } catch {} }
+        Write-Host ("[{0}] Plugin MCP: state={1} running={2} healthy={3} ready={4} runtime_pid={5}" -f
+            $snapshot.checked_at, $snapshot.state, $snapshot.process_running, $snapshot.healthy, $snapshot.ready, $snapshot.runtime_pid)
+    }
 }
 
 function Stop-AndVerifyOwnRuntime([ValidateRange(0, 300)][int]$TimeoutSeconds = 20) {
@@ -206,18 +218,17 @@ function Test-AoiTalkSettings {
 try {
     $EnvFile = [IO.Path]::GetFullPath($EnvFile)
     $script:Config = Read-LiteralEnv $EnvFile
-    if (-not (Test-Path -LiteralPath $Python -PathType Leaf)) { throw "Run plugins\AoiTalk_Plugin\scripts\setup.ps1 first." }
-
     $TunnelId = if ($script:Config.ContainsKey("HOME_MCP_AOITALK_TUNNEL_ID")) {
         [string]$script:Config["HOME_MCP_AOITALK_TUNNEL_ID"]
     } else { "" }
     $script:TunnelId = $TunnelId
     if ([string]::IsNullOrWhiteSpace($TunnelId) -or $TunnelId -match 'replace|placeholder|example' -or
         $TunnelId -notmatch '^tunnel_[A-Za-z0-9_-]+$') {
-        throw "Set HOME_MCP_AOITALK_TUNNEL_ID in the 41 plugin .env after a separate AoiTalk tunnel is issued; there is no home-tunnel fallback."
+        throw "Set HOME_MCP_AOITALK_TUNNEL_ID in the 41 plugin .env; there is no home-tunnel fallback."
     }
-    $homeId = [Environment]::GetEnvironmentVariable("CONTROL_PLANE_TUNNEL_ID", "Process")
-    if ($homeId -and $TunnelId -eq $homeId) { throw "The AoiTalk plugin tunnel ID must differ from the home CONTROL_PLANE_TUNNEL_ID." }
+    # The plugin .env is the sole source of truth for the tunnel ID. It may be
+    # the same tunnel ID as the home gateway; no copy elsewhere is consulted.
+    if (-not (Test-Path -LiteralPath $Python -PathType Leaf)) { throw "Run plugins\AoiTalk_Plugin\scripts\setup.ps1 first." }
 
     $RuntimeKey = if ($script:Config.ContainsKey($RuntimeKeyName)) {
         [string]$script:Config[$RuntimeKeyName]
@@ -322,7 +333,19 @@ try {
             entry = $Entry
             alias = $RuntimeAlias
             profile = $ProfileName
-            tunnel_id = $TunnelId
+            profile_dir = $ProfileRoot
+            task_name = $TaskName
+        }
+        $marker | ConvertTo-Json | Set-Content -LiteralPath $IdentityPath -Encoding UTF8
+        $identity = Read-RuntimeIdentity
+        Assert-OwnIdentity
+    } elseif (Test-ObjectHasProperty $identity "tunnel_id") {
+        # Strip the legacy copied tunnel ID: .env alone carries it now.
+        $marker = [ordered]@{
+            repo_root = $RepoRoot
+            entry = $Entry
+            alias = $RuntimeAlias
+            profile = $ProfileName
             profile_dir = $ProfileRoot
             task_name = $TaskName
         }
@@ -348,6 +371,13 @@ try {
         try {
             $status = Get-ClientStatus
             if ($status) { Assert-StatusOwnership $status -RequireTunnelId }
+            if ($status -and $status.process_running -and -not (Test-StatusTunnelIdMatches $status)) {
+                # .env changed since this runtime started: rebind the owned
+                # runtime to the .env tunnel ID instead of serving the old one.
+                Write-SafeLog "Tunnel ID in .env differs from the running runtime; rebinding."
+                $null = Stop-OwnRuntime
+                $status = Get-ClientStatus
+            }
             if (-not ($status -and $status.process_running)) {
                 if ($Watch -and (Invoke-RequestedStop)) { return }
                 Test-PortAvailable $HealthAddress

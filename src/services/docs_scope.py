@@ -905,13 +905,17 @@ async def resolve_docs_scope(
         if (node_id := _as_uuid(getattr(node, "id", None))) is not None
     ]
     if personal_allowed:
-        related_ids.extend(
-            node_id
-            for node in personal_nodes
-            if (node_id := _as_uuid(getattr(node, "id", None))) is not None
-            and node_id not in canonical_ids
-            and node_id not in related_ids
-        )
+        # Membership must be a set lookup. Checking each Personal node against
+        # the tuple/list made this quadratic: with about 256,000 Personal nodes
+        # one docs_read held the GIL for hours and froze the whole backend
+        # (production 2026-12-13, three times).
+        seen_ids: set[UUID] = {*canonical_ids, *related_ids}
+        for node in personal_nodes:
+            node_id = _as_uuid(getattr(node, "id", None))
+            if node_id is None or node_id in seen_ids:
+                continue
+            seen_ids.add(node_id)
+            related_ids.append(node_id)
     project_ids: set[UUID] = {project}
     for node in [*canonical, *related]:
         node_project_id = _as_uuid(getattr(node, "project_id", None))

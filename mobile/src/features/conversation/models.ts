@@ -11,6 +11,7 @@ import type {
   SkillSlashCommand,
 } from "./chat-commands";
 import type { ChatAttachmentMetadata } from "../../lib/chat-api";
+import type { JobQuestionReply } from "./job-question-reply";
 
 export type UserCapability = "anonymous" | "authenticated" | "admin" | "restricted";
 
@@ -219,6 +220,11 @@ export type SendConversationCommand = {
     | { kind: "direct"; selection: DirectMobileLlmSelection };
   commandCapabilities?: ChatCommandCapability[];
   attachments?: ChatAttachmentMetadata[];
+  /**
+   * 「この質問に回答」で返信する Job の質問。これを付けた発言だけが回答として
+   * 扱われ、付けない発言は質問の直後でも通常の相談になる。再送でも保たれる。
+   */
+  jobQuestionReply?: JobQuestionReply;
 };
 
 export type ConversationControllerSnapshot = {

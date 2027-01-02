@@ -6,9 +6,11 @@ import asyncio
 import inspect
 import logging
 import time
+from collections.abc import Mapping
 from typing import Any, Awaitable, Callable
 
 from ...audio.utterance_segmenter import Utterance, UtteranceSegmenter
+from ...tts.drama3_config import DRAMA3_TTS_ENGINE_NAME
 from ...tts.manager_factory import create_session_tts_manager
 from ...tts.engine_bootstrap import bootstrap_session_tts_manager
 from ...tts.manager import TTSManager
@@ -58,9 +60,15 @@ class CharacterTTSOutput:
         else:
             self._tts = create_session_tts_manager(app_config)
         self._tts_ready = tts_factory is not None
+        # ``None`` means that bootstrap has not identified the engine yet.  In
+        # that state the segmenter stays conservative and protects tags; this
+        # avoids emitting a partial token before a later bootstrap reveals
+        # Drama3.
+        self._tag_aware_hint: bool | None = self._configured_drama3_engine()
         self._segmenter = UtteranceSegmenter(
             max_chars=policy.segment_max_chars,
             max_wait_ms=policy.segment_max_wait_ms,
+            tag_aware=self._should_preserve_inline_tags(),
         )
         self._generation: VoiceGenerationState | None = None
         self._segment_text_by_sequence: dict[int, str] = {}
@@ -170,6 +178,7 @@ class CharacterTTSOutput:
         }:
             return
         generation.full_text += delta
+        self._refresh_segmenter_tag_mode()
         utterances = self._segmenter.push(delta)
         if self._segmenter.pending_chars() > 0:
             self._ensure_buffer_deadline()
@@ -181,6 +190,7 @@ class CharacterTTSOutput:
         if self._closed:
             return
         self._cancel_max_wait_timer()
+        self._refresh_segmenter_tag_mode()
         for utterance in self._segmenter.flush():
             await self._enqueue_utterance(utterance)
 
@@ -236,6 +246,61 @@ class CharacterTTSOutput:
     def _max_wait_seconds(self) -> float:
         return self.policy.segment_max_wait_ms / 1000.0
 
+    @staticmethod
+    def _is_drama3_engine(engine_name: Any) -> bool:
+        return str(engine_name or "").strip().casefold() == DRAMA3_TTS_ENGINE_NAME.casefold()
+
+    def _character_engine_from_config(self) -> str | None:
+        config = self._app_config
+        if not isinstance(config, Mapping):
+            config = getattr(config, "config", None)
+        # Do not call Config.get_character_config here.  That is a synchronous
+        # DB lookup and can both block the event loop and fail before the
+        # asynchronous bootstrap has selected the engine.
+        if not isinstance(config, Mapping):
+            return None
+        character_config: Mapping[str, Any] | None = None
+        candidates = config.get("character_configs") or config.get("characters")
+        if isinstance(candidates, Mapping):
+            candidate = candidates.get(self.character_name)
+            if isinstance(candidate, Mapping):
+                character_config = candidate
+        if character_config is None and (
+            "voice_engine" in config or isinstance(config.get("voice"), Mapping)
+        ):
+            character_config = config
+        if character_config is None:
+            return None
+        voice = character_config.get("voice")
+        if isinstance(voice, Mapping):
+            engine = voice.get("engine")
+            if engine:
+                return str(engine)
+        engine = character_config.get("voice_engine")
+        return str(engine) if engine else None
+
+    def _configured_drama3_engine(self) -> bool | None:
+        current_engine = getattr(self._tts, "current_engine", None)
+        if current_engine:
+            return self._is_drama3_engine(current_engine)
+        configured_engine = self._character_engine_from_config()
+        if configured_engine is None:
+            return None
+        return self._is_drama3_engine(configured_engine)
+
+    def _should_preserve_inline_tags(self) -> bool:
+        return self._tag_aware_hint is not False
+
+    def _refresh_segmenter_tag_mode(self) -> None:
+        current_engine = getattr(self._tts, "current_engine", None)
+        enabled = (
+            self._is_drama3_engine(current_engine)
+            if current_engine
+            else self._tag_aware_hint is not False
+        )
+        if self._segmenter.tag_aware != enabled:
+            self._segmenter.set_tag_aware(enabled)
+
     def _ensure_buffer_deadline(self) -> float:
         if self._buffer_deadline is None:
             self._buffer_deadline = time.monotonic() + self._max_wait_seconds()
@@ -277,7 +342,8 @@ class CharacterTTSOutput:
                 GenerationPhase.COMPLETED,
             }:
                 return
-            utterances = self._segmenter.flush()
+            self._refresh_segmenter_tag_mode()
+            utterances = self._segmenter.flush(final=False)
             self._clear_buffer_deadline()
             for utterance in utterances:
                 await self._enqueue_utterance(utterance)
@@ -285,7 +351,12 @@ class CharacterTTSOutput:
             return
         finally:
             self._max_wait_task = None
-            if not self._closed and self._segmenter.pending_chars() > 0:
+            if (
+                not self._closed
+                and self._segmenter.pending_chars() > 0
+                and not self._segmenter.has_unclosed_tag()
+                and not self._segmenter.has_only_tags()
+            ):
                 generation = self._generation
                 if generation is not None and generation.phase not in {
                     GenerationPhase.INTERRUPTED,
@@ -303,6 +374,7 @@ class CharacterTTSOutput:
             character_name=self.character_name,
         )
         self._tts_ready = True
+        self._refresh_segmenter_tag_mode()
 
     async def _enqueue_utterance(self, utterance: Utterance) -> None:
         if self._closed:

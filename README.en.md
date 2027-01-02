@@ -18,11 +18,11 @@ Most importantly, AoiTalk supports both **VOICEROID2** and **Irodori-TTS**.
 
 - **VOICEROID2** — use VOICEROID2 characters as AoiTalk voices
 - **Irodori-TTS** — locally integrated TTS. The default v4.1 Small model is supported alongside per-character choices such as v4.1 Anime and v3 VoiceDesign
-- **Gemini TTS** — Gemini 3.8 Flash TTS / Flash-Lite TTS with per-character voices and speaking styles ([Gemini TTS guide](docs/gemini_tts.md))
+- **Gemini TTS** — Gemini 3.8 Flash TTS / Flash-Lite TTS with per-character voices and speaking styles ([Gemini TTS guide](engineering/gemini_tts.md))
 - **Other TTS engines** — VOICEVOX, AivisSpeech, A.I.VOICE, CeVIO, Nijivoice, Azure TTS, gTTS, MioTTS, and more
 - **Speech recognition** — Whisper, Parakeet, Google Speech, Gemini-family ASR, and more
 
-See the [Irodori-TTS guide](docs/irodori_tts.md) for details.
+See the [Irodori-TTS guide](engineering/irodori_tts.md) for details.
 
 ### Let the character manage tasks and schedules
 
@@ -65,7 +65,7 @@ Available providers, models, and tools depend on the current configuration and i
 - **Web** — Next.js / React application under `frontend/`
 - **Mobile** — Expo / React Native native application under `mobile/`. It is a first-class client with its own local database, synchronization, and state management rather than a WebView wrapper
 
-See [Mobile Product Contract / Conformance](docs/mobile_product_contract.md) for the current mobile contract.
+See [Mobile Product Contract / Conformance](engineering/mobile_product_contract.md) for the current mobile contract.
 
 ## Supported LLM routes
 
@@ -88,7 +88,7 @@ AoiTalk supports multiple LLM paths, including cloud APIs and local inference en
 - **Mobile**: `mobile/` — Expo + React Native native client.
 - **Audio / Bot**: `src/audio/`, `src/tts/`, and `src/bot/`.
 
-See [docs/README.md](docs/README.md) for the documentation map and the distinction between current specifications and design records.
+See [engineering/README.md](engineering/README.md) for the documentation map and the distinction between current specifications and design records.
 
 ## Scope of this repository (41_AoiTalk)
 
@@ -138,11 +138,11 @@ The current Linux setup requires Python 3.12+ and Node.js 20+. Large audio depen
 AOITALK_INSTALL_AUDIO_DEPS=true ./setup.sh
 ```
 
-See the [setup guide](docs/setup_guide.md) for external database and platform details.
+See the [setup guide](engineering/setup_guide.md) for external database and platform details.
 
 ### macOS
 
-The Python packages account for macOS, but parts of `setup.sh` assume Debian / Ubuntu package management. On macOS, prepare Python 3.12+, Node.js, PostgreSQL, the Python virtual environment, and frontend dependencies manually, then run `scripts/init_db_schema.py` and the production build described in the [setup guide](docs/setup_guide.md).
+The Python packages account for macOS, but parts of `setup.sh` assume Debian / Ubuntu package management. On macOS, prepare Python 3.12+, Node.js, PostgreSQL, the Python virtual environment, and frontend dependencies manually, then run `scripts/init_db_schema.py` and the production build described in the [setup guide](engineering/setup_guide.md).
 
 ## Default service ports
 
@@ -152,7 +152,7 @@ The Python packages account for macOS, but parts of `setup.sh` assume Debian / U
 | Next.js | `3002` |
 | Shared gateway (separate repository) | `6002` |
 
-The personal shared Caddy process, Cloudflare Worker, technical site, and search gate are owned by [`85_CaddyGateway`](https://github.com/ttttdiva/85_CaddyGateway). Windows `run.bat` starts only AoiTalk FastAPI/Next.js and uses `/at` as the default public prefix. Enterprise/Docker distributions continue to use `caddy/Caddyfile.enterprise` from this repository. See [Public gateway boundary](docs/public_gateway.md).
+The personal shared Caddy process, Cloudflare Worker, technical site, and search gate are owned by [`85_CaddyGateway`](https://github.com/ttttdiva/85_CaddyGateway). Windows `run.bat` starts only AoiTalk FastAPI/Next.js and uses `/at` as the default public prefix. Enterprise/Docker distributions continue to use `caddy/Caddyfile.enterprise` from this repository. See [Public gateway boundary](engineering/public_gateway.md).
 
 ## Configuration and database
 
@@ -173,11 +173,11 @@ Do not document fixed login passwords in the README. Bootstrap credentials are r
 
 The private development repository and public distribution repository are intentionally separated. `scripts/publish_public.ps1` generates the public tree for `ttttdiva/AoiTalk`.
 
-- Mobile APK / auto-update standard: [docs/mobile-auto-update-standard.md](docs/mobile-auto-update-standard.md)
+- Mobile APK / auto-update standard: [engineering/mobile-auto-update-standard.md](engineering/mobile-auto-update-standard.md)
 - Enterprise handoff: `README.enterprise.md`
 
 ## License
 
 MIT
 
-- [Feature terminology and responsibilities](docs/feature_terminology.md)
+- [Feature terminology and responsibilities](engineering/feature_terminology.md)

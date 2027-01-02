@@ -56,59 +56,118 @@ OP_KEYS = {
     "update": {"op", "node_id", "title", "description", "content"},
     "create": {"op", "ref", "parent_id", "title", "description", "content", "block_type"},
     "set_fields": {"op", "node_id", "values"},
-    "add_tag": {"op", "node_id", "tag_id"},
-    "remove_tag": {"op", "node_id", "tag_id"},
+    "add_tag": {"op", "node_id", "tag_id", "tag_system_key"},
+    "remove_tag": {"op", "node_id", "tag_id", "tag_system_key"},
     "move": {"op", "node_id", "parent_id", "leave_reference"},
     "archive": {"op", "node_id"},
 }
+
+_SYSTEM_KEY_RE = re.compile(r"^[a-z][a-z0-9_]*$")
 
 _REFERENCE_TOKEN_RE = re.compile(
     r"\[\[node:([0-9a-fA-F-]{36})(?:\|[^\]]*)?\]\]|@docs:([0-9a-fA-F-]{36})"
 )
 
 
+class DocsChangesetValidationError(ValueError):
+    """Safe, user-facing changeset validation details."""
+
+
+_HEADING_RE = re.compile(r"^#{1,6}\s+\S", re.MULTILINE)
+_TABLE_ROW_RE = re.compile(r"^\s*\|.*\|\s*$", re.MULTILINE)
+_TABLE_SEPARATOR_RE = re.compile(r"^\s*\|[\s:|-]+\|\s*$", re.MULTILINE)
+
+
+def _is_raw_markdown_record_dump(text: str) -> bool:
+    """Detect a whole structured record pasted as one Markdown block.
+
+    Docs is an outliner: measurements/records belong in child nodes with a
+    Supertag and typed fields, not in a heading+table Markdown blob. Short
+    prose, a lone heading, or a small table without headings stay allowed.
+    """
+    headings = len(_HEADING_RE.findall(text))
+    table_rows = len(_TABLE_ROW_RE.findall(text))
+    has_table = table_rows >= 3 and bool(_TABLE_SEPARATOR_RE.search(text))
+    if has_table and headings >= 1:
+        return True
+    if headings >= 3 and len(text) >= 600:
+        return True
+    return False
+
+
 def parse_changeset(payload):
-    if (not isinstance(payload, dict) or set(payload) != {"intent", "operations"}
-            or payload["intent"] not in {"revise_section", "upsert_record", "reorganize_subtree"}):
-        raise ValueError("Specify intent (revise_section/upsert_record/reorganize_subtree) and operations")
+    if not isinstance(payload, dict):
+        raise DocsChangesetValidationError("changeset must be an object with intent and operations")
+    missing = {"intent", "operations"} - payload.keys()
+    unknown = payload.keys() - {"intent", "operations"}
+    if missing or unknown:
+        raise DocsChangesetValidationError(f"changeset missing keys: {', '.join(sorted(missing)) or 'none'}; unknown keys: {', '.join(sorted(unknown)) or 'none'}")
+    if payload["intent"] not in ("revise_section", "upsert_record", "reorganize_subtree"):
+        raise DocsChangesetValidationError("intent must be one of: revise_section, upsert_record, reorganize_subtree")
     operations = payload["operations"]
     if not isinstance(operations, list) or not 1 <= len(operations) <= 100:
-        raise ValueError("A Docs changeset must contain 1 to 100 operations")
+        raise DocsChangesetValidationError("operations must be an array of 1 to 100 operations")
     if len(json.dumps(payload, ensure_ascii=False)) > 1_000_000:
-        raise ValueError("Docs changeset exceeds the one-million-character bound")
-    for operation in operations:
-        if not isinstance(operation, dict) or operation.get("op") not in OP_KEYS:
-            raise ValueError("Unsupported Docs operation")
+        raise DocsChangesetValidationError("changeset exceeds the one-million-character bound")
+    for index, operation in enumerate(operations, 1):
+        if not isinstance(operation, dict):
+            raise DocsChangesetValidationError(f"Operation {index}: expected a JSON object")
+        if "op" not in operation:
+            raise DocsChangesetValidationError(f"Operation {index}: missing op; specify the operation kind using op. Expected: {', '.join(OP_KEYS)}")
+        if not isinstance(operation["op"], str) or operation["op"] not in OP_KEYS:
+            raise DocsChangesetValidationError(f"Operation {index}: op must be one of: {', '.join(OP_KEYS)}")
         kind = operation["op"]
         if set(operation) - OP_KEYS[kind]:
-            raise ValueError("Unknown Docs operation properties")
+            raise DocsChangesetValidationError(f"Operation {index}: unknown keys: {', '.join(sorted(set(operation) - OP_KEYS[kind]))}; allowed: {', '.join(sorted(OP_KEYS[kind]))}")
         required = {
             "create": {"parent_id", "ref", "title"}, "move": {"node_id", "parent_id"},
-            "set_fields": {"node_id", "values"}, "add_tag": {"node_id", "tag_id"},
-            "remove_tag": {"node_id", "tag_id"},
+            "set_fields": {"node_id", "values"}, "add_tag": {"node_id"},
+            "remove_tag": {"node_id"},
         }.get(kind, {"node_id"})
         if not required <= operation.keys():
-            raise ValueError("Docs operation is missing required properties")
-        for key in ("title", "description", "content", "node_id", "parent_id", "ref", "tag_id"):
+            raise DocsChangesetValidationError(f"Operation {index}: missing required keys: {', '.join(sorted(required - operation.keys()))}")
+        if kind in {"add_tag", "remove_tag"} and bool(operation.get("tag_id")) == bool(operation.get("tag_system_key")):
+            raise DocsChangesetValidationError(f"Operation {index}: specify exactly one of tag_id or tag_system_key")
+        for key in ("title", "description", "content", "node_id", "parent_id", "ref", "tag_id", "tag_system_key"):
             if key in operation and not isinstance(operation[key], str):
-                raise ValueError(f"{key} must be a string")
+                raise DocsChangesetValidationError(f"Operation {index}: {key} must be a string")
         if "title" in operation and (len(operation["title"]) > 20_000 or "\n" in operation["title"] or "\r" in operation["title"]):
-            raise ValueError("Docs titles must be one line of at most 20,000 characters")
+            raise DocsChangesetValidationError(f"Operation {index}: title must be one line of at most 20,000 characters")
         if "description" in operation and len(operation["description"]) > 200_000:
-            raise ValueError("Docs description is too long")
+            raise DocsChangesetValidationError(f"Operation {index}: description must be at most 200,000 characters")
         if kind == "set_fields":
             if not isinstance(operation["values"], dict):
-                raise ValueError("values must map stable Field UUIDs to values")
+                raise DocsChangesetValidationError(f"Operation {index}: values must map Field UUIDs or field system_keys to values")
             for key in operation["values"]:
-                UUID(key)
+                if _SYSTEM_KEY_RE.match(str(key)):
+                    continue
+                try:
+                    UUID(key)
+                except (ValueError, TypeError, AttributeError):
+                    raise DocsChangesetValidationError(f"Operation {index}: values keys must be Field UUIDs or field system_keys") from None
         if "tag_id" in operation:
-            UUID(operation["tag_id"])
+            try:
+                UUID(operation["tag_id"])
+            except (ValueError, TypeError, AttributeError):
+                raise DocsChangesetValidationError(f"Operation {index}: tag_id must be a UUID (use tag_system_key for a system tag)") from None
+        if "tag_system_key" in operation and not _SYSTEM_KEY_RE.match(operation["tag_system_key"]):
+            raise DocsChangesetValidationError(f"Operation {index}: tag_system_key must be a system_key like model_benchmark")
         if "leave_reference" in operation and type(operation["leave_reference"]) is not bool:
-            raise ValueError("leave_reference must be boolean")
-        if kind == "create" and operation.get("block_type", "paragraph") not in {"paragraph", "markdown", "code"}:
-            raise ValueError("Unsupported created block type")
-        if kind == "create" and "content" in operation and operation.get("block_type") not in {"markdown", "code"}:
-            raise ValueError("Independent content requires a markdown/code typed block")
+            raise DocsChangesetValidationError(f"Operation {index}: leave_reference must be boolean")
+        if kind == "create" and operation.get("block_type", "paragraph") not in ("paragraph", "markdown", "code"):
+            raise DocsChangesetValidationError(f"Operation {index}: block_type must be one of: paragraph, markdown, code")
+        if kind == "create" and "content" in operation and operation.get("block_type") not in ("markdown", "code"):
+            raise DocsChangesetValidationError(f"Operation {index}: content requires block_type markdown or code")
+        for key in ("content", "description"):
+            value = operation.get(key)
+            if isinstance(value, str) and _is_raw_markdown_record_dump(value):
+                raise DocsChangesetValidationError(
+                    f"Operation {index}: {key} looks like a raw Markdown record dump "
+                    "(headings/table in one block). Docs is an outliner: create child "
+                    "nodes instead, attach the matching Supertag (e.g. "
+                    "model_benchmark for benchmark measurements), and put values in "
+                    "typed fields via set_fields so they can be tabulated and charted."
+                )
     return operations
 
 
@@ -252,19 +311,37 @@ class DocsMutationService:
         op_tag_ids = {
             UUID(str(operation["tag_id"]))
             for operation in operations
-            if operation["op"] in {"add_tag", "remove_tag"}
+            if operation["op"] in {"add_tag", "remove_tag"} and operation.get("tag_id")
+        }
+        op_tag_system_keys = {
+            str(operation["tag_system_key"])
+            for operation in operations
+            if operation["op"] in {"add_tag", "remove_tag"} and operation.get("tag_system_key")
         }
         tags_by_id: dict[UUID, KnowledgeSupertag] = {}
-        if op_tag_ids:
+        tags_by_system_key: dict[str, KnowledgeSupertag] = {}
+        if op_tag_ids or op_tag_system_keys:
             tag_result = await self.session.execute(
                 select(KnowledgeSupertag).where(
-                    KnowledgeSupertag.id.in_(sorted(op_tag_ids, key=str))
+                    KnowledgeSupertag.docs_library_id == root.docs_library_id,
+                    or_(
+                        KnowledgeSupertag.id.in_(sorted(op_tag_ids, key=str)),
+                        KnowledgeSupertag.system_key.in_(sorted(op_tag_system_keys)),
+                    ),
                 )
             )
-            tags_by_id = {tag.id: tag for tag in tag_result.scalars().all()}
+            for tag in tag_result.scalars().all():
+                tags_by_id[tag.id] = tag
+                if tag.system_key:
+                    tags_by_system_key[tag.system_key] = tag
 
-        def resolve_tag(tag_id: UUID, raw: str) -> KnowledgeSupertag:
-            tag = tags_by_id.get(tag_id)
+        def resolve_tag(operation: dict) -> KnowledgeSupertag:
+            if operation.get("tag_system_key"):
+                tag = tags_by_system_key.get(str(operation["tag_system_key"]))
+                raw = operation["tag_system_key"]
+            else:
+                tag = tags_by_id.get(UUID(str(operation["tag_id"])))
+                raw = operation["tag_id"]
             if tag is None or tag.docs_library_id != root.docs_library_id:
                 raise ValueError(f"supertag not found: {raw}")
             return tag
@@ -305,7 +382,7 @@ class DocsMutationService:
             node_key = canon(operation.get("node_id") or "")
             state = simulated.get(node_key)
             if kind in {"add_tag", "remove_tag"}:
-                tag = resolve_tag(UUID(str(operation["tag_id"])), operation["tag_id"])
+                tag = resolve_tag(operation)
                 tag_ids.add(tag.id)
                 if state is None:
                     continue
@@ -427,7 +504,7 @@ class DocsMutationService:
                 value = str(operation["node_id"])
                 if not value.startswith("local:"):
                     structural_roots.add(UUID(value))
-            if kind in {"add_tag", "remove_tag"}:
+            if kind in {"add_tag", "remove_tag"} and operation.get("tag_id"):
                 tag_ids.add(UUID(str(operation["tag_id"])))
 
         # Include the complete closure for every structural operation before
@@ -959,6 +1036,7 @@ class DocsMutationService:
                 block_type = operation.get("block_type", "paragraph")
                 body = {"format": "doc_block", "block_type": block_type}
                 if block_type in {"markdown", "code"}:
+                    body["label"] = operation["title"]
                     body["content"] = operation.get("content", "")
                 elif operation["title"] == "":
                     body["blank"] = True
@@ -993,7 +1071,7 @@ class DocsMutationService:
                                 raise PermissionError("Reference target is not readable in this scope")
                     await self.docs.set_fields(node=node, user_id=actor_id, values=operation["values"])
                 elif kind in {"add_tag", "remove_tag"}:
-                    tag = await self.docs.resolve_supertag(docs_library_id=root.docs_library_id, tag=operation["tag_id"], create=False)
+                    tag = await self.docs.resolve_supertag(docs_library_id=root.docs_library_id, tag=operation.get("tag_id") or operation["tag_system_key"], create=False)
                     if kind == "add_tag":
                         node_key = str(operation["node_id"])
                         if not node_key.startswith("local:"):

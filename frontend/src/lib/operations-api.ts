@@ -118,7 +118,7 @@ export type DevelopmentArtifactRef = {
 export type DevelopmentResult = {
   status?: "running" | "ready_for_review" | "blocked" | "verification_failed" | "uncertain" | string | null;
   worker_kind?: string | null;
-  agent?: { id?: string | null; display_name?: string | null; legacy?: { execution_profile_id?: string | null; agent_team_id?: string | null } | null } | null;
+  agent?: { id?: string | null; display_name?: string | null;  } | null;
   runner?: { runner?: string | null; provider?: string | null; model?: string | null; source?: string | null } | null;
   workspace?: { name?: string | null; isolated_git?: boolean } | null;
   project_id?: string | null;
@@ -621,10 +621,11 @@ export const operationsApi = {
     return normalizeConnection(firstRecord(payload, ["connection", "data"]));
   },
 
-  async listOpportunities(params?: { connection_id?: string; project_id?: string }): Promise<EngagementOpportunity[]> {
+  async listOpportunities(params?: { connection_id?: string; project_id?: string; status?: string }): Promise<EngagementOpportunity[]> {
     const query = new URLSearchParams();
     if (params?.connection_id) query.set("connection_id", params.connection_id);
     if (params?.project_id) query.set("project_id", params.project_id);
+    if (params?.status) query.set("status", params.status);
     const suffix = query.toString() ? `?${query.toString()}` : "";
     const payload = await request<unknown>(`/operations/opportunities${suffix}`);
     return firstArray(payload, ["opportunities", "items"]).map(normalizeOpportunity);
@@ -638,6 +639,11 @@ export const operationsApi = {
   async getOpportunity(id: string): Promise<OpportunityDetail> {
     const payload = await request<unknown>(`/operations/opportunities/${encodeId(id)}`);
     return normalizeOpportunityDetail(payload);
+  },
+
+  async setOpportunityArchived(id: string, archived: boolean): Promise<EngagementOpportunity> {
+    const payload = await request<unknown>(`/operations/opportunities/${encodeId(id)}/${archived ? "archive" : "restore"}`, { method: "POST" });
+    return normalizeOpportunity(firstRecord(payload, ["opportunity", "data"]));
   },
 
   async resolveDevelopmentRequirements(id: string, input: { resolved: boolean; note?: string | null }): Promise<EngagementOpportunity> {

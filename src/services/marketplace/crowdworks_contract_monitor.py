@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Protocol
 
-from sqlalchemy import false, func, select
+from sqlalchemy import and_, false, func, select
 
 from ...memory.models.operations import EngagementOpportunity, ExternalAction
 from .bridge_inspection import BridgeInspectionLease, require_crowdworks_url
+from .crowdworks_deadline import DELIVERY_SOURCE_CONTRACT, apply_delivery_deadline, crowdworks_delivery_deadline
 from .crowdworks_specialists import is_development_kind
 
 
@@ -21,6 +22,19 @@ _ESCROW_NEGATIVE_MARKERS = ("仮払い待ち", "仮払い未完了", "支払い�
 _CONTRACT_MARKERS = ("契約成立", "契約中")
 _ACTIVE_WORK_MARKERS = ("作業中", "業務開始")
 _PAYMENT_CONTEXT_MARKERS = ("仮払い", "エスクロー", "支払い", "支払")
+
+#: 続けて3回失敗した確認は、この時間だけ休んでからやり直す。
+FAILURE_PAUSE = timedelta(hours=6)
+
+
+def contract_monitor_paused(now: datetime) -> Any:
+    """失敗が続いて休んでいる案件の条件。"""
+    failure = EngagementOpportunity.metadata_json["crowdworks_unit_failures"]["contract_monitor"]
+    return and_(
+        func.coalesce(failure["stopped"].as_boolean(), false()),
+        func.coalesce(failure["last_failed_at"].as_string(), "") > (now - FAILURE_PAUSE).isoformat(),
+    )
+
 
 def crowdworks_contract_stage(page_text: Any) -> str | None:
     """Classify contract/escrow state without treating contract as payment.
@@ -82,11 +96,6 @@ class CrowdWorksContractMonitor:
         check_lease: Callable[[], Awaitable[None]] | None = None,
     ) -> int | None:
         self._diagnostics.last_contract_monitor_target_id = None
-        contract_monitor_stopped = func.coalesce(
-            EngagementOpportunity.metadata_json["crowdworks_unit_failures"]["contract_monitor"]["stopped"]
-            .as_boolean(),
-            false(),
-        )
         action_exists = select(ExternalAction.id).where(
             ExternalAction.opportunity_id == EngagementOpportunity.id,
             ExternalAction.action_type == "engagement.submit_application",
@@ -99,7 +108,7 @@ class CrowdWorksContractMonitor:
                     EngagementOpportunity.connection_id == connection_id,
                     EngagementOpportunity.status.in_(("open", "escrow_pending")),
                     action_exists,
-                    ~contract_monitor_stopped,
+                    ~contract_monitor_paused(datetime.now(timezone.utc)),
                 )
                 .order_by(
                     EngagementOpportunity.metadata_json["crowdworks_contract_last_checked_at"]
@@ -110,18 +119,19 @@ class CrowdWorksContractMonitor:
                 .limit(max(1, min(100, int(max_rows))))
             )
         ).all()
+        candidates = [(row.id, row.source_url) for row in rows]
         bridge: Any = browser_bridge
         backend = browser_backend
         accepted = 0
         lease_entered = False
         monitor_tab_id: int | None = None
         async with AsyncExitStack() as stack:
-            for row in rows:
-                self._diagnostics.last_contract_monitor_target_id = str(row.id)
+            for row_id, source_url in candidates:
+                self._diagnostics.last_contract_monitor_target_id = str(row_id)
                 action = await session.scalar(
                     select(ExternalAction)
                     .where(
-                        ExternalAction.opportunity_id == row.id,
+                        ExternalAction.opportunity_id == row_id,
                         ExternalAction.action_type == "engagement.submit_application",
                         ExternalAction.status == "succeeded",
                     )
@@ -148,11 +158,11 @@ class CrowdWorksContractMonitor:
                     bridge = await stack.enter_async_context(BridgeInspectionLease(bridge))
                     lease_entered = True
                 target = await self._resolve_reusable_tab(
-                    bridge, row.source_url, tab_id=monitor_tab_id, backend=backend
+                    bridge, source_url, tab_id=monitor_tab_id, backend=backend
                 )
                 monitor_tab_id = target["tab_id"]
                 if backend == "local":
-                    inspection_url = require_crowdworks_url(row.source_url)
+                    inspection_url = require_crowdworks_url(source_url)
                     navigation = await bridge.request(
                         "navigate", tab_id=monitor_tab_id, url=inspection_url
                     )
@@ -179,10 +189,27 @@ class CrowdWorksContractMonitor:
                 )
                 if check_lease is not None:
                     await check_lease()
+                # The browser observation may have taken long enough for an
+                # operator to archive or otherwise transition this row.
+                # Refresh under the same lock used by archive before writing.
+                row = (await session.execute(
+                    select(EngagementOpportunity).where(EngagementOpportunity.id == row_id)
+                    .with_for_update().execution_options(populate_existing=True)
+                )).scalar_one_or_none()
+                if row is None or row.status not in ("open", "escrow_pending"):
+                    await session.rollback()
+                    continue
                 page_text = str(observation.get("text") or "")
                 stage = crowdworks_contract_stage(page_text)
                 metadata = dict(row.metadata_json or {})
                 metadata["crowdworks_contract_last_checked_at"] = datetime.now(timezone.utc).isoformat()
+                # 契約データの取込時に、契約後の納期（納品期限）を契約ページから読む。日付が書かれて
+                # いなければ記録せず、受注後の開始前確認で「未確認」として人の確認に回す。
+                apply_delivery_deadline(
+                    metadata,
+                    crowdworks_delivery_deadline(page_text, whole_page=True),
+                    source=DELIVERY_SOURCE_CONTRACT,
+                )
                 if stage is None:
                     row.metadata_json = metadata
                     await session.commit()

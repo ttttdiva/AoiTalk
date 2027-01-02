@@ -438,7 +438,6 @@ class ContextMemory(Base):
     confidence = Column(Float, default=1.0, nullable=False)
     importance = Column(Integer, default=5, nullable=False)
     trust_level = Column(String(32), default="inferred", nullable=False)
-    sensitivity = Column(String(32), default="normal", nullable=False)
     _evidence_refs = Column("evidence_refs", JSON, default=list, nullable=False)
     evidence_refs = _encrypted_json_property(
         "_evidence_refs", "context_memories.evidence_refs"
@@ -515,7 +514,6 @@ class ContextMemory(Base):
             "confidence": self.confidence,
             "importance": self.importance,
             "trust_level": self.trust_level,
-            "sensitivity": self.sensitivity,
             "evidence_refs": self.evidence_refs or [],
             "evidence_span": self.evidence_span or {},
             "dedupe_key": self.dedupe_key,
@@ -576,7 +574,7 @@ class ScopedMemoryJob(Base):
         index=True,
     )
     message_key = Column(String(128), nullable=False)
-    # Discord message IDs are globally stable for one external principal even
+    # External message IDs are globally stable for one external principal even
     # when ``/clear`` rotates the durable ConversationSession.  Web/UUID
     # callers leave this nullable and retain the legacy session-scoped key.
     source_message_id = Column(String(255), nullable=True, index=True)
@@ -598,6 +596,7 @@ class ScopedMemoryJob(Base):
             "message_key",
             name="uq_scoped_memory_jobs_turn",
         ),
+        # edition:personal begin voice
         Index(
             "uq_scoped_memory_jobs_external_message",
             "user_id",
@@ -612,6 +611,7 @@ class ScopedMemoryJob(Base):
                 & source_message_id.isnot(None)
             ),
         ),
+        # edition:personal end voice
     )
 
 
@@ -689,6 +689,27 @@ class DreamingMemoryState(Base):
             "created_at": self.created_at.isoformat() if self.created_at else None,
             "updated_at": self.updated_at.isoformat() if self.updated_at else None,
         }
+
+
+class MemoryMaintenanceRun(Base):
+    """Execution ledger for scheduled and manual memory maintenance."""
+
+    __tablename__ = "memory_maintenance_runs"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    started_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    finished_at = Column(DateTime, nullable=True)
+    trigger = Column(String(32), nullable=False)
+    dry_run = Column(Boolean, nullable=False, default=False, server_default="false")
+    summary = Column(JSON, nullable=True)
+    error = Column(Text, nullable=True)
+
+    __table_args__ = (
+        CheckConstraint(
+            "trigger IN ('schedule', 'manual')",
+            name="ck_memory_maintenance_runs_trigger",
+        ),
+    )
 
 
 class DreamingMemoryRun(Base):

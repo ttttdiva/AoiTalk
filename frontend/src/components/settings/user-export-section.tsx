@@ -1,7 +1,9 @@
 "use client";
 
 import { useState, useCallback, useRef } from "react";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { SettingsDisclosure } from "./settings-disclosure";
+import { SettingsInlineNotice, describeSettingsSaveError } from "./settings-connection";
+import { Eye, EyeOff } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -9,8 +11,6 @@ import { HelpPopover } from "@/components/ui/help-popover";
 import {
   Download,
   Upload,
-  ChevronDown,
-  ChevronUp,
   Loader2,
   FileJson,
 } from "lucide-react";
@@ -39,16 +39,20 @@ async function apiFetch<T = unknown>(path: string, init?: RequestInit): Promise<
 }
 
 export function UserExportSection() {
-  const [expanded, setExpanded] = useState(false);
+  const [exportError, setExportError] = useState<string | null>(null);
   const [exporting, setExporting] = useState(false);
   const [importing, setImporting] = useState(false);
   const [importResult, setImportResult] = useState<string | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
-  const [defaultPassword, setDefaultPassword] = useState("changeme123");
+  const [defaultPassword, setDefaultPassword] = useState("");
+  const [showDefaultPassword, setShowDefaultPassword] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  // Next.js の POST /api/users が 6〜1024 文字の password を必須にしている。
+  const passwordReady = defaultPassword.length >= 6 && defaultPassword.length <= 1024;
 
   const handleExport = useCallback(async () => {
     setExporting(true);
+    setExportError(null);
     try {
       const users = await apiFetch<UserInfo[]>("/api/users");
       const exportData = {
@@ -72,7 +76,7 @@ export function UserExportSection() {
       a.click();
       URL.revokeObjectURL(url);
     } catch (err) {
-      alert(err instanceof Error ? err.message : "エクスポートに失敗しました");
+      setExportError(describeSettingsSaveError(err, "エクスポートに失敗しました"));
     } finally {
       setExporting(false);
     }
@@ -122,7 +126,7 @@ export function UserExportSection() {
             if (msg.includes("exists") || msg.includes("既に")) {
               skipped++;
             } else {
-              errors.push(`${user.username}: ${msg}`);
+              errors.push(`${user.username}: ${describeSettingsSaveError(err, "取り込めませんでした")}`);
             }
           }
         }
@@ -133,9 +137,7 @@ export function UserExportSection() {
         }
         setImportResult(result);
       } catch (err) {
-        setImportError(
-          err instanceof Error ? err.message : "インポートに失敗しました"
-        );
+        setImportError(describeSettingsSaveError(err, "インポートに失敗しました"));
       } finally {
         setImporting(false);
         // ファイル入力をリセット
@@ -146,35 +148,14 @@ export function UserExportSection() {
   );
 
   return (
-    <Card size="sm" className="rounded-md border-border dark:border-[#333335] bg-card dark:bg-[#1a1a1b] py-0">
-      <CardHeader
-        className="cursor-pointer select-none"
-        role="button"
-        tabIndex={0}
-        aria-expanded={expanded}
-        data-settings-target-activation="user-export"
-        onClick={() => setExpanded((v) => !v)}
-        onKeyDown={(event) => {
-          if (event.key === "Enter" || event.key === " ") {
-            event.preventDefault();
-            setExpanded((v) => !v);
-          }
-        }}
-      >
-        <CardTitle className="flex items-center justify-between text-sm">
-          <span className="flex items-center gap-2">
-            <FileJson className="size-4" />
-            ユーザーインポート/エクスポート
-          </span>
-          {expanded ? (
-            <ChevronUp className="size-4" />
-          ) : (
-            <ChevronDown className="size-4" />
-          )}
-        </CardTitle>
-      </CardHeader>
-      {expanded && (
-        <CardContent className="space-y-4">
+    <SettingsDisclosure
+      title="ユーザーインポート/エクスポート"
+      icon={<FileJson className="size-4" />}
+      id="user-export"
+      targetId="user-export"
+      contentClassName="space-y-4"
+    >
+      <>
           {/* エクスポート */}
           <div className="space-y-2">
             <Label className="text-xs font-medium">エクスポート</Label>
@@ -194,6 +175,9 @@ export function UserExportSection() {
               )}
               エクスポート
             </Button>
+            {exportError && (
+              <SettingsInlineNotice tone="error">{exportError}</SettingsInlineNotice>
+            )}
           </div>
 
           {/* インポート */}
@@ -207,18 +191,31 @@ export function UserExportSection() {
                 <Label className="text-[10px] text-muted-foreground">
                   初期パスワード
                 </Label>
-                <Input
-                  value={defaultPassword}
-                  onChange={(e) => setDefaultPassword(e.target.value)}
-                  className="h-8 w-40"
-                  placeholder="初期パスワード"
-                />
+                <div className="relative w-72 max-w-full">
+                  <Input
+                    type={showDefaultPassword ? "text" : "password"}
+                    value={defaultPassword}
+                    onChange={(e) => setDefaultPassword(e.target.value)}
+                    className="h-8 w-full pr-9"
+                    placeholder="インポートするユーザーの初期パスワード"
+                    autoComplete="new-password"
+                  />
+                  <button
+                    type="button"
+                    className="absolute inset-y-0 right-0 flex w-8 items-center justify-center text-muted-foreground hover:text-foreground"
+                    aria-label={showDefaultPassword ? "パスワードを隠す" : "パスワードを表示"}
+                    aria-pressed={showDefaultPassword}
+                    onClick={() => setShowDefaultPassword((prev) => !prev)}
+                  >
+                    {showDefaultPassword ? <EyeOff className="size-3.5" /> : <Eye className="size-3.5" />}
+                  </button>
+                </div>
               </div>
               <Button
                 variant="outline"
                 size="sm"
                 onClick={() => fileInputRef.current?.click()}
-                disabled={importing}
+                disabled={importing || !passwordReady}
               >
                 {importing ? (
                   <Loader2 className="size-3 animate-spin mr-1" />
@@ -235,17 +232,21 @@ export function UserExportSection() {
                 onChange={handleImportFile}
               />
             </div>
+            {!passwordReady && (
+              <SettingsInlineNotice tone="neutral">
+                インポートするユーザーの初期パスワードを入力してください（6 文字以上）。
+              </SettingsInlineNotice>
+            )}
             {importResult && (
               <p className="text-xs text-green-600 dark:text-green-400 whitespace-pre-line">
                 {importResult}
               </p>
             )}
             {importError && (
-              <p className="text-xs text-destructive">{importError}</p>
+              <SettingsInlineNotice tone="error">{importError}</SettingsInlineNotice>
             )}
           </div>
-        </CardContent>
-      )}
-    </Card>
+      </>
+    </SettingsDisclosure>
   );
 }

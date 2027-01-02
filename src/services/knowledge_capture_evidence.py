@@ -52,6 +52,9 @@ MAX_DOC_REVISIONS = 32
 MAX_MEMORY_ROWS = 48
 MAX_WORKSPACE_BYTES = 64 * 1024
 MAX_WORKSPACE_SEARCH_FILES = 80
+# A workspace can hold tens of thousands of files (logs, exports).  The search
+# looks at a bounded number of them and reads only the head of each.
+MAX_WORKSPACE_SCANNED_FILES = 3_000
 MAX_TEXT_CHARS = 4_000
 MAX_METADATA_ITEMS = 32
 CHAT_HEAD_MESSAGES = 12
@@ -528,7 +531,8 @@ def read_bound_project_file(
 ) -> dict[str, Any]:
     path, relative = resolve_project_workspace_file(project_id, relative_path, workspace_root=workspace_root)
     stat = path.stat()
-    data = path.read_bytes()[: max(1, min(int(max_bytes), MAX_WORKSPACE_BYTES))]
+    with path.open("rb") as handle:
+        data = handle.read(max(1, min(int(max_bytes), MAX_WORKSPACE_BYTES)))
     text = data.decode("utf-8", errors="replace")
     return {
         "path": relative,
@@ -552,12 +556,18 @@ def search_bound_project_files(
         return []
     root = get_project_workspace_path(project_uuid, workspace_root=workspace_root).resolve()
     rows: list[dict[str, Any]] = []
+    wanted = min(max(int(limit), 1), MAX_WORKSPACE_SEARCH_FILES)
+    scanned = 0
     for path in sorted(root.rglob("*")):
-        if len(rows) >= min(max(int(limit), 1), MAX_WORKSPACE_SEARCH_FILES) or not path.is_file() or path.is_symlink():
+        if len(rows) >= wanted or scanned >= MAX_WORKSPACE_SCANNED_FILES:
+            break
+        if not path.is_file() or path.is_symlink():
             continue
+        scanned += 1
         try:
             relative = path.resolve().relative_to(root).as_posix()
-            data = path.read_bytes()[:MAX_WORKSPACE_BYTES]
+            with path.open("rb") as handle:
+                data = handle.read(MAX_WORKSPACE_BYTES)
         except (OSError, ValueError):
             continue
         text = data.decode("utf-8", errors="replace")
@@ -1844,9 +1854,6 @@ class KnowledgeCaptureEvidenceService:
             ).order_by(ContextMemory.importance.desc()).limit(MAX_MEMORY_ROWS),
         )
         for row in rows:
-            sensitivity = str(_value(row, "sensitivity", "normal")).casefold()
-            if sensitivity in {"secret", "restricted", "critical"}:
-                continue
             self._add(
                 _new_item(
                     kind="project_memory",

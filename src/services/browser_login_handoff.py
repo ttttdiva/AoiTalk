@@ -76,7 +76,13 @@ async def wait_for_login(service, *, ask=None, clock=time.monotonic, poll_second
                 response = question.result()
                 selected = (response or {}).get("selected_choices", []) if isinstance(response, dict) else []
                 answer = selected[0] if len(selected) == 1 else None
-                if not isinstance(response, dict) or response.get("cancelled") or answer == CANCEL:
+                if (
+                    not isinstance(response, dict)
+                    or response.get("cancelled")
+                    or response.get("timed_out")
+                    or response.get("status") in {"unavailable", "timeout", "cancelled"}
+                    or answer == CANCEL
+                ):
                     await service.bridge.request("cancel_login", run_id=service.run_id, tab_id=service.tab_id)
                     raise BrowserAgentError("browser_login_cancelled")
                 if answer == SWITCH:

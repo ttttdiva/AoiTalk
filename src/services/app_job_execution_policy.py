@@ -92,12 +92,12 @@ def assert_user_may_start_server_job(
     resolved = policy or resolve_server_job_execution_policy(config)
     if not resolved.enabled:
         raise ServerJobExecutionDenied(
-            "この環境ではサーバー上の App Job 実行が無効です。"
+            "この環境ではサーバー上でのアプリの実行が無効です。"
             " 運用者が server_execution を有効化するまで実行できません。"
         )
     if resolved.require_system_admin and str(user_role or "") != "admin":
         raise ServerJobExecutionDenied(
-            "サーバー上の App Job 実行にはシステム管理者権限が必要です。"
+            "サーバー上でのアプリの実行にはシステム管理者権限が必要です。"
             " App の編集権限だけではホスト上のコード実行はできません。"
         )
 

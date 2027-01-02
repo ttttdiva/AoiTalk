@@ -51,7 +51,7 @@ MAX_STATE_ENTRIES = 5000
 MAX_QUANTITY = 10**9
 
 _SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
-_UNIT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,15}$")
+_UNIT_RE = re.compile(r"^[a-z0-9ぁ-んァ-ヶ一-鿿][a-z0-9ぁ-んァ-ヶ一-鿿ー々_-]{0,15}$")
 _KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 _DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
 
@@ -194,6 +194,7 @@ class InventoryItemState:
     subject_key: str
     balances: tuple[tuple[str, int], ...]  # (unit, balance) を unit 昇順で
     needs_review: tuple[str, ...] = ()
+    label: str | None = None
 
 
 @dataclass(frozen=True)
@@ -273,7 +274,7 @@ def normalize_payload(entry_type: str, payload: Any) -> dict[str, Any]:
         _only_keys(payload, {"completed_on"})
         out["completed_on"] = _date_text(payload.get("completed_on"), "completed_on")
     elif entry_type in _INVENTORY_TYPES:
-        _only_keys(payload, {"quantity", "unit", "occurred_on", "note"})
+        _only_keys(payload, {"quantity", "unit", "occurred_on", "note", "label"})
         quantity = payload.get("quantity")
         # 初期残数は 0 を許す（在庫が無い状態を記録できる）。購入・消費は 1 以上。
         minimum = 0 if entry_type == "opening_balance" else 1
@@ -285,6 +286,9 @@ def normalize_payload(entry_type: str, payload: Any) -> dict[str, Any]:
         if not isinstance(unit, str) or not _UNIT_RE.fullmatch(unit):
             raise LedgerValidationError("invalid unit")
         out.update(quantity=quantity, unit=unit, occurred_on=_date_text(payload.get("occurred_on"), "occurred_on"))
+        label = _optional_text(payload.get("label"), "label", 120)
+        if label is not None:
+            out["label"] = label
         note = _optional_text(payload.get("note"), "note", 200)
         if note is not None:
             out["note"] = note
@@ -378,6 +382,8 @@ def derive_state(entries: Iterable[LedgerEntryView]) -> LedgerState:
                 subject_key=subject,
                 balances=tuple(sorted(balances.items())),
                 needs_review=tuple(review),
+                # Keep display names encrypted in the event payload. Legacy entries lack a label.
+                label=next((e.payload["label"] for e in reversed(items[subject]) if e.payload.get("label")), None),
             )
         )
     return LedgerState(deadlines=tuple(deadlines), inventory=tuple(inventory))

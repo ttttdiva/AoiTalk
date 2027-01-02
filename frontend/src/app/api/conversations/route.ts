@@ -376,6 +376,10 @@ export async function GET(request: NextRequest) {
   const conditions = [
     or(eq(conversationSessions.userId, user.id), joinedParticipant),
     isNull(conversationSessions.deletedAt),
+    // Work sessions are reached from their Job card, not ordinary Chat history.
+    sql`not (coalesce(${conversationSessions.context}::jsonb, '{}'::jsonb) ? 'job_work_session')`,
+    // AoiDots resident threads have their own surface and stay out of ordinary Chat history.
+    sql`coalesce(${conversationSessions.context}::jsonb ->> 'surface', '') <> 'aoidots'`,
   ];
 
   if (projectId) {
@@ -397,15 +401,16 @@ export async function GET(request: NextRequest) {
     conditions.push(eq(conversationSessions.appTargetId, appScope.appTargetId));
   }
   if (cursor) conditions.push(conversationCursorCondition(cursor));
-  // Keep the non-empty-session rule in SQL without joining every message row.
+  // Empty groups must be visible to invited members before anyone sends.
+  // Keep ordinary empty sessions hidden without joining every message row.
   // This lets PostgreSQL apply the keyset limit against session rows instead
   // of materializing and grouping the full transcript for every session.
   conditions.push(
-    sql`exists (
+    or(eq(conversationSessions.isGroupChat, true), sql`exists (
       select 1
       from ${conversationMessages}
       where ${conversationMessages.sessionId} = ${conversationSessions.id}
-    )`,
+    )`),
   );
 
   const rowsQuery = db

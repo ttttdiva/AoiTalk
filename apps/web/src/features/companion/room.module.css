@@ -1,0 +1,271 @@
+/* The room is a place to be with her: she and the scenery fill it, the controls float at the edges.
+   A night-blue palette of its own replaces the working colours of the shell inside it. */
+.room {
+  position:relative; isolation:isolate; overflow:hidden;
+  width:100%; height:100%; min-width:0; min-height:0;
+  container: companion / size;
+  --background:light-dark(#f7faff,#111a31);
+  --foreground:light-dark(#1a2742,#eaf2ff);
+  --muted:light-dark(#e6eefb,#1e2b4a);
+  --muted-foreground:light-dark(#4d6080,#afc1e0);
+  --border:light-dark(#c9d8ef,#33456e);
+  --input:light-dark(#7d93b8,#7288b4);
+  --primary:light-dark(#1d62b8,#7cc0ff);
+  --primary-foreground:light-dark(#fff,#0b1a33);
+  --accent:light-dark(#d9e8fd,#24406e);
+  --accent-foreground:light-dark(#174f96,#c3e1ff);
+  --shell-surface:var(--background);
+  --control-focus:light-dark(#fff,#0f1c39);
+  --menu-hover:var(--muted);
+  --heart:light-dark(#c73e6e,#ff9dbd);
+  --groove:light-dark(#1d3d7024,#ffffff2b);
+  --glass:light-dark(#fbfdffd6,#101a33c7);
+  --glass-strong:light-dark(#fffffff2,#1a2849e6);
+  --edge:1px solid light-dark(#2f5fa52e,#a9ccff2e);
+  --shadow:0 8px 26px light-dark(#20407024,#03081659);
+  --dock:78px;
+  --panel:clamp(258px,31cqw,350px);
+  /* All the width an open panel takes, the column of buttons included. */
+  --side:calc(var(--panel) + var(--dock));
+  --sheet:100%;
+  color:var(--foreground); background:var(--background); caret-color:var(--primary);
+}
+.room[data-window] { position:fixed; inset:0; z-index:100; }
+.stage { position:absolute; inset:0; }
+.room[data-side] .stage {right:var(--side)}
+.stage canvas {display:block; width:100%;height:100%; touch-action:none}
+
+/* ---- Buttons ---- */
+.room button { display:inline-flex;align-items:center;justify-content:center;gap:7px;
+  padding:6px 9px;min-height:32px;border-radius:10px;font-size:13px;color:inherit;
+}
+.room button:hover:not(:disabled,[aria-pressed=true],[type=submit]) {background:var(--muted)}
+.room button[aria-pressed=true],.compose button[type=submit] {background:var(--primary);color:var(--primary-foreground)}
+/* The room resets button colours, which would otherwise leave shared primary buttons unreadable. */
+.room button:global(.primary):enabled {color:var(--primary-foreground);background:var(--primary)}
+.room button:global(.primary):enabled:hover {background:color-mix(in srgb,var(--primary),var(--foreground) 12%)}
+.room button:disabled {opacity:.5}
+.room svg {width:18px;height:18px;flex:none}
+.room :is(button,select,textarea,input,a):focus-visible {outline:2px solid var(--primary);outline-offset:2px}
+.room small {color:var(--muted-foreground);font-size:12px;line-height:1.6}
+.room :is(.bar,.tools,.side,.caption,.reveal,.problem,.compose textarea) {box-sizing:border-box}
+
+/* ---- Top left: where to look at her ---- */
+.bar,.tools,.reveal,.problem {
+  position:absolute; background:var(--glass); border:var(--edge);
+  backdrop-filter:blur(14px); box-shadow:var(--shadow);
+}
+.bar {z-index:3;top:14px;left:14px;display:flex;flex-wrap:wrap;align-items:center;gap:4px;width:fit-content;
+  max-width:calc(100% - var(--dock) - 28px);min-height:38px;padding:3px;border-radius:19px}
+.room[data-side] .bar {max-width:calc(100% - var(--side) - 22px)}
+.bar > button {width:32px;height:30px;min-height:30px;padding:0;border-radius:15px}
+.bar > button[data-recording] {position:relative;background:var(--heart);color:var(--background)}
+.bar > button[data-recording]::after {content:"";position:absolute;right:2px;top:1px;width:7px;height:7px;border-radius:50%;background:var(--heart);border:2px solid var(--background)}
+.bar > span {color:var(--muted-foreground);font-size:12px;padding-inline:4px 10px}
+.tabs {display:flex;gap:2px;padding:2px;border-radius:18px;background:var(--groove)}
+.room .tabs button {padding:3px 12px;min-height:26px;border-radius:15px;font-weight:600}
+.modelSelect,.characterSelect {height:30px;min-height:30px;margin-right:3px;border:var(--edge);border-radius:16px;background:transparent;color:var(--foreground);
+  font-size:13px;padding:0 10px;max-width:190px}
+.characterSelect {font-weight:600}
+
+/* ---- Right edge: what to do together. It never moves, open panel or not. ---- */
+.tools {z-index:5;top:14px;right:10px;width:calc(var(--dock) - 16px);display:flex;flex-direction:column;gap:3px;padding:5px;border-radius:20px}
+.tools button {flex-direction:column;gap:3px;width:100%;min-height:46px;padding:4px 0;border-radius:15px;font-size:11px;line-height:1.25;white-space:nowrap}
+.tools svg {width:22px;height:22px}
+.tools [data-panel=mind] svg {color:var(--heart);fill:color-mix(in srgb,var(--heart) 28%,transparent)}
+.tools [data-panel=mind] span {font-size:10.5px;letter-spacing:-.03em}
+.tools button[aria-pressed=true] {box-shadow:0 0 18px color-mix(in srgb,var(--primary) 45%,transparent)}
+
+/* ---- The panel: glass over the same scenery ---- */
+.side {
+  position:absolute;z-index:4;inset:0 0 0 auto;width:var(--side);max-width:100%;padding:18px var(--dock) 0 18px;
+  display:flex;flex-direction:column;gap:14px;overflow:hidden;
+  background:linear-gradient(to right,var(--glass-strong),light-dark(#f1f6ffeb,#0c152bf0));border-left:var(--edge);backdrop-filter:blur(22px);
+}
+.side > header {display:flex;align-items:center;gap:9px;flex:none;min-height:32px}
+.side > header svg {width:21px;height:21px;color:var(--primary)}
+.side > header strong {font-size:18px;letter-spacing:.02em;margin-right:auto}
+.side > header button {width:32px;padding:0;border-radius:16px}
+.side > header button svg {width:18px;height:18px;color:inherit}
+.body {display:flex;flex-direction:column;gap:20px;min-height:0;flex:1;overflow:hidden auto;overscroll-behavior:contain;
+  padding:2px 10px 18px 2px;margin-right:-4px;scrollbar-width:thin}
+.body[data-hidden] {display:none}
+.body > * {flex:none}
+.group {display:flex;flex-direction:column;gap:9px}
+.side h3 {margin:0;font-size:12.5px;font-weight:600;color:var(--muted-foreground);letter-spacing:.03em}
+.group .group {gap:7px}
+.side label {display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:13px;min-height:32px}
+.side label input[type=range] {flex:1;max-width:76%;min-width:0;padding:0;border:0;background:none}
+.side input {accent-color:var(--primary)}
+.side input[type=range] {appearance:none;height:24px;min-height:24px;cursor:pointer}
+.side input[type=range]::-webkit-slider-runnable-track {height:6px;border-radius:3px;background:var(--groove)}
+.side input[type=range]::-moz-range-track {height:6px;border-radius:3px;background:var(--groove)}
+.side input[type=range]::-webkit-slider-thumb {appearance:none;width:18px;height:18px;margin-top:-6px;border-radius:50%;background:var(--primary);box-shadow:0 1px 5px #050b1c66}
+.side input[type=range]::-moz-range-thumb {width:18px;height:18px;border:0;border-radius:50%;background:var(--primary);box-shadow:0 1px 5px #050b1c66}
+.side .check {justify-content:flex-start}
+.side .check input {width:17px;height:17px;margin:0}
+.side textarea {background:light-dark(#fff,#0b1429);color:var(--foreground);border:var(--edge);border-radius:14px;padding:10px 12px}
+
+/* Every choice in sight. The chosen one changes colour only, so nothing moves. */
+.choice {display:grid;gap:6px;grid-template-columns:repeat(2,minmax(0,1fr))}
+.choice[data-count='3'] {grid-template-columns:repeat(3,minmax(0,1fr))}
+.choice[data-count='5'] {grid-template-columns:repeat(6,minmax(0,1fr))}
+.choice[data-count='5'] > * {grid-column:span 2}
+.choice[data-count='5'] > :nth-child(n+4) {grid-column:span 3}
+.choice button,.deeds button,.side button.wide {
+  border:var(--edge);background:light-dark(#ffffffb8,#22335a8c);font-weight:500;min-height:32px;min-width:0}
+.choice button span {overflow-wrap:anywhere;line-height:1.3}
+.choice button[aria-pressed=true],.side button.wide[aria-pressed=true] {border-color:transparent;font-weight:600;background:var(--primary);color:var(--primary-foreground)}
+.choice svg {width:16px;height:16px}
+.choice[data-art] button {position:relative;display:grid;grid-template-columns:minmax(0,1fr);gap:0;padding:0;border-radius:13px;overflow:hidden}
+.choice[data-art] button > :is(canvas,.gift) {width:100%;aspect-ratio:1.75;object-fit:cover}
+.choice[data-art] canvas {display:block}
+.choice[data-art] button > span:last-child {padding:5px 6px 6px;font-size:12.5px}
+.choice[data-art] button[aria-pressed=true] {box-shadow:0 0 0 2px var(--primary)}
+.choice[data-art] .gift {display:grid;place-items:center;background:radial-gradient(ellipse at 50% 90%,light-dark(#cfe0fa,#48639a),light-dark(#edf4ff,#1a294b))}
+.choice[data-art] .gift img {height:80%;max-height:52px;object-fit:contain}
+.choice[data-art] .gift svg {width:20px;height:20px;color:var(--muted-foreground)}
+/* Things to do with her: larger, because they are what the panel is for. */
+.deeds {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+.side .deeds button {flex-direction:column;gap:7px;min-height:60px;padding:6px 4px;border-radius:16px;font-size:12.5px;
+  background:linear-gradient(160deg,light-dark(#fff,#2c4273b8),light-dark(#e7f0ffd9,#1a294d9e))}
+.side .deeds button:enabled:hover {background:linear-gradient(160deg,light-dark(#fff,#385592),light-dark(#d9e7ff,#22365f))}
+.deeds svg {width:25px;height:25px;color:var(--heart)}
+.side button.wide {width:100%;min-height:40px}
+.wide small {margin-left:auto}
+
+/* ---- Talk ---- */
+.log {flex:1;min-height:64px;overflow:hidden auto;overscroll-behavior:contain;display:flex;flex-direction:column;gap:12px;padding:2px 10px 4px 2px;margin-right:-4px;scrollbar-width:thin}
+.log > :first-child {margin-top:auto}
+.log p {max-width:92%;align-self:start;overflow-wrap:anywhere;white-space:pre-wrap;line-height:1.7;margin:0;font-size:14px;
+  padding:8px 13px 9px;border-radius:4px 16px 16px;background:light-dark(#fff,#24365f);border:var(--edge)}
+.log small {display:block;font-size:11px;line-height:1.4;color:var(--heart)}
+.log p[data-self] {align-self:end;border-radius:16px 16px 4px;background:var(--accent);border-color:transparent}
+.log p[data-self] small {color:var(--muted-foreground)}
+.log > span {color:var(--muted-foreground);font-size:12.5px;padding-left:4px}
+.dots {display:inline-flex;align-items:center;gap:5px;padding:10px 14px;border-radius:4px 16px 16px;
+  background:light-dark(#fff,#24365f);border:var(--edge);align-self:start;width:fit-content}
+.dots i {width:7px;height:7px;border-radius:50%;background:var(--primary);opacity:.75}
+@media (prefers-reduced-motion: no-preference) {
+  .dots i {animation:global(motion-bounce) var(--motion-turn) infinite}
+  .dots i:nth-child(2) {animation-delay:var(--motion-enter)}
+  .dots i:nth-child(3) {animation-delay:calc(2 * var(--motion-enter))}
+}
+.compose {position:relative;display:flex;flex-direction:column;gap:6px;flex:none;padding-bottom:14px}
+.compose textarea {resize:none;font:inherit;font-size:14px;line-height:1.6;width:100%}
+.compose div {display:flex;align-items:center;gap:6px}
+.compose button {border-radius:16px;min-width:36px}
+.compose button[type=submit] {margin-left:auto;min-width:52px}
+
+/* ---- Her words ---- */
+.caption {
+  position:absolute;z-index:1;left:50%;transform:translateX(-50%);bottom:26px;
+  width:max-content;max-width:min(560px,calc(100% - 2 * var(--dock) - 12px));max-height:30%;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;
+  padding:13px 24px 14px;font-size:16.5px;line-height:1.65;border-radius:20px;border:1px solid light-dark(#b9cfee,#7fb2f059);
+  background:light-dark(#fffffff0,#101b36e6);box-shadow:0 10px 34px #050b1c59;
+}
+.room[data-side] .caption {max-width:calc(100% - 32px)}
+.stage[data-standing] .caption {pointer-events:none}
+/* The front and 3D pages show the line themselves; here it is only read out. */
+.room:not([data-tab=life]) .caption {width:1px;height:1px;padding:0;border:0;overflow:hidden;clip-path:inset(50%)}
+/* 112 shows no line itself, so the room caption stays readable there. */
+.room[data-tab=front3d][data-model3d='112'] .caption {width:max-content;height:auto;padding:13px 24px 14px;border:1px solid light-dark(#b9cfee,#7fb2f059);overflow:auto;clip-path:none}
+
+.reveal {left:14px;bottom:14px;z-index:7;border-radius:18px;font-size:12px;padding-inline:14px}
+.problem {z-index:6;bottom:18px;left:14px;max-width:min(90%,420px);padding:10px 14px;border-radius:14px;color:var(--destructive)}
+
+/* ---- Pages. One that is not displayed stops drawing but keeps its loaded model. ---- */
+.frontWrap,.model3d,.life {position:absolute;inset:0}
+.front {position:absolute;inset:0;width:100%;height:100%;border:0;opacity:0;background:transparent}
+.front[data-dressed] {opacity:1}
+.calling {position:absolute;inset:0;margin:0;display:grid;place-items:center;font-size:15px;color:#fff;text-shadow:0 0 4px #0b1836,0 0 12px #0b1836}
+.frontFailed {position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;
+  background:var(--glass-strong);font-size:14px}
+.frontFailed p {margin:0}
+.frontFailed button {border:var(--edge);background:var(--muted)}
+.room:not([data-tab=front]) .frontWrap,.room:not([data-tab=front3d]) .model3d,.room:not([data-tab=life]) .life {display:none}
+/* Only the chosen 3D model shows; the other stays loaded behind it. */
+.room[data-model3d='108'] .model3d:not([data-model='108']),.room[data-model3d='112'] .model3d:not([data-model='112']),
+.room[data-model3d='113'] .model3d:not([data-model='113']),.room[data-model3d='aoi'] .model3d:not([data-model='aoi']) {display:none}
+/* 112 cannot let the scenery through: light and shade on its own ground instead. */
+.model3d[data-model='112']::after {content:'';position:absolute;inset:0;pointer-events:none;
+  background:radial-gradient(ellipse 62% 74% at 50% 46%,transparent 52%,light-dark(#9fbce838,#050b1f8c)),
+    linear-gradient(to bottom,transparent 78%,light-dark(#9fbce840,#060d2280))}
+
+@container companion (width < 900px) or (height < 500px) {
+  .room:not([data-hidden]) .model3d[data-model='113'] {top:46px}
+}
+@container companion (width < 620px) or (height < 420px) {
+  .room:not([data-hidden]) .model3d[data-model='113'] {bottom:54px}
+}
+.model3d[data-model='112'] {background:light-dark(#dfeafa,#1a2744)}
+/* It fits her by height alone: in a narrow place the page gets lower instead of cutting off her sleeves. */
+@container companion (width < 900px) {
+  .room[data-side] .model3d[data-model='112'] .front {height:min(100%,calc((100cqw - var(--side)) / .54));inset:auto 0 auto;top:50%;transform:translateY(-50%)}
+  .bar {gap:2px}
+  .bar > button {width:31px}
+  .room .tabs button {padding-inline:9px}
+  .choice[data-count='5']:not([data-art]) > * {grid-column:span 3}
+  .choice[data-count='5']:not([data-art]) > :last-child {grid-column:1 / -1}
+}
+
+/* The state sheet stands beside her where there is room for both. */
+@container companion (width >= 1000px) {
+  .room[data-mind] .stage {right:min(60%,46rem)}
+}
+
+/* ---- Low room: the column of buttons gets shorter ---- */
+@container companion (height < 640px) {
+  .tools {top:8px;padding:3px;gap:0}
+  .tools button {min-height:44px;gap:1px;padding:3px 0}
+  .tools svg {width:19px;height:19px}
+}
+/* ---- Narrow or very low: a row at the bottom, the panel above it ---- */
+@container companion (width < 620px) or (height < 420px) {
+  .tools,.room[data-side] .tools {top:auto;right:auto;bottom:6px;left:50%;transform:translateX(-50%);flex-direction:row;
+    width:min(calc(100% - 12px),480px);gap:0;padding:3px}
+  .tools button {flex:1 1 0;min-width:0;min-height:42px;gap:1px;font-size:10px;padding:3px 0}
+  .tools [data-panel=mind] span {font-size:9.5px;letter-spacing:-.06em}
+  .tools svg {width:19px;height:19px}
+  .bar,.room[data-side] .bar {top:5px;left:6px;max-width:calc(100% - 12px);min-height:36px;padding:2px}
+  .caption {bottom:16%;max-width:88%}
+}
+@container companion (width < 620px) and (height >= 420px) {
+  .room[data-side] .stage {right:0;bottom:calc(42% + 62px)}
+  .side {width:auto;inset:auto 0 62px;height:42%;padding:8px 10px 0;gap:6px;border-width:1px 0}
+  .side > header strong {font-size:15px}
+  .body {gap:12px}
+  .choice[data-art]:not([data-count='2']) {grid-template-columns:repeat(4,minmax(0,1fr))}
+  .side .deeds button {flex-direction:row;min-height:44px}
+  .compose {flex-direction:row;align-items:center;padding-bottom:6px}
+  .compose div,.compose button {white-space:nowrap;flex:none}
+  .compose textarea {height:46px;min-width:70px}
+}
+@container companion (height < 420px) {
+  .side {width:min(48%,340px);padding:6px 6px 0}
+  .room[data-side] .stage {right:min(48%,340px)}
+  .tools svg {display:none}
+  .tools button {min-height:30px}
+}
+@container companion (width < 460px) {
+  .bar > span {display:none}
+  .room .tabs button {padding-inline:10px}
+}
+
+/* ---- Lines panel ---- */
+.linesPanel {display:flex;flex-direction:column;gap:14px}
+.linesMeta {display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;color:var(--muted-foreground)}
+.sceneSelect {width:100%;min-height:36px;padding:6px 10px;border-radius:12px;border:var(--edge);
+  background:light-dark(#fff,#0b1429);color:var(--foreground);font-size:13px}
+.linesAdd {display:flex;gap:6px;align-items:center}
+.linesAdd input {flex:1;min-width:0;min-height:36px;padding:6px 10px;border-radius:12px;border:var(--edge);
+  background:light-dark(#fff,#0b1429);color:var(--foreground);font-size:13px;box-sizing:border-box}
+.linesAdd button {min-width:56px;min-height:36px;border:var(--edge);background:light-dark(#ffffffb8,#22335a8c);font-weight:500}
+.linesList {list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:8px}
+.lineRow {display:flex;flex-direction:column;gap:6px;padding:9px 11px;border-radius:13px;border:var(--edge);
+  background:light-dark(#ffffffb8,#22335a8c)}
+.lineText {display:flex;flex-direction:column;gap:2px;font-size:13px;line-height:1.45;overflow-wrap:anywhere}
+.lineText small {font-size:11px;color:var(--muted-foreground)}
+.lineActions {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px}
+.lineActions button {min-height:32px;border:var(--edge);background:light-dark(#fff,#1a294d9e);font-size:12px;font-weight:500}
+.lineActions button[aria-pressed=true] {border-color:transparent;background:var(--primary);color:var(--primary-foreground)}

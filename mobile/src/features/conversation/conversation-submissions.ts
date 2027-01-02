@@ -1,5 +1,6 @@
 import { useCallback, useReducer, useRef, type SetStateAction } from "react";
 import type { ConversationMessage } from "../../types/api";
+import { applyMessageAck } from "./realtime-chat-events";
 
 export function conversationMessageIdentity(message: ConversationMessage): string {
   return message.role === "user" && typeof message.metadata?.client_message_id === "string"
@@ -13,6 +14,7 @@ export type SubmissionTimelineState = {
 type SubmissionTimelineAction =
   | { type: "submit"; message: ConversationMessage }
   | { type: "promote"; from: string; to: string }
+  | { type: "acknowledge"; clientMessageId: string; messageId: string }
   | { type: "update"; sessionId: string; value: SetStateAction<ConversationMessage[]> };
 
 /** A delayed SQLite/REST snapshot cannot erase a message already accepted by the UI. */
@@ -27,6 +29,32 @@ export function submissionTimelineReducer(
       messages: state.messages.map(promote),
       outgoing: Object.fromEntries(Object.entries(state.outgoing).map(([id, message]) => [id, promote(message)])),
     };
+  }
+  if (action.type === "acknowledge") {
+    // A server ack confirms the optimistic bubble sent with this
+    // client_message_id; the persisted row replaces it in place so the
+    // message is never shown twice.
+    const messages = applyMessageAck(state.messages, {
+      clientMessageId: action.clientMessageId,
+      messageId: action.messageId,
+    });
+    let outgoing = state.outgoing;
+    let removed = false;
+    for (const [key, pending] of Object.entries(state.outgoing)) {
+      if (
+        key === action.clientMessageId ||
+        pending.id === action.clientMessageId ||
+        pending.metadata?.client_message_id === action.clientMessageId
+      ) {
+        if (!removed) {
+          outgoing = { ...state.outgoing };
+          removed = true;
+        }
+        delete outgoing[key];
+      }
+    }
+    if (messages === state.messages && !removed) return state;
+    return { messages, outgoing };
   }
   if (action.type === "submit") {
     const outgoing = { ...state.outgoing, [action.message.id]: action.message };
@@ -60,7 +88,9 @@ export function useSubmissionTimeline(sessionId: string) {
   }, []);
   const submitMessage = useCallback((message: ConversationMessage) => dispatch({ type: "submit", message }), []);
   const promoteMessages = useCallback((from: string, to: string) => dispatch({ type: "promote", from, to }), []);
-  return { messages: state.messages, setMessages, submitMessage, promoteMessages };
+  const acknowledgeMessage = useCallback((clientMessageId: string, messageId: string) =>
+    dispatch({ type: "acknowledge", clientMessageId, messageId }), []);
+  return { messages: state.messages, setMessages, submitMessage, promoteMessages, acknowledgeMessage };
 }
 
 /** Distinguishes a retained failed bubble from a request rejected before acceptance. */

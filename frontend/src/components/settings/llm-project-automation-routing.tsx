@@ -3,6 +3,12 @@
 import { type Dispatch, type SetStateAction } from "react";
 
 import { AppSelect } from "@/components/ui/app-select";
+import { modelsUsableFor } from "@/lib/model-purpose";
+import { pickerGroups, providerPickerModels, unsavableReason } from "@/lib/model-picker";
+import { effortLabel } from "@/lib/effort-labels";
+import { useProviderBilling } from "@/hooks/use-provider-billing";
+import { useFreeTeamBillingContext } from "@/hooks/use-free-team-billing-context";
+import { SearchableSelect } from "@/components/ui/searchable-select";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -33,6 +39,10 @@ export function LlmProjectAutomationRouting({
 }: LlmProjectAutomationRoutingProps) {
   const inherit = draft.inherit ?? true;
   const selectedProvider = providers.find((item) => item.id === draft.provider);
+  // 一覧を読み込めていないとき（providers が空）は、区分も出さず保存もさせない。
+  const saveBlocker = unsavableReason(draft, providers.length > 0);
+  const { permissions: providerPermissions } = useProviderBilling();
+  const billingContext = useFreeTeamBillingContext();
   const selectedModelId = draft.customModel.trim() || draft.model;
   const effortOptions = reasoningEffortOptionsForModel(
     selectedProvider,
@@ -93,14 +103,14 @@ export function LlmProjectAutomationRouting({
       data-testid="project-automation-routing-panel"
     >
       <div className="inline-flex items-center gap-1 text-xs">
-        <span>Project Automation</span>
-        <HelpPopover label="Project Automation">Project Overview / Project Steward の自動化処理に使うモデルです。既定では Base Model を継承します。</HelpPopover>
+        <span>Project 自動化</span>
+        <HelpPopover label="Project 自動化">Project の概要づくりや進み具合の確認など、Project の自動処理に使うモデルです。既定では会話と同じモデルを使います。</HelpPopover>
       </div>
 
       <div className="max-w-xs space-y-1">
-        <Label className="text-xs">Route</Label>
+        <Label className="text-xs">使うモデル</Label>
         <AppSelect
-          aria-label="Project Automation route"
+          aria-label="Project 自動化に使うモデル"
           value={inherit ? "inherit" : "dedicated"}
           onChange={(event) => {
             if (event.target.value === "inherit") {
@@ -118,16 +128,16 @@ export function LlmProjectAutomationRouting({
           disabled={saving}
           className="h-8 w-full rounded-lg border border-input bg-transparent px-2.5 text-sm outline-none dark:bg-input/30"
         >
-          <option value="inherit">Base Modelを継承</option>
-          <option value="dedicated">Dedicated model</option>
+          <option value="inherit">会話と同じモデル</option>
+          <option value="dedicated">専用のモデル</option>
         </AppSelect>
       </div>
 
-      <div className="grid gap-3 md:grid-cols-2">
-        <div className="space-y-1">
+      <div className="grid min-w-0 grid-cols-1 gap-3 md:grid-cols-2">
+        <div className="min-w-0 space-y-1">
           <Label className="text-xs">プロバイダー</Label>
           <AppSelect
-            aria-label="Project Automation provider"
+            aria-label="Project 自動化のプロバイダー"
             value={draft.provider}
             onChange={(event) => selectProvider(event.target.value)}
             disabled={saving || inherit}
@@ -142,35 +152,27 @@ export function LlmProjectAutomationRouting({
           </AppSelect>
         </div>
 
-        <div className="space-y-1">
+        <div className="min-w-0 space-y-1">
           <Label className="text-xs">モデル</Label>
-          <AppSelect
-            aria-label="Project Automation model"
+          <SearchableSelect
+            aria-label="Project 自動化のモデル"
             value={draft.customModel.trim() || draft.model}
-            onChange={(event) => selectModel(event.target.value)}
+            onValueChange={selectModel}
             disabled={saving || inherit || !selectedProvider}
-            className="h-8 w-full rounded-lg border border-input bg-transparent px-2.5 text-sm outline-none dark:bg-input/30"
-          >
-            {draft.customModel.trim() && !(selectedProvider?.models ?? []).some((item) => item.id === draft.customModel.trim()) && (
-              <option value={draft.customModel.trim()}>{draft.customModel.trim()}</option>
-            )}
-            {(selectedProvider?.models ?? []).map((item) => (
-              <option key={item.id} value={item.id}>
-                {item.label}
-              </option>
-            ))}
-          </AppSelect>
+            className="w-full"
+            groups={selectedProvider ? pickerGroups(providerPickerModels(selectedProvider, modelsUsableFor(selectedProvider.models, "project_automation"), { permissions: providerPermissions, context: billingContext })) : []}
+          />
         </div>
       </div>
 
       {!inherit && (
         <>
 
-          <div className="grid gap-3 md:grid-cols-2">
-            <div className="space-y-1">
-              <Label className="text-xs">Base URL（任意）</Label>
+          <div className="grid min-w-0 grid-cols-1 gap-3 md:grid-cols-2">
+            <div className="min-w-0 space-y-1">
+              <Label className="text-xs">接続先 URL（任意）</Label>
               <Input
-                aria-label="Project Automation base URL"
+                aria-label="Project 自動化の接続先 URL"
                 value={draft.baseUrl}
                 onChange={(event) =>
                   setDraft((current) => ({
@@ -182,10 +184,10 @@ export function LlmProjectAutomationRouting({
                 className="h-8"
               />
             </div>
-            <div className="space-y-1">
+            <div className="min-w-0 space-y-1">
               <Label className="text-xs">APIキー（任意）</Label>
               <Input
-                aria-label="Project Automation API key"
+                aria-label="Project 自動化の API キー"
                 type="password"
                 value={draft.apiKey}
                 onChange={(event) =>
@@ -203,9 +205,9 @@ export function LlmProjectAutomationRouting({
 
           {effortOptions.length > 0 && (
             <div className="max-w-xs space-y-1">
-              <Label className="text-xs">Effort</Label>
+              <Label className="text-xs">推論の強さ</Label>
               <AppSelect
-                aria-label="Project Automation effort"
+                aria-label="Project 自動化の推論の強さ"
                 value={draft.mode || defaultModeForOptions(effortOptions)}
                 onChange={(event) =>
                   setDraft((current) => ({
@@ -218,7 +220,7 @@ export function LlmProjectAutomationRouting({
               >
                 {effortOptions.map((item) => (
                   <option key={item} value={item}>
-                    {item}
+                    {effortLabel(item)}
                   </option>
                 ))}
               </AppSelect>
@@ -228,9 +230,10 @@ export function LlmProjectAutomationRouting({
       )}
 
       <div>
-        <Button size="sm" onClick={() => void onSave()} disabled={saving}>
-          {saving ? "保存中..." : "Project Automation設定を保存"}
+        <Button size="sm" onClick={() => void onSave()} disabled={saving || saveBlocker !== null}>
+          {saving ? "保存中..." : "Project 自動化の設定を保存"}
         </Button>
+        {saveBlocker && <p className="mt-1 text-xs text-muted-foreground" role="status">{saveBlocker}</p>}
       </div>
     </TabsContent>
   );

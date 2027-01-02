@@ -251,17 +251,17 @@ def get_available_contexts_for_user(user_id: UUID, projects: list) -> list:
 def calculate_storage_usage(root_path: Path, *, strict: bool = False) -> dict:
     """
     Calculate storage usage for a directory.
-    
+
     Args:
         root_path: Root directory to measure
-        
+
     Returns:
         Dict with usage info (total_bytes, file_count, dir_count)
     """
     total_bytes = 0
     file_count = 0
     dir_count = 0
-    
+
     try:
         _assert_storage_path_has_no_links(root_path)
         if not root_path.exists():
@@ -282,59 +282,47 @@ def calculate_storage_usage(root_path: Path, *, strict: bool = False) -> dict:
                 "file_count": 0,
                 "dir_count": 0,
             }
-        def on_walk_error(error: OSError) -> None:
-            if strict:
-                raise error
-
-        for current_root, directory_names, file_names in os.walk(
-            root_path,
-            topdown=True,
-            onerror=on_walk_error,
-            followlinks=False,
-        ):
-            current = Path(current_root)
-            safe_directories = []
-            for name in directory_names:
-                candidate = current / name
+        # One scandir pass with a single lstat per entry. DirEntry.stat()
+        # reuses the directory listing data on Windows, so this avoids the
+        # repeated Path.lstat()/is_junction()/stat() calls that made a
+        # 10k-file project scan take seconds on every delete/upload.
+        # Link/reparse entries are never followed or counted, matching the
+        # previous os.walk implementation.
+        pending = [root_path]
+        while pending:
+            current = pending.pop()
+            try:
+                with os.scandir(current) as entries:
+                    children = list(entries)
+            except OSError:
                 if strict:
-                    try:
-                        candidate.lstat()
-                    except OSError as error:
-                        raise OSError(
-                            f"Storage usage scan could not inspect: {candidate}"
-                        ) from error
-                if not _is_storage_link(candidate):
-                    safe_directories.append(name)
-            directory_names[:] = safe_directories
-            dir_count += len(safe_directories)
-
-            for name in file_names:
-                item = current / name
-                if strict:
-                    try:
-                        item.lstat()
-                    except OSError as error:
-                        raise OSError(
-                            f"Storage usage scan could not inspect: {item}"
-                        ) from error
-                if _is_storage_link(item):
-                    continue
+                    raise
+                continue
+            for entry in children:
                 try:
-                    item_stat = item.stat()
+                    item_stat = entry.stat(follow_symlinks=False)
                 except OSError as error:
                     if strict:
                         raise OSError(
-                            f"Storage usage scan could not stat: {item}"
+                            f"Storage usage scan could not inspect: {entry.path}"
                         ) from error
                     continue
-                if stat.S_ISREG(item_stat.st_mode):
+                if stat.S_ISLNK(item_stat.st_mode) or (
+                    getattr(item_stat, "st_file_attributes", 0)
+                    & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+                ):
+                    continue
+                if stat.S_ISDIR(item_stat.st_mode):
+                    dir_count += 1
+                    pending.append(Path(entry.path))
+                elif stat.S_ISREG(item_stat.st_mode):
                     total_bytes += item_stat.st_size
                     file_count += 1
     except (PermissionError, OSError):
         if strict:
             raise
         pass
-    
+
     return {
         "total_bytes": total_bytes,
         "total_mb": round(total_bytes / (1024 * 1024), 2),

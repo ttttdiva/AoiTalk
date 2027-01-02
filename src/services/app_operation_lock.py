@@ -3,7 +3,7 @@
 The API and background runner normally share one event loop, but deployments
 may start multiple workers.  An asyncio lock alone would leave the shared App
 workspace and Git repository open to cross-worker races, so each logical lock
-also holds an OS file lock under ``workspaces/.locks``.
+also holds an OS file lock under ``workspaces/.aoitalk/locks``.
 
 設計上の要点:
 
@@ -36,6 +36,7 @@ from typing import BinaryIO
 from uuid import UUID
 
 from .app_storage import get_workspaces_root
+from .workspace_private_storage import workspace_lock_directory
 
 logger = logging.getLogger(__name__)
 
@@ -257,12 +258,12 @@ class AppOperationLock:
     # ワーカースレッド側
     # ------------------------------------------------------------------
     def _acquire_file(self, request: _AcquireRequest) -> BinaryIO:
-        if _is_link_or_reparse(self._path.parent):
+        if _is_link_or_reparse(self._path.parent) or _is_link_or_reparse(self._path.parent.parent):
             raise AppOperationLockError(
                 "App operation lock directory cannot be a link/reparse point"
             )
         self._path.parent.mkdir(parents=True, exist_ok=True)
-        if _is_link_or_reparse(self._path.parent):
+        if _is_link_or_reparse(self._path.parent) or _is_link_or_reparse(self._path.parent.parent):
             raise AppOperationLockError(
                 "App operation lock directory cannot be a link/reparse point"
             )
@@ -448,7 +449,10 @@ def _get_lock(
     workspace_root: str | os.PathLike[str] | None,
 ) -> AppOperationLock:
     root = get_workspaces_root(workspace_root)
-    lock_root = root / ".locks"
+    try:
+        lock_root = workspace_lock_directory(root)
+    except OSError as exc:
+        raise AppOperationLockError("Unsafe workspace lock directory") from exc
     if _is_link_or_reparse(lock_root):
         raise AppOperationLockError(
             "App operation lock directory cannot be a link/reparse point"

@@ -14,6 +14,7 @@ import {
   UserRound,
 } from "lucide-react";
 
+
 import { HelpPopover } from "@/components/ui/help-popover";
 
 export type OperationsSection =
@@ -21,7 +22,9 @@ export type OperationsSection =
   | "overview"
   | "agents"
   | "work"
+  | "resources"
   | "activity"
+  | "automations"
   | "personas"
   | "calendar"
   | "research"
@@ -34,7 +37,9 @@ export const OPERATIONS_SECTION_IDS: ReadonlyArray<OperationsSection> = [
   "overview",
   "agents",
   "work",
+  "resources",
   "activity",
+  "automations",
   "personas",
   "research",
   "calendar",
@@ -77,15 +82,17 @@ const MEDIA_SECTIONS: ReadonlyArray<OperationsSectionDefinition> = [
 ];
 
 const COMPANY_SECTIONS: ReadonlyArray<OperationsSectionDefinition> = [
-  { id: "overview", label: "Overview", description: "会社構造と稼働状況", icon: LayoutDashboard },
-  { id: "agents", label: "Agent", description: "Agent・役割・所属", icon: UserRound },
-  { id: "work", label: "Work", description: "Agentが処理している仕事", icon: ListChecks },
-  { id: "activity", label: "Activity", description: "実行・判断の履歴", icon: Activity },
+  { id: "overview", label: "概要", description: "会社構造と稼働状況", icon: LayoutDashboard },
+  { id: "agents", label: "エージェント", description: "Agent・役割・所属", icon: UserRound },
+  { id: "work", label: "仕事", description: "Agentが処理している仕事", icon: ListChecks },
+  { id: "resources", label: "共有リソース", description: "資源の占有・待ち行列と利用履歴", icon: ListChecks },
+  { id: "activity", label: "活動履歴", description: "実行・判断の履歴", icon: Activity },
+  { id: "automations", label: "自動化", description: "自動実行の設定と履歴", icon: CalendarDays },
 ];
 
 const ENGAGEMENT_SECTIONS: ReadonlyArray<OperationsSectionDefinition> = [
-  { id: "connections", label: "Connections", description: "CrowdWorks等の外部サービス", icon: PlugZap },
-  { id: "opportunities", label: "Opportunities", description: "見つけた外部案件を判断", icon: CircleDollarSign },
+  { id: "connections", label: "外部連携", description: "CrowdWorks等の外部サービス", icon: PlugZap },
+  { id: "opportunities", label: "外部案件", description: "見つけた外部案件を判断", icon: CircleDollarSign },
   { id: "actions", label: "承認・Action", description: "応募等の承認・外部操作", icon: CheckCircle2 },
 ];
 
@@ -126,13 +133,18 @@ export function OperationsWorkspaceNavigation({
     <nav
       aria-label="Operationsワークスペース"
       data-operations-navigation="true"
-      className="flex min-h-0 flex-1 flex-col gap-1 overflow-y-auto px-2 py-3"
+      className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-2 py-3"
     >
       {groups.map(({ label: groupLabel, items }) => (
-        <div key={groupLabel} className="flex flex-col gap-1">
-          <p className="px-2.5 pb-1 pt-3 text-[10px] font-semibold uppercase tracking-[0.14em] text-muted-foreground first:pt-0">
-            {groupLabel}
-          </p>
+        <div key={groupLabel} className="flex flex-col gap-0.5">
+          <div className="flex items-center justify-between gap-2 px-2.5 pb-1 text-xs font-medium text-muted-foreground">
+            <span>{groupLabel}</span>
+            <HelpPopover label={groupLabel}>
+              <dl className="space-y-2">
+                {items.map(item => <div key={item.id}><dt className="font-medium">{item.label}</dt><dd>{item.description}</dd></div>)}
+              </dl>
+            </HelpPopover>
+          </div>
           {items.map(({ id, label, description, icon: Icon }) => {
             const active = activeSection === id || (activeSection === "personas" && id === "studio");
             return (
@@ -141,15 +153,16 @@ export function OperationsWorkspaceNavigation({
                   href={operationsHref(id)}
                   aria-current={active ? "page" : undefined}
                   data-operations-section={id}
+                  title={description}
                   onClick={(event) => {
                     if (!onSelect) return;
                     event.preventDefault();
                     onSelect(id);
                   }}
-                  className={`group relative flex min-h-9 flex-1 items-center gap-2 rounded-[4px] border-l-2 px-2.5 py-2 text-left text-[13px] leading-4 transition-colors ${
+                  className={`group relative flex min-h-9 flex-1 items-center gap-2 rounded-md px-2.5 py-2 text-left text-[13px] leading-4 transition-colors ${
                     active
-                      ? "border-primary bg-muted/60 text-foreground"
-                      : "border-transparent text-muted-foreground hover:border-border hover:bg-muted/40 hover:text-foreground"
+                      ? "bg-primary-container font-semibold text-on-primary-container"
+                      : "text-foreground hover:bg-accent hover:text-accent-foreground"
                   }`}
                 >
                   <Icon
@@ -158,7 +171,6 @@ export function OperationsWorkspaceNavigation({
                   />
                   <span className="min-w-0 truncate">{label}</span>
                 </Link>
-                <HelpPopover label={label}>{description}</HelpPopover>
               </div>
             );
           })}

@@ -23,7 +23,7 @@ from typing import Mapping
 
 # Update this value whenever an entry is reviewed against the official docs.
 # It is metadata only; it is not used as a model-ID matcher.
-OPENAI_CONTEXT_REGISTRY_SNAPSHOT = "2026-08-13"
+OPENAI_CONTEXT_REGISTRY_SNAPSHOT = "2026-11-26"
 
 GPT56_CONTEXT_WINDOW_TOKENS = 1_050_000
 GPT56_MAX_OUTPUT_TOKENS = 128_000
@@ -68,6 +68,12 @@ def _spec(
 # values shown in the official GPT-5.6 comparison/guidance.
 OPENAI_MODEL_CONTEXT_REGISTRY: Mapping[str, OpenAIModelContextSpec] = MappingProxyType(
     {
+        "gpt-6.1-sol": OpenAIModelContextSpec(
+            model_id="gpt-6.1-sol",
+            context_window_tokens=1_050_000,
+            max_output_tokens=128_000,
+            source_url="https://developers.openai.com/api/docs/models/gpt-6.1-sol",
+        ),
         "gpt-5.6": _spec(
             "gpt-5.6",
             source_url=GPT56_SOL_MODEL_DOC_URL,

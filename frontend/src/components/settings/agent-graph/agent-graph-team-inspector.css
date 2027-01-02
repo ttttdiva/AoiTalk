@@ -1,0 +1,13 @@
+.agent-map .ag-team-member { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 8px; min-width: 0; margin: 6px 0; padding: 8px; border: 1px solid var(--map-node-border); border-radius: 8px; background: var(--map-node); }
+.agent-map .ag-team-member-main { min-width: 0; overflow-wrap: anywhere; }
+.agent-map .ag-team-member-name { text-align: left; overflow-wrap: anywhere; font-weight: 600; }
+.agent-map .ag-team-member-meta { color: var(--map-muted); font-size: 12px; }
+.agent-map .ag-team-member-label { display: inline-block; max-width: 100%; margin-left: 4px; padding: 0 5px; border: 1px solid var(--map-node-border); border-radius: 5px; overflow-wrap: anywhere; font-size: 12px; }
+.agent-map .ag-team-member > .ag-chip { grid-column: 1; justify-self: start; min-width: 0; }
+.agent-map .ag-team-edit { grid-column: 2; grid-row: 1 / 3; align-self: center; }
+.agent-map .ag-team-member-edit { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: end; gap: 6px; min-width: 0; }
+.agent-map .ag-team-member-edit label { display: grid; flex: 1 1 120px; min-width: 0; font-size: 12px; }
+.agent-map .ag-team-member-edit .ag-team-replace { width: 100%; min-width: 0; max-width: 100%; overflow: hidden; }
+.agent-map .ag-team-member-edit input { width: 100%; min-width: 0; border: 1px solid var(--map-node-border); border-radius: 5px; background: transparent; padding: 3px 6px; }
+.agent-map .ag-team-member-actions { display: flex; flex-wrap: nowrap; gap: 3px; }
+.agent-map .ag-team-member-actions .tb-btn { padding: 3px 7px; }

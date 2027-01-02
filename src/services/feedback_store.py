@@ -346,9 +346,9 @@ async def migrate_jsonl_to_database() -> int:
 
 def _get_feedback_file_path() -> Path:
     """Get the path to the feedback logs file."""
-    from src.runtime_release_contract import persistent_path
+    from src.runtime_paths import HOME_ROOT
 
-    logs_dir = persistent_path("logs", Path(__file__).parent.parent.parent)
+    logs_dir = HOME_ROOT / "logs"
     logs_dir.mkdir(parents=True, exist_ok=True)
     return logs_dir / "feedback_logs.jsonl"
 

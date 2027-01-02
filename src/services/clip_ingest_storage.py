@@ -28,6 +28,9 @@ from pathlib import Path
 from typing import Any, ClassVar, Iterable
 from uuid import UUID, uuid4
 
+from .docs_media_storage import docs_media_root, is_docs_media
+from .storage_roots import StorageError, relative_parts
+
 class ClipUploadError(RuntimeError):
     """A staging or promotion request is invalid or cannot be completed."""
 
@@ -257,6 +260,79 @@ class ClipUpload:
         if error:
             value["error"] = str(error)[:1000]
         return value
+
+
+@dataclass(frozen=True)
+class CreatedAttachment:
+    """Ownership evidence for a file this write published itself.
+
+    Recorded only after ``publish_new_file`` succeeded; a reused attachment
+    never gets one.  The file identity is read before publishing, which keeps
+    it, so a path later holding somebody else's file is not taken for ours.
+    """
+
+    path: Path
+    device: int
+    inode: int
+    modified_ns: int  # A file system may reuse a deleted file's inode.
+    size_bytes: int
+    sha256: str
+    # Where the bytes came from; None for a derived file without its own original.
+    source: Path | None = None
+    # ``source`` is this upload's own staging payload, so it may be put back.
+    source_is_staging: bool = False
+
+    def is_same_file(self) -> bool:
+        try:
+            info = self.path.lstat()
+        except OSError:
+            return False
+        return (
+            self.inode != 0
+            and (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
+            == (self.device, self.inode, self.modified_ns, self.size_bytes)
+            and not _is_storage_link_or_reparse(self.path)
+        )
+
+
+def publish_new_file(source: Path, destination: Path) -> bool:
+    """Atomically make ``source`` visible as ``destination`` without ever overwriting.
+
+    Raises ``FileExistsError`` when the name is taken.  Both must be on the same
+    volume.  Returns true when ``source``'s own name is gone afterwards; normally
+    it remains as a second link for the caller to remove.
+    """
+
+    try:
+        os.link(source, destination)
+        return False
+    except FileExistsError:
+        raise
+    except OSError:
+        if os.name != "nt":
+            raise  # POSIX rename would overwrite; there is no safe fallback.
+    # A Windows volume without hard links: rename is atomic and refuses a taken name.
+    os.rename(source, destination)
+    return True
+
+
+def _has_content(path: Path, size_bytes: int, sha256: str) -> bool:
+    """True only for a regular file with exactly this size and full SHA-256."""
+
+    try:
+        if (
+            _is_storage_link_or_reparse(path)
+            or not path.is_file()
+            or path.stat().st_size != int(size_bytes)
+        ):
+            return False
+        digest = hashlib.sha256()
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(_CHUNK_SIZE), b""):
+                digest.update(chunk)
+        return digest.hexdigest() == str(sha256)
+    except OSError:
+        return False
 
 
 class ClipIngestStorage:
@@ -684,26 +760,22 @@ class ClipIngestStorage:
                 }
             )
 
-        attachments_root = self.workspace_root / "_docs" / "attachments"
-        try:
-            self._validate_gc_path(attachments_root, require_existing=False)
-            if not attachments_root.is_dir() or _is_storage_link_or_reparse(attachments_root):
-                raise ClipUploadError("promoted attachment namespaceが見つかりません")
-            self._validate_gc_path(attachments_root, require_existing=True)
-            node_dirs = []
-            for node_dir in attachments_root.iterdir():
-                if not node_dir.is_dir() or _is_storage_link_or_reparse(node_dir):
-                    continue
-                try:
-                    _parse_uuid(node_dir.name, "node_id")
-                    self._validate_gc_path(node_dir, require_existing=True)
-                except ClipUploadError:
-                    continue
-                node_dirs.append(node_dir)
-        except ClipUploadError:
-            raise
-        except OSError as exc:
-            raise ClipUploadError("promoted attachment namespaceを読み取れません") from exc
+        def _node_dirs(attachments_root: Path) -> list[Path]:
+            try:
+                self._validate_gc_path(attachments_root, require_existing=True)
+                node_dirs = []
+                for node_dir in attachments_root.iterdir():
+                    if _is_storage_link_or_reparse(node_dir) or not node_dir.is_dir():
+                        continue
+                    try:
+                        _parse_uuid(node_dir.name, "node_id")
+                        self._validate_gc_path(node_dir, require_existing=True)
+                    except ClipUploadError:
+                        continue
+                    node_dirs.append(node_dir)
+                return sorted(node_dirs, key=str)
+            except OSError as exc:
+                raise ClipUploadError("promoted attachment namespaceを読み取れません") from exc
 
         def _candidate_name_matches(candidate: Path, upload_id: str, file_name: str) -> bool:
             canonical = f"{upload_id}-{file_name}"
@@ -737,10 +809,18 @@ class ClipIngestStorage:
                 return False
 
         recovered: list[ClipUpload] = []
+        directories_by_root: dict[Path, list[Path]] = {}
         for item in normalized:
+            try:
+                storage_root = docs_media_root(self.workspace_root) if is_docs_media(item["mime_type"]) else self.workspace_root
+            except ValueError as exc:
+                raise ClipUploadError("Docs media rootが不正です") from exc
+            attachments_root = storage_root / "_docs" / "attachments"
+            if attachments_root not in directories_by_root:
+                directories_by_root[attachments_root] = _node_dirs(attachments_root)
             found: Path | None = None
             canonical_name = f"{item['upload_id']}-{item['file_name']}"
-            for node_dir in sorted(node_dirs, key=lambda value: str(value)):
+            for node_dir in directories_by_root[attachments_root]:
                 try:
                     self._validate_gc_path(attachments_root, require_existing=True)
                     self._validate_gc_path(node_dir, require_existing=True)
@@ -797,27 +877,50 @@ class ClipIngestStorage:
             raise ClipUploadError("staging fileのサイズが変化しました")
         return payload
 
-    def promote(self, user_id: Any, upload: ClipUpload, node_id: Any) -> Path:
+    def promote(
+        self,
+        user_id: Any,
+        upload: ClipUpload,
+        node_id: Any,
+        created: list[CreatedAttachment] | None = None,
+    ) -> Path:
         """Promote a staged payload into the existing Docs attachment namespace.
 
-        Durable workers use a copy/verify/atomic-replace sequence and retain
-        staging until their surrounding job transaction commits.  The default
-        synchronous path remains an atomic ``os.replace`` move for backwards
-        compatibility.
+        Durable workers use a copy/verify/publish sequence and retain staging
+        until their surrounding job transaction commits.  The default
+        synchronous path publishes the staged file itself and then removes its
+        staging name.  Publishing never overwrites an existing entry.
+
+        The returned path may be an attachment that already existed.  Only a
+        file published by this call is appended to ``created``, also when a
+        later step of the call fails.
         """
 
         # ``resolve_upload`` is deliberately repeated at the promotion
         # boundary, closing the race between planner execution and final move.
         target_node = _parse_uuid(node_id, "node_id")
-        attachments_root = self.workspace_root / "_docs" / "attachments"
+        try:
+            storage_root = docs_media_root(self.workspace_root) if is_docs_media(upload.mime_type) else self.workspace_root
+        except ValueError as exc:
+            raise ClipUploadError("Docs media rootが不正です") from exc
+        attachments_root = storage_root / "_docs" / "attachments"
         # Promotion is the writer boundary for the Docs attachment namespace.
         # Validate the lexical ancestors before mkdir; a replaced ``_docs``
         # or ``attachments`` entry must never redirect a write outside the
         # configured workspace.
         self._validate_gc_path(attachments_root, require_existing=False)
-        destination_root = self.workspace_root / "_docs" / "attachments" / str(target_node)
-        destination_root = _assert_under(destination_root, self.workspace_root / "_docs" / "attachments")
-        destination_root.mkdir(parents=True, exist_ok=True)
+        destination_root = attachments_root / str(target_node)
+        destination_root = _assert_under(destination_root, attachments_root)
+        if storage_root == self.workspace_root:
+            destination_root.mkdir(parents=True, exist_ok=True)
+        else:
+            # Only create children of the existing drive. An unavailable root
+            # must never be recreated by mkdir(parents=True).
+            parent = storage_root
+            for part in destination_root.relative_to(storage_root).parts:
+                parent /= part
+                parent.mkdir(exist_ok=True)
+                self._validate_gc_path(parent, require_existing=True)
         self._validate_gc_path(attachments_root, require_existing=True)
         self._validate_gc_path(destination_root, require_existing=True)
         # The upload UUID is the idempotency key.  A worker retry after a
@@ -825,24 +928,48 @@ class ClipIngestStorage:
         # transaction was rolling back; in that case reuse the verified file
         # rather than creating a random duplicate attachment.
         destination = destination_root / f"{upload.upload_id}-{_safe_name(upload.file_name)}"
+        if storage_root != self.workspace_root:
+            try:
+                relative_parts(destination.relative_to(storage_root).as_posix())
+            except StorageError as exc:
+                raise ClipUploadError("attachment pathが不正です", reason="original_path_invalid") from exc
         destination = _assert_under(destination, destination_root)
 
         def _matches_expected(path: Path) -> bool:
-            try:
-                if (
-                    _is_storage_link_or_reparse(path)
-                    or not path.is_file()
-                    or path.stat().st_size != int(upload.size_bytes)
-                ):
-                    return False
-                digest = hashlib.sha256()
-                with path.open("rb") as handle:
-                    for chunk in iter(lambda: handle.read(_CHUNK_SIZE), b""):
-                        digest.update(chunk)
-                return digest.hexdigest() == str(upload.sha256)
-            except OSError:
-                return False
+            return _has_content(path, upload.size_bytes, upload.sha256)
 
+        def _fallback_destination() -> Path:
+            return destination_root / f"{current.upload_id}-{uuid4()}-{_safe_name(current.file_name)}"
+
+        def _publish(prepared: Path) -> bool:
+            """Publish and record ownership before any source name is removed."""
+
+            nonlocal destination
+            info = prepared.lstat()
+            try:
+                consumed = publish_new_file(prepared, destination)
+            except FileExistsError:
+                # The name was taken after the check below, so its writer may
+                # still be running and may undo it.  Keep that file untouched
+                # and, whatever its content, do not depend on it.
+                destination = _fallback_destination()
+                consumed = publish_new_file(prepared, destination)
+            if created is not None:
+                created.append(
+                    CreatedAttachment(
+                        path=destination,
+                        device=info.st_dev,
+                        inode=info.st_ino,
+                        modified_ns=info.st_mtime_ns,
+                        size_bytes=int(current.size_bytes),
+                        sha256=str(current.sha256),
+                        source=current.payload_path,
+                        source_is_staging=not copy_only,
+                    )
+                )
+            return consumed
+
+        copy_only = False
         try:
             current = self.resolve_upload(user_id, upload.upload_id)
         except ClipUploadError:
@@ -858,17 +985,31 @@ class ClipIngestStorage:
                         return candidate
             except OSError:
                 pass
-            raise
+            # An upload recovered by ``recover_promoted_uploads`` points at a
+            # verified file already promoted for another node (for example a
+            # re-ingest after the original topic was archived).  Copy it to
+            # the new node; never move another attachment's file.
+            source = Path(upload.payload_path)
+            try:
+                _assert_under(source, attachments_root, allow_missing=False)
+                self._validate_gc_path(source.parent, require_existing=True)
+                recovered = source.parent != destination_root and _matches_expected(source)
+            except (ClipUploadError, OSError):
+                recovered = False
+            if not recovered:
+                raise
+            current = upload
+            copy_only = True
         if destination.exists() or destination.is_symlink():
             if _matches_expected(destination):
                 return destination
             # Preserve an unrelated same-name file rather than overwriting it;
             # the UUID-based canonical path remains deterministic for retries.
-            destination = destination_root / f"{current.upload_id}-{uuid4()}-{_safe_name(current.file_name)}"
-        if self.defer_staging_cleanup:
+            destination = _fallback_destination()
+        if self.defer_staging_cleanup or copy_only or storage_root != self.workspace_root:
             # Never expose a partially copied destination.  The temporary file
             # is generated inside the trusted destination directory, verified
-            # against the immutable staging metadata, then atomically replaced.
+            # against the immutable staging metadata, then atomically published.
             temporary = destination_root / (
                 f".{current.upload_id}-{uuid4().hex}.tmp"
             )
@@ -886,25 +1027,69 @@ class ClipIngestStorage:
                     or copied_digest.hexdigest() != str(current.sha256)
                 ):
                     raise ClipUploadError("添付ファイルのcopy検証に失敗しました")
-                os.replace(temporary, destination)
-            except ClipUploadError:
-                try:
-                    temporary.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                raise
+                _publish(temporary)
+                if not self.defer_staging_cleanup and not copy_only:
+                    current.payload_path.unlink()
             except OSError as exc:
+                raise ClipUploadError("添付ファイルのstaging昇格に失敗しました") from exc
+            finally:
                 try:
                     temporary.unlink(missing_ok=True)
                 except OSError:
                     pass
-                raise ClipUploadError("添付ファイルのstaging昇格に失敗しました") from exc
         else:
             try:
-                os.replace(current.payload_path, destination)
+                if not _publish(current.payload_path):
+                    current.payload_path.unlink()
             except OSError as exc:
                 raise ClipUploadError("添付ファイルのstaging昇格に失敗しました") from exc
         return destination
+
+    def undo_promote(self, created: CreatedAttachment) -> bool:
+        """Undo one file published by a write whose database part was cancelled.
+
+        The file is removed only while it is provably the one this write made
+        and its original is verified (size and full SHA-256) at ``source``.  A
+        consumed staging payload is put back first, never over an existing
+        entry.  On any doubt nothing is removed or replaced and false returns.
+        """
+
+        if not created.is_same_file() or not _has_content(created.path, created.size_bytes, created.sha256):
+            return False
+        source = created.source
+        if source is not None:
+            if created.source_is_staging and not os.path.lexists(source):
+                self._restore_staged(created, source)
+            if not _has_content(source, created.size_bytes, created.sha256):
+                return False
+        return self.cleanup_promoted([created]) == 1
+
+    def _restore_staged(self, created: CreatedAttachment, staged: Path) -> None:
+        """Best effort, never overwriting; the caller verifies the result."""
+
+        temporary = staged.parent / f".{uuid4().hex}.tmp"
+        try:
+            self._validate_gc_path(staged.parent, require_existing=True)
+            if not (staged.parent / "metadata.json").is_file():
+                return
+            try:
+                os.link(created.path, staged)
+                return
+            except FileExistsError:
+                return
+            except OSError:
+                pass  # The media root may be another volume: copy and verify instead.
+            with created.path.open("rb") as source, temporary.open("xb") as target:
+                shutil.copyfileobj(source, target, _CHUNK_SIZE)
+            if _has_content(temporary, created.size_bytes, created.sha256):
+                publish_new_file(temporary, staged)
+        except (ClipUploadError, OSError):
+            return
+        finally:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def to_workspace_relative(self, path: str | os.PathLike[str]) -> str:
         """Return an opaque, workspace-relative attachment path.
@@ -914,9 +1099,16 @@ class ClipIngestStorage:
         retaining the existing ``_docs/attachments/...`` namespace.
         """
 
-        target = _assert_under(Path(path), self.workspace_root, allow_missing=True)
+        target_path = Path(path).absolute()
+        root = self.workspace_root
+        if not target_path.is_relative_to(root):
+            try:
+                root = docs_media_root(self.workspace_root)
+            except ValueError as exc:
+                raise ClipUploadError("Docs media rootが不正です") from exc
+        target = _assert_under(target_path, root, allow_missing=True)
         try:
-            relative = target.relative_to(self.workspace_root)
+            relative = target.relative_to(root)
         except ValueError as exc:
             raise ClipUploadError("attachment pathがworkspace rootの外へ出ます") from exc
         if not relative.parts:
@@ -928,6 +1120,8 @@ class ClipIngestStorage:
         file_path: str | os.PathLike[str],
         *,
         require_file: bool = True,
+        mime_type: str | None = None,
+        node_id: UUID | str | None = None,
     ) -> Path:
         """Resolve a stored relative path under the trusted workspace root.
 
@@ -940,9 +1134,22 @@ class ClipIngestStorage:
         raw = str(file_path or "").strip()
         if not raw:
             raise ClipUploadError("attachment pathが空です", reason="original_path_invalid")
+        try:
+            root = docs_media_root(self.workspace_root) if is_docs_media(mime_type) else self.workspace_root
+        except ValueError as exc:
+            raise ClipUploadError("Docs media rootが不正です") from exc
         candidate = Path(raw)
         if candidate.is_absolute():
             target = candidate
+            if root != self.workspace_root:
+                try:
+                    legacy_relative = candidate.relative_to(self.workspace_root)
+                except ValueError as exc:
+                    raise ClipUploadError("attachment pathが不正です", reason="original_path_invalid") from exc
+                else:
+                    if legacy_relative.parts[:2] != ("_docs", "attachments") or ".." in legacy_relative.parts:
+                        raise ClipUploadError("attachment pathが不正です", reason="original_path_invalid")
+                    target = root / legacy_relative
         else:
             # Store/API values are canonical POSIX relatives; reject Windows
             # drive prefixes and both separator variants before joining.
@@ -952,13 +1159,26 @@ class ClipIngestStorage:
             parts = tuple(part for part in normalized.split("/") if part not in {""})
             if any(part in {".", ".."} for part in parts):
                 raise ClipUploadError("attachment path traversalは許可されません", reason="original_path_invalid")
-            target = self.workspace_root.joinpath(*parts)
-        target = _assert_under(target, self.workspace_root, allow_missing=not require_file)
+            target = root.joinpath(*parts)
+        if root != self.workspace_root:
+            try:
+                media_relative = target.relative_to(root)
+            except ValueError as exc:
+                raise ClipUploadError("attachment pathが不正です", reason="original_path_invalid") from exc
+            if (len(media_relative.parts) < 4 or media_relative.parts[:2] != ("_docs", "attachments")
+                    or ".." in media_relative.parts
+                    or (node_id is not None and media_relative.parts[2].casefold() != str(node_id).casefold())):
+                raise ClipUploadError("attachment pathが不正です", reason="original_path_invalid")
+            try:
+                relative_parts(media_relative.as_posix())
+            except StorageError as exc:
+                raise ClipUploadError("attachment pathが不正です", reason="original_path_invalid") from exc
+        target = _assert_under(target, root, allow_missing=not require_file)
         if require_file:
             try:
                 info = target.lstat()
             except FileNotFoundError as exc:
-                _require_original_root_available(self.workspace_root)
+                _require_original_root_available(root)
                 raise ClipUploadError(
                     "attachment fileが見つかりません", reason="original_missing"
                 ) from exc
@@ -983,19 +1203,24 @@ class ClipIngestStorage:
                 removed += 1
         return removed
 
-    def cleanup_promoted(self, paths: Iterable[str | os.PathLike[str]]) -> int:
+    def cleanup_promoted(self, paths: Iterable[str | os.PathLike[str] | CreatedAttachment]) -> int:
+        """Remove promoted files; ownership evidence is re-checked right before removal."""
+
         # Keep this as a lexical trusted anchor.  Resolving it here would
         # follow a post-promotion replacement of ``_docs`` or ``attachments``
         # and could redirect rollback cleanup into an external tree.
-        root = self.workspace_root / "_docs" / "attachments"
-        root_lexical = root.absolute()
         removed = 0
         for raw in paths:
+            created = raw if isinstance(raw, CreatedAttachment) else None
             try:
-                target = Path(raw)
+                target = Path(raw) if created is None else created.path
                 if not target.is_absolute():
                     target = self.workspace_root / target
                 target = target.absolute()
+                media_root = docs_media_root(self.workspace_root)
+                base = media_root if target.is_relative_to(media_root) else self.workspace_root
+                root = base / "_docs" / "attachments"
+                root_lexical = root.absolute()
                 target.relative_to(root_lexical)
                 # Validate all ancestors immediately before inspecting or
                 # unlinking the candidate; never resolve a potentially
@@ -1013,6 +1238,8 @@ class ClipIngestStorage:
                 self._validate_gc_path(root, require_existing=True)
                 self._validate_gc_path(target, require_existing=True)
                 if target.is_dir() or target.is_symlink() or _is_storage_link_or_reparse(target):
+                    continue
+                if created is not None and not created.is_same_file():
                     continue
                 target.unlink(missing_ok=True)
                 removed += 1

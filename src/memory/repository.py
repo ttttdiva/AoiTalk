@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from .database import get_db_session
+from .conversation_repository import exclude_work_chats
 from .conversation_titles import update_title_in_transaction
 from .models import ConversationSession, ConversationMessage, ConversationArchive, ConversationHistory
 logger = logging.getLogger(__name__)
@@ -72,6 +73,7 @@ class ConversationRepository:
             stmt = select(ConversationSession).where(
                 and_(
                     ConversationSession.user_id == user_id,
+                    exclude_work_chats(),
                     ConversationSession.character_name == character_name,
                     ConversationSession.is_active == True
                 )
@@ -298,7 +300,7 @@ class ConversationRepository:
         async with await get_db_session() as session:
             conversation_result = await session.execute(
                 select(ConversationSession)
-                .where(ConversationSession.id == session_id)
+                .where(ConversationSession.id == session_id, exclude_work_chats())
                 .with_for_update()
             )
             conversation = conversation_result.scalar_one_or_none()
@@ -343,11 +345,12 @@ class ConversationRepository:
                     select(ConversationMessage).where(
                         ConversationMessage.id == original_id,
                         ConversationMessage.session_id == session_id,
-                    )
+                    ).with_for_update().execution_options(populate_existing=True)
                 )
                 original = original_result.scalar_one_or_none()
                 if original is None:
                     raise ValueError(f"Message not found: {branch_from_message_id}")
+                message_metadata = original.edited_metadata(message_metadata)
                 parent_message_id = original.parent_message_id
                 await self._deactivate_branch_from_message(session, original.id)
                 branch_index = await self._count_siblings(
@@ -465,7 +468,7 @@ class ConversationRepository:
             try:
                 result = await session.execute(
                     select(ConversationSession)
-                    .where(ConversationSession.id == session_id)
+                    .where(ConversationSession.id == session_id, exclude_work_chats())
                     .with_for_update()
                 )
                 conversation = result.scalar_one_or_none()
@@ -568,7 +571,7 @@ class ConversationRepository:
         async with await get_db_session() as session:
             conversation = await session.scalar(
                 select(ConversationSession)
-                .where(ConversationSession.id == session_uuid)
+                .where(ConversationSession.id == session_uuid, exclude_work_chats())
                 .with_for_update()
             )
             if conversation is None:
@@ -641,7 +644,7 @@ class ConversationRepository:
                 return False
             message.message_metadata = {
                 **(message.message_metadata or {}),
-                **dict(updates or {}),
+                **{key: value for key, value in (updates or {}).items() if key != "reactions"},
             }
             await session.commit()
             return True
@@ -808,7 +811,7 @@ class ConversationRepository:
             try:
                 session_result = await session.execute(
                     select(ConversationSession)
-                    .where(ConversationSession.id == session_uuid)
+                    .where(ConversationSession.id == session_uuid, exclude_work_chats())
                     .with_for_update()
                 )
                 conversation = session_result.scalar_one_or_none()
@@ -990,8 +993,16 @@ class ConversationRepository:
         Returns:
             ConversationMessage: Message object or None
         """
+        try:
+            normalized_id = (
+                message_id
+                if isinstance(message_id, uuid.UUID)
+                else uuid.UUID(str(message_id))
+            )
+        except (TypeError, ValueError):
+            return None
         async with await get_db_session() as session:
-            stmt = select(ConversationMessage).where(ConversationMessage.id == message_id)
+            stmt = select(ConversationMessage).where(ConversationMessage.id == normalized_id)
             result = await session.execute(stmt)
             return result.scalar_one_or_none()
     

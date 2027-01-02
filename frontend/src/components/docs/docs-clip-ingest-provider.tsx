@@ -53,7 +53,7 @@ type DocsClipIngestContextValue = {
   ) => void;
   enqueue: (submission: DocsClipIngestSubmission | string) => void;
   dismiss: (id: string) => void;
-  retry: (id: string) => void;
+  retry: (id: string, quality?: "high") => void;
   /** Open one canonical server-side receipt in the shared detail Dialog. */
   openReceipt: (receipt: DocsClipIngestReceiptSummary | string) => void;
   /** Open the shared picker for two or more server-side receipt summaries. */
@@ -224,13 +224,13 @@ export function DocsClipIngestProvider({ children }: { children: ReactNode }) {
     loadReceipt(receiptId, { source: "history", jobId: job.id, receiptId });
   }, [loadReceipt]);
 
-  const retry = useCallback((id: string) => {
-    if (receiptSelection?.source === "history" && receiptSelection.jobId === id) {
+  const retry = useCallback((id: string, quality?: "high") => {
+    if (!quality && receiptSelection?.source === "history" && receiptSelection.jobId === id) {
       setReceiptDetail(null);
       setReceiptError(null);
       setReceiptLoading(false);
     }
-    retryJob(id);
+    retryJob(id, quality);
   }, [receiptSelection, retryJob]);
 
   useEffect(() => {
@@ -366,9 +366,9 @@ export function DocsClipIngestProvider({ children }: { children: ReactNode }) {
         detailOpen={historyDetailOpen}
         onOpenChange={setHistoryOpen}
         onDismiss={dismiss}
-        onRetry={(jobId) => {
+        onRetry={(jobId, quality) => {
           setHistoryOpen(true);
-          retry(jobId);
+          retry(jobId, quality);
         }}
         onOpenDetail={openHistoryDetail}
         onCloseDetail={() => {
@@ -381,20 +381,19 @@ export function DocsClipIngestProvider({ children }: { children: ReactNode }) {
         // Once a receipt id exists, the server detail is authoritative.  Do
         // not let a cached success result appear beside or instead of a
         // receipt loading/error state.
-        legacyJob={receiptSelection?.source === "history" && receiptSelection.receiptId
-          ? null
-          : selectedHistoryJob}
+        legacyJob={selectedHistoryJob}
         receipt={receiptDetail}
         receiptLoading={receiptLoading}
         receiptError={receiptError}
+        requestError={requestError}
         receiptPicker={receiptPicker}
         onSelectReceipt={(receipt) => openReceipt(receipt)}
         onOpenChange={(nextOpen) => {
           if (!nextOpen) closeReceiptDetail();
         }}
-        onRetry={(jobId) => {
+        onRetry={(jobId, quality) => {
           setHistoryOpen(true);
-          retry(jobId);
+          retry(jobId, quality);
         }}
         onOpenNode={openResultNode}
       />

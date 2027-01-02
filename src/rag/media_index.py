@@ -9,11 +9,12 @@ import json
 import math
 from pathlib import Path
 import sqlite3
+from ..utils import sqlite_connection
 import threading
 import uuid
 
 from filelock import FileLock, Timeout as FileLockTimeout
-from qdrant_client import QdrantClient, models
+from qdrant_client import models
 
 from .config import RagConfig, get_rag_config
 from .embedding import get_embedding
@@ -23,7 +24,7 @@ from .embedding_identity import (
     embedding_collection_name,
 )
 from .media import MediaPreparationService, MediaPreparationError, PreparedMediaChunk
-from .qdrant_client import SharedQdrantClient
+from .qdrant_client import SharedQdrantClient, SharedQdrantServerClient
 from .index_io import run_index_io
 from ..knowledge.index_service import HashingSparseEncoder, _LOCAL_INDEX_IO_LOCK
 from ..security.field_crypto import encrypt_text, decrypt_text_if_needed
@@ -107,7 +108,7 @@ class MigrationLedger:
             prepare_lifecycle_schema(db)
 
     def connect(self):
-        return sqlite3.connect(self.path, timeout=30)
+        return sqlite_connection.connect(self.path, timeout=30)
 
     def mark(
         self, ref, status, *, completed=0, total=None, error=None, verified_hash=None
@@ -229,10 +230,26 @@ class MediaIndexService:
             **kwargs,
         )
 
-    @staticmethod
-    async def _next_chunk(iterator):
-        # Rendering must finish before close, even during all-Task teardown.
-        return await run_index_io(next, iterator, None)
+    async def _next_chunk(self, iterator):
+        # The worker thread bridges only actual decoder calls to the owning loop.
+        import asyncio
+        from . import embedding as embedding_module
+        from .media import _decode_bridge
+        from ..services.shared_resources.boundary import _active, _context
+        context = _context.get()
+        runtime = (context[1] if context and context[0].get("job_id") else
+                   getattr(getattr(self, "embedding", None), "shared_resource_runtime", None) or
+                   embedding_module._shared_resource_runtime)
+        if runtime is None:
+            return await run_index_io(next, iterator, None)
+        task = asyncio.current_task()
+        held = any(item[0] is task and item[1] == "cpu:local" and item[-1].runtime is runtime
+                   for item in _active.get())
+        token = _decode_bridge.set((asyncio.get_running_loop(), runtime, held))
+        try:
+            return await run_index_io(next, iterator, None)
+        finally:
+            _decode_bridge.reset(token)
 
     async def _source_is_globally_unavailable(self, resolver, ref, reason):
         """Distinguish canonical removal from an actor-only ACL rejection.
@@ -254,8 +271,12 @@ class MediaIndexService:
                 ConversationMessage,
                 ConversationSession,
                 DocsLibrary,
+                # edition:personal begin media
                 GeneratedMedia,
+                # edition:personal end media
+                # edition:personal begin sns
                 GenerationOutput,
+                # edition:personal end sns
                 KnowledgeAttachment,
                 KnowledgeDocument,
                 KnowledgeSource,
@@ -309,6 +330,7 @@ class MediaIndexService:
                         return True
                 return False
 
+            # edition:personal begin media
             if ref.kind == "generated_media":
                 media = await get(GeneratedMedia, identifier)
                 if media is None:
@@ -328,7 +350,9 @@ class MediaIndexService:
                         project = await get(Project, uuid.UUID(str(conversation.project_id)))
                         return project is None or project.deleted_at is not None
                 return False
+            # edition:personal end media
 
+            # edition:personal begin sns
             if ref.kind == "generation_output":
                 output = await get(GenerationOutput, identifier)
                 if output is None:
@@ -337,6 +361,7 @@ class MediaIndexService:
                     project = await get(Project, uuid.UUID(str(output.project_id)))
                     return project is None or project.deleted_at is not None
                 return False
+            # edition:personal end sns
 
             if ref.kind == "docs_attachment":
                 attachment = await get(KnowledgeAttachment, identifier)
@@ -404,7 +429,7 @@ class MediaIndexService:
             self.client = (
                 (await self._io(SharedQdrantClient.get_client, cfg.local_path))
                 if cfg.local_path
-                else QdrantClient(host=cfg.host, port=cfg.port, api_key=cfg.api_key)
+                else await self._io(SharedQdrantServerClient.get_client, cfg.host, cfg.port, cfg.api_key)
             )
         await self._io(self._ensure_collection)
         self._initialized = True
@@ -737,6 +762,18 @@ class MediaIndexService:
             ))
         await self._io(self.client.upsert, self.collection_name, points, wait=True)
 
+    # The ledger is a SQLite file whose writers wait on file locks held by other threads and
+    # processes, so its calls never run on the event loop (they froze the server for 5-17 s).
+    async def _ledger_mark(self, ref, status, **kwargs):
+        await run_index_io(self.ledger.mark, ref, status, **kwargs)
+
+    async def _ledger_attempt(self, ref, actor, status, error):
+        await run_index_io(self.ledger.attempt, ref, actor, status, error)
+
+    def _record_cleanup_verified(self, ref, remaining):
+        with self.ledger.connect() as db:
+            record_cleanup_verified(db, ref.key, EMBEDDING_FINGERPRINT, remaining=remaining)
+
     async def sync_source(self, resolver, ref, *, reuse_only=False):
         with self._lock_guard:
             lock = self._source_locks.setdefault(ref.key, threading.Lock())
@@ -757,8 +794,8 @@ class MediaIndexService:
         except FileLockTimeout:
             lock.release()
             reason = "media_index_lock_timeout"
-            self.ledger.attempt(ref, resolver.scope.user_id, "failed", reason)
-            self.ledger.mark(ref, "failed", error=reason)
+            await self._ledger_attempt(ref, resolver.scope.user_id, "failed", reason)
+            await self._ledger_mark(ref, "failed", error=reason)
             return {"status": "failed", "reason": reason}
         except asyncio.CancelledError:
             try:
@@ -784,7 +821,7 @@ class MediaIndexService:
                 # The inventory row must describe these bytes; the scanner
                 # re-hashes and re-queues a changed file.
                 raise RuntimeError("Original changed since the Files scan; rescan required")
-            self.ledger.mark(ref, "running")
+            await self._ledger_mark(ref, "running")
             if reuse_only:
                 if self.client is None:
                     raise RuntimeError("Verified media collection is unavailable; adoption stopped")
@@ -812,7 +849,7 @@ class MediaIndexService:
                 # Checkpoint only acknowledged writes. On failure, deterministic
                 # ids and hash validation also recover a partially written batch.
                 completed += len(pending)
-                self.ledger.mark(ref, "running", completed=completed)
+                await self._ledger_mark(ref, "running", completed=completed)
                 pending.clear()
 
             # Text is bounded by the encoder's request limit. Decoded media
@@ -869,7 +906,7 @@ class MediaIndexService:
             else:
                 await self._io(self.client.delete, self.collection_name,
                                models.FilterSelector(filter=selector), wait=True)
-            self.ledger.mark(
+            await self._ledger_mark(
                 ref,
                 "ready",
                 completed=completed,
@@ -878,7 +915,7 @@ class MediaIndexService:
             )
             return {"status": "ready", "units": completed}
         except asyncio.CancelledError:
-            self.ledger.mark(
+            await self._ledger_mark(
                 ref,
                 "interrupted",
                 completed=completed,
@@ -902,9 +939,9 @@ class MediaIndexService:
                     stable = False
             if not stable:
                 reason = "Original changed during indexing; retry required"
-                self.ledger.mark(ref, "failed", completed=completed, error=reason)
+                await self._ledger_mark(ref, "failed", completed=completed, error=reason)
                 return {"status": "failed", "reason": reason}
-            self.ledger.mark(ref, "excluded", error=exc.reason, verified_hash=before_hash)
+            await self._ledger_mark(ref, "excluded", error=exc.reason, verified_hash=before_hash)
             return {"status": "excluded", "reason": exc.reason}
         except (SourceUnavailable, MediaPreparationError) as exc:
             reason = getattr(exc, "reason", "source_unavailable")
@@ -914,8 +951,8 @@ class MediaIndexService:
                     # current actor cannot read the source.  Persist both the
                     # actor attempt and a failed global checkpoint so the
                     # durable queue does not ACK the job as terminal.
-                    self.ledger.attempt(ref, resolver.scope.user_id, "failed", reason)
-                    self.ledger.mark(ref, "failed", completed=completed, error=reason)
+                    await self._ledger_attempt(ref, resolver.scope.user_id, "failed", reason)
+                    await self._ledger_mark(ref, "failed", completed=completed, error=reason)
                     return {"status": "failed", "reason": reason}
                 if (not reuse_only and ref.kind in {"chat_attachment", "conversation_message"}
                         and await resolver.privacy_masked(ref)):
@@ -933,14 +970,14 @@ class MediaIndexService:
                         # Points are written only after a ledger checkpoint;
                         # never-indexed or already-withdrawn Files need no
                         # vector store round trip (excluded/unsupported files).
-                        self.ledger.mark(ref, "excluded", error=cleanup_reason)
+                        await self._ledger_mark(ref, "excluded", error=cleanup_reason)
                         return {"status": "excluded", "reason": cleanup_reason}
                     return await self._withdraw_source(ref, cleanup_reason)
                 # An unauthorized attempt must never invalidate another user's
                 # shared ready derivative or race its indexing progress.
-                self.ledger.attempt(ref, resolver.scope.user_id, "excluded", reason)
+                await self._ledger_attempt(ref, resolver.scope.user_id, "excluded", reason)
             else:
-                self.ledger.mark(ref, "failed", completed=completed, error=reason)
+                await self._ledger_mark(ref, "failed", completed=completed, error=reason)
             return {
                 "status": "excluded"
                 if isinstance(exc, SourceUnavailable)
@@ -948,7 +985,7 @@ class MediaIndexService:
                 "reason": reason,
             }
         except Exception as exc:
-            self.ledger.mark(ref, "failed", completed=completed, error=str(exc))
+            await self._ledger_mark(ref, "failed", completed=completed, error=str(exc))
             return {"status": "failed", "reason": str(exc)}
         finally:
             try:
@@ -962,7 +999,7 @@ class MediaIndexService:
 
     async def _withdraw_source(self, ref, reason):
         """Remove derivatives after the canonical source is globally gone."""
-        self.ledger.mark(ref, "running", error="source_derivative_cleanup")
+        await self._ledger_mark(ref, "running", error="source_derivative_cleanup")
         if not await self.initialize(require_embedding=False):
             raise RuntimeError("Source derivative cleanup index unavailable")
         selector = models.Filter(must=[models.FieldCondition(
@@ -975,19 +1012,18 @@ class MediaIndexService:
             if remaining.count:
                 raise RuntimeError("Source derivative deletion was not verified")
         except BaseException:
-            self.ledger.mark(ref, "failed", error="source_derivative_cleanup_incomplete")
+            await self._ledger_mark(ref, "failed", error="source_derivative_cleanup_incomplete")
             raise
-        self.ledger.mark(ref, "excluded", error=reason)
+        await self._ledger_mark(ref, "excluded", error=reason)
         # sync_source still holds both the in-process and cross-process source
         # locks. This proof covers this embedding identity's collection only;
         # the maintenance report separately requires exact all-collection counts.
-        with self.ledger.connect() as db:
-            record_cleanup_verified(db, ref.key, EMBEDDING_FINGERPRINT, remaining=remaining.count)
+        await run_index_io(self._record_cleanup_verified, ref, remaining.count)
         return {"status": "excluded", "reason": reason}
 
     async def _withdraw_private_source(self, ref):
         """Withdraw only the server-marked source's indexed derivatives."""
-        self.ledger.mark(ref, "running", error="privacy_derivative_cleanup")
+        await self._ledger_mark(ref, "running", error="privacy_derivative_cleanup")
         if not await self.initialize(require_embedding=False):
             raise RuntimeError("Private derivative cleanup index unavailable")
         selector = models.Filter(must=[models.FieldCondition(
@@ -1000,9 +1036,9 @@ class MediaIndexService:
             if remaining.count:
                 raise RuntimeError("Private derivative deletion was not verified")
         except BaseException:
-            self.ledger.mark(ref, "failed", error="privacy_derivative_cleanup_incomplete")
+            await self._ledger_mark(ref, "failed", error="privacy_derivative_cleanup_incomplete")
             raise
-        self.ledger.mark(ref, "excluded", error="privacy_masking_source")
+        await self._ledger_mark(ref, "excluded", error="privacy_masking_source")
         return {"status": "excluded", "reason": "privacy_masking_source"}
 
     async def _allowed(self, resolver, kinds=None, exclude_kinds=None):

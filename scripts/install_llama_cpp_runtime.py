@@ -19,7 +19,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--release", default="b11541")
     parser.add_argument("--backend", choices=["vulkan", "cpu"], default="vulkan")
     parser.add_argument(
-        "--model", default="hemmingway-1", help="Trusted profile for build validation"
+        "--model", default="omega-arsenal-31b-final", help="Trusted profile for build validation"
     )
     args = parser.parse_args(argv)
     if not args.runtime_root.is_absolute():

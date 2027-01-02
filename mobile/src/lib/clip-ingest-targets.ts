@@ -42,15 +42,33 @@ function cleanText(value: unknown, limit: number): string {
 }
 
 const FILM_ROOT_SYSTEM_KEY = "foam_source_grounded_v1:root.Film";
+const INBOX_TITLES = new Set(["inbox", "クリップ受付箱"]);
+const INBOX_SYSTEM_KEYS = new Set(["inbox", "clip_inbox", "clip_intake_inbox", "personal_clip_inbox"]);
+
+function isInboxTitle(value: string): boolean {
+  const normalized = value.trim().replace(/\s+/g, " ").toLocaleLowerCase();
+  return normalized.length > 0 && INBOX_TITLES.has(normalized);
+}
+
+function isInboxSystemKey(value: string): boolean {
+  const key = value.trim().toLocaleLowerCase();
+  return key.length > 0 && (
+    INBOX_SYSTEM_KEYS.has(key) ||
+    key.endsWith(".inbox") ||
+    key.endsWith(":inbox") ||
+    key.endsWith("/inbox")
+  );
+}
 
 function isAllowedTarget(
   breadcrumb: string[],
   nodeSystemKey: string,
+  label = "",
 ): boolean {
-  return (
-    breadcrumb[0] !== "Film" &&
-    nodeSystemKey !== FILM_ROOT_SYSTEM_KEY
-  );
+  if (breadcrumb[0] === "Film" || nodeSystemKey === FILM_ROOT_SYSTEM_KEY) return false;
+  if (isInboxTitle(label) || isInboxSystemKey(nodeSystemKey)) return false;
+  if (breadcrumb.some((part) => isInboxTitle(part))) return false;
+  return true;
 }
 
 /** Stable identifier used by the local router.  Empty/malformed cache rows
@@ -75,7 +93,6 @@ export function parseClipIngestTargets(
   if (!Array.isArray(raw)) return [];
   const targets: ClipIngestTarget[] = [];
   const seen = new Set<string>();
-  let fallbackCount = 0;
   for (const item of raw) {
     if (!item || typeof item !== "object") continue;
     // サーバー（`clip_ingest_service._load_targets`）は `enabled is True` だけを
@@ -89,26 +106,19 @@ export function parseClipIngestTargets(
           .map((value) => cleanText(value, 200))
           .filter((value) => value.length > 0)
       : [];
-    if (!isAllowedTarget(breadcrumb, nodeSystemKey)) continue;
+    const label = cleanText(item.label, 200);
+    if (!isAllowedTarget(breadcrumb, nodeSystemKey, label)) continue;
     const dedupeKey = nodeId || `key:${nodeSystemKey}`;
     if (seen.has(dedupeKey)) continue;
     seen.add(dedupeKey);
-    // fallback はサーバー仕様上1件まで。2件目以降も明示fallbackとして記録し、
-    // ローカルrouterの通常候補へ漏らさない。
-    const explicitlyFallback = item.fallback === true;
-    const fallback = explicitlyFallback && fallbackCount === 0;
-    if (explicitlyFallback) fallbackCount += 1;
     const normalized: ClipIngestTarget = {
       nodeId,
       nodeSystemKey,
-      label: cleanText(item.label, 200),
+      label,
       breadcrumb,
       routingHint: cleanText(item.routing_hint, 1000),
-      fallback,
+      fallback: false,
     };
-    // 2件目以降の明示fallbackだけ、既存の公開shapeを壊さずに記録する。
-    // 先頭は fallback=true 自体で判別できる。
-    if (explicitlyFallback && !fallback) normalized.fallbackConfigured = true;
     targets.push(normalized);
   }
   return targets;
@@ -155,10 +165,9 @@ export function readCachedClipIngestTargets(
               target &&
               Array.isArray(target.breadcrumb) &&
               getClipIngestTargetId(target) &&
-              isAllowedTarget(target.breadcrumb, target.nodeSystemKey),
+              isAllowedTarget(target.breadcrumb, target.nodeSystemKey, target.label),
           )
           .map((target) => {
-            const fallbackConfigured = target.fallbackConfigured === true;
             const rest = { ...target };
             delete rest.fallbackConfigured;
             return {
@@ -170,8 +179,7 @@ export function readCachedClipIngestTargets(
                 .map((value) => cleanText(value, 200))
                 .filter(Boolean),
               routingHint: cleanText(target.routingHint, 1000),
-              fallback: target.fallback === true,
-              ...(fallbackConfigured ? { fallbackConfigured: true } : {}),
+              fallback: false,
             };
           })
       : null;

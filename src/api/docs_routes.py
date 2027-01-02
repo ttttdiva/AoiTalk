@@ -14,15 +14,19 @@ import re
 import hashlib
 from collections.abc import Mapping
 from dataclasses import asdict
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from os import PathLike
 from typing import Annotated, Any, AsyncContextManager, Awaitable, Callable, Literal, Optional, Union
 from uuid import UUID, uuid4, uuid5
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
+from src.api.operations import Operations, Body, Depends, File, Header, Query
+from starlette.datastructures import UploadFile
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import and_, select, text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from ..llm.generation_error import GenerationErrorKind, user_message_for_generation_kind
 from ..memory.models import (
@@ -33,7 +37,10 @@ from ..memory.models import (
     KnowledgeNodeSupertag,
     KnowledgeSupertag,
 )
-from ..services.clip_ingest_service import ClipIngestError
+from ..services import clip_intake_hook
+from ..services.clip_ingest.models import ClipIngestError, ClipIngestNeedsReviewError
+from ..services.clip_ingest.writer import ClipIngestConflict
+from ..services.clip_ingest_policy import is_inbox_docs_node
 from ..services.clip_ingest_storage import ClipIngestStorage, ClipUploadError
 from ..services.docs_ingest_service import (
     DocsIngestBusyError,
@@ -41,7 +48,7 @@ from ..services.docs_ingest_service import (
     DocsIngestUnavailableError,
     canonicalize_clip_source,
 )
-from ..services.docs_graph_service import DocsGraphService
+from ..services.docs_graph_service import DocsGraphService, TASK_FIELD_TO_TASK_UPDATE
 from ..services.docs_acl import (
     is_docs_node_renderable,
     docs_node_renderable_predicate,
@@ -52,6 +59,9 @@ from ..services.docs_acl import (
     library_can_write,
 )
 from .http_cache import etag_json_response
+from .docs_outline import (
+    DuplicateRow, JoinRow, PresentationRow, ReplaceRows, SplitRow, edit_outline, replace_rows, update_presentation,
+)
 from .docs_sync import (
     DocsOperationError,
     apply_docs_operation,
@@ -119,6 +129,66 @@ def _parse_since(value: Optional[str]) -> Optional[datetime]:
         return parsed
     except ValueError as exc:
         raise HTTPException(status_code=400, detail="Invalid since") from exc
+
+
+async def read_calendar_items(session, user_id, start, end, project_id=None, space_id=None):
+    """Resolve date fields without seeding a library or fetching an entire tree."""
+    from sqlalchemy.orm import aliased
+    from ..memory.models import KnowledgeField, KnowledgeFieldValue, KnowledgeNodeShare, Project
+
+    node, value, field = KnowledgeNode, KnowledgeFieldValue, KnowledgeField
+    shared = select(node.docs_library_id).join(
+        KnowledgeNodeShare, KnowledgeNodeShare.node_id == node.id,
+    ).where(KnowledgeNodeShare.user_id == user_id)
+    # Only visit libraries with a date in this window. A shared library is
+    # merely a candidate; the node and its target each need an explicit ACL.
+    candidate = select(node.docs_library_id).join(value, value.node_id == node.id).where(
+        value.value_datetime.between(start, end),
+    )
+    libraries = (await session.execute(select(DocsLibrary).where(
+        DocsLibrary.library_type == "personal",
+        (DocsLibrary.owner_user_id == user_id) | DocsLibrary.id.in_(shared),
+        DocsLibrary.id.in_(candidate),
+    ).order_by(DocsLibrary.created_at, DocsLibrary.id))).scalars().all()
+    items = []
+    for library in libraries:
+        def visible(model):
+            return and_(
+                model.docs_library_id == library.id, model.archived_at.is_(None),
+                docs_node_renderable_predicate(model),
+                docs_readable_node_predicate(
+                    model, docs_library_id=library.id, user_id=user_id,
+                    library_owner_id=library.owner_user_id,
+                ),
+            )
+
+        target = aliased(KnowledgeNode)
+        statement = (
+            select(node, field, value, target.id)
+            .select_from(value)
+            .join(node, node.id == value.node_id)
+            .join(field, and_(field.id == value.field_id, field.docs_library_id == node.docs_library_id))
+            .outerjoin(target, and_(target.id == value.target_node_id, visible(target)))
+            .where(visible(node), field.field_type == "date", value.value_datetime.between(start, end))
+            .order_by(value.value_datetime, value.node_id, value.field_id)
+            .limit(500)
+        )
+        if project_id:
+            statement = statement.where(node.project_id == project_id)
+        if space_id:
+            statement = statement.where(node.project_id.in_(
+                select(Project.id).where(Project.space_id == space_id, Project.deleted_at.is_(None))))
+        for source, definition, stored, allowed_target in (await session.execute(statement)).all():
+            payload = serialize_docs_field_value(stored)
+            if not allowed_target:
+                payload["target_node_id"] = None
+            stamp = stored.value_datetime.isoformat()
+            items.append({
+                "id": f"{source.id}:{definition.id}",
+                "node": serialize_docs_node(source), "field": serialize_docs_field(definition),
+                "value": payload, "start": stamp, "end": stamp, "all_day": True,
+            })
+    return {"items": sorted(items, key=lambda item: (item["start"], item["id"]))[:500]}
 
 
 def _normalize_scope_uuid(value: Any) -> UUID | None:
@@ -237,6 +307,73 @@ async def _validate_ingest_scope(
     return result
 
 
+class DocsBrowseAncestor(BaseModel):
+    id: UUID
+    title: str
+    system_key: str | None
+
+
+class DocsBrowseNode(DocsBrowseAncestor):
+    docs_library_id: UUID
+    parent_id: UUID | None
+    root_page_id: UUID | None
+    project_id: UUID | None
+    permission: Literal["owner", "write", "read"]
+    is_explicit_blank: bool
+    aliases: list[Any]
+    description: str
+    body_json: dict[str, Any]
+    body_text: str
+    node_type: str
+    display_props: dict[str, Any]
+    query_json: dict[str, Any] | None
+    view_json: dict[str, Any]
+    day_date: str | None
+    sort_order: float
+    created_by: UUID | None
+    updated_by: UUID | None
+    created_at: str | None
+    updated_at: str | None
+    archived_at: str | None
+    lifecycle: dict[str, Any] | None = None
+
+
+class DocsBrowseTag(BaseModel):
+    id: UUID
+    name: str
+    system_key: str | None = None
+    config_json: dict[str, Any] = {}
+    pinned_field_ids: list[UUID] = []
+
+
+class DocsBrowsePage(BaseModel):
+    nodes: list[DocsBrowseNode]
+    parent: DocsBrowseNode | None
+    has_children_ids: list[UUID]
+    next_cursor: str | None
+    ancestors: list[DocsBrowseAncestor]
+    can_create_root: bool
+    supertags: list[DocsBrowseTag]
+    attachments: dict[str, list[dict[str, Any]]] | None = None
+
+
+class DocsNodeRevision(BaseModel):
+    id: UUID
+    created_at: str | None
+    action: str
+    title: str
+    content: str | None = None
+
+
+class DocsNodeRevisions(BaseModel):
+    revisions: list[DocsNodeRevision]
+
+
+ExpectedUpdatedAt = Annotated[
+    str | None, Header(alias="X-AoiTalk-Expected-Updated-At", min_length=1, max_length=64)
+]
+
+
 class NodeCreateBody(BaseModel):
     id: Optional[str] = None
     parent_id: Optional[str] = None
@@ -250,6 +387,7 @@ class NodeCreateBody(BaseModel):
 
 
 class NodePatchBody(BaseModel):
+    query_json: dict[str, Any] | None = None
     title: Optional[str] = None
     description: Optional[str] = None
     body_json: Optional[dict[str, Any]] = None
@@ -276,6 +414,7 @@ class FieldValueBody(BaseModel):
 
 class SupertagCreateBody(BaseModel):
     name: str
+    definition_role: Literal["label", "record_schema"] = "label"
     base_type: Optional[str] = None
     color: Optional[str] = None
     icon: Optional[str] = None
@@ -285,11 +424,20 @@ class DocsIngestBody(BaseModel):
     source: str = Field(default="", max_length=100_000)
     upload_ids: list[str] = Field(default_factory=list, max_length=32)
     skip_image_recognition: bool = False
-    # Trusted, request-scoped switch for URL/Web research.  Omitting the
-    # field keeps legacy clients (including mobile) on the historical ON
-    # behavior.
-    enable_external_research: bool = True
+    # Trusted, request-scoped switch for external search (Research Planner /
+    # Judge).  Input URLs themselves are always fetched.  Default OFF (v5).
+    enable_external_research: bool = False
     target_node_id: UUID | None = None
+    detail_level: Literal["brief", "detailed"] = "brief"
+    quality: Literal["auto", "high"] = "auto"
+
+
+class DocsIngestRetryBody(BaseModel):
+    """Optional retry override (``{"quality": "high"}`` = 高精度で再取り込み)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    quality: Literal["auto", "high"] | None = None
 
 
 class DocsClipIngestJobResponse(BaseModel):
@@ -336,7 +484,7 @@ class ClipIngestResultResponse(BaseModel):
 
     target_id: str
     target_label: str
-    action: Literal["create", "append", "duplicate_skip"]
+    action: Literal["create", "append", "duplicate_skip", "needs_review"]
     changed_node_id: str | None = None
     changed_node_title: str | None = None
     open_node_id: str
@@ -347,6 +495,11 @@ class ClipIngestResultResponse(BaseModel):
     used_urls: list[str] = Field(default_factory=list)
     unconfirmed: list[str] = Field(default_factory=list)
     attachments: list[dict[str, Any]] = Field(default_factory=list)
+    supertag: str | None = None
+    model_tier: Literal["light", "strong", "none"] = "none"
+    decision_engine: Literal["jev", "gemini-decision-2", "d1-2b", "torchcast-decision-4b-v1.3", "folded", "none"] = "none"
+    preview_used: bool = False
+    index_pending: bool = False
     clip_ingest_receipt_id: str | None = None
     receipt_id: str | None = None
     receipt_ids: list[str] = Field(default_factory=list)
@@ -463,13 +616,15 @@ class DocsSetFieldsOperation(_DocsChangesetOperation):
 class DocsAddTagOperation(_DocsChangesetOperation):
     op: Literal["add_tag"]
     node_id: str
-    tag_id: str
+    tag_id: str | None = None
+    tag_system_key: str | None = None
 
 
 class DocsRemoveTagOperation(_DocsChangesetOperation):
     op: Literal["remove_tag"]
     node_id: str
-    tag_id: str
+    tag_id: str | None = None
+    tag_system_key: str | None = None
 
 
 class DocsMoveOperation(_DocsChangesetOperation):
@@ -586,7 +741,7 @@ def create_docs_router(
     ) = None,
     docs_ingest_config: Any = None,
     workspace_root: "str | PathLike[str] | None" = None,
-) -> APIRouter:
+) -> Operations:
     """Docs REST ルーターを生成する。
 
     Args:
@@ -596,7 +751,7 @@ def create_docs_router(
             この root でロックを取り実ファイルを触るため、ロック側と実 I/O 側で
             root が食い違わないよう ``DocsGraphService`` へ必ず透過する。
     """
-    router = APIRouter(prefix="/api/docs", tags=["docs"])
+    router = Operations(prefix="/api/docs", tags=["docs"])
     # Router construction is a read/configuration step.  A deployment may
     # configure a workspace root that is not present until the first explicit
     # upload; defer that writer mkdir to ClipIngestStorage.stage_uploads().
@@ -944,8 +1099,16 @@ def create_docs_router(
             return HTTPException(status_code=400, detail=str(exc))
         return HTTPException(status_code=500, detail=str(exc))
 
-    async def _write(request: Request, table: str, action: str, entity_id: str, payload: dict[str, Any]):
+    async def _write(
+        request: Request, table: str, action: str, entity_id: str, payload: dict[str, Any],
+        *, expected_updated_at: str | None = None,
+    ):
         user_id = await _get_current_user(request)
+        if expected_updated_at is not None and (
+            not expected_updated_at.strip()
+            or len(request.headers.getlist("x-aoitalk-expected-updated-at")) != 1
+        ):
+            raise HTTPException(status_code=400, detail="更新日時を確認してください。")
         if table == "knowledge_nodes" and "body_json" in payload and payload.get("body_json") is not None:
             # Validate before resolving/creating a workspace so rejected
             # legacy immutable content has no side effects on the request.
@@ -964,6 +1127,11 @@ def create_docs_router(
                 entity_id=entity_id,
                 payload=payload,
             )
+            # A missing field has no timestamp. Only an explicit precondition
+            # requests a compare-and-set, preserving older unversioned clients.
+            expect_field = None
+            if table == "knowledge_field_values" and expected_updated_at is not None:
+                expect_field = expected_updated_at != "absent"
             # ``apply_docs_operation`` owns the single commit after the graph
             # mutation.  Committing the workspace-resolution/bootstrap phase
             # here would leave a ghost hub/tag/pointer when the subsequent
@@ -978,6 +1146,9 @@ def create_docs_router(
                     action=action,
                     entity_id=entity_id,
                     payload=payload,
+                    base_updated_at=None if expect_field is False else expected_updated_at,
+                    require_base_version=expected_updated_at is not None,
+                    expected_field_exists=expect_field,
                 )
             except Exception as exc:  # noqa: BLE001
                 await session.rollback()
@@ -1026,6 +1197,28 @@ def create_docs_router(
             raise HTTPException(status_code=400, detail="Idempotency-Key is too long")
         return value
 
+    def _resolve_direct_upload_channel(request: Request) -> str:
+        # edition:personal begin personal
+        from ..services.clip_ingest.private_documents import (
+            CHANNEL_DIRECT_UPLOAD,
+            CHANNEL_MOBILE_DIRECT,
+            CHANNEL_WEB_DIRECT,
+            DIRECT_SOURCE_CHANNELS,
+        )
+
+        explicit = str(request.headers.get("x-aoitalk-intake-channel") or "").strip().lower()
+        if explicit in DIRECT_SOURCE_CHANNELS:
+            return explicit
+        ua = str(request.headers.get("user-agent") or "").strip().lower()
+        client_header = str(request.headers.get("x-aoitalk-client") or "").strip().lower()
+        if "okhttp" in ua or "aoitalk-mobile" in ua or "android" in ua:
+            return CHANNEL_MOBILE_DIRECT
+        if client_header == "workspace" or "mozilla/" in ua:
+            return CHANNEL_WEB_DIRECT
+        return CHANNEL_DIRECT_UPLOAD
+        # edition:personal end personal
+        return None
+
     def _job_request_snapshot(
         scope: dict[str, Any],
         *,
@@ -1034,8 +1227,14 @@ def create_docs_router(
         target_node_id: UUID | None,
         upload_ids: list[str],
         attachments: list[dict[str, Any]] | None = None,
+        detail_level: str = "brief",
+        quality: str = "auto",
+        source_channel: str | None = None,
     ) -> dict[str, Any]:
         """Build the allowlisted encrypted request snapshot consumed by worker."""
+
+        detail_level = detail_level if detail_level in {"brief", "detailed"} else "brief"
+        quality = quality if quality in {"auto", "high"} else "auto"
 
         session_context = scope.get("session_context")
         project_metadata = scope.get("project_metadata")
@@ -1065,6 +1264,8 @@ def create_docs_router(
         safe_flags = {
             "skip_image_recognition": bool(skip_image_recognition),
             "enable_external_research": bool(enable_external_research),
+            "detail_level": detail_level,
+            "quality": quality,
         }
         safe_target = {"node_id": str(target_node_id) if target_node_id else None}
         safe_attachments = []
@@ -1095,6 +1296,13 @@ def create_docs_router(
             else {},
             "skip_image_recognition": bool(skip_image_recognition),
             "enable_external_research": bool(enable_external_research),
+            "detail_level": detail_level,
+            "quality": quality,
+            **(
+                {"source_channel": str(source_channel)}
+                if isinstance(source_channel, str) and source_channel.strip()
+                else {}
+            ),
         }
 
     def _safe_job_privacy(value: Any) -> str | None:
@@ -1173,6 +1381,11 @@ def create_docs_router(
                 or not await can_write_node(session, target, user_id, library=library)
             ):
                 raise HTTPException(status_code=404, detail="Docs node not found")
+            if await is_inbox_docs_node(session, target):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Inbox・クリップ受付箱はクリップ取り込み先にできません",
+                )
             return library.id, target.id
 
         project_id = _normalize_scope_uuid(request_scope.get("project_id"))
@@ -1365,6 +1578,12 @@ def create_docs_router(
                     return False
             except Exception:
                 return False
+        if raw_request.get("external_v5"):
+            topic_id = _normalize_scope_uuid((job.result_json or {}).get("open_node_id"))
+            topic = await session.get(KnowledgeNode, topic_id) if topic_id else None
+            if (not topic or topic.docs_library_id != library_id or topic.archived_at
+                    or not await can_read_node(session, topic, user_id, library=library)):
+                return False
         return True
 
     async def _serialize_existing_job_if_allowed(
@@ -1372,17 +1591,25 @@ def create_docs_router(
         *,
         job: DocsClipIngestJob | None,
         user_id: UUID,
+        external_digest: str | None = None,
     ) -> dict[str, Any] | None:
         """Return an idempotent duplicate only after current ACL recheck."""
 
         if job is None:
             return None
+        snapshot = job.request_json if isinstance(job.request_json, Mapping) else {}
+        if snapshot.get("external_v5") != external_digest:
+            raise HTTPException(status_code=409, detail="idempotency_conflict",
+                                headers={"X-Clip-Error": "idempotency_conflict"})
         if not await _job_read_allowed(session, job=job, user_id=user_id):
+            if external_digest is not None:
+                raise HTTPException(status_code=403, detail="clip_scope_unavailable")
             raise HTTPException(
                 status_code=409,
                 detail="ClipIngest jobのscopeが利用できないため再利用できません",
             )
         return _serialize_clip_ingest_job(job)
+
 
     @router.post(
         "/ingest/jobs",
@@ -1448,6 +1675,9 @@ def create_docs_router(
                     target_node_id=resolved_target_id,
                     upload_ids=upload_ids,
                     attachments=attachments,
+                    detail_level=body.detail_level,
+                    quality=body.quality,
+                    source_channel=_resolve_direct_upload_channel(request),
                 ),
                 status="queued",
                 idempotency_key=idempotency_key,
@@ -1511,6 +1741,20 @@ def create_docs_router(
                     # A revoked/deleted scope is intentionally indistinguishable
                     # from an absent job at this boundary.
                     logger.debug("Skipping inaccessible Docs ClipIngest job", exc_info=True)
+            # Keep historical receipts even after their destination disappears.
+            destinations = {
+                _normalize_scope_uuid(item["result"].get("open_node_id")) for item in jobs
+            } - {None}
+            if destinations:
+                nodes = (await session.scalars(select(KnowledgeNode).where(
+                    KnowledgeNode.id.in_(destinations), KnowledgeNode.archived_at.is_(None)
+                ))).all()
+                readable = {node.id for node in nodes if await can_read_node(session, node, user_id)}
+                for item in jobs:
+                    dest = item["result"].get("open_node_id")
+                    if dest and _normalize_scope_uuid(dest) not in readable:
+                        for field in ("result", "result_json"):
+                            item[field]["open_node_available"] = False
             return {"jobs": jobs, "items": list(jobs)}
         except HTTPException:
             raise
@@ -1640,6 +1884,7 @@ def create_docs_router(
     async def retry_clip_ingest_job(
         request: Request,
         job_id: str,
+        body: DocsIngestRetryBody | None = Body(default=None),
         _auth=Depends(require_auth_dependency),
     ):
         user_id = await _get_current_user(request)
@@ -1660,9 +1905,14 @@ def create_docs_router(
             )
             if source_job is None:
                 raise HTTPException(status_code=404, detail="ClipIngest job not found")
-            if source_job.status != "failed" or not bool(source_job.retryable):
+            # A succeeded job may be re-ingested (e.g. 高精度で再取り込み); the
+            # existing topic is found by the duplicate keys and appended to.
+            retryable_failure = source_job.status == "failed" and bool(source_job.retryable)
+            if not retryable_failure and source_job.status != "succeeded":
                 raise HTTPException(status_code=409, detail="ClipIngest job is not retryable")
             source_request = source_job.request_json if isinstance(source_job.request_json, Mapping) else {}
+            if source_request.get("external_v5"):
+                raise HTTPException(status_code=409, detail="external_prepare_required")
             source_scope = source_request.get("scope")
             source_scope = source_scope if isinstance(source_scope, Mapping) else {}
             snapshot_session, session_valid = _job_snapshot_uuid(source_scope, "session_id")
@@ -1763,11 +2013,22 @@ def create_docs_router(
                         flags.get("skip_image_recognition", source_request.get("skip_image_recognition", False))
                     ),
                     enable_external_research=bool(
-                        flags.get("enable_external_research", source_request.get("enable_external_research", True))
+                        flags.get("enable_external_research", source_request.get("enable_external_research", False))
                     ),
                     target_node_id=target_node_id,
                     upload_ids=upload_ids,
                     attachments=attachments,
+                    detail_level=str(
+                        flags.get("detail_level", source_request.get("detail_level", "brief")) or "brief"
+                    ),
+                    quality=(
+                        body.quality
+                        if body is not None and body.quality is not None
+                        else str(flags.get("quality", source_request.get("quality", "auto")) or "auto")
+                    ),
+                    source_channel=str(
+                        source_request.get("source_channel") or _resolve_direct_upload_channel(request)
+                    ),
                 ),
                 status="queued",
                 idempotency_key=idempotency_key,
@@ -2056,6 +2317,16 @@ def create_docs_router(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"uploads": [item.to_public_dict() for item in staged]}
 
+    async def _cleanup_dispatched_uploads(user_id: Any, ids: Any) -> None:
+        """前段が原本を保全し終えた添付の一時ファイルを消す。"""
+
+        if not ids:
+            return
+        try:
+            await clip_storage.cleanup_uploads(user_id, list(ids))
+        except Exception:  # noqa: BLE001
+            logger.warning("ClipIngest staging cleanup failed", exc_info=True)
+
     @router.post("/ingest", response_model=ClipIngestResponse)
     async def ingest_clip(
         body: DocsIngestBody,
@@ -2063,6 +2334,11 @@ def create_docs_router(
         _auth=Depends(require_auth_dependency),
     ):
         """URL・文章・staged添付を設定済み取り込み先へ保存する。"""
+        intake = clip_intake_hook.get_handler()
+        with clip_intake_hook.handler_scope(intake):
+            return await _ingest_clip(body, request, intake)
+
+    async def _ingest_clip(body: DocsIngestBody, request: Request, intake: Any):
         user_id = await _get_current_user(request)
         request_scope = _request_scope(request, user_id)
         if not str(body.source or "").strip() and not body.upload_ids:
@@ -2072,7 +2348,7 @@ def create_docs_router(
         # deliberately fail-soft: a filesystem maintenance hiccup must not
         # turn an otherwise valid ingest into a 500.
         await _run_clip_storage_gc(user_id)
-        if docs_ingest_plan_llm is None and docs_ingest_plan_llm_factory is None:
+        if body.target_node_id is None and docs_ingest_plan_llm is None and docs_ingest_plan_llm_factory is None:
             raise HTTPException(
                 status_code=503,
                 detail={
@@ -2086,6 +2362,9 @@ def create_docs_router(
             )
 
         result = None
+        dispatch = None
+        source = body.source
+        upload_ids = body.upload_ids
 
         async def _cleanup_failed_ingest() -> None:
             """Remove promoted files when DB/response preparation rolls back."""
@@ -2136,7 +2415,54 @@ def create_docs_router(
                 project_id=request_scope["project_id"],
             )
             try:
-                if docs_ingest_plan_llm_factory is not None:
+                private_document = False
+                # edition:personal begin personal
+                from ..services.clip_ingest.private_documents import archive_scope
+                private_document = bool(await archive_scope(session, user_id=user_id, target_node_id=body.target_node_id))
+                # edition:personal end personal
+                if intake is not None and not private_document:
+                    dispatch = await intake.dispatch(
+                        user_id=user_id,
+                        source=source or "",
+                        upload_ids=list(upload_ids or []),
+                        attachments=[],
+                        storage=clip_storage,
+                        force_docs=body.target_node_id is not None,
+                        skip_image_recognition=bool(body.skip_image_recognition),
+                        session_id=request_scope.get("session_id"),
+                        project_id=request_scope.get("project_id"),
+                    )
+                    if dispatch.result is not None:
+                        open_node_id = str(dispatch.result.get("open_node_id") or "").strip()
+                        node_payload = None
+                        if open_node_id:
+                            opened = await session.get(KnowledgeNode, UUID(open_node_id))
+                            if opened is None:
+                                raise ClipIngestError("保存したDocsノードを確認できません")
+                            node_payload = serialize_docs_node(opened)
+                        await session.commit()
+                        await _cleanup_dispatched_uploads(user_id, upload_ids)
+                        return {
+                            "result": dispatch.result,
+                            "node": node_payload,
+                            "nodes": [node_payload] if node_payload is not None else [],
+                        }
+                    source, upload_ids = dispatch.source, dispatch.upload_ids
+                if private_document:
+                    result = await DocsIngestService(
+                        session, config=docs_ingest_config,
+                        session_context=request_scope.get("session_context"),
+                        project_metadata=request_scope.get("project_metadata"),
+                        storage=clip_storage,
+                    ).run(
+                        user_id=user_id, source=body.source, plan_llm=None,
+                        upload_ids=body.upload_ids, target_node_id=body.target_node_id,
+                        skip_image_recognition=body.skip_image_recognition, require_private_document=True,
+                        source_channel=_resolve_direct_upload_channel(request),
+                    )
+                elif docs_ingest_plan_llm is None and docs_ingest_plan_llm_factory is None:
+                    raise DocsIngestUnavailableError("clip ingest LLM is not configured")
+                elif docs_ingest_plan_llm_factory is not None:
                     factory_kwargs = _factory_scope_kwargs(
                         docs_ingest_plan_llm_factory,
                         request_scope,
@@ -2155,12 +2481,17 @@ def create_docs_router(
                             storage=clip_storage,
                         ).run(
                             user_id=user_id,
-                            source=body.source,
+                            source=source,
+                            fetch_source=dispatch.fetch_source if dispatch is not None else None,
+                            original_source=dispatch.original_source if dispatch is not None else None,
+                            prepare_post=dispatch.prepare_post if dispatch is not None else None,
                             plan_llm=request_plan_llm,
-                            upload_ids=body.upload_ids,
+                            upload_ids=upload_ids,
                             skip_image_recognition=body.skip_image_recognition,
                             enable_external_research=body.enable_external_research,
                             target_node_id=body.target_node_id,
+                            detail_level=body.detail_level,
+                            quality=body.quality,
                             clip_ingest_route=getattr(request_plan_llm, "clip_ingest_route", None),
                             clip_ingest_client=getattr(request_plan_llm, "clip_ingest_client", None),
                         )
@@ -2173,15 +2504,37 @@ def create_docs_router(
                         storage=clip_storage,
                     ).run(
                         user_id=user_id,
-                        source=body.source,
+                        source=source,
+                        fetch_source=dispatch.fetch_source if dispatch is not None else None,
+                        original_source=dispatch.original_source if dispatch is not None else None,
+                        prepare_post=dispatch.prepare_post if dispatch is not None else None,
                         plan_llm=docs_ingest_plan_llm,
-                        upload_ids=body.upload_ids,
+                        upload_ids=upload_ids,
                         skip_image_recognition=body.skip_image_recognition,
                         enable_external_research=body.enable_external_research,
                         target_node_id=body.target_node_id,
+                        detail_level=body.detail_level,
+                        quality=body.quality,
                         clip_ingest_route=getattr(docs_ingest_plan_llm, "clip_ingest_route", None),
                         clip_ingest_client=getattr(docs_ingest_plan_llm, "clip_ingest_client", None),
                     )
+            except ClipIngestNeedsReviewError as exc:
+                if dispatch is not None and intake is not None and hasattr(intake, "hold_review"):
+                    await session.rollback()
+                    review_result = await intake.hold_review(user_id, dispatch, exc)
+                    await _cleanup_dispatched_uploads(user_id, body.upload_ids)
+                    return {
+                        "result": review_result,
+                        "node": None,
+                        "nodes": [],
+                    }
+                if dispatch is not None:
+                    await intake.fail(user_id, dispatch, exc)
+                raise
+            except Exception as exc:
+                if dispatch is not None:
+                    await intake.fail(user_id, dispatch, exc)
+                raise
             finally:
                 reset_turn_context(turn_token)
             node = await session.get(KnowledgeNode, UUID(result.open_node_id))
@@ -2220,6 +2573,15 @@ def create_docs_router(
                 if receipt_value.get("id"):
                     payload["receipt_id"] = receipt_value["id"]
             await session.commit()
+            if dispatch is not None:
+                await _cleanup_dispatched_uploads(
+                    user_id,
+                    [value for value in (body.upload_ids or []) if value not in set(upload_ids or [])],
+                )
+                try:
+                    payload["result"].update(await intake.complete(user_id, dispatch, payload["result"]))
+                except Exception:  # noqa: BLE001 - commit済みのDocs保存結果を失わせない
+                    logger.warning("ClipIngest intake.complete failed after commit", exc_info=True)
             return payload
         except DocsIngestBusyError as exc:
             await session.rollback()
@@ -2295,6 +2657,11 @@ def create_docs_router(
         "failed_urls",
         "used_urls",
         "unconfirmed",
+        "supertag",
+        "model_tier",
+        "decision_engine",
+        "preview_used",
+        "index_pending",
     )
 
     def _receipt_not_found() -> HTTPException:
@@ -3036,6 +3403,79 @@ def create_docs_router(
         finally:
             await session.close()
 
+    @router.get("/calendar-items")
+    async def calendar_items(request: Request, _auth=Depends(require_auth_dependency)):
+        from datetime import timedelta
+
+        actor = await _get_current_user(request)
+        now = datetime.now(UTC).replace(tzinfo=None)
+        def bound(key, default):
+            text = request.query_params.get(key)
+            if not text:
+                return default
+            result = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            return result.astimezone(UTC).replace(tzinfo=None) if result.tzinfo else result
+
+        try:
+            start = bound("start", now - timedelta(days=30))
+            end = bound("end", now + timedelta(days=90))
+            if start > end:
+                raise ValueError
+            project = UUID(request.query_params["project_id"]) if "project_id" in request.query_params else None
+            space = UUID(request.query_params["space_id"]) if "space_id" in request.query_params else None
+        except ValueError as exc:
+            raise HTTPException(400, "Invalid calendar scope") from exc
+        session = await get_db_manager().get_session()
+        try:
+            return await read_calendar_items(session, actor, start, end, project, space)
+        finally:
+            await session.close()
+
+    @router.get("/browse", response_model=DocsBrowsePage)
+    async def browse_docs(
+        request: Request,
+        parent_id: UUID | None = None,
+        project_id: UUID | None = None,
+        limit: int = Query(50, ge=1, le=100),
+        cursor: str | None = Query(None, max_length=128),
+        include_attachments: bool = Query(False),
+        _auth=Depends(require_auth_dependency),
+    ):
+        """Read one authorized level of the Docs tree in stable key order."""
+        from ..services.docs_browse import DocsBrowseError, browse
+
+        user_id = await _get_current_user(request)
+        async with await get_db_manager().get_session() as session:
+            try:
+                return await browse(
+                    session, user_id=user_id, parent_id=parent_id, project_id=project_id,
+                    limit=limit, cursor=cursor, include_attachments=include_attachments,
+                    serialize_node=serialize_docs_node,
+                    serialize_project=serialize_docs_node_for_sync,
+                )
+            except DocsBrowseError as exc:
+                raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+    @router.get("/nodes/{node_id}/revisions", response_model=DocsNodeRevisions)
+    async def docs_node_revisions(
+        request: Request,
+        node_id: UUID,
+        project_id: UUID | None = None,
+        limit: int = Query(30, ge=1, le=100),
+        _auth=Depends(require_auth_dependency),
+    ):
+        """Read visible revisions without raw source references or search mirrors."""
+        from ..services.docs_browse import DocsBrowseError, revisions
+
+        user_id = await _get_current_user(request)
+        async with await get_db_manager().get_session() as session:
+            try:
+                return await revisions(
+                    session, user_id=user_id, node_id=node_id, project_id=project_id, limit=limit,
+                )
+            except DocsBrowseError as exc:
+                raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
     @router.get("/search")
     async def search(
         request: Request,
@@ -3094,6 +3534,24 @@ def create_docs_router(
                 for n in nodes
             ]
             return {"results": results}
+        finally:
+            await session.close()
+
+    @router.get("/pages")
+    async def switch_pages(
+        request: Request, q: str = "", limit: int = 20, _auth=Depends(require_auth_dependency),
+    ):
+        from ..services.docs_page_lookup import page_candidates
+
+        actor = await _get_current_user(request)
+        session = await get_db_manager().get_session()
+        try:
+            return JSONResponse(
+                {"pages": await page_candidates(session, actor, q, limit)},
+                headers={"Cache-Control": "private, no-store"},
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail="Docsを閲覧できません。") from exc
         finally:
             await session.close()
 
@@ -3187,6 +3645,8 @@ def create_docs_router(
                     .where(
                         KnowledgeFieldValue.node_id == node.id,
                         KnowledgeField.docs_library_id == library.id,
+                        KnowledgeField.system_key.is_(None)
+                        | KnowledgeField.system_key.not_in(tuple(TASK_FIELD_TO_TASK_UPDATE)),
                         (
                             KnowledgeFieldValue.target_node_id.is_(None)
                             | select(field_target.id)
@@ -3273,6 +3733,9 @@ def create_docs_router(
                     )
                 )).scalars().all()
             ) if supertag_ids else []
+            field_values.extend(await service.task_editor_fields(
+                node=node, fields=fields, user_id=user_id,
+            ))
             serialized_node = await serialize_docs_node_for_sync(
                 session,
                 node,
@@ -3343,21 +3806,121 @@ def create_docs_router(
         return {"node": node}
 
     @router.patch("/nodes/{node_id}")
-    async def patch_node(request: Request, node_id: str, body: NodePatchBody, _auth=Depends(require_auth_dependency)):
+    async def patch_node(
+        request: Request, node_id: str, body: NodePatchBody,
+        expected_updated_at: ExpectedUpdatedAt = None, _auth=Depends(require_auth_dependency),
+    ):
         payload = body.model_dump(exclude_unset=True)
-        node = await _write(request, "knowledge_nodes", "update", node_id, payload)
+        node = await _write(
+            request, "knowledge_nodes", "update", node_id, payload,
+            expected_updated_at=expected_updated_at,
+        )
         return {"node": node}
 
+    async def _edit_row(
+        request: Request, node_id: str, body: SplitRow | JoinRow | DuplicateRow | PresentationRow | ReplaceRows,
+    ):
+        actor = await _get_current_user(request)
+        key = _normalize_scope_uuid(node_id)
+        if key is None:
+            raise HTTPException(status_code=400, detail="編集対象の行を確認してください。")
+        session = await get_db_manager().get_session()
+        try:
+            service = _docs_service(session)
+            library = await _resolve_write_workspace(
+                session, service, user_id=actor, table="knowledge_nodes", entity_id=node_id, payload={},
+            )
+            if isinstance(body, PresentationRow):
+                apply = update_presentation
+            elif isinstance(body, ReplaceRows):
+                apply = replace_rows
+            else:
+                apply = edit_outline
+            result = await apply(
+                session, service, library=library, actor=actor, node_id=key, body=body,
+            )
+            await session.commit()
+            return result
+        except (DocsOperationError, ValueError) as exc:
+            await session.rollback()
+            raise _map_error(exc) from exc
+        except DBAPIError as exc:
+            await session.rollback()
+            # A normal edit can already hold the child while awaiting its
+            # parent. Never blindly retry or turn that conflict into a 500.
+            if getattr(exc.orig, "sqlstate", None) not in {"23505", "40001", "40P01", "55P03"}:
+                raise
+            raise HTTPException(status_code=409, detail="行が変更されました。再読み込みしてください。") from exc
+        except PermissionError as exc:
+            await session.rollback()
+            raise HTTPException(status_code=403, detail="この行を編集する権限がありません。") from exc
+        except Exception:
+            await session.rollback()
+            raise
+        finally:
+            await session.close()
+
+    @router.post("/outline/replace")
+    async def replace_outline_rows(request: Request, body: ReplaceRows, _auth=Depends(require_auth_dependency)):
+        return await _edit_row(request, str(body.rows[0].id), body)
+
+    @router.post("/nodes/{node_id}/presentation")
+    async def set_row_presentation(
+        request: Request, node_id: str, body: PresentationRow, _auth=Depends(require_auth_dependency),
+    ):
+        return await _edit_row(request, node_id, body)
+
+    @router.post("/nodes/{node_id}/split")
+    async def split_row(
+        request: Request, node_id: str, body: SplitRow, _auth=Depends(require_auth_dependency),
+    ):
+        return await _edit_row(request, node_id, body)
+
+    @router.post("/nodes/{node_id}/duplicate")
+    async def duplicate_row(
+        request: Request, node_id: str, body: DuplicateRow, _auth=Depends(require_auth_dependency),
+    ):
+        return await _edit_row(request, node_id, body)
+
+    @router.post("/nodes/{node_id}/join")
+    async def join_row(
+        request: Request, node_id: str, body: JoinRow, _auth=Depends(require_auth_dependency),
+    ):
+        return await _edit_row(request, node_id, body)
+
     @router.post("/nodes/{node_id}/move")
-    async def move_node(request: Request, node_id: str, body: NodeMoveBody, _auth=Depends(require_auth_dependency)):
+    async def move_node(
+        request: Request, node_id: str, body: NodeMoveBody,
+        expected_updated_at: ExpectedUpdatedAt = None, _auth=Depends(require_auth_dependency),
+    ):
         payload = body.model_dump()
-        node = await _write(request, "knowledge_nodes", "move", node_id, payload)
+        node = await _write(
+            request, "knowledge_nodes", "move", node_id, payload,
+            expected_updated_at=expected_updated_at,
+        )
         return {"node": node}
 
     @router.post("/nodes/{node_id}/archive")
-    async def archive_node(request: Request, node_id: str, _auth=Depends(require_auth_dependency)):
-        node = await _write(request, "knowledge_nodes", "archive", node_id, {})
+    async def archive_node(
+        request: Request, node_id: str,
+        expected_updated_at: ExpectedUpdatedAt = None, _auth=Depends(require_auth_dependency),
+    ):
+        node = await _write(
+            request, "knowledge_nodes", "archive", node_id, {},
+            expected_updated_at=expected_updated_at,
+        )
         return {"node": node}
+
+    @router.delete("/nodes/{node_id}")
+    async def delete_node(
+        request: Request, node_id: str,
+        expected_updated_at: ExpectedUpdatedAt = None, _auth=Depends(require_auth_dependency),
+    ):
+        node = await _write(
+            request, "knowledge_nodes", "delete", node_id, {},
+            expected_updated_at=expected_updated_at,
+        )
+        return {"ok": True, "deleted": True, "node": node}
 
     @router.post("/nodes/{node_id}/supertags")
     async def add_supertag(request: Request, node_id: str, body: SupertagAddBody, _auth=Depends(require_auth_dependency)):
@@ -3371,13 +3934,28 @@ def create_docs_router(
         entity = await _write(request, "knowledge_node_supertags", "delete", f"{node_id}:{supertag_id}", payload)
         return {"ok": True, "entity": entity}
 
-    @router.put("/nodes/{node_id}/fields/{field_id}")
-    async def set_field(request: Request, node_id: str, field_id: str, body: FieldValueBody, _auth=Depends(require_auth_dependency)):
+    @router.put(
+        "/nodes/{node_id}/fields/{field_id}",
+        responses={409: {"description": "属性の値または更新日時が変わったため、保存されませんでした。"}},
+    )
+    async def set_field(
+        request: Request, node_id: str, field_id: str, body: FieldValueBody,
+        expected_updated_at: ExpectedUpdatedAt = None, _auth=Depends(require_auth_dependency),
+    ):
+        """X-AoiTalk-Expected-Updated-At には属性値の updated_at、未設定なら absent を指定します。省略時は従来どおり版を比較しません。"""
         payload = {"node_id": node_id, "field_id": field_id, "value": body.value}
-        entity = await _write(request, "knowledge_field_values", "update", f"{node_id}:{field_id}", payload)
+        entity = await _write(
+            request, "knowledge_field_values", "update", f"{node_id}:{field_id}", payload,
+            expected_updated_at=expected_updated_at,
+        )
         return {"ok": True, "entity": entity}
 
-    @router.post("/supertags")
+    @router.post("/tag-definitions", summary="Create a Docs tag or record definition")
+    @router.post(
+        "/supertags",
+        summary="Create a Docs tag or record definition (legacy path)",
+        description="Compatibility endpoint for Docs definitions. The Supertag app catalogue is a separate read-only resource.",
+    )
     async def create_supertag(request: Request, body: SupertagCreateBody, _auth=Depends(require_auth_dependency)):
         payload = body.model_dump(exclude_none=True)
         entity = await _write(request, "knowledge_supertags", "create", "", payload)
@@ -3387,6 +3965,12 @@ def create_docs_router(
     router.include_router(create_daily_capture_router(
         get_db_manager=get_db_manager, get_current_user=_get_current_user,
         require_auth_dependency=require_auth_dependency,
+    ))
+
+    from .supertag_apps_routes import create_supertag_apps_router
+    router.include_router(create_supertag_apps_router(
+        get_db_manager, _get_current_user, require_auth_dependency, _docs_service,
+        _resolve_project_ref, _resolve_read_workspace, docs_ingest_config,
     ))
 
     return router

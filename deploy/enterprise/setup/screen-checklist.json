@@ -1,0 +1,42 @@
+{
+  "schema": 1,
+  "note": "会社PCのブラウザで確かめる項目。結果は record コマンドで1件ずつ残す。required の全項目が pass になるまで finalize できない。旧URLが404になる確認は screens コマンドが自動で行う。",
+  "items": [
+    {"id": "bootstrap-password", "role": "operator", "required": true, "title": "初期管理者のパスワードを変更した",
+     "steps": ["会社PCから `ssh -L 8443:127.0.0.1:8443 <サーバー>` を張る", "https://localhost:8443/ を開き、初期パスワード(サーバーの /etc/aoitalk/secrets/bootstrap_admin_password)で admin ログインする", "パスワードを変更する。初期パスワードは画面・記録・チャットに書き残さない"]},
+    {"id": "public-open", "role": "operator", "required": true, "title": "会社PCから公開URLを開ける",
+     "steps": ["public_url を開く", "証明書の警告が出る場合は、サーバーの CA 証明書を会社の手順で信頼する(警告を無視して進まない)"]},
+    {"id": "restart-persist", "role": "operator", "required": true, "title": "再起動してもデータが残る",
+     "steps": ["社員アカウントで会話・タスク・ファイルを1件ずつ作る", "サーバーで `deploy-compose.sh down external` の後に `deploy-compose.sh up external` を実行する", "3件とも残っていて、開ける"]},
+
+    {"id": "admin-login", "role": "admin", "required": true, "title": "管理者でログインし、再読み込みしても保たれる",
+     "steps": ["ログインする", "再読み込みする"]},
+    {"id": "admin-patrol", "role": "admin", "required": true, "title": "管理者で全メニューを開く",
+     "steps": ["ナビゲーションと設定の全項目を順に開く", "エラー表示・真っ白な画面・読み込み続けるまま、がない", "会社版に含まれない個人向けの機能が、メニュー・設定・検索のどこにも出ない"]},
+    {"id": "admin-users", "role": "admin", "required": true, "title": "社員アカウントを2つ以上作れる",
+     "steps": ["社員A・Bを作る(確認用の架空名)"]},
+    {"id": "admin-cloud-off", "role": "admin", "required": true, "title": "会社の承認前はクラウドへ送れない",
+     "steps": ["クラウド送信先の設定が無効(または未登録)である", "承認前に送信先や API キーを入れない"]},
+
+    {"id": "employee-login", "role": "employee", "required": true, "title": "社員でログインできる",
+     "steps": ["社員Aでログインする"]},
+    {"id": "employee-patrol", "role": "employee", "required": true, "title": "社員で全メニューを開く",
+     "steps": ["ナビゲーションと設定の全項目を順に開く", "エラー表示がない", "管理者向けの画面が出ず、直接 URL を入れても開けない"]},
+    {"id": "employee-chat", "role": "employee", "required": true, "title": "社内のモデルと会話できる",
+     "steps": ["短い質問に返答がある", "置いたモデルをそれぞれ選んで、返答がある"]},
+    {"id": "employee-work", "role": "employee", "required": true, "title": "タスク・文書・ファイルを作って開き直せる",
+     "steps": ["1件ずつ作る", "再読み込みして残っている"]},
+    {"id": "feature-masking", "role": "employee", "required": true, "title": "機密のマスキングの初期値と範囲",
+     "steps": ["「設定 → クラウド送信の保護」にオン/オフがあり、初期値がオン", "社内モデルとの会話や、投げ込み(取り込み)の内容は伏せ字にならない"]},
+    {"id": "feature-masking-review", "role": "employee", "required": false, "title": "送信前の比較画面(会社が送信先を承認している場合)",
+     "steps": ["架空の社名・人名・IP を含む依頼でクラウドへ送ろうとすると「外部送信の確認」が開き、原文と送信する内容が並ぶ", "「追加で伏せる語」で伏せる範囲を足せる", "「送信を拒否」で閉じると送られない"]},
+    {"id": "feature-cloud-request", "role": "employee", "required": true, "title": "クラウドへの作業依頼は、初期状態では使えない",
+     "steps": ["会話で /cloud を付けて頼んでも、外部へ送られず、使えない理由が分かる"]},
+    {"id": "feature-cloud-request-review", "role": "employee", "required": false, "title": "社内モデルからクラウドへの依頼(会社が送信先を承認している場合)",
+     "steps": ["管理者が「設定 → クラウド送信の保護」で作業依頼を使えるようにする", "/cloud で頼むと、社内モデルが作った依頼書を「外部送信の確認」で見られる", "「送信を拒否」で確かめる。実際に送るのは持ち主の指示がある時だけ"]},
+    {"id": "feature-skill", "role": "employee", "required": true, "title": "スキルの提案",
+     "steps": ["「設定 → スキル提案」が開き、前回の確認結果が表示される", "同じ種類の架空の依頼を別々の会話で何度か行った後に提案が出て、承認・却下・巻き戻しができる", "社員Bの画面に社員Aの提案が出ない"]},
+    {"id": "feature-people-chat", "role": "employee", "required": true, "title": "社員どうしのチャット",
+     "steps": ["社員Aが会話一覧の「人を選んで会話を作る」で社員Bを招く", "A・B 双方から送って届き、再読み込みしても残る", "「@アシスタント」と書いた時だけ AI が答える", "社員Bが「退席する」で抜けると、その後は開けない", "招いていない社員は一覧・直接 URL のどちらでも開けない"]}
+  ]
+}

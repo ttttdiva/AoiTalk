@@ -18,9 +18,9 @@ import {
 } from "@/lib/docs-children-pagination";
 import {
   getKnowledgeNodeChildMetadata,
-  getDocsNodeAccess,
+  getDocsChildAccessMap,
+  docsNodeNotLegacyEmailBlank,
   docsNodeVisibleOrBridge,
-  requireDocsNode,
   serializeFieldValue,
   serializeNode,
   serializeNodePlacement,
@@ -31,7 +31,7 @@ import { jsonWithConditional } from "@/lib/server/http-cache";
 type ChildItem = {
   itemId: string;
   sortOrder: number;
-  node: typeof knowledgeNodes.$inferSelect;
+  nodeId: string;
   placement: typeof knowledgeNodePlacements.$inferSelect | null;
 };
 
@@ -81,7 +81,7 @@ export async function GET(
   if (!user) return NextResponse.json({ detail: "認証が必要です" }, { status: 401 });
 
   const { id } = await params;
-  const access = await requireDocsNode(id, user, "read");
+  const access = (await getDocsChildAccessMap([id], user, "tree")).get(id);
   if (!access) {
     return NextResponse.json({ detail: "nodeが見つからないか権限がありません" }, { status: 404 });
   }
@@ -94,36 +94,15 @@ export async function GET(
   const limit = docsChildPageSize(request.nextUrl.searchParams.get("limit"));
   // Do not pre-filter by project membership. A personal node may be
   // explicitly shared even when its project_id is inaccessible to the
-  // recipient; getDocsNodeAccess below is the final authority.
-  const candidateLimit = Math.min(Math.max(limit * 4 + 1, limit + 1), 200);
+  // recipient; the batch ACL below is the final authority.
+  const candidateLimit = limit + 1;
   const nodeSort = sql<number>`coalesce(${knowledgeNodes.sortOrder}, 0)`;
   const placementSort = sql<number>`coalesce(${knowledgeNodePlacements.sortOrder}, 0)`;
   // Keep an invisible legacy blank parent in the lazy-load payload when it
   // has meaningful descendants; the client hoists those descendants instead
   // of making the subtree unreachable.
   const nodeVisibleOrBridge = docsNodeVisibleOrBridge(access.workspace.id);
-  const notLegacyEmailBlank = sql<boolean>`NOT (
-    ${knowledgeNodes.title} = '（空行）'
-    AND EXISTS (
-      WITH RECURSIVE email_ancestors AS (
-        SELECT id, parent_id, system_key, docs_library_id,
-               ARRAY[id]::uuid[] AS visited_path, 0 AS depth
-        FROM knowledge_nodes
-        WHERE id = ${knowledgeNodes.id}
-          AND docs_library_id = ${access.workspace.id}
-        UNION ALL
-        SELECT parent.id, parent.parent_id, parent.system_key,
-               parent.docs_library_id,
-               child.visited_path || ARRAY[parent.id]::uuid[], child.depth + 1
-        FROM knowledge_nodes AS parent
-        INNER JOIN email_ancestors AS child ON parent.id = child.parent_id
-        WHERE parent.docs_library_id = ${access.workspace.id}
-          AND child.depth < 512
-          AND NOT parent.id = ANY(child.visited_path)
-      )
-      SELECT 1 FROM email_ancestors WHERE system_key LIKE 'project_mail:%'
-    )
-  )`;
+  const notLegacyEmailBlank = docsNodeNotLegacyEmailBlank(access.workspace.id);
   type StreamCursor = { sortOrder: number; itemId: string } | null;
   const nodeCursorCondition = (after: StreamCursor) => after
     ? or(
@@ -138,7 +117,7 @@ export async function GET(
       )
     : undefined;
   const fetchDirectRows = (after: StreamCursor) => db
-    .select()
+    .select({ id: knowledgeNodes.id, sortOrder: knowledgeNodes.sortOrder })
     .from(knowledgeNodes)
     .where(and(
       eq(knowledgeNodes.docsLibraryId, access.workspace.id),
@@ -151,7 +130,7 @@ export async function GET(
     .orderBy(asc(nodeSort), asc(knowledgeNodes.id))
     .limit(candidateLimit);
   const fetchPlacementRows = (after: StreamCursor) => db
-    .select({ placement: knowledgeNodePlacements, node: knowledgeNodes })
+    .select({ placement: knowledgeNodePlacements })
     .from(knowledgeNodePlacements)
     .innerJoin(knowledgeNodes, eq(knowledgeNodePlacements.nodeId, knowledgeNodes.id))
     .where(and(
@@ -169,95 +148,87 @@ export async function GET(
     .orderBy(asc(placementSort), asc(knowledgeNodePlacements.id))
     .limit(candidateLimit);
 
-  // ACL is intentionally resolved after the broad candidate query because a
-  // shared personal subtree can be visible even when its project_id is not.
-  // Do not let an inaccessible prefix consume the only page: stream both
-  // ordered sources until `limit` visible items (or both sources' ends) are
-  // reached.  The cursor advances over the last *examined* raw item, so the
-  // next request cannot loop over an inaccessible prefix.
-  let directRows = await fetchDirectRows(cursor);
-  let placementRows = await fetchPlacementRows(cursor);
-  let directExhausted = directRows.length < candidateLimit;
-  let placementExhausted = placementRows.length < candidateLimit;
-  let directAfter: StreamCursor = directRows.length > 0
-    ? { sortOrder: directRows.at(-1)?.sortOrder ?? 0, itemId: directRows.at(-1)?.id ?? "" }
-    : cursor;
-  let placementAfter: StreamCursor = placementRows.length > 0
-    ? { sortOrder: placementRows.at(-1)?.placement.sortOrder ?? 0, itemId: placementRows.at(-1)?.placement.id ?? "" }
-    : cursor;
-  const accessByNodeId = new Map<string, Awaited<ReturnType<typeof getDocsNodeAccess>>>();
+  // Both streams start at the same keyset boundary. Only the first
+  // candidateLimit merged keys are guaranteed to precede both unseen tails.
   const permissionByNodeId = new Map<string, "owner" | "read" | "write">();
   const selected: ChildItem[] = [];
-  const selectedNodeIds = new Set<string>();
-  let lastExamined: StreamCursor = null;
-
+  let lastExamined: StreamCursor = cursor;
+  let hasMore = false;
   while (selected.length < limit) {
-    if (directRows.length === 0 && !directExhausted) {
-      directRows = await fetchDirectRows(directAfter);
-      directExhausted = directRows.length < candidateLimit;
-      if (directRows.length > 0) {
-        const tail = directRows.at(-1)!;
-        directAfter = { sortOrder: tail.sortOrder ?? 0, itemId: tail.id };
-      }
+    const [directRows, placementRows] = await Promise.all([
+      fetchDirectRows(lastExamined),
+      fetchPlacementRows(lastExamined),
+    ]);
+    const candidates: ChildItem[] = [
+      ...directRows.map((node) => ({
+        itemId: node.id,
+        sortOrder: node.sortOrder ?? 0,
+        nodeId: node.id,
+        placement: null,
+      })),
+      ...placementRows.map(({ placement }) => ({
+        itemId: placement.id,
+        sortOrder: placement.sortOrder ?? 0,
+        nodeId: placement.nodeId,
+        placement,
+      })),
+    ];
+    candidates.sort((a, b) => a.sortOrder - b.sortOrder || a.itemId.localeCompare(b.itemId));
+    const batch = candidates.slice(0, candidateLimit);
+    if (!batch.length) {
+      hasMore = false;
+      break;
     }
-    if (placementRows.length === 0 && !placementExhausted) {
-      placementRows = await fetchPlacementRows(placementAfter);
-      placementExhausted = placementRows.length < candidateLimit;
-      if (placementRows.length > 0) {
-        const tail = placementRows.at(-1)!;
-        placementAfter = { sortOrder: tail.placement.sortOrder ?? 0, itemId: tail.placement.id };
-      }
+    const grants = await getDocsChildAccessMap(batch.map((item) => item.nodeId), user, "tree");
+    for (const item of batch) {
+      lastExamined = { sortOrder: item.sortOrder, itemId: item.itemId };
+      const grant = grants.get(item.nodeId);
+      if (grant?.workspace.id !== access.workspace.id || permissionByNodeId.has(item.nodeId)) continue;
+      permissionByNodeId.set(item.nodeId, grant.permission);
+      selected.push(item);
+      if (selected.length === limit) break;
     }
-    if (directRows.length === 0 && placementRows.length === 0) break;
-
-    const directHead = directRows[0];
-    const placementHead = placementRows[0];
-    const useDirect = Boolean(
-      directHead
-      && (!placementHead
-        || (directHead.sortOrder ?? 0) < (placementHead.placement.sortOrder ?? 0)
-        || (directHead.sortOrder ?? 0) === (placementHead.placement.sortOrder ?? 0)
-          && directHead.id.localeCompare(placementHead.placement.id) <= 0),
-    );
-    const item: ChildItem = useDirect
-      ? {
-          itemId: directHead.id,
-          sortOrder: directHead.sortOrder ?? 0,
-          node: directHead,
-          placement: null,
-        }
-      : {
-          itemId: placementHead!.placement.id,
-          sortOrder: placementHead!.placement.sortOrder ?? 0,
-          node: placementHead!.node,
-          placement: placementHead!.placement,
-        };
-    if (useDirect) directRows = directRows.slice(1);
-    else placementRows = placementRows.slice(1);
-    lastExamined = { sortOrder: item.sortOrder, itemId: item.itemId };
-
-    let nodeAccess = accessByNodeId.get(item.node.id);
-    if (nodeAccess === undefined) {
-      nodeAccess = await getDocsNodeAccess(item.node.id, user);
-      accessByNodeId.set(item.node.id, nodeAccess);
-    }
-    if (!nodeAccess) continue;
-    // A node can have both its structural parent and a placement reference
-    // under the same requested parent.  Count it once per page; the stream
-    // cursor still advances over the duplicate raw item so the next page does
-    // not repeat it.
-    if (selectedNodeIds.has(item.node.id)) continue;
-    permissionByNodeId.set(item.node.id, nodeAccess.permission);
-    selectedNodeIds.add(item.node.id);
-    selected.push(item);
+    // A full page always leaves the lookahead key unconsumed. On a
+    // shorter fetch both streams ended, but we may have stopped mid-batch.
+    hasMore = candidates.length >= candidateLimit || batch.at(-1)?.itemId !== lastExamined?.itemId;
+    if (!hasMore) break;
   }
-
-  const hasMore = directRows.length > 0 || placementRows.length > 0
-    || !directExhausted || !placementExhausted;
-  const nextCursor = hasMore && lastExamined
-    ? encodeDocsChildrenCursor(lastExamined)
-    : null;
-  const nodes = Array.from(new Map(selected.map((item) => [item.node.id, item.node])).values());
+  const nextCursor = hasMore && lastExamined ? encodeDocsChildrenCursor(lastExamined) : null;
+  const selectedIds = selected.map((item) => item.nodeId);
+  // The encrypted JSON contains editable block content and checkbox state.
+  // Read it once for the authorized page only. Outline never uses body_text.
+  const outlineRows = selectedIds.length
+    ? await db.select({
+        id: knowledgeNodes.id,
+        docsLibraryId: knowledgeNodes.docsLibraryId,
+        parentId: knowledgeNodes.parentId,
+        rootPageId: knowledgeNodes.rootPageId,
+        projectId: knowledgeNodes.projectId,
+        systemKey: knowledgeNodes.systemKey,
+        isExplicitBlank: knowledgeNodes.isExplicitBlank,
+        title: knowledgeNodes.title,
+        aliases: knowledgeNodes.aliases,
+        description: knowledgeNodes.description,
+        bodyJson: knowledgeNodes.bodyJson,
+        nodeType: knowledgeNodes.nodeType,
+        displayProps: knowledgeNodes.displayProps,
+        queryJson: knowledgeNodes.queryJson,
+        viewJson: knowledgeNodes.viewJson,
+        dayDate: knowledgeNodes.dayDate,
+        sortOrder: knowledgeNodes.sortOrder,
+        createdBy: knowledgeNodes.createdBy,
+        updatedBy: knowledgeNodes.updatedBy,
+        createdAt: knowledgeNodes.createdAt,
+        updatedAt: knowledgeNodes.updatedAt,
+        archivedAt: knowledgeNodes.archivedAt,
+      }).from(knowledgeNodes).where(and(
+        inArray(knowledgeNodes.id, selectedIds),
+        eq(knowledgeNodes.docsLibraryId, access.workspace.id),
+        isNull(knowledgeNodes.archivedAt),
+      ))
+    : [];
+  const rowsById = new Map(outlineRows.map((node) => [node.id, node]));
+  const nodes = selectedIds.flatMap((nodeId) => rowsById.get(nodeId) ?? []);
   const nodeIds = nodes.map((node) => node.id);
   const [nodeSupertags, childMetadata, fieldValueRows, attachmentRows] = await Promise.all([
     nodeIds.length
@@ -312,17 +283,9 @@ export async function GET(
       .map((value) => value.targetNodeId)
       .filter((value): value is string => Boolean(value)),
   ));
-  const targetAccessRows = await Promise.all(
-    targetIds.map((targetId) => getDocsNodeAccess(targetId, user)),
-  );
-  const targetAccessById = new Map(
-    targetAccessRows
-      .filter((item): item is NonNullable<typeof item> => Boolean(item))
-      .filter((item) => item.workspace.id === access.workspace.id)
-      .map((item) => [item.node.id, item]),
-  );
+  const targetAccessById = await getDocsChildAccessMap(targetIds, user, "reference", true);
   const visibleFieldValueRows = fieldValueRows.filter(
-    (value) => !value.targetNodeId || targetAccessById.has(value.targetNodeId),
+    (value) => !value.targetNodeId || targetAccessById.get(value.targetNodeId)?.workspace.id === access.workspace.id,
   );
   const serializedNodes = nodes.map((node) => {
     const full = serializeNode(node);
@@ -341,7 +304,7 @@ export async function GET(
     nodes: serializedNodes.map(({ outline }) => outline),
     node_supertags: nodeSupertags.map(serializeNodeSupertag),
     field_values: visibleFieldValueRows.map(serializeFieldValue),
-    placements: selected.flatMap((item) => item.placement ? [serializeNodePlacement(item.placement)] : []),
+    placements: selected.flatMap((item) => item.placement && rowsById.has(item.nodeId) ? [serializeNodePlacement(item.placement)] : []),
     has_children_ids: childMetadata.hasChildrenIds,
     child_count_by_parent: childCountByParent,
     has_details_ids: hasDetailsIds,

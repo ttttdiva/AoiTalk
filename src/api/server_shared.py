@@ -19,14 +19,12 @@ from pathlib import Path
 from uuid import UUID
 
 import jwt
-from fastapi import (
-    FastAPI,
-    WebSocket,
-    HTTPException,
-    Request,
-)
-from fastapi.responses import JSONResponse, FileResponse
-from fastapi.middleware.cors import CORSMiddleware
+from src.api.operations import Application
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.websockets import WebSocket
+from starlette.responses import JSONResponse, FileResponse
+from starlette.middleware.cors import CORSMiddleware
 from itsdangerous import URLSafeTimedSerializer, BadSignature, SignatureExpired
 
 from .router_helpers import cookie_auth_dependency
@@ -44,27 +42,35 @@ try:
 except ImportError:
     create_agent_identity_router = None
     AGENT_IDENTITY_ROUTES_AVAILABLE = False
-from .routes.live_voice_routes import register_live_voice_routes
-from .routes.voice_session_routes import register_voice_session_routes
-from .routes.voice_session_routes import register_voice_session_routes
 from .routes.capabilities_routes import register_capabilities_routes
+# edition:personal begin personal-ai
 from .routes.chatgpt_web_routes import register_chatgpt_web_routes
+# edition:personal end personal-ai
 from .routes.config_routes import register_config_routes
+# edition:personal begin voice
 from .routes.yomi_linter_routes import register_yomi_linter_routes
+# edition:personal end voice
 from .routes.conversation_dispatch_routes import register_conversation_dispatch_routes
+# edition:personal begin integrations
 from .routes.crawler_routes import register_crawler_routes
-if Features.is_enterprise():
-    register_remote_server_routes = None
-    register_remote_proxy_routes = None
-else:
+# edition:personal end integrations
+register_remote_server_routes = None
+register_remote_proxy_routes = None
+# edition:personal begin integrations
+if not Features.is_enterprise():
     from .routes.remote_server_routes import register_remote_server_routes
     from .routes.remote_proxy_routes import register_remote_proxy_routes
+# edition:personal end integrations
 from .routes.document_storage_routes import register_document_storage_routes
 from .routes.feedback_routes import register_feedback_routes
 from .routes.file_explorer_routes import register_file_explorer_routes
+# edition:personal begin free-team
 from .routes.free_team_routes import register_free_team_routes
+# edition:personal end free-team
 from .routes.llm_routes import register_llm_routes
+# edition:personal begin mobile
 from .routes.mobile_command_routes import register_mobile_command_routes
+# edition:personal end mobile
 from .routes.ogp_routes import register_ogp_routes
 from .routes.payloads import (
     effective_include_project_context,
@@ -85,17 +91,6 @@ from ..assistant.chat_attachment_utils import (
     sanitize_chat_attachments,
 )
 from ..llm.multimodal import normalize_image_payloads
-
-# Import CharacterSwitchManager
-try:
-    from ..tools.keyword.character_manager import CharacterSwitchManager
-except ImportError:
-    # Fallback for direct execution
-    import sys
-    from pathlib import Path
-
-    sys.path.append(str(Path(__file__).parent.parent))
-    from tools.keyword.character_manager import CharacterSwitchManager
 
 # Import database and login log repository
 try:
@@ -207,6 +202,15 @@ except ImportError:
     PROJECT_OVERVIEW_ROUTES_AVAILABLE = False
     create_project_overview_router = None
 
+# Import the project board routes.
+try:
+    from .routes.project_board_routes import create_project_board_router
+
+    PROJECT_BOARD_ROUTES_AVAILABLE = True
+except ImportError:
+    PROJECT_BOARD_ROUTES_AVAILABLE = False
+    create_project_board_router = None
+
 # Import Project Docs candidate review routes.  Keep this boundary separate
 # from the generic memory decision router so approval always goes through the
 # canonical Project Information Docs writer.
@@ -239,97 +243,6 @@ try:
 except ImportError:
     OPERATIONS_ROUTES_AVAILABLE = False
     create_operations_router = None
-
-# Media Operations is a separate typed vertical. Keep it independently
-# optional at composition time so EngagementOps availability and semantics are
-# unaffected by a rolling deploy of the MediaOps migration/code.
-try:
-    from .media_operations_routes import create_media_operations_router
-
-    MEDIA_OPERATIONS_ROUTES_AVAILABLE = True
-except ImportError:
-    MEDIA_OPERATIONS_ROUTES_AVAILABLE = False
-    create_media_operations_router = None
-
-try:
-    from .media_operations_setup_routes import (
-        create_media_operations_setup_router,
-    )
-
-    MEDIA_OPERATIONS_SETUP_ROUTES_AVAILABLE = True
-except ImportError:
-    MEDIA_OPERATIONS_SETUP_ROUTES_AVAILABLE = False
-    create_media_operations_setup_router = None
-
-try:
-    from .media_operations_research_routes import (
-        create_media_operations_research_router,
-    )
-
-    MEDIA_OPERATIONS_RESEARCH_ROUTES_AVAILABLE = True
-except ImportError:
-    MEDIA_OPERATIONS_RESEARCH_ROUTES_AVAILABLE = False
-    create_media_operations_research_router = None
-
-try:
-    from .media_operations_generation_routes import (
-        create_media_operations_generation_router,
-    )
-
-    MEDIA_OPERATIONS_GENERATION_ROUTES_AVAILABLE = True
-except ImportError:
-    MEDIA_OPERATIONS_GENERATION_ROUTES_AVAILABLE = False
-    create_media_operations_generation_router = None
-
-try:
-    from .media_operations_automation_routes import (
-        create_media_operations_automation_router,
-    )
-
-    MEDIA_OPERATIONS_AUTOMATION_ROUTES_AVAILABLE = True
-except ImportError:
-    MEDIA_OPERATIONS_AUTOMATION_ROUTES_AVAILABLE = False
-    create_media_operations_automation_router = None
-
-try:
-    from .media_operations_content_routes import (
-        create_media_operations_content_router,
-    )
-
-    MEDIA_OPERATIONS_CONTENT_ROUTES_AVAILABLE = True
-except ImportError:
-    MEDIA_OPERATIONS_CONTENT_ROUTES_AVAILABLE = False
-    create_media_operations_content_router = None
-
-try:
-    from .media_operations_metrics_routes import (
-        create_media_operations_metrics_router,
-    )
-
-    MEDIA_OPERATIONS_METRICS_ROUTES_AVAILABLE = True
-except ImportError:
-    MEDIA_OPERATIONS_METRICS_ROUTES_AVAILABLE = False
-    create_media_operations_metrics_router = None
-
-try:
-    from .media_operations_learning_routes import (
-        create_media_operations_learning_router,
-    )
-
-    MEDIA_OPERATIONS_LEARNING_ROUTES_AVAILABLE = True
-except ImportError:
-    MEDIA_OPERATIONS_LEARNING_ROUTES_AVAILABLE = False
-    create_media_operations_learning_router = None
-
-try:
-    from .media_operations_overview_routes import (
-        create_media_operations_overview_router,
-    )
-
-    MEDIA_OPERATIONS_OVERVIEW_ROUTES_AVAILABLE = True
-except ImportError:
-    MEDIA_OPERATIONS_OVERVIEW_ROUTES_AVAILABLE = False
-    create_media_operations_overview_router = None
 
 # Import Knowledge routes
 try:
@@ -380,15 +293,6 @@ except ImportError:
     SKILL_ROUTES_AVAILABLE = False
     create_skill_router = None
 
-# Import skill recording routes
-try:
-    from .skill_recording_routes import create_skill_recording_router
-
-    SKILL_RECORDING_ROUTES_AVAILABLE = True
-except ImportError:
-    SKILL_RECORDING_ROUTES_AVAILABLE = False
-    create_skill_recording_router = None
-
 # Import task event routes
 try:
     from .task_event_routes import create_task_router
@@ -408,13 +312,16 @@ except ImportError:
     create_webex_router = None
 
 # Import mobile sync routes
+SYNC_ROUTES_AVAILABLE = False
+create_sync_router = None
+# edition:personal begin mobile
 try:
     from .sync_routes import create_sync_router
 
     SYNC_ROUTES_AVAILABLE = True
 except ImportError:
-    SYNC_ROUTES_AVAILABLE = False
-    create_sync_router = None
+    pass
+# edition:personal end mobile
 
 # Import Docs REST routes
 try:
@@ -436,15 +343,6 @@ except ImportError:
     MEETING_PROCESSING_ROUTES_AVAILABLE = False
     create_meeting_processing_router = None
 
-# Import authenticated per-user X Cookie routes
-try:
-    from .x_cookie_routes import create_x_cookie_router
-
-    X_COOKIE_ROUTES_AVAILABLE = True
-except ImportError:
-    X_COOKIE_ROUTES_AVAILABLE = False
-    create_x_cookie_router = None
-
 # Import task reminder worker
 try:
     from ..services.task_notification_worker import TaskNotificationWorker
@@ -465,33 +363,6 @@ except ImportError:
     KNOWLEDGE_CAPTURE_WORKER_AVAILABLE = False
     KnowledgeCaptureWorker = None
 
-# Import heartbeat routes
-try:
-    from .heartbeat_routes import create_heartbeat_router
-
-    HEARTBEAT_ROUTES_AVAILABLE = True
-except ImportError:
-    HEARTBEAT_ROUTES_AVAILABLE = False
-    create_heartbeat_router = None
-
-# Import agent harness routes
-try:
-    from .agent_harness_routes import create_agent_harness_router
-
-    AGENT_HARNESS_ROUTES_AVAILABLE = True
-except ImportError:
-    AGENT_HARNESS_ROUTES_AVAILABLE = False
-    create_agent_harness_router = None
-
-# Common durable AgentWork read/maintenance routes.  Keep optional during
-# rolling migrations so the core API can still boot before WS02 is applied.
-try:
-    from .agent_work_routes import create_agent_work_router
-
-    AGENT_WORK_ROUTES_AVAILABLE = True
-except ImportError:
-    create_agent_work_router = None
-    AGENT_WORK_ROUTES_AVAILABLE = False
 
 # Import persistent Apps routes
 try:
@@ -511,20 +382,20 @@ except ImportError:
     ECC_ROUTES_AVAILABLE = False
     create_ecc_router = None
 
+# edition:personal begin media
 # ComfyUI can target arbitrary local HTTP endpoints and is disabled by the
 # Enterprise product boundary.  Do not register its management API in a
 # source-tree Enterprise build; publisher exclusions remain defense in depth.
-if Features.is_enterprise():
-    COMFYUI_ROUTES_AVAILABLE = False
-    create_comfyui_router = None
-else:
+COMFYUI_ROUTES_AVAILABLE = False
+create_comfyui_router = None
+if not Features.is_enterprise():
     try:
         from .comfyui_routes import create_comfyui_router
 
         COMFYUI_ROUTES_AVAILABLE = True
     except ImportError:
-        COMFYUI_ROUTES_AVAILABLE = False
         create_comfyui_router = None
+# edition:personal end media
 
 # Logging is configured by the application entry point (``main.py``).  Avoid
 # mutating the process-wide root handlers at import time: server_shared is

@@ -41,6 +41,7 @@ import {
 } from "@/lib/operations-execution-api";
 import { formatTimestamp } from "@/lib/agent-run-timeline-format";
 import { useOptionalRuntimeContext } from "@/contexts/runtime-context";
+import { agentDisambiguation } from "@/lib/agent-display";
 
 export type OperationsCommandCenterView =
   | "overview"
@@ -403,8 +404,21 @@ function normaliseSummary(payload: unknown): CommandSummary {
   };
 }
 
+/** Same-name Agents get 「名前（…）」 from the shared helper (role, space, slug, id fragment), and 「…-medium」 reads 「（推論の強さ 中）」. */
+function withSameNameHints(agents: CommandAgent[], slugs: Map<string, string>): CommandAgent[] {
+  const labels = agentDisambiguation(agents.map((agent, index) => ({
+    id: agent.id || `agent-${index}`,
+    display_name: agent.name,
+    slug: slugs.get(agent.id) ?? null,
+    job_title: agent.jobTitle && agent.jobTitle !== "—" ? agent.jobTitle : null,
+    space_name: agent.space && agent.space !== "—" ? agent.space : null,
+  })));
+  return agents.map((agent, index) => ({ ...agent, name: labels.get(agent.id || `agent-${index}`) ?? agent.name }));
+}
+
 function normaliseAgents(payload: unknown): CommandAgent[] {
-  return array(payload, ["agents", "items"]).map((entry) => {
+  const slugs = new Map<string, string>();
+  const agents = array(payload, ["agents", "items"]).map((entry) => {
     const root = record(entry);
     const id = safeId(valueAt(root, ["id", "agent_id"]));
     const latest = nestedRecord(root, ["latest_run", "latest_agent_run", "run"]);
@@ -419,7 +433,7 @@ function normaliseAgents(payload: unknown): CommandAgent[] {
     }).filter((item) => item.id).slice(0, 12);
     return {
       id,
-      name: label(valueAt(root, ["display_name", "name", "agent_name"]), id || "Agent"),
+      name: (() => { const slug = label(valueAt(root, ["slug"]), ""); if (id && slug) slugs.set(id, slug); return label(valueAt(root, ["display_name", "name", "agent_name"]), id || "Agent"); })(),
       state: label(valueAt(root, ["state", "lifecycle_state", "status"])),
       jobTitle: label(valueAt(root, ["job_title", "title", "role"])),
       responsibility: label(valueAt(root, ["responsibility_summary", "mission", "summary"]), ""),
@@ -444,6 +458,7 @@ function normaliseAgents(payload: unknown): CommandAgent[] {
       runHistory: history,
     };
   }).filter((item) => item.id || item.name !== "Agent");
+  return withSameNameHints(agents, slugs);
 }
 
 function normaliseWork(payload: unknown): CommandWork[] {
@@ -1458,7 +1473,7 @@ function OverviewView({
         <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-2 border-b border-border/70 bg-card px-3 py-2">
           <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-xs" data-testid="operations-attention-strip">
             <span className="text-[10px] text-muted-foreground">取得時点</span>
-            <Link href="/operations?tab=agents" className="text-primary hover:underline">Agent Teamの設定へ</Link>
+
             <span className={cn("inline-flex items-center gap-1.5 font-medium", attentionNodes.size ? "text-amber-700 dark:text-amber-300" : "text-muted-foreground")}>
               <AlertTriangle className="size-3.5" aria-hidden="true" />
               要確認 {attentionNodes.size}件
@@ -1595,7 +1610,6 @@ export function OperationsCommandCenter({
   // metadata is unavailable.  Low-level adapter flags do not carry the
   // virtual-company/autonomous-runtime policy.
   const autonomousCompanyPanelsEnabled =
-    applicationFeatures?.virtual_company === true &&
     applicationFeatures?.autonomous_agent_runtime === true;
   const panelDisabled =
     !autonomousCompanyPanelsEnabled && (view === "agents" || view === "work");
@@ -1678,16 +1692,7 @@ export function OperationsCommandCenter({
     const query = queryWithTimeRange(filters);
     const suffix = query ? `?${query}` : "";
     try {
-      let payload: unknown;
-      try {
-        payload = await fetchJson(`/operations/command-center${suffix}`, controller.signal);
-      } catch (firstError) {
-        const status = numberValue(
-          (firstError as { status?: unknown })?.status,
-        );
-        if (status !== 404) throw firstError;
-        payload = await fetchJson(`/operations/overview${suffix}`, controller.signal);
-      }
+      const payload = await fetchJson(`/operations/command-center${suffix}`, controller.signal);
       if (version !== requestVersion.current) return;
       setSnapshot(normaliseSnapshot(payload));
       setSnapshotScope(observationScope);

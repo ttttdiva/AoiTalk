@@ -12,6 +12,7 @@ import {
 import type { PersonaWorkspaceScope } from "@/lib/persona-workspace-model";
 import { withBasePath } from "@/lib/base-path";
 import { OAUTH_RETURN_STORAGE_KEY } from "@/lib/media-oauth-result";
+import { describeSettingsSaveError } from "@/components/settings/settings-connection";
 
 const OAUTH_BLOCKER_MESSAGES: Record<string, string> = {
   oauth_client_id_missing: "このProjectのOAuth client IDが未設定です。",
@@ -26,24 +27,9 @@ function blockerMessage(blocker: string): string {
   return OAUTH_BLOCKER_MESSAGES[blocker] ?? blocker;
 }
 
-function responseStatus(error: unknown): number | null {
-  if (typeof error !== "object" || error === null || !("status" in error)) {
-    return null;
-  }
-  const status = Number((error as { status?: unknown }).status);
-  return Number.isFinite(status) ? status : null;
-}
-
-/** Shared by every surface that shows a slot's connection, so one read serves all of them. A missing credential is `null`. */
+/** Shared by every surface that shows a slot's connection, so one read serves all of them. A slot without a credential is `null`. */
 export function usePlatformCredential(ownerUserId: string, accountId: string) {
-  return useSWR(["persona-oauth-credential", ownerUserId, accountId], async () => {
-    try {
-      return await mediaOperationsSetupApi.getPlatformCredential(accountId);
-    } catch (error) {
-      if (responseStatus(error) === 404) return null;
-      throw error;
-    }
-  }, { shouldRetryOnError: false, revalidateOnFocus: false });
+  return useSWR(["persona-oauth-credential", ownerUserId, accountId], () => mediaOperationsSetupApi.getPlatformCredential(accountId), { shouldRetryOnError: false, revalidateOnFocus: false });
 }
 
 export function hasProviderIdentityReceipt(credential: PlatformCredentialDetail): boolean {
@@ -119,7 +105,7 @@ export function PersonaAccountConnection({ scope, account, variantId }: { scope:
       const returnPath = withBasePath(`/operations?${returnParams}`);
       sessionStorage.setItem(OAUTH_RETURN_STORAGE_KEY, JSON.stringify({ path: returnPath, accountId: account.id, accountRef: account.account_ref, platform: account.platform }));
       window.location.assign(url.href);
-    } catch (e) { if (mounted.current) setError(e instanceof Error ? e.message : "本人接続を開始できません。"); }
+    } catch (e) { if (mounted.current) setError(describeSettingsSaveError(e, "本人接続を開始できません。")); }
     finally { pending.current = false; if (mounted.current) setBusy(false); }
   };
   const blocked = !valid || !data?.configured || Boolean(data?.blockers.length);

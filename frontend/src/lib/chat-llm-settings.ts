@@ -1,12 +1,14 @@
-import {
-  awaitLastUsedLlmRouteReady,
-  enqueueLastUsedLlmRouteSave,
-} from "@/lib/last-used-llm-route-save-queue";
+import { hasRouteBilling } from "@/lib/model-role-billing";
 
+/**
+ * A conversation's model route. `billing: "paid"` marks an OpenAI / OpenRouter route as 従量課金;
+ * without it the route is the free one (the key is never written for the free route).
+ */
 export type SessionMainRoute = {
   provider?: string;
   model?: string;
   effort?: string;
+  billing?: "paid";
 };
 
 export type SessionLlmSettings = {
@@ -17,18 +19,43 @@ export type SessionLlmSettings = {
   [key: string]: unknown;
 };
 
+/** One route of the agent's chat route (an llm route, or the free team's shared pool). */
+export type AutoRouteCandidate = {
+  kind?: "llm" | "pool";
+  provider?: string;
+  model?: string;
+  effort?: string | null;
+  billing?: "paid" | "free" | null;
+  pool_id?: string;
+};
+
+/**
+ * おまかせ: the route of the conversation's agent (for a new chat, the default 窓口 agent) that answers while the
+ * conversation has no model of its own. The first `primary_count` candidates are 通常; the rest are 予備.
+ */
+export type AutoRoute = {
+  source: string;
+  candidates: AutoRouteCandidate[];
+  primary_count: number;
+};
+
 export type SessionLlmSettingsResponse = {
   settings: SessionLlmSettings;
   effective_main?: {
     provider?: string | null;
     model?: string | null;
     effort?: string | null;
+    billing?: "paid" | null;
   };
+  /** Present only while the conversation has no model of its own and its agent has a route (おまかせ). */
+  auto_route?: AutoRoute | null;
   warnings?: string[];
 };
 
 export type NewChatLlmDefaultsResponse = {
-  last_used_main: SessionMainRoute;
+  /** The default 窓口 agent's route; null when there is no agent or it cannot be read. */
+  auto_route: AutoRoute | null;
+  /** The first candidate of `auto_route`, else the global main model. */
   effective_main: SessionMainRoute;
 };
 
@@ -68,10 +95,15 @@ function normalizeDefaultsTimeoutMs(timeoutMs?: number): number {
     : NEW_CHAT_LLM_DEFAULTS_TIMEOUT_MS;
 }
 
+/** The empty envelope stands for a failed read; callers can tell it apart with `isEmptyNewChatLlmDefaults`. */
 const EMPTY_NEW_CHAT_LLM_DEFAULTS: NewChatLlmDefaultsResponse = {
-  last_used_main: {},
+  auto_route: null,
   effective_main: {},
 };
+
+export function isEmptyNewChatLlmDefaults(value: NewChatLlmDefaultsResponse): boolean {
+  return value === EMPTY_NEW_CHAT_LLM_DEFAULTS;
+}
 
 function normalizeDefaultsRoute(value: unknown): SessionMainRoute {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
@@ -99,7 +131,47 @@ function normalizeDefaultsRoute(value: unknown): SessionMainRoute {
       route[key] = value.trim();
     }
   }
+  // Only "paid" is a mark; the free route has no billing key.
+  if (record.billing === "paid" && hasRouteBilling(route.provider)) {
+    route.billing = "paid";
+  }
   return route;
+}
+
+/** The agent's route as the server sends it; anything unreadable is dropped (null), never guessed. */
+export function parseAutoRoute(value: unknown): AutoRoute | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  if (!Array.isArray(record.candidates)) return null;
+  const candidates: AutoRouteCandidate[] = [];
+  for (const raw of record.candidates) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+    const item = raw as Record<string, unknown>;
+    const text = (key: string) => (typeof item[key] === "string" && (item[key] as string).trim() ? (item[key] as string).trim() : undefined);
+    if (item.kind === "pool") {
+      const poolId = text("pool_id");
+      if (poolId) candidates.push({ kind: "pool", pool_id: poolId });
+      continue;
+    }
+    const provider = text("provider");
+    const model = text("model");
+    if (!provider || !model) continue;
+    const effort = text("effort");
+    candidates.push({
+      ...(item.kind === "llm" ? { kind: "llm" as const } : {}),
+      provider,
+      model,
+      ...(effort ? { effort } : {}),
+      ...(item.billing === "paid" ? { billing: "paid" as const } : {}),
+    });
+  }
+  if (candidates.length === 0) return null;
+  const count = typeof record.primary_count === "number" && Number.isFinite(record.primary_count) ? Math.floor(record.primary_count) : candidates.length;
+  return {
+    source: typeof record.source === "string" ? record.source : "",
+    candidates,
+    primary_count: Math.min(candidates.length, Math.max(1, count)),
+  };
 }
 
 function parseNewChatLlmDefaults(value: unknown): NewChatLlmDefaultsResponse {
@@ -111,16 +183,44 @@ function parseNewChatLlmDefaults(value: unknown): NewChatLlmDefaultsResponse {
   }
 
   const record = value as Record<string, unknown>;
-  if (!("last_used_main" in record) || !("effective_main" in record)) {
+  if (!("effective_main" in record)) {
     throw new NewChatLlmDefaultsError(
       "invalid",
       "new-chat-defaults のレスポンスに必要な route がありません。",
     );
   }
   return {
-    last_used_main: normalizeDefaultsRoute(record.last_used_main),
+    auto_route: parseAutoRoute(record.auto_route),
+    // The server marks a paid effective_main with billing: "paid"; no mark means the free route.
     effective_main: normalizeDefaultsRoute(record.effective_main),
   };
+}
+
+/** A rejected session-settings save: `message` is the server's reason when it gave one. */
+export class SessionLlmSettingsSaveError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "SessionLlmSettingsSaveError";
+    this.status = status;
+  }
+}
+
+/** The server's own reason (e.g. 従量課金が許可されていない) when it refused the route with a 400; otherwise null. */
+export function sessionSettingsRejectionMessage(error: unknown): string | null {
+  if (!(error instanceof SessionLlmSettingsSaveError) || error.status !== 400) return null;
+  return error.message.trim() || null;
+}
+
+/**
+ * Wire form of a route. OpenAI / OpenRouter routes always name their kind: the server keeps the paid mark
+ * of an unchanged provider / model on merge, so the free route has to say "free" to clear it.
+ */
+function toWireMainRoute(route: SessionMainRoute): Record<string, string> {
+  const { billing, ...rest } = route;
+  if (!hasRouteBilling(route.provider)) return { ...rest };
+  return { ...rest, billing: billing === "paid" ? "paid" : "free" };
 }
 
 export async function fetchSessionLlmSettings(
@@ -133,7 +233,8 @@ export async function fetchSessionLlmSettings(
   if (!response.ok) {
     throw new Error(`Session LLM settings fetch failed (${response.status})`);
   }
-  return (await response.json()) as SessionLlmSettingsResponse;
+  const data = (await response.json()) as SessionLlmSettingsResponse;
+  return { ...data, auto_route: parseAutoRoute(data.auto_route) };
 }
 
 export async function saveSessionLlmSettings(
@@ -151,7 +252,7 @@ export async function saveSessionLlmSettings(
     body: JSON.stringify({
       session_id: sessionId,
       settings: {
-        ...(settings.main_route ? { main_route: { ...settings.main_route } } : {}),
+        ...(settings.main_route ? { main_route: toWireMainRoute(settings.main_route) } : {}),
       },
     }),
   });
@@ -160,27 +261,16 @@ export async function saveSessionLlmSettings(
     message?: string;
   };
   if (!response.ok) {
-    throw new Error(
-      typeof data.detail === "string"
+    throw new SessionLlmSettingsSaveError(
+      typeof data.detail === "string" && data.detail.trim()
         ? data.detail
-        : typeof data.message === "string"
+        : typeof data.message === "string" && data.message.trim()
           ? data.message
           : `Session LLM settings save failed (${response.status})`,
+      response.status,
     );
   }
-  return data;
-}
-
-/** 同一タブの last-used PUT 完了を待ってから GET する。キュー失敗では表示を止めない。 */
-export async function fetchNewChatLlmDefaultsAfterLastUsedFlush(
-  userId?: string | null,
-): Promise<NewChatLlmDefaultsResponse> {
-  try {
-    await awaitLastUsedLlmRouteReady(userId);
-  } catch {
-    // last-used の失敗は preference。新規チャット表示は続ける。
-  }
-  return fetchNewChatLlmDefaults();
+  return { ...data, auto_route: parseAutoRoute(data.auto_route) };
 }
 
 async function requestNewChatLlmDefaults(
@@ -270,138 +360,12 @@ async function requestNewChatLlmDefaults(
   }
 }
 
-/** 新規チャット初期 route（C→D 解決済み）。表示用に失敗を空 envelope へ畳み込む。 */
+/** 新しい会話の既定（おまかせの窓口の経路と、その先頭）。表示用に失敗を空 envelope へ畳み込む。 */
 export async function fetchNewChatLlmDefaults(
   options?: FetchNewChatLlmDefaultsOptions,
 ): Promise<NewChatLlmDefaultsResponse> {
   try {
     return await requestNewChatLlmDefaults(options);
-  } catch {
-    return EMPTY_NEW_CHAT_LLM_DEFAULTS;
-  }
-}
-
-function waitForLastUsedLlmRouteReady(
-  userId: string | null | undefined,
-  timeoutMs: number,
-  signal?: AbortSignal,
-): Promise<void> {
-  return new Promise((resolve, reject) => {
-    let settled = false;
-
-    const cleanup = () => {
-      clearTimeout(timeoutId);
-      signal?.removeEventListener("abort", abort);
-    };
-    const finish = (callback: () => void) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      callback();
-    };
-    const abort = () =>
-      finish(() =>
-        reject(
-          new NewChatLlmDefaultsError(
-            "aborted",
-            "new-chat-defaults の取得がキャンセルされました。",
-          ),
-        ),
-      );
-
-    const timeoutId = setTimeout(
-      () =>
-        finish(() =>
-          reject(
-            new NewChatLlmDefaultsError(
-              "timeout",
-              "new-chat-defaults の取得がタイムアウトしました。",
-            ),
-          ),
-        ),
-      timeoutMs,
-    );
-    if (signal?.aborted) {
-      abort();
-      return;
-    }
-    signal?.addEventListener("abort", abort, { once: true });
-    void awaitLastUsedLlmRouteReady(userId).then(
-      () => finish(resolve),
-      (error) => finish(() => reject(error)),
-    );
-  });
-}
-
-/** 送信前に使う bounded な canonical defaults 取得。失敗理由を呼び出し側へ返す。 */
-export async function fetchNewChatLlmDefaultsStrict(
-  userId?: string | null,
-  options?: FetchNewChatLlmDefaultsOptions,
-): Promise<NewChatLlmDefaultsResponse> {
-  const timeoutMs = normalizeDefaultsTimeoutMs(options?.timeoutMs);
-  const startedAt = Date.now();
-  try {
-    await waitForLastUsedLlmRouteReady(userId, timeoutMs, options?.signal);
-  } catch (error) {
-    if (
-      error instanceof NewChatLlmDefaultsError &&
-      (error.code === "timeout" || error.code === "aborted")
-    ) {
-      throw error;
-    }
-    // last-used preference の失敗だけでは、canonical effective_main の取得を止めない。
-  }
-  const remainingMs = timeoutMs - (Date.now() - startedAt);
-  if (remainingMs <= 0) {
-    throw new NewChatLlmDefaultsError(
-      "timeout",
-      "new-chat-defaults の取得がタイムアウトしました。",
-    );
-  }
-  return requestNewChatLlmDefaults({
-    ...options,
-    timeoutMs: remainingMs,
-  });
-}
-
-/** 新規チャットでの選択を last-used (C) に残す。失敗しても呼び出し側の pending 保存は止めない。 */
-export async function recordLastUsedLlmRoute(
-  route: SessionMainRoute | null | undefined,
-  options?: { userId?: string | null; updatedAt?: number },
-): Promise<NewChatLlmDefaultsResponse> {
-  const provider = typeof route?.provider === "string" ? route.provider.trim() : "";
-  const model = typeof route?.model === "string" ? route.model.trim() : "";
-  if (!provider || !model) {
-    return EMPTY_NEW_CHAT_LLM_DEFAULTS;
-  }
-  const updatedAt =
-    typeof options?.updatedAt === "number" && Number.isFinite(options.updatedAt)
-      ? options.updatedAt
-      : Date.now();
-  const userKey = options?.userId?.trim() || "__default__";
-  return enqueueLastUsedLlmRouteSave(userKey, () =>
-    putLastUsedLlmRoute({ ...route, provider, model }, updatedAt),
-  );
-}
-
-async function putLastUsedLlmRoute(
-  route: SessionMainRoute,
-  updatedAt: number,
-): Promise<NewChatLlmDefaultsResponse> {
-  try {
-    const response = await fetch("/api/python-proxy/llm/new-chat-defaults", {
-      method: "PUT",
-      credentials: "include",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        main_route: route,
-        updated_at: updatedAt,
-      }),
-    });
-    if (!response.ok) {
-      return EMPTY_NEW_CHAT_LLM_DEFAULTS;
-    }
-    return (await response.json()) as NewChatLlmDefaultsResponse;
   } catch {
     return EMPTY_NEW_CHAT_LLM_DEFAULTS;
   }

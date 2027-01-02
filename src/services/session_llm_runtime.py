@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 import inspect
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Mapping
 
 from ..llm.openai_compatible_local_profiles import managed_local_runtime_for_model
 from .conversation_session_selection import (
@@ -120,7 +120,7 @@ def _client_route_effort(client: Any) -> str:
         return ""
     if (
         provider == "openai_compatible_local"
-        and managed_local_runtime_for_model(config, model) in {"freetoken", "strata"}
+        and managed_local_runtime_for_model(config, model) in {"freetoken", "strata", "basalt"}
     ):
         return ""
     key_by_provider = {
@@ -168,7 +168,10 @@ def _session_effort_override(config: Any) -> str | None:
 
 
 def session_route_differs_from_client(client: Any, config: Any) -> bool:
+    from ..llm.route_billing import apply_main_route_billing, paid_send_permitted
+
     route = resolve_execution_main_route(config)
+    config = apply_main_route_billing(config, route)
     provider = str(route.get("provider") or "").strip().lower()
     model = str(route.get("model") or "").strip()
     if not provider or not model:
@@ -176,6 +179,56 @@ def session_route_differs_from_client(client: Any, config: Any) -> bool:
     current_provider, current_model = _client_provider_model(client)
     if provider != current_provider or model != current_model:
         return True
+    if provider == "opencode-go":
+        from ..llm.opencode_go import available, configured_key
+        sdk = getattr(client, "_openai_client", None)
+        return (not available(config) or configured_key(config) != getattr(sdk, "api_key", None))
+    from ..llm import provider_extensions
+    # edition:personal begin free-team
+    if provider_extensions.is_extension_provider(provider):
+        # A key or account change, a disabled/unverified provider: the running client must follow.
+        sdk = getattr(client, "_openai_client", None)
+        return (not provider_extensions.available(config, provider)
+                or (provider_extensions.PROVIDERS[provider].key_required
+                    and provider_extensions.configured_key(config, provider) != getattr(sdk, "api_key", None)))
+    # edition:personal end free-team
+    if provider in {
+        "openai",
+        "openrouter",
+        # edition:personal begin free-team
+        "hiapi",
+        # edition:personal end free-team
+    }:
+        client_config = getattr(client, "config", None)
+        if provider == "openai":
+            from ..llm.route_billing import route_funding
+            if route_funding(config, provider, model) != route_funding(client_config, provider, model):
+                return True
+        desired_paid = paid_send_permitted(config, provider, model)
+        current_paid = paid_send_permitted(client_config, provider, model)
+        if desired_paid != current_paid:
+            return True
+        # edition:personal begin free-team
+        if provider == "hiapi":
+            from ..llm.route_billing import _get
+            if _get(config, "route_billing.hiapi_campaign") != _get(client_config, "route_billing.hiapi_campaign"):
+                return True
+            import os
+            sdk = getattr(client, "_openai_client", None)
+            desired_key = _get(config, "hiapi_api_key") or os.getenv("HIAPI_API_KEY", "")
+            current_key = getattr(sdk, "api_key", None) if sdk is not None else (_get(client_config, "hiapi_api_key") or os.getenv("HIAPI_API_KEY", ""))
+            desired_url = _get(config, "hiapi_base_url") or _get(config, "hiapi.base_url") or "https://api.hiapi.ai/v1"
+            current_url = getattr(sdk, "base_url", None) if sdk is not None else (_get(client_config, "hiapi_base_url") or _get(client_config, "hiapi.base_url") or "https://api.hiapi.ai/v1")
+            if desired_key != current_key or str(desired_url).rstrip("/") != str(current_url).rstrip("/"):
+                return True
+        # edition:personal end free-team
+        if provider == "openrouter" and not desired_paid and hasattr(client_config, "get") and client_config.get("openrouter.billing_mode") == "paid":
+            return True
+        # Legacy non-route clients can still carry a paid OpenAI mode.
+        if provider == "openai" and not desired_paid:
+            from ..llm.openai_admission import billing_mode as openai_billing_mode
+            if openai_billing_mode(client_config, model) == "paid":
+                return True
     override_effort = _session_effort_override(config)
     if override_effort is None:
         return False
@@ -216,7 +269,7 @@ def _overlay_session_llama_cpp_mtp_runtime(turn_client: Any, model: str) -> None
     local["model"] = target_model
     setter = getattr(config, "set", None)
 
-    if managed_runtime in {"freetoken", "strata"}:
+    if managed_runtime in {"freetoken", "strata", "basalt"}:
         local["llama_cpp"] = {}
         if callable(setter):
             setter("openai_compatible_local", local)
@@ -375,7 +428,7 @@ def ensure_session_turn_local_server(turn_client: Any) -> None:
 
     from src.service_manager import ensure_openai_compatible_local_server
 
-    if managed_runtime == "strata":
+    if managed_runtime in {"strata", "basalt"}:
         ensure_openai_compatible_local_server(config, model=selected_model, raise_on_launch_error=True)
         _retain_consumer_lease()
         return
@@ -427,11 +480,49 @@ def ensure_session_turn_local_server(turn_client: Any) -> None:
     _retain_consumer_lease()
 
 
+def carry_turn_conversation(source_client: Any, turn_client: Any) -> None:
+    """Give a hand-over client the character, prompt and transcript of this turn.
+
+    A candidate built after the first one starts from the default character
+    with an empty history; without this it answers as somebody else.
+    """
+    name = str(getattr(source_client, "character_name", "") or "").strip()
+    set_character = getattr(turn_client, "set_character", None)
+    if name and callable(set_character) and name != getattr(turn_client, "character_name", None):
+        set_character(name)
+    metadata = getattr(source_client, "session_metadata", None)
+    if isinstance(metadata, Mapping):
+        turn_client.session_metadata = dict(metadata)
+    if hasattr(source_client, "generation_policy"):
+        turn_client.generation_policy = source_client.generation_policy
+    prompt = ""
+    for attr in ("_isolated_system_prompt_override", "_system_prompt_override", "custom_system_prompt"):
+        value = getattr(source_client, attr, None)
+        if isinstance(value, str) and value.strip():
+            prompt = value.strip()
+            break
+    if prompt:
+        setter = (getattr(turn_client, "set_isolated_system_prompt", None)
+                  or getattr(turn_client, "set_system_prompt", None))
+        if callable(setter):
+            setter(prompt)
+    source_history = getattr(source_client, "history_manager", None)
+    target_history = getattr(turn_client, "history_manager", None)
+    if source_history is None or target_history is None:
+        return
+    for field in ("history", "model_history", "summary", "summary_version", "summary_checkpoint"):
+        if hasattr(source_history, field) and hasattr(target_history, field):
+            setattr(target_history, field, copy.deepcopy(getattr(source_history, field)))
+
+
 def build_session_turn_client(source_client: Any, config: Any) -> Any:
     """Clone the active client for one turn using the bound session main route."""
     from ..llm.manager import create_llm_client_for_target
 
+    from ..llm.route_billing import apply_main_route_billing
+
     route = resolve_execution_main_route(config)
+    config = apply_main_route_billing(config, route)
     provider = str(route.get("provider") or "").strip().lower()
     model = str(route.get("model") or "").strip()
     effort = str(route.get("effort") or route.get("reasoning_effort") or "").strip()

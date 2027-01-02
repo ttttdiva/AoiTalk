@@ -1,0 +1,38 @@
+//! Pure ports from Vellium 49be0c0 and isolated AoiTalk adapters. See LICENSE.
+pub mod analysis;
+pub mod apply;
+pub mod archive;
+pub mod attendance;
+pub mod binding;
+pub mod cards;
+pub mod chat_context;
+pub mod configuration;
+pub mod consolidation;
+pub mod context;
+pub mod embeddings;
+pub mod emotions;
+pub mod fold;
+pub mod gates;
+pub mod generation;
+#[cfg(test)]
+mod golden;
+pub mod inference;
+pub mod lifecycle;
+pub mod lorebooks;
+pub mod manual;
+pub mod migration;
+pub mod model;
+pub mod personality;
+pub mod prompt;
+pub mod providers;
+pub mod reasoning;
+pub mod reflection;
+pub mod retrieval;
+pub mod runtime;
+pub mod schema;
+pub mod settings;
+pub mod timeline;
+pub mod tooling;
+pub mod tools;
+pub mod touch;
+pub mod transport;

@@ -1,0 +1,220 @@
+{
+  "authority": "6982ff1d-1edb-4c1b-aa1d-7829cc4d31bd",
+  "policy": "判断は新構成での採否。実データと外部契約を保全し、アプリケーションの操作は認可された保存先へ集約する。owner は統合後の業務責務、depends_on は既存の認可・永続化を委ねる操作。workspace は Axum の投影対象。旧クライアントの経路は互換性の照合対象。件数の一致は動作の受入を意味しない。",
+  "workspace_read": "GET /api/v2/workspace/{kind}",
+  "workspace_correction": "PATCH /api/v2/workspace/memories/{id}",
+  "areas": {
+    "memory": {
+      "workspace": "memories",
+      "owner": "Scoped Memory",
+      "decision": "再設計",
+      "roots": ["memories", "v2/workspace/memories"],
+      "mobile": ["memory"],
+      "reason": "本人・Project・Task・セッションの可視性、期限、設定、版付き訂正、忘却と証拠を保つ。個人記憶の閲覧・訂正から移し、候補や保守履歴は通常の想起から分離する。",
+      "depends_on": ["GET /api/memories", "GET /api/memories/{memory_id}", "PATCH /api/memories/{memory_id}"]
+    },
+    "conversation": {
+      "workspace": "conversations",
+      "pages": ["(app)/chat"],
+      "owner": "会話履歴",
+      "decision": "統合",
+      "roots": ["chat", "conversations", "conversation-agents", "context", "/ws"],
+      "mobile": ["chat"],
+      "reason": "参加者ごとの会話原本と分岐を保全し、検索・短期要約からは原本を参照する。WebSocket の再認可と公開パスを維持する。",
+      "depends_on": ["GET /api/conversations", "GET /api/conversations/search"]
+    },
+    "character": {
+      "pages": ["(app)/settings/rig-editor/[characterId]/[buildId]"],
+      "owner": "Character Engine",
+      "decision": "再設計",
+      "roots": ["character", "characters", "shared-characters", "worldbooks", "rig-production"],
+      "reason": "Velliumを参照する単一の人格・専用記憶実装に集約する。在席、世界線、カード、音声・アバター、共有プロフィールの版と外部参照を保全する。"
+    },
+    "tasks": {
+      "workspace": "tasks",
+      "pages": ["(app)/tasks", "(app)/tasks/[id]", "(app)/reports", "(app)/calendar"],
+      "owner": "Task",
+      "decision": "統合",
+      "roots": ["tasks", "task-attachments", "task-dependencies", "task-occurrences", "task-proposals", "time-entries", "reports"],
+      "mobile": ["tasks"],
+      "tools": ["aoitalk_task_", "aoitalk_tasks_"],
+      "reason": "Web と Android の変更は共通の Task 操作を使い、繰返しの実効状態、操作ID、競合、通知、Docsとの関連と削除墓標を揃える。予定期間はページ分割前に判定する。",
+      "depends_on": ["GET /api/tasks"]
+    },
+    "projects": {
+      "workspace": "projects",
+      "pages": ["(app)/projects"],
+      "owner": "Project・Space",
+      "decision": "統合",
+      "roots": ["projects", "project-board", "spaces", "organization", "tags"],
+      "mobile": ["projects"],
+      "reason": "可視性・メンバー変更・容量・予定とプロジェクト知識の関係を維持する。設定済みの利用者の一覧は読取専用とし、初回または要修復の場合だけ利用者のロック下で受信箱を再検査する。",
+      "depends_on": ["GET /api/projects"]
+    },
+    "knowledge": {
+      "workspace": "docs",
+      "pages": ["(app)/docs", "(app)/docs/[nodeId]"],
+      "owner": "Docs・Knowledge",
+      "decision": "統合",
+      "roots": ["docs", "documents", "knowledge", "knowledge-capture", "ai", "internal"],
+      "mobile": ["docs"],
+      "tools": ["aoitalk_docs_", "aoitalk_knowledge_", "aoitalk_clip_"],
+      "reason": "ノードID、親子関係、Supertag、ACL、添付、版と編集トークンを共通化する。決定事項は正本を更新し、監査イベントは日記へ重複保存しない。",
+      "depends_on": ["GET /api/docs/search"]
+    },
+    "jobs": {
+      "workspace": "jobs",
+      "pages": ["(app)/operations", "(app)/operations/jobs/[jobId]"],
+      "owner": "AoiDots v2",
+      "decision": "再設計",
+      "roots": ["aoidots", "jobs", "agent-work", "operations", "marketplace"],
+      "mobile": ["operations"],
+      "tools": ["aoitalk_job_", "aoitalk_external_work_"],
+      "reason": "Task同期、Job・Step・Attempt、途中成果、操作受付記録と停止・再開を保つ。復旧は稼働中の対象を起点にし、旧ハーネスを再導入しない。",
+      "depends_on": ["GET /api/jobs"]
+    },
+    "agents": {
+      "pages": ["(app)/personal-agent", "(app)/settings/agent-composition", "(app)/settings/agent-map"],
+      "owner": "Agent・Skill",
+      "decision": "維持",
+      "roots": ["agents", "agent-action-policies", "agent-revisions", "agent-runs", "agent-tools", "personal-agents", "skills", "deep-research", "quality", "feedback"],
+      "reason": "Agentの権限、役割・版とツールの可視性を実行時にも照合する。Skillの正本とJob由来の学習を区別する。"
+    },
+    "models": {
+      "pages": ["(app)/settings/llm-model"],
+      "owner": "モデル台帳・利用枠",
+      "decision": "統合",
+      "roots": ["llm", "model-benchmarks", "model-priorities", "model-roles", "provider-usage", "usage", "free-team", "credit-allowance", "pricing", "ollama", "chatgpt-web", "remote-llm-consumers", "local-decision", "grok-bot"],
+      "reason": "日次無料枠・月次配布額・暦月制限を独立管理し、全経路の事前予約・未確定費用を共有する。設定や残高の欠落時に自費へ移行しない。"
+    },
+    "automation": {
+      "owner": "Automation",
+      "decision": "統合",
+      "roots": ["automations", "agent-automation"],
+      "reason": "スケジュール、イベントの発火履歴、実行主体と再試行を保全し、切替時に旧新ワーカーから二重実行しない。"
+    },
+    "files": {
+      "pages": ["(app)/filer"],
+      "owner": "Files・Photo・検索",
+      "decision": "再設計",
+      "roots": ["filer", "explorer", "file-transfer", "generated-images", "generated-media", "storage", "search", "migemo", "ogp"],
+      "mobile": ["files"],
+      "reason": "所有者・添付の原本と参照を保ち、索引・縮小画像の再生成と分割読込を分離する。外部ライブラリの所有権は移さない。"
+    },
+    "voice": {
+      "owner": "音声・議事録",
+      "decision": "維持",
+      "roots": ["live-voice", "voice-sessions", "mobile-voice", "voice_status", "tts", "v1/meeting-processing"],
+      "reason": "音声セッションと認証済みストリーム、録音クライアントのジョブ契約を保つ。推論ライブラリと常駐処理を分ける。"
+    },
+    "identity": {
+      "pages": ["(auth)/change-password", "(auth)/login", "(auth)/reset-password"],
+      "owner": "本人認証・アカウント",
+      "decision": "統合",
+      "roots": ["auth", "user", "users", "v2/session", "/internal/auth", "/internal/enterprise"],
+      "mobile": ["auth"],
+      "reason": "ブラウザ・Mobile・外部連携の認証と失効を揃える。Enterprise と個人版の境界やGatewayのスコープを拡張しない。",
+      "depends_on": ["POST /api/auth/login", "POST /api/auth/logout"]
+    },
+    "clients": {
+      "owner": "Mobile・同期・通知",
+      "decision": "再設計",
+      "roots": ["mobile", "sync", "notifications", "web-push"],
+      "mobile": ["navigation"],
+      "depends_on": ["GET /api/mobile/server-identity/challenge"],
+      "reason": "署名とアプリ識別子、SQLite、オフライン変更・競合・墓標、通知先と在席更新を引き継ぐ。取得時の在席更新を見落とさない。"
+    },
+    "apps": {
+      "pages": ["(app)/apps", "(app)/apps/[app_id]", "(app)/apps/repositories/[repositoryId]"],
+      "owner": "Apps・外部連携",
+      "decision": "維持",
+      "roots": ["apps", "atlas", "/builds", "remote-servers", "integrations", "google-calendar", "comfyui", "webex", "crawler"],
+      "mobile": ["apps"],
+      "reason": "権限付きの配布版・Action実行、外部アプリの明示契約とURLを保持し、別リポジトリの機能を再内包しない。"
+    },
+    "tools": {
+      "owner": "CLI・MCP・端末連携",
+      "decision": "維持",
+      "roots": ["mcp", "cli-sessions", "pc-bridge"],
+      "tools": ["aoitalk_cli_session_", "aoitalk_catalog"],
+      "reason": "プラグインのツール名・引数、CLIセッションの継続とPCの明示選択を保持する。通常のブラウザ操作は専用Chromiumに分離する。"
+    },
+    "personal": {
+      "pages": ["(app)/personal-career", "(app)/personal-finance", "(app)/personal-finance/import", "(app)/personal-ledger"],
+      "owner": "個人向け機能",
+      "decision": "再設計",
+      "roots": ["personal-career", "personal-documents", "personal-drafts", "personal-finance", "personal-health-drive", "personal-ledger", "personal-reminders", "pets"],
+      "reason": "Personal の家計・帳簿・経歴・健康・書類関連サービスを利用者単位で認可する。CSV は重複の確認とプレビュー後に反映する。Enterprise の配信・操作からは個人専用機能を除く。"
+    },
+    "platform": {
+      "pages": [".", "(app)/settings"],
+      "owner": "起動・配信・設定",
+      "decision": "再設計",
+      "roots": ["admin", "capabilities", "config", "v2/health", "v2/workspace/{kind}", "health", "settings", "runtime", "resources", "power", "verification", "python-proxy", "/health", "/{frontend_path}"],
+      "mobile": ["settings"],
+      "reason": "設定とライブ状態を分離する。公開ルート、契約別配布、暗号鍵・DB準備、排出・再起動を検証するまで本番入口を維持する。"
+    }
+  },
+  "internal": [
+    {
+      "area": "memory",
+      "decision": "統合",
+      "entry": "src/services/learning_capture_router.py",
+      "reason": "意味判断の重複を整理し、利用者の事実とTaskのルールを別の保存先に振り分ける。権限・出典・原文範囲の検証は維持する。"
+    },
+    {
+      "area": "conversation",
+      "decision": "統合",
+      "entry": "src/services/context_builder.py",
+      "reason": "検索候補の根拠と適用範囲を検証した後に限り文脈へ渡す。短期要約や観測値を永続的な利用者の事実に昇格させない。"
+    },
+    {
+      "area": "memory",
+      "decision": "維持",
+      "entry": "src/services/memory_maintenance_service.py",
+      "reason": "自動抽出分の保守と本人の訂正・忘却を区別する。保守の実行履歴、対象外の固定・手動情報と復元可能な記録を保持し、移行時の一括忘却は行わない。"
+    },
+    {
+      "area": "memory",
+      "decision": "廃止",
+      "entry": "src/api/server.py",
+      "reason": "旧 DreamingMemoryWorker の再実装を除外。稼働側の登録先は LibrarianConversationDispatcher。候補の検証は保存先で行い、旧抽出workerは起動しない。"
+    },
+    {
+      "area": "memory",
+      "decision": "データのみ移行",
+      "entry": "src/api/ecc/memory_routes.py",
+      "reason": "旧抽出の実行履歴は /api/memories/runs と /jobs の閲覧対象。記録と権限を保全し、履歴から抽出を再実行しない。"
+    },
+    {
+      "area": "memory",
+      "decision": "統合",
+      "entry": "src/services/scoped_memory_service.py",
+      "reason": "旧 Dreaming の CRUD と一括登録に API・ツール・実行時の呼出しはない。認証済み発言の範囲確認に使う語彙はその所有側へ移し、本人・Project の書込みは ScopedMemoryService に一本化する。"
+    },
+    {
+      "area": "conversation",
+      "decision": "再設計",
+      "entry": "src/memory/cross_session_memory.py",
+      "reason": "会話を検索する判断はモデルの search_past_chats または明示操作に委ねる。空文字を返す自動注入経路と、実行時に使わない代名詞・キーワード判定を廃止する。原本・索引・閲覧権限は変えない。"
+    },
+    {
+      "area": "jobs",
+      "decision": "統合",
+      "entry": "src/jobs/outcome_learning.py",
+      "reason": "司書が担当する成果からは一度のモデル実行で複数の投影を得る。担当者本人の所有、成果の版と逐語根拠を照合し、Docsや個人記憶と重複した学びを保存しない。"
+    },
+    {
+      "area": "knowledge",
+      "decision": "維持",
+      "entry": "src/jobs/librarian.py",
+      "reason": "原文・ポリシーに照らした構造化提案の検証、手動訂正・固定の保護と保存先ごとの認可を保つ。"
+    },
+    {
+      "area": "tools",
+      "decision": "再設計",
+      "entry": "src/services/browser_agent_service.py",
+      "reason": "標準は本家 jev-browser の専用Chromium経路。独自DOM候補選択と連続操作は移植対象から外し、Edgeの明示操作と既存ログインを保護する。"
+    }
+  ]
+}

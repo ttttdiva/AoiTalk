@@ -16,6 +16,15 @@ import psutil
 
 from . import LEASE_TTL_SECONDS, MAX_BODY_BYTES, PROTOCOL_VERSION, acquisition_digest
 from . import registry
+from .progress import (
+    PHASE_LABELS,
+    PHASE_LEASING,
+    PHASE_PREPARING,
+    PHASE_QUEUED,
+    PHASE_STARTING,
+    PHASE_STOPPING,
+    phase_reporter,
+)
 
 log = logging.getLogger(__name__)
 
@@ -57,6 +66,13 @@ class Coordinator:
         self.cancelled = set()
         self.runtimes = {}
         self.pending = {}
+        # Acquisitions that arrived but still wait for the lifecycle lock (another cold start,
+        # switch or stop is running). Kept apart from ``pending``: only an acquisition that owns
+        # the lifecycle can have started anything, and stop/admission decisions rely on that.
+        self.queued = {}
+        # Idle stops that currently own the lifecycle lock (they are not acquisitions, so they have no
+        # ``pending`` row). Together with ``pending`` this answers "what is the lifecycle lock busy with?".
+        self.stopping = {}
         # endpoint -> digest of the acquisition that *started* the current incarnation. Unlike a
         # ticket it is not dropped when that acquisition is cancelled or released.
         self.origins = {}
@@ -115,15 +131,44 @@ class Coordinator:
         except psutil.Error:
             return False
 
+    def _blocker(self, profile_id):
+        """What the lifecycle lock is busy with right now (caller holds ``self.lock``), or ``None``.
+
+        The lock has one owner: an acquisition (it owns a ``pending`` row) or an idle stop. The owner's
+        phase and age tell a queued acquisition what its wait is spent on - for example the same model's
+        own cold start, which is why such a wait is reported as that model's loading, not as a bare queue."""
+        now = self.clock()
+        owners = [("acquire", item) for item in self.pending.values()]
+        owners += [("stop", item) for item in self.stopping.values()]
+        if not owners:
+            return None
+        op, item = min(owners, key=lambda pair: pair[1].get("phase_since", now))
+        blocker = {"op": op, "profile_id": item.get("profile_id"), "phase": item.get("phase"),
+                   "phase_elapsed_s": self._seconds_since(now, item.get("phase_since")),
+                   "same_profile": item.get("profile_id") == profile_id}
+        if op == "acquire":
+            blocker["kind"] = item.get("kind")
+        return blocker
+
     @contextmanager
-    def _acquisition_lifecycle(self, client, key):
-        # A queued cancellation must not wait for another client's cold load.
-        while not self.lifecycle.acquire(timeout=0.1):
+    def _acquisition_lifecycle(self, client, key, profile_id=None):
+        # A queued cancellation must not wait for another client's cold load. ``waited`` is filled with
+        # how long this call queued and the last owner it saw, so the (otherwise invisible) wait can be
+        # attributed in the log and in ``status``.
+        waited = {"queued_s": 0.0, "blocker": None}
+        started = self.clock()
+        # Look at the owner before each timed wait (not after), so even a wait that ends within the first
+        # 0.1 s is attributed.
+        while not self.lifecycle.acquire(blocking=False):
             with self.lock:
                 if key in self.cancelled or not self._client_still_alive(client):
                     raise Conflict("Acquisition was cancelled")
+                waited["blocker"] = self._blocker(profile_id) or waited["blocker"]
+            if self.lifecycle.acquire(timeout=0.1):
+                break
+        waited["queued_s"] = round(max(0.0, self.clock() - started), 1)
         try:
-            yield
+            yield waited
         finally:
             self.lifecycle.release()
 
@@ -149,33 +194,98 @@ class Coordinator:
 
     def _acquire_registered(self, data, client, key, signature):
         model, kind = data.get("profile_id"), data.get("kind")
-        # Serializes cold starts and switches; releases never acquire this lock.
-        with self._acquisition_lifecycle(client, key):
-            with self.lock:
-                if key in self.cancelled or not self._client_still_alive(client):
-                    raise Conflict("Acquisition was cancelled")
-                previous = self.requests.get(key)
-                if previous:
-                    if previous["signature"] != signature:
-                        raise Conflict("request_id was already used for another request")
-                    if previous["ticket"] not in self.tickets:
-                        raise Conflict("request_id belongs to a released lease")
-                    return dict(previous["reply"])
-            cancel_event = threading.Event()
-            with self.lock:
-                self.pending[key] = {"profile_id": model, "kind": kind, "cancel_event": cancel_event}
-                if key in self.cancelled:
-                    cancel_event.set()
-            try:
-                return self._acquire_pending(data, client, key, signature, cancel_event)
-            finally:
+        arrived = self.clock()
+        queue_token = object()
+        with self.lock:
+            self.queued.setdefault(key, {"profile_id": model, "kind": kind, "since": arrived, "token": queue_token})
+        try:
+            # Serializes cold starts and switches; releases never acquire this lock.
+            with self._acquisition_lifecycle(client, key, model) as waited:
                 with self.lock:
-                    self.pending.pop(key, None)
+                    self._leave_queue(key, queue_token)
+                    if key in self.cancelled or not self._client_still_alive(client):
+                        raise Conflict("Acquisition was cancelled")
+                    previous = self.requests.get(key)
+                    if previous:
+                        if previous["signature"] != signature:
+                            raise Conflict("request_id was already used for another request")
+                        if previous["ticket"] not in self.tickets:
+                            raise Conflict("request_id belongs to a released lease")
+                        return dict(previous["reply"])
+                cancel_event = threading.Event()
+                with self.lock:
+                    now = self.clock()
+                    self.pending[key] = {"profile_id": model, "kind": kind, "cancel_event": cancel_event,
+                                         "phase": PHASE_PREPARING, "since": arrived, "phase_since": now,
+                                         "history": []}
+                    if key in self.cancelled:
+                        cancel_event.set()
+                outcome = "succeeded"
+                try:
+                    return self._acquire_pending(data, client, key, signature, cancel_event)
+                except BaseException as exc:
+                    outcome = "cancelled" if isinstance(exc, Conflict) and "cancelled" in str(exc).lower() else "failed"
+                    raise
+                finally:
+                    with self.lock:
+                        item = self.pending.pop(key, None)
+                        finished = self.clock()
+                    self._log_acquisition(model, kind, outcome, arrived, waited, item, finished)
+        finally:
+            with self.lock:
+                self._leave_queue(key, queue_token)
+
+    def _log_acquisition(self, model, kind, outcome, arrived, waited, item, finished):
+        """One line per acquisition that says where its time went (the broker log is the only record).
+
+        ``queued`` is time spent waiting for the lifecycle lock; ``phases`` are the seconds this
+        acquisition spent in each step once it owned the lock. The plain client/request ids are never
+        written (they are private to the owner); only the profile, kind and durations."""
+        try:
+            phases = []
+            history = list((item or {}).get("history") or [])
+            last_phase = (item or {}).get("phase")
+            last_since = (item or {}).get("phase_since")
+            for name, started, ended in history:
+                phases.append(f"{name}={max(0.0, ended - started):.1f}s")
+            if last_phase and last_since is not None:
+                phases.append(f"{last_phase}={max(0.0, finished - last_since):.1f}s")
+            blocker = waited.get("blocker")
+            holder = ""
+            if waited.get("queued_s", 0) >= 1.0 and blocker:
+                holder = (f" blocked_by={blocker.get('op')}:{blocker.get('profile_id')}"
+                          f"/{blocker.get('kind') or '-'}/{blocker.get('phase')}")
+            log.info("Shared runtime acquisition %s: profile=%s kind=%s total=%.1fs queued=%.1fs phases=[%s]%s",
+                     outcome, model, kind, max(0.0, finished - arrived), waited.get("queued_s", 0.0),
+                     " ".join(phases), holder)
+        except Exception:
+            log.debug("Acquisition timing log failed", exc_info=True)
+
+    def _leave_queue(self, key, token):
+        """Drop this call's queue entry; a duplicate call for the same id never removes the other's."""
+        entry = self.queued.get(key)
+        if entry is not None and entry.get("token") is token:
+            self.queued.pop(key, None)
+
+    def _set_phase(self, key, phase):
+        """Record what the pending acquisition is doing now (shown by ``status``)."""
+        if phase not in PHASE_LABELS:
+            return
+        with self.lock:
+            item = self.pending.get(key)
+            if item is not None and item.get("phase") != phase:
+                now = self.clock()
+                item.setdefault("history", []).append((item.get("phase"), item.get("phase_since", now), now))
+                item["phase"] = phase
+                item["phase_since"] = now
 
     def _acquire_pending(self, data, client, key, signature, cancel_event):
         model = data.get("profile_id")
         kind = data["kind"]
+        self._set_phase(key, PHASE_PREPARING)
         config, snapshot_id = registry.read(model, data.get("snapshot_id"), root=self.registry_root)
+        # Planning only: whatever must be verified before a process is spawned is verified by the
+        # spawn path itself, so a lease on an already running worker never waits for it.
         target = self.backend.prepare(config, model)
         endpoint = target["base_url"]
         with self.lock:
@@ -192,15 +302,18 @@ class Coordinator:
             # whose state cannot be read leaves the old record in place, and spawning over it would
             # make a failed new ``ensure`` look like the old runtime's provenance. The lifecycle lock
             # already serializes replacements, so this check cannot race another one.
+            self._set_phase(key, PHASE_STOPPING)
             self.backend.stop(current)
             self._forget_if_stopped(endpoint, current)
             with self.lock:
                 if self.runtimes.get(endpoint) is current:
                     raise Conflict("Previous runtime has not been confirmed stopped; replacement refused")
+        self._set_phase(key, PHASE_STARTING)
         try:
-            started = self.backend.ensure(target, force_restart=bool(data.get("force_restart")),
-                                          wait_for_model_ready=bool(data.get("wait_for_model_ready", True)),
-                                          cancel_event=cancel_event)
+            with phase_reporter(lambda phase: self._set_phase(key, phase)):
+                started = self.backend.ensure(target, force_restart=bool(data.get("force_restart")),
+                                              wait_for_model_ready=bool(data.get("wait_for_model_ready", True)),
+                                              cancel_event=cancel_event)
         except BaseException:
             self._record_residual(endpoint, target, key)
             raise
@@ -215,8 +328,10 @@ class Coordinator:
             if started:
                 self._stop_started(endpoint, target)
             raise Conflict("Acquisition was cancelled")
+        self._set_phase(key, PHASE_LEASING)
         try:
-            lease = self.backend.acquire(target, kind, cancel_event=cancel_event)
+            with phase_reporter(lambda phase: self._set_phase(key, phase)):
+                lease = self.backend.acquire(target, kind, cancel_event=cancel_event)
         except BaseException:
             # A newly started worker belongs to this acquisition. Reused
             # workers and other consumers retain their existing ownership.
@@ -307,7 +422,8 @@ class Coordinator:
     def validate(self, data):
         self._client(data, register=True)
         config, _ = registry.read(data.get("profile_id"), data.get("snapshot_id"), root=self.registry_root)
-        target = self.backend.prepare(config, data["profile_id"])
+        # The UI preflight is the one place a full source/engine verification is wanted ahead of time.
+        target = self.backend.prepare(config, data["profile_id"], verify=True)
         # Preflight checks settings/artifacts, not transition availability. The
         # subsequent acquire atomically enforces leases after the caller releases
         # its old main-route retention; other sessions remain protected.
@@ -362,6 +478,12 @@ class Coordinator:
                     return False
                 if fence is not None and not self._verify_incarnation(current, fence):
                     return False  # already gone: nothing of that incarnation is left to stop
+                # Publish that the lifecycle lock is busy stopping this runtime, so a queued acquisition
+                # can say so (and the log can attribute the time) instead of showing a bare queue wait.
+                owner = object()
+                now = self.clock()
+                self.stopping[id(owner)] = {"profile_id": target["profile_id"], "phase": PHASE_STOPPING,
+                                            "since": now, "phase_since": now}
             try:
                 self.backend.stop(target)
                 with self.lock:
@@ -370,6 +492,11 @@ class Coordinator:
                         self.origins.pop(target["base_url"], None)
             except Exception:
                 log.exception("Idle shared runtime cleanup failed")
+            finally:
+                with self.lock:
+                    self.stopping.pop(id(owner), None)
+                    took = self.clock() - now
+                log.info("Shared runtime stop finished: profile=%s took=%.1fs", target["profile_id"], took)
             return True
 
     @staticmethod
@@ -434,6 +561,11 @@ class Coordinator:
                 dead = True
             except psutil.Error:
                 dead = False
+            except Exception:
+                # e.g. MemoryError while psutil reads another process: the status is unknown, so
+                # this client keeps its leases and one bad probe cannot stop the sweep of the rest.
+                log.warning("Client liveness could not be determined; leases kept", exc_info=True)
+                dead = False
             if dead:
                 with self.lock:
                     for key, pending in self.pending.items():
@@ -452,10 +584,24 @@ class Coordinator:
 
     def status(self):
         with self.lock:
+            now = self.clock()
             pending = [
                 {"profile_id": item["profile_id"], "kind": item["kind"],
-                 "cancel_requested": item["cancel_event"].is_set(), "acq": self._digest(key)}
+                 "cancel_requested": item["cancel_event"].is_set(), "acq": self._digest(key),
+                 "phase": item.get("phase"),
+                 "elapsed_s": self._seconds_since(now, item.get("since")),
+                 "phase_elapsed_s": self._seconds_since(now, item.get("phase_since"))}
                 for key, item in self.pending.items()
+            ]
+            queued = [
+                {"profile_id": item["profile_id"], "kind": item["kind"],
+                 "cancel_requested": key in self.cancelled, "acq": self._digest(key),
+                 "phase": PHASE_QUEUED,
+                 "elapsed_s": self._seconds_since(now, item.get("since")),
+                 "phase_elapsed_s": self._seconds_since(now, item.get("since")),
+                 # What the lifecycle lock is busy with (an acquisition or an idle stop); additive field.
+                 "blocked_by": self._blocker(item["profile_id"])}
+                for key, item in self.queued.items()
             ]
             owner = {record["ticket"]: key for key, record in self.requests.items()}
             runtimes = []
@@ -483,7 +629,15 @@ class Coordinator:
             except (OSError, ValueError, KeyError):
                 continue
         return {"broker_id": self.broker_id, "runtimes": runtimes, "profiles": profiles,
-                "pending_acquisitions": pending, "finished_acquisitions": finished}
+                "pending_acquisitions": pending, "queued_acquisitions": queued,
+                "finished_acquisitions": finished}
+
+    @staticmethod
+    def _seconds_since(now, then):
+        try:
+            return max(0.0, round(float(now) - float(then), 1))
+        except (TypeError, ValueError):
+            return None
 
 
 class Handler(BaseHTTPRequestHandler):

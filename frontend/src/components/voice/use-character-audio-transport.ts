@@ -27,6 +27,7 @@ export type UseCharacterAudioTransportOptions = {
 export type UseCharacterAudioTransportResult = {
   state: CharacterAudioTransportState;
   flush: () => void;
+  disconnect: () => void;
   sendAck: (ack: CharacterAudioAck) => void;
 };
 
@@ -380,6 +381,7 @@ export function useCharacterAudioTransport({
   return {
     state: stateRef.current,
     flush,
+    disconnect,
     sendAck,
   };
 }

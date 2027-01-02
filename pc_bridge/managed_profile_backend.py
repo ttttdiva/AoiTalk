@@ -8,7 +8,6 @@ from uuid import UUID
 from .browser_profiles import BrowserProfileManager, BrowserProfileScope, BrowserProfileError
 from .edge import EdgeBridgeError
 from .profile_browser_driver import ProfileBrowserDriver
-from .profile_media_preparation import ProfileMediaPreparationBridge
 from .browser_commands import MEDIA_PREPARATION_COMMANDS
 
 
@@ -30,6 +29,20 @@ def profile_catalog(values):
         seen.add(value["platform_account_id"])
         result.append(dict(value))
     return result
+
+
+def _profile_bridge(lease, driver):
+    """専用プロファイルで動かす操作の実装。登録が無い配布では開けない。"""
+    raise EdgeBridgeError("profile_driver_command_rejected")
+
+
+# edition:personal begin sns
+from .profile_media_preparation import ProfileMediaPreparationBridge
+
+
+def _profile_bridge(lease, driver):  # noqa: F811
+    return ProfileMediaPreparationBridge(lease, driver)
+# edition:personal end sns
 
 
 class ManagedProfileBrowserBridge:
@@ -80,7 +93,7 @@ class ManagedProfileBrowserBridge:
                     profile["platform_account_id"]), connection_epoch=self._epoch)
                 try:
                     driver = self.driver_factory(self._lease)
-                    self._current = ProfileMediaPreparationBridge(self._lease, driver)
+                    self._current = _profile_bridge(self._lease, driver)
                     if self.cancel_event.is_set() or self._revoking.is_set():
                         raise EdgeBridgeError("profile_driver_closed")
                     driver.local_setup("open_service", {})

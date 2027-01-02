@@ -8,6 +8,8 @@ from pathlib import Path
 from typing import Optional
 
 
+from src.runtime_paths import HOME_ROOT
+
 _LOG_PATH: Optional[Path] = None
 
 
@@ -16,7 +18,7 @@ def setup_discord_logging(project_root: Path | None = None) -> Path:
     global _LOG_PATH
 
     if project_root is None:
-        project_root = Path(__file__).resolve().parents[2]
+        project_root = HOME_ROOT
 
     from src.utils.log_layout import get_log_layout
     from src.utils.log_housekeeping import run_log_housekeeping

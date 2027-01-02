@@ -2,9 +2,10 @@
 
 import { AppSelect } from "@/components/ui/app-select";
 
-import { useState, useCallback, useEffect } from "react";
+import { useState, useCallback } from "react";
 import useSWR from "swr";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { SettingsDisclosure } from "./settings-disclosure";
+import { SettingsInlineNotice, describeSettingsReadError, describeSettingsSaveError } from "./settings-connection";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -18,25 +19,13 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import {
-  Tooltip,
-  TooltipContent,
-  TooltipProvider,
-  TooltipTrigger,
-} from "@/components/ui/tooltip";
-import {
   Wand2,
-  ChevronDown,
-  ChevronUp,
   Plus,
   Pencil,
   Trash2,
   Loader2,
   TestTube,
-  Video,
 } from "lucide-react";
-import { SkillRecorderDialog } from "@/components/skills/skill-recorder-dialog";
-import { SkillProposalReview } from "@/components/skills/skill-proposal-review";
-import { isScreenRecordingSupported } from "@/lib/skill-recording";
 
 interface Skill {
   name: string;
@@ -59,19 +48,16 @@ async function pyFetch<T = unknown>(path: string, init?: RequestInit): Promise<T
   return res.json();
 }
 
+const SKILLS_PAGE_SIZE = 10;
+
 export function SkillsSection() {
   const confirm = useConfirm();
   // スキル一覧（サーバー状態）は SWR で管理。取得タイミングは従来どおり
   // 呼び出し側（トグル/更新/保存・削除後）で駆動するため自動 revalidation は無効化する。
-  const { data: skills = [], mutate: mutateSkills } = useSWR<Skill[]>(
+  const { data: skills = [], error: skillsError, mutate: mutateSkills } = useSWR<Skill[]>(
     "settings/skills",
-    async () => {
-      try {
-        return (await pyFetch<{ skills: Skill[] }>("/skills")).skills || [];
-      } catch {
-        return [];
-      }
-    },
+    // A failed read must not look like 「スキルが登録されていません」: let it throw and show the failure.
+    async () => (await pyFetch<{ skills: Skill[] }>("/skills")).skills || [],
     {
       revalidateOnMount: false,
       revalidateOnFocus: false,
@@ -87,13 +73,9 @@ export function SkillsSection() {
   const [isNew, setIsNew] = useState(false);
   const [saving, setSaving] = useState(false);
   const [testResult, setTestResult] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string | null>(null);
   const [deleting, setDeleting] = useState<string | null>(null);
-  const [recorderOpen, setRecorderOpen] = useState(false);
-  // 画面録画対応可否はクライアントでのみ判定する（SSR ミスマッチ回避）。
-  const [recordingSupported, setRecordingSupported] = useState(false);
-  useEffect(() => {
-    setRecordingSupported(isScreenRecordingSupported());
-  }, []);
+  const [visibleCount, setVisibleCount] = useState(SKILLS_PAGE_SIZE);
 
   // フォーム状態
   const [formName, setFormName] = useState("");
@@ -107,15 +89,20 @@ export function SkillsSection() {
     setLoading(true);
     try {
       await mutateSkills();
+    } catch {
+      // The failure is shown from `skillsError`.
     } finally {
       setLoading(false);
     }
   }, [mutateSkills]);
 
-  const handleToggle = useCallback(() => {
-    if (!expanded && skills.length === 0) fetchSkills();
-    setExpanded((v) => !v);
-  }, [expanded, skills.length, fetchSkills]);
+  const handleOpenChange = useCallback(
+    (next: boolean) => {
+      if (next && skills.length === 0) fetchSkills();
+      setExpanded(next);
+    },
+    [skills.length, fetchSkills],
+  );
 
   const openEditor = useCallback((skill: Skill | null) => {
     if (skill) {
@@ -136,12 +123,14 @@ export function SkillsSection() {
       setFormTags("");
     }
     setTestResult(null);
+    setSaveError(null);
     setEditSkill(skill || ({ name: "" } as Skill));
   }, []);
 
   const handleSave = useCallback(async () => {
     if (!formName.trim()) return;
     setSaving(true);
+    setSaveError(null);
     try {
       const body = {
         name: formName.trim(),
@@ -171,7 +160,7 @@ export function SkillsSection() {
       setEditSkill(null);
       await fetchSkills();
     } catch (err) {
-      alert(err instanceof Error ? err.message : "保存に失敗しました");
+      setSaveError(describeSettingsSaveError(err, "保存に失敗しました"));
     } finally {
       setSaving(false);
     }
@@ -212,7 +201,7 @@ export function SkillsSection() {
       );
       setTestResult(data.rendered);
     } catch (err) {
-      setTestResult(`エラー: ${err instanceof Error ? err.message : String(err)}`);
+      setTestResult(`エラー: ${describeSettingsSaveError(err, "テストに失敗しました")}`);
     }
   }, [formName]);
 
@@ -220,91 +209,56 @@ export function SkillsSection() {
     manual: "手動",
     auto: "自動",
     keyword: "キーワード",
+    both: "両方",
   };
 
   return (
     <>
-      <Card size="sm" className="rounded-md border-border dark:border-[#333335] bg-card dark:bg-[#1a1a1b] py-0">
-        <CardHeader
-          className="cursor-pointer select-none"
-          role="button"
-          tabIndex={0}
-          aria-expanded={expanded}
-          data-settings-target-activation="skills"
-          onClick={handleToggle}
-          onKeyDown={(event) => {
-            if (event.key === "Enter" || event.key === " ") {
-              event.preventDefault();
-              handleToggle();
-            }
-          }}
-        >
-          <CardTitle className="flex items-center justify-between text-sm">
-            <span className="flex items-center gap-2">
-              <Wand2 className="size-4" />
-              スキル管理
-              {skills.length > 0 && (
-                <Badge variant="secondary" className="text-[10px]">
-                  {skills.length}件
-                </Badge>
-              )}
-            </span>
-            {expanded ? (
-              <ChevronUp className="size-4" />
-            ) : (
-              <ChevronDown className="size-4" />
-            )}
-          </CardTitle>
-        </CardHeader>
+      <SettingsDisclosure
+        title="スキル管理"
+        icon={<Wand2 className="size-4" />}
+        summary={
+          skills.length > 0 ? (
+            <Badge variant="secondary" className="text-[10px]">
+              {skills.length}件
+            </Badge>
+          ) : undefined
+        }
+        id="skills"
+        targetId="skills"
+        open={expanded}
+        onOpenChange={handleOpenChange}
+      >
         {expanded && (
-          <CardContent className="space-y-3">
+          <>
             <div className="flex items-center justify-between">
               <Button variant="outline" size="sm" onClick={fetchSkills}>
                 更新
               </Button>
-              <div className="flex gap-2">
-                <TooltipProvider>
-                  <Tooltip>
-                    <TooltipTrigger
-                      render={
-                        <span className={recordingSupported ? "" : "cursor-not-allowed"} />
-                      }
-                    >
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        onClick={() => setRecorderOpen(true)}
-                        disabled={!recordingSupported}
-                      >
-                        <Video className="size-3 mr-1" />
-                        録画して作成
-                      </Button>
-                    </TooltipTrigger>
-                    {!recordingSupported && (
-                      <TooltipContent>
-                        このブラウザは画面録画に対応していません。
-                      </TooltipContent>
-                    )}
-                  </Tooltip>
-                </TooltipProvider>
-                <Button size="sm" onClick={() => openEditor(null)}>
-                  <Plus className="size-3 mr-1" />
-                  新規作成
-                </Button>
-              </div>
+              <Button size="sm" onClick={() => openEditor(null)}>
+                <Plus className="size-3 mr-1" />
+                新規作成
+              </Button>
             </div>
             {loading ? (
               <div className="flex items-center gap-2 text-sm text-muted-foreground">
                 <Loader2 className="size-3 animate-spin" />
                 取得中...
               </div>
+            ) : skillsError && skills.length === 0 ? (
+              <SettingsInlineNotice
+                tone="error"
+                action={{ label: "再読み込み", onClick: () => void fetchSkills() }}
+              >
+                {describeSettingsReadError(skillsError, "スキル一覧")}
+              </SettingsInlineNotice>
             ) : skills.length === 0 ? (
               <p className="text-sm text-muted-foreground">
                 スキルが登録されていません
               </p>
             ) : (
-              <div className="max-h-80 space-y-2 overflow-auto">
-                {skills.map((skill) => (
+              <div className="space-y-2">
+                {skills.slice(0, visibleCount).map((skill) => (
                   <div
                     key={skill.name}
                     className="flex items-start justify-between rounded-md border p-2.5"
@@ -354,15 +308,22 @@ export function SkillsSection() {
                     </div>
                   </div>
                 ))}
+                {skills.length > visibleCount && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="w-full"
+                    onClick={() => setVisibleCount((count) => count + SKILLS_PAGE_SIZE)}
+                  >
+                    もっと見る（残り {skills.length - visibleCount} 件）
+                  </Button>
+                )}
               </div>
             )}
-
-            <div className="border-t pt-3">
-              <SkillProposalReview onSkillChanged={fetchSkills} />
-            </div>
-          </CardContent>
+          </>
         )}
-      </Card>
+      </SettingsDisclosure>
 
       {/* 編集ダイアログ */}
       <Dialog open={!!editSkill} onOpenChange={(v) => !v && setEditSkill(null)}>
@@ -435,6 +396,9 @@ export function SkillsSection() {
                 {testResult}
               </div>
             )}
+            {saveError && (
+              <SettingsInlineNotice tone="error">{saveError}</SettingsInlineNotice>
+            )}
             <div className="flex items-center justify-between">
               {!isNew && (
                 <Button variant="outline" size="sm" onClick={handleTest}>
@@ -459,13 +423,6 @@ export function SkillsSection() {
           </div>
         </DialogContent>
       </Dialog>
-
-      {/* 録画してスキルを作成 */}
-      <SkillRecorderDialog
-        open={recorderOpen}
-        onOpenChange={setRecorderOpen}
-        onSaved={fetchSkills}
-      />
     </>
   );
 }

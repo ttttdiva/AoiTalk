@@ -29,19 +29,6 @@ _STAGES = {"scope_selection", "relevance_decision", "context_budget"}
 _STATUSES = {"running", "completed", "disabled", "skipped", "blocked", "failed", "cancelled"}
 
 
-def decision_status(meta: dict[str, Any]) -> str:
-    if meta.get("engine") == "jev":
-        return "completed"
-    reason = meta.get("reason")
-    if reason == "disabled":
-        return "disabled"
-    if reason in {"not_applicable", "local_only", "no_egress_candidates"}:
-        return "skipped"
-    if reason in {"ExternalProviderBlocked", "PrivacyError", "external_provider_blocked", "privacy_blocked"}:
-        return "blocked"
-    return "failed"
-
-
 def _number(value: Any) -> float | None:
     if type(value) not in (float, int) or not math.isfinite(value):
         return None
@@ -77,7 +64,7 @@ def bounded_candidates(rows: Any) -> list[dict[str, Any]]:
         item = {"memory_id": identifier, "version": version,
                 "scope": scope, "candidate_rank": rank, "selected": row.get("selected") is True,
                 "selection_reason": row.get("selection_reason") if isinstance(row.get("selection_reason"), str) and row.get("selection_reason") in {
-                    "pinned", "keyword_and_scope_match", "semantic_match", "scope_priority", "context_budget_exceeded", "jev_low_relevance", "jev_not_evaluated"
+                    "pinned", "keyword_and_scope_match", "semantic_match", "scope_priority", "context_budget_exceeded", "jev_low_relevance", "jev_not_evaluated", "d1_low_relevance", "d1_not_evaluated"
                 } else None}
         for key in ("weighted_score", "jev_relevance"):
             value = _number(row.get(key))
@@ -95,10 +82,10 @@ def bounded_stage(payload: Any) -> dict[str, Any] | None:
         return None
     stage, status, engine = payload.get("stage"), payload.get("status"), payload.get("engine")
     if (not all(isinstance(value, str) for value in (stage, status, engine))
-            or stage not in _STAGES or status not in _STATUSES or engine not in {"host", "jev", "eg2"}):
+            or stage not in _STAGES or status not in _STATUSES or engine not in {"host", "jev", "gemini-decision-2", "d1-2b", "torchcast-decision-4b-v1.3", "eg2"}):
         return None
     if stage == "relevance_decision":
-        if status in {"running", "completed"} and engine != "jev":
+        if status in {"running", "completed"} and engine not in {"jev", "gemini-decision-2", "d1-2b", "torchcast-decision-4b-v1.3"}:
             return None
     elif stage == "scope_selection" and engine not in {"host", "eg2"}:
         return None

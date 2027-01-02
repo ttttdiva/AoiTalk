@@ -4,8 +4,9 @@ Antigravity CLI backend implementation.
 Usage: agy [--dangerously-skip-permissions] [--model MODEL] -p "prompt"
 Docs: https://antigravity.google/docs/cli-reference
 
-Antigravity CLI does not expose runtime MCP flags; configure plugins and MCP
-servers in Antigravity's native settings.
+Antigravity CLI has no MCP flag. It reads the MCP servers of a workspace from
+``<workspace>/.agents/mcp_config.json``; a card or a conversation gets its own
+that way (``src.jobs.executors.tool_bridge.prepare_cli``).
 """
 
 from __future__ import annotations
@@ -17,13 +18,20 @@ import os
 import re
 import tempfile
 import time
+from contextlib import nullcontext
+from contextvars import ContextVar
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple, Iterator
 
 from .base import (CLIBackendBase, CLIEventCallback, CLIInvocationOptions,
                    CLISessionCapabilities)
 
 logger = logging.getLogger(__name__)
+
+_active_disable_native_tools: ContextVar[bool] = ContextVar(
+    "antigravity_disable_native_tools",
+    default=False,
+)
 
 
 class AntigravityCLIBackend(CLIBackendBase):
@@ -31,6 +39,7 @@ class AntigravityCLIBackend(CLIBackendBase):
 
     scoped_execution_delegate = True
     provider_state_root_supported = True
+    supports_isolated_chat_lane = True
 
     prompt_stdin_supported = False
     direct_prompt_max_length = 24000
@@ -61,6 +70,7 @@ class AntigravityCLIBackend(CLIBackendBase):
 
     def __init__(self, model: Optional[str] = None):
         self._model = model
+        self.subscription_quota_only = False
         self._active_add_dirs: List[str] = []
         self._active_print_timeout: Optional[str] = None
         super().__init__()
@@ -88,8 +98,16 @@ class AntigravityCLIBackend(CLIBackendBase):
         )
 
     def extract_native_session_id(self, raw_output: str) -> Optional[str]:
-        """Extract only Antigravity's explicit ``conversation_id`` field."""
+        return self.explicit_conversation_id(raw_output) or super().extract_native_session_id(raw_output)
 
+    @staticmethod
+    def explicit_conversation_id(raw_output: str) -> Optional[str]:
+        """Return the first explicit ID for existing native session callers."""
+        return next(AntigravityCLIBackend._explicit_conversation_ids(raw_output), None)
+
+    @staticmethod
+    def _explicit_conversation_ids(raw_output: str) -> Iterator[str]:
+        """Inspect all explicit IDs; ordinary output is never conversation proof."""
         import json as _json
 
         for line in str(raw_output or "").splitlines():
@@ -101,13 +119,12 @@ class AntigravityCLIBackend(CLIBackendBase):
                 continue
             value = event.get("conversation_id")
             if isinstance(value, str) and value.strip():
-                return value.strip()
+                yield value.strip()
             result = event.get("result")
             if isinstance(result, dict):
                 value = result.get("conversation_id")
                 if isinstance(value, str) and value.strip():
-                    return value.strip()
-        return super().extract_native_session_id(raw_output)
+                    yield value.strip()
 
     def validate_invocation_options(self, options: CLIInvocationOptions) -> None:
         super().validate_invocation_options(options)
@@ -244,6 +261,75 @@ class AntigravityCLIBackend(CLIBackendBase):
                 return "Antigravity CLI reports a failed tool action"
         return ""
 
+    @staticmethod
+    def _called(step: dict, info: dict) -> tuple[str, dict]:
+        """The tool of a step. A tool of an MCP server is called through one of agy's own; its own name counts."""
+        tool = str(step.get("tool_name") or info.get("name") or "")
+        args = info.get("parameters") if isinstance(info.get("parameters"), dict) else {}
+        if tool == "call_mcp_tool" and args.get("ToolName"):
+            inner = args.get("Arguments")
+            server = str(args.get("ServerName") or "unknown")
+            server = "aoitalk" if server == "aoitalk_chat" else server  # The same tools, see tool_bridge.
+            return (f"mcp__{server}__{args['ToolName']}", inner if isinstance(inner, dict) else {})
+        return tool or "tool", args
+
+    @staticmethod
+    def job_tool_actions(raw_output: str) -> list[tuple[str, dict, bool, str, bool | None]]:
+        """Return native tool receipts, with a distinct value for unknown execution."""
+        actions = []
+        rejected = {"DENIED", "PERMISSION_DENIED", "REJECTED", "APPROVAL_REQUIRED"}
+        failed = {"ERROR", "FAILED", "FAILURE", "CANCELLED", "CANCELED"} | rejected
+        succeeded = {"DONE", "SUCCESS", "SUCCEEDED"}
+        for line in raw_output.splitlines():
+            try:
+                event = json.loads(line)
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(event, dict):
+                continue
+            event_name = str(event.get("event") or event.get("type") or "").lower()
+            if event_name == "result":
+                result = event.get("result") if isinstance(event.get("result"), dict) else event
+                for key in ("denied_actions", "permission_denials"):
+                    denials = result.get(key)
+                    if not isinstance(denials, list):
+                        continue
+                    for denial in denials:
+                        record = denial if isinstance(denial, dict) else {}
+                        name = record.get("tool_name") or record.get("action") or record.get("name")
+                        args = next((record[k] for k in ("arguments", "parameters", "input")
+                                     if isinstance(record.get(k), dict)), {})
+                        detail = record.get("message") or record.get("reason") or "Tool call denied by the CLI"
+                        actions.append((str(name or ""), args, False, str(detail), False))
+                continue
+            step = event.get("step_update")
+            if not isinstance(step, dict) or str(step.get("step_type") or "").lower() != "tool":
+                if event_name in {"tool_error", "tool_failed", "tool_denied", "permission_denied", "approval_required"}:
+                    refused = event_name in {"tool_denied", "permission_denied", "approval_required"}
+                    args = event.get("arguments") if isinstance(event.get("arguments"), dict) else {}
+                    action = str(event.get("tool_name") or "")
+                    actions.append((action, args, False, str(event.get("message") or event_name), False if refused else None))
+                continue
+            info = step.get("tool_info") if isinstance(step.get("tool_info"), dict) else {}
+            state = str(step.get("state") or "").upper()
+            status = str(info.get("status") or "").upper()
+            if state not in (succeeded | failed) and status not in failed:
+                continue
+            tool, args = AntigravityCLIBackend._called(step, info)
+            error = info.get("error")
+            error_type = str(error.get("type") or "").upper() if isinstance(error, dict) else ""
+            refused = bool({state, status, error_type} & rejected)
+            detail = "\n".join(json.dumps(x, ensure_ascii=False) if isinstance(x, dict) else str(x)
+                               for x in (info.get("output"), error) if x)
+            ok = state in succeeded and status not in failed and not error
+            executed = False if refused else True if ok or info.get("output") else None
+            actions.append((tool, args, ok, detail, executed))
+        return actions
+
+    def validate_job_success_output(self, raw_output: str, stderr: str) -> Optional[str]:
+        """Validate the Job transport's final response."""
+        return self.validate_success_output(raw_output, stderr, job_turn=True)
+
     def _permission_denial_description(self) -> str:
         self._set_cli_diagnostic(
             status="failed", state="failed", error_code="agy_permission_denied",
@@ -319,7 +405,7 @@ class AntigravityCLIBackend(CLIBackendBase):
             return f"{seconds}s", seconds + self._process_timeout_grace_seconds
         return f"{max(int(timeout) - 2, 1)}s", timeout
 
-    def validate_success_output(self, raw_output: str, stderr: str) -> Optional[str]:
+    def validate_success_output(self, raw_output: str, stderr: str, *, job_turn: bool = False) -> Optional[str]:
         """Require a terminal result for NDJSON, rejecting partial success."""
 
         import json as _json
@@ -328,9 +414,10 @@ class AntigravityCLIBackend(CLIBackendBase):
         errors: list[str] = []
         saw_stream_event = False
         saw_terminal_result = False
-        if self._permission_denial_detail(raw_output, stderr):
+        terminal = None
+        if not job_turn and self._permission_denial_detail(raw_output, stderr):
             return self._permission_denial_description()
-        if self._failed_tool_action_detail(raw_output):
+        if not job_turn and self._failed_tool_action_detail(raw_output):
             self._set_cli_diagnostic(
                 status="failed", state="failed", error_code="agy_tool_action_failed",
             )
@@ -345,11 +432,14 @@ class AntigravityCLIBackend(CLIBackendBase):
                 continue
             if not isinstance(event, dict):
                 continue
-            event_name = str(event.get("event") or "").lower()
+            event_name = str(event.get("event") or event.get("type") or "").lower()
             if event_name in {"init", "step_update"}:
                 saw_stream_event = True
             if event_name == "result":
                 saw_terminal_result = True
+                terminal = event.get("result") if isinstance(event.get("result"), dict) else event
+            if job_turn and event_name not in {"result", "error"}:
+                continue
             result = event.get("result") if isinstance(event.get("result"), dict) else event
             status = result.get("status") if isinstance(result, dict) else None
             if status:
@@ -373,6 +463,16 @@ class AntigravityCLIBackend(CLIBackendBase):
                     error_code=f"agy_status_{status.lower()}",
                 )
             return self._failure_description(detail, status=status)
+        if job_turn and saw_terminal_result and (
+            not isinstance(terminal, dict)
+            or str(terminal.get("status") or "").upper() != "SUCCESS"
+            or not isinstance(terminal.get("response"), str)
+            or not terminal["response"].strip()
+        ):
+            self._set_cli_diagnostic(
+                status="failed", state="failed", error_code="agy_result_invalid",
+            )
+            return "Antigravity CLI の最終 result が有効な応答を含んでいません。"
         if saw_stream_event and not saw_terminal_result:
             self._set_cli_diagnostic(
                 status="failed", state="failed", error_code="agy_result_missing",
@@ -398,36 +498,51 @@ class AntigravityCLIBackend(CLIBackendBase):
             )
             return
 
+    @staticmethod
+    def _active_run_scope() -> Any | None:
+        # The isolated chat lane must never mount the caller's scope.
+        if _active_disable_native_tools.get():
+            return None
+        return CLIBackendBase._active_run_scope()
+
     def get_cli_command(self, prompt: str) -> List[str]:
         """Build an Antigravity CLI print-mode command."""
+        disable_native_tools = _active_disable_native_tools.get()
         # Always request typed result events.  Plain text can hide provider
         # ERROR and incomplete upstream turns as apparent success.
         cmd = [self._agy_bin(), "--output-format", "stream-json"]
+        if self.subscription_quota_only:
+            # Override only this invocation; the user's interactive CLI keeps
+            # its saved preference for credits after baseline quota exhaustion.
+            cmd.extend(["--settings", '{"useG1Credits":false}'])
 
         options = self.get_invocation_options()
-        if options is not None:
+        if disable_native_tools:
+            cmd.extend(["--mode", "plan", "--sandbox", "--disable-slash-commands"])
+        elif options is not None:
             policy = options.effective_approval_policy
             # Native default preserves Antigravity's saved permission rules.
             # accept_edits only auto-approves file edits; it does not grant
             # shell or network access.
-            if policy == "standard":
-                cmd.extend(["--mode", "default"])
-            elif policy == "accept_edits":
+            # Current agy supports plan, auto, and accept-edits; the
+            # default is selected by omitting --mode, not by passing "default".
+            if policy == "accept_edits":
                 cmd.extend(["--mode", "accept-edits"])
         elif self._truthy_env("AGY_AUTO_APPROVE", default=False):
             # Legacy callers can opt into broad approvals explicitly. Never
             # turn them on just because the environment variable is absent.
             cmd.append("--dangerously-skip-permissions")
 
-        if options is not None:
-            sandbox = options.sandbox
-            sandbox_enabled = isinstance(sandbox, bool) and sandbox
-            if isinstance(sandbox, str):
-                sandbox_enabled = sandbox.strip().lower() in {"enabled", "true", "on", "sandbox"}
-            if sandbox_enabled:
+        if not disable_native_tools:
+            if options is not None:
+                sandbox = options.sandbox
+                sandbox_enabled = isinstance(sandbox, bool) and sandbox
+                if isinstance(sandbox, str):
+                    sandbox_enabled = sandbox.strip().lower() in {"enabled", "true", "on", "sandbox"}
+                if sandbox_enabled:
+                    cmd.append("--sandbox")
+            elif self._truthy_env("AGY_SANDBOX", default=False):
                 cmd.append("--sandbox")
-        elif self._truthy_env("AGY_SANDBOX", default=False):
-            cmd.append("--sandbox")
 
         if options is not None:
             model = str(options.model or "").strip()
@@ -454,7 +569,9 @@ class AntigravityCLIBackend(CLIBackendBase):
         # repository) inside the scoped WSL namespace.  Keep it only for the
         # ordinary unscoped desktop path.
         log_file = (
-            None if self._active_run_scope() is not None else os.getenv("AGY_LOG_FILE")
+            None
+            if (disable_native_tools or self._active_run_scope() is not None)
+            else os.getenv("AGY_LOG_FILE")
         )
         if log_file:
             cmd.extend(["--log-file", str(log_file)])
@@ -537,6 +654,74 @@ class AntigravityCLIBackend(CLIBackendBase):
             return ""
         return output
 
+    def stream_line_events(self, line: str) -> List[Tuple[str, Dict[str, Any]]]:
+        """Antigravity の ``step_update`` を出来事にする（仕事の途中経過の保存用）。
+
+        チャットの ``handle_stream_output_line`` は本文の断片を逐次表示に流すだけなので、ここでは
+        ``agent_response`` の断片を工程（``step_index``）ごとに 1 発言へまとめ、``tool`` の工程を
+        ツールの開始・終了にする。断片そのものは返さない。
+        """
+        try:
+            event = json.loads(str(line or "").strip())
+        except (TypeError, json.JSONDecodeError):
+            return []
+        if not isinstance(event, dict):
+            return []
+        buffers = self.__dict__.setdefault("_transcript_text", {})
+        name = str(event.get("event") or event.get("type") or "").strip().lower()
+        if name == "result":
+            result = event.get("result") if isinstance(event.get("result"), dict) else event
+            status = str(result.get("status") or "").lower()
+            if status and status not in {"success", "succeeded", "done"}:
+                message = str(result.get("error") or result.get("message") or status)
+                return [("status_update", {"status": f"antigravity_{status}_error", "message": message})]
+            return []
+        step = event.get("step_update")
+        if not isinstance(step, dict):
+            return []
+        index = step.get("step_index")
+        step_type = str(step.get("step_type") or "").lower()
+        state = str(step.get("state") or "").upper()
+        if step_type == "agent_response":
+            delta = step.get("text_delta")
+            if isinstance(delta, str) and delta:
+                buffers[index] = buffers.get(index, "") + delta
+            if state in {"DONE", "ERROR", "CANCELLED"}:
+                text = buffers.pop(index, "").strip()
+                if text:
+                    return [("assistant_text", {"text": text, "round": index})]
+            return []
+        if step_type == "tool":
+            info = step.get("tool_info") if isinstance(step.get("tool_info"), dict) else {}
+            tool, args = self._called(step, info)
+            operation_id = f"step-{index}"
+            if state in {"ACTIVE", "RUNNING", "PENDING"}:
+                return [("tool_start", {"tool": tool, "tool_args": args, "operation_id": operation_id})]
+            if state in {"DONE", "ERROR", "CANCELLED", "FAILED"}:
+                output = info.get("output")
+                error = info.get("error") or ("" if state == "DONE" else f"tool {state.lower()}")
+                result: Dict[str, Any] = {"tool": tool, "arguments": args,
+                                          "output": output if isinstance(output, str) else json.dumps(output, ensure_ascii=False) if output else "",
+                                          "error": error if isinstance(error, str) else json.dumps(error, ensure_ascii=False)}
+                data: Dict[str, Any] = {"tool": tool, "tool_args": args, "operation_id": operation_id, "tool_result": result}
+                duration = step.get("duration_seconds")
+                if isinstance(duration, (int, float)) and not isinstance(duration, bool):
+                    data["duration_ms"] = int(duration * 1000)
+                return [("tool_end", data)]
+        return []
+
+    def flush_stream_events(self) -> List[Tuple[str, Dict[str, Any]]]:
+        """中断等で ``DONE`` を迎える前に終わった ``agent_response`` の断片を取り出す。"""
+        buffers = self.__dict__.get("_transcript_text")
+        if not isinstance(buffers, dict) or not buffers:
+            return []
+        events: List[Tuple[str, Dict[str, Any]]] = []
+        for index in list(buffers.keys()):
+            text = str(buffers.pop(index, "") or "").strip()
+            if text:
+                events.append(("assistant_text", {"text": text, "round": index}))
+        return events
+
     def handle_stream_output_line(
         self,
         line: str,
@@ -585,6 +770,7 @@ class AntigravityCLIBackend(CLIBackendBase):
         native_session_id: Optional[str] = None,
         native_session_action: str = "stateless",
         ephemeral: Optional[bool] = None,
+        disable_native_tools: bool = False,
         invocation_options: Optional[CLIInvocationOptions] = None,
     ) -> Tuple[bool, str]:
         """Execute Antigravity print mode.
@@ -593,86 +779,106 @@ class AntigravityCLIBackend(CLIBackendBase):
         does not accept stdin as the prompt source. Very long prompts are
         written to a workspace temp file and the CLI is asked to read it.
         """
-        options = invocation_options
-        if options is not None and options.cwd is not None:
-            cwd = Path(options.cwd)
-        raw_prompt = bool(options.raw_prompt) if options is not None else False
-        combined_prompt = (
-            prompt if raw_prompt else self._combine_prompt(prompt, system_context)
-        )
-        prompt_cleanup: Optional[Callable[[], None]] = None
-
-        scoped = self._active_run_scope()
-        print_timeout, effective_timeout = self._resolve_print_timeouts(timeout)
-        if scoped is not None:
-            # Never create the historical profile/temp workspace for a trusted
-            # repository worker: those paths are outside the WSL mount and
-            # would make the provider's ``--add-dir`` escape ambiguous.
-            try:
-                scoped_cwd = scoped.assert_command_cwd_allowed(
-                    scoped.canonical_root if cwd is None else cwd
-                )
-            except Exception as exc:
-                return False, f"Antigravity CLI scoped execution denied: {exc}"
-            self._active_print_timeout = print_timeout
-            self._active_add_dirs = []
-            try:
-                return super().execute_prompt(
-                    combined_prompt,
-                    cwd=scoped_cwd,
-                    timeout=effective_timeout,
-                    extra_args=extra_args,
-                    system_context=None,
-                    event_callback=event_callback,
-                    native_session_id=native_session_id,
-                    native_session_action=native_session_action,
-                    ephemeral=ephemeral,
-                    invocation_options=options,
-                )
-            finally:
-                self._active_print_timeout = None
-                self._active_add_dirs = []
-
-        if len(combined_prompt) > self.direct_prompt_max_length and options is None:
-            combined_prompt, prompt_cleanup = self._prompt_file_instruction(
-                combined_prompt,
-                cwd,
-            )
-
-        if options is not None:
-            execution_cwd, add_dirs = cwd, []
-        else:
-            execution_cwd, add_dirs = self._execution_workspace(cwd)
-        started_at = time.time()
-        self._active_print_timeout = print_timeout
-        self._active_add_dirs = add_dirs
+        disable_native_tools_token = None
+        if disable_native_tools:
+            if invocation_options is not None or native_session_action != "stateless":
+                raise ValueError("isolated Chat requires a stateless invocation")
+            disable_native_tools_token = _active_disable_native_tools.set(True)
         try:
-            success, output = super().execute_prompt(
-                combined_prompt,
-                cwd=execution_cwd,
-                timeout=effective_timeout,
-                extra_args=extra_args,
-                system_context=None,
-                event_callback=event_callback,
-                native_session_id=native_session_id,
-                native_session_action=native_session_action,
-                ephemeral=ephemeral,
-                invocation_options=options,
+            options = invocation_options
+            if options is not None and options.cwd is not None:
+                cwd = Path(options.cwd)
+            raw_prompt = bool(options.raw_prompt) if options is not None else False
+            combined_prompt = (
+                prompt if raw_prompt else self._combine_prompt(prompt, system_context)
             )
-            if success and not output.strip():
-                recovered_output = self._recover_output_from_transcript(started_at)
-                if recovered_output:
-                    logger.info(
-                        "[Antigravity CLI] Recovered empty print-mode stdout from transcript"
+            prompt_cleanup: Optional[Callable[[], None]] = None
+
+            scoped = self._active_run_scope()
+            print_timeout, effective_timeout = self._resolve_print_timeouts(timeout)
+            if scoped is not None:
+                # Never create the historical profile/temp workspace for a trusted
+                # repository worker: those paths are outside the WSL mount and
+                # would make the provider's ``--add-dir`` escape ambiguous.
+                try:
+                    scoped_cwd = scoped.assert_command_cwd_allowed(
+                        scoped.canonical_root if cwd is None else cwd
                     )
-                    return True, recovered_output
-                return False, self._empty_output_diagnostic(started_at)
-            return success, output
+                except Exception as exc:
+                    return False, f"Antigravity CLI scoped execution denied: {exc}"
+                self._active_print_timeout = print_timeout
+                self._active_add_dirs = []
+                try:
+                    return super().execute_prompt(
+                        combined_prompt,
+                        cwd=scoped_cwd,
+                        timeout=effective_timeout,
+                        extra_args=extra_args,
+                        system_context=None,
+                        event_callback=event_callback,
+                        native_session_id=native_session_id,
+                        native_session_action=native_session_action,
+                        ephemeral=ephemeral,
+                        invocation_options=options,
+                    )
+                finally:
+                    self._active_print_timeout = None
+                    self._active_add_dirs = []
+
+            isolated = (
+                tempfile.TemporaryDirectory(prefix="aoitalk-chat-")
+                if disable_native_tools
+                else nullcontext(None)
+            )
+            with isolated as isolated_dir:
+                prompt_cwd = Path(isolated_dir) if isolated_dir else cwd
+                if len(combined_prompt) > self.direct_prompt_max_length and options is None:
+                    combined_prompt, prompt_cleanup = self._prompt_file_instruction(
+                        combined_prompt,
+                        prompt_cwd,
+                    )
+
+                if disable_native_tools:
+                    execution_cwd, add_dirs = Path(isolated_dir), []
+                elif options is not None:
+                    execution_cwd, add_dirs = cwd, []
+                else:
+                    execution_cwd, add_dirs = self._execution_workspace(cwd)
+                started_at = time.time()
+                self._active_print_timeout = print_timeout
+                self._active_add_dirs = add_dirs
+                try:
+                    success, output = super().execute_prompt(
+                        combined_prompt,
+                        cwd=execution_cwd,
+                        timeout=effective_timeout,
+                        extra_args=[] if disable_native_tools else extra_args,
+                        system_context=None,
+                        event_callback=event_callback,
+                        native_session_id=None if disable_native_tools else native_session_id,
+                        native_session_action=(
+                            "stateless" if disable_native_tools else native_session_action
+                        ),
+                        ephemeral=True if disable_native_tools else ephemeral,
+                        invocation_options=options,
+                    )
+                    if success and not output.strip():
+                        recovered_output = self._recover_output_from_transcript(started_at)
+                        if recovered_output:
+                            logger.info(
+                                "[Antigravity CLI] Recovered empty print-mode stdout from transcript"
+                            )
+                            return True, recovered_output
+                        return False, self._empty_output_diagnostic(started_at)
+                    return success, output
+                finally:
+                    self._active_print_timeout = None
+                    self._active_add_dirs = []
+                    if prompt_cleanup:
+                        prompt_cleanup()
         finally:
-            self._active_print_timeout = None
-            self._active_add_dirs = []
-            if prompt_cleanup:
-                prompt_cleanup()
+            if disable_native_tools_token is not None:
+                _active_disable_native_tools.reset(disable_native_tools_token)
 
     def prepare_image_attachment(
         self, image_data: Dict[str, Any], cwd: Optional[Path] = None

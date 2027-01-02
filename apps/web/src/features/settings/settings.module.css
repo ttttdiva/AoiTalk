@@ -1,0 +1,373 @@
+.portrait { object-fit: cover; border-radius: 50%; flex: none; }
+.attributes {
+  display: grid;
+  grid-template-columns: minmax(9rem, 13rem) minmax(0, 1fr);
+  align-items: center;
+  gap: 8px 16px;
+  margin-bottom: 12px;
+}
+.attributes dt, .row span { font-size: var(--text-support); color: var(--muted-foreground); }
+.attributes dd { min-width: 0; font-size: var(--text-item); }
+.attributes label { padding: 0; max-width: 14rem; }
+.form { display: grid; gap: 10px; align-items: start; }
+.form label:not(.check) { display: grid; gap: 6px; max-width: 26rem; font-size: var(--text-support); }
+.form button { justify-self: start; }
+.check, .toolbar, .row { display: flex; align-items: center; gap: 8px 10px; flex-wrap: wrap; }
+.toolbar { margin-block: 8px; }
+.row { padding-block: 6px; border-bottom: 1px solid color-mix(in srgb, var(--border) 60%, transparent); font-variant-numeric: tabular-nums; }
+.row > strong { flex: 1 1 13rem; }
+.row span { min-width: 0; }
+.row > div { display: grid; gap: 4px; flex: 1 1 18rem; }
+.row p { font-size: var(--text-support); }
+.row button { padding: 4px 10px; }
+.row button:disabled { opacity: .65; }
+.group { margin-block: 8px; }
+.value { font-variant-numeric: tabular-nums; }
+.toolbar button[aria-pressed='true'], .toolbar button[aria-selected='true'], .row button[aria-checked='true'] {
+  background: var(--accent);
+  color: var(--accent-foreground);
+  border-color: var(--primary);
+}
+
+.output { white-space: pre-wrap; overflow-wrap: anywhere; }
+.form textarea { resize: vertical; }
+textarea.recordText { field-sizing: content; overflow-wrap: anywhere; }
+
+.creditCard { padding: 6px 0; margin-block: 6px; display: grid; gap: 8px; }
+.badges { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.badge, .badgeOpen, .badgeClosed {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: var(--text-label);
+  font-weight: 600;
+  border: 1px solid var(--border);
+  background: var(--muted);
+  color: var(--foreground);
+}
+.badgeOpen { background: var(--accent); color: var(--accent-foreground); border-color: var(--primary); }
+.badgeClosed { background: var(--muted); color: var(--destructive); border-color: color-mix(in srgb, var(--destructive) 55%, var(--border)); }
+.stopReason { color: var(--destructive); font-size: var(--text-label); font-weight: 500; margin-top: 4px; }
+.metricGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
+  gap: 12px;
+  padding-block: 6px;
+  border-bottom: 1px solid var(--border);
+}
+.metricGrid dt { font-size: var(--text-label); color: var(--muted-foreground); }
+.metricGrid dd { font-size: var(--text-item); font-weight: 600; margin-top: 2px; font-variant-numeric: tabular-nums; }
+.checkList { margin: 4px 0 0; padding-left: 1.25rem; font-size: var(--text-label); display: grid; gap: 4px; }
+.fieldGroup { display: grid; grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr)); gap: 12px; width: 100%; }
+
+/* ===== モデルの選択画面：画面の中央に置き、提供元と候補を左右に分ける ===== */
+.picker {
+  inset: 0;
+  margin: auto;
+  width: min(60rem, calc(100vw - 32px));
+  max-width: none;
+  height: fit-content;
+  max-height: calc(100dvh - 32px);
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--foreground);
+  border-radius: calc(var(--radius) + 4px);
+  box-shadow: var(--menu-shadow);
+  overflow-wrap: anywhere;
+}
+/* 絞り込みで件数が変わっても、枠の大きさと確定ボタンの位置を動かさない。 */
+.pickerTall { height: min(46rem, calc(100dvh - 32px)); }
+.picker:is([open], [data-leaving]) { display: flex; flex-direction: column; }
+.picker::backdrop {
+  background: light-dark(
+    color-mix(in srgb, var(--foreground) 38%, transparent),
+    color-mix(in srgb, var(--background) 68%, transparent)
+  );
+}
+.picker > :not(.pickerBody) { flex: none; }
+.picker > header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 10px 10px 20px;
+  border-bottom: 1px solid var(--border);
+}
+.picker > header h3 { font-size: var(--text-heading); font-weight: 650; }
+.picker .pickerClose { display: grid; place-items: center; width: 34px; padding: 0; border-color: transparent; color: var(--muted-foreground); }
+.picker .pickerClose:enabled:hover { color: var(--foreground); }
+.pickerClose svg { width: 18px; height: 18px; }
+.pickerSection { padding: 6px 20px; border-bottom: 1px solid var(--border); }
+.pickerSection:empty { display: none; }
+.pickerBody { flex: 1 1 auto; min-height: 0; display: grid; grid-template-columns: 15.5rem minmax(0, 1fr); }
+.pickerSide { min-height: 0; overflow-y: auto; padding: 10px; border-right: 1px solid var(--border); background: color-mix(in srgb, var(--muted) 40%, var(--surface)); }
+.providers { display: grid; gap: 2px; }
+.picker .provider {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+  width: 100%;
+  padding: 5px 10px;
+  border-color: transparent;
+  text-align: left;
+  font-size: var(--text-item);
+}
+.provider > span { flex: 1 1 auto; }
+.provider small { font-variant-numeric: tabular-nums; }
+.picker .provider[aria-checked=true] { background: var(--accent); color: var(--accent-foreground); font-weight: 600; }
+.picker .provider[aria-checked=true] small { color: inherit; }
+.blocked { font-size: var(--text-support); }
+.providers + .blocked { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--border); }
+.blocked summary { padding: 4px 10px; cursor: pointer; font-weight: 600; color: var(--muted-foreground); }
+.blocked summary small { margin-left: 8px; font-weight: 400; font-variant-numeric: tabular-nums; }
+.blocked li { display: grid; grid-template-columns: 16px minmax(0, 1fr); column-gap: 8px; align-items: center; padding: 4px 10px; }
+.blocked li > small { grid-column: 2; }
+.picker .textButton, .inUse .textButton { min-height: 32px; padding: 4px 10px; border-color: transparent; color: var(--primary); white-space: nowrap; }
+.picker .textButton:enabled:hover, .inUse .textButton:enabled:hover { background: var(--shell-selected); }
+.picker .textButton:disabled, .inUse .textButton:disabled { color: var(--muted-foreground); }
+.pickerMain { min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.filters { display: flex; align-items: center; gap: 10px; padding: 10px 16px; }
+.picker .filters input { flex: 1 1 10rem; width: auto; min-width: 0; height: 34px; min-height: 34px; padding: 4px 10px; font-size: var(--text-item); }
+.filters > button { flex: none; max-width: 11rem; }
+.count { flex: none; font-size: var(--text-support); color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
+.choices { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 0 8px 8px; }
+.choices p { margin: 12px 8px; font-size: var(--text-support); }
+.choices > button { margin: 6px 8px; }
+.picker .pick {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 44px;
+  height: auto;
+  padding: 6px 12px;
+  border: 0;
+  text-align: left;
+  line-height: 1.4;
+  font-weight: 400;
+}
+.picker .pick:enabled:hover { background: var(--shell-selected); }
+.pickName { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 8px; min-width: 0; white-space: normal; overflow-wrap: anywhere; }
+.pickName strong { font-weight: 600; }
+.pickName small:empty { display: none; }
+.pickPrice { font-size: var(--text-support); color: var(--muted-foreground); white-space: nowrap; }
+/* 料金がかかる候補は、選ぶ前に見分けられるようにする。 */
+.pickPrice[data-billing=paid] { color: var(--warn); font-weight: 600; }
+.picker .pick[aria-pressed=true], .picker .pick[aria-pressed=true]:enabled:hover { background: var(--accent); color: var(--accent-foreground); box-shadow: inset 2px 0 var(--primary); }
+.picker .pick[aria-pressed=true] :is(small, .pickPrice) { color: inherit; }
+.picker > footer { display: flex; align-items: center; gap: 12px; padding: 10px 20px; border-top: 1px solid var(--border); }
+.picked { flex: 1 1 12rem; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; font-size: var(--text-item); }
+.pickerField { display: flex; align-items: center; gap: 8px; font-size: var(--text-support); color: var(--muted-foreground); white-space: nowrap; }
+.picker > footer .pickerField select { width: auto; max-width: 12rem; }
+.picker > footer > button { flex: none; min-width: 5.5rem; justify-content: center; }
+
+.priorityList { display: grid; gap: 2px; }
+.inUse > .priorityList { padding-block: 6px; border-block: 1px solid color-mix(in srgb, var(--border) 60%, transparent); }
+.priorityHead { font-size: var(--text-support); font-weight: 600; color: var(--muted-foreground); }
+.priorityItems { display: grid; max-height: 12rem; overflow-y: auto; }
+.inUse > .priorityList .priorityItems { max-height: none; overflow: visible; }
+.priorityItem {
+  display: grid;
+  grid-template-columns: 1.25rem minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  padding: 3px 0;
+  border-top: 1px solid color-mix(in srgb, var(--border) 55%, transparent);
+}
+.priorityItem:first-child { border-top: 0; }
+/* 1件だけの時は順位の列を詰める。 */
+.priorityItem:has(> .priorityRank:empty) { grid-template-columns: minmax(0, 1fr) auto; }
+.priorityRank:empty { display: none; }
+.priorityRank { font-size: var(--text-support); font-weight: 600; color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
+.priorityTitle { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; min-width: 0; }
+
+@media (max-width: 760px) {
+  .picker { width: calc(100vw - 16px); max-height: calc(100dvh - 16px); }
+  .pickerTall { height: calc(100dvh - 16px); }
+  .picker > header { padding: 6px 6px 6px 14px; }
+  .pickerSection { padding-inline: 14px; }
+  .pickerBody { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+  .pickerSide { max-height: min(13rem, 30dvh); padding: 8px 10px; border-right: 0; border-bottom: 1px solid var(--border); }
+  .providers { display: flex; flex-wrap: wrap; gap: 6px; }
+  .picker .provider { width: auto; min-height: 40px; border-color: var(--border); background: var(--surface); }
+  .picker .pick { min-height: 52px; }
+  .filters { flex-wrap: wrap; padding: 8px 14px; }
+  .priorityItems { max-height: 8.5rem; }
+  .picker > footer { flex-wrap: wrap; gap: 8px 12px; padding: 8px 14px; }
+  .picker > footer > button { min-height: 40px; margin-left: auto; }
+}
+/* 横向きの端末など高さが足りない時は、候補だけでなく画面全体を送れるようにする。 */
+@media (max-height: 34rem) {
+  .picker { overflow-y: auto; }
+  .pickerBody { flex: none; height: max(16rem, 60dvh); }
+}
+
+.numCell { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.summaryMeta { font-size: var(--text-support); color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
+
+/* ===== 「使用量」ページ：現在の使用率の棒。名前と割合、棒、残りの値を縦に重ね、どの幅でも同じ形にする ===== */
+.meters { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 20rem), 1fr)); gap: 14px 28px; }
+.meterStack { flex: 1 1 100%; display: grid; gap: 12px; }
+.meter {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  align-content: start;
+  gap: 4px 10px;
+  font-size: var(--text-support);
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+}
+.meterName { font-weight: 500; color: var(--foreground); overflow-wrap: anywhere; }
+.meterPercent { grid-column: 3; color: var(--foreground); white-space: nowrap; }
+.meterTrack {
+  grid-column: 1 / -1;
+  display: block;
+  height: 8px;
+  overflow: hidden;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--primary) 16%, var(--surface));
+}
+.meterTrack i { display: block; height: 100%; border-radius: 0 4px 4px 0; background: var(--primary); }
+.meterTrack i[data-level=warn] { background: var(--warn); }
+.meterTrack i[data-level=error] { background: var(--destructive); }
+.meterTrack i[data-level=past] { background: var(--muted-foreground); }
+/* 分からない値を、使用率 0% の棒と見間違えないようにする。 */
+.meterUnknown { border: 1px dashed var(--muted-foreground); background: none; }
+.meterDetail { grid-column: 1 / -1; color: var(--muted-foreground); overflow-wrap: anywhere; }
+@media (forced-colors: active) {
+  .meterTrack { border: 1px solid CanvasText; }
+  .meterTrack i { forced-color-adjust: none; background: Highlight; }
+}
+.usageBlock { padding: 12px 0; border-top: 1px solid color-mix(in srgb, var(--border) 60%, transparent); }
+.usageHead { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; margin-bottom: 10px; }
+.usageBlock .usageHead h4 { margin: 0; font-size: var(--text-item); font-weight: 500; color: var(--foreground); }
+.usageHead > button { margin-left: auto; }
+/* 管理と記録の入口：ボタンを操作列の左端に固定し、要約が後から届いても動かない */
+.entryControl {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+}
+.entrySummary {
+  font-size: var(--text-support);
+  color: var(--muted-foreground);
+  min-height: 1.45em;
+  line-height: 1.45;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+@media (max-width: 640px) {
+  .entrySummary {
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+    overflow-wrap: anywhere;
+  }
+}
+
+/* 専用ページの一覧表で使う見出し・詳細の階層 */
+.providerHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  margin: 18px 0 6px;
+}
+.providerHead h4 {
+  margin: 0;
+  font-size: var(--text-item);
+  font-weight: 650;
+  color: var(--foreground);
+}
+.inlineDetails {
+  margin-top: 4px;
+}
+.inlineDetails summary {
+  cursor: pointer;
+  font-size: var(--text-label);
+  color: var(--muted-foreground);
+  user-select: none;
+}
+.inlineDetails summary:hover {
+  color: var(--foreground);
+}
+.inlineDetailsBody {
+  margin-top: 4px;
+  padding: 6px 8px;
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--muted) 55%, var(--surface));
+  font-size: var(--text-label);
+  color: var(--muted-foreground);
+  display: grid;
+  gap: 4px;
+}
+.metricCell {
+  display: grid;
+  gap: 2px;
+  line-height: 1.35;
+}
+.metricCell strong {
+  font-weight: 600;
+  font-size: var(--text-item);
+  color: var(--foreground);
+}
+.metricCell small {
+  font-size: var(--text-label);
+  color: var(--muted-foreground);
+}
+.tableFooter {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  margin-top: 12px;
+}
+
+/* ===== 「モデル」ページ：用途、モデル、提供元と料金、操作の列を全部の行でそろえる ===== */
+.inUse {
+  container: routes / inline-size;
+  --settings-cols: minmax(0, 12rem) minmax(0, 1fr) 24px;
+}
+.inUse [data-setting] :is(strong, span) { min-width: 0; white-space: normal; overflow-wrap: anywhere; }
+.routes {
+  display: grid;
+  grid-template-columns: minmax(0, 12rem) minmax(0, 1.6fr) minmax(0, 1fr) auto;
+  column-gap: 16px;
+}
+.routes > * { grid-column: 1 / -1; }
+.routeGroup, .routeRow { display: grid; grid-column: 1 / -1; grid-template-columns: subgrid; }
+.routeRow {
+  align-items: center;
+  min-height: 44px;
+  padding-block: 4px;
+  border-top: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
+}
+.routes > .routeRow:first-child { border-top: 0; }
+.routeLabel { font-size: var(--text-item); font-weight: 500; line-height: 1.4; }
+.routeMain { display: grid; justify-items: start; min-width: 0; }
+.routeModel { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; font-size: var(--text-item); line-height: 1.4; }
+.routeModel strong { font-weight: 600; flex: 0 1 auto; max-width: calc(100% - 24px); }
+.routeNote { font-size: var(--text-label); line-height: 1.4; color: var(--muted-foreground); }
+.inUse .textButton.routeNote { min-height: 24px; padding: 0; color: var(--primary); text-align: left; white-space: normal; }
+.routeMeta { font-size: var(--text-support); line-height: 1.4; color: var(--muted-foreground); }
+.routeAction { justify-self: end; }
+@container routes (max-width: 38rem) {
+  .routes { grid-template-columns: minmax(0, 1fr) auto; column-gap: 12px; }
+  .routeRow { row-gap: 2px; padding-block: 8px; }
+  .routeLabel, .routeMain, .routeMeta { grid-column: 1; }
+  .routeLabel { font-size: var(--text-label); color: var(--muted-foreground); }
+  .routeMeta:empty { display: none; }
+  .routeAction { grid-column: 2; grid-row: 1 / span 3; }
+  .inUse .routeAction .textButton { min-height: 40px; }
+}

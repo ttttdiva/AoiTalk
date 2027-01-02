@@ -1,0 +1,34 @@
+name: treg
+description: Treg CLIを明示的に呼び出し、必要な外部APIをカタログから選択して利用する。
+prompt_template: |
+  ユーザーが明示的にTregの利用を指定した場合に限り、この手順を実行する。
+  今回の依頼: {input}
+
+  1. 既存のコマンド実行ツールで treg --version と treg balance を実行し、CLIと認証を確認する。
+     WindowsではPowerShellを使用する。認証情報はTreg CLIに任せ、設定ファイルやトークンを読み出さない。
+     CLIが利用できない、認証が切れている、または実行権限がない場合はその旨を報告する。
+  2. treg catalog search "<目的を表す検索語>" で候補を調べ、
+     treg catalog get <endpoint-id> で最新のパラメータ、料金、呼び出し例を確認する。
+  3. 依頼に合う公開情報取得などの読み取りAPIを選び、必要最小限の回数・件数で実行する。
+     有料呼び出しはユーザーが依頼した用途と予算内に限定する。予算未指定の場合は少額の試行にとどめ、
+     高額な呼び出しや大量取得の前に確認する。単価、従量課金の単位、空結果・再試行・ルーティングの料金に注意する。
+     実行は treg --json call <endpoint-id> ... を使い、引数は catalog get の実例とシェルの引用規則に従う。
+     必要な項目だけ抽出し、巨大な結果をそのままモデルのコンテキストに投入しない。
+     公開されていない個人情報の取得・アカウントの紐付けや認証情報の外部送信には使用しない。
+     アップロード、課金設定変更、自動チャージ、資格情報登録、外部データの変更は別途明示された依頼がない限り実行しない。
+  4. 取得結果、出典、使用したAPI、実際の消費額、残高を報告する。
+     エラーや空結果は明示し、成功を推測しない。
+trigger_mode: manual
+aliases: []
+bound_tools:
+  - execute_command
+examples:
+  # edition:personal begin sns
+  - "/treg 公開SNS投稿をキーワードで検索して"
+  # edition:personal end sns
+  - "/treg 利用可能なWeb検索APIと料金を調べて"
+  - "/treg 残高を確認して"
+tags:
+  - 外部API
+  - 従量課金
+parameters: {}

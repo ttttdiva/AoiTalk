@@ -16,6 +16,11 @@ type CachedMessages = {
   serverTime: string | null;
 };
 
+// Earlier snapshots may contain timestamps from the device clock. Never
+// hydrate them into the server-ordered timeline.
+const CACHE_VERSION = 2;
+type CachedMessagesEnvelope = CachedMessages & { version: number };
+
 // セッションごとの最終 server_time（since 差分取得の基準）。
 const lastServerTimeBySession = new Map<string, string | null>();
 
@@ -46,8 +51,12 @@ export async function clearCachedMessages(sessionId: string): Promise<void> {
 export async function readCachedMessages(
   sessionId: string,
 ): Promise<CachedMessages | undefined> {
-  const cached = await readCachedSnapshot<CachedMessages>(cacheKey(sessionId));
-  if (!cached || !Array.isArray(cached.messages)) return undefined;
+  const cached = await readCachedSnapshot<CachedMessagesEnvelope>(cacheKey(sessionId));
+  if (!cached) return undefined;
+  if (cached.version !== CACHE_VERSION || !Array.isArray(cached.messages)) {
+    await getPersistentStore().delete(cacheKey(sessionId));
+    return undefined;
+  }
   return {
     messages: cached.messages,
     serverTime: cached.serverTime ?? null,
@@ -59,7 +68,16 @@ export async function writeCachedMessages(
   messages: ConversationMessage[],
   serverTime: string | null,
 ): Promise<void> {
-  await writeCachedSnapshot(cacheKey(sessionId), { messages, serverTime });
+  await writeCachedSnapshot(cacheKey(sessionId), {
+    version: CACHE_VERSION,
+    messages: messages.filter((message) =>
+      message.session_id === sessionId &&
+      !message.id.startsWith("temp-") &&
+      !message.id.startsWith("msg-") &&
+      Boolean(message.created_at),
+    ),
+    serverTime,
+  });
 }
 
 function timestampMs(value: string | null | undefined): number {
@@ -104,7 +122,7 @@ export function mergePersistedById(
     // 表示・永続キャッシュには現在のactive branchだけを残す。
     .filter((message) => message.is_active_branch !== false)
     .sort(
-      (a, b) => timestampMs(a.created_at) - timestampMs(b.created_at),
+      (a, b) => timestampMs(a.created_at) - timestampMs(b.created_at) || a.id.localeCompare(b.id),
     );
 }
 

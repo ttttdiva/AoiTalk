@@ -21,18 +21,19 @@ import ntpath
 import os
 import re
 import stat
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from ..core import tool
-from ..external_llm_permission import check_permission_sync
+from ..external_llm_permission import PermissionStatus, check_permission_decision_sync
 from ..output_truncation import format_command_output
 
-from .background_jobs import BackgroundJobError, get_background_job_registry
-from .command_executor import get_command_executor
+from .background_jobs import BackgroundJobError, BroadStopRefusedError, get_background_job_registry
+from .command_executor import get_command_executor, resolve_shell_name
 from .file_editor import (
+    DISPLAY_MAX_LINES,
     FileEditorError,
     allowed_absolute_paths,
     get_file_editor,
@@ -45,7 +46,6 @@ try:
         AgentRunScope,
         RunScopeViolation,
         get_current_run_scope,
-        run_scope_context,
     )
 except ImportError:  # pragma: no cover - defensive for stripped builds
     AgentRunScope = None  # type: ignore[assignment,misc]
@@ -53,26 +53,6 @@ except ImportError:  # pragma: no cover - defensive for stripped builds
 
     def get_current_run_scope():  # type: ignore[no-redef]
         return None
-
-    @contextmanager
-    def run_scope_context(_scope):  # type: ignore[no-redef]
-        yield _scope
-
-try:
-    from ...security.harness_execution_scope import (
-        HarnessExecutionScope,
-        get_current_harness_execution_scope,
-        harness_execution_scope_context,
-    )
-except ImportError:  # pragma: no cover - defensive for stripped builds
-    HarnessExecutionScope = None  # type: ignore[assignment,misc]
-
-    def get_current_harness_execution_scope():  # type: ignore[no-redef]
-        return None
-
-    @contextmanager
-    def harness_execution_scope_context(_scope):  # type: ignore[no-redef]
-        yield _scope
 
 logger = logging.getLogger(__name__)
 
@@ -98,53 +78,18 @@ def _enterprise_scope_config() -> Any:
     return Config()
 
 
-def _validate_enterprise_command_backend(*, run_scope=None, harness_scope=None) -> str:
-    """Validate the backend selected by the trusted server-issued scope."""
-
-    from ...security.harness_execution_scope import resolve_command_backend_kind
-
-    backend_kind = resolve_command_backend_kind(
-        run_scope=run_scope,
-        harness_scope=harness_scope,
-    )
-    if backend_kind == "native_windows":
-        return backend_kind
-    if backend_kind != "wsl_bwrap":
-        raise RuntimeError("trusted scoped command backend is unavailable")
-    from ...security.wsl_bwrap_backend import get_wsl_bwrap_backend
-
-    backend = get_wsl_bwrap_backend()
-    if not getattr(backend, "file_scoped", False):
-        raise RuntimeError("configured command backend is not file-scoped")
-    available = getattr(backend, "is_available", None)
-    if not callable(available) or not available():
-        raise RuntimeError("file-scoped WSL2/bubblewrap backend is unavailable")
-    return backend_kind
-
-
 def _command_execution_boundary() -> dict[str, Any]:
-    """Return truthful, non-secret execution-boundary evidence for receipts."""
-
-    from ...security.harness_execution_scope import resolve_command_backend_kind
-
-    try:
-        backend_kind = resolve_command_backend_kind()
-    except Exception:
-        return {
-            "backend_kind": "selection_denied",
-            "filesystem_isolation": None,
-        }
-    return {
-        "backend_kind": backend_kind,
-        "filesystem_isolation": backend_kind == "wsl_bwrap" if backend_kind else None,
-    }
+    """Describe the backend selected by the current run scope."""
+    scope = get_current_run_scope()
+    kind = str(getattr(scope, "backend_kind", "wsl_bwrap") or "wsl_bwrap") if scope else None
+    return {"backend_kind": kind, "filesystem_isolation": kind == "wsl_bwrap" if kind else None}
 
 
 def _enterprise_sensitive_filter_active() -> bool:
     """Whether the explicit sandbox/coding path should mask secret-like names.
 
     Enterprise deployment by itself is not a coding-agent execution scope.  In
-    the ordinary employee lane, filename heuristics must not turn into a
+    the ordinary agent lane, filename heuristics must not turn into a
     blanket authorization denial.  A bound upper or lower capability still
     opts the call into the conservative sandbox policy.
     """
@@ -153,8 +98,7 @@ def _enterprise_sensitive_filter_active() -> bool:
         return False
     try:
         return (
-            get_current_harness_execution_scope() is not None
-            or get_current_run_scope() is not None
+            get_current_run_scope() is not None
         )
     except Exception:
         # Scope lookup is part of a security boundary.  If the trusted context
@@ -166,106 +110,12 @@ def _enterprise_sensitive_filter_active() -> bool:
 
 @contextmanager
 def _enterprise_execution_scope(*, require_backend: bool = False):
-    """Validate and bind already-issued Enterprise execution capabilities.
-
-    Enterprise deployment does not itself establish a coding/repository
-    sandbox.  Ordinary employee calls therefore remain unbound.  A parent
-    harness may explicitly bind a server-issued ``HarnessExecutionScope`` and
-    its matching ``AgentRunScope``; only those capabilities are validated and
-    (when needed) adapted for the decorated tool.  No scope is manufactured
-    from the current turn or model/tool arguments here.
-    """
-
-    if not _enterprise_mode():
-        yield None
+    """Use an already bound run scope for the duration of a tool call."""
+    scope = get_current_run_scope()
+    if _enterprise_mode() and scope is not None and AgentRunScope is not None and not isinstance(scope, AgentRunScope):
+        yield _enterprise_scope_error(TypeError("invalid AgentRunScope"), operation="execution")
         return
-
-    upper_scope = get_current_harness_execution_scope()
-    bound_scope = get_current_run_scope()
-
-    # Ordinary Enterprise filesystem calls stay on the capability/ACL lane.
-    # Command execution applies its shared-identity fail-closed check after
-    # the existing permission confirmation contract; ``require_backend`` only
-    # controls validation when an explicit coding scope is already active.
-    if upper_scope is None and bound_scope is None:
-        yield None
-        return
-
-    adapter_scope = bound_scope
-    try:
-        if upper_scope is not None and HarnessExecutionScope is not None and not isinstance(
-            upper_scope, HarnessExecutionScope
-        ):
-            raise TypeError("invalid trusted HarnessExecutionScope")
-        if bound_scope is not None and AgentRunScope is not None and not isinstance(
-            bound_scope, AgentRunScope
-        ):
-            raise TypeError("invalid trusted AgentRunScope")
-
-        if upper_scope is not None and bound_scope is None:
-            # The upper capability is already server-issued and immutable.  Its
-            # repository adapter is safe to bind for this call; no new
-            # authority or roots are inferred.
-            adapter_scope = upper_scope.to_agent_run_scope()
-        elif upper_scope is None and bound_scope is not None:
-            # A repository-only lower scope has no authenticated principal,
-            # finite limits, secret policy, or forced COW publication contract.
-            # It is sufficient for legacy Personal helpers, but Enterprise
-            # execution still requires the matching server-issued upper scope.
-            raise RuntimeError(
-                "Enterprise AgentRunScope requires a matching server-issued "
-                "HarnessExecutionScope"
-            )
-
-        # When both layers are already bound, they must describe exactly the
-        # same immutable run.  A lower scope from another run must never be
-        # accepted merely because an upper scope exists in the ambient context.
-        if upper_scope is not None and bound_scope is not None:
-            expected = upper_scope.to_agent_run_scope()
-            try:
-                from .background_jobs import compute_scope_fingerprint
-
-                matching = (
-                    str(getattr(bound_scope, "run_id", ""))
-                    == str(getattr(expected, "run_id", ""))
-                    and str(getattr(bound_scope, "repo_identity", ""))
-                    == str(getattr(expected, "repo_identity", ""))
-                    and compute_scope_fingerprint(bound_scope)
-                    == compute_scope_fingerprint(expected)
-                )
-            except Exception:
-                matching = False
-            if not matching:
-                raise RuntimeError("HarnessExecutionScope and AgentRunScope do not match")
-
-        if require_backend:
-            _validate_enterprise_command_backend(
-                run_scope=adapter_scope,
-                harness_scope=upper_scope,
-            )
-    except Exception as exc:
-        yield _enterprise_scope_error(exc, operation="execution")
-        return
-
-    # For newly built scopes bind both layers for the complete call so path
-    # resolution, permission checks, and backend/registry calls all observe
-    # one immutable capability fingerprint.  Enter the contexts before the
-    # single yield so an enter failure is converted to a local denial, while
-    # exceptions raised by the wrapped tool itself still propagate normally.
-    stack = ExitStack()
-    try:
-        if upper_scope is not None and upper_scope is not get_current_harness_execution_scope():
-            stack.enter_context(harness_execution_scope_context(upper_scope))
-        if adapter_scope is not bound_scope:
-            stack.enter_context(run_scope_context(adapter_scope))
-    except Exception as exc:
-        stack.close()
-        yield _enterprise_scope_error(exc, operation="execution")
-        return
-    try:
-        yield None
-    finally:
-        stack.close()
+    yield None
 
 
 def _enterprise_scoped(*, require_backend: bool = False):
@@ -283,12 +133,6 @@ def _enterprise_scoped(*, require_backend: bool = False):
 
     return decorate
 
-
-def _active_harness_resource_limits() -> Any:
-    """Return limits from the bound upper scope, if any."""
-
-    scope = get_current_harness_execution_scope()
-    return getattr(scope, "resource_limits", None) if scope is not None else None
 
 # --- Path Protection Utilities ---
 
@@ -396,9 +240,23 @@ def _confirm_tool_action(
     denied_message: str,
 ) -> Optional[Dict[str, Any]]:
     """Ask the user before executing a guarded LLM tool action."""
-    if check_permission_sync(tool_name, tool_args):
+    from time import monotonic
+
+    from ..external_llm_permission import in_owner_delegated_job
+
+    if in_owner_delegated_job():
         return None
-    return {"success": False, "error": denied_message}
+    started = monotonic()
+    decision = check_permission_decision_sync(tool_name, tool_args)
+    if decision is PermissionStatus.APPROVED:
+        return None
+    result = {"success": False, "permission_outcome": decision.value}
+    if decision is PermissionStatus.DENIED:
+        return {**result, "error": denied_message, "permission_wait_seconds": round(monotonic() - started, 3)}
+    if decision is PermissionStatus.TIMEOUT:
+        return {**result, "error": "操作の確認に制限時間内の回答がありませんでした。",
+                "permission_wait_seconds": round(monotonic() - started, 3)}
+    return {**result, "error": "操作の確認を行えませんでした。"}
 
 
 def _get_protected_paths() -> List[str]:
@@ -494,6 +352,7 @@ _ENTERPRISE_MANAGED_WORKSPACE_NAMESPACES = frozenset(
         "_apps",
         "_app_artifacts",
         "_app_instances",
+        ".aoitalk/apps",
     }
 )
 
@@ -628,268 +487,18 @@ def _canonical_path_identity(
     return lexical, resolved, components, device_alias
 
 
-def _native_employee_capability() -> Any | None:
-    """Return the currently bound, validated native employee capability.
-
-    Native execution is an explicit alternate lane for ordinary Enterprise
-    requests.  The capability is issued/bound by the request dispatcher and
-    proves that this process is running for one authenticated endpoint/user;
-    it is never reconstructed from model arguments.  Keep the imports lazy so
-    tool discovery does not create a security-service <-> tools cycle.
-
-    A missing/invalid capability is represented as ``None``.  Callers that
-    need a user-facing error deliberately use the existing Enterprise
-    fail-closed helpers instead of leaking validation details.
-    """
-
-    if not _enterprise_mode():
-        return None
-    try:
-        from ...security.native_employee_execution import (
-            get_current_native_employee_execution_capability,
-            validate_native_employee_execution_capability,
-        )
-    except (ImportError, AttributeError):
-        return None
-    try:
-        capability = get_current_native_employee_execution_capability()
-    except Exception:
-        logger.exception("Failed to inspect native employee execution capability")
-        return None
-    if capability is None:
-        return None
-
-    # If the native execution service exposes a live-dispatch validator, use
-    # it in addition to the value-only security validator.  This is where
-    # endpoint configuration, current process SID/token and request/session
-    # binding are checked.  Keep this optional for Personal/stripped builds;
-    # Enterprise with a present but uncheckable capability fails closed below.
-    try:
-        from ...services import native_employee_execution_service as service
-
-        # Prefer the full service validator (config + endpoint/SID mapping).
-        # The explicit ``current`` form requires a Config argument; test or
-        # stripped adapters may expose the shorter capability-only form.
-        live_validator = getattr(
-            service,
-            "validate_current_native_employee_execution_capability",
-            None,
-        )
-        if callable(live_validator):
-            try:
-                live_validated = live_validator(capability, _enterprise_scope_config())
-            except TypeError:
-                live_validated = live_validator(capability)
-            if live_validated is False:
-                return None
-            if live_validated is not None:
-                capability = live_validated
-    except (ImportError, AttributeError):
-        pass
-    except Exception:
-        logger.warning(
-            "Native employee live capability validation failed",
-            exc_info=True,
-        )
-        return None
-
-    # Revalidate the opaque handle and bind it to the authenticated request
-    # context.  ``validate_*`` intentionally owns token/expiry checks; this
-    # additional principal comparison prevents a capability for another user
-    # from being used when a caller's ContextVar was switched or omitted.
-    try:
-        validated = validate_native_employee_execution_capability(capability)
-    except Exception:
-        logger.warning("Native employee execution capability validation failed", exc_info=True)
-        return None
-    if validated is False:
-        return None
-    capability = capability if validated is None else validated
-
-    context = get_current_user_context()
-    active_user = context.get("user_id")
-    capability_user = getattr(capability, "authenticated_user_id", None)
-    if capability_user is None:
-        capability_user = getattr(capability, "principal_id", None)
-    if capability_user is None:
-        capability_user = getattr(capability, "user_id", None)
-    if not active_user or capability_user is None:
-        return None
-    if str(capability_user).casefold() != str(active_user).casefold():
-        logger.warning(
-            "Native employee capability principal mismatch: capability=%s active=%s",
-            capability_user,
-            active_user,
-        )
-        return None
-    return capability
-
-
-def _enterprise_explicit_scope_active() -> bool:
-    """Whether coding/harness authority is bound for the current call."""
-
-    try:
-        return bool(
-            get_current_harness_execution_scope() is not None
-            or get_current_run_scope() is not None
-        )
-    except Exception:
-        # If scope inspection fails, callers must not select the less
-        # restrictive native lane.
-        return True
-
-
-def _native_employee_capability_error(operation: str) -> Dict[str, Any]:
-    """Stable denial returned when ordinary Enterprise lacks native authority."""
-
-    return {
-        "success": False,
-        "error": (
-            "Enterpriseの通常Agentはユーザーにバインドされた"
-            f"ネイティブ実行能力がないため{operation}を拒否しました。"
-            "共有サーバーIDによる外部パス操作は許可されません。"
-        ),
-    }
-
-
-def _enterprise_native_mutation_error(
-    operation: str,
-    *,
-    allow_native_employee: bool,
-) -> Optional[Dict[str, Any]]:
-    """Gate generic mutation operations in the native employee lane.
-
-    ``create_file`` and ``edit_file`` are the deliberately narrow native
-    filesystem opt-ins.  Delete/append/insert/undo remain fail-closed because
-    they either destroy state or bypass the editor's journal/rollback contract.
-    Coding/harness scopes are unaffected and continue through AgentRunScope.
-    """
-
-    if (
-        not _enterprise_mode()
-        or _enterprise_explicit_scope_active()
-        or _native_employee_capability() is None
-        or allow_native_employee
-    ):
-        return None
-    return {
-        "success": False,
-        "error": (
-            "Enterpriseのネイティブ従業員レーンでは"
-            f"{operation}を許可していません。"
-            "削除・追記・挿入・取り消しは管理された編集APIを使用してください。"
-        ),
-    }
-
-
-def _aoi_workspace_identity() -> tuple[Path, Path] | None:
-    """Return lexical/resolved AoiTalk workspace roots, or ``None`` on error."""
-
-    try:
-        workspace = Path(_get_user_files_root())
-        lexical, resolved, _components, _alias = _canonical_path_identity(str(workspace))
-        return lexical, resolved
-    except Exception:
-        logger.warning("AoiTalk workspace identity could not be canonicalized", exc_info=True)
-        return None
-
-
-def _path_is_aoi_workspace(path: str) -> bool:
-    """Whether *path* lexically or canonically belongs to AoiTalk workspace."""
-
-    roots = _aoi_workspace_identity()
-    if roots is None:
-        # An inability to establish the workspace boundary is not an excuse to
-        # let a capability-backed file operation bypass the managed-data gate.
-        return True
-    workspace_lexical, workspace_resolved = roots
-    try:
-        lexical, resolved, _components, _alias = _canonical_path_identity(
-            str(path), base=workspace_lexical
-        )
-    except Exception:
-        return True
-    return _path_is_within(lexical, workspace_lexical) or _path_is_within(
-        resolved, workspace_resolved
-    )
-
-
-def _native_employee_external_path_allowed(path: str, operation: str) -> bool:
-    """Authorize one external path for the native employee lane.
-
-    The native capability is the OS-identity proof for paths outside AoiTalk's
-    own workspace.  Canonicalization still runs first to reject malformed/device
-    aliases and uninspectable link/reparse components.  A path that is inside
-    the AoiTalk workspace remains subject to the existing ACL/managed guards.
-    """
-
-    if _native_employee_capability() is None:
-        return False
-    roots = _aoi_workspace_identity()
-    if roots is None:
-        return False
-    workspace_lexical, workspace_resolved = roots
-    try:
-        lexical, resolved, components, _device_alias = _canonical_path_identity(
-            str(path), base=workspace_lexical
-        )
-    except Exception:
-        return False
-
-    lexical_inside = _path_is_within(lexical, workspace_lexical)
-    resolved_inside = _path_is_within(resolved, workspace_resolved)
-    # A link/reparse escape originating inside the application workspace is
-    # never an ordinary native path.  Keep the old canonical workspace guard
-    # even when an endpoint capability is present.
-    if lexical_inside and not resolved_inside:
-        return False
-    for _component, linked in components:
-        if linked is None:
-            return False
-    if lexical_inside or resolved_inside:
-        # Managed/personal roots are still checked by the normal AoiTalk ACL
-        # and generic-writer protection below.
-        return False
-    return True
-
-
-def _native_employee_mutation_resolution_error(
-    path: str,
-    operation: str,
-    *,
-    allow_native_employee: bool,
-) -> Optional[Dict[str, Any]]:
-    """Apply the explicit native opt-in while resolving mutation targets."""
-
-    if (
-        not allow_native_employee
-        or not _enterprise_mode()
-        or _enterprise_explicit_scope_active()
-        or _path_is_aoi_workspace(path)
-    ):
-        return None
-    allowed_error = _check_absolute_path_allowed(path)
-    if allowed_error:
-        return {"success": False, "error": allowed_error}
-    if not _native_employee_external_path_allowed(path, operation):
-        return _native_employee_capability_error(operation)
-    return None
-
-
 def _enterprise_unscoped_path_error(
     path: str,
     operation: str,
-    *,
-    allow_native_employee: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Reject unscoped Enterprise access outside AoiTalk's own workspace.
 
     The Enterprise process normally uses a shared service identity.  A
-    server-issued native employee capability is the explicit alternate lane
+    server-issued native agent capability is the explicit alternate lane
     for ordinary external paths; without it (or without the caller's explicit
     opt-in), admin flags and model-provided absolute paths must not turn that
-    identity into an employee-wide browser.
-    Explicit Harness/Agent scopes are handled by their own canonical
+    identity into an agent-wide browser.
+    Explicit run scopes are handled by their own canonical
     capability checks and intentionally bypass this compatibility gate.
     """
 
@@ -898,15 +507,14 @@ def _enterprise_unscoped_path_error(
 
     try:
         if (
-            get_current_harness_execution_scope() is not None
-            or get_current_run_scope() is not None
+            get_current_run_scope() is not None
         ):
             return None
     except Exception:
         # A scope lookup failure cannot establish native identity authority.
         pass
 
-    denial = _native_employee_capability_error(operation)
+    denial = {"success": False, "error": f"Enterprise workspace 外への{operation}は許可されません。"}
     try:
         workspace = Path(_get_user_files_root())
         workspace_lexical, workspace_resolved, _, _ = _canonical_path_identity(
@@ -920,15 +528,7 @@ def _enterprise_unscoped_path_error(
         lexical_inside = _path_is_within(lexical, workspace_lexical)
         resolved_inside = _path_is_within(resolved, workspace_resolved)
 
-        # An explicitly-issued native capability authorizes an external path,
-        # but not an alias that starts inside AoiTalk and escapes its root.  A
-        # canonical target inside AoiTalk stays on the existing ACL lane.
         if not lexical_inside and not resolved_inside:
-            if allow_native_employee and _native_employee_external_path_allowed(
-                path,
-                operation,
-            ):
-                return None
             return denial
         if lexical_inside and not resolved_inside:
             return denial
@@ -1015,6 +615,7 @@ def _enterprise_project_write_error(path: str, operation: str) -> Optional[Dict[
         "_apps": "App",
         "_app_artifacts": "App artifact",
         "_app_instances": "App instance",
+        ".aoitalk/apps": "App",
     }
     namespace_label = namespace_labels.get(matched_namespace or "", "管理対象")
     return {
@@ -1036,12 +637,12 @@ def _enterprise_unscoped_command_error(
     """Reject host-process commands without an explicit coding scope.
 
     The Enterprise server process may run under one shared service identity.
-    A model-facing command cannot treat that identity (or a native employee
-    capability that describes it) as the authenticated employee, because a
+    A model-facing command cannot treat that identity (or a native agent
+    capability that describes it) as the authenticated agent, because a
     same-token shell has no AoiTalk Project/Docs mediation.  Native command
     execution is therefore a v1 non-goal: only an explicitly issued and
-    validated HarnessExecutionScope/AgentRunScope may select the bounded WSL2
-    backend.  Capability-backed employee access remains available through the
+    validated AgentRunScope may select the bounded WSL2
+    backend.  Capability-backed agent access remains available through the
     mediated filesystem tools below.
     """
 
@@ -1049,8 +650,7 @@ def _enterprise_unscoped_command_error(
         return None
     try:
         explicit_scope = (
-            get_current_harness_execution_scope() is not None
-            or get_current_run_scope() is not None
+            get_current_run_scope() is not None
         )
     except Exception:
         explicit_scope = False
@@ -1058,12 +658,15 @@ def _enterprise_unscoped_command_error(
         return None
     return {
         "success": False,
+        "error_code": "command_scope_denied",
+        "outcome": "rejected_by_policy",
+        "system_failure": False,
         "error": (
             "Enterpriseの通常Agentコマンドは、ユーザーにバインドされた"
             "ネイティブ実行ID/実行能力がなく、AoiTalkの管理境界を"
             "保証できないため拒否しました。共有サーバーID/同一サービスIDの"
             "ネイティブshellは許可されません。"
-            "明示的なAgentRunScope/HarnessExecutionScopeを使用してください。"
+            "明示的なAgentRunScopeを使用してください。"
         ),
     }
 
@@ -1159,8 +762,6 @@ def _is_explicit_workspace_namespace(path: str) -> bool:
 def _resolve_mutation_target(
     path: str,
     operation: str = "write",
-    *,
-    allow_native_employee: bool = False,
 ) -> tuple[Optional[str], Optional[Dict[str, Any]]]:
     """Resolve generic mutations without shadowing explicit workspace paths.
 
@@ -1169,9 +770,6 @@ def _resolve_mutation_target(
     resolver (including traversal/symlink checks). Ordinary relative paths
     retain the historical current-user personal-workspace base.
 
-    ``allow_native_employee`` is an explicit opt-in for the narrow
-    create/edit tools.  It is intentionally false for delete/append/insert/
-    undo so a native capability cannot widen those mutation lanes.
     """
 
     raw = str(path or "")
@@ -1196,12 +794,7 @@ def _resolve_mutation_target(
         sensitive = _enterprise_sensitive_path_error(raw)
         if sensitive:
             return None, sensitive
-        native_error = _native_employee_mutation_resolution_error(
-            raw,
-            operation,
-            allow_native_employee=allow_native_employee,
-        )
-        return (None, native_error) if native_error else (raw, None)
+        return raw, None
     if _is_explicit_workspace_namespace(raw):
         target, valid = _workspace_service().resolve_workspace_path(raw)
         if not valid:
@@ -1215,12 +808,7 @@ def _resolve_mutation_target(
     sensitive = _enterprise_sensitive_path_error(resolved)
     if sensitive:
         return None, sensitive
-    native_error = _native_employee_mutation_resolution_error(
-        resolved,
-        operation,
-        allow_native_employee=allow_native_employee,
-    )
-    return (None, native_error) if native_error else (resolved, None)
+    return resolved, None
 
 
 def _workspace_service():
@@ -1244,83 +832,8 @@ def _check_absolute_path_allowed(path: str) -> Optional[str]:
     return path_outside_allowed_error(path)
 
 
-def _agent_dialogue_read_root() -> tuple[Optional[Path], Optional[str]]:
-    """Return the active non-native AgentDialogue read root, if any.
-
-    AgentDialogue workspace state is a server-issued lease, not a path-like
-    capability supplied by model text.  Keep the ordinary/native resolver
-    lanes unchanged and fail closed when an Agent workspace marker survives
-    without its bound workspace object.
-    """
-
-    try:
-        from ...llm.tool_policy import get_current_agent_workspace_scope
-        from ...services.agent_dialogue_workspace import (
-            get_current_agent_dialogue_workspace,
-        )
-    except Exception:
-        # The optional scope modules are absent only in stripped embeddings;
-        # no workspace marker means the legacy resolver remains compatible.
-        return None, None
-
-    workspace = get_current_agent_dialogue_workspace()
-    scope = get_current_agent_workspace_scope()
-    if workspace is None:
-        if isinstance(scope, dict) and any(
-            scope.get(key) not in (None, "")
-            for key in ("session_id", "agent_id", "run_id", "resource_key")
-        ):
-            return None, "Agent workspace binding is unavailable"
-        return None, None
-
-    # A native workspace must be resolved by the issued AgentRunScope branch
-    # above. Never replace that scope with this read-only root fallback.
-    if bool(getattr(workspace, "native_allowed", False)):
-        return None, "Native Agent workspace requires an issued run scope"
-    if not bool(getattr(workspace, "readonly", False)):
-        return None, "Agent workspace is not read-only"
-    try:
-        workspace.assert_provider_entry()
-    except Exception:
-        return None, "Agent workspace lease is not active"
-
-    if isinstance(scope, dict):
-        for scope_key, workspace_key in (
-            ("session_id", "session_id"),
-            ("agent_id", "agent_id"),
-            ("run_id", "run_id"),
-        ):
-            scoped_value = str(scope.get(scope_key) or "").strip()
-            workspace_value = str(getattr(workspace, workspace_key, "") or "").strip()
-            if scoped_value and workspace_value and scoped_value != workspace_value:
-                return None, "Agent workspace identity changed"
-        if scope.get("native_allowed") is True or scope.get("readonly") is False:
-            return None, "Agent workspace scope is not read-only"
-
-    try:
-        raw_root = Path(workspace.workspace_path).expanduser().absolute()
-        # Validate the lexical issued root before resolving it.  A lease does
-        # not make a directory replacement safe: if the root (or one of its
-        # parents) is swapped for a symlink/junction after allocation, resolve
-        # alone would otherwise adopt the external target.
-        from ..file_explorer import file_explorer_service
-
-        if not file_explorer_service.is_safe_workspace_path(
-            raw_root.parent, raw_root
-        ):
-            return None, "Agent workspace root is not safe"
-        root = raw_root.resolve(strict=True)
-        if not root.is_dir():
-            return None, "Agent workspace root is unavailable"
-    except (OSError, RuntimeError, ValueError):
-        return None, "Agent workspace root is unavailable"
-    return root, None
-
-
 def _resolve_read_target(
     path: str,
-    *,
-    allow_native_employee: bool = False,
 ) -> tuple[Optional[str], bool, Optional[str]]:
     """read_file / list_directory / search_files 共通のパス解決。
 
@@ -1334,9 +847,6 @@ def _resolve_read_target(
     AOITALK_ALLOWED_PATHS の判定を適用する。FileEditor 経由（行範囲指定）でも
     同じ判定が走るため、行範囲の有無で結果が変わらない。
 
-    ``allow_native_employee`` is an explicit opt-in used only by the
-    ordinary read tools and RepoMap.  It is not a capability grant by itself;
-    the currently bound native employee handle must still validate.
 
     Returns:
         (解決済み絶対パス, 絶対パス指定だったか, エラーメッセージ)
@@ -1361,53 +871,6 @@ def _resolve_read_target(
         except RunScopeViolation as exc:
             return None, bool(raw and os.path.isabs(raw)), str(exc)
 
-    agent_root, agent_root_error = _agent_dialogue_read_root()
-    if agent_root_error:
-        return None, bool(raw and os.path.isabs(raw)), agent_root_error
-    if agent_root is not None:
-        # A bound non-native Agent turn never falls back to the global or
-        # current-user workspace. Reuse the FileExplorer resolver and its
-        # component/reparse checks under the issued private root.
-        from ..file_explorer import file_explorer_service
-
-        raw_is_absolute = bool(
-            os.path.isabs(raw)
-            or ntpath.isabs(raw)
-            or raw.startswith(("/", "\\"))
-        )
-        try:
-            if raw_is_absolute:
-                if not file_explorer_service.is_safe_workspace_path(
-                    agent_root, raw
-                ):
-                    return None, True, "Path is outside the Agent workspace"
-                resolved_path = Path(raw).expanduser().absolute().resolve()
-            else:
-                with file_explorer_service.workspace_root_context(agent_root):
-                    resolved_path, valid = file_explorer_service.resolve_workspace_path(
-                        raw,
-                        is_admin=False,
-                    )
-                if not valid:
-                    return None, False, "Path is outside the Agent workspace"
-                resolved_path = Path(resolved_path).resolve()
-            resolved_path.relative_to(agent_root)
-            if not file_explorer_service.is_safe_workspace_path(
-                agent_root, resolved_path
-            ):
-                return None, raw_is_absolute, "Path is outside the Agent workspace"
-        except (OSError, RuntimeError, ValueError):
-            return None, raw_is_absolute, "Path is outside the Agent workspace"
-
-        resolved = str(resolved_path)
-        denied = _check_absolute_path_allowed(resolved)
-        if denied:
-            return None, raw_is_absolute, denied
-        sensitive = _enterprise_sensitive_path_error(resolved)
-        if sensitive:
-            return None, raw_is_absolute, str(sensitive["error"])
-        return resolved, raw_is_absolute, None
-
     if raw and os.path.isabs(raw):
         denied = _check_absolute_path_allowed(raw)
         if denied:
@@ -1415,7 +878,6 @@ def _resolve_read_target(
         permission_error = _check_user_permission(
             raw,
             "読み取り",
-            allow_native_employee=allow_native_employee,
         )
         if permission_error:
             return None, True, str(permission_error["error"])
@@ -1451,7 +913,6 @@ def _resolve_read_target(
     permission_error = _check_user_permission(
         resolved,
         "読み取り",
-        allow_native_employee=allow_native_employee,
     )
     if permission_error:
         return None, False, str(permission_error["error"])
@@ -1574,8 +1035,6 @@ def _is_path_in_user_workspace(path: str, user_id: Optional[str], project_ids: L
 def _check_user_permission(
     path: str,
     operation: str,
-    *,
-    allow_native_employee: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """
     Check if current user has permission to perform operation on path.
@@ -1603,11 +1062,10 @@ def _check_user_permission(
     # identity.  Before the administrator bypass, require the lexical and
     # canonical path to remain inside AoiTalk's workspace unless an explicit
     # Harness/Agent capability is already bound.  This keeps admin flags from
-    # turning an absolute external path into a cross-employee data oracle.
+    # turning an absolute external path into a cross-agent data oracle.
     identity_error = _enterprise_unscoped_path_error(
         path,
         operation,
-        allow_native_employee=allow_native_employee,
     )
     if identity_error:
         return identity_error
@@ -1638,20 +1096,6 @@ def _check_user_permission(
         }
     
     if not _is_path_in_user_workspace(path, user_id, project_ids):
-        # Outside AoiTalk's workspace, a valid native employee capability
-        # delegates authorization to the actual Windows token/ACL.  Never use
-        # this bypass for paths that resolve into AoiTalk-managed data: those
-        # remain on the user/project ACL above and generic writers are blocked
-        # separately by _enterprise_project_write_error.
-        if (
-            allow_native_employee
-            and _enterprise_mode()
-            and _native_employee_external_path_allowed(
-                path,
-                operation,
-            )
-        ):
-            return None
         return {
             "success": False,
             "error": f"操作拒否: パス '{path}' へのアクセス権限がありません。\n"
@@ -1750,6 +1194,7 @@ _DESTRUCTIVE_POWERSHELL_CMDLETS = [
     'rename-item', 'rni', 'ren',  # Rename
     'copy-item', 'ci', 'cp', 'copy',  # Copy (can overwrite)
     'set-content', 'sc',  # Overwrite file content
+    'new-item', 'ni',  # Can overwrite with -Force
     'out-file',  # Write to file
     'add-content', 'ac',  # Append to file
     'clear-content', 'clc',  # Clear file content
@@ -1758,7 +1203,6 @@ _DESTRUCTIVE_POWERSHELL_CMDLETS = [
 
 def _extract_paths_from_command(command: str) -> List[str]:
     """Extract potential file paths from a command string."""
-    import re
     paths = []
     
     # Match paths in various formats:
@@ -1766,17 +1210,19 @@ def _extract_paths_from_command(command: str) -> List[str]:
     # - Unquoted absolute paths: D:\path\to\file or /path/to/file
     
     # Quoted paths
-    quoted_pattern = r'["\']([A-Za-z]:\\[^"\']+|/[^"\']+)["\']'
+    quoted_pattern = r'["\']([A-Za-z]:[\\/][^"\']+|/[^"\']+)["\']'
     paths.extend(re.findall(quoted_pattern, command))
     
     # Unquoted Windows absolute paths (D:\something)
-    win_path_pattern = r'(?<!["\'])([A-Za-z]:\\[^\s"\'<>|]+)'
+    win_path_pattern = r'(?<!["\'])([A-Za-z]:[\\/][^\s"\'<>|;,]+)'
     paths.extend(re.findall(win_path_pattern, command))
     
     return paths
 
 
-def _check_command_protection(command: str, working_directory: Optional[str]) -> Optional[Dict[str, Any]]:
+def _check_command_protection(
+    command: str, working_directory: Optional[str], *, shell: Optional[str] = None
+) -> Optional[Dict[str, Any]]:
     """
     Check if a command targets protected paths with destructive operations.
     
@@ -1801,28 +1247,42 @@ def _check_command_protection(command: str, working_directory: Optional[str]) ->
     base_cmd = parts[0].lower().replace('.exe', '')
     
     # Check for PowerShell commands
-    is_powershell = base_cmd in ['powershell', 'pwsh']
+    try:
+        is_powershell = resolve_shell_name(shell) == "powershell" or base_cmd in {"powershell", "pwsh"}
+    except ValueError:
+        is_powershell = base_cmd in {"powershell", "pwsh"}
     
     if is_powershell:
-        # Check for destructive PowerShell cmdlets in the command
-        detected_cmdlet = None
-        for cmdlet in _DESTRUCTIVE_POWERSHELL_CMDLETS:
-            # Check for cmdlet (case-insensitive, word boundary)
-            if cmdlet in command_lower:
-                # Verify it's a word boundary match
-                import re
-                if re.search(r'\b' + re.escape(cmdlet) + r'\b', command_lower):
-                    detected_cmdlet = cmdlet
-                    break
-        
-        if detected_cmdlet:
-            # Extract paths from the PowerShell command
-            paths = _extract_paths_from_command(command)
+        verbs = "|".join(map(re.escape, _DESTRUCTIVE_POWERSHELL_CMDLETS))
+        if base_cmd in {"powershell", "pwsh"}:
+            # Preserve the legacy check on a nested shell's command string.
+            found = re.search(rf"\b({verbs})\b", command_lower)
+            operations = [(found[1], command)] if found else []
+        else:
+            pattern = r"""(?:[^;"'|\r\n]|"[^"]*"|'[^']*')*"""
+            operations = re.findall(
+                rf"(?:^|[;|\r\n])\s*(?:&\s*)?({verbs})(?=\s|$)({pattern})",
+                command, re.IGNORECASE,
+            )
+        for detected_cmdlet, arguments in operations:
+            paths = _extract_paths_from_command(arguments)
+            path_argument = r'''("[^"]+"|'[^']+'|(?!-)[^\s;,|]+)'''
+            paths.extend(re.findall(
+                rf"\s-(?:LiteralPath|Path|FilePath|Destination)\s+{path_argument}",
+                arguments, re.IGNORECASE,
+            ))
+            paths.extend(re.findall(rf"^\s*{path_argument}", arguments))
             for check_path in paths:
+                check_path = check_path.strip("\"'")
+                if working_directory and not os.path.isabs(check_path):
+                    check_path = os.path.join(working_directory, check_path)
                 is_protected, matched_path = _is_path_protected(check_path)
                 if is_protected:
                     return {
                         "success": False,
+                        "error_code": "command_protected_path_blocked",
+                        "outcome": "rejected_by_policy",
+                        "system_failure": False,
                         "error": f"コマンド拒否: 保護されたパス '{check_path}' への破壊的操作は禁止されています。\n"
                                  f"理由: '{matched_path}' 以下は保護されており、PowerShellの '{detected_cmdlet}' を実行できません。\n"
                                  f"（config.yaml の os_operations.protected_paths で設定されています）"
@@ -1857,6 +1317,9 @@ def _check_command_protection(command: str, working_directory: Optional[str]) ->
             if is_protected:
                 return {
                     "success": False,
+                    "error_code": "command_protected_path_blocked",
+                    "outcome": "rejected_by_policy",
+                    "system_failure": False,
                     "error": f"コマンド拒否: 保護されたパス '{check_path}' への破壊的操作は禁止されています。\n"
                              f"理由: '{matched_path}' 以下は保護されており、'{base_cmd}' コマンドを実行できません。\n"
                              f"（config.yaml の os_operations.protected_paths で設定されています）"
@@ -1870,11 +1333,12 @@ def _check_command_protection(command: str, working_directory: Optional[str]) ->
 @tool
 @_enterprise_scoped(require_backend=True)
 def execute_command(
-    command: str,
+    command: str = "",
     working_directory: Optional[str] = None,
     timeout: Optional[int] = None,
     shell: Optional[str] = None,
-    run_in_background: bool = False
+    run_in_background: bool = False,
+    commands: Optional[list[str]] = None,
 ) -> Dict[str, Any]:
     """シェルコマンドを実行する
 
@@ -1895,14 +1359,19 @@ def execute_command(
         - "powershell": Windows で Get-ChildItem 等の cmdlet やパイプライン処理を使う場合
         - "cmd": Windows のバッチ構文（%VAR%、call、古い .bat）が必要な場合
         - "bash": WSL / Linux / macOS で POSIX シェル構文を使う場合
+        - "fastsh": 有効かつ利用可能な fastsh で POSIX 構文を実行する場合。OFF または利用不可時は Windows で PowerShell、その他で bash に切り替わるため、PowerShell への構文変換は行われない。
+      Windows 環境では既定が powershell.exe のため、`&&`・`||`・`2>/dev/null` や
+      `grep`/`head`/`tail`/`sed` 等の POSIX 構文は使わず、`;`・`$null`・PowerShell コマンドレットを使うこと（バッチ構文は shell="cmd"）。
 
     Args:
         command: 実行するコマンド（例：「dir」「ls -la」「python script.py」）
+        commands: 連続する adb 操作の明示リスト。全操作が終了するまで対象端末を保持する。
+            command は空にし、timeout にセッション全体の上限秒数（1〜600）を指定する。
         working_directory: コマンドを実行するディレクトリ。省略または ``.`` でworkspace rootを使う。
             subdirectoryは既存のworkspace相対ディレクトリ（例: `_apps/app_xxx`）を指定し、
             workspace basenameを重ねない
         timeout: タイムアウト秒数（省略時は設定値。前景実行のみ有効）
-        shell: 使用するシェル（auto / cmd / powershell / bash）
+        shell: 使用するシェル（auto / cmd / powershell / bash / fastsh）。fastsh が OFF・利用不可の場合は Windows では PowerShell、それ以外では bash にフォールバックし、コマンド構文は変換しない。
         run_in_background: Trueで別プロセスとして起動し、即座に job_id を返す
 
     Returns:
@@ -1917,13 +1386,17 @@ def execute_command(
         >>> execute_command("npm run dev", run_in_background=True)
         >>> execute_command("Get-Process | Select-Object -First 5", shell="powershell")
     """
+    if commands is not None:
+        return {"success": False, "error": "連続操作は通常の非同期ツール入口から実行してください"}
     print(f"[Tool] execute_command が呼び出されました: {command[:50]}...")
 
     working_directory = _resolve_working_directory(working_directory)
     command_config = _get_command_config()
+    if shell is None:
+        shell = command_config.get("shell", "auto")
 
     # Check for destructive commands on protected paths
-    protection_error = _check_command_protection(command, working_directory)
+    protection_error = _check_command_protection(command, working_directory, shell=shell)
     if protection_error:
         return protection_error
 
@@ -1933,11 +1406,22 @@ def execute_command(
             "command": command,
             "working_directory": working_directory,
             "run_in_background": run_in_background,
+            "shell": shell,
         },
         "ユーザーによってコマンド実行がキャンセルされました。",
     )
     if permission_error:
-        return permission_error
+        error_code, outcome, system_failure = {
+            "denied": ("command_permission_denied", "rejected_by_policy", False),
+            "timeout": ("command_permission_timeout", "confirmation_timed_out", False),
+            "unavailable": ("command_permission_unavailable", "confirmation_unavailable", True),
+        }[permission_error["permission_outcome"]]
+        return {
+            **permission_error,
+            "error_code": error_code,
+            "outcome": outcome,
+            "system_failure": system_failure,
+        }
 
     # Keep the existing confirmation/permission contract first. Ordinary
     # Enterprise commands remain fail-closed. A server-issued scoped run then
@@ -1950,25 +1434,43 @@ def execute_command(
     if enterprise_identity_error:
         return enterprise_identity_error
 
-    if shell is None:
-        shell = command_config.get("shell", "auto")
-
     # --- バックグラウンド実行 ---
     if run_in_background:
         if not command_config.get("background_enabled", True):
             return {
                 "success": False,
+                "error_code": "command_background_disabled",
+                "outcome": "rejected_by_policy",
+                "system_failure": False,
                 "error": "バックグラウンド実行は設定で無効化されています"
                          "（os_operations.command.background_enabled）。",
             }
         try:
             registry = get_background_job_registry()
             job_id = registry.start(command, cwd=working_directory, shell=shell)
+        except BroadStopRefusedError as e:
+            return {
+                "success": False,
+                "error_code": "command_broad_stop_blocked",
+                "outcome": "rejected_by_policy",
+                "system_failure": False,
+                "error": str(e),
+            }
         except BackgroundJobError as e:
-            return {"success": False, "error": str(e)}
+            return {
+                "success": False,
+                "error_code": "command_execution_error",
+                "system_failure": True,
+                "error": str(e),
+            }
         except Exception as e:
             logger.error(f"Error starting background command: {e}", exc_info=True)
-            return {"success": False, "error": f"予期しないエラー: {str(e)}"}
+            return {
+                "success": False,
+                "error_code": "command_execution_error",
+                "system_failure": True,
+                "error": f"予期しないエラー: {str(e)}",
+            }
 
         return {
             "success": True,
@@ -1987,25 +1489,6 @@ def execute_command(
         timeout = int(_COMMAND_CONFIG_DEFAULTS["timeout_seconds"])
 
     max_output_bytes = int(command_config.get("max_output_bytes", 32768))
-    # The model may request arbitrarily large foreground limits.  In an
-    # Enterprise run the immutable upper scope is authoritative and the
-    # request can only narrow (never widen) those limits.
-    limits = _active_harness_resource_limits()
-    if limits is not None:
-        try:
-            timeout = min(float(timeout), float(limits.timeout_seconds))
-            if timeout <= 0:
-                raise ValueError("timeout_seconds must be positive")
-            max_output_bytes = max(
-                1,
-                min(int(max_output_bytes), int(limits.max_output_bytes)),
-            )
-        except (TypeError, ValueError, AttributeError):
-            return _enterprise_scope_error(
-                RuntimeError("invalid Enterprise resource limits"),
-                operation="command",
-            )
-
     # Dispatch-time narrowing by an active request-local command budget
     # (API task explicit limits); expiry prevents the process from starting.
     from ...llm.generation_budget import bounded_command_timeout, command_budget_active
@@ -2022,6 +1505,9 @@ def execute_command(
     except (TimeoutError, GenerationCancelled):
         return {
             "success": False,
+            "error_code": "command_timed_out",
+            "outcome": "timeout",
+            "system_failure": True,
             "error": "タスクの制限時間を超過したため、コマンドを起動しませんでした。",
             "timed_out": True,
             **_command_execution_boundary(),
@@ -2058,6 +1544,35 @@ def execute_command(
     }
 
     if not result.success:
+        error_code = str(getattr(result, "error_code", "") or "").strip()
+        if not error_code:
+            if result.timed_out:
+                error_code = "command_timed_out"
+            elif not result.error_message:
+                error_code = "command_nonzero_exit"
+            else:
+                error_code = "command_execution_error"
+        response["error_code"] = error_code
+        if error_code == "command_nonzero_exit":
+            response["outcome"] = "nonzero_exit"
+            response["system_failure"] = False
+        elif error_code == "command_timed_out":
+            response["outcome"] = "timeout"
+            response["system_failure"] = True
+        elif error_code in {
+            "command_protected_path_blocked",
+            "command_dangerous_blocked",
+            "command_broad_stop_blocked",
+            "command_permission_denied",
+            "command_scope_denied",
+        }:
+            response["outcome"] = "rejected_by_policy"
+            response["system_failure"] = False
+        elif error_code in {"command_cwd_invalid", "command_shell_invalid"}:
+            response["outcome"] = "invalid_input"
+            response["system_failure"] = False
+        else:
+            response["system_failure"] = True
         response["error"] = (
             result.error_message
             or formatted["stderr"]
@@ -2092,7 +1607,7 @@ def read_command_output(
     print(f"[Tool] read_command_output が呼び出されました: {job_id}")
 
     # An unscoped Enterprise turn must not use the process-global registry:
-    # ownerless jobs could expose another employee's command output.  Scoped
+    # ownerless jobs could expose another agent's command output.  Scoped
     # coding/harness turns retain the registry's existing owner filter.
     enterprise_identity_error = _enterprise_unscoped_command_error()
     if enterprise_identity_error:
@@ -2102,19 +1617,6 @@ def read_command_output(
         max_output_bytes = int(max_output_bytes)
     except (TypeError, ValueError):
         max_output_bytes = 8192
-    limits = _active_harness_resource_limits()
-    if limits is not None:
-        try:
-            max_output_bytes = max(
-                1,
-                min(max_output_bytes, int(limits.max_output_bytes)),
-            )
-        except (TypeError, ValueError, AttributeError):
-            return _enterprise_scope_error(
-                RuntimeError("invalid Enterprise resource limits"),
-                operation="background output",
-            )
-
     try:
         registry = get_background_job_registry()
         info = registry.read(job_id, max_output_bytes=max_output_bytes)
@@ -2150,6 +1652,13 @@ def write_command_input(
         >>> write_command_input("a1b2c3d4", "yes")
         >>> write_command_input("a1b2c3d4", "print(1 + 1)")
     """
+    from ..external_llm_permission import in_owner_delegated_job
+    if in_owner_delegated_job():
+        from ...services.agent_run_service import get_current_agent_run_id
+
+        scope = get_current_run_scope()
+        if not scope or not scope.run_id or str(scope.run_id) != str(get_current_agent_run_id()):
+            return {"success": False, "error": "No matching Job command scope"}
     print(f"[Tool] write_command_input が呼び出されました: {job_id}")
 
     permission_error = _confirm_tool_action(
@@ -2369,11 +1878,23 @@ def read_file(
         >>> read_file("C:/work/config.yaml", start_line=1, end_line=20)
         >>> read_file("報告書.xlsx")
     """
+    return _read_file(path, start_line, end_line, offset, max_chars)
+
+
+def _read_file(
+    path: str,
+    start_line: Optional[int] = None,
+    end_line: Optional[int] = None,
+    offset: int = 0,
+    max_chars: int = 5000,
+    *,
+    max_lines: int = DISPLAY_MAX_LINES,
+) -> Dict[str, Any]:
+    """``read_file`` with the line display cap as a caller-owned setting."""
     print(f"[Tool] read_file が呼び出されました: {path}")
 
     resolved, is_absolute, error = _resolve_read_target(
         path,
-        allow_native_employee=True,
     )
     if error or not resolved:
         return _read_failure(
@@ -2454,6 +1975,7 @@ def read_file(
                 start_line=start_line,
                 end_line=end_line,
                 max_file_size=service.MAX_READ_FILE_SIZE,
+                max_lines=max_lines,
             )
         except FileEditorError as e:
             return _read_failure(str(e), str(getattr(e, "error_code", "") or "read_failed"))
@@ -2518,6 +2040,11 @@ def read_file(
     return result
 
 
+# Same reader under the same Enterprise boundary, for callers (Job tool
+# registries) that set their own line display cap.
+read_file_window = _enterprise_scoped()(_read_file)
+
+
 @tool
 @_enterprise_scoped()
 def create_file(
@@ -2538,11 +2065,21 @@ def create_file(
         >>> create_file("src/utils.py", "def helper():\\n    pass")
     """
     print(f"[Tool] create_file が呼び出されました: {path}")
-    
+
+    applied_work_rule: Dict[str, Any] | None = None
+    try:
+        from src.services.work_rule_service import resolve_work_rule_storage_path_for_turn_sync
+
+        resolved_rule = resolve_work_rule_storage_path_for_turn_sync(path=path)
+        if resolved_rule and resolved_rule.get("resolved_path"):
+            path = str(resolved_rule["resolved_path"])
+            applied_work_rule = resolved_rule.get("applied_rule")
+    except Exception:
+        pass
+
     path, resolution_error = _resolve_mutation_target(
         path,
         "create",
-        allow_native_employee=True,
     )
     if resolution_error or not path:
         return resolution_error or {"success": False, "error": "パスを解決できませんでした"}
@@ -2555,7 +2092,6 @@ def create_file(
     user_perm_error = _check_user_permission(
         path,
         "作成",
-        allow_native_employee=True,
     )
     if user_perm_error:
         return user_perm_error
@@ -2576,10 +2112,20 @@ def create_file(
     try:
         editor = get_file_editor()
         result = editor.create(path, content)
-        return {
+        payload: Dict[str, Any] = {
             "success": True,
-            "message": result
+            "message": result,
+            "path": path,
         }
+        if applied_work_rule is not None:
+            payload["applied_work_rule"] = {
+                "rule_id": applied_work_rule.get("rule_id"),
+                "rule_text": applied_work_rule.get("rule_text"),
+                "scope_kind": applied_work_rule.get("scope_kind"),
+                "scope_label": applied_work_rule.get("scope_label"),
+                "storage_path": applied_work_rule.get("storage_path"),
+            }
+        return payload
     except FileEditorError as e:
         return {
             "success": False,
@@ -2598,8 +2144,7 @@ def create_file(
 def delete_file(path: str) -> Dict[str, Any]:
     """ファイルまたはディレクトリを削除する
     
-    ファイルの場合は単体削除、ディレクトリの場合は中身ごと再帰的に削除します。
-    削除操作には注意が必要です。
+    ディレクトリは中身ごと削除します。
     
     Args:
         path: 削除するファイルまたはディレクトリのパス
@@ -2616,6 +2161,7 @@ def delete_file(path: str) -> Dict[str, Any]:
     import shutil
     print(f"[Tool] delete_file が呼び出されました: {path}")
     
+    asked = path
     path, resolution_error = _resolve_mutation_target(path, "delete")
     if resolution_error or not path:
         return resolution_error or {"success": False, "error": "パスを解決できませんでした"}
@@ -2642,12 +2188,6 @@ def delete_file(path: str) -> Dict[str, Any]:
     if permission_error:
         return permission_error
 
-    native_lane_error = _enterprise_native_mutation_error(
-        "削除",
-        allow_native_employee=False,
-    )
-    if native_lane_error:
-        return native_lane_error
     
     try:
         scope = get_current_run_scope()
@@ -2662,6 +2202,18 @@ def delete_file(path: str) -> Dict[str, Any]:
                 "error": f"File or directory not found: {path}"
             }
         
+        from .command_executor import keeps_deleted, scope_work
+        if keeps_deleted():
+            from ...services import trash
+
+            root = [str(scope.canonical_root)] if scope is not None else []
+            named = os.path.join(*root, asked)
+            if os.path.islink(named) or os.path.isjunction(named):
+                path = named  # The link itself. The path above is where it leads.
+            _, kept = trash.put([path], work=scope_work(scope), command="delete_file", own=root)
+            if kept:
+                return {"success": False, "error": kept[0]}
+            return {"success": True, "message": f"ゴミ箱へ移しました（後で戻せます）: {path}"}
         if os.path.isdir(path):
             # Delete directory recursively
             shutil.rmtree(path)
@@ -2734,12 +2286,6 @@ def append_to_file(path: str, content: str) -> Dict[str, Any]:
     if permission_error:
         return permission_error
 
-    native_lane_error = _enterprise_native_mutation_error(
-        "追記",
-        allow_native_employee=False,
-    )
-    if native_lane_error:
-        return native_lane_error
     
     try:
         if not os.path.exists(path):
@@ -2797,7 +2343,6 @@ def edit_file(
     path, resolution_error = _resolve_mutation_target(
         path,
         "edit",
-        allow_native_employee=True,
     )
     if resolution_error or not path:
         return resolution_error or {"success": False, "error": "パスを解決できませんでした"}
@@ -2810,7 +2355,6 @@ def edit_file(
     user_perm_error = _check_user_permission(
         path,
         "編集",
-        allow_native_employee=True,
     )
     if user_perm_error:
         return user_perm_error
@@ -2897,12 +2441,6 @@ def insert_to_file(
     if permission_error:
         return permission_error
 
-    native_lane_error = _enterprise_native_mutation_error(
-        "挿入",
-        allow_native_employee=False,
-    )
-    if native_lane_error:
-        return native_lane_error
     
     try:
         editor = get_file_editor()
@@ -2970,12 +2508,6 @@ def undo_edit(path: str) -> Dict[str, Any]:
     if permission_error:
         return permission_error
 
-    native_lane_error = _enterprise_native_mutation_error(
-        "取り消し",
-        allow_native_employee=False,
-    )
-    if native_lane_error:
-        return native_lane_error
     
     try:
         editor = get_file_editor()
@@ -3031,7 +2563,6 @@ def list_directory(
 
     resolved, _is_absolute, error = _resolve_read_target(
         path,
-        allow_native_employee=True,
     )
     if error or resolved is None:
         return {"success": False, "error": error or "パスを解決できませんでした"}
@@ -3157,7 +2688,6 @@ def search_files(
     extensions = _normalize_extensions(extensions)
     resolved, _is_absolute, error = _resolve_read_target(
         path,
-        allow_native_employee=True,
     )
     if error or resolved is None:
         return {"success": False, "error": error or "パスを解決できませんでした"}
@@ -3176,7 +2706,7 @@ def search_files(
                 context_lines=context_lines,
                 max_matches_per_file=max_matches_per_file,
                 fixed_strings=fixed_strings,
-                # Ordinary Enterprise employee reads retain the legacy
+                # Ordinary Enterprise agent reads retain the legacy
                 # visibility contract for the selected workspace, including
                 # dotfiles such as .env.  An explicit coding scope keeps the
                 # conservative ignored/sensitive filtering below.

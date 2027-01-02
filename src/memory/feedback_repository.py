@@ -211,11 +211,9 @@ class FeedbackRepository:
             int: Number of entries migrated
         """
         if jsonl_path is None:
-            from src.runtime_release_contract import persistent_path
+            from src.runtime_paths import HOME_ROOT
 
-            jsonl_path = persistent_path(
-                "logs/feedback_logs.jsonl", Path(__file__).parent.parent.parent
-            )
+            jsonl_path = HOME_ROOT / "logs/feedback_logs.jsonl"
         
         if not jsonl_path.exists():
             logger.info("No JSONL file to migrate")

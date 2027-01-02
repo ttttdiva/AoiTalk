@@ -44,25 +44,25 @@
 
 (enterprise_request_guards) {
 	# Do not reject missing/empty Authorization here: browser API and
-	# WebSocket requests authenticate with cookies.  The FastAPI application
+	# WebSocket requests authenticate with cookies.  The application
 	# still rejects malformed explicit credentials on its direct routes.
-	@ambiguous_next_cookie {
+	@ambiguous_web_cookie {
 		expression `{http.request.header.Cookie}.matches('(?i)(^|[;,][[:space:]]*)aoitalk_session[[:space:]]*=.*[;,][[:space:]]*aoitalk_session[[:space:]]*=')`
 	}
-	@ambiguous_fastapi_cookie {
+	@ambiguous_api_cookie {
 		expression `{http.request.header.Cookie}.matches('(?i)(^|[;,][[:space:]]*)aoitalk_fastapi_session[[:space:]]*=.*[;,][[:space:]]*aoitalk_fastapi_session[[:space:]]*=')`
 	}
-	handle @ambiguous_next_cookie {
+	handle @ambiguous_web_cookie {
 		respond "Ambiguous session cookie" 400
 	}
-	handle @ambiguous_fastapi_cookie {
-		respond "Ambiguous FastAPI session cookie" 400
+	handle @ambiguous_api_cookie {
+		respond "Ambiguous API session cookie" 400
 	}
 }
 
 (proxy_client_headers) {
 	header_up -Forwarded
-	# These headers are reserved for the in-container Next.js BFF.  Never
+	# These headers are reserved for trusted internal callers. Never
 	# accept them from a client that reached the Enterprise boundary.
 	header_up -X-Internal-Auth
 	header_up -X-Forwarded-User
@@ -85,107 +85,74 @@
 		header_up -Connection
 		header_up -Upgrade
 		# Add, rather than set: forward_auth preserves the original request
-		# header vector. The FastAPI gate rejects duplicate/ambiguous values,
+		# header vector. The LAN gate rejects duplicate/ambiguous values,
 		# so a client-supplied value cannot impersonate this assertion.
 		header_up +X-AoiTalk-Gate-Auth "{$AOITALK_CADDY_GATE_KEY}"
 	}
 }
 
 (enterprise_upstream_routes) {
-	handle /internal/* {
-		respond "Not found" 404
-	}
-
-	handle /api/auth/login/mobile {
-		reverse_proxy {$AOITALK_CADDY_FASTAPI_UPSTREAM:aoitalk:3000} {
-			import proxy_client_headers
-		}
-	}
-	handle /api/auth/refresh {
-		reverse_proxy {$AOITALK_CADDY_FASTAPI_UPSTREAM:aoitalk:3000} {
-			import proxy_client_headers
-		}
-	}
-	handle /api/auth/logout {
-		reverse_proxy {$AOITALK_CADDY_FASTAPI_UPSTREAM:aoitalk:3000} {
-			import proxy_client_headers
-		}
-	}
-	handle /api/filer/* {
-		reverse_proxy {$AOITALK_CADDY_FASTAPI_UPSTREAM:aoitalk:3000} {
-			import proxy_client_headers
-		}
-	}
-	handle /api/google-calendar/oauth/callback {
-		reverse_proxy {$AOITALK_CADDY_FASTAPI_UPSTREAM:aoitalk:3000} {
-			import proxy_client_headers
-		}
-	}
-	handle /api/webex/oauth/callback {
-		reverse_proxy {$AOITALK_CADDY_FASTAPI_UPSTREAM:aoitalk:3000} {
-			import proxy_client_headers
-		}
-	}
-	handle /api/agent-harness/* {
-		reverse_proxy {$AOITALK_CADDY_FASTAPI_UPSTREAM:aoitalk:3000} {
-			import proxy_client_headers
-		}
-	}
-
-	# Public Next.js auth/bootstrap routes must bypass the FastAPI direct
-	# matcher, including when a client sends an empty Authorization header.
-	handle /api/auth/login {
-		reverse_proxy {$AOITALK_CADDY_NEXT_UPSTREAM:aoitalk:3002} {
-			import proxy_client_headers
-		}
-	}
-	handle /api/auth/login-form {
-		reverse_proxy {$AOITALK_CADDY_NEXT_UPSTREAM:aoitalk:3002} {
-			import proxy_client_headers
-		}
-	}
-	handle /api/auth/reset-password {
-		reverse_proxy {$AOITALK_CADDY_NEXT_UPSTREAM:aoitalk:3002} {
-			import proxy_client_headers
-		}
-	}
-	handle /api/auth/status {
-		reverse_proxy {$AOITALK_CADDY_NEXT_UPSTREAM:aoitalk:3002} {
-			import proxy_client_headers
-		}
-	}
-
-	# Unified Voice Session HTTP and WebSocket endpoints are authoritative in
-	# FastAPI, including cookie-authenticated browser requests without an
-	# Authorization header. reverse_proxy preserves WebSocket upgrades.
-	handle /api/voice-sessions* {
-		reverse_proxy {$AOITALK_CADDY_FASTAPI_UPSTREAM:aoitalk:3000} {
-			import proxy_client_headers
-		}
-	}
-
-	# Only a non-empty Authorization header selects the FastAPI direct
-	# boundary. Missing/empty Authorization remains on the cookie-authenticated
-	# Next.js BFF path.
-	@fastapi_authorized_api {
-		path /api/*
+	# Apply the same Enterprise policy on the direct site and the /at mount.
+	# Both upstream keys remain stable for installed operators. They refer to
+	# the two listeners of one Axum host. Only its API listener serves the gate.
+	@internal_api path_regexp private ^/(at/)?internal(/|$)
+	@enterprise_disabled_api path_regexp excluded ^/(at/)?api/(auth/login/mobile|auth/refresh|mobile|sync|crawler|remote-servers|personal-[^/]+|personal/clip-intake|docs/supertag-apps/music/search|mobile-voice|tts|mcp|rig-production|characters/manage/[^/]+/(voice-assets|rig))(/|$)
+	# edition:personal begin voice
+	@enterprise_disabled_voice_api path_regexp voice ^/(at/)?api/(live-voice|voice-sessions)(/|$)
+	# edition:personal end voice
+	# edition:personal begin media
+	@enterprise_disabled_generation_api path_regexp generation ^/(at/)?api/comfyui(/|$)
+	# edition:personal end media
+	# edition:personal begin sns
+	@enterprise_disabled_media path_regexp media ^/(at/)?api/operations/media(/|$)
+	# edition:personal end sns
+	# edition:personal begin character
+	@enterprise_disabled_module_api path_regexp module ^/(at/)?api/conversations/[^/]+/character-engine(/|$)
+	# edition:personal end character
+	@authorized_api {
+		path /api/* /at/api/*
 		header_regexp Authorization ".+"
 	}
-	handle @fastapi_authorized_api {
+	@socket path /ws* /at/ws*
+
+	handle @internal_api {
+		respond "Not found" 404
+	}
+	# edition:personal begin sns
+	handle @enterprise_disabled_media {
+		respond "Not found" 404
+	}
+	# edition:personal end sns
+	# edition:personal begin voice
+	handle @enterprise_disabled_voice_api {
+		respond "Not found" 404
+	}
+	# edition:personal end voice
+	# edition:personal begin media
+	handle @enterprise_disabled_generation_api {
+		respond "Not found" 404
+	}
+	# edition:personal end media
+	# edition:personal begin character
+	handle @enterprise_disabled_module_api {
+		respond "Not found" 404
+	}
+	# edition:personal end character
+	handle @enterprise_disabled_api {
+		respond "Not found" 404
+	}
+	handle @authorized_api {
 		reverse_proxy {$AOITALK_CADDY_FASTAPI_UPSTREAM:aoitalk:3000} {
 			import proxy_client_headers
 		}
 	}
-	handle /ws* {
+	handle @socket {
 		reverse_proxy {$AOITALK_CADDY_FASTAPI_UPSTREAM:aoitalk:3000} {
 			import proxy_client_headers
 		}
 	}
-	handle /api/* {
-		reverse_proxy {$AOITALK_CADDY_NEXT_UPSTREAM:aoitalk:3002} {
-			import proxy_client_headers
-		}
-	}
+	# Browser requests, including password authentication and cookie-based
+	# APIs, must retain the Web listener's origin and session checks.
 	handle {
 		reverse_proxy {$AOITALK_CADDY_NEXT_UPSTREAM:aoitalk:3002} {
 			import proxy_client_headers
@@ -228,8 +195,10 @@ https://localhost:{$AOITALK_BOOTSTRAP_CADDY_PORT:8443} {
 	tls internal
 	encode zstd gzip
 	import aoitalk_access_log
-	import enterprise_request_guards
-	import enterprise_upstream_routes
+	route {
+		import enterprise_request_guards
+		import enterprise_upstream_routes
+	}
 }
 
 # Company-facing path. The internal endpoint returns 204 only after the

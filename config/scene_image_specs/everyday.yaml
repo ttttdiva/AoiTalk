@@ -1,0 +1,138 @@
+# シーン画像のプロンプト仕様（全年齢向けの最小サンプル）。
+# 形式・置き場所・追加手順は engineering/scene_image_generation.md。
+schema_version: 1
+name: everyday
+rating: general
+
+# SCENE_DESCRIPTION がこれらの語を既に指定しているスロットは、仕様側を足さない。
+slot_skip_keywords:
+  camera: [close-up, cowboy shot, full body, upper body, portrait, from above, from below, from side, from behind]
+  composition: [dutch angle, rule of thirds, centered composition]
+
+rules:
+  # 常に適用する土台。priority が高いルールの候補がスロットごとに優先される。
+  - id: base
+    priority: 0
+    slots:
+      expression:
+        - smile
+        - light smile
+        - closed mouth, soft expression
+      camera:
+        - upper body
+        - cowboy shot
+        - close-up, face focus
+      composition:
+        - centered composition
+        - slight dutch angle
+        - negative space
+      effect:
+        - soft lighting
+        - warm ambient light
+        - gentle rim light
+      quality:
+        - very aesthetic, masterpiece, highly detailed
+      negative:
+        - "lowres, bad anatomy, bad hands, missing fingers, extra digits, fewer digits, text, signature, watermark, username, jpeg artifacts, blurry, worst quality, low quality"
+
+  - id: roleplay-viewpoint
+    priority: 0
+    when:
+      character_type: [roleplay]
+    slots:
+      viewpoint:
+        - pov, looking at viewer
+        - pov, facing viewer, eye contact
+
+  - id: receive-drink
+    priority: 10
+    when:
+      keywords: [ジュース, 飲み物, お茶, コーヒー, juice, offering drink, receiving, handing over]
+    slots:
+      action:
+        - holding glass, receiving drink from viewer
+        - holding cup with both hands, accepting drink
+        - reaching out, taking juice box
+      expression:
+        - happy, open mouth, smile
+        - surprised, slight blush, smile
+        - grateful smile
+      pose:
+        - leaning forward
+        - arms outstretched
+
+  - id: drinking
+    priority: 20
+    when:
+      keywords: [飲む, 飲んで, 飲みな, ごくごく, drinking, sipping]
+    slots:
+      action:
+        - drinking from glass
+        - drinking through straw
+        - sipping drink, holding cup with both hands
+      expression:
+        - closed eyes, content
+        - relaxed, half-closed eyes
+        - happy
+      camera:
+        - upper body
+        - close-up, face focus
+
+  - id: eating
+    priority: 20
+    when:
+      keywords: [食べる, 食べて, もぐもぐ, おいしい, eating, snack]
+    slots:
+      action:
+        - eating, holding food
+        - taking a bite
+        - holding spoon near mouth
+      expression:
+        - happy, closed eyes
+        - cheeks full, smile
+        - sparkling eyes
+
+  - id: laughing
+    priority: 20
+    when:
+      keywords: [笑う, 笑って, 大笑い, あはは, laughing, giggling]
+    slots:
+      expression:
+        - laughing, open mouth, closed eyes
+        - giggling, hand over mouth
+        - bright grin
+      pose:
+        - head tilt
+        - hand near mouth
+      effect:
+        - sparkles
+        - bright sunlight
+
+  - id: surprised
+    priority: 20
+    when:
+      keywords: [驚く, 驚いた, びっくり, surprised, startled]
+    slots:
+      expression:
+        - surprised, wide-eyed, open mouth
+        - startled, raised eyebrows
+        - flustered, blush
+      pose:
+        - hands up
+        - leaning back
+      camera:
+        - close-up, face focus
+        - upper body
+
+  - id: waving
+    priority: 15
+    when:
+      keywords: [手を振, ただいま, おかえり, waving]
+    slots:
+      action:
+        - waving
+        - waving with one hand
+        - small wave
+      expression:
+        - cheerful smile
+        - happy, open mouth

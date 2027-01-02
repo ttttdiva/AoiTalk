@@ -49,7 +49,7 @@ from .media_operations_service import (
     _actor_id,
     sha256_json,
 )
-from .media_asset_storage import (
+from .pinned_storage import (
     make_asset_directory,
     open_asset,
     publish_asset,
@@ -58,6 +58,12 @@ from .media_asset_storage import (
 from .storage_io import StorageError, check_io_cancelled, storage_io
 from .storage_files import list_files
 from ..memory.project_repository import ProjectRepository
+from .pinned_storage import (
+    IMAGE_MAX_BYTES,
+    MIME_EXTENSIONS,
+    VIDEO_MAX_BYTES,
+    file_identity as _identity,
+)
 from .storage_roots import (
     StorageRoot,
     lexical_path,
@@ -66,18 +72,7 @@ from .storage_roots import (
 )
 
 CHUNK_BYTES = 1024 * 1024
-IMAGE_MAX_BYTES = 25 * 1024 * 1024
-VIDEO_MAX_BYTES = 512 * 1024 * 1024
 LIBRARY_MAX_ENTRIES = 20_000
-MIME_EXTENSIONS = {
-    "image/png": ".png",
-    "image/jpeg": ".jpg",
-    "image/webp": ".webp",
-    "image/gif": ".gif",
-    "video/mp4": ".mp4",
-    "video/webm": ".webm",
-    "video/quicktime": ".mov",
-}
 
 
 class MediaAssetError(MediaOperationsValidationError):
@@ -121,22 +116,6 @@ def _storage_unavailable(exc: StorageError) -> bool:
         "storage_unavailable",
         "storage_busy",
     }
-
-
-def _identity(info: os.stat_result) -> tuple[int, int, int, int, int]:
-    if os.name == "nt":
-        # Python 3.12 exposes creation time separately on Windows.  st_ctime_ns
-        # can describe a metadata-change timestamp on a descriptor while the
-        # path stat still reports the file birth time after an append.
-        timestamp_ns = getattr(info, "st_birthtime_ns", None)
-        if timestamp_ns is None:
-            # Do not fall back to st_ctime_ns: comparing an unstable timestamp
-            # weakens the replacement check, while accepting an absent field
-            # would silently turn the identity check into a false allow.
-            raise OSError("Windows file identity lacks st_birthtime_ns")
-    else:
-        timestamp_ns = info.st_ctime_ns
-    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, timestamp_ns
 
 
 def _verify_file(

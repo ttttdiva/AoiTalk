@@ -39,18 +39,6 @@ def _normalise_role(role: str) -> str:
     return str(role or "").strip().casefold().replace(" ", "-")
 
 
-def _current_agent_team_role() -> str:
-    """Read the role binding without making this module require the LLM stack."""
-
-    try:
-        from ..llm.tool_policy import get_current_agent_team_role
-
-        return _normalise_role(get_current_agent_team_role() or "")
-    except Exception:
-        # A policy import failure must not turn a child context into a parent.
-        return "agent-team-worker"
-
-
 def _require_qa_worker_role(role: str) -> str:
     requested = _normalise_role(role)
     requested_key = requested.replace("_", "-")
@@ -60,11 +48,6 @@ def _require_qa_worker_role(role: str) -> str:
     if requested_key not in allowed_keys:
         raise QABrowserCapabilityError(
             "QA browser capabilities are exposed only to a QA worker role"
-        )
-    bound = _current_agent_team_role()
-    if bound and bound.replace("_", "-") != requested_key:
-        raise QABrowserCapabilityError(
-            f"Agent Team role {bound!r} cannot receive a QA browser capability"
         )
     return requested
 
@@ -148,10 +131,6 @@ class QABrowserTransport:
             raise ValueError("QABrowserTransport requires a QA BrowserRunScope")
         if driver is None:
             raise ValueError("QA browser driver is required")
-        if _current_agent_team_role():
-            raise QABrowserCapabilityError(
-                "Agent Team workers receive a QA capability facade, not a raw browser driver"
-            )
         self.scope = scope
         self.driver = driver
         self._closed = False
@@ -327,9 +306,8 @@ class QABrowserRegistry:
 
     ``register`` and ``revoke`` are controller operations.  A worker may use
     an opaque id with ``acquire`` (or receive the result of ``issue``), but the
-    returned facade never exposes the underlying driver/profile/context.  A
-    bound Agent Team role must itself be one of :data:`QA_BROWSER_WORKER_ROLES`;
-    implementers, reviewers, and other workers cannot request a QA browser.
+    returned facade never exposes the underlying driver/profile/context.
+    Only roles in :data:`QA_BROWSER_WORKER_ROLES` can request a QA browser.
     """
 
     def __init__(self, *, principal: str = "parent") -> None:
@@ -337,10 +315,6 @@ class QABrowserRegistry:
         if requested not in {"parent", "controller"}:
             raise QABrowserCapabilityError(
                 "QA browser registry is parent/controller owned"
-            )
-        if _current_agent_team_role():
-            raise QABrowserCapabilityError(
-                "Agent Team workers cannot create a QA browser registry"
             )
         self._principal = requested
         self._entries: dict[str, QABrowserTransport] = {}
@@ -354,7 +328,6 @@ class QABrowserRegistry:
     ) -> str:
         """Register one QA transport and return an opaque worker handle."""
 
-        self._ensure_parent()
         if not isinstance(transport, QABrowserTransport):
             raise TypeError("QA browser registry accepts QABrowserTransport only")
         if transport.scope.lane_name != "qa":
@@ -396,7 +369,6 @@ class QABrowserRegistry:
     ) -> QABrowserCapability:
         """Register and immediately issue a worker-facing capability."""
 
-        self._ensure_parent()
         _require_qa_worker_role(role)
         identifier = self.register(transport, capability_id=capability_id)
         try:
@@ -417,8 +389,6 @@ class QABrowserRegistry:
 
         if role is not None:
             _require_qa_worker_role(role)
-        else:
-            self._ensure_parent()
         identifier = str(capability_id or "").strip()
         with self._lock:
             transport = self._entries.pop(identifier, None)
@@ -426,7 +396,6 @@ class QABrowserRegistry:
             await transport.close(reason)
 
     async def close_all(self, reason: str = "QA browser registry closed") -> None:
-        self._ensure_parent()
         with self._lock:
             transports = list(self._entries.values())
             self._entries.clear()
@@ -439,12 +408,6 @@ class QABrowserRegistry:
                     first_error = exc
         if first_error is not None:
             raise first_error
-
-    def _ensure_parent(self) -> None:
-        if _current_agent_team_role():
-            raise QABrowserCapabilityError(
-                "Agent Team workers cannot mutate the QA browser registry"
-            )
 
     def _transport_for(self, capability_id: str, role: str) -> QABrowserTransport:
         _require_qa_worker_role(role)

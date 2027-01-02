@@ -10,3 +10,4 @@ staged-only merge `20261024_0106` は、このchainの `20261022_0105` と現aut
 - 旧 `20261022_0103_personal_finance_entries` は 0201 に **superseded**。取り込まない。
 - 0105 adds owner-bound reminder lifecycle references and service/trigger transition checks. A delivered event is the owner's encrypted in-app result; no external notification channel is created.
 - 既適用revision(0001/0002)は変更しない。
+- 明細取込の batch / row / decision は通常 autoload の `20261209_finance_imports` が作成する。0201 は `personal_finance_entries` の唯一の作成者のまま。照合用の列は ORM が確定行を読むため 0201 の create_table に含める。0104 と 0201 は削除しない。

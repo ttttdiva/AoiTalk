@@ -6,7 +6,9 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
+from src.api.operations import Operations, Depends, Header, Query
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
 from sqlalchemy import select
 
 from ....memory.models import App, AppRuntimeActivation as AppRuntimeActivationModel
@@ -102,7 +104,7 @@ def _app_id(value: str) -> UUID:
 
 
 def register_app_action_routes(
-    router: APIRouter,
+    router: Operations,
     ctx: AppRouterContext,
     *,
     workspace_root: str | Path | None = None,

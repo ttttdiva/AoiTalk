@@ -17,16 +17,16 @@ import tempfile
 from sqlalchemy import select
 
 from ..memory.models import KnowledgeSource
-from ..services.media_asset_storage import open_asset
+from ..services.pinned_storage import open_asset
 from ..services.search_sources import SourceRef
 from ..services.storage_roots import StorageRoot, lexical_path
-from . import __file__ as _rag_package_file
+from src.runtime_paths import HOME_ROOT
 from .config import DEFAULT_COLLECTION_NAME
 from .embedding import get_embedding
 from .embedding_identity import document_input, EMBEDDING_FINGERPRINT
 from .indexer import DocumentIndexer
 from .index_io import run_index_io
-from .qdrant_client import QdrantManager, SharedQdrantClient, _LOCAL_INDEX_IO_LOCK
+from .qdrant_client import QdrantManager, SharedQdrantClient, SharedQdrantServerClient, _LOCAL_INDEX_IO_LOCK
 
 
 async def migrate_legacy_files(session, resolver, config, ledger, *, collections=None, read_config=None):
@@ -50,6 +50,9 @@ async def migrate_legacy_files(session, resolver, config, ledger, *, collections
     source = source_config.qdrant
     shared_source = bool(source.local_path and config.qdrant.local_path and
                          lexical_path(source.local_path) == lexical_path(config.qdrant.local_path))
+    # Only a separately opened legacy local store is owned here; shared local
+    # and server clients stay open for the rest of the process.
+    owns_client = bool(source.local_path) and not shared_source
     try:
         # Different source/target stores must not share the singleton, which
         # closes its previous client when switching paths. Never bypass a live
@@ -58,7 +61,7 @@ async def migrate_legacy_files(session, resolver, config, ledger, *, collections
             raise FileNotFoundError("Registered legacy local store is missing")
         client = (await io(SharedQdrantClient.get_client, source.local_path) if shared_source else
                   await io(QdrantClient, path=source.local_path) if source.local_path else
-                  QdrantClient(host=source.host, port=source.port, api_key=source.api_key))
+                  await io(SharedQdrantServerClient.get_client, source.host, source.port, source.api_key))
     except Exception:
         report.update(failed=1, source_metadata='legacy_source_metadata_unavailable')
         ledger.mark(SourceRef('domain', 'files'), 'failed', error='legacy_source_metadata_unavailable')
@@ -123,7 +126,7 @@ async def migrate_legacy_files(session, resolver, config, ledger, *, collections
                         continue
                     storage = StorageRoot('eg2-files', 'Registered source', str(root), external=False, read_only=True)
                     scratch = Path(tempfile.gettempdir()).resolve()
-                    protected = [Path(_rag_package_file).resolve().parents[2]]
+                    protected = [HOME_ROOT]
                     protected.extend(lexical_path(item.root_path).resolve() for item in sources
                                      if item.source_type != 'growi' and item.root_path)
                     protected.extend(lexical_path(item.local_path).resolve()
@@ -214,5 +217,5 @@ async def migrate_legacy_files(session, resolver, config, ledger, *, collections
                     error=str(report))
         return report
     finally:
-        if not shared_source:
+        if owns_client:
             await io(client.close)

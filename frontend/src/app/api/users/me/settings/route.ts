@@ -21,6 +21,7 @@ async function proxyUserSettings(request: NextRequest) {
   return proxyRequestToPythonApi(request, {
     path: ["users", "me", "settings"],
     user,
+    forwardHeaders: ["cookie"],
   });
 }
 

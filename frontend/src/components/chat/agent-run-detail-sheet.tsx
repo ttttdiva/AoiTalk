@@ -30,7 +30,6 @@ import {
   toolRowSummary,
 } from "@/lib/agent-run-timeline-format";
 import {
-  collapseAgentLifecycleRows,
   findRawToolCall,
   isDisplayableTimelineItem,
   resolveChildRunId,
@@ -269,9 +268,7 @@ function RunView({
   run: AgentRun;
   onSelectItem: (item: AgentRunTimelineItem) => void;
 }) {
-  const items = collapseAgentLifecycleRows(
-    (run.timeline ?? []).filter(isDisplayableTimelineItem),
-  );
+  const items = (run.timeline ?? []).filter(isDisplayableTimelineItem);
   const duration = agentRunDurationMs(run);
   const providerModel = [run.provider, run.model].filter(Boolean).join("/");
   return (
@@ -530,9 +527,7 @@ export function AgentRunDetailSheet({
 
   const currentItem = useMemo(() => {
     if (!current || current.kind !== "item") return null;
-    const items = collapseAgentLifecycleRows(
-      (currentRun?.timeline ?? []).filter(isDisplayableTimelineItem),
-    );
+    const items = (currentRun?.timeline ?? []).filter(isDisplayableTimelineItem);
     return items.find((item) => item.id === current.itemId) ?? null;
   }, [current, currentRun]);
 

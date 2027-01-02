@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Official connected-PC producer for source-bound Enterprise build inputs.
+"""Official connected-PC producer for the Enterprise dependency inputs.
 
-collect: materialize OfflineInputRoot from a sanitized handoff manifest. The
-canonical PowerShell packager calls this before packaging its companion.
+collect: materialize the dependency input root from a sanitized handoff
+manifest. The result is bound to the dependency definitions (dependency_set),
+not to the source commit, so a source-only revision reuses it.
+dependency_bundle packages it into the dependency ZIP.
 No operator-created cache/wheel/APT layout is required or consumed.
 """
 from __future__ import annotations
@@ -21,14 +23,21 @@ import shutil
 import subprocess
 import tempfile
 
+from dependency_set import (
+    DependencySetError, dependency_key, file_digests, inputs_for_source, normalize_backends,
+    select_image_pins, source_reader,
+)
 from enterprise_release_common import (
-    COMMIT, ContractError, atomic_json, binding_digest, file_records, hash_file,
+    COMMIT, ContractError, atomic_json, file_records, hash_file,
     no_links, preflight_publication, publish_directory, read_json, regular_files, tree_digest,
 )
 from offline_registry_source import RegistrySource
 
 PROOF = "provenance/closure-check.json"
-EXCLUDED = {"offline-build-manifest.json", "offline-input-manifest.json", PROOF}
+DOCUMENT = "offline-build-manifest.json"
+EXCLUDED = {DOCUMENT, "offline-input-manifest.json", PROOF}
+DOCUMENT_VERSION = 2
+HEX64 = re.compile(r"[0-9a-f]{64}")
 
 
 def input_digest(root: Path) -> str:
@@ -36,10 +45,29 @@ def input_digest(root: Path) -> str:
     return hashlib.sha256(json.dumps(rows, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+def is_native(source: Path) -> bool:
+    # Keep the old consumer for already-issued source bundles only. A partially
+    # removed native tree must never be treated as a legacy npm handoff.
+    return any((source / name).exists() for name in ("Cargo.lock", "rust-toolchain.toml", "apps/web"))
+
+
+def web_lock(source: Path) -> Path:
+    return source / ("apps/web/pnpm-lock.yaml" if is_native(source) else "frontend/package-lock.json")
+
+
 def dependency_hashes(source: Path) -> dict[str, str]:
-    paths = ("Dockerfile", "pyproject.toml", "frontend/package.json", "frontend/package-lock.json",
-             "docker/install-enterprise-system-deps.sh")
-    return {rel: hash_file(source / rel) for rel in paths}
+    """SHA256 of every source file that decides the dependency set."""
+    try:
+        return file_digests(source_reader(source))
+    except DependencySetError as exc:
+        raise ContractError(str(exc)) from None
+
+
+def source_identity(source: Path, handoff: dict, backends=None) -> dict:
+    try:
+        return inputs_for_source(source, handoff, backends)
+    except DependencySetError as exc:
+        raise ContractError(str(exc)) from None
 
 
 def inspect_source(handoff: Path) -> tuple[dict, Path]:
@@ -91,7 +119,10 @@ class DockerProducer:
         args = ["run", "--name", name, "--rm", "--platform", "linux/amd64", "--pull=never",
                 *self.mount(source, "/source", readonly=True), *self.mount(handoff, "/handoff.json", readonly=True),
                 *self.mount(output, "/output")]
-        if phase == "npm":
+        if phase == "npm" and is_native(source):
+            args += [ref, "python", "-B", "/source/deploy/enterprise/native_inputs.py",
+                     "collect", "--source", "/source", "--root", "/output"]
+        elif phase == "npm":
             args += [ref, "node", "/source/deploy/enterprise/collect_offline_npm.mjs", "/source", "/output"]
         else:
             args += [ref, "python", "/source/deploy/enterprise/collect_offline_deps.py", phase,
@@ -141,20 +172,51 @@ class DockerProducer:
                 subprocess.run([self.executable, "image", "rm", tag], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
 
 
+def make_proof(root: Path, key: str, source_commit: str, source_tree_sha256: str) -> dict:
+    """The no-network build result. proven_source_* records which revision ran it."""
+    return {"format": "enterprise-offline-closure-proof", "version": 2, "result": "pass",
+            "platform": "linux/amd64", "network": "none", "dockerfile_frontend": "dockerfile.v0",
+            "dependency_key": key, "input_files_sha256": input_digest(root),
+            "proven_source_commit": source_commit, "proven_source_tree_sha256": source_tree_sha256}
+
+
 def verify_proof(root: Path, handoff: dict, source: Path) -> None:
-    proof = read_json(root / PROOF)
-    expected = {"format": "enterprise-offline-closure-proof", "version": 1, "result": "pass",
-                "platform": "linux/amd64", "network": "none", "dockerfile_frontend": "dockerfile.v0",
-                "source_commit": handoff["source_commit"], "source_tree_sha256": tree_digest(source),
-                "handoff_binding_sha256": binding_digest(handoff), "input_files_sha256": input_digest(root),
-                "dependency_definitions": dependency_hashes(source)}
-    if proof != expected:
+    """Require a passing no-network build for the dependency set of this source."""
+    document = read_json(root / DOCUMENT)
+    identity = document.get("dependency_inputs")
+    backends = identity.get("backends") if isinstance(identity, dict) else None
+    if not backends:
+        raise ContractError("producer closure proof has no inference backend selection")
+    current = source_identity(source, handoff, backends)
+    key = dependency_key(current)
+    if document.get("dependency_key") != key or identity != current:
+        raise ContractError("producer closure proof is bound to different dependency definitions")
+    produced = document.get("produced_from") or {}
+    commit, tree = str(produced.get("source_commit", "")), str(produced.get("source_tree_sha256", ""))
+    if not COMMIT.fullmatch(commit) or not HEX64.fullmatch(tree):
+        raise ContractError("producer closure proof does not record the proven source")
+    if read_json(root / PROOF) != make_proof(root, key, commit, tree):
         raise ContractError("producer closure proof is missing, failed, or bound to different inputs")
 
 
+def offline_contract(base: dict, source: Path, root: Path, document: dict, **extra) -> dict:
+    """The handoff offline_build block that selects a dependency input root."""
+    contract = {key: value for key, value in (base or {}).items() if key != "handoff_binding_sha256"}
+    contract.update(
+        format=document["format"], version=DOCUMENT_VERSION, enabled=True, root="",
+        source_tree_sha256=tree_digest(source), network="none",
+        dependency_key=document["dependency_key"],
+        backends=list(document["dependency_inputs"]["backends"]),
+        manifest_sha256=hash_file(root / DOCUMENT),
+        npm_lock_sha256=hash_file(web_lock(source)),
+        pyproject_sha256=hash_file(source / "pyproject.toml"),
+    )
+    contract.update(extra)
+    return contract
+
 
 def verify_completed_inputs(root: Path, handoff: Path) -> dict:
-    """Revalidate every byte and the proof against this exact source handoff."""
+    """Revalidate every byte and the proof against this handoff's dependencies."""
     from offline_inputs import verify_companion
 
     manifest, source = inspect_source(handoff)
@@ -162,21 +224,30 @@ def verify_completed_inputs(root: Path, handoff: Path) -> dict:
         raise ContractError("handoff does not declare the supported producer contract")
     root = no_links(root)
     verify_proof(root, manifest, source)
-    document = read_json(root / "offline-build-manifest.json")
+    document = read_json(root / DOCUMENT)
     # A private synthetic embedded binding invokes the unchanged canonical
     # consumer without editing the caller's handoff, source or checkpoint.
     with tempfile.TemporaryDirectory(prefix="enterprise-input-verify-") as raw:
         verify_root = Path(raw)
         shutil.copytree(source, verify_root / "source")
         check = dict(manifest)
-        check["offline_build"] = dict(manifest.get("offline_build", {}),
-            format=document["format"], version=1, enabled=True, mode="embedded", source_commit=manifest["source_commit"],
-            source_tree_sha256=tree_digest(source), handoff_binding_sha256=binding_digest(manifest),
-            manifest_sha256=hash_file(root / "offline-build-manifest.json"),
-            npm_lock_sha256=hash_file(source / "frontend/package-lock.json"), pyproject_sha256=hash_file(source / "pyproject.toml"))
+        check["offline_build"] = offline_contract(manifest.get("offline_build"), source, root, document,
+                                                  mode="embedded", source_commit=manifest["source_commit"])
         atomic_json(verify_root / "bundle-manifest.json", check)
         verify_companion(root, verify_root / "bundle-manifest.json")
     return document
+
+
+def prove_with_source(root: Path, handoff: Path, *, docker=None) -> None:
+    """Re-run the no-network build of the current source on a reused input root."""
+    manifest, source = inspect_source(handoff)
+    verify_proof(root, manifest, source)
+    docker = docker or DockerProducer()
+    pins = read_json(root / DOCUMENT)["image_pins"]
+    for row in pins:
+        if str(row.get("name", "")).startswith("dockerfile-"):
+            docker.run(["pull", "--platform", "linux/amd64", row["ref"]])
+    docker.prove(source, root, pins)
 
 
 def retain_completed_oci(staging: Path, pins: list[dict], parent: Path) -> Path | None:
@@ -222,7 +293,7 @@ def retain_completed_oci(staging: Path, pins: list[dict], parent: Path) -> Path 
 
 
 def collect(handoff: Path, destination: Path, *, docker=None, registry=None, blob_cache: Path | None = None,
-            failure_cache_parent: Path | None = None) -> dict:
+            failure_cache_parent: Path | None = None, backends=None) -> dict:
     manifest, source = inspect_source(handoff)
     if (manifest.get("offline_producer") or {}).get("version") != 1:
         raise ContractError("handoff does not declare the supported producer contract")
@@ -243,9 +314,13 @@ def collect(handoff: Path, destination: Path, *, docker=None, registry=None, blo
         if registry is not None:
             raise ContractError("OCI blob cache cannot be combined with a registry override")
     registry = registry or RegistrySource(blob_cache=blob_cache)
-    pins = [row for row in manifest.get("image_pins", []) if row.get("kind") in {"dependency", "build-base"}]
-    if not pins or len({row["name"] for row in pins}) != len(pins):
-        raise ContractError("invalid handoff image pin set")
+    try:
+        backends = normalize_backends(backends)
+        pins = select_image_pins(manifest, backends)
+    except DependencySetError as exc:
+        raise ContractError(str(exc)) from None
+    identity = source_identity(source, manifest, backends)
+    key = dependency_key(identity)
     bases = {row["name"]: row["ref"] for row in pins if row["kind"] == "build-base"}
     if set(bases) != {"dockerfile-node", "dockerfile-python"}:
         raise ContractError("producer requires the exact Node/Python base set")
@@ -259,12 +334,14 @@ def collect(handoff: Path, destination: Path, *, docker=None, registry=None, blo
         for ref in bases.values():
             docker.run(["pull", "--platform", "linux/amd64", ref])
         for phase in ("apt", "python", "npm"):
-            ref = bases["dockerfile-node" if phase == "npm" else "dockerfile-python"]
+            ref = bases["dockerfile-node" if phase == "npm" and not is_native(source) else "dockerfile-python"]
             print(f"[Enterprise producer] {phase} closure", flush=True)
             docker.worker(ref, source, handoff, staging, phase)
         document = {"format": manifest["format"].replace("-enterprise-handoff", "-enterprise-offline-inputs"),
-                    "version": 1, "platform": "linux/amd64", "source_commit": manifest["source_commit"],
-                    "source_tree_sha256": source_hash, "handoff_binding_sha256": binding_digest(manifest), "image_pins": image_pins}
+                    "version": DOCUMENT_VERSION, "platform": "linux/amd64",
+                    "dependency_key": key, "dependency_inputs": identity,
+                    "produced_from": {"source_commit": manifest["source_commit"], "source_tree_sha256": source_hash},
+                    "image_pins": image_pins}
         for phase in ("apt", "python", "npm"):
             result_path = staging / f"{phase}-collection.json"
             document.update(read_json(result_path))
@@ -278,11 +355,7 @@ def collect(handoff: Path, destination: Path, *, docker=None, registry=None, blo
         docker.prove(source, staging, image_pins)
         if tree_digest(source) != source_hash:
             raise ContractError("source changed during dependency acquisition")
-        proof = {"format": "enterprise-offline-closure-proof", "version": 1, "result": "pass", "platform": "linux/amd64",
-                 "network": "none", "dockerfile_frontend": "dockerfile.v0", "source_commit": manifest["source_commit"],
-                 "source_tree_sha256": source_hash, "handoff_binding_sha256": binding_digest(manifest),
-                 "input_files_sha256": input_digest(staging), "dependency_definitions": dependency_hashes(source)}
-        atomic_json(staging / PROOF, proof)
+        atomic_json(staging / PROOF, make_proof(staging, key, manifest["source_commit"], source_hash))
         document["files"] = file_records(staging, {"offline-build-manifest.json"})
         if sum(row["size_bytes"] for row in document["files"]) > 64 * 1024**3:
             raise ContractError("complete companion exceeds the 64GiB safety limit")
@@ -294,7 +367,8 @@ def collect(handoff: Path, destination: Path, *, docker=None, registry=None, blo
         if destination.exists():
             raise ContractError("producer output appeared during collection")
         publish_directory(staging, destination)
-        return {"status": "complete", "source_commit": manifest["source_commit"], "manifest_sha256": hash_file(destination / "offline-build-manifest.json")}
+        return {"status": "complete", "source_commit": manifest["source_commit"], "dependency_key": key,
+                "backends": backends, "manifest_sha256": hash_file(destination / DOCUMENT)}
     except BaseException:
         if completed:
             # Publication may fail on the filesystem after the expensive proof.
@@ -323,14 +397,18 @@ def main() -> int:
     producer = sub.add_parser("collect")
     producer.add_argument("--handoff", required=True, type=Path)
     producer.add_argument("--output", required=True, type=Path)
+    producer.add_argument("--backend", action="append", dest="backends",
+                          help="inference backend whose image must be carried (default: external only)")
     producer.add_argument("--oci-blob-cache", type=Path,
                           help="optional read-only previous producer directory; only SHA256/size-verified OCI config/layer bytes are reused")
     args = parser.parse_args()
     try:
-        if args.oci_blob_cache is None:
-            result = collect(args.handoff, args.output)
-        else:
-            result = collect(args.handoff, args.output, blob_cache=args.oci_blob_cache)
+        options = {}
+        if args.oci_blob_cache is not None:
+            options["blob_cache"] = args.oci_blob_cache
+        if args.backends:
+            options["backends"] = args.backends
+        result = collect(args.handoff, args.output, **options)
     except ContractError as exc:
         # ContractError messages are deliberately authored by this producer and
         # contain no command output, bearer token, or credential-bearing URL.

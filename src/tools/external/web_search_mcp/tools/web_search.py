@@ -392,6 +392,10 @@ def register(mcp: FastMCP):
         except (httpx.TimeoutException, TimeoutError):
             return "検索エグレスに到達できませんでした（egress_unreachable）。ネットワーク設定を確認してください。"
         except RuntimeError as exc:
+            from .....llm.openai_admission import permission_blocked as openai_permission_blocked
+            from .....llm.route_billing import paid_permission_guidance
+            if openai_permission_blocked(exc, config):
+                return paid_permission_guidance("Web 検索", "OpenAI API")
             # Preserve the existing, sanitized configuration diagnostics for
             # model/config resolution while suppressing arbitrary provider
             # exception text.

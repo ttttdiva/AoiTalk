@@ -279,67 +279,8 @@ def generate_video_thumbnail(video_path: Path, force: bool = False) -> Optional[
     
     cache_path = _get_thumbnail_cache_path(video_path)
     
-    # Check if cached thumbnail exists and is newer than video
-    if not force and cache_path.exists():
-        try:
-            video_mtime = video_path.stat().st_mtime
-            cache_mtime = cache_path.stat().st_mtime
-            if cache_mtime >= video_mtime:
-                return cache_path
-        except Exception:
-            pass
-    
-    # Ensure cache directory exists
-    cache_path.parent.mkdir(parents=True, exist_ok=True)
-    
-    temp_file = tempfile.NamedTemporaryFile(
-        prefix=f".{cache_path.stem}.",
-        suffix=".tmp.jpg",
-        dir=cache_path.parent,
-        delete=False,
-    )
-    temp_path = Path(temp_file.name)
-    temp_file.close()
-
-    try:
-        # 一意な一時JPEGへ生成し、成功後だけcache pathへ原子的に公開する。
-        for seek_position in ('1', '0'):
-            result = subprocess.run(
-                [
-                    'ffmpeg', '-y',
-                    '-ss', seek_position,
-                    '-i', str(video_path),
-                    '-vframes', '1',
-                    '-vf', 'scale=480:-1',
-                    '-q:v', '2',
-                    str(temp_path)
-                ],
-                capture_output=True,
-                timeout=30
-            )
-            if (
-                result.returncode == 0
-                and temp_path.exists()
-                and temp_path.stat().st_size
-            ):
-                os.replace(temp_path, cache_path)
-                suffix = "" if seek_position == '1' else " (at 0s)"
-                logger.debug(f"Generated thumbnail for {video_path}{suffix}")
-                return cache_path
-        logger.warning(f"FFmpeg failed to generate thumbnail for {video_path}")
-        return None
-            
-    except subprocess.TimeoutExpired:
-        logger.warning(f"Thumbnail generation timed out for {video_path}")
-        return None
-    except FileNotFoundError:
-        logger.warning("FFmpeg not found. Video thumbnails will not be available.")
-        return None
-    except Exception as e:
-        logger.error(f"Failed to generate thumbnail for {video_path}: {e}")
-        return None
-    finally:
-        temp_path.unlink(missing_ok=True)
+    from ..services.thumbnail_service import generate_video_frame
+    return generate_video_frame(video_path, cache_path, width=480, force=force)
 
 
 def get_video_thumbnail_path(video_path: str) -> Optional[Path]:

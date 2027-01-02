@@ -1,0 +1,30 @@
+[package]
+name = "aoitalk-py"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+name = "aoitalk_native"
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
+[features]
+# edition:personal begin character
+default = ["characters"]
+characters = ["aoitalk-core/characters", "aoitalk-server/characters"]
+# edition:personal end character
+
+[dependencies]
+aoitalk-core.workspace = true
+pyo3.workspace = true
+aoitalk-server = { path = "../../apps/server", default-features = false }
+tokio.workspace = true
+uuid.workspace = true
+pyo3-async-runtimes.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

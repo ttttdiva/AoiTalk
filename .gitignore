@@ -5,6 +5,8 @@ __pycache__/
 *.so
 .Python
 build/
+# Generated parity fixture of the Rust generation verifier (committed).
+!/tests/fixtures/build/
 develop-eggs/
 dist/
 downloads/
@@ -53,17 +55,28 @@ cache/
 # Audio files
 *.wav
 *.mp3
+# edition:personal begin voice
 config/miotts_refs/
 config/miotts_presets/
+# edition:personal end voice
 # Character voice reference/capture assets (privacy-sensitive user audio)
 data/character_voice_assets/
 data/character_voice_captures/
+/data/character_picker_icons/
+/data/character_portraits/
 data/generated_media/
 # Local agent task records/event logs (Home MCP Gateway delegation)
 data/local_agent_tasks/
 # Persistent local search indexes, manifests, and promotion receipts
 /data/search/
 /data/operations_artifacts/
+# LAN power agent config and pairing key (secret)
+/data/power_control/
+# Native Windows Qdrant storage (persistent user data; never delete or initialize)
+/data/qdrant/
+/data/qdrant-temp/
+# Model lab run records (also recorded to Docs)
+/data/model_lab/
 
 # OS
 .DS_Store
@@ -72,7 +85,7 @@ Thumbs.db
 /old/
 
 # Node.js
-node_modules/
+node_modules
 
 # Test files (legacy)
 temp.md
@@ -162,8 +175,6 @@ mobile/ios/
 frontend/screenshots/
 aoitalk-mobile.apk
 
-# Skill録画の一時データ
-data/skill_recordings/
 /data/mobile_server_identity-*.json
 /data/launcher-generation.txt
 /data/mobile_server_identity-*.json.lock
@@ -178,13 +189,47 @@ tests/.artifacts/
 /AoiTalk-PC-Bridge-data/
 /data/pc-bridge-qa/
 /data/browser-profiles/
+# edition:personal begin personal-ai
+# GPT dots Slack login profile, readiness cache, and owner-local diagnostics
+/data/gpt_dots/
+# edition:personal end personal-ai
+/data/agent_jobs/
+/data/agents/
+/data/clients/
+/data/maintenance/workspace-layout-v2.json*
+# edition:personal begin personal-ai
+/data/muse/
+/data/aoidots/
+# edition:personal end personal-ai
 # Generated az-vnetspace wiki build output
 /deploy/az-vnetspace-wiki/.site-dist/
 /deploy/az-vnetspace-wiki/.site-build-report.json
 
 # Local runtime state and transient worktree data
+# 作業専用の所有一時領域（各担当の .runtime/<task>/tmp と tests/.runtime）
+/.runtime/
+/tests/.runtime/
 /.codex-remote-attachments/
 /codex-validation-output-20261019.txt
 /data/aoitalk_plugin/
 /data/provider_key_attribution.json
+/data/provider_usage/
 /repo.local/
+
+# Native Qdrant test storage (created under repo data/, auto-cleaned).
+/data/qdrant-test-*/
+
+# Agent-owned local scratch, caches and worktrees
+/.worktrees/
+
+# Cargo workspace build products
+/target/
+
+# Scrapling adaptive element signatures (web acquisition)
+/data/web_acquisition/
+
+# クラウド作業依頼の送信記録(利用者ID・送信先・hashのみの実行時データ)
+/data/cloud_requests/
+
+# Local chibi-tts Android WebView build output (copied into apps/mobile assets)
+apps/web/dist-chibi-webview/

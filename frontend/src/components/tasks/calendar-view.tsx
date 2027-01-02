@@ -19,10 +19,10 @@ import type {
 import {
   AlertCircle,
   FileText,
+  CalendarDays,
+  SlidersHorizontal,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { Checkbox } from "@/components/ui/checkbox";
-import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import {
   taskApi,
   type MoveOccurrencePayload,
@@ -64,10 +64,7 @@ import {
   type RemoteTaskDialogTarget,
 } from "@/components/tasks/remote-task-dialog";
 import { CalendarWorkspaceNavigation } from "@/components/tasks/calendar-workspace-navigation";
-import { TaskBrowseScopePicker } from "@/components/tasks/task-browse-scope-picker";
-import {
-  useWorkspaceShellRegistration,
-} from "@/components/layout/shell-context";
+import { Popover, PopoverTrigger, PopoverContent } from "@/components/ui/popover";
 
 type ScopeMode = "project" | "space" | "all";
 type CalendarViewName = "dayGridMonth" | "timeGridWeek" | "listWeek";
@@ -467,33 +464,6 @@ export default function CalendarView() {
     [currentDate],
   );
 
-  useWorkspaceShellRegistration({
-    id: "calendar-workspace",
-    workspaceNavigation: (
-      <CalendarWorkspaceNavigation
-        scope={scope}
-        scopeLabel={calendarScopeLabel}
-        readOnly={calendarReadOnly}
-        showDocsLayer={showDocsLayer}
-        hideRecurring={hideRecurring}
-        showClosed={showClosed}
-        onScopeChange={handleScopeChange}
-        onShowDocsLayerChange={setShowDocsLayer}
-        onHideRecurringChange={setHideRecurring}
-        onShowClosedChange={setShowClosed}
-        browseScope={browseScope}
-        browseProjects={browseProjects}
-        browseSpaces={browseSpaces}
-        participatingProjects={participatingProjects ?? projects ?? []}
-        participatingSpaces={participatingSpaces ?? spaces ?? []}
-        onBrowseScopeChange={handleBrowseScopeChange}
-        currentDate={currentDate}
-        onDateChange={(date) => calendarRef.current?.getApi().gotoDate(date)}
-        onPreviousMonth={() => navigateMiniMonth(-1)}
-        onNextMonth={() => navigateMiniMonth(1)}
-      />
-    ),
-  });
 
   useEffect(() => {
     if (calendarReadOnly) closeTaskContextMenu();
@@ -1470,72 +1440,47 @@ export default function CalendarView() {
       data-shell-workspace="calendar"
       data-shell-region="calendar-canvas"
     >
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-2 rounded-lg border border-border bg-card px-3 py-2 md:hidden">
-        <Tabs value={scope} onValueChange={(v) => handleScopeChange(v as ScopeMode)}>
-          <TabsList className="h-8">
-            <TabsTrigger value="project" className="text-xs">
-              Project
-            </TabsTrigger>
-            <TabsTrigger value="space" className="text-xs">
-              Space
-            </TabsTrigger>
-            <TabsTrigger value="all" className="text-xs">
-              All
-            </TabsTrigger>
-          </TabsList>
-        </Tabs>
-
-        <div className="text-xs text-muted-foreground">
-          {scope === "all"
-            ? "All projects"
-            : scope === "space"
-              ? selectedSpace
-                ? `Space: ${selectedSpace.name}`
-                : "No space selected"
-              : selectedProject
-                ? `Project: ${selectedProject.name}`
-                : "No project selected"}
+      <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border px-3 py-2">
+        <div className="flex min-w-0 items-center gap-2"><CalendarDays className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" /><h1 className="shrink-0 text-sm font-semibold">カレンダー</h1><span className="min-w-0 truncate text-xs text-muted-foreground" title={calendarScopeLabel}>{calendarScopeLabel}</span>{calendarReadOnly && <span className="shrink-0 rounded border border-border px-1.5 py-0.5 text-xs text-muted-foreground" role="status">読み取り専用</span>}</div>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <div role="group" aria-label="カレンダーの範囲" className="flex items-center gap-0.5 rounded border border-border bg-card p-0.5">
+            {([["project","Project"],["space","Space"],["all","All"]] as const).map(([value,label]) => <Button key={value} size="sm" variant={scope === value ? "secondary" : "ghost"} type="button" aria-pressed={scope === value} onClick={() => handleScopeChange(value)}>{label}</Button>)}
+          </div>
+          <Popover>
+            <PopoverTrigger render={<Button variant="outline" size="sm" aria-label="日付・表示設定" />}><SlidersHorizontal aria-hidden="true" /> 日付・表示設定</PopoverTrigger>
+            <PopoverContent align="end" className="w-[min(20rem,calc(100vw-2rem))] max-h-[75vh] overflow-y-auto p-0 [&_.ao-calendar-navigation]:!w-full [&_.ao-calendar-navigation]:!min-w-0 [&_.ao-calendar-navigation]:!h-auto [&_.ao-calendar-navigation]:!border-0">
+      <CalendarWorkspaceNavigation
+        hideScope
+        scope={scope}
+        scopeLabel={calendarScopeLabel}
+        readOnly={calendarReadOnly}
+        showDocsLayer={showDocsLayer}
+        hideRecurring={hideRecurring}
+        showClosed={showClosed}
+        onScopeChange={handleScopeChange}
+        onShowDocsLayerChange={setShowDocsLayer}
+        onHideRecurringChange={setHideRecurring}
+        onShowClosedChange={setShowClosed}
+        browseScope={browseScope}
+        browseProjects={browseProjects}
+        browseSpaces={browseSpaces}
+        participatingProjects={participatingProjects ?? projects ?? []}
+        participatingSpaces={participatingSpaces ?? spaces ?? []}
+        onBrowseScopeChange={handleBrowseScopeChange}
+        currentDate={currentDate}
+        onDateChange={(date) => calendarRef.current?.getApi().gotoDate(date)}
+        onPreviousMonth={() => navigateMiniMonth(-1)}
+        onNextMonth={() => navigateMiniMonth(1)}
+      />
+            </PopoverContent>
+          </Popover>
         </div>
-
-        <div className="ml-auto flex items-center gap-3">
-          <label className="flex cursor-pointer select-none items-center gap-1.5 text-xs text-muted-foreground">
-            <Checkbox
-              checked={showDocsLayer && !browseScope}
-              disabled={Boolean(browseScope)}
-              onCheckedChange={(checked) => setShowDocsLayer(!!checked)}
-            />
-            Docs Items
-          </label>
-          <label className="flex cursor-pointer select-none items-center gap-1.5 text-xs text-muted-foreground">
-            <Checkbox
-              checked={hideRecurring}
-              onCheckedChange={(checked) => setHideRecurring(!!checked)}
-            />
-            Hide Recurring
-          </label>
-          <label className="flex cursor-pointer select-none items-center gap-1.5 text-xs text-muted-foreground">
-            <Checkbox
-              checked={showClosed}
-              onCheckedChange={(checked) => setShowClosed(!!checked)}
-            />
-            Show Completed
-          </label>
-        </div>
-        <TaskBrowseScopePicker
-          className="w-full basis-full"
-          browseScope={browseScope}
-          projects={browseProjects}
-          spaces={browseSpaces}
-          participatingProjects={participatingProjects ?? projects ?? []}
-          participatingSpaces={participatingSpaces ?? spaces ?? []}
-          onBrowseScopeChange={handleBrowseScopeChange}
-        />
-      </div>
+      </header>
 
       <div
         ref={calendarContainerRef}
         className="ao-calendar-frame relative min-h-0 flex-1 overflow-hidden border border-border bg-card"
-        style={{ minHeight: "500px" }}
+        style={{ minHeight: "0" }}
       >
         {canRenderCalendar && calendarError ? (
           <div

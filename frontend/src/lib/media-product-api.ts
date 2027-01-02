@@ -1,5 +1,5 @@
 import type { components } from "./api-types.gen";
-import { employeeRequest } from "./agent-employees-api";
+import { agentRequest } from "./agents-api";
 import type { ContentVariantRevision } from "./media-operations-content-api";
 import type { PlatformAccount } from "./media-operations-setup-api";
 import { publicationValue } from "./media-persona-publication-api";
@@ -8,14 +8,14 @@ import type { PersonaWorkspaceScope } from "./persona-workspace-model";
 type S = components["schemas"];
 const base = "/api/operations/media";
 export const productApi = {
-  prepare: (body: S["MediaActionCreateRequest"]) => employeeRequest<S["ActionResponse"]>(`${base}/product-actions`, "POST", body),
+  prepare: (body: S["MediaActionCreateRequest"]) => agentRequest<S["ActionResponse"]>(`${base}/product-actions`, "POST", body),
   listActions: async (projectId: string, platform: string) => {
-    const value = await employeeRequest<S["ActionListItemResponse"][]>(`${base}/actions?${new URLSearchParams({ project_id: projectId, platform, action_type: "media.release_product", limit: "100" })}`);
+    const value = await agentRequest<S["ActionListItemResponse"][]>(`${base}/actions?${new URLSearchParams({ project_id: projectId, platform, action_type: "media.release_product", limit: "100" })}`);
     if (!Array.isArray(value) || value.some(row => !row || typeof row !== "object" || typeof row.id !== "string")) throw new Error("商品Actionの保存記録を照合できません。更新して再確認してください。");
     return value;
   },
   revenue: async (projectId: string, offset = 0) => {
-    const value = await employeeRequest<unknown[]>(`${base}/revenue-events?${new URLSearchParams({ project_id: projectId, limit: "100", offset: String(offset) })}`);
+    const value = await agentRequest<unknown[]>(`${base}/revenue-events?${new URLSearchParams({ project_id: projectId, limit: "100", offset: String(offset) })}`);
     if (!Array.isArray(value)) throw new Error("売上記録を照合できません。更新して再確認してください。");
     return value;
   },

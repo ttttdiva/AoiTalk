@@ -42,6 +42,7 @@ import {
   getTokenAuthScope,
   getTokenSnapshot,
   readAuthActor,
+  sha256Hex,
 } from "../lib/auth";
 import { getConfiguredApiServerFingerprint } from "../lib/api-client";
 import { enqueueAuthScopeExclusive } from "../lib/auth-scope-queue";
@@ -969,6 +970,7 @@ function toSupertag(row: DbSupertag): DocsSupertag {
     workspace_id: row.workspaceId ?? null,
     parent_supertag_id: row.parentSupertagId ?? null,
     system_key: row.systemKey ?? null,
+    definition_role: row.definitionRole as DocsSupertag["definition_role"],
     name: row.name,
     base_type: row.baseType ?? null,
     description: row.description ?? null,
@@ -1143,7 +1145,7 @@ export function applyRemoteDocsNodesInWriter(
       continue;
     }
     const values = remoteDocsNodeValues(n, now);
-    if (n.read_only === true || n.access === "read") docsPermissionEpoch += 1;
+    if (n.read_only === true || n.access === "read") advanceDocsPermissionReadEpoch();
     tx.insert(schema.knowledgeNodes)
       .values(values)
       .onConflictDoUpdate({
@@ -1151,7 +1153,7 @@ export function applyRemoteDocsNodesInWriter(
         set: remoteDocsNodeUpdateSet(values, n.created_at),
       })
       .run();
-    if (n.read_only === true || n.access === "read") docsPermissionEpoch += 1;
+    if (n.read_only === true || n.access === "read") advanceDocsPermissionReadEpoch();
   }
 }
 
@@ -1295,7 +1297,20 @@ export async function applyRemoteDocsRootBootstrapRows(
  * take the queue normally.
  */
 let docsPermissionEpoch = 0;
+// Server-authorized media reads do not depend on intermediate SQLite bootstrap writes.
+let docsCanonicalReadEpoch = 0;
+const docsPermissionListeners = new Set<() => void>();
 export function getDocsPermissionReadEpoch(): number { return docsPermissionEpoch; }
+export function getDocsCanonicalReadEpoch(): number { return docsCanonicalReadEpoch; }
+export function subscribeDocsPermissionReadEpoch(listener: () => void): () => void {
+  docsPermissionListeners.add(listener);
+  return () => { docsPermissionListeners.delete(listener); };
+}
+function advanceDocsPermissionReadEpoch(canonicalChanged = true): void {
+  docsPermissionEpoch += 1;
+  if (canonicalChanged) docsCanonicalReadEpoch += 1;
+  for (const listener of docsPermissionListeners) listener();
+}
 
 export function runDocsAuthProjection<T>(
   operation: (
@@ -1441,7 +1456,7 @@ async function applyRemoteDocsNodeReadThroughInternal(
         options.assertCurrent?.();
         const values = remoteDocsNodeValues(node, new Date().toISOString());
         db.transaction((tx) => {
-          if (node.read_only === true || node.access === "read") docsPermissionEpoch += 1;
+          if (node.read_only === true || node.access === "read") advanceDocsPermissionReadEpoch();
           tx.insert(schema.knowledgeNodes)
             .values(values)
             .onConflictDoUpdate({
@@ -1474,7 +1489,7 @@ async function applyRemoteDocsNodeReadThroughInternal(
     const values = remoteDocsNodeValues(nodeForApply, now);
     options.assertCurrent?.();
     db.transaction((tx) => {
-      if (readOnly) docsPermissionEpoch += 1;
+      if (readOnly) advanceDocsPermissionReadEpoch();
       if (canApplyNode) {
         tx.insert(schema.knowledgeNodes)
           .values(values)
@@ -2326,11 +2341,72 @@ export function sanitizeClipIngestSourceRefs(value: unknown): ClipIngestSourceRe
   return result;
 }
 
+function clipIngestKeyChunks(values: readonly string[]): string[][] {
+  const chunks: string[][] = [];
+  for (let i = 0; i < values.length; i += 400) chunks.push(values.slice(i, i + 400));
+  return chunks;
+}
+
+/** Captures exactly the persisted context from which an append is planned. */
+function clipIngestSnapshot(db: Pick<ReturnType<typeof getDb>, "select">, nodeId: string): string {
+  const node = db.select().from(schema.knowledgeNodes).where(eq(schema.knowledgeNodes.id, nodeId)).get();
+  const children = db.select().from(schema.knowledgeNodes).where(and(eq(schema.knowledgeNodes.parentId, nodeId), isNull(schema.knowledgeNodes.archivedAt))).all().sort((a, b) => a.id.localeCompare(b.id));
+  const fields = db.select().from(schema.knowledgeFieldValues).where(eq(schema.knowledgeFieldValues.nodeId, nodeId)).all().sort((a, b) => a.fieldId.localeCompare(b.fieldId));
+  const tags = db.select().from(schema.knowledgeNodeSupertags).where(eq(schema.knowledgeNodeSupertags.nodeId, nodeId)).all().sort((a, b) => a.supertagId.localeCompare(b.supertagId));
+  return JSON.stringify({ node, children, fields, tags });
+}
+
+export async function getClipIngestSnapshot(nodeId: string): Promise<string> {
+  return getDb().transaction((tx) => clipIngestSnapshot(tx, nodeId));
+}
+
+/** Find only visible, non-archived topics beneath the requested target. */
+export async function findClipIngestDuplicate(
+  targetId: string, keys: readonly string[], normalizedUrls: readonly string[],
+): Promise<{ node: DocsNode; children: DocsNode[] } | null> {
+  if (!keys.length && !normalizedUrls.length) return null;
+  const token = await getToken();
+  const authScope = token ? getTokenAuthScope(token) : "";
+  const rows: Array<typeof schema.localClipIngestKeys.$inferSelect> = [];
+  for (const chunk of clipIngestKeyChunks(keys)) rows.push(...await getDb().select().from(schema.localClipIngestKeys).where(and(
+    eq(schema.localClipIngestKeys.authScope, authScope), inArray(schema.localClipIngestKeys.key, chunk),
+  )));
+  const outline = await docsRepo.listOutline(targetId);
+  const childrenByParent = new Map<string, DocsNode[]>();
+  for (const node of outline) {
+    if (!node.parent_id) continue;
+    const list = childrenByParent.get(node.parent_id) ?? [];
+    list.push(node); childrenByParent.set(node.parent_id, list);
+  }
+  const allowed = new Map<string, DocsNode>();
+  const queue = [...(childrenByParent.get(targetId) ?? [])];
+  while (queue.length) {
+    const node = queue.shift()!;
+    if (allowed.has(node.id)) continue;
+    allowed.set(node.id, node); queue.push(...(childrenByParent.get(node.id) ?? []));
+  }
+  const candidates = new Map<string, DocsNode>();
+  for (const row of rows) { const node = allowed.get(row.nodeId); if (node) candidates.set(node.id, node); }
+  const urls = new Set(normalizedUrls);
+  for (const node of allowed.values()) {
+    if (!urls.has(node.title) || !node.parent_id) continue;
+    const parent = allowed.get(node.parent_id);
+    if (parent) candidates.set(parent.id, parent);
+  }
+  const node = [...candidates.values()].sort((a, b) => (b.updated_at ?? '').localeCompare(a.updated_at ?? '') || a.id.localeCompare(b.id))[0];
+  return node ? { node, children: await docsRepo.listChildren(node.id) } : null;
+}
+
 export type ClipIngestTreeInput = {
   parentId: string;
   rootPageId?: string | null;
   projectId?: string | null;
+  dedupe?: { keys: readonly string[]; lookupKeys?: readonly string[]; lookupUrls?: readonly string[]; existingNodeId?: string | null; expectedSnapshot?: string; decision: "create" | "append" | "duplicate_skip" };
   title: string;
+  description?: string | null;
+  items?: readonly ({ text: string } | { block: ClipIngestDocBlockInput })[];
+  supertagId?: string | null;
+  fieldValues?: Record<string, string | string[]>;
   bodyJson?: Record<string, unknown> | null;
   sourceRefs?: readonly unknown[];
   sortOrder: number;
@@ -2355,7 +2431,7 @@ export type ClipIngestTreeInput = {
  */
 export async function createClipIngestTree(
   input: ClipIngestTreeInput,
-): Promise<DocsNode> {
+): Promise<DocsNode & { clipIngestAction?: "create" | "append" | "duplicate_skip" }> {
   const title = String(input.title ?? "").trim();
   const parentId = String(input.parentId ?? "").trim();
   const sortOrder = Number(input.sortOrder);
@@ -2406,6 +2482,26 @@ export async function createClipIngestTree(
     }
     return { label, content, blockType: block.blockType, clipIngest };
   });
+  const validateItem = (item: { text: string } | { block: ClipIngestDocBlockInput }) => {
+    if ("text" in item) {
+      if (!item.text.trim()) throw new Error("ClipIngest行が空です");
+      return;
+    }
+    const block = item.block;
+    const meta = block.clipIngest;
+    const content = block.content;
+    if (!block.label.trim() || !content || !["code", "markdown"].includes(block.blockType)
+      || content.includes("\r") || !meta || meta.schema_version !== 5
+      || typeof meta.source_id !== "string" || typeof meta.source_type !== "string"
+      || !Number.isInteger(meta.start_line) || !Number.isInteger(meta.end_line)
+      || Number(meta.start_line) < 1 || Number(meta.end_line) < Number(meta.start_line)
+      || meta.sha256 !== sha256Hex(content) || meta.char_count !== [...content].length
+      || meta.line_count !== content.split("\n").length
+      || meta.blank_line_count !== content.split("\n").filter((line) => line === "").length) {
+      throw new Error("ClipIngest本文blockの完全性検証に失敗しました");
+    }
+  };
+  input.items?.forEach(validateItem);
   const tokenValue = await getToken();
   const token = Boolean(tokenValue);
   const authScope = tokenValue ? getTokenAuthScope(tokenValue) : null;
@@ -2439,8 +2535,8 @@ export async function createClipIngestTree(
   const inheritedSource = parentRow?.source ?? (inheritedProjectId ? "project" : "personal");
   const inheritedAccess = parentRow?.access ?? "write";
   const inheritedReadOnly = parentRow?.readOnly ?? false;
-  const rootId = randomId();
-  const rootNode: DocsNode = {
+  let rootId = randomId();
+  let rootNode: DocsNode = {
     id: rootId,
     workspace_id: inheritedWorkspaceId,
     parent_id: parentId,
@@ -2452,7 +2548,7 @@ export async function createClipIngestTree(
     system_key: null,
     title,
     aliases: [],
-    description: null,
+    description: input.description ?? null,
     body_json: bodyJson,
     // Keep the same title/body_text mirror as the server writer.  Typed
     // multiline content lives in body_json.content, never in this field.
@@ -2539,6 +2635,20 @@ export async function createClipIngestTree(
     });
     blockOrder += 1024;
   }
+  if (input.items) {
+    nodes.splice(1);
+    let order = 1024;
+    for (const item of input.items) {
+      const block = "block" in item ? item.block : null;
+      const label = block ? block.label : ("text" in item ? item.text : "");
+      nodes.push({ ...rootNode, id: randomId(), parent_id: rootId,
+        title: label, description: null, body_text: label,
+        body_json: block ? { format: "doc_block", block_type: block.blockType,
+          content: block.content, label: block.label, clip_ingest: block.clipIngest } : null,
+        sort_order: order });
+      order += 1024;
+    }
+  }
   const nodeValues = (node: DocsNode) => ({
     id: node.id,
     workspaceId: node.workspace_id ?? null,
@@ -2551,7 +2661,7 @@ export async function createClipIngestTree(
     systemKey: null,
     title: node.title,
     aliases: [],
-    description: null,
+    description: node.description,
     bodyJson: node.body_json,
     bodyText: node.body_text,
     nodeType: "node",
@@ -2586,12 +2696,12 @@ export async function createClipIngestTree(
       project_id: node.project_id,
       title: node.title,
       ...(node.body_text !== null ? { body_text: node.body_text } : {}),
-      description: null,
+      description: node.description,
       node_type: "node",
       day_date: null,
       sort_order: node.sort_order,
       ...(node.body_json ? { body_json: node.body_json } : {}),
-      ...(node.id === rootId && sourceRefs.length
+      ...((node.id === rootId || Boolean(input.dedupe?.existingNodeId)) && sourceRefs.length
         ? { source_refs: sourceRefs }
         : {}),
     }),
@@ -2604,6 +2714,7 @@ export async function createClipIngestTree(
   });
 
   let replayNodeId: string | null = null;
+  let actualAction = input.dedupe?.decision ?? "create";
   let queuedClipMutation = false;
 
   // Complete foreground write unit: operation receipt + Docs nodes + outbox.
@@ -2718,8 +2829,93 @@ export async function createClipIngestTree(
         };
       }
 
+      if (input.dedupe) {
+        const scope = authScope ?? "";
+        const lookupKeys = input.dedupe.lookupKeys ?? input.dedupe.keys;
+        const belowTarget = (id: string): boolean => {
+          const seen = new Set<string>(); let current: string | null = id;
+          while (current && !seen.has(current)) {
+            if (current === parentId) return true;
+            seen.add(current);
+            const row: { parentId: string | null; archivedAt: string | null } | undefined = tx.select({ parentId: schema.knowledgeNodes.parentId, archivedAt: schema.knowledgeNodes.archivedAt }).from(schema.knowledgeNodes).where(eq(schema.knowledgeNodes.id, current)).get();
+            if (!row || row.archivedAt) return false;
+            current = row.parentId;
+          }
+          return false;
+        };
+        const matches: Array<typeof schema.localClipIngestKeys.$inferSelect> = [];
+        for (const chunk of clipIngestKeyChunks(lookupKeys)) matches.push(...tx.select().from(schema.localClipIngestKeys).where(and(
+          eq(schema.localClipIngestKeys.authScope, scope), inArray(schema.localClipIngestKeys.key, chunk),
+        )).all().filter((row) => belowTarget(row.nodeId)));
+        const expected = input.dedupe.existingNodeId ?? null;
+        const visible = (id: string) => {
+          if (!requiresScopedMembership) return true;
+          const membership = tx.select().from(schema.docsScopeMembership).where(and(
+            eq(schema.docsScopeMembership.authScope, authScope!), eq(schema.docsScopeMembership.scopeKey, localScopeKey!),
+            eq(schema.docsScopeMembership.tableName, "knowledge_nodes"), eq(schema.docsScopeMembership.entityKey, id),
+          )).get();
+          return Boolean(membership && membership.state === "active");
+        };
+        const candidateIds = new Set(matches.filter((row) => visible(row.nodeId)).map((row) => row.nodeId));
+        const lookupUrls = input.dedupe.lookupUrls ?? [];
+        for (const chunk of clipIngestKeyChunks(lookupUrls)) {
+          const urlRows = tx.select().from(schema.knowledgeNodes).where(and(inArray(schema.knowledgeNodes.title, chunk), isNull(schema.knowledgeNodes.archivedAt))).all();
+          for (const row of urlRows) if (row.parentId && belowTarget(row.parentId) && row.parentId !== parentId && visible(row.id) && visible(row.parentId)) candidateIds.add(row.parentId);
+        }
+        const candidateRows = [...candidateIds].map((id) => tx.select().from(schema.knowledgeNodes).where(eq(schema.knowledgeNodes.id, id)).get()).filter((row): row is NonNullable<typeof row> => Boolean(row && !row.archivedAt && row.workspaceId === inheritedWorkspaceId && row.projectId === inheritedProjectId));
+        candidateRows.sort((a, b) => (b.updatedAt ?? "").localeCompare(a.updatedAt ?? "") || a.id.localeCompare(b.id));
+        if ((candidateRows[0]?.id ?? null) !== expected) throw new Error("CLIP_INGEST_DUPLICATE_CHANGED");
+        if (expected) {
+          const existing = tx.select().from(schema.knowledgeNodes).where(eq(schema.knowledgeNodes.id, expected)).get();
+          if (!existing || !belowTarget(expected) || existing.archivedAt || existing.readOnly || existing.access === "read" || existing.workspaceId !== inheritedWorkspaceId || existing.projectId !== inheritedProjectId) throw new Error("CLIP_INGEST_DUPLICATE_CHANGED");
+          if (requiresScopedMembership) {
+            const member = tx.select().from(schema.docsScopeMembership).where(and(
+              eq(schema.docsScopeMembership.authScope, authScope!), eq(schema.docsScopeMembership.scopeKey, localScopeKey!),
+              eq(schema.docsScopeMembership.tableName, "knowledge_nodes"), eq(schema.docsScopeMembership.entityKey, expected),
+            )).get();
+            if (!member || member.state !== "active" || member.readOnly || member.access === "read") throw new Error("CLIP_INGEST_DUPLICATE_CHANGED");
+          }
+          if (input.dedupe.expectedSnapshot !== undefined && clipIngestSnapshot(tx, expected) !== input.dedupe.expectedSnapshot) throw new Error("CLIP_INGEST_DUPLICATE_CHANGED");
+          rootNode = toNode(existing); rootId = existing.id;
+          const existingChildren = tx.select().from(schema.knowledgeNodes).where(and(
+            eq(schema.knowledgeNodes.parentId, rootId), isNull(schema.knowledgeNodes.archivedAt),
+          )).all();
+          const signatures = new Set(existingChildren.map((row) => row.bodyJson && typeof row.bodyJson === "object" && (row.bodyJson as Record<string, unknown>).format === "doc_block"
+            ? `block:${String((row.bodyJson as Record<string, unknown>).content ?? "")}` : `text:${row.title}`));
+          const additions = actualAction === "append" ? nodes.slice(1).filter((node) => {
+            const signature = node.body_json?.format === "doc_block" ? `block:${String(node.body_json.content ?? "")}` : `text:${node.title}`;
+            if (signatures.has(signature)) return false;
+            signatures.add(signature); return true;
+          }) : [];
+          const isUrl = (value: string) => /^https?:\/\//i.test(value);
+          const firstUrl = Math.min(...existingChildren.filter((row) => isUrl(row.title)).map((row) => row.sortOrder ?? 0));
+          const prior = existingChildren.filter((row) => !isUrl(row.title) && (row.sortOrder ?? 0) < firstUrl).map((row) => row.sortOrder ?? 0);
+          const lower = prior.length ? Math.max(...prior) : (Number.isFinite(firstUrl) ? firstUrl - 1024 : 0);
+          let index = 0;
+          for (const node of additions.filter((n) => !isUrl(n.title))) {
+            index++;
+            node.parent_id = rootId; node.root_page_id = existing.rootPageId;
+            node.sort_order = Number.isFinite(firstUrl) ? lower + (firstUrl - lower) * index / (additions.length + 1) : lower + index * 1024;
+          }
+          let last = Math.max(0, ...existingChildren.map((row) => row.sortOrder ?? 0), ...additions.filter((n) => !isUrl(n.title)).map((n) => n.sort_order ?? 0));
+          for (const node of additions.filter((n) => isUrl(n.title))) { node.parent_id = rootId; node.root_page_id = existing.rootPageId; node.sort_order = last += 1024; }
+          nodes.splice(0, nodes.length, ...additions);
+          if (!additions.length) actualAction = "duplicate_skip";
+        } else if (actualAction !== "create") {
+          throw new Error("CLIP_INGEST_DUPLICATE_CHANGED");
+        }
+        for (const key of new Set(input.dedupe.keys)) {
+          tx.insert(schema.localClipIngestKeys).values({ authScope: scope, targetId: parentId, key, nodeId: rootId }).onConflictDoNothing().run();
+        }
+      }
       for (const node of nodes) {
         tx.insert(schema.knowledgeNodes).values(nodeValues(node)).run();
+      }
+      for (const node of nodes) {
+        if (node.body_json?.format !== "doc_block") continue;
+        const persisted = tx.select().from(schema.knowledgeNodes).where(eq(schema.knowledgeNodes.id, node.id)).get();
+        const body = persisted?.bodyJson as Record<string, unknown> | null;
+        if (!body || JSON.stringify(body) !== JSON.stringify(node.body_json)) throw new Error("ClipIngest本文block保存後検証に失敗しました");
       }
       if (membershipForCreate) {
         for (const node of nodes) {
@@ -2746,7 +2942,41 @@ export async function createClipIngestTree(
           if (values.authScope && values.blockedReason == null) queuedClipMutation = true;
         }
       }
+      const relations: Array<{ tableName: string; entityId: string; payload: Record<string, unknown> }> = [];
+      if (input.supertagId && actualAction === "create") {
+        tx.insert(schema.knowledgeNodeSupertags).values({ nodeId: rootId, supertagId: input.supertagId, createdAt: now, updatedAt: now, dirty: true }).run();
+        relations.push({ tableName: "knowledge_node_supertags", entityId: `${rootId}:${input.supertagId}`, payload: { node_id: rootId, supertag_id: input.supertagId } });
+      }
+      for (const [fieldId, value] of Object.entries(input.dedupe?.decision === "duplicate_skip" ? {} : input.fieldValues ?? {})) {
+        if (actualAction !== "create") {
+          const current = tx.select().from(schema.knowledgeFieldValues).where(and(eq(schema.knowledgeFieldValues.nodeId, rootId), eq(schema.knowledgeFieldValues.fieldId, fieldId))).get();
+          if (current && ((current.valueJson != null && current.valueJson !== "" && (!Array.isArray(current.valueJson) || current.valueJson.length > 0)) || Boolean(current.valueText?.trim()) || current.valueNumber != null || Boolean(current.valueDatetime?.trim()) || Boolean(current.targetNodeId?.trim()))) continue;
+          if (current) tx.delete(schema.knowledgeFieldValues).where(and(eq(schema.knowledgeFieldValues.nodeId, rootId), eq(schema.knowledgeFieldValues.fieldId, fieldId))).run();
+          actualAction = "append";
+        }
+        const field = tx.select().from(schema.knowledgeFields).where(eq(schema.knowledgeFields.id, fieldId)).get();
+        if (field?.fieldType === "options") {
+          const options = (field.optionsJson && typeof field.optionsJson === "object" && !Array.isArray(field.optionsJson) ? field.optionsJson : {}) as Record<string, unknown>;
+          const existing = Array.isArray(options.values) ? options.values : [];
+          const merged = [...existing];
+          for (const choice of Array.isArray(value) ? value : [value]) if (!merged.includes(choice)) merged.push(choice);
+          tx.update(schema.knowledgeFields).set({ optionsJson: { ...options, values: merged } }).where(eq(schema.knowledgeFields.id, fieldId)).run();
+        }
+        tx.insert(schema.knowledgeFieldValues).values({ nodeId: rootId, fieldId, valueJson: value, valueText: Array.isArray(value) ? value.join("; ") : value, updatedAt: now, dirty: true }).run();
+        relations.push({ tableName: "knowledge_field_values", entityId: `${rootId}:${fieldId}`, payload: { node_id: rootId, field_id: fieldId, value } });
+      }
+      for (const relation of relations) {
+        if (membershipForCreate) tx.insert(schema.docsScopeMembership).values({ authScope: authScope!, scopeKey: localScopeKey!, scopeId: membershipForCreate.scopeId, projectId: membershipForCreate.projectId, tableName: relation.tableName, entityKey: relation.entityId, state: "active", access: membershipForCreate.access, readOnly: membershipForCreate.readOnly, updatedAt: now }).onConflictDoNothing().run();
+        if (token) {
+          tx.insert(schema.outbox).values({ ...outboxValues(rootNode), opId: randomId(), tableName: relation.tableName, action: relation.tableName === "knowledge_node_supertags" ? "create" : "update", entityId: relation.entityId, payload: JSON.stringify(relation.payload) }).run();
+          if (authScope && inheritedWorkspaceId) queuedClipMutation = true;
+        }
+      }
       if (input.operation) {
+        if (input.dedupe) durableResultJson = JSON.stringify({ ...input.operation.result, action: actualAction,
+          changed_node_id: actualAction === "duplicate_skip" ? null : rootId,
+          changed_node_title: actualAction === "duplicate_skip" ? null : rootNode.title,
+          open_node_id: rootId, open_node_title: rootNode.title });
         tx
           .update(schema.pendingClipIngests)
           .set({
@@ -2789,7 +3019,7 @@ export async function createClipIngestTree(
     }
     return toNode(replayNode);
   }
-  return rootNode;
+  return input.dedupe ? { ...rootNode, clipIngestAction: actualAction } : rootNode;
 }
 
 // ---------- Docs apply / reconcile (InWriter: 同期・1トランザクション) ----------
@@ -2958,14 +3188,14 @@ export function reconcileDocsNodesWithServerInWriter(
   // is waiting for a server-side conflict response.  Keep the row and outbox
   // for recovery, but flip the local ACL guard to read-only first.
   const protectedIdList = [...protectedIds];
-  if (protectedIdList.length) docsPermissionEpoch += 1;
+  if (protectedIdList.length) advanceDocsPermissionReadEpoch();
   for (let offset = 0; offset < protectedIdList.length; offset += 500) {
     const ids = protectedIdList.slice(offset, offset + 500);
     tx.update(schema.knowledgeNodes)
       .set({ access: "read", readOnly: true })
       .where(inArray(schema.knowledgeNodes.id, ids))
       .run();
-    docsPermissionEpoch += 1;
+    advanceDocsPermissionReadEpoch();
   }
   for (const id of protectedIds) {
     if (directlyProtected.has(id)) continue;
@@ -3048,6 +3278,7 @@ export function applyRemoteDocsSupertagsInWriter(
       workspaceId: s.workspace_id ?? null,
       parentSupertagId: s.parent_supertag_id ?? null,
       systemKey: s.system_key ?? null,
+      definitionRole: s.definition_role ?? "label",
       name: s.name ?? "",
       baseType: s.base_type ?? null,
       description: s.description ?? null,
@@ -3072,6 +3303,7 @@ export function applyRemoteDocsSupertagsInWriter(
           workspaceId: values.workspaceId,
           parentSupertagId: values.parentSupertagId,
           systemKey: values.systemKey,
+          definitionRole: values.definitionRole,
           name: values.name,
           baseType: values.baseType,
           description: values.description,
@@ -3910,7 +4142,7 @@ function quarantineDocsScopeTx(
   now: string,
 ): void {
   if (!schema.docsScopeMembership || typeof tx.select !== "function") return;
-  docsPermissionEpoch += 1;
+  advanceDocsPermissionReadEpoch();
   const scopeKey = docsScopeKeyFromEntry(scope);
   const membershipRows = docsTxRows(
     tx.select()
@@ -4474,6 +4706,7 @@ async function promoteDocsSyncRunCompatibility(
         workspaceId: payload.workspace_id ?? null,
         parentSupertagId: payload.parent_supertag_id ?? null,
         systemKey: payload.system_key ?? null,
+        definitionRole: payload.definition_role ?? "label",
         name: payload.name ?? "",
         baseType: payload.base_type ?? null,
         description: payload.description ?? null,
@@ -4493,6 +4726,7 @@ async function promoteDocsSyncRunCompatibility(
         workspaceId: payload.workspace_id ?? null,
         parentSupertagId: payload.parent_supertag_id ?? null,
         systemKey: payload.system_key ?? null,
+        definitionRole: payload.definition_role ?? "label",
         name: payload.name ?? "",
         baseType: payload.base_type ?? null,
         description: payload.description ?? null,
@@ -4703,7 +4937,7 @@ async function promoteDocsSyncRunCompatibility(
   };
   db.transaction((tx) => {
     // Expo SQLite transactions expose synchronous `.all()` reads.  Refresh
-    docsPermissionEpoch += 1;
+    advanceDocsPermissionReadEpoch();
     // protection state at the transaction boundary so an outbox/dirty edit
     // created after the preflight snapshot cannot be overwritten by this
     // promotion.  Legacy test doubles may not expose `.all()`; their preflight
@@ -5584,7 +5818,7 @@ async function quarantineDocsScopeAsync(
 ): Promise<void> {
   assertActive?.();
   const scopeKey = requestedScopeKey ?? docsScopeKeyFromEntry(scope);
-  docsPermissionEpoch += 1;
+  advanceDocsPermissionReadEpoch();
   const membership = await loadDocsQuarantineMembershipSnapshotTx(
     tx,
     authScope,
@@ -5659,7 +5893,7 @@ async function quarantineDocsScopeAsync(
       row.op_id,
     );
   }
-  docsPermissionEpoch += 1;
+  advanceDocsPermissionReadEpoch();
 }
 
 type DocsBatchParams = readonly unknown[];
@@ -5793,15 +6027,16 @@ async function upsertDocsSupertagAsync(
 ): Promise<void> {
   await tx.runAsync(
     `INSERT INTO knowledge_supertags(
-       id, workspace_id, parent_supertag_id, system_key, name, base_type,
+       id, workspace_id, parent_supertag_id, system_key, definition_role, name, base_type,
        description, icon, color, template_json, pinned_field_ids, config_json,
        title_template, ai_instructions, created_at, updated_at, server_updated_at,
        dirty, conflict_payload
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(id) DO UPDATE SET
        workspace_id = excluded.workspace_id,
        parent_supertag_id = excluded.parent_supertag_id,
        system_key = excluded.system_key,
+       definition_role = excluded.definition_role,
        name = excluded.name,
        base_type = excluded.base_type,
        description = excluded.description,
@@ -5820,6 +6055,7 @@ async function upsertDocsSupertagAsync(
     payload.workspace_id ?? null,
     payload.parent_supertag_id ?? null,
     payload.system_key ?? null,
+    payload.definition_role ?? "label",
     payload.name ?? "",
     payload.base_type ?? null,
     payload.description ?? null,
@@ -6279,6 +6515,7 @@ async function applyDocsInitialSnapshotChunkTx(
     const key = staged.entityKey || docsCompositeKey(payload);
     if (!key) continue;
     if (isProtected(staged.tableName, key)) {
+      advanceDocsPermissionReadEpoch();
       const cached = staged.tableName === "knowledge_nodes"
         ? await tx.getFirstAsync<{ access: string | null; read_only: number | null }>(
           "SELECT access, read_only FROM knowledge_nodes WHERE id = ?", key,
@@ -6292,6 +6529,7 @@ async function applyDocsInitialSnapshotChunkTx(
       continue;
     }
     if (staged.isTombstone || payload.deleted === true) {
+      advanceDocsPermissionReadEpoch();
       await removeDocsMembershipAsync(tx, options.authScope, scopeKey, staged.tableName, key);
       if ((membership.refs.get(`${staged.tableName}:${key}`) ?? 0) <= 1) {
         await deleteDocsLiveRowAsync(tx, staged.tableName, key);
@@ -6381,49 +6619,57 @@ async function promoteDocsEmptyInitialSnapshotInChunks(
     nodeUpsertRows: 0, nodeUpsertBatches: 0, unchangedNodes: 0,
   };
   let maxBatchSize = 0;
-  while (true) {
-    options.assertActive?.();
-    const chunkResult = await withForegroundYieldingDocsExclusiveTransaction((rawTx) =>
-      withDocsPreparedWrites(rawTx, async (tx) => {
-        const run = await tx.getFirstAsync<{ state: string; scope_key: string }>(
-          "SELECT state, scope_key FROM docs_sync_runs WHERE run_id = ? AND auth_scope = ?",
-          options.runId,
-          options.authScope,
-        );
-        if (!run || run.state !== "promoting" || run.scope_key !== scopeKey) {
-          throw new Error("Docs promotion persisted chunk state changed");
-        }
-        const order = tableNames.map((table, index) => `WHEN '${table}' THEN ${index}`).join(" ");
-        const rows = await tx.getAllAsync<RawDocsStaging>(
-          `SELECT table_name, entity_key, payload_json, is_tombstone
-             FROM docs_sync_staging WHERE run_id = ? AND auth_scope = ?
-            ORDER BY CASE table_name ${order} ELSE ${tableNames.length} END, entity_key ASC
-            LIMIT ${DOCS_STAGED_PROMOTION_BATCH_SIZE}`,
-          options.runId,
-          options.authScope,
-        );
-        if (!rows.length) {
-          options.onPromotionPhase?.("finalizing");
-          await finalizeDocsSyncRunTx(tx, options);
-          return { done: true as const, rows: 0 };
-        }
-        options.onPromotionPhase?.("membership_snapshot");
-        docsPermissionEpoch += 1;
-        options.onPromotionPhase?.("protection");
-        options.onPromotionPhase?.("staging");
-        await applyDocsInitialSnapshotChunkTx(
-          tx, options, rows, now, workspaceId, scopeKey, scopeMeta, progress,
-        );
-        return { done: false as const, rows: rows.length };
-      }),
-      options.assertActive,
-      options.onSqliteProgress,
-    );
-    docsPermissionEpoch += 1;
-    if (chunkResult.done) break;
-    maxBatchSize = Math.max(maxBatchSize, chunkResult.rows);
-    options.onStagingProgress?.({ ...progress });
-    options.assertActive?.();
+  // An empty-cache bootstrap may run hundreds of local transactions. Keep
+  // the local permission fence on each chunk, but revalidate independent
+  // canonical media reads at the bootstrap boundary, not on every insert.
+  advanceDocsPermissionReadEpoch();
+  try {
+    while (true) {
+      options.assertActive?.();
+      const chunkResult = await withForegroundYieldingDocsExclusiveTransaction((rawTx) =>
+        withDocsPreparedWrites(rawTx, async (tx) => {
+          const run = await tx.getFirstAsync<{ state: string; scope_key: string }>(
+            "SELECT state, scope_key FROM docs_sync_runs WHERE run_id = ? AND auth_scope = ?",
+            options.runId,
+            options.authScope,
+          );
+          if (!run || run.state !== "promoting" || run.scope_key !== scopeKey) {
+            throw new Error("Docs promotion persisted chunk state changed");
+          }
+          const order = tableNames.map((table, index) => `WHEN '${table}' THEN ${index}`).join(" ");
+          const rows = await tx.getAllAsync<RawDocsStaging>(
+            `SELECT table_name, entity_key, payload_json, is_tombstone
+               FROM docs_sync_staging WHERE run_id = ? AND auth_scope = ?
+              ORDER BY CASE table_name ${order} ELSE ${tableNames.length} END, entity_key ASC
+              LIMIT ${DOCS_STAGED_PROMOTION_BATCH_SIZE}`,
+            options.runId,
+            options.authScope,
+          );
+          if (!rows.length) {
+            options.onPromotionPhase?.("finalizing");
+            await finalizeDocsSyncRunTx(tx, options);
+            return { done: true as const, rows: 0 };
+          }
+          options.onPromotionPhase?.("membership_snapshot");
+          advanceDocsPermissionReadEpoch(false);
+          options.onPromotionPhase?.("protection");
+          options.onPromotionPhase?.("staging");
+          await applyDocsInitialSnapshotChunkTx(
+            tx, options, rows, now, workspaceId, scopeKey, scopeMeta, progress,
+          );
+          return { done: false as const, rows: rows.length };
+        }),
+        options.assertActive,
+        options.onSqliteProgress,
+      );
+      advanceDocsPermissionReadEpoch(false);
+      if (chunkResult.done) break;
+      maxBatchSize = Math.max(maxBatchSize, chunkResult.rows);
+      options.onStagingProgress?.({ ...progress });
+      options.assertActive?.();
+    }
+  } finally {
+    advanceDocsPermissionReadEpoch();
   }
   return {
     source: "staging",
@@ -6497,7 +6743,7 @@ async function promoteDocsSyncRunAsync(
         options.assertActive,
       );
     }
-    docsPermissionEpoch += 1;
+    advanceDocsPermissionReadEpoch();
     // Everything below, including the protection snapshot, runs on the same
     permissionsProjected = true;
     // native transaction object.  No Drizzle query is allowed to observe or
@@ -7082,7 +7328,7 @@ async function promoteDocsSyncRunAsync(
     options.assertActive,
     options.onSqliteProgress,
   );
-  if (permissionsProjected) docsPermissionEpoch += 1;
+  if (permissionsProjected) advanceDocsPermissionReadEpoch();
   return telemetry;
 }
 
@@ -7215,7 +7461,7 @@ export function quarantineRevokedDocsScopeInWriter(
   assertActive?.();
   const scopeKey = requestedScopeKey
     ?? `${workspaceId}|project:${projectId ?? ""}`;
-  docsPermissionEpoch += 1;
+  advanceDocsPermissionReadEpoch();
   const membership = schema.docsScopeMembership;
   const membershipRows = tx
     .select()
@@ -7340,7 +7586,7 @@ export function quarantineRevokedDocsScopeInWriter(
       .run();
   }
   assertActive?.();
-  docsPermissionEpoch += 1;
+  advanceDocsPermissionReadEpoch();
 }
 
 export async function quarantineRevokedDocsScope(
@@ -7365,7 +7611,7 @@ export async function quarantineRevokedDocsScope(
       ),
     ),
   );
-  docsPermissionEpoch += 1;
+  advanceDocsPermissionReadEpoch();
 }
 
 // ---------- docsRepo ----------
@@ -7394,6 +7640,25 @@ export const docsRepo = {
       );
     const row = rows.find((candidate) => docsRowVisible(candidate, rowVisibility));
     return row ? toNode(row) : null;
+  },
+
+  /** All visible query candidates, including non-page roots. */
+  async listQueryCandidates(): Promise<DocsNode[]> {
+    const db = getDb();
+    const condition = await getDocsNodeVisibilityCondition();
+    const rows = await db.select().from(schema.knowledgeNodes).where(and(
+      isNull(schema.knowledgeNodes.archivedAt), condition as never,
+      sql`NOT (${schema.knowledgeNodes.title} = '（空行）' AND EXISTS (
+        WITH RECURSIVE ancestors(id, parent_id, system_key, workspace_id) AS (
+          SELECT initial.id, initial.parent_id, initial.system_key, initial.workspace_id FROM knowledge_nodes initial WHERE initial.id = ${schema.knowledgeNodes.id}
+          UNION SELECT parent.id, parent.parent_id, parent.system_key, parent.workspace_id
+            FROM knowledge_nodes parent JOIN ancestors child ON parent.id = child.parent_id
+            WHERE parent.workspace_id = ${schema.knowledgeNodes.workspaceId}
+        ) SELECT 1 FROM ancestors WHERE system_key LIKE 'project_mail:%'
+      ))`,
+    ));
+    const visible = await getDocsVisibility("knowledge_nodes", undefined, new Set(rows.map((row) => row.id)));
+    return rows.filter((row) => row.title?.trim() && docsRowVisible(row, visible)).map(toNode);
   },
 
   /** トップレベルページ一覧（parent_id null / archived_at null / 通常ノードのみ）。 */
@@ -7700,6 +7965,54 @@ export const docsRepo = {
       .filter((node) => includeArchived || !node.archived_at);
   },
 
+  /** Read reference placements without changing the canonical node's parent. */
+  async listOutlineReferences(rootNodeId: string, parentIds: string[]): Promise<Array<{
+    id: string; parentId: string; sortOrder: number | null; node: DocsNode;
+  }>> {
+    const auth = await getTokenSnapshot();
+    if (!auth.token) return [];
+    const root = await getNodeRow(rootNodeId);
+    if (!root || !parentIds.length) return [];
+    const scopeKeys = await getDocsNodeScopeKeys(rootNodeId, root);
+    const rootVisibility = await getDocsVisibility("knowledge_nodes", scopeKeys, new Set([rootNodeId]));
+    if (!docsRowVisible(root, rootVisibility)) return [];
+    const db = getDb();
+    const parentRows = await db.select().from(schema.knowledgeNodes).where(and(
+      sql`${schema.knowledgeNodes.id} IN (SELECT value FROM json_each(${JSON.stringify(parentIds)}))`,
+      or(eq(schema.knowledgeNodes.id, rootNodeId), eq(schema.knowledgeNodes.rootPageId, root.rootPageId ?? root.id)),
+    ));
+    const parentVisibility = await getDocsVisibility("knowledge_nodes", scopeKeys, new Set(parentIds));
+    const visibleParentIds = parentRows.filter((row) => !row.archivedAt && row.workspaceId === root.workspaceId
+      && row.projectId === root.projectId && docsRowVisible(row, parentVisibility)).map((row) => row.id);
+    if (!visibleParentIds.length) return [];
+    const placements = await db.select().from(schema.knowledgeNodePlacements).where(
+      sql`${schema.knowledgeNodePlacements.parentNodeId} IN (SELECT value FROM json_each(${JSON.stringify(visibleParentIds)}))`,
+    );
+    if (!placements.length) return [];
+    const placementVisibility = await getDocsVisibility("knowledge_node_placements", scopeKeys, new Set(placements.map((p) => p.id)));
+    // Relation rows have no workspace column; without membership they cannot
+    // safely be attributed to the current actor.
+    if (!placementVisibility.membershipAvailable) return [];
+    const candidates = placements.filter((p) => docsRelationVisible(p.id, placementVisibility));
+    if (!candidates.length) return [];
+    const nodeIds = [...new Set(candidates.map((p) => p.nodeId))];
+    const visibility = await getDocsNodeVisibilityCondition();
+    const targetRows = await db.select().from(schema.knowledgeNodes).where(and(
+      sql`${schema.knowledgeNodes.id} IN (SELECT value FROM json_each(${JSON.stringify(nodeIds)}))`,
+      visibility as never,
+    ));
+    const nodeVisibility = await getDocsVisibility("knowledge_nodes", scopeKeys, new Set(nodeIds));
+    const targets = new Map(targetRows.filter((row) => !row.archivedAt
+      && row.workspaceId === root.workspaceId && row.projectId === root.projectId
+      && docsRowVisible(row, nodeVisibility)).map((row) => [row.id, toNode(row)]));
+    const currentAuth = await getTokenSnapshot();
+    if (currentAuth.token !== auth.token || currentAuth.revision !== auth.revision) return [];
+    return candidates.flatMap((placement) => {
+      const node = targets.get(placement.nodeId);
+      return node ? [{ id: placement.id, parentId: placement.parentNodeId, sortOrder: placement.sortOrder ?? null, node }] : [];
+    });
+  },
+
   async getNode(id: string): Promise<DocsNode | null> {
     const row = await getNodeRow(id);
     if (!row) return null;
@@ -7844,6 +8157,29 @@ export const docsRepo = {
       });
   },
 
+  /** 検索用: タグに紐付かない値も含め、同一ライブラリの可視フィールドと値を返す。 */
+  async getQueryNodeFieldValues(nodeId: string): Promise<Array<{ field: DocsField; value: DocsFieldValue | null }>> {
+    const nodeRow = await getNodeRow(nodeId);
+    if (!nodeRow) return [];
+    const scopeKeys = await getDocsNodeScopeKeys(nodeId, nodeRow);
+    const [nodeVisibility, fieldVisibility, valueVisibility] = await Promise.all([
+      getDocsVisibility("knowledge_nodes", scopeKeys, new Set([nodeId])),
+      getDocsVisibility("knowledge_fields", scopeKeys),
+      getDocsVisibility("knowledge_field_values", scopeKeys),
+    ]);
+    if (!docsRowVisible(nodeRow, nodeVisibility)) return [];
+    const db = getDb();
+    const [fields, values] = await Promise.all([
+      db.select().from(schema.knowledgeFields),
+      db.select().from(schema.knowledgeFieldValues).where(eq(schema.knowledgeFieldValues.nodeId, nodeId)),
+    ]);
+    const valuesById = new Map(values.filter((row) => docsRelationVisible(`${nodeId}:${row.fieldId}`, valueVisibility)).map((row) => [row.fieldId, row]));
+    return fields.filter((field) => field.workspaceId === nodeRow.workspaceId && docsRowVisible(field, fieldVisibility)).map((field) => {
+      const value = valuesById.get(field.id);
+      return { field: toField(field), value: value ? toFieldValue(value) : null };
+    });
+  },
+
   /** ローカルに存在するスーパータグ全件（name 昇順）。タグ選択 UI 用。 */
   async listSupertags(): Promise<DocsSupertag[]> {
     const db = getDb();
@@ -7855,6 +8191,36 @@ export const docsRepo = {
       .sort((a, b) =>
         String(a.name ?? "").localeCompare(String(b.name ?? "")),
       );
+  },
+
+  /** 指定タグと親タグのフィールド定義をローカルで解決する。 */
+  async getClipSupertagFields(tagIds: string[]): Promise<Record<string, DocsField[]>> {
+    const db = getDb();
+    const tags = await this.listSupertags();
+    const byId = new Map(tags.map((tag) => [tag.id, tag]));
+    const links = await db.select().from(schema.knowledgeSupertagFields);
+    const fields = await db.select().from(schema.knowledgeFields);
+    const visible = await getDocsVisibility("knowledge_fields");
+    const linkVisibility = await getDocsVisibility("knowledge_supertag_fields");
+    const fieldMap = new Map(fields.filter((field) => docsRowVisible(field, visible)).map((field) => [field.id, toField(field)]));
+    const result: Record<string, DocsField[]> = {};
+    for (const tagId of tagIds) {
+      const ids = new Set<string>();
+      let id: string | null | undefined = tagId;
+      const visited = new Set<string>();
+      while (id && !visited.has(id)) {
+        visited.add(id);
+        const tag = byId.get(id);
+        for (const link of links) {
+          const field = fieldMap.get(link.fieldId);
+          if (link.supertagId === id && tag && field && field.workspace_id === tag.workspace_id
+            && docsRelationVisible(`${link.supertagId}:${link.fieldId}`, linkVisibility)) ids.add(link.fieldId);
+        }
+        id = byId.get(id)?.parent_supertag_id;
+      }
+      result[tagId] = Array.from(ids).map((fieldId) => fieldMap.get(fieldId)).filter((field): field is DocsField => Boolean(field));
+    }
+    return result;
   },
 
   /** バックリンク（target=nodeId のエッジ元ノード）。 */
@@ -7949,6 +8315,8 @@ export const docsRepo = {
   // ===== 書き込み（ローカル反映 + outbox） =====
 
   createClipIngestTree,
+  findClipIngestDuplicate,
+  getClipIngestSnapshot,
 
   async createNode(input: {
     parentId?: string | null;
@@ -8820,6 +9188,7 @@ export const docsRepo = {
 
   async createSupertag(input: {
     name: string;
+    definitionRole?: "label" | "record_schema";
     baseType?: string;
     color?: string;
     icon?: string;
@@ -8831,6 +9200,7 @@ export const docsRepo = {
       workspace_id: null,
       parent_supertag_id: null,
       system_key: null,
+      definition_role: input.definitionRole ?? "label",
       name: input.name,
       base_type: input.baseType ?? null,
       description: null,
@@ -8858,6 +9228,7 @@ export const docsRepo = {
         payload: {
           id,
           name: input.name,
+          definition_role: input.definitionRole ?? "label",
           base_type: input.baseType ?? null,
           color: input.color ?? null,
           icon: input.icon ?? null,

@@ -16,6 +16,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from ..llm.text_records import log_dropped, read_records, split_columns
 
 RESOLUTION_KNOWLEDGE_SCHEMA_VERSION = "resolution-knowledge-v1"
 KNOWLEDGE_KINDS = frozenset(
@@ -105,96 +106,6 @@ class SensitiveKnowledgeError(ResolutionKnowledgeValidationError):
     """A proposal contains material that must not become reusable knowledge."""
 
 
-def semantic_key_model_instructions() -> str:
-    """Explain the reusable identity rules owned by normalize_semantic_key."""
-
-    forbidden = ", ".join(SEMANTIC_KEY_FORBIDDEN_CHAR_LABELS.values())
-    return (
-        "Use a reusable concept identity, not an incident identifier. "
-        "Normalize with Unicode NFKC, casefold and collapsed whitespace. "
-        f"A nonempty normalized key must have {MIN_SEMANTIC_KEY_CHARS} to {MAX_SEMANTIC_KEY_CHARS} characters. "
-        f"Never include {forbidden}, secret-like values or incident UUIDs. "
-        "The root and draft semantic_key must match after normalization. "
-        "Use an empty root key only when worth_capturing=false and draft=null."
-    )
-
-
-def resolution_knowledge_output_schema() -> dict[str, Any]:
-    """Describe the validator's wire structure for the untrusted curator.
-
-    This is a prompt contract, not a replacement for semantic/evidence
-    validation. Required keys and limits share the validator's constants.
-    """
-
-    def obj(keys: frozenset[str], properties: dict[str, Any]) -> dict[str, Any]:
-        if set(properties) != keys:
-            raise RuntimeError("curator schema does not match contract keys")
-        return {"type": "object", "required": sorted(keys), "additionalProperties": False, "properties": properties}
-
-    def text_schema(limit: int, *, nullable: bool = False) -> dict[str, Any]:
-        return {"type": ["string", "null"] if nullable else "string", "maxLength": limit}
-
-    def array(items: dict[str, Any], limit: int = MAX_LIST_ITEMS) -> dict[str, Any]:
-        return {"type": "array", "items": items, "maxItems": limit}
-
-    strings = array(text_schema(MAX_SHORT_TEXT_CHARS))
-    semantic_key = {
-        "type": "string", "maxLength": MAX_SEMANTIC_KEY_CHARS,
-        "description": semantic_key_model_instructions(),
-        "anyOf": [{"const": ""}, {"minLength": MIN_SEMANTIC_KEY_CHARS}],
-    }
-    ids = array({"type": "string", "description": "An exact ID from the supplied evidence registry; never invent IDs."})
-    publication = obj(PUBLICATION_KEYS, {
-        "action": {"enum": sorted(PUBLICATION_ACTIONS)},
-        "target_node_id": {"type": ["string", "null"]},
-        "target_revision_id": {"type": ["string", "null"]},
-    })
-    publication["description"] = "create requires null targets; update requires a server-allowlisted target and current revision."
-    fact = obj(FACT_KEYS, {"text": text_schema(MAX_TEXT_CHARS), "evidence_ids": ids})
-    procedure = obj(PROCEDURE_KEYS, {"step": {"type": "integer", "minimum": 1}, "text": text_schema(MAX_TEXT_CHARS), "evidence_ids": ids})
-    procedure["description"] = "Consecutive steps starting at 1; each step cites strong user-authored local success evidence."
-    draft = obj(DRAFT_KEYS, {
-        "schema_version": {"const": RESOLUTION_KNOWLEDGE_SCHEMA_VERSION},
-        "title": text_schema(MAX_TITLE_CHARS),
-        "semantic_key": {**semantic_key, "minLength": MIN_SEMANTIC_KEY_CHARS},
-        "knowledge_kind": {"enum": sorted(KNOWLEDGE_KINDS)},
-        "problem": text_schema(MAX_TEXT_CHARS),
-        "preconditions": strings,
-        "symptoms": strings,
-        "root_cause": text_schema(MAX_TEXT_CHARS, nullable=True),
-        "resolution": text_schema(MAX_TEXT_CHARS),
-        "procedure": {**array(procedure, MAX_PROCEDURE_ITEMS), "minItems": 1},
-        "verification": {**array(fact), "minItems": 1, "description": "Each verification cites strong user-authored local success evidence."},
-        "pitfalls": array(fact),
-        "environment_constraints": strings,
-        "known_uncertainty": strings,
-        "source_evidence_ids": ids,
-        "publication": publication,
-    })
-    option = obj(QUESTION_OPTION_KEYS, {"id": {"enum": sorted(QUESTION_OPTION_IDS)}, "label": text_schema(MAX_SHORT_TEXT_CHARS)})
-    question = obj(QUESTION_KEYS, {
-        "title": text_schema(MAX_TITLE_CHARS),
-        "message": text_schema(MAX_SHORT_TEXT_CHARS),
-        "blocking_fact_key": text_schema(MAX_BLOCKING_FACT_CHARS),
-        "options": {**array(option, MAX_OPTIONS), "minItems": 2},
-        "evidence_ids": ids,
-    })
-    return obj(TOP_LEVEL_KEYS, {
-        "value": obj(VALUE_KEYS, {
-            "worth_capturing": {"type": "boolean"},
-            "reuse_score": {"type": "integer", "minimum": 0, "maximum": 100},
-            "confidence": {"type": "number", "minimum": 0, "maximum": 1},
-            "reason": text_schema(MAX_SHORT_TEXT_CHARS),
-            "knowledge_kind": {"enum": sorted(KNOWLEDGE_KINDS)},
-        }),
-        "semantic_key": semantic_key,
-        "research": obj(RESEARCH_KEYS, {"sufficient": {"type": "boolean"}, "missing_facts": strings, "blocking_unknowns": strings}),
-        "draft": {"anyOf": [draft, {"type": "null"}]},
-        "questions": array(question, 1),
-        "publication": publication,
-    })
-
-
 def safe_resolution_validation_diagnostic(exc: ResolutionKnowledgeValidationError) -> dict[str, str]:
     """Return only canonical field paths and fixed codes, never model text."""
 
@@ -203,9 +114,7 @@ def safe_resolution_validation_diagnostic(exc: ResolutionKnowledgeValidationErro
     known = TOP_LEVEL_KEYS | VALUE_KEYS | RESEARCH_KEYS | DRAFT_KEYS | PROCEDURE_KEYS | FACT_KEYS | QUESTION_KEYS | QUESTION_OPTION_KEYS | PUBLICATION_KEYS | {"output", "question_rounds"}
     if len(field) > 160 or not re.fullmatch(r"[a-z_]+(?:\[\d+\])?(?:\.[a-z_]+(?:\[\d+\])?)*", field) or any(part not in known for part in segments):
         field = "output"
-    code = "sensitive_output" if isinstance(exc, SensitiveKnowledgeError) else (
-        "malformed_json" if exc.code == "malformed_json" else "schema_validation_failed"
-    )
+    code = "sensitive_output" if isinstance(exc, SensitiveKnowledgeError) else "schema_validation_failed"
     return {"code": code, "field": field}
 
 
@@ -450,6 +359,124 @@ def _authoritative_local_success(evidence_registry: Mapping[str, Any], evidence_
         if is_authoritative_local_success_item(evidence_registry.get(identifier)):
             return True
     return False
+
+
+def read_curator_proposal(
+    text: str, registry: Mapping[str, Any], *, fallback_score: int,
+    allowed_targets: Mapping[str, Any] | Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Assemble the stored proposal from independently grounded lines."""
+    facts: dict[str, list[dict[str, Any]]] = {"step": [], "verify": [], "pitfall": []}
+    notes: dict[str, list[str]] = {k: [] for k in ("precondition", "symptom", "environment", "uncertainty")}
+    fields = ("discard", "score", "confidence", "reason", "kind", "key", "title", "problem",
+              "cause", "resolution", "question", "publication", *facts, *notes)
+    values: dict[str, Any] = {}
+    dropped = 0
+    for key, value in read_records(text, fields, job="knowledge_capture"):
+        try:
+            if key in ("score", "confidence"):
+                number = int(value) if key == "score" else float(value)
+                if not 0 <= number <= (100 if key == "score" else 1):
+                    raise ValueError
+                values[key] = number
+            elif key == "key":
+                values[key] = normalize_semantic_key(value)
+            elif key == "kind":
+                if value not in KNOWLEDGE_KINDS:
+                    raise ValueError
+                values[key] = value
+            elif key == "publication":
+                action, node, revision = split_columns(value, 3)
+                targets = allowed_targets if isinstance(allowed_targets, Mapping) else {
+                    str(row.get("node_id")): row for row in allowed_targets if isinstance(row, Mapping)
+                }
+                values[key] = _validate_publication(
+                    {"action": action, "target_node_id": node or None, "target_revision_id": revision or None},
+                    allowed_targets=targets, field=key,
+                )
+            elif key in facts or key == "question":
+                cited = re.fullmatch(r"[\[［](.+?)[\]］]\s*(.+)", value)
+                if not cited:
+                    raise ValueError
+                identifier, content = cited.groups()
+                identifier = identifier.strip()
+                if identifier not in registry:
+                    raise ValueError
+                if key == "question":
+                    blocker, title, message, first, second = split_columns(content, 5)
+                    values[key] = _validate_question(
+                        {"title": title, "message": message, "blocking_fact_key": blocker,
+                         "evidence_ids": [identifier],
+                         "options": [{"id": "a", "label": first}, {"id": "b", "label": second},
+                                     {"id": "other", "label": "その他"}, {"id": "dont_save", "label": "保存しない"}]},
+                        evidence_ids=set(registry), blocking_unknowns={blocker}, field=key,
+                    )
+                    continue
+                if key != "pitfall" and not is_authoritative_local_success_item(registry[identifier]):
+                    raise ValueError
+                if len(facts[key]) >= (MAX_PROCEDURE_ITEMS if key == "step" else MAX_LIST_ITEMS):
+                    raise ValueError
+                item = {"text": _safe_knowledge_text(content, field=key, limit=MAX_TEXT_CHARS),
+                        "evidence_ids": [identifier]}
+                if key == "step":
+                    item["step"] = len(facts[key]) + 1
+                facts[key].append(item)
+            elif key in notes:
+                if len(notes[key]) >= MAX_LIST_ITEMS:
+                    raise ValueError
+                notes[key].append(_safe_knowledge_text(value, field=key, limit=MAX_SHORT_TEXT_CHARS))
+            else:
+                limit = MAX_TITLE_CHARS if key == "title" else MAX_SHORT_TEXT_CHARS if key in ("reason", "discard") else MAX_TEXT_CHARS
+                values[key] = _safe_knowledge_text(value, field=key, limit=limit)
+        except ValueError:
+            dropped += 1
+    ready = bool(facts["step"] and facts["verify"])
+    question = values.get("question") if not ready else None
+    worth = ready or bool(question)
+    kind = values.get("kind", "lesson")
+    title = values.get("title") or (question and question["title"])
+    semantic_key = ""
+    if worth:
+        for label in (values.get("key"), title, values.get("problem"), values.get("resolution"),
+                      facts["step"][0]["text"] if ready else None):
+            if not label:
+                continue
+            try:
+                semantic_key = normalize_semantic_key(label)
+            except ResolutionKnowledgeValidationError:
+                dropped += 1
+                continue
+            title = title or label
+            break
+    log_dropped("knowledge_capture", dropped + int(ready and "question" in values))
+    if not worth and not values.get("discard"):
+        raise ResolutionKnowledgeValidationError("no grounded proposal or discard reason")
+    publication = {"action": "no_change", "target_node_id": None, "target_revision_id": None}
+    if worth:
+        publication = values.get("publication", {**publication, "action": "create"})
+    draft = None
+    if ready:
+        ids = list(dict.fromkeys(item["evidence_ids"][0] for rows in facts.values() for item in rows))
+        draft = {
+            "schema_version": RESOLUTION_KNOWLEDGE_SCHEMA_VERSION, "title": title,
+            "semantic_key": semantic_key, "knowledge_kind": kind, "publication": publication,
+            "problem": values.get("problem", title), "root_cause": values.get("cause"),
+            "resolution": values.get("resolution", facts["step"][0]["text"]),
+            "procedure": facts["step"], "verification": facts["verify"], "pitfalls": facts["pitfall"],
+            "preconditions": notes["precondition"], "symptoms": notes["symptom"],
+            "environment_constraints": notes["environment"], "known_uncertainty": notes["uncertainty"],
+            "source_evidence_ids": ids[:MAX_LIST_ITEMS],
+        }
+    missing = [question["blocking_fact_key"]] if question else []
+    return {
+        "value": {"worth_capturing": worth, "knowledge_kind": kind,
+                  "reuse_score": values.get("score", fallback_score if ready else 0),
+                  "confidence": values.get("confidence", 0.0),
+                  "reason": values.get("reason") or (title if worth else values["discard"])},
+        "semantic_key": semantic_key, "publication": publication, "draft": draft,
+        "research": {"sufficient": not missing, "missing_facts": missing, "blocking_unknowns": missing},
+        "questions": [question] if question else [],
+    }
 
 
 def validate_resolution_knowledge_output(
@@ -731,9 +758,8 @@ __all__ = [
     "normalize_semantic_key",
     "normalize_resolution_knowledge_output",
     "redact_sensitive_text",
-    "resolution_knowledge_output_schema",
+    "read_curator_proposal",
     "safe_resolution_validation_diagnostic",
-    "semantic_key_model_instructions",
     "validate_resolution_knowledge_output",
     "validate_resolution_knowledge_v1",
 ]

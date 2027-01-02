@@ -9,33 +9,26 @@
 from __future__ import annotations
 
 import logging
-import os
 import re
 import stat
-import tempfile
 import asyncio
 from os import PathLike
 from pathlib import Path, PurePosixPath
 from typing import Any, Optional
-from urllib.parse import quote
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, Request
+from src.api.operations import Operations
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
 from sqlalchemy import select
 
 from ..memory.models import (
-    ConversationMessage,
-    ConversationSession,
-    KnowledgeNode,
-    DocsLibrary,
     Tag,
     Task,
     TaskAttachment,
-    TaskReference,
 )
 from ..memory.project_repository import ProjectRepository
-from ..services.docs_acl import can_read_node
-from ..services.task_reference_service import conversation_reference_visible
+from ..services.task_reference_service import serialize_task_reference
 from ..services.google_calendar_service import (
     GoogleCalendarService,
     GoogleCalendarServiceError,
@@ -53,6 +46,9 @@ from ..services.space_access import (
     member_space_ids as _space_member_space_ids,
 )
 from ..tools.file_explorer.storage_context import calculate_storage_usage
+from .routes.tasks.record_routes import register_record_routes
+from .routes.tasks.relations_routes import register_task_relation_routes
+from .routes.tasks.schedule_routes import register_schedule_routes
 from .routes.tasks import (
     register_attachment_routes,
     register_google_calendar_routes,
@@ -108,7 +104,9 @@ def create_task_router(
     broadcaster=None,
     workspace_root: "str | PathLike[str] | None" = None,
     config: Any | None = None,
-) -> APIRouter:
+    drive_oauth_callbacks=None,
+    require_task_list_auth=None,
+) -> Operations:
     """Create task management router with injected dependencies.
 
     Args:
@@ -118,7 +116,7 @@ def create_task_router(
             なるよう、この値をそのまま ``TaskRouterContext`` へ透過する。
     """
 
-    router = APIRouter(prefix="/api", tags=["tasks"])
+    router = Operations(prefix="/api", tags=["tasks"])
     service = TaskManagementService(broadcaster=broadcaster, config=config)
     google_calendar = GoogleCalendarService(config=config)
     from ..tools.file_explorer import (
@@ -173,35 +171,6 @@ def create_task_router(
             candidate = target_dir / f"{stem}-{index}{suffix}"
             index += 1
 
-    def _write_unique_target_file(
-        target_dir: Path, file_name: str, content: bytes
-    ) -> Path:
-        """Publish one attachment atomically under the project row lock."""
-        target_dir.mkdir(parents=True, exist_ok=True)
-        candidate = _unique_target_path(target_dir, file_name)
-        temporary_path: Path | None = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode="wb",
-                dir=target_dir,
-                prefix=".aoitalk-upload-",
-                suffix=".tmp",
-                delete=False,
-            ) as handle:
-                temporary_path = Path(handle.name)
-                handle.write(content)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temporary_path, candidate)
-            temporary_path = None
-            return candidate
-        finally:
-            if temporary_path is not None:
-                try:
-                    temporary_path.unlink(missing_ok=True)
-                except OSError:
-                    logger.warning("Failed to remove temporary attachment: %s", temporary_path)
-
     def _attachment_kind(mime_type: Optional[str], file_name: str) -> str:
         if mime_type and mime_type.startswith("image/"):
             return "image"
@@ -212,151 +181,17 @@ def create_task_router(
         data["url"] = f"/api/tasks/{attachment.task_id}/attachments/{attachment.id}"
         return data
 
-    async def _serialize_task_reference(
-        session,
-        reference: TaskReference,
-        *,
-        user_id: UUID,
-        can_remove: bool,
-        allowed_project_ids: Optional[set[UUID]] = None,
-    ) -> dict[str, Any]:
-        data = reference.to_dict()
-        data.update(
-            {
-                "subtitle": None,
-                "can_remove": can_remove,
-                "exists": True,
-                "open": {
-                    "id": reference.target_id,
-                    "path": reference.target_path,
-                    "url": reference.target_url,
-                },
-            }
+    async def _workspace_reference_exists(project_id: UUID, path: str) -> bool:
+        try:
+            _, root_path = await _project_storage_root(project_id)
+            return _resolve_attachment_file(root_path, path).is_file()
+        except (HTTPException, OSError):
+            return False
+
+    async def _serialize_task_reference(session, reference, **kwargs):
+        return await serialize_task_reference(
+            session, reference, workspace_file_exists=_workspace_reference_exists, **kwargs,
         )
-        def mark_missing(display_name: str | None = None) -> None:
-            data.update(
-                {
-                    "display_name": display_name or "参照先が見つかりません",
-                    "subtitle": "参照先が見つかりません",
-                    "exists": False,
-                }
-            )
-            if allowed_project_ids is not None:
-                # Explicit browse responses must not carry an identifier/path
-                # for a reference that failed its in-scope ACL check.
-                data.update(
-                    {
-                        "target_id": None,
-                        "target_path": None,
-                        "target_url": None,
-                        "metadata": {},
-                        "open": {"id": None, "path": None, "url": None},
-                    }
-                )
-        if allowed_project_ids is not None and reference.project_id not in allowed_project_ids:
-            mark_missing()
-            return data
-        if reference.reference_type in {"conversation_session", "conversation_message"}:
-            conversation = None
-            try:
-                conversation_id = UUID(str(reference.target_id)) if reference.target_id else None
-            except (TypeError, ValueError):
-                conversation_id = None
-            if conversation_id:
-                result = await session.execute(
-                    select(ConversationSession).where(
-                        ConversationSession.id == conversation_id,
-                        ConversationSession.deleted_at.is_(None),
-                    )
-                )
-                candidate = result.scalar_one_or_none()
-                if await conversation_reference_visible(
-                    session,
-                    candidate,
-                    user_id=user_id,
-                    project_id=reference.project_id,
-                ):
-                    conversation = candidate
-            if conversation is None:
-                mark_missing(reference.display_name)
-            else:
-                metadata = reference.reference_metadata or {}
-                message_id = metadata.get("message_id") or metadata.get("trigger_message_id")
-                if reference.reference_type == "conversation_message" and message_id:
-                    try:
-                        message_uuid = UUID(str(message_id))
-                    except (TypeError, ValueError):
-                        message_uuid = None
-                    message = (
-                        await session.get(ConversationMessage, message_uuid)
-                        if message_uuid
-                        else None
-                    )
-                    if (
-                        message is None
-                        or message.session_id != conversation.id
-                        or message.deleted_at is not None
-                    ):
-                        mark_missing(reference.display_name)
-                    else:
-                        data["subtitle"] = "発生元メッセージ"
-                        data["open"] = {
-                            "id": conversation.id,
-                            "path": f"/chat?s={conversation.id}&message={quote(str(message.id))}",
-                            "url": None,
-                        }
-                else:
-                    data["subtitle"] = "チャットセッション"
-                data["display_name"] = conversation.title or reference.display_name or "無題の会話"
-        elif reference.reference_type == "docs_node":
-            node = None
-            try:
-                node_id = UUID(str(reference.target_id)) if reference.target_id else None
-            except (TypeError, ValueError):
-                node_id = None
-            if node_id:
-                result = await session.execute(
-                    select(KnowledgeNode, DocsLibrary.owner_user_id)
-                    .join(DocsLibrary, KnowledgeNode.docs_library_id == DocsLibrary.id)
-                    .where(
-                        KnowledgeNode.id == node_id,
-                        KnowledgeNode.archived_at.is_(None),
-                    )
-                )
-                row = result.first()
-                if row:
-                    candidate, owner_id = row
-                    if (
-                        (allowed_project_ids is None
-                         or getattr(candidate, "project_id", None) in allowed_project_ids)
-                        and await can_read_node(session, candidate, user_id)
-                    ):
-                        node = candidate
-            if node is None:
-                mark_missing(reference.display_name)
-            else:
-                data["display_name"] = node.title or reference.display_name or "Docsノード"
-                data["subtitle"] = "Docs"
-                data["open"] = {"id": node.id, "path": f"/docs/{node.id}", "url": None}
-        elif reference.reference_type == "workspace_file":
-            if not reference.target_path:
-                mark_missing(reference.display_name)
-            else:
-                try:
-                    _, root_path = await _project_storage_root(reference.project_id)
-                    target = _resolve_attachment_file(root_path, reference.target_path)
-                    exists = target.exists() and target.is_file()
-                except (HTTPException, OSError):
-                    exists = False
-                data["exists"] = exists
-                if exists:
-                    data["subtitle"] = "library"
-                else:
-                    mark_missing(reference.display_name)
-        elif reference.reference_type == "url":
-            data["subtitle"] = "URL"
-            data["exists"] = bool(reference.target_url)
-        return data
 
     async def _load_task_for_attachment(session, *, user_id: UUID, task_id: str, permission: str) -> Task:
         task_uuid = parse_uuid_or_400(task_id, "task_id")
@@ -399,8 +234,10 @@ def create_task_router(
 
         if len(text) < 24:
             questions.append("Please clarify the goal, target surface, and expected done state.")
+        # edition:personal begin voice
         if re.search(r"irodori|tts|voice|watermark|gpu|checkpoint", text, re.I):
             investigation.append("Check external dependencies, GPU/VRAM, checkpoints, and audible watermark risk.")
+        # edition:personal end voice
         if re.search(r"mobile|expo|android|ios", text, re.I):
             execution.append("Review the mobile screen, API client, and offline/pending behavior.")
         if re.search(r"webui|frontend|next|browser|ui", text, re.I):
@@ -543,7 +380,6 @@ def create_task_router(
         sanitize_file_name=_sanitize_file_name,
         validate_project_relative_path=_validate_project_relative_path,
         unique_target_path=_unique_target_path,
-        write_unique_target_file=_write_unique_target_file,
         attachment_kind=_attachment_kind,
         serialize_attachment=_serialize_attachment,
         serialize_task_reference=_serialize_task_reference,
@@ -565,17 +401,26 @@ def create_task_router(
         delete_google_calendar_warning_only=_delete_google_calendar_warning_only,
         load_tag=_load_tag,
         translate_service_error=_translate_service_error,
-        workspace_root=workspace_root,
+        workspace_root=effective_workspace_root,
+        person_broadcaster=broadcaster,
     )
 
     register_space_routes(router, ctx)
-    register_task_routes(router, ctx)
+    register_task_routes(router, ctx, require_task_list_auth=require_task_list_auth)
     register_task_operation_routes(router, ctx)
     register_task_proposal_routes(router, ctx)
     register_attachment_routes(router, ctx)
     register_occurrence_time_routes(router, ctx)
+    from .routes.user_avatar import register_avatar_routes
+
+    register_avatar_routes(router, ctx, effective_workspace_root)
+    from .routes.conversation_people_routes import register_conversation_people_routes
+    register_conversation_people_routes(router, ctx, effective_workspace_root)
     register_notification_routes(router, ctx)
-    register_google_calendar_routes(router, ctx)
+    register_google_calendar_routes(router, ctx, drive_callbacks=drive_oauth_callbacks)
     register_tag_reorder_routes(router, ctx)
+    register_schedule_routes(router, ctx)
+    register_record_routes(router, ctx)
+    register_task_relation_routes(router, ctx)
 
     return router

@@ -1,0 +1,89 @@
+.post { position: relative; min-width: 0; }
+.bar, .picker, .reactionPeople {
+  border: 1px solid var(--border);
+  border-radius: var(--menu-radius);
+  background: var(--surface);
+  color: var(--foreground);
+  box-shadow: var(--menu-shadow);
+}
+.bar {
+  inset: auto;
+  margin: 0;
+  padding: 2px;
+  width: max-content;
+}
+.bar[open] { display: flex; }
+.bar > button, .grid button {
+  font-size: 19px;
+  font-weight: 400;
+  line-height: 1;
+  padding: 0;
+  width: 32px;
+  height: 32px;
+}
+.bar > button[aria-label="絵文字を選ぶ"] { color: var(--muted-foreground); }
+.bar > button.remove { width: auto; padding-inline: 8px; font-size: var(--text-item); color: var(--foreground); }
+.bar > button:enabled:hover, .grid button:enabled:hover { background: var(--menu-hover); }
+.bar > button[aria-pressed=true], .grid button[aria-selected=true] { background: var(--accent); }
+.chips { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 4px; max-width: 100%; }
+.post[data-own=true] .chips { justify-content: flex-end; }
+.post[data-own=false] .chips { margin-inline-start: 38px; }
+.chips button {
+  background: var(--muted);
+  border: 1px solid var(--border);
+  padding: 2px 7px;
+  gap: 5px;
+  min-height: 26px;
+  line-height: 1.2;
+  font-size: var(--text-label);
+  font-variant-numeric: tabular-nums;
+}
+.chip > button > span { font-size: 16px; }
+.chips button[aria-pressed=true] {
+  font-weight: 700;
+  background: var(--accent);
+  color: var(--accent-foreground);
+  border-color: var(--primary);
+}
+.chips button:enabled:hover { border-color: var(--foreground); }
+.chip { min-width: 0; }
+.reactionPeople {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  z-index: 50;
+  width: max-content;
+  max-width: min(18rem, calc(100vw - 16px));
+  max-height: min(16rem, 55dvh);
+  overflow: auto;
+  padding: 6px 8px;
+  font-size: var(--text-item);
+  scrollbar-width: thin;
+}
+.reactionPerson {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 3px 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.picker {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  z-index: 50;
+  width: min(312px, 100vw - 16px);
+  padding: 8px;
+  overflow: hidden;
+}
+.picker input { width: 100%; padding: 6px 8px; font-size: var(--text-item); }
+.list { margin-top: 4px; height: min(288px, 42dvh); overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; }
+.heading { font-size: var(--text-label); font-weight: 600; color: var(--muted-foreground); padding: 8px 4px 4px; }
+.grid { display: grid; grid-template-columns: repeat(8, minmax(0, 1fr)); }
+.grid button { width: 100%; height: 35px; font-size: 21px; }
+@media (pointer: coarse), (max-width: 640px) {
+  .bar > button { width: 40px; height: 40px; }
+  .chips button { min-height: 36px; padding-inline: 10px; }
+  .grid button { height: 40px; }
+}

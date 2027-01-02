@@ -8,17 +8,21 @@ import os
 import re
 import sys
 from datetime import datetime, timedelta
-from pathlib import Path
+from src.runtime_paths import HOME_ROOT
 from typing import TYPE_CHECKING, Any, Dict
 from uuid import uuid4
 
-from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse
+from src.api.operations import Depends, Application
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, StrictStr, ValidationError
 from sqlalchemy import select, text
 from starlette.background import BackgroundTask
 
+# edition:personal begin voice
 from ...bot.service import discord_bot_service
+# edition:personal end voice
 from ...features import Features
 from ...restart_watchdog import launch_restart_watchdog
 from ...service_manager._qdrant_server import managed_qdrant_status
@@ -29,15 +33,18 @@ from ...runtime_features import (
     runtime_feature_manager,
 )
 from ...services.graceful_shutdown import GracefulShutdownError, GracefulShutdownGate
-from ...services.restart_drain import RestartDrainError, restart_drain
+from ...services.managed_admin_restart import launch_managed_restart, managed_restart_enabled
 from ...services.admin_restart_admission import (
     active_chat_requests,
     release_admin_restart,
     reserve_admin_restart,
 )
 from ..router_helpers import cookie_auth_dependency
+# edition:personal begin mobile
 from .mobile_identity_routes import register_mobile_identity_routes
+# edition:personal end mobile
 from .payloads import RuntimeFeaturePatchPayload
+from .power_routes import register_power_routes
 
 if TYPE_CHECKING:
     from ..server import WebChatServer
@@ -46,7 +53,6 @@ logger = logging.getLogger(__name__)
 BOOT_ID = str(uuid4())
 _STORAGE_FINGERPRINT_RE = re.compile(r"^[0-9a-f]{64}$")
 _STORAGE_FINGERPRINT_HEADER = "x-aoitalk-storage-fingerprint"
-_ADMIN_RESTART_BUSY_CHECK_TIMEOUT_SECONDS = 5.0
 
 
 def _storage_fingerprint(database: str, schema: str) -> str:
@@ -66,10 +72,6 @@ class _ShutdownPayload(BaseModel):
 
     expected_boot_id: StrictStr
     operation_id: StrictStr
-
-
-class _RestartDrainPayload(_ShutdownPayload):
-    timeout_seconds: float | None = None
 
 
 
@@ -95,8 +97,7 @@ def _task_is_background_worker(server: Any, task: Any) -> bool:
 
 
 # A generation or chat dispatch with no progress for this long is stuck, not
-# working: a restart drain does not wait for it (2026-10-30 13:07, an AoiDots
-# run frozen in running held the drain until its timeout).
+# working: a restart drain does not wait for it.
 _STALLED_WORK_SECONDS = 300.0
 
 
@@ -168,8 +169,6 @@ def _inflight_reasons(server: Any) -> list[str] | None:
             with admission.lock:
                 if (
                     admission.phase != "OPEN"
-                    or admission.jobs
-                    or admission.requests
                     or admission.spawns
                     or admission.lease is not None
                     or admission.manifest
@@ -192,16 +191,16 @@ async def _db_active_reasons(server: Any) -> list[str] | None:
     manager = getattr(server, "_db_manager", None)
     if manager is None or not callable(getattr(manager, "get_session", None)):
         return None
-    from ...memory.models import AgentRun, ConversationDispatchOutbox, ConversationSession
+    from ...memory.models import AgentRun, ConversationSession
 
     # Running and claimable AgentWork rows are not counted: preemptible work
     # is requeued at shutdown, and the non-preemptible part is observed
     # in-process through its open sections.
     queries = [
         (
-            "db_dispatch_outbox",
-            ConversationDispatchOutbox.run_id,
-            ConversationDispatchOutbox.status.in_(("pending", "claimed")),
+            "db_chat_dispatch",
+            AgentRun.id,
+            AgentRun.dispatch_status.in_(("pending", "claimed")),
         ),
     ]
     session = None
@@ -213,15 +212,14 @@ async def _db_active_reasons(server: Any) -> list[str] | None:
                 select(
                     column,
                     ConversationSession.context,
-                    ConversationDispatchOutbox.created_at,
+                    AgentRun.created_at,
                     AgentRun.updated_at,
                     AgentRun.last_event_at,
                 )
                 .outerjoin(
                     ConversationSession,
-                    ConversationSession.id == ConversationDispatchOutbox.session_id,
+                    ConversationSession.id == AgentRun.session_id,
                 )
-                .outerjoin(AgentRun, AgentRun.id == ConversationDispatchOutbox.run_id)
                 .where(condition)
             )
             result = await session.execute(statement)
@@ -259,21 +257,15 @@ async def _collect_shutdown_busy_reasons(server: Any) -> list[str] | None:
         durable = await _db_active_reasons(server)
         if durable is None:
             return None
-        return inflight + durable
+        runtime_factory = getattr(server, "get_shared_resource_runtime", None)
+        if callable(runtime_factory):
+            from ...services.shared_resources.gpu_trial import active_gpu_sections
+            if await active_gpu_sections(runtime_factory()) and "gpu_admission_active" not in inflight:
+                inflight.append("gpu_admission_active")
+        return list(dict.fromkeys(inflight + durable))
     except Exception:
         logger.warning("Shutdown busy observation unavailable")
         return None
-
-
-async def _drain_waiting_items(_server: Any, reasons: list[str]) -> list[dict[str, Any]]:
-    """Describe what a restart reservation is waiting for (read-only)."""
-    from ...services import work_preemption
-
-    items: list[dict[str, Any]] = []
-    if "agent_work_non_preemptible" in reasons:
-        items.extend({"kind": "non_preemptible", **section} for section in work_preemption.active_sections())
-    covered = {"agent_work_non_preemptible"} if items else set()
-    return items + [{"kind": reason} for reason in reasons if reason not in covered]
 
 
 async def _release_embedding_runtime() -> None:
@@ -301,9 +293,11 @@ def _request_graceful_exit(server: Any) -> None:
 
 
 def runtime_feature_response() -> Dict[str, Any]:
-    """Return runtime feature flags with live Discord bot service state."""
+    """Return runtime feature flags with live bot service state."""
     status = runtime_feature_manager.status()
+    # edition:personal begin voice
     status["discord_bot_service"] = discord_bot_service.status()
+    # edition:personal end voice
     # Application capability flags are distinct from the low-level runtime
     # adapter flags above.  Include the effective profile values so clients
     # can hide company/autonomous panels without treating missing keys as an
@@ -327,69 +321,47 @@ def _with_browser_health(payload: Dict[str, Any]) -> Dict[str, Any]:
     return payload
 
 
-def register_system_routes(app: FastAPI, server: "WebChatServer") -> None:
+def register_system_routes(app: Application, server: "WebChatServer") -> None:
     """health / admin restart / runtime features 系ルートを登録する"""
     require_auth = cookie_auth_dependency(server._enforce_cookie_auth)
+    # edition:personal begin mobile
     # Native mobile performs this unauthenticated proof before sending a JWT.
     # Keep it in the system route registrar so server.py remains the stable
     # composition root and the endpoint stays hidden from shared OpenAPI.
     register_mobile_identity_routes(app, server)
+    # edition:personal end mobile
+
+    def health_snapshot():
+        # edition:personal begin free-team
+        from ...services.free_team_service import openai_usage_actual_health_status
+        # edition:personal end free-team
+        from ...service_manager._native_runtime import current_generation
+
+        migration = getattr(server, "_feedback_migration_status", "ready")
+        degraded = Features.is_enterprise() and migration != "ready"
+        payload = {
+            "status": "degraded" if degraded else "ok",
+            "boot_id": BOOT_ID,
+        }
+        # edition:personal begin free-team
+        payload["openai_usage_actual"] = openai_usage_actual_health_status()
+        # edition:personal end free-team
+        generation = current_generation()
+        if generation:
+            payload["native_generation"] = generation
+        if degraded:
+            payload["feedback_migration"] = migration
+        return JSONResponse(_with_qdrant_health(payload), status_code=503 if degraded else 200)
 
     @app.get("/health")
     async def health_check():
         """認証不要のヘルスチェック"""
-        from ...services.free_team_service import openai_usage_actual_health_status
-
-        migration_status = getattr(server, "_feedback_migration_status", "ready")
-        if Features.is_enterprise() and migration_status != "ready":
-            return JSONResponse(
-                _with_qdrant_health(
-                    {
-                        "status": "degraded",
-                        "feedback_migration": migration_status,
-                        "boot_id": BOOT_ID,
-                        "openai_usage_actual": openai_usage_actual_health_status(),
-                    }
-                ),
-                status_code=503,
-            )
-        return JSONResponse(
-            _with_qdrant_health(
-                {
-                    "status": "ok",
-                    "boot_id": BOOT_ID,
-                    "openai_usage_actual": openai_usage_actual_health_status(),
-                }
-            )
-        )
+        return health_snapshot()
 
     @app.get("/api/health")
     async def api_health_check():
         """認証不要のAPIヘルスチェック"""
-        from ...services.free_team_service import openai_usage_actual_health_status
-
-        migration_status = getattr(server, "_feedback_migration_status", "ready")
-        if Features.is_enterprise() and migration_status != "ready":
-            return JSONResponse(
-                _with_qdrant_health(
-                    {
-                        "status": "degraded",
-                        "feedback_migration": migration_status,
-                        "boot_id": BOOT_ID,
-                        "openai_usage_actual": openai_usage_actual_health_status(),
-                    }
-                ),
-                status_code=503,
-            )
-        return JSONResponse(
-            _with_qdrant_health(
-                {
-                    "status": "ok",
-                    "boot_id": BOOT_ID,
-                    "openai_usage_actual": openai_usage_actual_health_status(),
-                }
-            )
-        )
+        return health_snapshot()
 
     @app.get("/api/verification/storage", include_in_schema=False)
     async def verification_storage_probe(request: Request):
@@ -449,108 +421,102 @@ def register_system_routes(app: FastAPI, server: "WebChatServer") -> None:
     @app.post(
         "/api/admin/restart",
         responses={
-            409: {"description": "Restart was rejected because Chat is active or a restart is pending"},
-            503: {"description": "Restart was rejected because busy state could not be verified"},
+            409: {"description": "A restart is already in progress, or the managed restart target changed"},
+            503: {"description": "The restart could not be launched"},
         },
     )
     async def admin_restart(request: Request, _: None = Depends(require_auth)):
-        """管理者限定: 全プロセスを再起動（run.batのリスタートループ経由）"""
+        """管理者限定: 実行中の処理を待たずに全プロセスを即時に強制再起動する"""
         is_admin = await server._is_admin_user(request)
         if not is_admin:
             raise HTTPException(status_code=403, detail="Admin only")
 
-        # Reserve before awaiting the read-only snapshot so repeated admin
-        # clicks cannot schedule multiple process exits.
-        if not reserve_admin_restart(server):
+        # Managed Windows installations use exactly the same verify, forced
+        # stop, swap and start path as the operator CLI. Never fall back to
+        # exit 42 when that path cannot be launched.
+        expected = request.headers.get("x-aoitalk-restart-boot")
+        if expected is not None and (expected != BOOT_ID or not managed_restart_enabled()):
+            raise HTTPException(status_code=409, detail="Managed restart target unavailable")
+        if managed_restart_enabled():
+            previous = getattr(server, "_managed_admin_restart", None)
+            if (getattr(server, "_managed_restart_launching", False) is True
+                    or (previous is not None and previous.process.poll() is None)):
+                return JSONResponse(
+                    {"success": False, "error": "restart_pending"}, status_code=409
+                )
+            try:
+                server._managed_restart_launching = True
+
+                async def launch():
+                    try:
+                        server._managed_admin_restart = await asyncio.to_thread(
+                            launch_managed_restart, HOME_ROOT, BOOT_ID, request.headers)
+                    finally:
+                        server._managed_restart_launching = False
+
+                await asyncio.shield(launch())
+            except (OSError, ValueError, RuntimeError):
+                logger.exception("Managed admin restart could not be launched")
+                return JSONResponse(
+                    {"success": False, "error": "restart_unavailable"}, status_code=503
+                )
+            logger.info("Admin restart requested — canonical restart operator launched")
+            return JSONResponse({"success": True, "managed": True, "message": "再起動を開始します"})
+
+        # Standalone run.bat installations retain their local launcher path.
+        # Owner rule 2026-12-23: the restart is forced. Running Jobs, chats,
+        # drain reservations and unknown busy state never refuse it. Only a
+        # repeat of an exit already scheduled is answered as pending.
+        if getattr(server, "_forced_restart_scheduled", False):
             return JSONResponse(
                 {
                     "success": False,
                     "error": "restart_pending",
-                    "message": "再起動要求を確認中です。しばらく待ってから状態を確認してください。",
+                    "message": "再起動を実行中です。",
                 },
                 status_code=409,
             )
-        try:
-            busy_reasons = await asyncio.wait_for(
-                _collect_shutdown_busy_reasons(server),
-                timeout=_ADMIN_RESTART_BUSY_CHECK_TIMEOUT_SECONDS,
-            )
-        except asyncio.TimeoutError:
-            release_admin_restart(server)
-            logger.warning("Admin restart refused; busy inspection timed out")
-            return JSONResponse(
-                {
-                    "success": False,
-                    "error": "busy_state_timeout",
-                    "message": "処理中の作業を確認できなかったため、再起動を保留しました。",
-                },
-                status_code=503,
-            )
-        except asyncio.CancelledError:
-            release_admin_restart(server)
-            raise
-        except Exception:
-            release_admin_restart(server)
-            logger.warning("Admin restart refused; busy inspection failed", exc_info=True)
-            return JSONResponse(
-                {
-                    "success": False,
-                    "error": "busy_state_unknown",
-                    "message": "処理中の作業を確認できなかったため、再起動を保留しました。",
-                },
-                status_code=503,
-            )
-
-        if busy_reasons is None:
-            release_admin_restart(server)
-            return JSONResponse(
-                {
-                    "success": False,
-                    "error": "busy_state_unknown",
-                    "message": "処理中の作業を確認できなかったため、再起動を保留しました。",
-                },
-                status_code=503,
-            )
-        if busy_reasons:
-            release_admin_restart(server)
-            logger.info("Admin restart refused; busy: %s", busy_reasons)
-            return JSONResponse(
-                {
-                    "success": False,
-                    "error": "operation_busy",
-                    "busy_reasons": busy_reasons,
-                    "message": "会話またはエージェント処理中のため再起動を保留しました。処理完了後に再試行してください。",
-                },
-                status_code=409,
-            )
-
-        logger.info("Admin restart requested — exiting with code 42")
+        server._forced_restart_scheduled = True
+        # Fence new chat sends for the last moment before the exit.
+        reserved = reserve_admin_restart(server)
+        logger.info("Admin restart requested — forced exit with code 42")
 
         async def _restart():
             await asyncio.sleep(0.5)
-            from src.service_manager import kill_services
+            try:
+                from src.service_manager import kill_services
 
-            project_root = Path(__file__).resolve().parents[3]
-            if not launch_restart_watchdog(project_root):
-                logger.warning("Failed to launch restart fallback watchdog")
+                project_root = HOME_ROOT
+                if not launch_restart_watchdog(project_root):
+                    logger.warning("Failed to launch restart fallback watchdog")
 
-            kill_services()
-            # exit code 42 signals run.bat to restart all services. The
-            # detached watchdog only relaunches run.bat when that launcher
-            # never enters a fresh :start cycle.
-            os._exit(42)
+                kill_services()
+            finally:
+                # exit code 42 signals run.bat to restart all services. The
+                # detached watchdog only relaunches run.bat when that launcher
+                # never enters a fresh :start cycle.
+                os._exit(42)
 
         restart_task = _restart()
         try:
             asyncio.create_task(restart_task)
         except RuntimeError:
             restart_task.close()
-            release_admin_restart(server)
+            server._forced_restart_scheduled = False
+            if reserved:
+                release_admin_restart(server)
             logger.warning("Admin restart refused; event loop is unavailable")
             return JSONResponse(
                 {"success": False, "error": "restart_unavailable"}, status_code=503
             )
         return JSONResponse({"success": True, "message": "再起動します"})
+
+    @app.get("/api/admin/restart", include_in_schema=False)
+    async def admin_restart_status(request: Request, _: None = Depends(require_auth)):
+        if not await server._is_admin_user(request):
+            raise HTTPException(status_code=403, detail="Admin only")
+        operation = getattr(server, "_managed_admin_restart", None)
+        return JSONResponse(operation.status() if operation else {"state": "idle"})
 
     shutdown_gate = GracefulShutdownGate(
         BOOT_ID, lambda: _request_graceful_exit(server)
@@ -566,6 +532,7 @@ def register_system_routes(app: FastAPI, server: "WebChatServer") -> None:
         try:
             shutdown_gate.dispatch(operation_id)
         except GracefulShutdownError as exc:
+            release_admin_restart(server)
             logger.error("Graceful shutdown dispatch failed: %s", exc.code)
 
     def _shutdown_supported() -> bool:
@@ -588,70 +555,8 @@ def register_system_routes(app: FastAPI, server: "WebChatServer") -> None:
         if not await server._is_admin_user(request):
             raise HTTPException(status_code=403, detail="Admin only")
 
-    def _drain_error(exc: RestartDrainError) -> JSONResponse:
-        return JSONResponse(
-            {"success": False, "error": exc.code}, status_code=exc.http_status
-        )
-
-    @app.get("/api/admin/restart-drain", include_in_schema=False)
-    async def get_restart_drain(request: Request, _: None = Depends(require_auth)):
-        """管理者限定: 再起動予約の状態（待っている処理の数と内容）"""
-        await _require_admin(request)
-        return JSONResponse({"boot_id": BOOT_ID, **restart_drain.status()})
-
-    @app.post("/api/admin/restart-drain", include_in_schema=False)
-    async def reserve_restart_drain(request: Request, _: None = Depends(require_auth)):
-        """管理者限定: 再起動を予約する。新しいagent workを止め、処理が終わったら自分で正常終了する。"""
-        await _require_admin(request)
-        try:
-            payload = _RestartDrainPayload.model_validate(await request.json())
-            GracefulShutdownGate._validate_operation_id(payload.operation_id)
-        except (ValueError, ValidationError, GracefulShutdownError):
-            return JSONResponse(
-                {"success": False, "error": "invalid_request"}, status_code=422
-            )
-        if payload.expected_boot_id != BOOT_ID:
-            return JSONResponse({"success": False, "error": "boot_mismatch"}, status_code=409)
-        if shutdown_gate.snapshot() is not None or not _shutdown_supported():
-            return JSONResponse(
-                {"success": False, "error": "shutdown_unavailable"}, status_code=503
-            )
-        try:
-            status = restart_drain.reserve(
-                operation_id=payload.operation_id,
-                timeout_seconds=payload.timeout_seconds,
-                collect_busy=lambda: _collect_shutdown_busy_reasons(server),
-                list_waiting=lambda reasons: _drain_waiting_items(server, reasons),
-                shutdown=_drain_shutdown,
-            )
-        except RestartDrainError as exc:
-            return _drain_error(exc)
-        return JSONResponse(
-            {"success": True, "boot_id": BOOT_ID, **status}, status_code=202
-        )
-
-    @app.delete("/api/admin/restart-drain", include_in_schema=False)
-    async def cancel_restart_drain(request: Request, _: None = Depends(require_auth)):
-        """管理者限定: 再起動予約を取り消し、止めていた処理の開始を再開する。"""
-        await _require_admin(request)
-        try:
-            status = restart_drain.withdraw("operator_cancelled")
-        except RestartDrainError as exc:
-            return _drain_error(exc)
-        return JSONResponse({"success": True, "boot_id": BOOT_ID, **status})
-
-    @app.post("/api/admin/shutdown", include_in_schema=False)
-    async def admin_shutdown(request: Request, _: None = Depends(require_auth)):
-        """管理者限定: 管理された無処理窓での正常終了 (run.bat は exit 0 で終了)"""
-        is_admin = await server._is_admin_user(request)
-        if not is_admin:
-            raise HTTPException(status_code=403, detail="Admin only")
-        try:
-            payload = _ShutdownPayload.model_validate(await request.json())
-        except (ValueError, ValidationError):
-            return JSONResponse(
-                {"success": False, "error": "invalid_request"}, status_code=422
-            )
+    async def graceful_shutdown(payload: _ShutdownPayload) -> JSONResponse:
+        """処理中でないときだけ正常終了する。処理中は 409 と理由コードを返す。"""
 
         def prepare(busy_reasons):
             return shutdown_gate.prepare(
@@ -676,23 +581,66 @@ def register_system_routes(app: FastAPI, server: "WebChatServer") -> None:
             return JSONResponse(
                 {"success": False, "error": "shutdown_unavailable"}, status_code=503
             )
-        busy_reasons = await _collect_shutdown_busy_reasons(server)
+        # The immediate shutdown and local power paths have no drain watcher.
+        # Close admission before observing work, including across DB awaits.
+        if not reserve_admin_restart(server):
+            return JSONResponse(
+                {"success": False, "error": "operation_busy", "busy_reasons": ["admin_restart_pending"]},
+                status_code=409,
+            )
+        prepared = False
         try:
+            busy_reasons = await _collect_shutdown_busy_reasons(server)
             receipt = prepare(busy_reasons)
+            prepared = True
         except GracefulShutdownError as exc:
             if exc.code == "operation_busy":
                 logger.info("Graceful shutdown refused; busy: %s", busy_reasons)
+                return JSONResponse(
+                    {"success": False, "error": exc.code, "busy_reasons": list(busy_reasons)},
+                    status_code=exc.http_status,
+                )
             return _shutdown_error(exc)
+        finally:
+            if not prepared:
+                release_admin_restart(server)
+
+        class _ShutdownResponse(JSONResponse):
+            async def __call__(self, scope, receive, send):
+                try:
+                    await super().__call__(scope, receive, send)
+                finally:
+                    if shutdown_gate.release_if_unsent(receipt.operation_id):
+                        release_admin_restart(server)
+
         logger.info("Graceful shutdown accepted for operation %s", receipt.operation_id)
-        return JSONResponse(
+        return _ShutdownResponse(
             {"success": True, **receipt.to_dict()},
             background=BackgroundTask(_dispatch_shutdown, receipt.operation_id),
         )
 
+    @app.post("/api/admin/shutdown", include_in_schema=False)
+    async def admin_shutdown(request: Request, _: None = Depends(require_auth)):
+        """管理者限定: 管理された無処理窓での正常終了 (run.bat は exit 0 で終了)"""
+        is_admin = await server._is_admin_user(request)
+        if not is_admin:
+            raise HTTPException(status_code=403, detail="Admin only")
+        try:
+            payload = _ShutdownPayload.model_validate(await request.json())
+        except (ValueError, ValidationError):
+            return JSONResponse(
+                {"success": False, "error": "invalid_request"}, status_code=422
+            )
+        return await graceful_shutdown(payload)
+
+    register_power_routes(app, server, require_auth, _ShutdownPayload, graceful_shutdown)
+
     @app.get("/api/runtime/features")
     async def get_runtime_features(_: None = Depends(require_auth)):
         """Expose explicit runtime feature/adaptor state."""
+        # edition:personal begin voice
         discord_bot_service.configure(server.config)
+        # edition:personal end voice
         return JSONResponse(runtime_feature_response())
 
     @app.patch("/api/runtime/features")
@@ -708,10 +656,12 @@ def register_system_routes(app: FastAPI, server: "WebChatServer") -> None:
             "local_mic": "voice_input",
             "local_speaker": "tts_output",
             "tts": "tts_output",
+            # edition:personal begin voice
             "discord_bot": "discord_bot",
             "discord_text": "discord_bot",
             "discord_vc_input": "discord_bot",
             "discord_vc_output": "discord_bot",
+            # edition:personal end voice
         }
         for feature, enabled in changes.items():
             static_feature = static_features.get(feature)
@@ -725,7 +675,9 @@ def register_system_routes(app: FastAPI, server: "WebChatServer") -> None:
             await runtime_feature_coordinator.update_features(
                 changes,
                 config=server.config,
+                # edition:personal begin voice
                 discord_service=discord_bot_service,
+                # edition:personal end voice
             )
             status = runtime_feature_response()
             definitions = {item["key"]: item for item in status["definitions"]}

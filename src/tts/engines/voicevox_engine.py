@@ -30,9 +30,7 @@ except ImportError:
     try:
         from vvclient import Client as VoicevoxClient
     except ImportError:
-        # VOICEVOX is an optional local/server-backed engine.  Keep the TTS
-        # manager importable for Linux/Enterprise builds that intentionally
-        # omit the audio extra; selecting this engine still fails explicitly.
+        # The existing aiohttp session can also issue the audio query.
         VoicevoxClient = None
 
 
@@ -132,9 +130,7 @@ class VoicevoxEngine:
 
     def _create_client(self):
         if VoicevoxClient is None:
-            raise RuntimeError(
-                "VOICEVOX requires the optional voicevox-client or vvclient package"
-            )
+            return None
         try:
             return VoicevoxClient(base_url=self.base_url)
         except TypeError:
@@ -158,6 +154,9 @@ class VoicevoxEngine:
 
     @staticmethod
     def _set_audio_query_value(audio_query: Any, attr_name: str, api_key: str, value: float):
+        if isinstance(audio_query, dict):
+            audio_query[api_key] = value
+            return
         if hasattr(audio_query, attr_name):
             setattr(audio_query, attr_name, value)
             return
@@ -263,7 +262,8 @@ class VoicevoxEngine:
                 stdin=subprocess.DEVNULL,
                 shell=False,
                 start_new_session=True,
-                cwd=cwd
+                cwd=cwd,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             
             print(f"Process ID: {self.process.pid}")
@@ -350,6 +350,7 @@ class VoicevoxEngine:
             return True
         except Exception as e:
             print(f"Failed to initialize VOICEVOX client: {e}")
+            await self.cleanup()
             return False
             
     async def synthesize(self, 
@@ -372,7 +373,7 @@ class VoicevoxEngine:
         Returns:
             WAV audio data as bytes, or None if failed
         """
-        if not self.client:
+        if self.session is None or self.session.closed:
             print("[VOICEVOX] Client not initialized")
             return None
             
@@ -390,7 +391,7 @@ class VoicevoxEngine:
         for attempt in range(max_retries):
             try:
                 # Create audio query
-                def send_audio_query(protected_payload: Any):
+                async def send_audio_query(protected_payload: Any):
                     if not isinstance(protected_payload, Mapping):
                         raise PrivacyError(
                             "VOICEVOX audio-query payload is malformed"
@@ -402,16 +403,26 @@ class VoicevoxEngine:
                         )
                     try:
                         outbound_speaker = int(
-                            protected_payload.get("speaker", speaker_id)
+                            protected_payload["speaker"]
                         )
-                    except (TypeError, ValueError) as exc:
+                    except (KeyError, TypeError, ValueError) as exc:
                         raise PrivacyError(
                             "VOICEVOX audio-query speaker is invalid"
                         ) from exc
-                    return self.client.create_audio_query(
-                        outbound_text,
-                        speaker=outbound_speaker,
-                    )
+                    if self.client is not None:
+                        return await self.client.create_audio_query(
+                            outbound_text, speaker=outbound_speaker,
+                        )
+                    async with self.session.post(
+                        f"{self.base_url}/audio_query",
+                        params={"text": outbound_text, "speaker": outbound_speaker},
+                        allow_redirects=False,
+                    ) as response:
+                        response.raise_for_status()
+                        query = await response.json()
+                        if not isinstance(query, dict):
+                            raise PrivacyError("VOICEVOX audio query is malformed")
+                        return query
 
                 audio_query = await self._execute_async(
                     {"text": text, "speaker": speaker_id},
@@ -430,7 +441,7 @@ class VoicevoxEngine:
                 # AudioQuery (which owns an HTTP session) loses its methods during
                 # serialization and also cannot represent approved edits. Send
                 # only the wire query, then use precisely the approved mapping.
-                query_data = getattr(audio_query, "data", None)
+                query_data = audio_query if isinstance(audio_query, dict) else getattr(audio_query, "data", None)
                 if not isinstance(query_data, Mapping):
                     dump = getattr(audio_query, "model_dump", None) or getattr(audio_query, "dict", None)
                     query_data = dump(by_alias=True) if callable(dump) else None
@@ -467,7 +478,8 @@ class VoicevoxEngine:
                 return audio_data
                 
             except Exception as e:
-                print(f"[VOICEVOX] Synthesis error: {type(e).__name__}: {e}")
+                # HTTP errors may include the full query URL and the spoken text.
+                print(f"[VOICEVOX] Synthesis error: {type(e).__name__}")
                 return None
                     
         return None
@@ -478,7 +490,7 @@ class VoicevoxEngine:
         Returns:
             List of available speakers
         """
-        if not self.client:
+        if self.session is None or self.session.closed:
             return None
 
         try:

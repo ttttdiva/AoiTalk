@@ -1,0 +1,10 @@
+.layout { display: grid; gap: 10px; min-width: 0; }
+.fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
+.fieldStack { display: grid; gap: 8px; width: 100%; min-width: 0; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.takes { display: grid; gap: 10px; }
+.take { display: grid; gap: 8px; padding: 12px; border: 1px solid var(--border); border-radius: var(--radius); }
+.take[data-selected=true] { outline: 2px solid var(--primary); }
+.take label { display: flex; gap: 8px; align-items: center; font-weight: 600; }
+.take audio { width: 100%; }
+.take div p { overflow-wrap: anywhere; }

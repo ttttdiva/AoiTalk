@@ -1,12 +1,18 @@
-"""Authenticated owner-only finance entry, snapshot and receipt routes."""
+"""Authenticated owner-only finance entry, statement import, snapshot and receipt routes."""
 
 from __future__ import annotations
 
+import base64
+import binascii
 import inspect
+from datetime import datetime
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
+from src.api.operations import Depends, Application, Query
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import Response
 from pydantic import BaseModel, ConfigDict, Field
 
 from ...services.personal_finance_attachment_source import FinanceAttachmentSourceError
@@ -16,12 +22,16 @@ from ...services.personal_finance_contracts import (
     FinanceContractError,
     FinanceDigestMismatch,
     FinanceDuplicateRowRef,
+    FinanceInputError,
+    FinanceNotFound,
     FinanceRow,
     FinanceSource,
+    FinanceStateConflict,
     compute_confirmed_digest,
     finance_owner_actor,
 )
 from ...services.personal_finance_dataset import PersonalFinanceDatasetService
+from ...services.personal_finance_import_service import PersonalFinanceImportService
 from ...services.personal_finance_receipt_service import (
     PersonalFinanceReceiptService,
     ReceiptProcessorRoute,
@@ -67,9 +77,258 @@ class FinanceEntryOut(BaseModel):
     currency: str
     account_alias: str
     category: str | None
+    description: str | None = None
+    memo: str | None = None
+    origin_kind: Literal["manual", "statement_import", "receipt"] = "manual"
     source: dict[str, Any] | None
     confirmed_digest: str
     confirmed_by_kind: Literal["user_action"]
+
+
+class FinanceImportCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    provider: Literal["auto", "mf_me_csv", "moneytree_csv"] = "auto"
+    file_name: str = Field(min_length=1, max_length=255)
+    content_base64: str
+    column_map: dict[str, str] | None = None
+    default_account_alias: str | None = Field(default=None, max_length=64)
+    idempotency_key: str = Field(pattern=_KEY_PATTERN, strict=True)
+
+
+class FinanceImportSelection(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    line_no: int = Field(ge=1)
+    row: dict[str, Any]
+    duplicate_confirmed: bool = False
+
+
+class FinanceImportPreview(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    selections: list[FinanceImportSelection] = Field(min_length=1, max_length=500)
+
+
+class FinanceImportRegister(FinanceImportPreview):
+    confirmation_digest: str = Field(pattern=_SHA256_PATTERN, strict=True)
+    owner_confirmed: Literal[True]
+    idempotency_key: str = Field(pattern=_KEY_PATTERN, strict=True)
+
+
+class FinanceImportExclude(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    reason: str = Field(min_length=1, max_length=200)
+    idempotency_key: str = Field(pattern=_KEY_PATTERN, strict=True)
+
+
+class FinanceImportBatchOut(BaseModel):
+    batch_ref: UUID | None
+    provider: str
+    file_name: str
+    source_sha256: str
+    encoding: str | None
+    row_count: int
+    counts: dict[str, int]
+    needs_mapping: bool
+    headers: list[str]
+    column_map: dict[str, str]
+    missing_fields: list[str]
+    replayed: bool
+    created_at: datetime | None
+
+
+class FinanceImportBatchSummary(BaseModel):
+    batch_ref: UUID
+    provider: str
+    file_name: str
+    source_sha256: str
+    row_count: int
+    registered_count: int
+    excluded_count: int
+    created_at: datetime | None
+
+
+class FinanceImportBatchPage(BaseModel):
+    batches: list[FinanceImportBatchSummary]
+
+
+class FinanceImportCandidateOut(BaseModel):
+    kind: Literal["entry", "import_row", "receipt"]
+    score: int
+    confidence: Literal["high", "medium", "low"]
+    reasons: list[str]
+    row_ref: str | None
+    batch_ref: str | None
+    line_no: int | None
+    receipt_candidate_ref: str | None
+    occurred_on: str
+    amount_minor: int
+    currency: str
+    account_alias: str | None
+    description: str | None
+
+
+class FinanceImportMatchOut(BaseModel):
+    status: str
+    candidates: list[FinanceImportCandidateOut]
+
+
+class FinanceImportRowOut(BaseModel):
+    line_no: int
+    row_ref: UUID
+    status: str
+    selectable: bool
+    proposal: dict[str, Any]
+    signed_amount: int | None
+    flags: list[str]
+    review_reasons: list[str]
+    match: FinanceImportMatchOut
+    decision: str | None
+    source: dict[str, Any]
+
+
+class FinanceImportRowDetail(FinanceImportRowOut):
+    batch_ref: UUID
+
+
+class FinanceImportRowPage(BaseModel):
+    rows: list[FinanceImportRowOut]
+    total: int
+    counts: dict[str, int]
+
+
+class FinanceImportReviewPlan(BaseModel):
+    batch_ref: UUID
+    ready_to_review: list[int]
+    needs_duplicate_review: list[int]
+    needs_correction: list[int]
+    excluded: list[int]
+    counts: dict[str, int]
+    effective_ledger_change: Literal[False]
+    requires_owner_confirmation: Literal[True]
+
+
+class FinanceImportRegisterPreviewRow(BaseModel):
+    line_no: int
+    row: dict[str, Any]
+    confirmed_digest: str
+    duplicate_required: bool
+    duplicate_confirmed: bool
+    match: FinanceImportMatchOut
+
+
+class FinanceImportRegisterPreviewOut(BaseModel):
+    batch_ref: UUID
+    rows: list[FinanceImportRegisterPreviewRow]
+    confirmation_digest: str
+
+
+class FinanceImportRegisterResultRow(BaseModel):
+    line_no: int
+    row_ref: UUID
+    replayed: bool
+
+
+class FinanceImportRegisterOut(BaseModel):
+    batch_ref: UUID
+    results: list[FinanceImportRegisterResultRow]
+    replayed: bool
+
+
+class FinanceImportExcludeOut(BaseModel):
+    batch_ref: UUID
+    line_no: int
+    decision: Literal["excluded"]
+    replayed: bool
+
+
+class FinanceReceiptLinkRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    receipt_candidate_ref: UUID
+
+
+class FinanceReceiptLinkConfirm(FinanceReceiptLinkRequest):
+    confirmed_digest: str = Field(pattern=_SHA256_PATTERN, strict=True)
+    owner_confirmed: Literal[True]
+    idempotency_key: str = Field(pattern=_KEY_PATTERN, strict=True)
+
+
+class FinanceReceiptLinkPreviewOut(BaseModel):
+    batch_ref: UUID
+    line_no: int
+    row_ref: UUID
+    supersedes_row_ref: UUID
+    row: dict[str, Any]
+    source: dict[str, Any]
+    additional_sources: list[dict[str, Any]]
+    confirmed_digest: str
+    effective_amount_change: Literal[False]
+
+
+class FinanceReceiptLinkOut(BaseModel):
+    batch_ref: UUID
+    line_no: int
+    row_ref: UUID
+    replayed: bool
+
+
+class FinanceEntryCorrectionValues(BaseModel):
+    """訂正で直す項目。送った項目だけを直し、省いた項目は元の値のまま（null は空にする）。"""
+
+    model_config = ConfigDict(extra="forbid")
+    # 既定値は「送らなかった」の印（``exclude_unset`` で落とす）。送った null は検証で拒否する。
+    occurred_on: str = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    kind: Literal["income", "expense"] = Field(default=None)
+    amount_minor: int = Field(default=None, ge=1, strict=True)
+    currency: str = Field(default=None, pattern=r"^[A-Z]{3}$")
+    account_alias: str = Field(default=None, min_length=1, max_length=64)
+    category: str | None = Field(default=None, max_length=80)
+    description: str | None = Field(default=None, max_length=200)
+    memo: str | None = Field(default=None, max_length=200)
+
+
+class FinanceEntryCorrectionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    row: FinanceEntryCorrectionValues
+
+
+class FinanceEntryCorrectionConfirm(FinanceEntryCorrectionRequest):
+    confirmed_digest: str = Field(pattern=_SHA256_PATTERN, strict=True)
+    owner_confirmed: Literal[True]
+    idempotency_key: str = Field(pattern=_KEY_PATTERN, strict=True)
+
+
+class FinanceEntryCorrectionPreviewOut(BaseModel):
+    row_ref: UUID
+    supersedes_row_ref: UUID
+    row: dict[str, Any]
+    source: dict[str, Any] | None
+    additional_sources: list[dict[str, Any]]
+    changed_fields: list[str]
+    confirmed_digest: str
+
+
+class FinanceEntryCorrectionOut(BaseModel):
+    row_ref: UUID
+    replayed: bool
+
+
+class FinanceEntrySourceOut(BaseModel):
+    kind: Literal["statement_csv", "receipt", "other"]
+    source_ref: UUID
+    source_sha256: str = Field(pattern=_SHA256_PATTERN)
+    mime_type: str
+    byte_size: int
+    locator: dict[str, Any] | None = None
+    match_reasons: list[str] = Field(default_factory=list)
+    current: bool
+    receipt_candidate_ref: UUID | None = None
+
+
+class FinanceEntrySourcePage(BaseModel):
+    sources: list[FinanceEntrySourceOut]
+
+
+class FinanceSourceTextOut(BaseModel):
+    text: str
 
 
 class FinanceEntryPage(BaseModel):
@@ -226,6 +485,9 @@ def _entry_out(view: Any) -> FinanceEntryOut:
         currency=view.currency,
         account_alias=view.account_alias,
         category=view.category,
+        description=view.description,
+        memo=view.memo,
+        origin_kind=view.origin_kind,
         source=view.source,
         confirmed_digest=view.content_digest,
         confirmed_by_kind="user_action",
@@ -250,6 +512,20 @@ def _finance_http_error(exc: Exception) -> HTTPException:
     if isinstance(exc, FinanceContractError):
         return HTTPException(422, "finance_validation")
     return HTTPException(400, "finance_operation_failed")
+
+
+def _import_http_error(exc: Exception) -> HTTPException:
+    """取込の拒否は画面が扱える安定コードで返す（コードは固定文字列で、内容を含まない）。"""
+
+    if isinstance(exc, FinanceActorNotAllowed):
+        return HTTPException(403, "owner_action_required")
+    if isinstance(exc, FinanceNotFound):
+        return HTTPException(404, str(exc) or "import_not_found")
+    if isinstance(exc, FinanceStateConflict):
+        return HTTPException(409, str(exc) or "finance_conflict")
+    if isinstance(exc, FinanceInputError):
+        return HTTPException(422, str(exc) or "finance_validation")
+    return _finance_http_error(exc)
 
 
 def _receipt_http_error(exc: Exception) -> HTTPException:
@@ -282,13 +558,55 @@ def _receipt_http_error(exc: Exception) -> HTTPException:
     return HTTPException(400, "receipt_operation_failed")
 
 
+async def require_personal_owner(server, request: Request) -> str:
+    # Web セッションは既存の require_interactive_owner (Cookie必須・Bearer拒否) をそのまま使う。
+    if request.headers.get("cookie") or "authorization" not in request.headers:
+        return await require_interactive_owner(server, request)
+    # Native Mobile は Cookie なしの対話的 access JWT のみ許可する（長期APIトークン・内部転送・Agent主体は拒否）。
+    if "x-internal-auth" in request.headers or getattr(server, "auth_enabled", True) is False:
+        raise HTTPException(401, "本人の対話的セッションが必要です")
+    bearer_supplied, bearer = server._get_bearer_token_from_request(request)
+    if not bearer_supplied or not bearer or "." not in bearer:
+        raise HTTPException(401, "本人の対話的セッションが必要です")
+    from ..auth_service import get_auth_service
+    from ..server_parts.auth_mixin import LONG_LIVED_TOKEN_PREFIX
+
+    if bearer.startswith(LONG_LIVED_TOKEN_PREFIX):
+        raise HTTPException(401, "長期APIトークンでは個人財務を操作できません")
+    payload = get_auth_service().verify_token(bearer)
+    if getattr(payload, "type", None) != "access" or not server._jwt_payload_allows_access(
+        payload, raise_on_db_error=True
+    ):
+        raise HTTPException(401, "本人の対話的アクセストークンが必要です")
+    scope = dict(request.scope)
+    scope["headers"] = [
+        (key, value)
+        for key, value in request.scope.get("headers", [])
+        if key.lower() not in {b"x-internal-auth", b"cookie"} and not key.lower().startswith(b"x-forwarded-")
+    ]
+    user = await server._get_user_info_from_request(Request(scope), raise_on_db_error=True)
+    if not user:
+        raise HTTPException(401, "本人の対話的セッションが必要です")
+    if (
+        user.get("_authority_source") != "bearer"
+        or user.get("is_agent")
+        or any(user.get(key) not in {None, "", "human", "user"} for key in ("actor_type", "principal_kind"))
+    ):
+        raise HTTPException(403, "個人台帳は本人の対話的セッションからのみ操作できます")
+    try:
+        return str(UUID(str(user["id"])))
+    except (KeyError, ValueError, TypeError) as exc:
+        raise HTTPException(401, "セッションのユーザーIDが不正です") from exc
+
+
 def register_personal_finance_routes(
-    app: FastAPI,
+    app: Application,
     server,
     *,
     finance_service: PersonalFinanceService | None = None,
     dataset_service: PersonalFinanceDatasetService | None = None,
     receipt_service: PersonalFinanceReceiptService | None = None,
+    import_service: PersonalFinanceImportService | None = None,
     receipt_runtime_provider=None,
     resolver_factory=None,
 ) -> None:
@@ -298,14 +616,18 @@ def register_personal_finance_routes(
     entries = finance_service or PersonalFinanceService(SqlPersonalFinanceRepository(session_factory))
     datasets = dataset_service or PersonalFinanceDatasetService(session_factory)
     receipts = receipt_service or PersonalFinanceReceiptService(session_factory, finance_service=entries)
+    imports = import_service or PersonalFinanceImportService(session_factory)
 
     def no_store(response: Response) -> None:
         response.headers["Cache-Control"] = "private, no-store"
         response.headers["Pragma"] = "no-cache"
 
+    async def _interactive_owner(request: Request) -> str:
+        return await require_personal_owner(server, request)
+
     async def owner(request: Request, response: Response) -> str:
         no_store(response)
-        owner_id = await require_interactive_owner(server, request)
+        owner_id = await _interactive_owner(request)
         if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
             media_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
             if media_type != "application/json" or request.headers.get("sec-fetch-site") == "cross-site":
@@ -313,7 +635,7 @@ def register_personal_finance_routes(
         return owner_id
 
     async def guard_for(request: Request, owner_id: str):
-        current = await require_interactive_owner(server, request)
+        current = await _interactive_owner(request)
         if current != owner_id:
             raise HTTPException(403, "owner_scope_changed")
 
@@ -347,6 +669,233 @@ def register_personal_finance_routes(
             await guard_for(request, owner_id)
 
         return guard
+
+    @app.post("/api/personal-finance/imports", response_model=FinanceImportBatchOut, status_code=201)
+    async def create_import(body: FinanceImportCreate, request: Request, response: Response,
+                            owner_id: str = Depends(owner)):
+        try:
+            content = base64.b64decode(body.content_base64, validate=True)
+        except (ValueError, binascii.Error):
+            raise HTTPException(422, "invalid_base64") from None
+        if not content:
+            raise HTTPException(422, "statement_size_invalid")
+        try:
+            result = await imports.create_batch(
+                finance_owner_actor(UUID(owner_id)), file_name=body.file_name, content=content,
+                provider=body.provider, column_map=body.column_map,
+                default_account_alias=body.default_account_alias, idempotency_key=body.idempotency_key,
+                guard=operation_guard(request, owner_id),
+            )
+        except FinanceContractError as exc:
+            raise _import_http_error(exc) from None
+        if result.get("replayed") or result.get("needs_mapping"):
+            response.status_code = 200
+        return result
+
+    @app.get("/api/personal-finance/imports", response_model=FinanceImportBatchPage)
+    async def list_imports(request: Request, limit: int = Query(default=50, ge=1, le=100),
+                           owner_id: str = Depends(owner)):
+        try:
+            return {"batches": await imports.list_batches(
+                finance_owner_actor(UUID(owner_id)), limit=limit, guard=operation_guard(request, owner_id))}
+        except FinanceContractError as exc:
+            raise _import_http_error(exc) from None
+
+    @app.get("/api/personal-finance/imports/{batch_ref}", response_model=FinanceImportBatchOut)
+    async def get_import(batch_ref: UUID, request: Request, owner_id: str = Depends(owner)):
+        try:
+            return await imports.get_batch(
+                finance_owner_actor(UUID(owner_id)), batch_ref=batch_ref, guard=operation_guard(request, owner_id))
+        except FinanceContractError as exc:
+            raise _import_http_error(exc) from None
+
+    @app.get("/api/personal-finance/imports/{batch_ref}/rows", response_model=FinanceImportRowPage)
+    async def import_rows(batch_ref: UUID, request: Request, status: str | None = None,
+                          limit: int = Query(default=200, ge=1, le=500), offset: int = Query(default=0, ge=0),
+                          owner_id: str = Depends(owner)):
+        try:
+            return await imports.list_rows(
+                finance_owner_actor(UUID(owner_id)), batch_ref=batch_ref, status=status,
+                limit=limit, offset=offset, guard=operation_guard(request, owner_id))
+        except FinanceContractError as exc:
+            raise _import_http_error(exc) from None
+
+    @app.get("/api/personal-finance/imports/{batch_ref}/review-plan", response_model=FinanceImportReviewPlan)
+    async def import_review_plan(batch_ref: UUID, request: Request, owner_id: str = Depends(owner)):
+        try:
+            return await imports.review_plan(
+                finance_owner_actor(UUID(owner_id)), batch_ref=batch_ref, guard=operation_guard(request, owner_id))
+        except FinanceContractError as exc:
+            raise _import_http_error(exc) from None
+
+    @app.get("/api/personal-finance/imports/{batch_ref}/rows/{line_no}/matches",
+             response_model=FinanceImportRowDetail)
+    async def import_row_matches(batch_ref: UUID, line_no: int, request: Request,
+                                 owner_id: str = Depends(owner)):
+        try:
+            return await imports.row_matches(
+                finance_owner_actor(UUID(owner_id)), batch_ref=batch_ref, line_no=line_no,
+                guard=operation_guard(request, owner_id))
+        except FinanceContractError as exc:
+            raise _import_http_error(exc) from None
+
+    @app.get("/api/personal-finance/imports/{batch_ref}/rows/{line_no}/source", response_model=FinanceSourceTextOut)
+    async def import_row_source(batch_ref: UUID, line_no: int, request: Request, owner_id: str = Depends(owner)):
+        try:
+            text = await imports.row_source_text(
+                finance_owner_actor(UUID(owner_id)), batch_ref=batch_ref, line_no=line_no,
+                guard=operation_guard(request, owner_id))
+        except FinanceContractError as exc:
+            raise _import_http_error(exc) from None
+        return FinanceSourceTextOut(text=text)
+
+    @app.post("/api/personal-finance/imports/{batch_ref}/register/preview",
+              response_model=FinanceImportRegisterPreviewOut)
+    async def import_register_preview(batch_ref: UUID, body: FinanceImportPreview, request: Request,
+                                      owner_id: str = Depends(owner)):
+        try:
+            return await imports.preview_register(
+                finance_owner_actor(UUID(owner_id)), batch_ref=batch_ref,
+                selections=[item.model_dump() for item in body.selections],
+                guard=operation_guard(request, owner_id))
+        except FinanceContractError as exc:
+            raise _import_http_error(exc) from None
+
+    @app.post("/api/personal-finance/imports/{batch_ref}/register", response_model=FinanceImportRegisterOut)
+    async def import_register(batch_ref: UUID, body: FinanceImportRegister, request: Request,
+                              response: Response, owner_id: str = Depends(owner)):
+        try:
+            result = await imports.register(
+                finance_owner_actor(UUID(owner_id)), batch_ref=batch_ref,
+                selections=[item.model_dump() for item in body.selections],
+                confirmation_digest=body.confirmation_digest, owner_confirmed=body.owner_confirmed,
+                idempotency_key=body.idempotency_key, guard=operation_guard(request, owner_id))
+        except FinanceContractError as exc:
+            raise _import_http_error(exc) from None
+        response.status_code = 200 if result["replayed"] else 201
+        return result
+
+    @app.post("/api/personal-finance/imports/{batch_ref}/rows/{line_no}/exclude",
+              response_model=FinanceImportExcludeOut)
+    async def import_exclude(batch_ref: UUID, line_no: int, body: FinanceImportExclude, request: Request,
+                             owner_id: str = Depends(owner)):
+        try:
+            return await imports.exclude(
+                finance_owner_actor(UUID(owner_id)), batch_ref=batch_ref, line_no=line_no,
+                reason=body.reason, idempotency_key=body.idempotency_key,
+                guard=operation_guard(request, owner_id))
+        except FinanceContractError as exc:
+            raise _import_http_error(exc) from None
+
+    @app.post("/api/personal-finance/imports/{batch_ref}/rows/{line_no}/receipt-link/preview",
+              response_model=FinanceReceiptLinkPreviewOut)
+    async def import_receipt_link_preview(batch_ref: UUID, line_no: int, body: FinanceReceiptLinkRequest,
+                                          request: Request, owner_id: str = Depends(owner)):
+        """登録済みの明細へレシートを足す確認値。金額・元の出典・台帳は変えない。"""
+
+        try:
+            return await imports.preview_receipt_link(
+                finance_owner_actor(UUID(owner_id)), batch_ref=batch_ref, line_no=line_no,
+                receipt_candidate_ref=body.receipt_candidate_ref, guard=operation_guard(request, owner_id))
+        except FinanceContractError as exc:
+            raise _import_http_error(exc) from None
+
+    @app.post("/api/personal-finance/imports/{batch_ref}/rows/{line_no}/receipt-link",
+              response_model=FinanceReceiptLinkOut)
+    async def import_receipt_link(batch_ref: UUID, line_no: int, body: FinanceReceiptLinkConfirm,
+                                  request: Request, response: Response, owner_id: str = Depends(owner)):
+        try:
+            result = await imports.link_receipt(
+                finance_owner_actor(UUID(owner_id)), batch_ref=batch_ref, line_no=line_no,
+                receipt_candidate_ref=body.receipt_candidate_ref, confirmation_digest=body.confirmed_digest,
+                owner_confirmed=body.owner_confirmed, idempotency_key=body.idempotency_key,
+                guard=operation_guard(request, owner_id))
+        except FinanceContractError as exc:
+            raise _import_http_error(exc) from None
+        response.status_code = 200 if result["replayed"] else 201
+        return result
+
+    @app.post("/api/personal-finance/imports/{batch_ref}/rows/{line_no}/receipt-unlink/preview",
+              response_model=FinanceReceiptLinkPreviewOut)
+    async def import_receipt_unlink_preview(batch_ref: UUID, line_no: int, body: FinanceReceiptLinkRequest,
+                                            request: Request, owner_id: str = Depends(owner)):
+        """結び付けたレシートを外す確認値。結び付けた行も出典の履歴も消さない。"""
+
+        try:
+            return await imports.preview_receipt_unlink(
+                finance_owner_actor(UUID(owner_id)), batch_ref=batch_ref, line_no=line_no,
+                receipt_candidate_ref=body.receipt_candidate_ref, guard=operation_guard(request, owner_id))
+        except FinanceContractError as exc:
+            raise _import_http_error(exc) from None
+
+    @app.post("/api/personal-finance/imports/{batch_ref}/rows/{line_no}/receipt-unlink",
+              response_model=FinanceReceiptLinkOut)
+    async def import_receipt_unlink(batch_ref: UUID, line_no: int, body: FinanceReceiptLinkConfirm,
+                                    request: Request, response: Response, owner_id: str = Depends(owner)):
+        try:
+            result = await imports.unlink_receipt(
+                finance_owner_actor(UUID(owner_id)), batch_ref=batch_ref, line_no=line_no,
+                receipt_candidate_ref=body.receipt_candidate_ref, confirmation_digest=body.confirmed_digest,
+                owner_confirmed=body.owner_confirmed, idempotency_key=body.idempotency_key,
+                guard=operation_guard(request, owner_id))
+        except FinanceContractError as exc:
+            raise _import_http_error(exc) from None
+        response.status_code = 200 if result["replayed"] else 201
+        return result
+
+    @app.get("/api/personal-finance/entries/{row_ref}/sources", response_model=FinanceEntrySourcePage)
+    async def entry_sources(row_ref: UUID, request: Request, owner_id: str = Depends(owner)):
+        """確定行の出典（元の明細ファイルの行・結び付けたレシート）と照合理由を古い順に返す。"""
+
+        try:
+            return {"sources": await imports.describe_entry_sources(
+                finance_owner_actor(UUID(owner_id)), row_ref=row_ref, guard=operation_guard(request, owner_id))}
+        except FinanceContractError as exc:
+            raise _import_http_error(exc) from None
+
+    @app.post("/api/personal-finance/entries/{row_ref}/correction/preview",
+              response_model=FinanceEntryCorrectionPreviewOut)
+    async def entry_correction_preview(row_ref: UUID, body: FinanceEntryCorrectionRequest, request: Request,
+                                       owner_id: str = Depends(owner)):
+        """確定行の訂正後の内容と確認値。台帳は変えない。"""
+
+        try:
+            return await imports.preview_correction(
+                finance_owner_actor(UUID(owner_id)), row_ref=row_ref,
+                values=body.row.model_dump(exclude_unset=True), guard=operation_guard(request, owner_id))
+        except FinanceContractError as exc:
+            raise _import_http_error(exc) from None
+
+    @app.post("/api/personal-finance/entries/{row_ref}/correction", response_model=FinanceEntryCorrectionOut)
+    async def entry_correction(row_ref: UUID, body: FinanceEntryCorrectionConfirm, request: Request,
+                               response: Response, owner_id: str = Depends(owner)):
+        try:
+            result = await imports.correct_entry(
+                finance_owner_actor(UUID(owner_id)), row_ref=row_ref,
+                values=body.row.model_dump(exclude_unset=True), confirmed_digest=body.confirmed_digest,
+                owner_confirmed=body.owner_confirmed, idempotency_key=body.idempotency_key,
+                guard=operation_guard(request, owner_id))
+        except FinanceContractError as exc:
+            raise _import_http_error(exc) from None
+        response.status_code = 200 if result["replayed"] else 201
+        return result
+
+    @app.get("/api/personal-finance/entries/{row_ref}/source-text", response_model=FinanceSourceTextOut)
+    async def entry_source_text(row_ref: UUID, request: Request, owner_id: str = Depends(owner)):
+        """確定行の出典（明細 CSV の行）。保存した bytes の SHA-256 が一致したときだけ返す。"""
+
+        actor = finance_owner_actor(UUID(owner_id))
+        guard = operation_guard(request, owner_id)
+        try:
+            # 訂正で行が増えても、最初の明細 CSV を返す。追加出典は元の出典を消さない。
+            sources = await imports.trace_entry_sources(actor, row_ref=row_ref, guard=guard)
+            csv_source = next((item for item in sources if (item.get("locator") or {}).get("kind") == "csv_line"), None)
+            if csv_source is None:
+                raise FinanceNotFound("source_text_unavailable")
+            text = await imports.source_text(actor, source=FinanceSource.from_mapping(csv_source), guard=guard)
+        except FinanceContractError as exc:
+            raise _import_http_error(exc) from None
+        return FinanceSourceTextOut(text=text)
 
     @app.post("/api/personal-finance/entries/preview", response_model=FinanceEntryPreviewResponse)
     async def preview_entry(body: FinanceEntryPreviewRequest, request: Request, owner_id: str = Depends(owner)):

@@ -16,7 +16,7 @@ services:
       - sh
       - -ec
       - >-
-        mkdir -p /logs /cache /workspaces /tmp-data /huggingface /postgres /qdrant /qdrant-snapshots /caddy-data /caddy-config /logs/web /logs/app /logs/models /logs/startup /logs/ops /logs/discord
+        mkdir -p /logs /cache /workspaces /tmp-data /huggingface /postgres /qdrant /qdrant-snapshots /caddy-data /caddy-config /logs/web /logs/app /logs/models /logs/startup /logs/ops
         && chown -R 1000:1000 /logs
         && chown 1000:1000 /cache /workspaces /tmp-data /huggingface /qdrant /qdrant-snapshots /caddy-data /caddy-config
         && chown 999:999 /postgres
@@ -107,14 +107,22 @@ services:
     environment:
       AIVTUBER_ENV: enterprise
       AOITALK_PROFILE: enterprise
-      AOITALK_DOCKER: "true"
+      AOITALK_DOCKER: "1"
+      AOITALK_PUBLIC_HOST: ${AOITALK_PUBLIC_HOST:-localhost}
+      AOITALK_HTTPS_PORT: ${AOITALK_HTTPS_PORT:-6002}
+      AOITALK_BOOTSTRAP_HTTPS_PORT: ${AOITALK_BOOTSTRAP_HTTPS_PORT:-8443}
+      AOITALK_WEB_PORT: "3000"
+      AOITALK_NATIVE_LIBRARY: /opt/aoitalk-native/libaoitalk_native.so
+      AOITALK_NATIVE_STATIC_DIR: /opt/aoitalk-native/client
+      AOITALK_NATIVE_WEB_ADDR: 0.0.0.0:3002
+      AOITALK_PUBLIC_BASE_PATH: ${AOITALK_PUBLIC_BASE_PATH:-/}
       AOITALK_TIMEZONE: ${AOITALK_TIMEZONE:-Asia/Tokyo}
       TZ: ${AOITALK_TIMEZONE:-Asia/Tokyo}
       AOITALK_REQUIRE_DATABASE: "true"
       AOITALK_REQUIRE_AUTH_SECRET: "true"
       AOITALK_SKIP_CADDY: "true"
       # 3002 is private to aoitalk-network; Caddy owns the public boundary and
-      # overwrites forwarding headers before proxying to Next.js.
+      # overwrites forwarding headers before proxying to Axum.
       AOITALK_LOGIN_TRUST_PROXY: "true"
       AOITALK_HEADLESS: "true"
       AOITALK_SECRET_SCHEMA_FILE: /app/deploy/enterprise/secret-schema.json
@@ -146,13 +154,11 @@ services:
       DEEPINFRA_TOKEN_FILE: /run/secrets/deepinfra_token
       OPENAI_COMPATIBLE_LOCAL_API_KEY_FILE: /run/secrets/openai_compatible_local_api_key
       OLLAMA_API_KEY_FILE: /run/secrets/ollama_api_key
-      NIJIVOICE_API_KEY_FILE: /run/secrets/nijivoice_api_key
       OPENWEATHER_API_KEY_FILE: /run/secrets/openweather_api_key
       WEBEX_CLIENT_ID: ${WEBEX_CLIENT_ID:-}
       WEBEX_CLIENT_SECRET_FILE: /run/secrets/webex_client_secret
       WEBEX_REDIRECT_URI: ${WEBEX_REDIRECT_URI:-}
       WEBEX_STATE_SECRET_FILE: /run/secrets/webex_state_secret
-      DISCORD_BOT_TOKEN_FILE: /run/secrets/discord_bot_token
       NEXTAUTH_SECRET_FILE: /run/secrets/nextauth_secret
       AOITALK_WEB_AUTH_SECRET_FILE: /run/secrets/web_auth_secret
       AOITALK_JWT_SECRET_FILE: /run/secrets/jwt_secret
@@ -192,9 +198,6 @@ services:
       HF_TOKEN_FILE: /run/secrets/hf_token
       HUGGING_FACE_HUB_TOKEN_FILE: /run/secrets/hugging_face_hub_token
       HUGGINGFACE_API_KEY_FILE: /run/secrets/huggingface_api_key
-      GEMINI_FREE_API_KEY_FILE: /run/secrets/gemini_free_api_key
-      OPENROUTER_FREE_TEAM_API_KEY_FILE: /run/secrets/openrouter_free_team_api_key
-      GEMINI_PROMO_API_KEY_FILE: /run/secrets/gemini_promo_api_key
       HTTP_PROXY: ${AOITALK_HTTP_PROXY:-}
       HTTPS_PROXY: ${AOITALK_HTTPS_PROXY:-}
       NO_PROXY: ${AOITALK_NO_PROXY:-localhost,127.0.0.1,postgres,qdrant,aoitalk,sglang}
@@ -224,20 +227,15 @@ services:
       - deepinfra_token
       - openai_compatible_local_api_key
       - ollama_api_key
-      - nijivoice_api_key
       - openweather_api_key
       - webex_client_secret
       - webex_state_secret
-      - discord_bot_token
       - auth_secret
       - field_crypto_key_b64
       - sglang_api_key
       - hf_token
       - hugging_face_hub_token
       - huggingface_api_key
-      - gemini_free_api_key
-      - openrouter_free_team_api_key
-      - gemini_promo_api_key
     volumes:
       - ${AOITALK_BUNDLE_ROOT:-../..}/config:/app/config:ro
       - ${AOITALK_RUNTIME_CONFIG_FILE:?AOITALK_RUNTIME_CONFIG_FILE is required}:/app/config/enterprise.yaml:ro
@@ -366,16 +364,12 @@ secrets:
     file: ${AOITALK_SECRETS_DIR:?AOITALK_SECRETS_DIR is required}/openai_compatible_local_api_key
   ollama_api_key:
     file: ${AOITALK_SECRETS_DIR:?AOITALK_SECRETS_DIR is required}/ollama_api_key
-  nijivoice_api_key:
-    file: ${AOITALK_SECRETS_DIR:?AOITALK_SECRETS_DIR is required}/nijivoice_api_key
   openweather_api_key:
     file: ${AOITALK_SECRETS_DIR:?AOITALK_SECRETS_DIR is required}/openweather_api_key
   webex_client_secret:
     file: ${AOITALK_SECRETS_DIR:?AOITALK_SECRETS_DIR is required}/webex_client_secret
   webex_state_secret:
     file: ${AOITALK_SECRETS_DIR:?AOITALK_SECRETS_DIR is required}/webex_state_secret
-  discord_bot_token:
-    file: ${AOITALK_SECRETS_DIR:?AOITALK_SECRETS_DIR is required}/discord_bot_token
   auth_secret:
     file: ${AOITALK_SECRETS_DIR:?AOITALK_SECRETS_DIR is required}/auth_secret
   field_crypto_key_b64:
@@ -388,9 +382,3 @@ secrets:
     file: ${AOITALK_SECRETS_DIR:?AOITALK_SECRETS_DIR is required}/hugging_face_hub_token
   huggingface_api_key:
     file: ${AOITALK_SECRETS_DIR:?AOITALK_SECRETS_DIR is required}/huggingface_api_key
-  gemini_free_api_key:
-    file: ${AOITALK_SECRETS_DIR:?AOITALK_SECRETS_DIR is required}/gemini_free_api_key
-  openrouter_free_team_api_key:
-    file: ${AOITALK_SECRETS_DIR:?AOITALK_SECRETS_DIR is required}/openrouter_free_team_api_key
-  gemini_promo_api_key:
-    file: ${AOITALK_SECRETS_DIR:?AOITALK_SECRETS_DIR is required}/gemini_promo_api_key

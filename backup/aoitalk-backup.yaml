@@ -23,6 +23,8 @@ files:
     path_env: AOITALK_WORKSPACES_DIR
     default: workspaces
     exclude:
+      # 開発エージェントのレビュー用clone・test fixture置き場（再生成可能で、junctionを含む）
+      - "_tmp/**"
       - "**/node_modules/**"
       - "**/.venv/**"
       - "**/venv/**"
@@ -44,7 +46,27 @@ files:
     relative: "."
     exclude:
       - "generated_media/**"
-      - "skill_recordings/**"
+      # CLI attempt scratch: regenerated fixtures, logs and pytest junctions.
+      - "agents/jobs/_tmp/"
+      - "agents/jobs/_tmp/**"
+      # Installed dependencies in real job worktrees are reproducible and
+      # may contain package-manager junctions. Prune the directory itself.
+      - "agents/jobs/**/node_modules/"
+      - "agents/jobs/**/node_modules/**"
+      - "agents/jobs/**/.venv/"
+      - "agents/jobs/**/.venv/**"
+      - "agents/jobs/**/venv/"
+      - "agents/jobs/**/venv/**"
+      # Job-owned test scratch is not a durable worktree result. Preserve
+      # source changes and receipts outside these explicitly temporary roots.
+      - "agents/jobs/*/temp/"
+      - "agents/jobs/*/temp/**"
+      - "agents/jobs/*/.local/tmp/"
+      - "agents/jobs/*/.local/tmp/**"
+      - "agents/jobs/*/.runtime/codex-job-temp/"
+      - "agents/jobs/*/.runtime/codex-job-temp/**"
+      - "agents/jobs/**/.pytest_cache/"
+      - "agents/jobs/**/.pytest_cache/**"
       - "**/__pycache__/**"
       - "**/.cache/**"
       - "**/tmp/**"
@@ -53,15 +75,6 @@ files:
   - id: generated_media
     required: false
     default: data/generated_media
-    exclude:
-      - "**/*.tmp"
-      - "**/*.part"
-
-  - id: skill_recordings
-    required: false
-    path_env: AOITALK_SKILL_RECORDINGS_DIR
-    config_key: skill_recording.storage_dir
-    default: data/skill_recordings
     exclude:
       - "**/*.tmp"
       - "**/*.part"
@@ -92,6 +105,31 @@ files:
     config_key: irodori_tts.refs_dir
     restore_env: AOITALK_BACKUP_IRODORI_REFS_DIR
     default: config/irodori_refs
+
+# 58_BackupOrchestrator の独立レーン。既存 schema v1 の files には含めない。
+docs_media:
+  schema_version: 1
+  lane: aoitalk_docs_media
+  enabled_by_env: AOITALK_DOCS_MEDIA_ROOT
+  roots:
+    - id: docs_media_managed
+      path_env: AOITALK_DOCS_MEDIA_ROOT
+      required: true
+    - id: docs_media_originals
+      path_env: AOITALK_DOCS_ALBUM_IMPORT_ARCHIVE
+      required_if_configured: true
+      required_if_referenced: true
+  workspaces_deduplication:
+    source_id: workspaces
+    verification: relative_path_size_sha256
+    candidates:
+      - path_prefix: ".aoitalk/docs/albums/"
+        reference_table: docs_album_assets
+      - path_prefix: "_docs/attachments/contact-media/"
+        reference_table: contact_media_assets
+      - path_prefix: "_docs/attachments/"
+        reference_table: knowledge_attachments
+        mime_prefixes: ["image/", "video/"]
 
 hard_excludes:
   - "**/.env"

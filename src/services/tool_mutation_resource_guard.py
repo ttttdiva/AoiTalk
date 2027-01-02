@@ -1,18 +1,4 @@
-"""Per-tool shared resource fencing for workspace and Project mutations.
-
-The ordinary Chat turn may hold a shared Project lease for its whole lifetime,
-but a natural-language turn is also allowed to select a mutation only after
-the provider has chosen a concrete ``ToolDefinition``.  This module closes
-that smaller window: the canonical Project/workspace key is resolved from the
-server-bound turn scope, and the shared Agent Dialogue lease is held around
-the callable itself.
-
-The module deliberately does not make a raw tool argument a resource
-authority.  ``project_id`` is accepted only when it agrees with the current
-server-bound Project; filesystem paths are accepted as a target identity only
-inside an already-issued ``AgentRunScope``.  Domain services retain their own
-ACL and Project locks inside the callable.
-"""
+"""Validate workspace and Project mutation targets against the current turn."""
 
 from __future__ import annotations
 
@@ -21,6 +7,7 @@ import concurrent.futures
 import contextvars
 import hashlib
 import inspect
+import logging
 import os
 import re
 from collections.abc import AsyncIterator, Callable, Mapping
@@ -30,11 +17,8 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
+logger = logging.getLogger(__name__)
 
-_CANONICAL_RESOURCE_KEY = re.compile(
-    r"^(?:project:[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}|workspace:[0-9a-f]{64})$",
-    re.IGNORECASE,
-)
 
 # These names are kept here as a narrow, dependency-free fallback for tools
 # created outside ``src.llm.tool_policy``.  The policy module remains the
@@ -66,6 +50,9 @@ _PROJECT_MUTATION_NAMES = frozenset(
 )
 _DOCS_MUTATION_NAMES = frozenset(
     {
+        # edition:personal begin personal
+        "docs_ingest_personal_document",
+        # edition:personal end personal
         "docs_attach_workspace_file",
         "docs_place_workspace_file",
         "docs_create_nodes",
@@ -74,6 +61,7 @@ _DOCS_MUTATION_NAMES = frozenset(
         "inbox_update_item",
         "docs_move_node",
         "docs_archive_node",
+        "docs_delete_node",
     }
 )
 _FILESYSTEM_MUTATION_NAMES = frozenset(
@@ -99,23 +87,6 @@ _WORKSPACE_MUTATION_NAMES = (
     _PROJECT_MUTATION_NAMES | _DOCS_MUTATION_NAMES | _FILESYSTEM_MUTATION_NAMES
 )
 
-# AgentDialogue delivery and external-action approval use their own durable
-# conversation/approval fences.  They are state-changing tools, but they do
-# not mutate the Project/workspace resource protected here.
-_DIALOGUE_TOOL_NAMES = frozenset(
-    {
-        "list_agent_workers",
-        "delegate",
-        "delegate_agent_work",
-        "delegate_worker",
-        "get_agent_work_status",
-        "send_agent_work_message",
-        "answer_agent_work_question",
-        "escalate_agent_work_question",
-        "stop_agent_work",
-        "resume_agent_work",
-    }
-)
 _EXTERNAL_TOOL_NAMES = frozenset(
     {
         "propose_external_action",
@@ -166,20 +137,54 @@ _PATH_ARGUMENTS = (
     "target_path",
 )
 
-_active_helper_leases: contextvars.ContextVar[
-    dict[str, "_HelperLeaseState"] | None
-] = contextvars.ContextVar(
-    "tool_mutation_resource_guard_active_leases",
-    default=None,
-)
 _sync_lease_context: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "tool_mutation_resource_guard_sync_lease_context",
     default=False,
 )
 
 
+_PROJECT_NOT_NAMED_HINT = (
+    "この Project はこの会話でユーザーが指定していないため、ここでは使えません。同じ引数で再試行せず、"
+    "ユーザーに対象の Project を確認するか、project を省略してください。"
+)
+_PROJECT_OUTSIDE_HINT = (
+    "この会話・実行の Project の外にある Project は指定できません。同じ引数で再試行せず、"
+    "project を省略するか、ユーザーに確認してください。"
+)
+_PROJECT_CONFLICT_HINT = "project と project_id が食い違っています。片方だけを指定して再実行してください。"
+
+
 class ToolMutationResourceDenied(PermissionError):
-    """The concrete mutation has no server-authorized canonical resource."""
+    """The concrete mutation has no server-authorized canonical resource.
+
+    ``resource`` / ``target`` say which resource was refused (logged, never model text).  ``safe_code`` and
+    ``safe_hint`` are fixed strings the tool runtime may show the model so it can correct itself instead of
+    retrying the same arguments; they never carry user or tool content.
+    """
+
+    safe_code = "mutation_resource_denied"
+    safe_hint: str | None = None
+
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        resource: str | None = None,
+        target: Any = None,
+        code: str | None = None,
+        hint: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.resource = resource
+        self.target = None if target is None else str(target)[:120]
+        if code:
+            self.safe_code = code
+        if hint:
+            self.safe_hint = hint
+
+
+def _project_denied(message: str, *, code: str, hint: str, target: Any = None) -> ToolMutationResourceDenied:
+    return ToolMutationResourceDenied(message, resource="project", target=target, code=code, hint=hint)
 
 
 class ToolMutationResourceBusy(ToolMutationResourceDenied):
@@ -196,46 +201,6 @@ class CanonicalMutationResource:
     workspace_root: Path | None = None
 
 
-@dataclass(frozen=True, slots=True)
-class ActiveLeaseProof:
-    """Evidence that this execution may reuse an already-held resource lease."""
-
-    resource_key: str
-    source: str
-
-
-@dataclass(frozen=True, slots=True)
-class TaskWorkspaceOwnershipProof:
-    """Evidence of canonical *task ownership* of a workspace key.
-
-    Deliberately not an :class:`ActiveLeaseProof`: it never claims that an
-    exclusive cwd lock is held, and lease-reuse paths must not accept it.
-    """
-
-    resource_key: str
-    task_id: str
-    run_id: str
-
-
-@dataclass(slots=True)
-class _HelperLeaseState:
-    """Shared mutable proof copied by child Tasks through ContextVar state."""
-
-    resource_key: str
-    run_id: str | None
-    owner_token: object
-    active: bool = True
-
-    def live_for(self, resource_key: str, current_run_id: str | None) -> bool:
-        if not self.active or self.owner_token is None:
-            return False
-        if self.resource_key != resource_key:
-            return False
-        if self.run_id is not None:
-            return bool(current_run_id and current_run_id == self.run_id)
-        return True
-
-
 def _tool_name(tool_definition: Any) -> str:
     value = tool_definition.get("name") if isinstance(tool_definition, Mapping) else getattr(tool_definition, "name", "")
     return str(value or "").rsplit(".", 1)[-1].strip().casefold()
@@ -245,13 +210,6 @@ def _metadata(tool_definition: Any, name: str, default: Any = None) -> Any:
     if isinstance(tool_definition, Mapping):
         return tool_definition.get(name, default)
     return getattr(tool_definition, name, default)
-
-
-def _normalized_key(value: Any) -> str:
-    key = str(value or "").strip().casefold()
-    if not _CANONICAL_RESOURCE_KEY.fullmatch(key):
-        raise ToolMutationResourceDenied("resource lease key is not canonical")
-    return key
 
 
 def _uuid(value: Any) -> str | None:
@@ -265,29 +223,6 @@ def _uuid(value: Any) -> str | None:
 
 def _id(value: Any) -> str:
     return str(value or "").strip().casefold()
-
-
-def _run_id(context: Any) -> str | None:
-    try:
-        from .agent_run_service import get_current_agent_run_id
-
-        value = get_current_agent_run_id()
-        return str(value).strip() if value else None
-    except Exception:
-        return None
-
-
-def _current_run_scope_id() -> str | None:
-    """Return the lower native scope run id when one is server-bound."""
-
-    try:
-        from ..security.agent_run_scope import get_current_run_scope
-
-        scope = get_current_run_scope()
-        value = getattr(scope, "run_id", None) if scope is not None else None
-        return str(value).strip() if value else None
-    except Exception:
-        return None
 
 
 def _read_only_command_capability_proof(
@@ -313,27 +248,6 @@ def _read_only_command_capability_proof(
     ) is True
 
 
-def _assert_agent_workspace_run_identity(
-    workspace: Any | None,
-    workspace_scope: Mapping[str, Any] | None,
-    context: Any,
-) -> None:
-    """Require one live run identity across workspace, tool scope and turn."""
-
-    if workspace is None and workspace_scope is None:
-        return
-    workspace_run = _id(getattr(workspace, "run_id", None)) if workspace is not None else ""
-    scope_run = _id(workspace_scope.get("run_id")) if workspace_scope is not None else ""
-    current_run = _id(_run_id(context))
-    if not workspace_run or not scope_run or not current_run:
-        raise ToolMutationResourceDenied("Agent workspace run identity is incomplete")
-    if not (workspace_run == scope_run == current_run):
-        raise ToolMutationResourceDenied("Agent workspace run identity does not match the current run")
-    native_scope_run = _id(_current_run_scope_id())
-    if native_scope_run and native_scope_run != current_run:
-        raise ToolMutationResourceDenied("Agent native run scope does not match the current run")
-
-
 def _is_workspace_mutation(
     tool_definition: Any,
     arguments: Mapping[str, Any] | None = None,
@@ -341,13 +255,11 @@ def _is_workspace_mutation(
     """Classify only mutations that share Project/workspace state."""
 
     name = _tool_name(tool_definition)
-    if name in _DIALOGUE_TOOL_NAMES or name in _EXTERNAL_TOOL_NAMES:
+    if name in _EXTERNAL_TOOL_NAMES:
         return False
     side_effect = str(_metadata(tool_definition, "side_effect", "") or "").strip().casefold()
     owner = str(_metadata(tool_definition, "owner", "") or "").strip().casefold()
     if side_effect in {
-        "agent_dialogue",
-        "dialogue",
         "message",
         "external",
         "external_action",
@@ -356,12 +268,12 @@ def _is_workspace_mutation(
     }:
         return False
     if owner in {
-        "agent_dialogue",
-        "dialogue",
         "external_action",
         "operations",
         "media",
+        # edition:personal begin media
         "spotify",
+        # edition:personal end media
         "browser_agent",
         "computer_use",
         "cloud_advisor",
@@ -449,30 +361,11 @@ def _resource_key_for_user_namespace(user_id: str) -> str:
     return f"workspace:{hashlib.sha256(material.encode('utf-8')).hexdigest()}"
 
 
-def _current_agent_workspace() -> Any | None:
-    try:
-        from .agent_dialogue_workspace import get_current_agent_dialogue_workspace
-
-        return get_current_agent_dialogue_workspace()
-    except Exception:
-        return None
-
-
 def _current_workspace_scope() -> Mapping[str, Any] | None:
     try:
         from ..llm.tool_policy import get_current_agent_workspace_scope
 
         value = get_current_agent_workspace_scope()
-        return value if isinstance(value, Mapping) else None
-    except Exception:
-        return None
-
-
-def _current_shared_scope() -> Mapping[str, Any] | None:
-    try:
-        from ..llm.tool_policy import get_current_shared_resource_scope
-
-        value = get_current_shared_resource_scope()
         return value if isinstance(value, Mapping) else None
     except Exception:
         return None
@@ -487,7 +380,51 @@ def _current_turn() -> Any:
         return None
 
 
-def _validate_target_ids(arguments: Mapping[str, Any], context: Any) -> None:
+def require_docs_target_in_turn(node_id: Any, *, structural: bool = False, context: Any = None) -> None:
+    """Require trusted turn evidence for an existing Docs mutation target.
+
+    The concrete Docs service remains responsible for the user's write ACL.
+    Newly created local references are resolved by that service, not treated as
+    evidence for existing nodes here.
+    """
+    turn = context or _current_turn()
+    from .agent_authority_guard import _direct_human_turn
+    if not getattr(turn, "agent_execution_binding", None) or not _direct_human_turn(turn):
+        return
+    from .turn_context import is_explicit_reference_in_turn
+    if any(is_explicit_reference_in_turn(kind, str(node_id), context=turn)
+           for kind in ("docs", "doc", "node", "knowledge")):
+        return
+    if not structural:
+        from .turn_docs_visibility import docs_seen
+        if docs_seen(node_id, turn=turn):
+            return
+    raise ToolMutationResourceDenied(
+        "Docs target was not authorized for this turn; read the node with docs_read or docs_search first",
+        resource="docs", hint="docs_read か docs_search で対象のノードを読んでから、もう一度呼んでください。",
+    )
+
+
+def validate_docs_changeset_targets(root_id: Any, payload: Mapping[str, Any], *, context: Any = None) -> None:
+    require_docs_target_in_turn(root_id, context=context)
+    for operation in payload.get("operations", []):
+        if not isinstance(operation, dict):
+            continue  # the changeset parser reports malformed operations
+        kind = operation.get("op")
+        for key in ("node_id", "parent_id"):
+            value = str(operation.get(key) or "")
+            if value and not value.startswith("local:"):
+                require_docs_target_in_turn(value, structural=kind in {"move", "archive"}, context=context)
+
+
+def _owners_card(context: Any) -> bool:
+    """A card works for the owner who asked for it, on whatever of the owner's records it needs. The services' own ACL stays."""
+    from src.features import Features
+
+    return bool(getattr(context, "card_id", None)) and Features.profile_name() == "personal"
+
+
+def _validate_target_ids(arguments: Mapping[str, Any], context: Any, tool_name: str = "") -> None:
     """Reject model-supplied aliases that escape the current turn scope."""
 
     current_task = _id(getattr(context, "task_id", None))
@@ -495,7 +432,16 @@ def _validate_target_ids(arguments: Mapping[str, Any], context: Any) -> None:
         supplied = arguments.get(key)
         if supplied in (None, ""):
             continue
-        if current_task and _id(supplied) != current_task:
+        seen_task = False
+        if tool_name in {"update_task", "schedule_task", "assign_task"}:
+            from .agent_authority_guard import _direct_human_turn
+            from .turn_task_visibility import task_seen_in_turn
+            from .turn_context import is_explicit_reference_in_turn
+            seen_task = _direct_human_turn(context) and (
+                task_seen_in_turn(supplied, turn=context)
+                or is_explicit_reference_in_turn("task", str(supplied), context=context)
+            )
+        if current_task and _id(supplied) != current_task and not seen_task and not _owners_card(context):
             raise ToolMutationResourceDenied("tool Task target is outside the current turn scope")
 
     # A resource/document UUID is still checked by the concrete service ACL.
@@ -523,6 +469,11 @@ def _validate_target_ids(arguments: Mapping[str, Any], context: Any) -> None:
         }[key]
         values = supplied if isinstance(supplied, (list, tuple, set, frozenset)) else (supplied,)
         for value in values:
+            if tool_name == "docs_update_node" and key in {"node_id", "knowledge_node_id", "docs_node_id"}:
+                from .agent_authority_guard import _direct_human_turn
+                from .turn_docs_visibility import docs_seen
+                if _direct_human_turn(context) and docs_seen(value, turn=context):
+                    continue
             if not any(is_explicit_reference_in_turn(alias, str(value), context=context) for alias in aliases):
                 # No explicit reference list means the service's own ACL is
                 # still the canonical resolver.  A populated list is a hard
@@ -562,6 +513,7 @@ def _canonical_project_from_turn(
     shared: Mapping[str, Any] | None,
     *,
     bound_project_id: str | None = None,
+    user_named: Mapping[str, str] | None = None,
 ) -> str | None:
     current = _uuid(getattr(context, "project_id", None))
     shared_project = _uuid(shared.get("project_id")) if shared else None
@@ -571,22 +523,46 @@ def _canonical_project_from_turn(
     supplied = None
     for value in supplied_values:
         parsed = _uuid(value)
+        if parsed is None and user_named:
+            # A name or slug the user's own words named (the Agent authority guard normally hands over its id).
+            parsed = user_named.get(_id(value))
         if parsed is None:
-            raise ToolMutationResourceDenied("tool Project target is not canonical")
+            raise _project_denied(
+                "tool Project target is not canonical",
+                code="project_not_named_in_request", hint=_PROJECT_NOT_NAMED_HINT, target=value,
+            )
         if supplied is not None and parsed != supplied:
-            raise ToolMutationResourceDenied("tool Project targets conflict")
+            raise _project_denied(
+                "tool Project targets conflict",
+                code="project_targets_conflict", hint=_PROJECT_CONFLICT_HINT, target=value,
+            )
         supplied = parsed
     if supplied is not None:
-        if current is not None and supplied != current:
-            raise ToolMutationResourceDenied("tool Project target is outside the current turn scope")
+        directly_authorized = supplied in set((user_named or {}).values()) or _owners_card(context)
+        if current is not None and supplied != current and not directly_authorized:
+            raise _project_denied(
+                "tool Project target is outside the current turn scope",
+                code="project_outside_turn_scope", hint=_PROJECT_OUTSIDE_HINT, target=supplied,
+            )
         if shared_project is not None and supplied != shared_project:
-            raise ToolMutationResourceDenied("tool Project target is outside the active shared lease")
+            raise _project_denied(
+                "tool Project target is outside the active shared lease",
+                code="project_outside_turn_scope", hint=_PROJECT_OUTSIDE_HINT, target=supplied,
+            )
         if bound_project_id is not None and supplied != bound_project_id:
-            raise ToolMutationResourceDenied("tool Project target is outside the active Agent workspace")
+            raise _project_denied(
+                "tool Project target is outside the active Agent workspace",
+                code="project_outside_turn_scope", hint=_PROJECT_OUTSIDE_HINT, target=supplied,
+            )
         if current is None and shared_project is None and bound_project_id is None:
-            # A model argument may select a row, but it cannot create the
-            # server authority that would make that row a writable resource.
-            raise ToolMutationResourceDenied("tool Project target lacks a server-bound scope")
+            # A model argument may select a row, but it cannot create the server authority that would make that
+            # row a writable resource.  The one authority a Project-less chat has is the user's own words: a
+            # Project they named (judged by ``user_named_project_id``, the same judgement as the authority guard).
+            if not directly_authorized:
+                raise _project_denied(
+                    "tool Project target lacks a server-bound scope",
+                    code="project_not_named_in_request", hint=_PROJECT_NOT_NAMED_HINT, target=supplied,
+                )
         return supplied
     if current is not None:
         if shared_project is not None and shared_project != current:
@@ -606,8 +582,12 @@ def canonical_resource_for_tool(
     arguments: Mapping[str, Any] | None = None,
     *,
     context: Any | None = None,
+    user_named_projects: Mapping[str, str] | None = None,
 ) -> CanonicalMutationResource | None:
     """Resolve the canonical Project/workspace resource for one mutation.
+
+    ``user_named_projects`` maps a Project argument the user's own words named (a UUID, slug or name, casefolded)
+    to its canonical id; ``mutation_resource_lease`` fills it from the shared judgement.
 
     ``None`` means that this is a read-only/non-workspace mutation or a
     legacy unscoped direct call.  An authenticated scoped mutation without a
@@ -630,394 +610,42 @@ def canonical_resource_for_tool(
         if args.get(key) not in (None, ""):
             raise ToolMutationResourceDenied("raw resource lease arguments are not authority")
 
-    _validate_target_ids(args, context)
-    shared = _current_shared_scope()
-    workspace = _current_agent_workspace()
+    _validate_target_ids(args, context, _tool_name(tool_definition))
     workspace_scope = _current_workspace_scope()
-    _assert_agent_workspace_run_identity(workspace, workspace_scope, context)
-
-    # A server-bound Agent workspace is the narrowest current resource.  A
-    # stale object is a hard deny; it must not silently fall back to Project.
-    workspace_key: str | None = None
-    workspace_root: Path | None = None
-    if workspace is not None:
-        if bool(getattr(workspace, "readonly", False)):
-            raise ToolMutationResourceDenied("Agent workspace is read-only")
-        raw_key = getattr(workspace, "resource_key", None)
-        if not raw_key:
-            raise ToolMutationResourceDenied("Agent mutation has no resource lease key")
-        workspace_key = _normalized_key(raw_key)
-        workspace_root = Path(getattr(workspace, "workspace_path"))
-        if not bool(getattr(workspace, "lease_active", False)):
-            raise ToolMutationResourceDenied("Agent workspace lease is no longer active")
-        task_ownership = getattr(workspace, "task_ownership", None)
-        if task_ownership is not None and not bool(getattr(task_ownership, "live", False)):
-            # Cancelled/ended canonical task: a copied context must not fall
-            # back to acquiring the cwd lock and mutating anyway.
-            raise ToolMutationResourceDenied("canonical task ownership is no longer active")
-    if workspace_scope is not None:
-        if bool(workspace_scope.get("readonly")):
-            raise ToolMutationResourceDenied("Agent workspace is read-only")
-        scoped_key = workspace_scope.get("resource_key")
-        if scoped_key not in (None, ""):
-            scoped_key = _normalized_key(scoped_key)
-            if workspace_key is not None and workspace_key != scoped_key:
-                raise ToolMutationResourceDenied("Agent workspace lease identity changed")
-            workspace_key = scoped_key
-
-    shared_key: str | None = None
-    if shared is not None:
-        if not bool(shared.get("permitted_write")):
-            raise ToolMutationResourceDenied("active Human resource lease does not permit writes")
-        raw_shared_key = shared.get("resource_key")
-        if raw_shared_key in (None, ""):
-            raise ToolMutationResourceDenied("active Human resource lease has no canonical key")
-        shared_key = _normalized_key(raw_shared_key)
-        for context_name, scope_name in (
-            ("session_id", "session_id"),
-            ("user_id", "user_id"),
-        ):
-            current_value = _id(getattr(context, context_name, None))
-            scoped_value = _id(shared.get(scope_name))
-            if current_value and scoped_value and current_value != scoped_value:
-                raise ToolMutationResourceDenied("active Human resource lease belongs to another turn")
-        current_run = _id(_run_id(context))
-        scoped_run = _id(shared.get("run_id"))
-        if current_run and scoped_run and current_run != scoped_run:
-            raise ToolMutationResourceDenied("active Human resource lease belongs to another run")
-
-    bound_project_id = _uuid(getattr(workspace, "project_id", None)) if workspace is not None else None
-    project_id = _canonical_project_from_turn(
-        context,
-        args,
-        shared,
-        bound_project_id=bound_project_id,
-    )
-    if shared_key and project_id is not None and shared_key != f"project:{project_id}":
-        raise ToolMutationResourceDenied("active shared lease does not match the current Project")
-    if workspace_key and project_id is not None and workspace_key.startswith("project:") and workspace_key != f"project:{project_id}":
-        raise ToolMutationResourceDenied("Agent workspace lease does not match the current Project")
-    if shared_key and workspace_key and shared_key != workspace_key:
-        raise ToolMutationResourceDenied("Human and Agent resource leases do not match")
-
-    # Filesystem tools with an issued run scope use the exact canonical root,
-    # which is stronger than a model-provided path or resource hash alias.
+    if workspace_scope is not None and bool(workspace_scope.get("readonly")):
+        raise ToolMutationResourceDenied("Agent workspace is read-only")
+    # Docs write tools resolve project names, slugs and UUIDs through their
+    # own Project service and perform the write ACL check there.  Their
+    # model-supplied reference is not yet a canonical UUID at this layer.
+    project_args = args
+    if _tool_name(tool_definition) in {
+        "docs_create_nodes", "docs_attach_workspace_file", "docs_place_workspace_file",
+    }:
+        selected_project = _uuid(getattr(context, "project_id", None)) if getattr(context, "strict_project_scope", False) else None
+        project_args = {
+            key: value for key, value in args.items()
+            if key not in _PROJECT_ARGUMENTS
+            or (selected_project is not None and _uuid(value) is not None)
+        }
+    project_id = _canonical_project_from_turn(context, project_args, None, user_named=user_named_projects)
+    workspace_root = None
     run_scope = None
     try:
         from ..security.agent_run_scope import get_current_run_scope
-
         run_scope = get_current_run_scope()
     except Exception:
-        run_scope = None
+        pass
     if run_scope is not None and _is_filesystem_mutation(tool_definition):
         _validate_scope_paths(tool_definition, args, run_scope)
-        if workspace_key is None and shared_key is None:
-            workspace_root = Path(run_scope.canonical_root)
-            workspace_key = _resource_key_for_workspace_root(workspace_root)
-
-    # ``create_app`` is the one context-free Apps mutation. It still needs a
-    # real server-resolved owner namespace lease, but it has no Project or
-    # workspace row yet from which to derive one. Hash the authenticated UUID
-    # into the canonical workspace-key grammar without trusting model args.
-    if (
-        _tool_name(tool_definition) == "create_app"
-        and workspace_key is None
-        and shared_key is None
-        and project_id is None
-        and getattr(context, "agent_execution_binding", None) is None
-    ):
-        owner_id = _uuid(getattr(context, "user_id", None))
-        if owner_id is None:
-            raise ToolMutationResourceDenied("create_app requires a server-resolved owner")
-        return CanonicalMutationResource(
-            _resource_key_for_user_namespace(owner_id),
-            "user",
-        )
-
-    selected = workspace_key or shared_key
-    if selected is None and project_id is not None and not (_is_filesystem_mutation(tool_definition) and run_scope is not None):
+        workspace_root = Path(run_scope.canonical_root)
+        selected = _resource_key_for_workspace_root(workspace_root)
+    elif project_id is not None:
         selected = f"project:{project_id}"
-    # Personal Docs changesets carry a server-issued write token bound to the
-    # authenticated actor and document root; Docs itself enforces that token,
-    # its receipt, and database locks. When no Project scope exists, serialize
-    # them in the actor's namespace instead of trusting the raw Docs target as
-    # a generic resource key.
-    if (
-        selected is None
-        and _tool_name(tool_definition) == "docs_mutate"
-        and getattr(context, "agent_execution_binding", None) is None
-    ):
-        owner_id = _uuid(getattr(context, "user_id", None))
-        if owner_id is not None:
-            return CanonicalMutationResource(
-                _resource_key_for_user_namespace(owner_id),
-                "user",
-            )
-    if selected is None:
-        # Preserve unscoped legacy direct calls.  A real turn with an Agent
-        # binding must have an issued workspace/lease proof before mutation.
-        if getattr(context, "agent_execution_binding", None) is not None:
-            raise ToolMutationResourceDenied("Agent mutation has no canonical active resource")
-        if any(
-            getattr(context, name, None)
-            for name in ("user_id", "session_id", "task_id")
-        ):
-            raise ToolMutationResourceDenied("mutation has no server-resolved resource")
+    else:
         return None
-    if getattr(context, "agent_execution_binding", None) is not None:
-        if workspace is None:
-            raise ToolMutationResourceDenied("Agent mutation has no active workspace lease")
-        if not bool(getattr(workspace, "lease_active", False)):
-            raise ToolMutationResourceDenied("Agent workspace lease is no longer active")
-    if workspace_scope is not None and workspace_scope.get("resource_key") not in (None, ""):
-        if workspace is None or not bool(getattr(workspace, "lease_active", False)):
-            raise ToolMutationResourceDenied("Agent workspace scope has no active lease proof")
     if selected.startswith("project:"):
         return CanonicalMutationResource(selected, "project", project_id=selected.split(":", 1)[1])
     return CanonicalMutationResource(selected, "workspace", workspace_root=workspace_root)
-
-
-def _active_lock_owned_by_turn(
-    resource_key: str,
-    *,
-    context: Any | None = None,
-) -> bool:
-    """Check the existing Human whole-turn lock with owner/run proof.
-
-    ``AppOperationLock.locked()`` only says that some task owns the file
-    handle.  The owner task's ContextVar snapshot is the opaque proof that the
-    lock belongs to this exact shared resource and current AgentRun.  This
-    permits same-run child tasks without treating a lock left by an older run
-    as reusable.
-    """
-
-    try:
-        from .agent_dialogue_workspace import AgentDialogueWorkspaceManager
-        from ..llm import tool_policy
-
-        current_scope = _current_shared_scope()
-        if not isinstance(current_scope, Mapping):
-            return False
-        current_scope_key = _normalized_key(current_scope.get("resource_key"))
-        if current_scope_key != resource_key or not bool(current_scope.get("permitted_write")):
-            return False
-        current_run = _id(_run_id(context or _current_turn()))
-        scoped_run = _id(current_scope.get("run_id"))
-        if not current_run or not scoped_run or current_run != scoped_run:
-            return False
-
-        manager = AgentDialogueWorkspaceManager()
-        lock = manager._lock_for(resource_key)  # type: ignore[attr-defined]
-        if not bool(lock.locked()):
-            return False
-        owner = getattr(lock, "_owner", None)
-        if not isinstance(owner, tuple) or len(owner) != 2:
-            return False
-        owner_loop, owner_task = owner
-        if owner_loop is None or owner_loop.is_closed() or owner_task is None:
-            return False
-        if owner_task.done():
-            return False
-        scope_var = getattr(tool_policy, "_current_shared_resource_scope", None)
-        get_context = getattr(owner_task, "get_context", None)
-        if scope_var is None or not callable(get_context):
-            return False
-        owner_context = get_context()
-        owner_scope = owner_context.get(scope_var)
-        if not isinstance(owner_scope, Mapping):
-            return False
-        owner_key = _normalized_key(owner_scope.get("resource_key"))
-        owner_run = _id(owner_scope.get("run_id"))
-        return bool(
-            owner_scope.get("permitted_write")
-            and owner_key == resource_key
-            and owner_run == current_run
-        )
-    except Exception:
-        return False
-
-
-def current_workspace_is_task_owned() -> bool:
-    """Whether the bound Agent workspace was issued as a canonical task context."""
-
-    workspace = _current_agent_workspace()
-    return workspace is not None and getattr(workspace, "task_ownership", None) is not None
-
-
-def _task_owned_filesystem_resource(tool_definition: Any, resource: CanonicalMutationResource) -> bool:
-    """Task ownership replaces the cwd mutex for filesystem/command tools only.
-
-    Project/Docs and other resource mutations in a task-owned context keep the
-    ordinary lease acquisition.
-    """
-
-    return (
-        resource.kind == "workspace"
-        and _is_filesystem_mutation(tool_definition)
-        and current_workspace_is_task_owned()
-    )
-
-
-def task_workspace_ownership_proof(
-    resource_key: str,
-    *,
-    context: Any | None = None,
-) -> TaskWorkspaceOwnershipProof | None:
-    """Proof that a live canonical API task owns this workspace key.
-
-    This is *task ownership*, deliberately separate from an exclusive cwd
-    lock: it never implies that no other task uses the same cwd.  It needs the
-    server-issued :class:`CanonicalTaskOwnership` carried by the bound
-    workspace, still live (session open, not cancelled), and agreeing with the
-    workspace, the scope, and the current turn's run and owner.
-    """
-
-    key = _normalized_key(resource_key)
-    workspace = _current_agent_workspace()
-    ownership = getattr(workspace, "task_ownership", None) if workspace is not None else None
-    if ownership is None:
-        return None
-    try:
-        from .agent_dialogue_workspace import CanonicalTaskOwnership
-
-        if not isinstance(ownership, CanonicalTaskOwnership) or not ownership.live:
-            return None
-        turn = context or _current_turn()
-        workspace_scope = _current_workspace_scope()
-        if (
-            workspace_scope is None
-            or not bool(getattr(workspace, "lease_active", False))
-            or bool(getattr(workspace, "readonly", False))
-            or bool(workspace_scope.get("readonly"))
-            or not key.startswith("workspace:")
-            or _normalized_key(getattr(workspace, "resource_key", None)) != key
-            or ownership.resource_key != key
-        ):
-            return None
-        # Every applicable identity must be present (non-empty) and exactly
-        # equal across the ownership snapshot, the bound workspace, the tool
-        # scope and the current turn; absence is a mismatch, not a pass.
-        identities = {
-            "run": (
-                _id(ownership.run_id),
-                _id(getattr(workspace, "run_id", None)),
-                _id(workspace_scope.get("run_id")),
-                _id(_run_id(turn)),
-            ),
-            "owner": (_id(ownership.owner_id), _id(getattr(workspace, "owner_id", None)), _id(getattr(turn, "user_id", None))),
-            "session": (
-                _id(ownership.session_id),
-                _id(getattr(workspace, "session_id", None)),
-                _id(workspace_scope.get("session_id")),
-                _id(getattr(turn, "session_id", None)),
-            ),
-            "agent": (
-                _id(ownership.agent_id),
-                _id(getattr(workspace, "agent_id", None)),
-                _id(workspace_scope.get("agent_id")),
-            ),
-        }
-        binding = getattr(turn, "agent_execution_binding", None)
-        if binding is not None:
-            identities["agent"] += (_id(getattr(binding, "agent_id", None)),)
-        run_scope_id = _current_run_scope_id()
-        if run_scope_id is not None:
-            identities["run"] += (_id(run_scope_id),)
-        for values in identities.values():
-            if not values[0] or any(value != values[0] for value in values):
-                return None
-        _assert_agent_workspace_run_identity(workspace, workspace_scope, turn)
-    except Exception:
-        return None
-    return TaskWorkspaceOwnershipProof(key, ownership.task_id, ownership.run_id)
-
-
-def existing_active_lease_proof(
-    resource_key: str,
-    *,
-    context: Any | None = None,
-) -> ActiveLeaseProof | None:
-    """Return proof for an exact active lease bound to this invocation."""
-
-    key = _normalized_key(resource_key)
-    if current_workspace_is_task_owned():
-        # A task-owned context holds no exclusive cwd lock, so it can never be
-        # presented as one; ownership is verified by the callers explicitly and
-        # a failed ownership proof must not fall back to ``lease_active``.
-        return None
-    active = _active_helper_leases.get()
-    state = active.get(key) if isinstance(active, dict) else None
-    current_run = _id(_run_id(context or _current_turn()))
-    if isinstance(state, _HelperLeaseState) and state.live_for(key, current_run):
-        return ActiveLeaseProof(key, "tool_mutation_resource_guard")
-
-    workspace = _current_agent_workspace()
-    workspace_scope = _current_workspace_scope()
-    try:
-        _assert_agent_workspace_run_identity(
-            workspace,
-            workspace_scope,
-            context or _current_turn(),
-        )
-    except ToolMutationResourceDenied:
-        return None
-    if workspace is not None:
-        raw_workspace_key = getattr(workspace, "resource_key", None)
-        if raw_workspace_key not in (None, "") and _normalized_key(raw_workspace_key) == key:
-            if bool(getattr(workspace, "lease_active", False)) and not bool(getattr(workspace, "readonly", False)):
-                return ActiveLeaseProof(key, "agent_dialogue_workspace")
-            return None
-
-    shared = _current_shared_scope()
-    if (
-        shared is not None
-        and shared.get("resource_key") not in (None, "")
-        and _normalized_key(shared.get("resource_key")) == key
-    ):
-        if not bool(shared.get("permitted_write")):
-            return None
-        # ``permitted_write`` is only a policy bit.  The same raw lock must be
-        # held by the current turn before it can be reused.
-        if _active_lock_owned_by_turn(key, context=context or _current_turn()):
-            return ActiveLeaseProof(key, "human_shared_resource")
-    return None
-
-
-def _mark_helper_lease(
-    key: str,
-    *,
-    run_id: str | None,
-) -> tuple[
-    contextvars.Token[dict[str, _HelperLeaseState] | None],
-    dict[str, _HelperLeaseState],
-    _HelperLeaseState,
-]:
-    inherited = _active_helper_leases.get()
-    active = dict(inherited) if isinstance(inherited, dict) else {}
-    state = _HelperLeaseState(
-        resource_key=key,
-        run_id=run_id,
-        owner_token=object(),
-    )
-    active[key] = state
-    token = _active_helper_leases.set(active)
-    return token, active, state
-
-
-def _release_helper_lease(
-    handle: tuple[
-        contextvars.Token[dict[str, _HelperLeaseState] | None],
-        dict[str, _HelperLeaseState],
-        _HelperLeaseState,
-    ],
-) -> None:
-    token, active, state = handle
-    state.active = False
-    # Child Tasks inherit this same dict object. Removing the entry after
-    # marking it inactive prevents a copied ContextVar from becoming a stale
-    # proof after the parent lease has already released its OS lock.
-    active.pop(state.resource_key, None)
-    _active_helper_leases.reset(token)
 
 
 def sync_lease_context_active() -> bool:
@@ -1033,49 +661,87 @@ async def mutation_resource_lease(
     *,
     context: Any | None = None,
 ) -> AsyncIterator[CanonicalMutationResource | None]:
-    """Hold the shared lease for exactly one concrete tool invocation."""
+    """Validate the target for one concrete tool invocation."""
 
-    resource = canonical_resource_for_tool(tool_definition, arguments, context=context)
-    if resource is None:
-        yield None
-        return
-    if _task_owned_filesystem_resource(tool_definition, resource):
-        if task_workspace_ownership_proof(resource.key, context=context) is None:
-            raise ToolMutationResourceDenied("canonical task ownership proof is unavailable")
-        yield resource
-        return
-    if existing_active_lease_proof(resource.key, context=context) is not None:
-        yield resource
-        return
-    shared = _current_shared_scope()
-    if (
-        shared is not None
-        and shared.get("resource_key") not in (None, "")
-        and _normalized_key(shared.get("resource_key")) == resource.key
-    ):
-        # An ambient shared-scope dictionary is policy metadata, not a lease
-        # handle.  Never re-acquire (or treat ``permitted_write`` as proof)
-        # when the original whole-turn lock is no longer active.
-        raise ToolMutationResourceDenied("active Human resource lease proof is unavailable")
-
+    turn = context or _current_turn()
     try:
-        from .agent_dialogue_workspace import shared_resource_lease
-
-        async with shared_resource_lease(resource.key, timeout=0.0):
-            handle = _mark_helper_lease(
-                resource.key,
-                run_id=_id(_run_id(context or _current_turn())) or None,
-            )
-            try:
-                yield resource
-            finally:
-                _release_helper_lease(handle)
-    except Exception as exc:
-        from .agent_dialogue_workspace import AgentDialogueWorkspaceBusy
-
-        if isinstance(exc, AgentDialogueWorkspaceBusy):
-            raise ToolMutationResourceBusy(str(exc)) from exc
+        named = await _user_named_projects(tool_definition, arguments, turn)
+        resource = canonical_resource_for_tool(
+            tool_definition, arguments, context=context, user_named_projects=named
+        )
+    except ToolMutationResourceDenied as exc:
+        logger.warning(
+            "Tool mutation resource denied: tool=%s resource=%s target=%s code=%s reason=%s turn_project=%s",
+            _tool_name(tool_definition),
+            exc.resource or "-",
+            exc.target or "-",
+            exc.safe_code,
+            exc,
+            _uuid(getattr(turn, "project_id", None)) or "-",
+        )
         raise
+    yield resource
+
+
+async def _user_named_projects(
+    tool_definition: Any, arguments: Mapping[str, Any] | None, context: Any
+) -> dict[str, str]:
+    """Project arguments the user named in their own Project-less chat, as ``{casefolded argument: id}``.
+
+    Uses the one shared judgement, ``task_rule_intent.user_named_project_id`` (also used by the Agent authority
+    guard), so the two guards can never disagree about which Project the user named.
+    """
+
+    if context is None or not arguments:
+        return {}
+    values = [arguments[key] for key in _PROJECT_ARGUMENTS if arguments.get(key) not in (None, "")]
+    user_id = _uuid(getattr(context, "user_id", None))
+    if not values or user_id is None or not _is_workspace_mutation(tool_definition, arguments):
+        return {}
+    from .agent_authority_guard import _direct_human_turn
+    from .task_rule_intent import user_named_project_id
+
+    if _direct_human_turn(context):
+        values = [value for value in values if _uuid(value) != _uuid(getattr(context, "project_id", None)) or _uuid(value) is None]
+        if not values:
+            return {}
+        from ..agents.project_management.common import _resolve_project
+        from ..memory.database import get_database_manager
+        from .agent_run_service import get_current_agent_run_id
+        from .task_rule_intent import user_named_project
+        from .turn_task_visibility import project_seen_in_turn
+
+        raw_session = get_database_manager().get_session()
+        db = await raw_session if inspect.isawaitable(raw_session) else raw_session
+        try:
+            named = {}
+            for value in values:
+                try:
+                    project = await _resolve_project(db, str(value), user_id=UUID(user_id), permission="write")
+                    if project and (project_seen_in_turn(project.id, turn=context) or await user_named_project(
+                        db, turn=context, agent_run_id=get_current_agent_run_id(), project=project, refs=[str(value)]
+                    )):
+                        named[_id(value)] = str(project.id)
+                except (ValueError, PermissionError):
+                    continue
+            return named
+        finally:
+            await db.close()
+    if _uuid(getattr(context, "project_id", None)) is not None:
+        return {}
+
+    named: dict[str, str] = {}
+    for value in values:
+        try:
+            project_id = await user_named_project_id(context, UUID(user_id), str(value).strip())
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning("User-named Project check failed", exc_info=True)
+            continue
+        if project_id:
+            named[_id(value)] = project_id
+    return named
 
 
 async def execute_with_mutation_resource_lease(
@@ -1130,17 +796,6 @@ def execute_with_mutation_resource_lease_sync(
         finally:
             _sync_lease_context.reset(marker)
 
-    # Avoid changing the historical unscoped sync path: only enter an async
-    # bridge when this concrete mutation actually resolves a resource.
-    resource = canonical_resource_for_tool(tool_definition, arguments, context=context)
-    if resource is not None and _task_owned_filesystem_resource(tool_definition, resource):
-        if task_workspace_ownership_proof(resource.key, context=context) is None:
-            raise ToolMutationResourceDenied("canonical task ownership proof is unavailable")
-        result = invoke()
-        return _run_async_in_sync_context(result) if inspect.isawaitable(result) else result
-    if resource is None or existing_active_lease_proof(resource.key, context=context) is not None:
-        result = invoke()
-        return _run_async_in_sync_context(result) if inspect.isawaitable(result) else result
     return _run_async_in_sync_context(_run())
 
 
@@ -1165,17 +820,12 @@ run_with_mutation_resource_lease_sync = execute_with_mutation_resource_lease_syn
 
 
 __all__ = [
-    "ActiveLeaseProof",
     "CanonicalMutationResource",
     "ToolMutationResourceBusy",
     "ToolMutationResourceDenied",
     "acquire_tool_mutation_lease",
     "canonical_resource_key_for_tool",
-    "TaskWorkspaceOwnershipProof",
-    "current_workspace_is_task_owned",
-    "task_workspace_ownership_proof",
     "canonical_resource_for_tool",
-    "existing_active_lease_proof",
     "execute_with_mutation_resource_lease",
     "execute_with_mutation_resource_lease_sync",
     "is_workspace_mutation",

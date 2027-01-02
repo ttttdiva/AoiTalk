@@ -22,6 +22,7 @@ type KeyboardEventLike = Pick<
 > & {
   defaultPrevented?: boolean;
   isComposing?: boolean;
+  keyCode?: number;
   shiftKey?: boolean;
 };
 
@@ -49,6 +50,8 @@ export function getMenuMnemonicEventKey(
   if (
     event.defaultPrevented ||
     event.isComposing ||
+    event.keyCode === 229 ||
+    event.shiftKey ||
     event.altKey ||
     event.ctrlKey ||
     event.metaKey
@@ -136,11 +139,51 @@ function isMnemonicElementInRootSurface(
   return getOwningMnemonicSurface(element) === root;
 }
 
+export function handleMenuNavigationKeyDown(
+  event: MenuMnemonicKeyboardEvent,
+  root: HTMLElement,
+): boolean {
+  if (
+    event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey ||
+    event.shiftKey || event.isComposing || event.keyCode === 229 ||
+    event.nativeEvent?.isComposing || event.nativeEvent?.keyCode === 229 ||
+    isEditableMenuTarget(event.target) || !shouldHandleMnemonicEventInRoot(event, root) ||
+    !["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)
+  ) return false;
+
+  const elements = Array.from(
+    root.querySelectorAll<HTMLElement>(`[${MENU_MNEMONIC_ATTRIBUTE}]`),
+  ).filter((element) => {
+    if (!isMnemonicElementInRootSurface(element, root) || isMenuMnemonicElementDisabled(element) || element.matches(":disabled")) return false;
+    if (element.closest('[hidden], [inert], [aria-hidden="true"]')) return false;
+    for (let current: HTMLElement | null = element; current; current = current.parentElement) {
+      const style = current.ownerDocument.defaultView?.getComputedStyle(current);
+      if (style?.display === "none" || style?.visibility === "hidden" || style?.visibility === "collapse") return false;
+      if (current === root) break;
+    }
+    return true;
+  });
+  if (elements.length === 0) return false;
+
+  const active = root.ownerDocument.activeElement;
+  const index = elements.findIndex((element) => element === active || element.contains(active));
+  let next: number;
+  if (event.key === "Home") next = 0;
+  else if (event.key === "End") next = elements.length - 1;
+  else if (event.key === "ArrowDown") next = index < 0 ? 0 : (index + 1) % elements.length;
+  else next = index < 0 ? elements.length - 1 : (index - 1 + elements.length) % elements.length;
+
+  stopMenuMnemonicEvent(event);
+  elements[next].focus();
+  return true;
+}
+
 export function handleMenuMnemonicKeyDown(
   event: MenuMnemonicKeyboardEvent,
   root: HTMLElement,
 ): boolean {
   if (isEditableMenuTarget(event.target)) return false;
+  if (event.nativeEvent?.isComposing || event.nativeEvent?.keyCode === 229) return false;
   if (!shouldHandleMnemonicEventInRoot(event, root)) return false;
 
   const key = getMenuMnemonicEventKey(event);

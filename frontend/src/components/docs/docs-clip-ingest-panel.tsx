@@ -21,6 +21,7 @@ import { apiFetch } from "./docs-utils";
 import {
   type DocsClipIngestSubmission,
   type DocsClipIngestResult,
+  type DocsIngestRetryBody,
 } from "./docs-clip-ingest-dialog";
 import { DocsClipIngestDetailDialog } from "./docs-clip-ingest-detail-dialog";
 
@@ -36,6 +37,8 @@ export type DocsClipIngestJob = {
   skip_image_recognition?: boolean;
   /** 今回の取り込みで外部追加調査を許可したか。旧履歴ではtrue扱い。 */
   enable_external_research?: boolean;
+  detail_level?: DocsClipIngestSubmission["detail_level"];
+  quality?: DocsClipIngestSubmission["quality"];
   /** サーバーが返した安全なLLMエラーコード。 */
   code?: string;
   /** サーバーが返した再試行可否。旧履歴では未定義のまま従来挙動を維持する。 */
@@ -211,6 +214,10 @@ function normalizeResult(value: unknown): DocsClipIngestResult | null {
     failed_urls: failedUrls,
     used_urls: stringArray(record.used_urls),
     unconfirmed: stringArray(record.unconfirmed),
+    ...(typeof record.supertag === "string" ? { supertag: record.supertag } : {}),
+    ...(["light", "strong", "none"].includes(String(record.model_tier)) ? { model_tier: record.model_tier as NonNullable<DocsClipIngestResult["model_tier"]> } : {}),
+    ...(["jev", "d1-2b", "torchcast-decision-4b-v1.3", "folded", "none"].includes(String(record.decision_engine)) ? { decision_engine: record.decision_engine as NonNullable<DocsClipIngestResult["decision_engine"]> } : {}),
+    ...(typeof record.preview_used === "boolean" ? { preview_used: record.preview_used } : {}),
   };
 }
 
@@ -284,9 +291,9 @@ function serverRequest(
     skip_image_recognition: record.skip_image_recognition === true
       || request.skip_image_recognition === true
       || fallback?.skip_image_recognition === true,
-    enable_external_research: record.enable_external_research !== false
-      && request.enable_external_research !== false
-      && fallback?.enable_external_research !== false,
+    enable_external_research: (record.enable_external_research ?? request.enable_external_research ?? fallback?.enable_external_research) === true,
+    detail_level: (request.detail_level ?? fallback?.detail_level) === "detailed" ? "detailed" : "brief",
+    quality: (request.quality ?? fallback?.quality) === "high" ? "high" : "auto",
   };
 }
 
@@ -325,7 +332,9 @@ export function normalizeDocsClipIngestServerJob(
     targetNodeId: normalizeTargetNodeId(request.target_node_id),
     upload_ids: request.upload_ids ?? [],
     skip_image_recognition: request.skip_image_recognition === true,
-    enable_external_research: request.enable_external_research !== false,
+    enable_external_research: request.enable_external_research === true,
+    detail_level: request.detail_level,
+    quality: request.quality,
     ...(code ? { code } : {}),
     ...(retryable !== undefined ? { retryable } : {}),
     ...(traceId ? { trace_id: traceId } : {}),
@@ -434,6 +443,7 @@ export function useDocsClipIngestJobs() {
   const epochRef = useRef(1);
   const dismissedServerJobIdsRef = useRef<Set<string>>(new Set());
   const dismissInFlightRef = useRef<Set<string>>(new Set());
+  const retryInFlightRef = useRef<Set<string>>(new Set());
   const persistenceQueueRef = useRef<Promise<void>>(Promise.resolve());
   const pollInFlightRef = useRef(false);
   const reconciliationInFlightRef = useRef(false);
@@ -746,15 +756,20 @@ export function useDocsClipIngestJobs() {
     }
   }, [setSnapshot]);
 
-  const retry = useCallback((id: string) => {
+  const retry = useCallback((id: string, quality?: "high") => {
     const job = jobsRef.current.find((item) => item.id === id);
     if (
       !job
-      || (job.status !== "failure" && job.status !== "interrupted")
-      || job.retryable === false
+      || retryInFlightRef.current.has(id)
+      || (job.status !== "failure" && job.status !== "interrupted" && !(quality && job.status === "success"))
+      || (!quality && job.retryable === false)
     ) return;
+    retryInFlightRef.current.add(id);
+    setRequestError(null);
     const request: DocsClipIngestRequest = {
       source: job.source,
+      quality: quality ?? job.quality ?? "auto",
+      detail_level: job.detail_level ?? "brief",
       ...(job.targetNodeId ? { target_node_id: job.targetNodeId } : {}),
       upload_ids: job.upload_ids ?? [],
       skip_image_recognition: job.skip_image_recognition === true,
@@ -769,7 +784,7 @@ export function useDocsClipIngestJobs() {
     void apiFetch<unknown>(path, {
       method: "POST",
       headers: { "Idempotency-Key": idempotencyKey },
-      ...(job.origin === "server" ? {} : { body: requestBody(request) }),
+      ...(job.origin === "server" ? (quality ? { body: JSON.stringify({ quality } satisfies DocsIngestRetryBody) } : {}) : { body: requestBody(request) }),
     })
       .then((response) => {
         if (!mountedRef.current || epochRef.current !== epoch) return;
@@ -811,6 +826,7 @@ export function useDocsClipIngestJobs() {
         else markHttpError(epoch, error);
       })
       .finally(() => {
+        retryInFlightRef.current.delete(id);
         pendingRequestCountRef.current = Math.max(0, pendingRequestCountRef.current - 1);
       });
   }, [markConnectionError, markHttpError, rememberUnresolvedSubmission, setSnapshot]);
@@ -826,7 +842,7 @@ type DocsClipIngestPanelProps = {
   onOpenChange?: (open: boolean) => void;
   onDismiss: (id: string) => void;
   onOpenNode: (nodeId: string) => void | Promise<void>;
-  onRetry?: (id: string) => void;
+  onRetry?: (id: string, quality?: "high") => void;
   /** Provider-owned shared receipt detail Dialog callback. */
   onOpenDetail?: (job: DocsClipIngestJob) => void;
   /** Provider-owned detail Dialog is open while a history item is selected. */
@@ -850,7 +866,7 @@ export function normalizeIngestRequest(
   input: DocsClipIngestRequest | string,
 ): DocsClipIngestRequest {
   if (typeof input === "string") {
-    return { source: input, enable_external_research: true };
+    return { source: input, enable_external_research: false };
   }
   const targetNodeId = normalizeTargetNodeId(input.target_node_id ?? input.targetNodeId);
   return {
@@ -858,37 +874,22 @@ export function normalizeIngestRequest(
     ...(targetNodeId ? { target_node_id: targetNodeId } : {}),
     upload_ids: normalizeUploadIds(input.upload_ids),
     skip_image_recognition: input.skip_image_recognition === true,
-    enable_external_research: input.enable_external_research !== false,
+    enable_external_research: input.enable_external_research === true,
+    detail_level: input.detail_level ?? "brief",
+    quality: input.quality ?? "auto",
   };
 }
 
 export function requestBody(request: DocsClipIngestRequest): string {
-  // Keep the text-only wire shape backwards compatible. An explicitly chosen
-  // target has a deliberately strict text contract: do not add empty upload
-  // arrays or a false image-recognition flag to that request.
   const targetNodeId = normalizeTargetNodeId(request.target_node_id ?? request.targetNodeId);
-  const hasUploads = Boolean(request.upload_ids?.length);
-  const skipImageRecognition = request.skip_image_recognition === true;
-  const enableExternalResearch = request.enable_external_research !== false;
-  if (targetNodeId && !hasUploads && !skipImageRecognition) {
-    return JSON.stringify({
-      source: request.source,
-      target_node_id: targetNodeId,
-      ...(enableExternalResearch ? {} : { enable_external_research: false }),
-    });
-  }
-  if (hasUploads || skipImageRecognition) {
-    return JSON.stringify({
-      source: request.source,
-      ...(targetNodeId ? { target_node_id: targetNodeId } : {}),
-      upload_ids: request.upload_ids ?? [],
-      skip_image_recognition: skipImageRecognition,
-      ...(enableExternalResearch ? {} : { enable_external_research: false }),
-    });
-  }
   return JSON.stringify({
     source: request.source,
-    ...(enableExternalResearch ? {} : { enable_external_research: false }),
+    ...(targetNodeId ? { target_node_id: targetNodeId } : {}),
+    ...(request.upload_ids?.length ? { upload_ids: request.upload_ids } : {}),
+    ...(request.skip_image_recognition ? { skip_image_recognition: true } : {}),
+    enable_external_research: request.enable_external_research === true,
+    detail_level: request.detail_level ?? "brief",
+    quality: request.quality ?? "auto",
   });
 }
 
@@ -907,6 +908,8 @@ export function serializeJobsForHistory(jobs: DocsClipIngestJob[]): DocsClipInge
       upload_ids: normalizeUploadIds(job.upload_ids),
       skip_image_recognition: job.skip_image_recognition === true,
       enable_external_research: job.enable_external_research !== false,
+      detail_level: job.detail_level,
+      quality: job.quality,
       ...(code ? { code } : {}),
       ...(retryable !== undefined ? { retryable } : {}),
       ...(traceId ? { trace_id: traceId } : {}),
@@ -1133,12 +1136,14 @@ function DocsClipIngestPanelContent({
           onOpenChange={(nextOpen) => {
             if (!nextOpen) clearDetail();
           }}
-          onRetry={onRetry ? (jobId) => {
-            if (retryingJobIdsRef.current.has(jobId)) return;
-            retryingJobIdsRef.current.add(jobId);
+          onRetry={onRetry ? (jobId, quality) => {
+            if (!quality && retryingJobIdsRef.current.has(jobId)) return;
+            if (!quality) retryingJobIdsRef.current.add(jobId);
             detailCycleGenerationRef.current += 1;
-            onRetry(jobId);
+            if (quality) onRetry(jobId, quality);
+            else onRetry(jobId);
           } : undefined}
+          requestError={requestError}
           onOpenNode={onOpenNode}
         />
       ) : null}

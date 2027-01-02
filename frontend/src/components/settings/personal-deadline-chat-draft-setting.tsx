@@ -1,6 +1,9 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { CalendarClock } from "lucide-react";
+import { SettingsInlineNotice } from "./settings-connection";
+import { SettingsSwitch, SettingsSwitchRow } from "./settings-disclosure";
 
 const KEY = "personal.deadline_chat_draft.enabled";
 
@@ -28,7 +31,7 @@ async function settingsRequest(method: "GET" | "PATCH", value?: boolean): Promis
     headers: method === "PATCH" ? { "Content-Type": "application/json" } : undefined,
     body: method === "PATCH" ? JSON.stringify({ key: KEY, value, persist: true }) : undefined,
   });
-  if (!response.ok) throw new Error(response.status === 403 ? "設定の変更には管理者権限が必要です" : `設定を取得できませんでした（${response.status}）`);
+  if (!response.ok) throw new Error(response.status === 403 ? "変更には管理者の権限が必要です" : method === "PATCH" ? "保存できませんでした" : "読み込めませんでした");
   return response.json();
 }
 
@@ -48,8 +51,8 @@ export function PersonalDeadlineChatDraftSetting({ isAdmin }: { isAdmin: boolean
       if (epoch.current !== current) return;
       setEnabled(next);
       setLoaded(true);
-    } catch (error) {
-      if (epoch.current === current) setMessage(error instanceof Error ? error.message : "設定を取得できませんでした");
+    } catch {
+      if (epoch.current === current) setMessage("読み込めませんでした");
     }
   }, []);
 
@@ -70,10 +73,10 @@ export function PersonalDeadlineChatDraftSetting({ isAdmin }: { isAdmin: boolean
       const confirmed = readEnabled(await settingsRequest("GET"));
       if (epoch.current !== current) return;
       setEnabled(confirmed);
-      setMessage(confirmed === next ? "設定を保存しました。" : "保存値を再取得しました。表示値を確認してください。");
+      setMessage(confirmed === next ? "保存しました" : "保存された値を読み直しました。表示を確認してください");
     } catch (error) {
       if (epoch.current === current) {
-        setMessage(error instanceof Error ? `${error.message}。保存状態を再取得します。` : "保存結果を確認できませんでした。保存状態を再取得します。");
+        setMessage(error instanceof Error && error.message === "変更には管理者の権限が必要です" ? error.message : "保存できませんでした");
         try {
           const confirmed = readEnabled(await settingsRequest("GET"));
           if (epoch.current === current) setEnabled(confirmed);
@@ -86,21 +89,32 @@ export function PersonalDeadlineChatDraftSetting({ isAdmin }: { isAdmin: boolean
     }
   }
 
+  const failed = Boolean(message) && !loaded;
+  const saved = message === "保存しました";
   return (
-    <section className="rounded-lg border p-4" aria-labelledby="personal-deadline-draft-setting">
-      <h2 id="personal-deadline-draft-setting" className="font-semibold">個人Agentの期限候補</h2>
-      <p className="mt-1 text-sm text-muted-foreground">ローカル限定のprivate Chatで、本人が書いた日付を期限候補として確認用に下書きします。台帳への反映には本人の受理が必要です。既定はOFFです。</p>
-      <div className="mt-3 flex flex-wrap items-center gap-3">
-        <button type="button" role="switch" aria-checked={enabled} aria-label="個人Agentの期限候補を有効にする"
-          disabled={!isAdmin || !loaded || busy} onClick={() => void toggle()}
-          className="inline-flex min-h-11 items-center rounded border px-3 py-2 disabled:cursor-not-allowed disabled:opacity-60">
-          {busy ? "保存中…" : enabled ? "有効" : "無効"}
-        </button>
-        {!isAdmin && <span className="text-xs text-muted-foreground">変更は管理者のみ可能です。</span>}
-        {!loaded && !message && <span role="status" className="text-xs">設定を取得中…</span>}
-        {message && <span role="status" className="text-xs">{message}</span>}
-        {message && !loaded && <button type="button" className="min-h-11 underline" onClick={() => void reload()}>再取得</button>}
-      </div>
-    </section>
+    <SettingsSwitchRow
+      title="個人Agentの期限候補"
+      icon={<CalendarClock className="size-4" />}
+      targetId="personal-deadline-chat-draft"
+      help="ローカル限定の private Chat で、本人が書いた日付を期限候補として確認用に下書きします。台帳への反映には本人の受理が必要です。既定は OFF です。"
+      summary={!isAdmin ? <span className="text-xs text-muted-foreground">管理者のみ変更できます</span> : undefined}
+      control={
+        <SettingsSwitch
+          label="個人Agentの期限候補を有効にする"
+          checked={enabled}
+          disabled={!isAdmin || !loaded || busy}
+          onCheckedChange={() => void toggle()}
+        />
+      }
+    >
+      {message ? (
+        <SettingsInlineNotice
+          tone={saved ? "success" : "neutral"}
+          action={failed ? { label: "再読み込み", onClick: () => void reload() } : undefined}
+        >
+          {message}
+        </SettingsInlineNotice>
+      ) : null}
+    </SettingsSwitchRow>
   );
 }

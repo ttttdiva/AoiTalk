@@ -5,7 +5,7 @@ from .core import ToolDefinition, ToolParam
 
 def build_computer_use_tool(config: Any, *, client=None):
     async def execute(goal='', action='observe', device_id='', text='', keys=None,
-                      x=None, y=None, x2=None, y2=None, window_id=None, amount=-3, use_vision=False, observation_id=None, target=None):
+                      x=None, y=None, x2=None, y2=None, window_id=None, amount=-3, use_vision=False, observation_id=None, target=None, delivery_mode='background'):
         from ..services.pc_bridge_service import resolve_control_bridge
         from ..services.pc_bridge_store import PcBridgeError
         from ..services.computer_use_service import ComputerUseService
@@ -14,27 +14,37 @@ def build_computer_use_tool(config: Any, *, client=None):
         except PcBridgeError as exc:
             return {'success': False, 'reason': str(exc)}
         params = {k: v for k, v in dict(text=text, keys=keys, x=x, y=y, x2=x2, y2=y2,
-                                       window_id=window_id, amount=amount, observation_id=observation_id, target=target).items() if v is not None}
-        return await ComputerUseService(getattr(client, 'config', None) or config, client, bridge).run(
-            goal=goal, action=action, params=params, use_vision=use_vision)
+                                       window_id=window_id, amount=amount, observation_id=observation_id, target=target, delivery_mode=delivery_mode).items() if v is not None}
+        from ..services.local_target.control import LocalControlBridge
+        from ..services.shared_resources.pc_resources import pc_session
+
+        service = ComputerUseService(getattr(client, 'config', None) or config, client, bridge)
+        options = dict(goal=goal, action=action, params=params, use_vision=use_vision)
+        if not isinstance(bridge, LocalControlBridge) or (
+            not goal and action in ('observe', 'screenshot', 'windows')
+        ):
+            return await service.run(**options)
+        async with pc_session("desktop", "computer_use", drain=bridge.wait_desktop_idle):
+            return await service.run(**options)
 
     return ToolDefinition(
         name='computer_use',
         description='このサーバーPC(「他のPCの制御」をオンにして選択したPCがあればそのPC)のWindowsを操作する。goalで目的を渡すと画面観測と操作を繰り返す。'
                     'ブラウザDOMはbrowser_agent、Windowsアプリや座標操作はこのツール。'
                     '画面やウィンドウの読み取りだけならcomputer_observeを使う。'
-                    'goal省略時はactionを1回実行。observeはウィンドウ・UI要素・画面のURLを返す。'
+                    'goal省略時はactionを1回実行。observeにwindow_idを指定するとCua Driverで対象ウィンドウを前面化せず観測。既定はbackground。set_valueは編集欄の全置換。''編集欄への文字入力は、backgroundのままtarget付きtypeを使うと失敗するため、observeで得たtargetへset_valueで入れるのが確実（既存文を残す場合は観測した現在値に続けて全置換する）。''typeを使う場合はdelivery_mode=foregroundで対象をfocus/clickしてから入力する。cua_driver_snapshot_expiredが出たらobserveし直し、新しいobservation_id/targetで操作する。'
                     'use_vision=trueは既存の画像認識モデルも利用する。Jevは必須ではない。'
                     '他のPCを明示指定して未接続・切断のときは停止し、別のPCには切り替えない。',
         function=execute, is_async=True, owner='computer_use', side_effect='writes', risk='normal',
         supports_parallel=False, timeout_seconds=630,
         parameters=[
             ToolParam('goal', 'string', '実行したいWindows作業。省略時は単発操作', required=False, default=''),
-            ToolParam('action', 'string', '単発操作', required=False, default='observe', enum=['observe','screenshot','windows','focus','click','double_click','right_click','move','drag','press','type','scroll']),
+            ToolParam('action', 'string', '単発操作', required=False, default='observe', enum=['observe','screenshot','windows','focus','click','double_click','right_click','move','drag','press','type','set_value','scroll']),
             ToolParam('device_id', 'string', '省略時は設定で選択済みのPC。別の登録PCのIDも指定可', required=False, default=''),
+            ToolParam('delivery_mode', 'string', 'Cua Driverはbackground優先。foreground/legacyは画面を操作してよい場合のみ明示指定', required=False, default='background', enum=['background','foreground','legacy']),
             ToolParam('observation_id', 'string', '直前のobserveのID。対象PC・前面・配置を操作前に検証する', required=False),
             ToolParam('target', 'string', '直前のobserveで返されたUIA対象ref。座標を推測せず対象を検証する', required=False),
-            ToolParam('text', 'string', 'typeで入力する文字列', required=False, default=''),
+            ToolParam('text', 'string', 'type/set_valueで入力する文字列', required=False, default=''),
             ToolParam('keys', 'array', 'pressで同時押しするキー。例 CTRL,A', required=False, schema={'type':'array','items':{'type':'string'}}),
             *[ToolParam(name, 'integer', '実デスクトップ座標／ウィンドウID', required=False) for name in ('x','y','x2','y2','window_id')],
             ToolParam('amount', 'integer', 'scroll量。負数で下方向', required=False, default=-3),

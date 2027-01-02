@@ -1,0 +1,1650 @@
+{
+  "revision": "49be0c0b3bf6c82b7bd429059db486c9a884d233",
+  "license": "Vellium, Copyright (c) 2026 prplx, MIT. See crates/core/src/vellium/LICENSE.",
+  "semantics": "Original Vitest names with each tables expanded. Null = no verified mapping. A Rust reference identifies corresponding source only, never a passing run. remaining = partially mapped. Excluded cases are inventoried separately and never count as mapped.",
+  "files": {
+    "server/app/contentSecurityPolicy.test.ts": {
+      "scope": "excluded",
+      "reason": "Standalone upstream host, SQLite administration, account, backup/update or speech process outside the character/chat API.",
+      "excluded": [
+        "allows app-created media blobs without allowing blob scripts",
+        "keeps public mode connections same-origin"
+      ]
+    },
+    "server/app/createApp.integration.test.ts": {
+      "scope": "mixed",
+      "reason": "Exclude desktop administration, agent, writer, live avatar, MCP, host/account and speech/ComfyUI routes. Provider administration (runtime settings, sampler presets, provider preview/model routes, external llama.cpp management, manual fallback models, provider key storage) is excluded: AoiTalk routes chat and helper calls through its existing model routes and field_crypto.",
+      "excluded": [
+        "persists the launch update-check opt-out without contacting GitHub",
+        "translates messages and synthesizes TTS against a local mock provider",
+        "discovers the managed TeraTTSv2 model and voices without treating its internal URL as remote",
+        "discovers and uses a Whisper-compatible STT endpoint",
+        "imports and serves a character Inochi2D model",
+        "generates writer drafts through the mock provider and exports markdown",
+        "runs writer summary lenses end-to-end and reuses the cached result",
+        "stores desktop themes independently of the shared theme and personal wallpaper",
+        "keeps the deprecated workspace setting available to Legacy clients",
+        "persists a custom ComfyUI chat tool description and clears it back to the default",
+        "keeps agent routes disabled until the feature flag is enabled",
+        "creates agent threads and streams tool-backed agent runs with event traces",
+        "repairs malformed planner JSON instead of storing raw structured output in the chat",
+        "keeps simple ask-mode replies as a single clean answer without plan or memory trace noise",
+        "streams build-mode agent replies even when the model does not call a tool",
+        "persists partial streamed agent replies when the provider errors mid-response",
+        "builds a codex-like prompt stack with developer guidance, AGENTS instructions, and environment context",
+        "auto-compacts older agent history when the prompt budget gets tight",
+        "chains multiple workspace tool calls in one direct agent run",
+        "respects the selected workspace root for first-party workspace tools",
+        "uses first-party workspace tools when enabled and removes them when disabled",
+        "applies richer workspace edit tools for grouped file changes",
+        "nudges coding agents out of repeated read-only loops and into workspace edits",
+        "accepts steering updates while the agent run is still active",
+        "stores attachments, lets the user edit a message, and forks a new agent branch from a message",
+        "preserves previous assistant messages as assistant context on later agent turns",
+        "continues the run when the planner emits a progress note instead of a completed result",
+        "continues the run when malformed planner JSON declares continue status",
+        "stops repaired planner continue-loops after completed file edits and synthesizes a final answer",
+        "runs build tasks through direct OpenAI tool calls instead of planner repair loops",
+        "skips duplicate read-only planner calls instead of repeating the same context fetch",
+        "treats terse do-only prompts as continuation cues and keeps using direct tools",
+        "does not treat a short fresh task as continuation just because it follows another run",
+        "treats a short continue prompt as continuation of the prior task instead of a brand-new request",
+        "deletes assistant messages and prunes later agent run state",
+        "uses the first-party command tool when enabled and removes it when disabled",
+        "blocks dangerous command mutations by default and requires explicit confirmation when enabled",
+        "blocks destructive file tools by default and requires explicit confirmation when enabled",
+        "creates agent workspaces from hero profiles with custom instructions and skills",
+        "rejects parallel agent runs and prevents deleting threads while a run is active",
+        "retries a completed run with the prior branch context",
+        "resumes an aborted run with the prior branch context",
+        "enforces the configured subagent budget and allows nested delegation within that limit",
+        "surfaces degraded MCP availability and recovers tool calls after a reconnect",
+        "exports DOCX bundles and supports writer character generation and editing",
+        "covers authenticated A2Agent model discovery and Chat Completions compatibility",
+        "streams tool-calling turns through an MCP server and persists tool traces",
+        "parses tagged tool requests from plain assistant text and still executes the MCP tool",
+        "parses fenced json tool requests from plain assistant text and still executes the MCP tool",
+        "round-trips DOCX export back into a new imported writer project",
+        "rejects DNS-rebinding Host headers before serving API data",
+        "masks stored TTS/STT secrets and never forwards them to a different endpoint",
+        "encrypts MCP env, adapter headers and proxy credentials at rest and masks them in responses",
+        "does not let unauthenticated callers replace the local account or its recovery key",
+        "throttles repeated failed account unlock attempts",
+        "only summarizes writer scenes through POST so cross-site GETs cannot spend model calls",
+        "normalizes advanced runtime settings and keeps old payload defaults",
+        "stores sampler presets and applies the preset bound to an activated model",
+        "routes provider preview test and models requests to the preview handlers instead of :id routes",
+        "detects and manages an external llama.cpp API provider",
+        "uses manual fallback models when a provider model endpoint cannot be loaded",
+        "stores provider API keys encrypted and still authenticates provider requests"
+      ],
+      "targets": {
+        "supports fallback chat send, regenerate, and compress flows without an active provider": {
+          "host": "tests/character_engine/test_vellium_host_app.py::test_send_regenerate_and_fallback_compress_without_a_compress_provider",
+          "rust": "crates/core/tests/vellium_timeline.rs::echo_compress_regenerate"
+        },
+        "exports a stable chat JSON bundle with branches and messages": {
+          "host": "tests/character_engine/test_vellium_host_app.py::test_exports_a_stable_chat_json_bundle_with_branches_and_messages",
+          "rust": "crates/core/tests/vellium_archive.rs::export_stable_chat_with_branches_and_messages"
+        },
+        "renames and safely deletes chat branches without losing the remaining timeline": {
+          "host": "tests/character_engine/test_vellium_host_app.py::test_renames_and_safely_deletes_chat_branches_without_losing_the_remaining_timeline",
+          "rust": "crates/core/tests/vellium_timeline.rs::preserve_fork_on_delete"
+        },
+        "sends exactly one combined system message before chat history": {
+          "host": "tests/character_engine/test_vellium_host_app.py::test_sends_exactly_one_combined_system_message_with_the_saved_summary",
+          "rust": "crates/core/tests/vellium_timeline.rs::one_system_and_stable_history"
+        },
+        "uses the dedicated Pure Chat prompt instead of the roleplay default and prompt stack": {
+          "rust": "crates/core/tests/vellium_timeline.rs::pure_prompt_isolated",
+          "host": "tests/character_engine/test_vellium_provider_window.py::test_persisted_pure_chat_instruction_is_independent_of_the_rp_stack"
+        },
+        "persists manual character ordering and prepends new characters": {
+          "host": "tests/character_engine/test_vellium_host_app_cards.py::test_persists_manual_character_ordering_and_prepends_new_characters",
+          "rust": "crates/core/tests/vellium_archive.rs::restore_manual_order_and_prepend_new_characters"
+        },
+        "initializes a new chat from the first character's enabled scene defaults": {
+          "host": "tests/character_engine/test_vellium_host_app_cards.py::test_initializes_a_new_chat_from_the_first_characters_enabled_scene_defaults",
+          "rust": "crates/core/tests/vellium_archive.rs::only_first_character_seeds_scene_defaults"
+        },
+        "exports multi-character chats with explicit participants and speakers": {
+          "host": "tests/character_engine/test_vellium_host_app_cards.py::test_exports_multi_character_chats_with_explicit_participants_and_speakers",
+          "rust": "crates/core/tests/vellium_archive.rs::export_explicit_participants_and_speakers"
+        },
+        "keeps provider failures out of history and retries without duplicating the user turn": {
+          "host": "tests/character_engine/test_vellium_host_app.py::test_keeps_provider_failures_out_of_history_and_retries_without_duplicating_the_user_turn",
+          "rust": "crates/core/tests/vellium_timeline.rs::retry_without_duplicate_user"
+        },
+        "keeps regenerated replies as switchable variants and prompts with only the selected one": {
+          "host": "tests/character_engine/test_vellium_host_app.py::test_keeps_regenerated_replies_as_switchable_variants_and_prompts_with_only_the_selected_one",
+          "rust": "crates/core/tests/vellium_timeline.rs::switch_reply_variants"
+        },
+        "streams chat completions with an active provider and persists regenerated assistant output": {
+          "host": "tests/character_engine/test_vellium_host_app.py::test_streams_with_an_active_provider_and_persists_regenerated_assistant_output",
+          "rust": "crates/core/tests/vellium_timeline.rs::stream_and_regenerate"
+        },
+        "keeps the first tool-enabled assistant answer in pure chat when the model does not emit tool_calls": {
+          "host": "tests/character_engine/test_vellium_host_app.py::test_keeps_the_first_tool_enabled_answer_when_the_model_does_not_call_a_tool",
+          "rust": "crates/core/tests/vellium_timeline.rs::keep_first_tool_enabled_answer"
+        },
+        "aborts slow provider streams before they persist assistant output": {
+          "host": "tests/character_engine/test_vellium_host_app.py::test_aborts_slow_provider_streams_before_they_persist_assistant_output",
+          "rust": "crates/core/tests/vellium_timeline.rs::cancel_before_commit"
+        },
+        "updates a bundled card in place and preserves independent card and lorebook edits": {
+          "host": "tests/character_engine/test_vellium_host_app_cards.py::test_updates_a_bundled_card_in_place_and_preserves_independent_card_and_lorebook_edits",
+          "rust": "crates/core/tests/vellium_archive.rs::bundled_upgrade_preserves_independent_edits"
+        },
+        "ignores imported card avatar paths/URLs and never deletes files outside the avatars directory": {
+          "host": "tests/character_engine/test_vellium_host_app_cards.py::test_ignores_imported_card_avatar_paths_and_never_reads_files_outside_the_avatar_store",
+          "rust": "crates/core/tests/vellium_archive.rs::imported_avatar_never_becomes_a_cleanup_target"
+        }
+      }
+    },
+    "server/app/dataProfiles.integration.test.ts": {
+      "scope": "excluded",
+      "reason": "Standalone upstream host, SQLite administration, account, backup/update or speech process outside the character/chat API.",
+      "excluded": [
+        "manages profiles and only switches the database after a restart",
+        "backs up, downloads and restores a profile into a new one, with and without a password",
+        "keeps deleted rows out of backups and strips planted triggers on restore while re-keying every stored secret",
+        "accepts streamed uploads of backup files only"
+      ]
+    },
+    "server/app/permissionsPolicy.test.ts": {
+      "scope": "excluded",
+      "reason": "Standalone upstream host, SQLite administration, account, backup/update or speech process outside the character/chat API.",
+      "excluded": [
+        "allows microphone capture only for the same-origin application document",
+        "keeps microphone access disabled for API and plugin asset responses",
+        "keeps unrelated browser capabilities disabled"
+      ]
+    },
+    "server/app/requestOrigin.test.ts": {
+      "scope": "excluded",
+      "reason": "Standalone upstream host, SQLite administration, account, backup/update or speech process outside the character/chat API.",
+      "excluded": [
+        "allows the exact application origin and non-browser clients",
+        "blocks unrelated localhost ports in packaged mode",
+        "allows only the Vite origin in local development",
+        "never derives trust from an attacker-controlled request host",
+        "allows a public reverse-proxy origin only when it is explicitly configured",
+        "accepts loopback hosts and non-browser requests without Host",
+        "rejects DNS-rebinding hosts in local mode",
+        "accepts explicitly configured hosts and allowlisted origins",
+        "leaves host trust to mandatory Basic Auth in public mode"
+      ]
+    },
+    "server/db/hardening.test.ts": {
+      "scope": "excluded",
+      "reason": "Standalone upstream host, SQLite administration, account, backup/update or speech process outside the character/chat API.",
+      "excluded": [
+        "overwrites deleted rows so they do not stay in the database or WAL",
+        "scrubs residue left by older versions once and records it",
+        "drops triggers and views a foreign database file carries"
+      ]
+    },
+    "server/db/secretMigration.test.ts": {
+      "scope": "mixed",
+      "reason": "Combined MCP environment migration belongs to the original desktop stack.",
+      "excluded": [
+        "encrypts proxy URLs, MCP env and adapter headers stored by older versions"
+      ],
+      "targets": {
+        "encrypts legacy plaintext keys once and leaves other settings untouched": {
+          "rust": "crates/core/tests/vellium_configuration.rs::plans_legacy_protection_once",
+          "host": "tests/character_engine/test_vellium_legacy_schema.py::test_protection_transaction_rollback_and_reopen"
+        }
+      }
+    },
+    "server/db/settingsRow.test.ts": {
+      "scope": "mixed",
+      "reason": "Recovery of an unreadable desktop settings row is excluded: AoiTalk has no production import of the Vellium SQLite settings row (theme, mcpServers, prompts); application settings live in PostgreSQL app_config_settings and character settings in the encrypted layers, so there is no import adapter to connect. The Rust planner and the synthetic SQLite contract remain as reference tests.",
+      "excluded": [
+        "preserves truncated JSON in an owner-only recovery file before resetting",
+        "preserves a JSON array in an owner-only recovery file before resetting",
+        "preserves JSON null in an owner-only recovery file before resetting"
+      ],
+      "targets": {
+        "creates defaults on first boot": {
+          "rust": "crates/core/tests/vellium_configuration.rs::first_boot_defaults"
+        },
+        "keeps a valid payload and its custom fields": {
+          "rust": "crates/core/tests/vellium_configuration.rs::preserves_custom_fields"
+        },
+        "leaves an unreadable payload untouched when it cannot be preserved": {
+          "rust": "crates/core/tests/vellium_configuration.rs::no_reset_when_preservation_fails"
+        }
+      }
+    },
+    "server/db/utils.test.ts": {
+      "scope": "excluded",
+      "reason": "Standalone upstream host, SQLite administration, account, backup/update or speech process outside the character/chat API.",
+      "excluded": [
+        "uses unique salted scrypt hashes and verifies them",
+        "accepts legacy SHA-256 hashes for migration",
+        "rejects empty and oversized secrets"
+      ]
+    },
+    "server/domain/characterAvatars.test.ts": {
+      "scope": "target",
+      "targets": {
+        "resolves server-generated avatar filenames inside the avatars directory": {
+          "rust": "crates/core/tests/vellium_cards.rs::avatar_filename_inside_owned_directory"
+        },
+        "rejects traversal, nested, absolute, and remote values": {
+          "rust": "crates/core/tests/vellium_cards.rs::avatar_rejects_untrusted_paths"
+        }
+      }
+    },
+    "server/domain/rpEngine.test.ts": {
+      "scope": "target",
+      "targets": {
+        "migrates only the previous untouched default": {
+          "rust": "crates/core/tests/vellium_cards.rs::migrate_only_untouched_defaults"
+        },
+        "seeds the Pure Chat prompt without borrowing the roleplay default": {
+          "rust": "crates/core/tests/vellium_cards.rs::pure_chat_seeds_its_own_prompt"
+        },
+        "resolves char and user placeholders for single and multi-character prompts": {
+          "rust": "crates/core/tests/vellium_parity.rs::single_and_multi_character_prompt_placeholders"
+        },
+        "resolves placeholders in the pure-chat compatible prompt path": {
+          "rust": "crates/core/tests/vellium_cards.rs::pure_chat_expands_placeholders"
+        },
+        "sends semantic scene levels instead of percentages in full and light RP prompts": {
+          "rust": "crates/core/tests/vellium_cards.rs::light_rp_uses_semantic_levels"
+        },
+        "emits one combined system message at the beginning": {
+          "rust": "crates/core/tests/vellium_parity.rs::one_combined_system_message_precedes_turns"
+        },
+        "moves late system instructions into the same leading message": {
+          "rust": "crates/core/tests/vellium_parity.rs::late_system_instructions_move_to_the_front"
+        },
+        "keeps assistant reasoning structured in single and multi-character history": {
+          "rust": "crates/core/tests/vellium_parity.rs::reasoning_is_private_to_the_current_character"
+        },
+        "merges reasoning only alongside consecutive assistant messages": {
+          "rust": "crates/core/tests/vellium_parity.rs::consecutive_assistant_turns_merge_reasoning"
+        }
+      }
+    },
+    "server/modules/characterEngine/analysis.test.ts": {
+      "scope": "target",
+      "targets": {
+        "rejects malformed roots and requires explicit perception of a present character": {
+          "rust": "crates/core/src/vellium/analysis.rs::requires_valid_root_and_explicit_perception"
+        },
+        "anchors to the latest valid source and never invents a fallback for bad IDs": {
+          "rust": "crates/core/src/vellium/analysis.rs::anchors_only_to_latest_valid_source"
+        },
+        "drops invalid enums/numeric types and bounds oversized data": {
+          "rust": "crates/core/src/vellium/analysis.rs::bounds_data_and_rejects_invalid_types"
+        },
+        "resolves only known participant IDs and evidenced NPC names": {
+          "rust": "crates/core/src/vellium/analysis.rs::resolves_only_known_ids_and_evidenced_names"
+        },
+        "never applies outputs from a disabled subsystem or unknown existing refs": {
+          "rust": "crates/core/src/vellium/analysis.rs::rejects_disabled_subsystems_and_unknown_refs"
+        }
+      }
+    },
+    "server/modules/characterEngine/characterEngine.integration.test.ts": {
+      "scope": "target",
+      "targets": {
+        "generates normally with the master off without helper, embeddings, retrievals, or analysis": {
+          "rust": "crates/core/tests/vellium_branch.rs::disabled_master_blocks_preparation_and_overlay_retrieval",
+          "host": "tests/character_engine/test_vellium_settings.py::test_individual_layer_disabled_does_not_learn"
+        },
+        "pauses in Light RP by default and runs there once the chat allows it": {
+          "rust": "crates/core/tests/vellium_gates.rs::light_rp_pauses_until_the_session_or_global_default_allows_it",
+          "host": "tests/character_engine/test_vellium_settings.py::test_paused_turns_excluded_from_future_helper_and_persisted_logs"
+        },
+        "keeps Pure Chat out of engine context and historical learning even after returning to roleplay": {
+          "rust": "crates/core/tests/vellium_gates.rs::pure_chat_is_excluded_from_the_next_roleplay_analysis_and_backfill",
+          "host": "tests/character_engine/test_vellium_host_lifecycle.py::test_pure_chat_turns_stay_out_of_explicit_backfill_after_returning_to_roleplay"
+        },
+        "injects bounded recalled memory and commits a real completed HTTP generation once": {
+          "rust": "crates/core/tests/vellium_integration.rs::bounded_recall_precedes_one_completed_generation_replay",
+          "host": "tests/character_engine/test_vellium_host_lifecycle.py::test_recalled_memory_reaches_one_completed_generation_and_the_helper_runs_once"
+        },
+        "honors all-off global subsystem gates without helper or embedding work": {
+          "rust": "crates/core/tests/vellium_branch.rs::disabled_global_subsystems_hide_previously_visible_notes",
+          "host": "tests/character_engine/test_vellium_settings.py::test_all_off_never_dispatches_or_projects_memory"
+        },
+        "honors all-off session subsystem gates without helper or embedding work": {
+          "rust": "crates/core/tests/vellium_gates.rs::all_session_subsystems_disabled",
+          "host": "tests/character_engine/test_vellium_settings.py::test_all_off_never_dispatches_or_projects_memory"
+        },
+        "honors all-off profile subsystem gates without helper or embedding work": {
+          "rust": "crates/core/tests/vellium_gates.rs::all_profile_subsystems_disabled",
+          "host": "tests/character_engine/test_vellium_settings.py::test_all_off_never_dispatches_or_projects_memory"
+        },
+        "lets disabled subsystems reject helper proposals independently of the remaining ones": {
+          "rust": "crates/core/tests/vellium_integration.rs::only_enabled_beliefs_survive_helper_output",
+          "host": "tests/character_engine/test_vellium_settings.py::test_only_beliefs_survive_http_analysis_and_storage"
+        },
+        "keeps historical attendance private when an absent character returns and history is rebuilt": {
+          "rust": "crates/core/tests/vellium_integration.rs::replay_persists_only_the_witnesses_observations",
+          "host": "tests/character_engine/test_vellium_history.py::test_returning_speaker_rebuild_never_learns_the_missed_exchange"
+        },
+        "keeps a missed exchange out of the returning speaker's provider request and preview": {
+          "rust": "crates/core/tests/vellium_integration.rs::speaker_projection_filters_whispers_and_shared_summary",
+          "host": "tests/character_engine/test_vellium_host_b2_attendance.py::test_a_missed_exchange_stays_out_of_the_returning_speakers_request_and_preview"
+        },
+        "distinguishes legacy history from empty or damaged attendance before budgeting the default speaker's prompt": {
+          "rust": "crates/core/tests/vellium_integration.rs::recorded_attendance_filters_before_taking_the_last_two_messages",
+          "host": "tests/character_engine/test_vellium_host_b2_attendance.py::test_unrecorded_history_follows_the_roster_and_recorded_attendance_stays_strict"
+        },
+        "keeps missed attachments out of retrieval without hiding shared documents or the witness's copy": {
+          "rust": "crates/core/tests/vellium_gates.rs::attachment_visibility_is_checked_before_ranking_on_the_original_upload",
+          "host": "tests/character_engine/test_vellium_host_b2_context.py::test_a_missed_attachment_stays_out_of_the_returning_speaker_but_not_the_witness",
+          "note": "添付は話者自身の暗号化観測に保存し在席者だけが再読する。AoiTalk の Vellium 話者は会話単位の RAG コレクションを使わないため、共有文書の検索部分は対象の経路がない。"
+        },
+        "deduplicates memories, exposes contradictions, and isolates absent characters and other chats": {
+          "rust": "crates/core/tests/vellium_integration.rs::duplicate_and_foreign_observations_cannot_replace_a_contradiction",
+          "host": "tests/character_engine/test_vellium_history.py::test_duplicate_claims_keep_one_origin_and_branch_local_contradictions"
+        },
+        "forks source and memory links plus belief/goal event targets onto copied message IDs": {
+          "rust": "crates/core/tests/vellium_branch.rs::replay_of_copied_messages_anchors_records_and_updates_to_the_fork",
+          "host": "tests/character_engine/test_vellium_host_parity.py::test_fork_copies_observations_links_controls_and_lorebooks_without_reanalysis"
+        },
+        "replaces regenerated knowledge and reanalyzes the selected reply variant without leaking the hidden one": {
+          "rust": "crates/core/tests/vellium_integration.rs::variant_switch_replays_only_the_selected_reply",
+          "host": "tests/character_engine/test_vellium_host_lifecycle.py::test_regenerated_reply_replaces_knowledge_and_switching_back_restores_only_the_selected_one"
+        },
+        "invalidates every future dependent subsystem when old history changes, preserving manual notes and other branches": {
+          "rust": "crates/core/tests/vellium_branch.rs::corrected_premise_invalidates_transitive_changes_only_on_edited_branch",
+          "host": "tests/character_engine/test_vellium_host_parity.py::test_old_history_edit_invalidates_derived_state_but_keeps_manual_notes_and_other_branch"
+        },
+        "keeps interrupted replies and their unconfirmed user turns ineligible even for explicit backfill or rebuild": {
+          "host": "tests/character_engine/test_vellium_host_transport.py::test_reply_interrupted_on_the_web_transport_stays_ineligible_for_backfill_and_rebuild",
+          "rust": "crates/core/tests/vellium_integration.rs::interrupted_reply_requires_acceptance_before_backfill"
+        },
+        "removes committed knowledge when its accepted assistant is deleted without confirming the orphaned user turn": {
+          "host": "tests/character_engine/test_vellium_host_messages.py::test_deleting_the_accepted_reply_purges_derived_state_without_confirming_the_orphan",
+          "rust": "crates/core/tests/vellium_integration.rs::deleted_reply_drops_knowledge_and_rejects_orphan_backfill"
+        },
+        "counts each accepted message's events only once across overlapping analysis batches": {
+          "rust": "crates/core/tests/vellium_integration.rs::overlapping_analysis_windows_preserve_anchor_order",
+          "host": "tests/character_engine/test_vellium_history.py::test_replayed_history_and_repeated_requests_keep_one_event_per_accepted_anchor"
+        },
+        "starts reenabled sessions from now but explicitly backfills accepted legacy baseline rows": {
+          "host": "tests/character_engine/test_vellium_host_b2_attendance.py::test_reenabled_chat_starts_now_and_explicit_backfill_reads_unrecorded_history",
+          "rust": "crates/core/tests/vellium_branch.rs::backfill_uses_accepted_sources_and_excludes_interrupted_legacy_tail",
+          "extra_host": "tests/character_engine/test_vellium_history.py::test_reactivation_backfills_only_accepted_baseline_with_interrupted_tail"
+        },
+        "invalid JSON fails closed and permits an explicit successful retry": {
+          "rust": "crates/core/tests/vellium_branch.rs::invalid_json_releases_the_lane_for_explicit_retry",
+          "host": "tests/character_engine/test_vellium_failures.py::test_failure_then_explicit_retry"
+        },
+        "invalid root type fails closed and permits an explicit successful retry": {
+          "rust": "crates/core/tests/vellium_integration.rs::invalid_root_can_be_retried_without_prior_state",
+          "host": "tests/character_engine/test_vellium_failures.py::test_failure_then_explicit_retry"
+        },
+        "provider error fails closed and permits an explicit successful retry": {
+          "rust": "crates/core/tests/vellium_branch.rs::failed_provider_releases_the_lane_for_explicit_retry",
+          "host": "tests/character_engine/test_vellium_failures.py::test_failure_then_explicit_retry"
+        },
+        "drops wrong field types rather than persisting invented state": {
+          "rust": "crates/core/tests/vellium_integration.rs::wrong_field_types_never_enter_state",
+          "host": "tests/character_engine/test_vellium_failures.py::test_invalid_proposals_do_not_persist_invented_state"
+        },
+        "drops nonboolean perception rather than persisting invented state": {
+          "rust": "crates/core/tests/vellium_integration.rs::nonboolean_perception_never_enters_state",
+          "host": "tests/character_engine/test_vellium_failures.py::test_invalid_proposals_do_not_persist_invented_state"
+        },
+        "uses turn cadence and reflection intervals, retaining provenance and bounded subjective confidence": {
+          "rust": "crates/core/tests/vellium_branch.rs::fourth_message_triggers_review_with_provenance_and_capped_confidence",
+          "host": "tests/character_engine/test_vellium_settings.py::test_automatic_review_and_development_dispatch"
+        },
+        "reviews independent development evidence without enabling reflection side effects": {
+          "rust": "crates/core/tests/vellium_branch.rs::development_review_preserves_manual_belief_and_goal_and_suppresses_other_outputs",
+          "host": "tests/character_engine/test_vellium_settings.py::test_automatic_review_and_development_dispatch"
+        },
+        "bounds generated character context by the configured token budget without losing trace accounting": {
+          "rust": "crates/core/tests/vellium_integration.rs::manual_comet_memories_fit_context_and_trace_budget",
+          "host": "tests/character_engine/test_vellium_settings.py::test_persisted_retrieval_matches_actual_generation_budget"
+        },
+        "drops overflowing private context instead of failing generation or removing the latest user request": {
+          "rust": "crates/core/tests/vellium_integration.rs::overflowing_private_notes_are_dropped_before_prompt_assembly",
+          "host": "tests/character_engine/test_vellium_settings.py::test_persisted_retrieval_matches_actual_generation_budget"
+        },
+        "discards a deferred helper result after edit": {
+          "rust": "crates/core/tests/vellium_branch.rs::edited_prompt_invalidates_the_pending_source_window",
+          "host": "tests/character_engine/test_vellium_pending.py::test_deferred_vellium_result_cannot_overwrite_owner_mutation"
+        },
+        "discards a deferred helper result after delete-message": {
+          "host": "tests/character_engine/test_vellium_host_messages.py::test_deferred_helper_after_http_message_deletion_is_discarded",
+          "rust": "crates/core/tests/vellium_branch.rs::deleted_assistant_cannot_receive_a_pending_result"
+        },
+        "discards a deferred helper result after reset": {
+          "rust": "crates/core/tests/vellium_gates.rs::delayed_result_after_memory_reset",
+          "host": "tests/character_engine/test_vellium_pending.py::test_deferred_vellium_result_cannot_overwrite_owner_mutation"
+        },
+        "discards a deferred helper result after disable-session": {
+          "rust": "crates/core/tests/vellium_gates.rs::delayed_result_after_session_off_on",
+          "host": "tests/character_engine/test_vellium_pending.py::test_deferred_vellium_result_cannot_overwrite_owner_mutation"
+        },
+        "discards a deferred helper result after disable-global": {
+          "rust": "crates/core/tests/vellium_gates.rs::delayed_result_after_global_off_on",
+          "host": "tests/character_engine/test_vellium_pending.py::test_deferred_vellium_result_cannot_overwrite_owner_mutation"
+        },
+        "discards a deferred helper result after delete-branch": {
+          "host": "tests/character_engine/test_vellium_host_messages.py::test_deferred_helper_after_deleting_the_forked_from_branch_is_discarded",
+          "rust": "crates/core/tests/vellium_branch.rs::surviving_fork_rejects_an_analysis_from_the_discarded_branch"
+        },
+        "discards a deferred helper result after delete-chat": {
+          "rust": "crates/core/tests/vellium_gates.rs::delayed_result_after_chat_deletion",
+          "host": "tests/character_engine/test_vellium_host_lifecycle.py::test_deferred_helper_after_http_chat_deletion_removes_state_without_late_writes"
+        },
+        "discards a deferred helper result after delete-character": {
+          "rust": "crates/core/tests/vellium_gates.rs::delayed_result_after_character_deletion",
+          "host": "tests/character_engine/test_vellium_host_lifecycle.py::test_deferred_helper_after_http_character_deletion_cascades_without_late_writes"
+        },
+        "discards a deferred helper result after manual-state": {
+          "rust": "crates/core/tests/vellium_branch.rs::manual_changes_win_over_a_pending_helper_for_the_same_message",
+          "host": "tests/character_engine/test_vellium_pending.py::test_deferred_vellium_result_cannot_overwrite_owner_mutation"
+        },
+        "discards a deferred helper result after profile": {
+          "rust": "crates/core/tests/vellium_branch.rs::changed_character_profile_rejects_the_previous_helper_ticket",
+          "host": "tests/character_engine/test_vellium_pending.py::test_deferred_vellium_result_cannot_overwrite_owner_mutation"
+        },
+        "does not write deferred reflection after resetting the underlying memories": {
+          "rust": "crates/core/tests/vellium_branch.rs::reset_during_reflection_discards_insights_and_goals",
+          "host": "tests/character_engine/test_vellium_pending.py::test_deferred_vellium_result_cannot_overwrite_owner_mutation"
+        },
+        "drains cancelled local helper inference before dispatching a new foreground generation": {
+          "rust": "crates/core/tests/vellium_integration.rs::foreground_waits_for_cancelled_helper_and_rejects_late_commit",
+          "host": "tests/character_engine/test_vellium_drain.py::test_foreground_waits_for_owned_helper_and_rejects_cancelled_output"
+        },
+        "merges settled memories with source links, then discards deferred consolidation after reset": {
+          "host": "tests/character_engine/test_vellium_host_consolidation.py::test_settled_memories_merge_with_source_links_and_reset_discards_deferred_consolidation",
+          "rust": "crates/core/tests/vellium_branch.rs::consolidation_links_five_sources_and_reset_discards_delayed_merge"
+        },
+        "persists manual state and freezes against later helper changes, with independently removable notes": {
+          "rust": "crates/core/tests/vellium_integration.rs::frozen_manual_emotion_and_trust_survive_helper_deltas",
+          "host": "tests/character_engine/test_vellium_controls.py::test_controls_survive_policy_edits_and_rebuild_without_leaking_across_owners"
+        },
+        "persists manual inspector edits, nested settings and valid snapshots across a fresh process": {
+          "rust": "crates/core/tests/vellium_branch.rs::snapshot_after_thirty_emotion_events_survives_serialization",
+          "host": "tests/character_engine/test_vellium_host_b2_inspector.py::test_inspector_edits_nested_settings_and_snapshot_survive_a_fresh_process",
+          "extra_rust": "crates/core/tests/vellium_manual_controls.rs::inspector_updates_patch_visible_rows_and_revert_their_events"
+        },
+        "upgrades old schema rows without losing provenance and repeats migrations safely": {
+          "rust": "crates/core/tests/vellium_legacy.rs::old_schema_rows_preserve_provenance_and_upgrade_twice",
+          "host": "tests/character_engine/test_vellium_legacy_schema.py::test_original_sqlite_upgrade_and_reopen"
+        }
+      }
+    },
+    "server/modules/characterEngine/embeddings.test.ts": {
+      "scope": "target",
+      "targets": {
+        "keys by model, endpoint configuration and dimension, reusing only compatible vectors": {
+          "rust": "crates/core/src/vellium/embeddings.rs::model_endpoint_and_dimension_partition_reuse"
+        },
+        "rejects mixed dimensions, nonfinite and zero vectors without persisting them": {
+          "rust": "crates/core/src/vellium/embeddings.rs::invalid_batches_never_persist"
+        },
+        "bounds new embeddings and honors query/model cache separation": {
+          "rust": "crates/core/src/vellium/embeddings.rs::bounded_batch_and_query_isolation"
+        },
+        "does not cache late results after cancellation or invalidation": {
+          "rust": "crates/core/src/vellium/embeddings.rs::invalidated_result_is_not_cached"
+        },
+        "drains cancelled local embeddings and never writes their stale vectors": {
+          "rust": "crates/core/src/vellium/embeddings.rs::local_abort_drains_and_discards"
+        },
+        "reports actual cache reuse and embedding batches without extra requests": {
+          "rust": "crates/core/src/vellium/embeddings.rs::actual_batches_and_cache_metrics"
+        }
+      }
+    },
+    "server/modules/characterEngine/lifecycle.test.ts": {
+      "scope": "target",
+      "targets": {
+        "invalidates matching branch work permanently without cancelling another branch": {
+          "rust": "crates/core/src/vellium/lifecycle.rs::invalidation_is_permanent_and_scoped"
+        },
+        "cancels a branch-wide batch when any of its character profiles changes": {
+          "rust": "crates/core/src/vellium/lifecycle.rs::profile_changes_include_branch_wide_batches"
+        },
+        "cancels a queued helper promptly without allowing the next helper to overlap its predecessor": {
+          "rust": "crates/core/src/vellium/lifecycle.rs::cancelled_waiter_cannot_release_its_predecessor"
+        },
+        "waits for aborted background work to settle before admitting primary generation": {
+          "rust": "crates/core/src/vellium/lifecycle.rs::foreground_waits_for_background_completion_only"
+        },
+        "aborts a background job waiting behind primary inference without waiting for that inference": {
+          "rust": "crates/core/src/vellium/lifecycle.rs::cancellation_while_waiting_is_immediate"
+        },
+        "honors a signal that was aborted before work registration or lane acquisition": {
+          "rust": "crates/core/src/vellium/lifecycle.rs::already_aborted_signal_and_detached_parent"
+        }
+      }
+    },
+    "server/modules/characterEngine/maintenance.test.ts": {
+      "scope": "target",
+      "targets": {
+        "discards stale helper results before writing and validates again inside transaction": {
+          "rust": "crates/core/tests/vellium_maintenance.rs::reflection_checks_revision_after_helper_and_inside_transaction"
+        },
+        "does not reinforce old reflections or accept repeated/unknown evidence as development": {
+          "rust": "crates/core/src/vellium/reflection.rs::unknown_or_repeated_references_are_not_new_evidence"
+        },
+        "requires independent source messages and honors trait/relationship locks before event writes": {
+          "rust": "crates/core/tests/vellium_parity.rs::reflection_needs_independent_sources_and_honors_locks"
+        },
+        "gates disabled reflection or memory before reads, calls and writes": {
+          "rust": "crates/core/tests/vellium_maintenance.rs::disabled_reviews_do_not_read_call_or_write"
+        },
+        "reviews development independently without computing or writing reflection outputs": {
+          "rust": "crates/core/tests/vellium_maintenance.rs::development_alone_never_reads_beliefs_or_goals"
+        },
+        "preserves source evidence and importance when exact duplicates are folded without embeddings": {
+          "rust": "crates/core/src/vellium/consolidation.rs::duplicate_fold_retains_sources_and_strongest_signed_impact"
+        },
+        "rejects malformed or repeated consolidation group refs and preserves contested claims": {
+          "rust": "crates/core/tests/vellium_parity.rs::consolidation_rejects_bad_and_repeated_refs_and_protects_disputes"
+        },
+        "discards consolidation after an async history/settings change or transaction-boundary invalidation": {
+          "rust": "crates/core/tests/vellium_maintenance.rs::consolidation_checks_revision_after_helper_and_inside_transaction"
+        },
+        "does not consolidate before minimum age, when disabled, or compute below capacity": {
+          "rust": "crates/core/src/vellium/consolidation.rs::stale_disabled_recent_and_below_capacity_leave_state_untouched"
+        }
+      }
+    },
+    "server/modules/characterEngine/model.test.ts": {
+      "scope": "target",
+      "targets": {
+        "routes dedicated, compression and active roles while honoring local restrictions": {
+          "rust": "crates/core/tests/vellium_model.rs::role_precedence_and_local_restrictions"
+        },
+        "parses balanced JSON with quoted braces, fences and reasoning, rejecting oversized or invalid objects": {
+          "rust": "crates/core/tests/vellium_model.rs::extracts_balanced_json_and_reasoning"
+        },
+        "reports unavailable and malformed replies without producing state": {
+          "rust": "crates/core/tests/vellium_model.rs::unavailable_malformed_and_backend_errors"
+        },
+        "rejects already-aborted and stale requests before provider work": {
+          "rust": "crates/core/tests/vellium_model.rs::aborted_or_stale_before_dispatch"
+        },
+        "times out even a backend promise that ignores its signal": {
+          "rust": "crates/core/tests/vellium_model.rs::times_out_unresponsive_backend"
+        },
+        "discards a late successful helper result when its validity changes": {
+          "rust": "crates/core/tests/vellium_model.rs::discards_success_after_supersession"
+        },
+        "rejects malformed or missing required root fields before normalization": {
+          "rust": "crates/core/tests/vellium_model.rs::validates_required_root_before_normalization"
+        },
+        "drains cancelled local inference before releasing the lane and discards its result": {
+          "rust": "crates/core/tests/vellium_model.rs::drains_running_local_cancellation"
+        },
+        "cancels a queued helper promptly without releasing a still-active local lane": {
+          "rust": "crates/core/tests/vellium_model.rs::cancels_waiter_without_releasing_owner"
+        },
+        "counts logical helper calls but not cancelled queued work as HTTP attempts": {
+          "rust": "crates/core/tests/vellium_model.rs::metrics_count_only_started_calls"
+        }
+      }
+    },
+    "server/modules/characterEngine/retrieval.test.ts": {
+      "scope": "target",
+      "targets": {
+        "normalizes BM25, cosine and fallback weights without losing old significant memories": {
+          "rust": "crates/core/src/vellium/retrieval.rs::normalizes_ranks_and_redistributes_unavailable_semantic_weight"
+        },
+        "deduplicates equivalent wording but preserves contested and negated claims": {
+          "rust": "crates/core/src/vellium/retrieval.rs::duplicates_preserve_conflicts_and_negation"
+        },
+        "omits visible raw history but retains distilled insights and important old knowledge": {
+          "rust": "crates/core/src/vellium/retrieval.rs::visible_raw_history_is_skipped_even_if_pinned"
+        },
+        "uses bounded scope candidates and degrades nonfatally when embeddings fail": {
+          "rust": "crates/core/tests/vellium_chat_context.rs::bounded_candidates_survive_embedding_failure"
+        },
+        "skips semantic work with zero weight and discards results after invalidation": {
+          "rust": "crates/core/tests/vellium_chat_context.rs::zero_weight_and_invalidation_skip_semantic_results"
+        }
+      }
+    },
+    "server/modules/characterEngine/simulation.test.ts": {
+      "scope": "target",
+      "targets": {
+        "has real inertia, mixed feelings and zero-intensity neutrality": {
+          "rust": "crates/core/tests/vellium_simulation.rs::inertia_mixed_feelings_and_zero_intensity"
+        },
+        "decays over story steps with different half lives and respects frozen values": {
+          "rust": "crates/core/tests/vellium_simulation.rs::half_lives_and_frozen_emotions"
+        },
+        "keeps recall coloring transient and bounded without changing stored mood": {
+          "rust": "crates/core/tests/vellium_simulation.rs::transient_recall_ignores_nonfinite_impact"
+        },
+        "learns trust gradually, loses it faster, and freezes fast and stable layers": {
+          "rust": "crates/core/src/vellium/personality.rs::trust_is_harder_to_gain_than_lose_and_both_layers_freeze"
+        },
+        "bounds development, honors locks and configuration without rewriting the base": {
+          "rust": "crates/core/src/vellium/personality.rs::locked_traits_and_bounded_drift"
+        },
+        "honors hard budgets including framing, multilingual text and invalid budgets": {
+          "rust": "crates/core/tests/vellium_simulation.rs::multilingual_hard_budget_includes_framing"
+        },
+        "excludes disabled sections instead of leaking old memories, beliefs or goals": {
+          "rust": "crates/core/tests/vellium_simulation.rs::disabled_context_sections_are_empty"
+        },
+        "distinguishes contradictions and quantities while matching CJK query fragments": {
+          "rust": "crates/core/tests/vellium_simulation.rs::quantities_negation_and_cjk_fragments"
+        }
+      }
+    },
+    "server/modules/characterEngine/stateFold.test.ts": {
+      "scope": "target",
+      "targets": {
+        "uses accepted story positions, not elapsed wall time unless explicitly supplied": {
+          "rust": "crates/core/tests/vellium_simulation.rs::accepted_positions_determine_decay",
+          "extra_rust": "crates/core/tests/vellium_fold_scope.rs::accepted_tail_uses_the_bound_chat_branch_and_character"
+        },
+        "applies explicit story time and discards malformed numeric payloads": {
+          "rust": "crates/core/tests/vellium_simulation.rs::story_time_and_malformed_deltas"
+        },
+        "supports absolute manual traits, frozen values, configurable drift and immutable locks": {
+          "rust": "crates/core/tests/vellium_simulation.rs::manual_traits_freezes_locks_and_zero_rate"
+        },
+        "limits historical analysis to its accepted prefix without writing snapshots": {
+          "rust": "crates/core/tests/vellium_simulation.rs::historical_prefix_excludes_later_events_and_snapshot",
+          "extra_rust": "crates/core/tests/vellium_fold_scope.rs::historical_query_bounds_reads_and_forbids_snapshot_writes"
+        },
+        "does no repository or snapshot work when the global master is off": {
+          "rust": "crates/core/tests/vellium_simulation.rs::master_off_ignores_events_and_produces_no_snapshot",
+          "extra_rust": "crates/core/tests/vellium_fold_scope.rs::master_off_precedes_every_repository_operation"
+        },
+        "does not fold a disabled subsystem while another is enabled": {
+          "rust": "crates/core/tests/vellium_simulation.rs::disabling_emotions_preserves_relationships"
+        }
+      }
+    },
+    "server/modules/chat/attachments.test.ts": {
+      "scope": "target",
+      "targets": {
+        "keeps the newest configured number of messages": {
+          "rust": "crates/core/tests/vellium_cards.rs::newest_configured_message_count"
+        },
+        "treats zero as unlimited and still applies the token budget": {
+          "rust": "crates/core/tests/vellium_cards.rs::zero_message_limit_still_respects_token_budget"
+        }
+      }
+    },
+    "server/modules/chat/characterSceneDefaults.test.ts": {
+      "scope": "target",
+      "targets": {
+        "normalizes enabled per-character defaults for a new chat": {
+          "rust": "crates/core/tests/vellium_cards.rs::new_chat_gets_normalized_scene_defaults"
+        },
+        "does not initialize a chat when character defaults are disabled or malformed": {
+          "rust": "crates/core/tests/vellium_cards.rs::disabled_or_malformed_scene_defaults_are_ignored"
+        }
+      }
+    },
+    "server/modules/chat/context.integration.test.ts": {
+      "scope": "mixed",
+      "reason": "The stream_options retry is excluded: the Vellium speaker reply uses the existing non-streaming generate_control_text_async, which never sends stream_options and reads usage from the response (test_vellium_host_b2_adapter.py asserts the absent option); retries of provider transport options are the existing adapter's provider management. The branch boundary half is verified by test_vellium_host_context.py::test_route_boundary_rejects_foreign_missing_and_malformed_branches.",
+      "excluded": [
+        "retries only an explicit unsupported usage option and rejects foreign/missing branches"
+      ],
+      "targets": {
+        "persists terminal provider usage and decode speed, not character counts/wall duration": {
+          "rust": "crates/core/tests/vellium_chat_context.rs::terminal_usage_decode_rate_and_edit_invalidation",
+          "host": "tests/character_engine/test_vellium_host_b2_adapter.py::test_terminal_provider_usage_and_decode_speed_are_stored_and_an_edit_drops_them"
+        },
+        "matches the generated request including persona, attachments and one leading system": {
+          "host": "tests/character_engine/test_vellium_host_b2_context.py::test_preview_and_reply_carry_the_persona_and_attachments_in_one_system",
+          "rust": "crates/core/tests/vellium_chat_context.rs::preview_matches_stream_persona_attachments_and_single_system",
+          "extra_host": "tests/character_engine/test_vellium_host_context.py::test_preview_is_the_sent_request_with_one_leading_system_and_stores_nothing"
+        },
+        "keeps exclusions/summary/limits scoped to a branch and applies them to generation": {
+          "host": "tests/character_engine/test_vellium_host_b2_adapter.py::test_reply_budget_is_sent_as_max_tokens_through_the_real_adapter",
+          "rust": "crates/core/tests/vellium_chat_context.rs::branch_config_exclusions_forks_and_reset",
+          "extra_host": "tests/character_engine/test_vellium_host_context.py::test_branch_scoped_exclusions_summary_and_limits_reach_the_reply"
+        },
+        "trims history against instructions plus reply reserve and honors large windows": {
+          "host": "tests/character_engine/test_vellium_host_context.py::test_history_is_trimmed_against_instructions_and_reserve_and_large_windows_apply",
+          "rust": "crates/core/tests/vellium_chat_context.rs::trim_including_instructions_and_reply_reserve"
+        },
+        "uses the local model template/tokenizer for preview without generating a reply": {
+          "rust": "crates/core/tests/vellium_chat_context.rs::local_preview_only_templates_and_counts",
+          "host": "tests/character_engine/test_vellium_host_b2_context.py::test_local_llama_cpp_formats_and_counts_the_preview_without_generating"
+        },
+        "serves a lightweight branch budget that matches the full preview": {
+          "host": "tests/character_engine/test_vellium_host_context.py::test_lightweight_budget_matches_the_full_preview",
+          "rust": "crates/core/tests/vellium_chat_context.rs::lightweight_meter_shares_branch_budget"
+        },
+        "keeps start-screen character suggestions off until the user opts in": {
+          "host": "tests/character_engine/test_vellium_host_context.py::test_start_screen_suggestions_stay_off_until_the_owner_opts_in",
+          "rust": "crates/core/tests/vellium_chat_context.rs::home_suggestions_require_independent_opt_in"
+        },
+        "suggests user replies only when enabled and only after a character reply": {
+          "host": "tests/character_engine/test_vellium_host_context.py::test_reply_suggestions_need_the_opt_in_and_a_character_reply",
+          "rust": "crates/core/tests/vellium_chat_context.rs::suggestions_require_enabled_character_reply_and_branch"
+        }
+      }
+    },
+    "server/modules/chat/providerExecution.test.ts": {
+      "scope": "target",
+      "targets": {
+        "reads plain string deltas": {
+          "rust": "crates/core/tests/vellium_parity.rs::plain_stream_text_delta"
+        },
+        "reads text parts from array-based multimodal deltas": {
+          "rust": "crates/core/tests/vellium_generation.rs::multimodal_delta"
+        },
+        "preserves leading spaces in streamed deltas": {
+          "rust": "crates/core/tests/vellium_parity.rs::stream_text_keeps_leading_space"
+        },
+        "falls back to message content shapes used by some openai-compatible servers": {
+          "rust": "crates/core/tests/vellium_generation.rs::message_content_fallback"
+        },
+        "emits strict SSE events separated by blank lines": {
+          "rust": "crates/core/tests/vellium_generation.rs::strict_sse_blocks"
+        },
+        "emits standalone data lines from tolerant openai-compatible streams": {
+          "rust": "crates/core/tests/vellium_generation.rs::tolerant_sse_lines"
+        },
+        "extracts named SSE event types": {
+          "rust": "crates/core/tests/vellium_generation.rs::named_event_type"
+        },
+        "extracts error messages from openai-compatible stream payloads": {
+          "rust": "crates/core/tests/vellium_generation.rs::stream_errors"
+        }
+      }
+    },
+    "server/modules/chat/providerMessages.test.ts": {
+      "scope": "target",
+      "targets": {
+        "keeps reasoning_content for compatible providers": {
+          "rust": "crates/core/tests/vellium_generation.rs::compatible_reasoning"
+        },
+        "removes the unsupported extension from official OpenAI Chat requests": {
+          "rust": "crates/core/tests/vellium_generation.rs::official_endpoint"
+        }
+      }
+    },
+    "server/modules/chat/reasoningContext.test.ts": {
+      "scope": "target",
+      "targets": {
+        "excludes legacy provider failures from prompts and compression while retaining quoted user errors": {
+          "rust": "crates/core/tests/vellium_reasoning.rs::legacy_failures"
+        },
+        "attaches stored reasoning to its assistant message and budgets it": {
+          "rust": "crates/core/tests/vellium_reasoning.rs::attach_and_budget"
+        },
+        "omits reasoning when disabled, keeps the turn's tool calls and ignores orphan tool rows": {
+          "rust": "crates/core/tests/vellium_reasoning.rs::disabled_reasoning_and_orphans"
+        },
+        "turns stored tool rows into compact prior calls": {
+          "rust": "crates/core/tests/vellium_reasoning.rs::compact_tool_calls"
+        },
+        "parses only the structured reasoning trace format": {
+          "rust": "crates/core/tests/vellium_reasoning.rs::structured_notes_only"
+        },
+        "removes only tool-generated display links from assistant provider context": {
+          "rust": "crates/core/tests/vellium_reasoning.rs::remove_only_generated_links"
+        },
+        "parses and strips equivalent Markdown for a stored media URL": {
+          "rust": "crates/core/tests/vellium_reasoning.rs::equivalent_media_markdown"
+        }
+      }
+    },
+    "server/modules/chat/replySuggestions.test.ts": {
+      "scope": "target",
+      "targets": {
+        "reads a JSON array, drops reasoning, duplicates and extras": {
+          "rust": "crates/core/tests/vellium_reasoning.rs::json_reply_suggestions"
+        },
+        "falls back to a numbered or bulleted list": {
+          "rust": "crates/core/tests/vellium_reasoning.rs::list_reply_suggestions"
+        },
+        "ignores non-string items and bounds long suggestions": {
+          "rust": "crates/core/tests/vellium_reasoning.rs::bounded_reply_suggestions"
+        }
+      }
+    },
+    "server/modules/chat/rpReasoning.test.ts": {
+      "scope": "target",
+      "targets": {
+        "turns stored simulated reasoning into a provider-independent history example": {
+          "rust": "crates/core/tests/vellium_reasoning.rs::inline_simulated_note"
+        },
+        "leaves content unchanged when no stored reasoning exists": {
+          "rust": "crates/core/tests/vellium_reasoning.rs::unchanged_without_note"
+        },
+        "places the per-turn guard at the end of the existing system message": {
+          "rust": "crates/core/tests/vellium_reasoning.rs::append_system_guard"
+        },
+        "adds one system message without changing user content when none exists": {
+          "rust": "crates/core/tests/vellium_reasoning.rs::insert_missing_system_guard"
+        },
+        "moves an existing guard behind later tool instructions without duplicating it": {
+          "rust": "crates/core/tests/vellium_reasoning.rs::move_guard_without_duplication"
+        },
+        "asks for a plain note on how the character should respond, kept on the scene": {
+          "rust": "crates/core/tests/vellium_reasoning.rs::scene_note_prompt"
+        }
+      }
+    },
+    "server/modules/chat/toolHistory.test.ts": {
+      "scope": "target",
+      "targets": {
+        "replays an earlier turn's tool calls before the reply they produced": {
+          "rust": "crates/core/tests/vellium_tooling.rs::replay_before_reply"
+        },
+        "drops calls to tools that are no longer exposed and keeps call ids unique": {
+          "rust": "crates/core/tests/vellium_tooling.rs::prune_and_deduplicate"
+        },
+        "never sends the internal field to a provider": {
+          "rust": "crates/core/tests/vellium_tooling.rs::omit_internal_history"
+        },
+        "tells the model to call tools instead of narrating them": {
+          "rust": "crates/core/tests/vellium_tooling.rs::guide_calls_in_character"
+        },
+        "falls back to a tool-less reply only when the provider rejects the tools parameter": {
+          "rust": "crates/core/tests/vellium_tooling.rs::unsupported_tools_only"
+        }
+      }
+    },
+    "server/modules/chat/tooling.test.ts": {
+      "scope": "target",
+      "targets": {
+        "uses the configurable result limit": {
+          "rust": "crates/core/tests/vellium_tooling.rs::configurable_trace_limit"
+        },
+        "appends exact markdown images from tool results when the assistant rewrites them as plain links": {
+          "rust": "crates/core/tests/vellium_tooling.rs::append_exact_markdown"
+        },
+        "does not duplicate markdown images already present in the assistant answer": {
+          "rust": "crates/core/tests/vellium_tooling.rs::avoid_duplicate_image"
+        },
+        "extracts markdown images from structured vellium media results": {
+          "rust": "crates/core/tests/vellium_tooling.rs::structured_media"
+        },
+        "keeps memory stable and extends the previous prompt for consecutive RP turns": {
+          "rust": "crates/core/tests/vellium_tooling.rs::consecutive_kobold_turns"
+        },
+        "adapts structured assistant reasoning to think tags": {
+          "rust": "crates/core/tests/vellium_tooling.rs::kobold_think_tags"
+        },
+        "parses tagged tool request blocks": {
+          "rust": "crates/core/tests/vellium_tool_parsing.rs::tagged_tool_request_blocks"
+        },
+        "parses fenced json tool calls embedded in assistant text": {
+          "rust": "crates/core/tests/vellium_tool_parsing.rs::fenced_json_calls_embedded_in_assistant_text"
+        },
+        "parses tool_name({...}) style calls": {
+          "rust": "crates/core/tests/vellium_tool_parsing.rs::tool_name_style_calls"
+        },
+        "extracts streamed tool call chunks from delta.tool_calls": {
+          "rust": "crates/core/tests/vellium_tool_parsing.rs::streamed_tool_calls_preserve_each_fragment"
+        },
+        "supports legacy streamed function_call deltas": {
+          "rust": "crates/core/tests/vellium_tool_parsing.rs::legacy_streamed_function_call_deltas"
+        },
+        "extracts provider thinking fields from streamed deltas": {
+          "rust": "crates/core/tests/vellium_tooling.rs::provider_thinking_field"
+        },
+        "extracts thinking parts embedded in content arrays": {
+          "rust": "crates/core/tests/vellium_tooling.rs::thinking_parts"
+        },
+        "streams the final assistant answer after a tool call instead of buffering it": {
+          "rust": "crates/core/tests/vellium_tooling.rs::stream_final_answer"
+        },
+        "streams reasoning while tool calling is enabled even when no tool is used": {
+          "rust": "crates/core/tests/vellium_tooling.rs::direct_answer_with_reasoning"
+        },
+        "keeps reasoning from separate tool passes as separate paragraphs": {
+          "rust": "crates/core/tests/vellium_tooling.rs::reasoning_paragraphs"
+        },
+        "does not leak streamed text tool requests into assistant deltas": {
+          "rust": "crates/core/tests/vellium_tooling.rs::text_requests_stay_hidden"
+        },
+        "falls back to a non-stream final assistant answer after tool use when streaming is unsupported": {
+          "rust": "crates/core/tests/vellium_tooling.rs::json_fallback_after_tool"
+        },
+        "surfaces upstream SSE error events instead of returning an empty answer": {
+          "rust": "crates/core/tests/vellium_tooling.rs::upstream_error_event"
+        }
+      }
+    },
+    "server/modules/chat/ttsRealtime.test.ts": {
+      "scope": "excluded",
+      "reason": "TTS/STT and ComfyUI are explicitly outside the character engine test scope.",
+      "excluded": [
+        "keeps multilingual sentence boundaries and text order",
+        "bounds long chunks without dropping content"
+      ]
+    },
+    "server/modules/chat/ttsUpstreamStream.test.ts": {
+      "scope": "excluded",
+      "reason": "TTS/STT and ComfyUI are explicitly outside the character engine test scope.",
+      "excluded": [
+        "parses fragmented SSE PCM deltas",
+        "returns null when the provider rejects streaming parameters"
+      ]
+    },
+    "server/modules/inochiAvatar/model.test.ts": {
+      "scope": "excluded",
+      "reason": "Excluded upstream subsystem (novels, live avatar, plugins/MCP or agent workspace).",
+      "excluded": [
+        "reads metadata and bounded animation parameters from an INP file",
+        "rejects Cubism and malformed files with an actionable error"
+      ]
+    },
+    "server/modules/novels/castMembers.test.ts": {
+      "scope": "excluded",
+      "reason": "Excluded upstream subsystem (novels, live avatar, plugins/MCP or agent workspace).",
+      "excluded": [
+        "separates members even when the model repeats the source card ID and keeps IDs stable",
+        "flattens explicit group members without losing the source card",
+        "resolves a wrong group image ID from a single named subject and never adds the other member",
+        "keeps ambiguous legacy group frames drawable without calling the group a solo person or an empty scene",
+        "extracts an available named passage from an unsplit card without mixing the other appearance",
+        "supports two subjects and does not resolve short names inside another name",
+        "carries individual subject IDs and clothing through a real parsed scene batch",
+        "recovers repeated group IDs without source metadata for an identifiable duo",
+        "keeps explicit member IDs from a newly declared group and scopes equal names by source",
+        "retains member identities and clothing when a trailing scene is incomplete",
+        "still recovers changed IDs for an ordinary imported card without source metadata"
+      ]
+    },
+    "server/modules/novels/compaction.test.ts": {
+      "scope": "excluded",
+      "reason": "Excluded upstream subsystem (novels, live avatar, plugins/MCP or agent workspace).",
+      "excluded": [
+        "does not compact small context and preserves the newest turns when crossing the budget",
+        "persists bounded incremental summaries without changing history or visual/character anchors",
+        "checkpoints partial oversized turns and resumes after a later failure without resending completed slices",
+        "does not advance a checkpoint after empty output or cancellation"
+      ]
+    },
+    "server/modules/novels/continuity.test.ts": {
+      "scope": "excluded",
+      "reason": "Excluded upstream subsystem (novels, live avatar, plugins/MCP or agent workspace).",
+      "excluded": [
+        "removes legacy plot bookkeeping from historical inputs and per-scene outputs deterministically"
+      ]
+    },
+    "server/modules/novels/cutout.test.ts": {
+      "scope": "excluded",
+      "reason": "Excluded upstream subsystem (novels, live avatar, plugins/MCP or agent workspace).",
+      "excluded": [
+        "removes a flat chroma backdrop and keeps a pale figure intact",
+        "follows a gradient and a vignette in the backdrop",
+        "clears an enclosed gap of backdrop colour inside the figure",
+        "never eats a figure close to a washed-out backdrop",
+        "refuses a noisy border or a figure that fills the frame",
+        "round-trips RGBA",
+        "decodes RGB rows written with every filter type",
+        "rejects files it cannot handle"
+      ]
+    },
+    "server/modules/novels/illustrationPlan.test.ts": {
+      "scope": "excluded",
+      "reason": "Excluded upstream subsystem (novels, live avatar, plugins/MCP or agent workspace).",
+      "excluded": [
+        "recovers a locally planned opening shot for old text-only responses without replacing existing frames"
+      ]
+    },
+    "server/modules/novels/imagePrompt.test.ts": {
+      "scope": "excluded",
+      "reason": "Excluded upstream subsystem (novels, live avatar, plugins/MCP or agent workspace).",
+      "excluded": [
+        "uses stable visible identity without mental state or off-screen cast",
+        "retains identical identity blocks between shots and recovers legacy missing per-scene anchors",
+        "keeps first-person viewer off screen without transferring their outfit onto the other subject",
+        "supports subjective shots in dynamic POV while keeping third-person shots external",
+        "upgrades old factory style on rendering and keeps the style block unchanged between shots",
+        "explicitly keeps a one-person close-up solo and an object shot free of the rest of the scene cast",
+        "decouples first-person narration from an external image camera, including old subjective shots",
+        "supports a separate image viewpoint and over-shoulder framing independently of the prose narrator",
+        "chooses each dynamic camera from its frame rather than the narrative person",
+        "draws the current outfit only, never the clothing left in a card description",
+        "words framing in plain picture terms the image model cannot take literally"
+      ]
+    },
+    "server/modules/novels/jsonLooks.test.ts": {
+      "scope": "excluded",
+      "reason": "Excluded upstream subsystem (novels, live avatar, plugins/MCP or agent workspace).",
+      "excluded": [
+        "asks per turn for people without a picture look or clothes, never in the system prefix",
+        "accepts look and clothes for a known person and draws them instead of the card prose",
+        "allows look in the strict schema"
+      ]
+    },
+    "server/modules/novels/layers.test.ts": {
+      "scope": "excluded",
+      "reason": "Excluded upstream subsystem (novels, live avatar, plugins/MCP or agent workspace).",
+      "excluded": [
+        "puts speakers and named people on screen in order, at most three, never a group",
+        "keeps a first-person narrator behind the camera",
+        "picks a chroma backdrop the character does not wear",
+        "queues one background per place and one sprite per person and outfit, reusing both"
+      ]
+    },
+    "server/modules/novels/liteBudget.test.ts": {
+      "scope": "excluded",
+      "reason": "Excluded upstream subsystem (novels, live avatar, plugins/MCP or agent workspace).",
+      "excluded": [
+        "keeps the lite system prompt short and sends less than JSON mode"
+      ]
+    },
+    "server/modules/novels/liteDirector.test.ts": {
+      "scope": "excluded",
+      "reason": "Excluded upstream subsystem (novels, live avatar, plugins/MCP or agent workspace).",
+      "excluded": [
+        "finds a line from a copied prefix, in any case, or not at all",
+        "reads JSON, truncated JSON, the line format and ignores noise",
+        "keeps the generated bytes when the reply is already canonical",
+        "previews complete lines only and nothing inside unfinished reasoning",
+        "shows the current clothes of people in the new text",
+        "applies a complete new outfit, even when the quoted line is not found",
+        "keeps the earlier clothes for a picture before a mid-scene change"
+      ]
+    },
+    "server/modules/novels/liteFormat.test.ts": {
+      "scope": "excluded",
+      "reason": "Excluded upstream subsystem (novels, live avatar, plugins/MCP or agent workspace).",
+      "excluded": [
+        "reads headers, speech, narration and a closing decision",
+        "turns a reply that ignores the format into narration instead of failing",
+        "recognises known and non-Latin speakers, Markdown names, quotes and list-style options",
+        "drops prose written after the decision and a lone option",
+        "splits oversized scenes and rejects an empty reply",
+        "renders saved scenes canonically and round-trips"
+      ]
+    },
+    "server/modules/novels/liteInline.test.ts": {
+      "scope": "excluded",
+      "reason": "Excluded upstream subsystem (novels, live avatar, plugins/MCP or agent workspace).",
+      "excluded": [
+        "are kept out of the story text and tied to the line they belong to",
+        "stay in the replayed history in canonical form",
+        "become a plan with exact positions, stable frame IDs, people, clothes and places",
+        "win over the director, which only fills gaps",
+        "render early only when ComfyUI is on another machine",
+        "finds scenes with too few pictures and fills only the empty stretches"
+      ]
+    },
+    "server/modules/novels/migration.test.ts": {
+      "scope": "excluded",
+      "reason": "Excluded upstream subsystem (novels, live avatar, plugins/MCP or agent workspace).",
+      "excluded": [
+        "creates novel storage on existing databases and safely upgrades partially created tables"
+      ]
+    },
+    "server/modules/novels/names.test.ts": {
+      "scope": "excluded",
+      "reason": "Excluded upstream subsystem (novels, live avatar, plugins/MCP or agent workspace).",
+      "excluded": [
+        "matches a person across Latin and Cyrillic spellings",
+        "takes a plain final line ending in '?' as the question before options",
+        "draws a narrator listed among the visible people from outside",
+        "puts speakers on stage when the cast is named in another script"
+      ]
+    },
+    "server/modules/novels/novels.integration.test.ts": {
+      "scope": "excluded",
+      "reason": "Excluded upstream subsystem (novels, live avatar, plugins/MCP or agent workspace).",
+      "excluded": [
+        "does not generate on GET and rejects missing premise, unknown IDs and stale writes",
+        "generates several scenes/shots and persists memory and actual cache usage",
+        "renders multiple shots in multiple scenes and keeps narrative/cache unchanged",
+        "isolates frame failures, retries one frame, and preserves seed and text",
+        "resumes an accepted ComfyUI job after cancellation without duplicating it",
+        "saves usable truncated output in one model call and reuses the exact response in context",
+        "does not inherit chat stop strings or the chat system prompt",
+        "sends landscape Anima prompts with stable outfits, setting and a subjective camera",
+        "separates a shared card into persistent visual people and submits only the visible member",
+        "submits missing-image recovery to a custom Anima sampler without calling the text model",
+        "keeps the actual ComfyUI payload on the same set and costume despite model drift",
+        "automatically compacts growing context, persists the checkpoint and keeps full scenes",
+        "reuses a saved compaction checkpoint after the following scene request fails",
+        "never makes an unrequested paid repair call or loses the story on invalid JSON",
+        "snapshots optional Vellium cast without later library edits changing canon",
+        "rejects duplicate work and aborts without appending partial scenes",
+        "saves reading progress independently of generation revisions",
+        "deletes a selected novel permanently while preserving the other novels",
+        "resets generated history and checkpoints while keeping the original novel settings and cast",
+        "previews the default prompt without model calls and persists custom instructions through reset",
+        "carries a per-scene coverage request through to every planned ComfyUI cut",
+        "locally repairs separators and retains later image plans without another model call",
+        "submits old unsplit group-card frames instead of rejecting them before ComfyUI",
+        "persists minimal continuations with inherited visuals and viewpoint through image rendering",
+        "automatically sends a schema to LM Studio and persists the manual off setting",
+        "falls back once after schema rejection and commits only the successful story response",
+        "sends mixed image cameras to ComfyUI independently of first-person prose and overrides them on redraw",
+        "requires scheduled root choices in structured requests and accepts an unlisted free action",
+        "uses one library card for a complete setting and cast without a separate premise or cast selection",
+        "adds/removes foundation cards for future generation and rejects missing or empty sources",
+        "respects Full Local Mode for novel and image endpoints"
+      ]
+    },
+    "server/modules/novels/novelsBridge.integration.test.ts": {
+      "scope": "excluded",
+      "reason": "Excluded upstream subsystem (novels, live avatar, plugins/MCP or agent workspace).",
+      "excluded": [
+        "uses a persona snapshot as the protagonist and keeps it after library edits",
+        "starts a novel from a chat branch without changing the chat",
+        "continues a novel as an ordinary chat with the same cast",
+        "passes no reference notes when knowledge is off or the collection is gone",
+        "exports the prose to a new Writer project in story order"
+      ]
+    },
+    "server/modules/novels/novelsLayers.integration.test.ts": {
+      "scope": "excluded",
+      "reason": "Excluded upstream subsystem (novels, live avatar, plugins/MCP or agent workspace).",
+      "excluded": [
+        "queues one background and a sprite per person, with a full picture only for the action",
+        "retries a sprite once with a new seed and then shows it uncut",
+        "edits, reseeds and adds pictures only on request",
+        "checks the ComfyUI connection and workflow without queueing a job",
+        "renders a novel with the workflow saved once in Settings and never copies it into the story",
+        "queues inline pictures in ComfyUI while the text streams and adopts matching jobs",
+        "waits to queue an early picture until everyone in it is described",
+        "uses a ready scene background as the library cover when there are no full frames"
+      ]
+    },
+    "server/modules/novels/novelsLite.integration.test.ts": {
+      "scope": "excluded",
+      "reason": "Excluded upstream subsystem (novels, live avatar, plugins/MCP or agent workspace).",
+      "excluded": [
+        "writes plain text in one request without pictures or a scheduled choice",
+        "extends the previous request byte for byte on every turn (INV-1)",
+        "plans pictures as a continuation of the same conversation (INV-2, INV-4)",
+        "asks the director for a scheduled choice the text forgot, in line format without a schema",
+        "uses a choice the text already wrote and skips the director",
+        "keeps the turn when the director fails and still gives every scene a picture",
+        "turns a reply that ignores the format into narration and rejects an empty one",
+        "streams parsed scenes and saves them under the same IDs",
+        "reports a stream failure as an event and leaves the story unchanged",
+        "summarises old turns as a continuation of the cached context",
+        "draws from picture lines in the story text with a single request",
+        "asks the follow-up only for what the picture lines missed",
+        "stays at one request for a Russian story whose picture lines name people as the text does",
+        "describes a card character once for pictures, then keeps their look and clothes"
+      ]
+    },
+    "server/modules/novels/prompts.test.ts": {
+      "scope": "excluded",
+      "reason": "Excluded upstream subsystem (novels, live avatar, plugins/MCP or agent workspace).",
+      "excluded": [
+        "keeps the prefix byte-identical across memory updates and appends existing turns intact",
+        "keeps appearance, identity and prior facts while updating state",
+        "resolves changed model IDs back to canonical characters and image anchors",
+        "creates multiple shots per scene, respects bounds and stops the batch at a dynamic question",
+        "enforces question spacing and allows a batch with no forced questions",
+        "accepts one compact memory delta per batch and anchors every frame to new cast",
+        "applies compact ID-only state updates without losing unchanged canon",
+        "maps batch-level aliases to canonical IDs on every shot",
+        "keeps library anchors once in the prefix and sends only nonduplicate memory fields",
+        "anchors opening shots at zero and prevents generating invisible duplicate shots",
+        "never silently drops uncompressed oversized history",
+        "persists new visual anchors and first-person camera without copying batch-final wardrobe into earlier scenes",
+        "still schedules the opening image when a new response has prose but omitted its illustration tail",
+        "uses fewer than the image ceiling, respects intentional cut positions and keeps cast shot-specific",
+        "accepts twenty scenes without clipping the plan at the former five-scene ceiling",
+        "replaces default system instructions per novel while keeping the world, cast and current input",
+        "requests developed-scene coverage within the per-scene limit without changing reply limits",
+        "inherits omitted scene metadata across a batch and later turns without repeating the setting",
+        "inherits dynamic viewpoint changes within a batch and uses newly configured fixed viewpoints",
+        "accepts sparse narration and shot metadata without losing cast, cuts or defaults",
+        "explicitly requests opening exposition as story prose while keeping continuation metadata sparse",
+        "uses a source for both world and individual cast without requiring a second cast selection"
+      ]
+    },
+    "server/modules/novels/protagonistPictures.test.ts": {
+      "scope": "excluded",
+      "reason": "Excluded upstream subsystem (novels, live avatar, plugins/MCP or agent workspace).",
+      "excluded": [
+        "chooses a camera from an explicit hint, then from the narrator's involvement",
+        "draws 'takes the glass from my hand' through the narrator's eyes with their hand",
+        "shows the protagonist, by name, in an outside picture about them",
+        "resolves 'me' among the names to the protagonist",
+        "adds head-count tags only when everyone's sex is clear"
+      ]
+    },
+    "server/modules/novels/questionPolicy.test.ts": {
+      "scope": "excluded",
+      "reason": "Excluded upstream subsystem (novels, live avatar, plugins/MCP or agent workspace).",
+      "excluded": [
+        "schedules a required decision at the selected frequency rather than making all questions optional",
+        "waits through small batches and resets the interval after answering a decision",
+        "accepts a root-level decision while preserving narrative and arbitrary reader input"
+      ]
+    },
+    "server/modules/novels/rating.test.ts": {
+      "scope": "excluded",
+      "reason": "Excluded upstream subsystem (novels, live avatar, plugins/MCP or agent workspace).",
+      "excluded": [
+        "follows the picture's content",
+        "is capped by the story setting",
+        "never goes above safe when someone looks like a minor",
+        "places rating tags after the quality tags"
+      ]
+    },
+    "server/modules/novels/responseSchema.test.ts": {
+      "scope": "excluded",
+      "reason": "Excluded upstream subsystem (novels, live avatar, plugins/MCP or agent workspace).",
+      "excluded": [
+        "automatically enables LM Studio on named profiles and remote/default-port endpoints",
+        "constrains essential prose/cast/cuts while keeping unchanged metadata optional",
+        "normalizes old/malformed configuration to automatic without overwriting other fields",
+        "requires an explicit per-image camera for dynamic images and keeps fixed-camera fields optional"
+      ]
+    },
+    "server/modules/novels/sceneJson.test.ts": {
+      "scope": "excluded",
+      "reason": "Excluded upstream subsystem (novels, live avatar, plugins/MCP or agent workspace).",
+      "excluded": [
+        "keeps completed scenes when the response is cut in a later scene",
+        "keeps completed lines in the first scene without inventing the cut-off line",
+        "does not drop completed scenes if only memory or closing delimiters were truncated",
+        "accepts markdown, commentary, trailing commas and literal newlines without rewriting string punctuation",
+        "accepts a top-level array and common dialogue field names",
+        "accepts single quotes and unquoted keys without evaluating anything",
+        "preserves unicode and escaped quotes/backslashes",
+        "rejects missing prose, arbitrary errors, excessive nesting and oversized output",
+        "does not allow object keys to mutate prototypes",
+        "repairs missing property and array commas without dropping later shots or people",
+        "repairs missing commas between scenes and repeated commas while preserving literal punctuation",
+        "keeps completed image prompts but does not invent an unfinished image or line after repair",
+        "does not resume past arbitrary expressions or turn them into generated prose"
+      ]
+    },
+    "server/modules/novels/shotPrompt.test.ts": {
+      "scope": "excluded",
+      "reason": "Excluded upstream subsystem (novels, live avatar, plugins/MCP or agent workspace).",
+      "excluded": [
+        "keeps action and camera while removing competing costume and scenery descriptions",
+        "does not leak rewritten hair or eye color into the shot",
+        "uses a neutral camera fallback rather than inventing a new costume or place",
+        "rejects shot-level art directions and lighting that compete with the locked style and set",
+        "preserves a changed action when only a comma-separated lighting suffix conflicts",
+        "keeps actions that involve clothing or the place, which the picture must show",
+        "never passes the word camera to the image model",
+        "drops a restated outfit phrase but keeps the action"
+      ]
+    },
+    "server/modules/novels/storyStyle.test.ts": {
+      "scope": "excluded",
+      "reason": "Excluded upstream subsystem (novels, live avatar, plugins/MCP or agent workspace).",
+      "excluded": [
+        "adds nothing at the defaults, so the prompt stays in charge",
+        "describes each chosen setting and always requires adults for sensual or explicit content",
+        "applies on top of a custom system prompt in both modes and stays stable between turns",
+        "keeps pictures no more explicit than the text"
+      ]
+    },
+    "server/modules/novels/visualContinuity.test.ts": {
+      "scope": "excluded",
+      "reason": "Excluded upstream subsystem (novels, live avatar, plugins/MCP or agent workspace).",
+      "excluded": [
+        "ignores renamed locations and repeated wardrobe without a narrated transition",
+        "changes clothing and location only with separate exact line references",
+        "rejects invented change evidence and missing line indices",
+        "fills an old missing wardrobe from the existing appearance and retains it on continuation",
+        "uses distinct repeatable noise per scene and shot while leaving visual anchors identical",
+        "accepts compact change indices without repeating prose and rejects missing or invalid references",
+        "reuses an established set on return without asking for its description again"
+      ]
+    },
+    "server/modules/novels/wardrobe.test.ts": {
+      "scope": "excluded",
+      "reason": "Excluded upstream subsystem (novels, live avatar, plugins/MCP or agent workspace).",
+      "excluded": [
+        "recovers exact existing clothing rather than generating a fresh outfit",
+        "removes clothing from a mixed card description but keeps the person",
+        "normalises an empty outfit",
+        "detects clothing in English and Russian prose"
+      ]
+    },
+    "server/services/appUpdates.test.ts": {
+      "scope": "excluded",
+      "reason": "Standalone upstream host, SQLite administration, account, backup/update or speech process outside the character/chat API.",
+      "excluded": [
+        "treats a leading v as part of tag formatting, not the version",
+        "reports any latest-release version mismatch",
+        "recognizes the novel release tag as the installed semver prerelease",
+        "rejects malformed release responses"
+      ]
+    },
+    "server/services/comfyChatTool.test.ts": {
+      "scope": "excluded",
+      "reason": "TTS/STT and ComfyUI are explicitly outside the character engine test scope.",
+      "excluded": [
+        "is offered only when switched on and a workflow exists",
+        "uses the user's tool description and still appends the workflow list",
+        "bounds a malformed or oversized tool description at the settings boundary",
+        "renders with the chosen workflow, stores the image and returns it as media",
+        "falls back to the default workflow, keeps its size and negative text, and reports bad input to the model"
+      ]
+    },
+    "server/services/comfyWorkflow.test.ts": {
+      "scope": "excluded",
+      "reason": "TTS/STT and ComfyUI are explicitly outside the character engine test scope.",
+      "excluded": [
+        "finds conditioning nodes, changes shots/seed/dimensions and preserves the original graph and model parameters",
+        "preserves imported resolution, negative conditioning and secondary sampler parameters by default",
+        "applies landscape dimensions only to the main sampler latent, including old square workflows",
+        "does not resize an unrelated Empty*Latent when the sampler uses an img2img branch",
+        "rejects editor graphs and overlapping text nodes",
+        "reaches the correct conditioning through SamplerCustomAdvanced and CFGGuider",
+        "supports BasicGuider conditioning without accidentally selecting CLIP/model text",
+        "keeps the workflow's own resolution and negative text when the caller sets neither",
+        "patches the dual text inputs of SDXL text encoders",
+        "keeps a negative derived from the positive conditioning unless a separate negative is requested"
+      ]
+    },
+    "server/services/comfyui.test.ts": {
+      "scope": "excluded",
+      "reason": "TTS/STT and ComfyUI are explicitly outside the character engine test scope.",
+      "excluded": [
+        "prefers the SaveImage output over previews and downloads its file",
+        "rejects an empty image body instead of treating it as an image",
+        "propagates abort while waiting for a queued job",
+        "reports a completed job that has no image output",
+        "reports ComfyUI HTTP failures",
+        "checks a base path and reports the SDXL positive node without queueing a job"
+      ]
+    },
+    "server/services/dataBackup/archive.test.ts": {
+      "scope": "excluded",
+      "reason": "Standalone upstream host, SQLite administration, account, backup/update or speech process outside the character/chat API.",
+      "excluded": [
+        "round-trips files without a password",
+        "encrypts with a password, rejects a wrong one early and detects tampering",
+        "refuses entries that would escape the destination",
+        "rejects truncated archives and files that are not backups"
+      ]
+    },
+    "server/services/llamaCppApi.test.ts": {
+      "scope": "target",
+      "targets": {
+        "normalizes OpenAI-compatible base URLs to the native server root": {
+          "rust": "crates/core/tests/vellium_inference.rs::normalize_native_server_root"
+        },
+        "reports loading router models, slots, props, and launch args": {
+          "rust": "crates/core/tests/vellium_inference.rs::loading_router_models_slots_props_and_args"
+        },
+        "marks a normal OpenAI-compatible endpoint as not detected": {
+          "rust": "crates/core/tests/vellium_inference.rs::generic_compatible_endpoint_is_not_native"
+        },
+        "maps Vellium sampler values to llama.cpp request fields": {
+          "rust": "crates/core/tests/vellium_inference.rs::sampler_values_map_to_native_fields"
+        },
+        "honors per-field llama.cpp request forwarding policy": {
+          "rust": "crates/core/tests/vellium_inference.rs::native_forwarding_respects_each_field"
+        }
+      }
+    },
+    "server/services/localInference.test.ts": {
+      "scope": "target",
+      "targets": {
+        "uses automatic language detection when no language is configured": {
+          "rust": "crates/core/tests/vellium_inference.rs::whisper_auto_language_by_default"
+        },
+        "passes a configured recognition language to whisper-cli": {
+          "rust": "crates/core/tests/vellium_inference.rs::whisper_configured_language"
+        },
+        "falls back to automatic detection for invalid language values": {
+          "rust": "crates/core/tests/vellium_inference.rs::whisper_invalid_language_falls_back_to_auto"
+        }
+      }
+    },
+    "server/services/mcp.test.ts": {
+      "scope": "excluded",
+      "reason": "Excluded upstream subsystem (novels, live avatar, plugins/MCP or agent workspace).",
+      "excluded": [
+        "blocks Node inline-eval flags with attached values",
+        "continues to block separated Node inline-eval flags",
+        "blocks Deno's eval subcommand and permits regular script launches",
+        "blocks inline-code bypasses found in the security audit",
+        "keeps ordinary MCP launches working",
+        "blocks environment variables that inject code into allowed launchers"
+      ]
+    },
+    "server/services/pluginSecurity.test.ts": {
+      "scope": "excluded",
+      "reason": "Excluded upstream subsystem (novels, live avatar, plugins/MCP or agent workspace).",
+      "excluded": [
+        "keeps only supported JSON-like values",
+        "caps strings and arrays",
+        "rejects non-object patches",
+        "drops dangerous object keys",
+        "returns stricter CSP for html assets",
+        "forces an opaque origin for plugin documents opened outside the sandboxed iframe"
+      ]
+    },
+    "server/services/plugins.test.ts": {
+      "scope": "excluded",
+      "reason": "Excluded upstream subsystem (novels, live avatar, plugins/MCP or agent workspace).",
+      "excluded": [
+        "pins plugin host messaging to the embedding parent origin and parent frame",
+        "rejects traversal, drive paths, dot segments, and reserved manifests",
+        "keeps normal nested plugin assets valid"
+      ]
+    },
+    "server/services/promptCache.test.ts": {
+      "scope": "target",
+      "targets": {
+        "never sends unsupported caching parameters to generic compatible endpoints or other callers": {
+          "rust": "crates/core/tests/vellium_inference.rs::cache_requires_opt_in_and_supported_host"
+        },
+        "enables supported explicit caching and stable routing without changing message bytes": {
+          "rust": "crates/core/tests/vellium_inference.rs::explicit_cache_and_routing_hints"
+        },
+        "reports unknown usage honestly and reads native DeepSeek cache usage": {
+          "rust": "crates/core/tests/vellium_inference.rs::unknown_usage_and_native_cache_hits"
+        }
+      }
+    },
+    "server/services/providerHttp.test.ts": {
+      "scope": "target",
+      "targets": {
+        "uses fresh connections and waits for a temporarily unavailable model": {
+          "rust": "crates/core/tests/vellium_transport.rs::model_loading"
+        },
+        "retries safe connection failures": {
+          "rust": "crates/core/tests/vellium_transport.rs::safe_connection_failure"
+        },
+        "retries a temporary macOS local-network EHOSTDOWN failure": {
+          "rust": "crates/core/tests/vellium_transport.rs::local_network_host_down"
+        },
+        "does not repeat ambiguous socket failures against public billable providers": {
+          "rust": "crates/core/tests/vellium_transport.rs::ambiguous_public_failure"
+        },
+        "reports the underlying network cause instead of a bare fetch failed": {
+          "rust": "crates/core/tests/vellium_transport.rs::connection_cause"
+        }
+      }
+    },
+    "server/services/providerSession.test.ts": {
+      "scope": "target",
+      "targets": {
+        "recognizes only OpenCode Go endpoints": {
+          "rust": "crates/core/tests/vellium_transport.rs::open_code_endpoints"
+        },
+        "sends a stable per-conversation session and a Vellium user agent to OpenCode Go only": {
+          "rust": "crates/core/tests/vellium_transport.rs::stable_conversation_identity"
+        },
+        "keeps caller-provided values": {
+          "rust": "crates/core/tests/vellium_transport.rs::caller_headers_win"
+        },
+        "keeps the scope across awaits inside fetchProviderResponse": {
+          "rust": "crates/core/tests/vellium_transport.rs::identity_across_awaits",
+          "host": "tests/character_engine/test_vellium_host_b2_adapter.py::test_the_speaker_scope_survives_awaits_inside_the_real_provider_adapter",
+          "extra_host": "tests/character_engine/test_vellium_provider_window.py::test_nested_conversation_dispatch_restores_outer_scope_and_retires_copied_tasks"
+        }
+      }
+    },
+    "server/services/providerStore.guard.test.ts": {
+      "scope": "excluded",
+      "reason": "Provider key and proxy storage is provider administration: AoiTalk reads credentials only through its existing provider configuration; the character engine has no provider store or SQL over provider rows (same reason as the createApp provider key storage exclusion).",
+      "excluded": [
+        "reads provider API keys and proxy URLs only through the decrypting provider store"
+      ]
+    },
+    "server/services/requestSecurity.test.ts": {
+      "scope": "excluded",
+      "reason": "Host request policy or system trust configuration outside the core dependency closure.",
+      "excluded": [
+        "accepts bounded text and multimodal content",
+        "rejects unsupported roles",
+        "rejects oversized message lists",
+        "normalizes and trims prompts",
+        "drops dangerous keys and enforces payload size",
+        "rejects oversized samplerConfig"
+      ]
+    },
+    "server/services/requestTimeout.test.ts": {
+      "scope": "target",
+      "targets": {
+        "does not create a timer when the timeout is disabled": {
+          "rust": "crates/core/tests/vellium_transport.rs::disabled_timer"
+        },
+        "aborts with a useful error and can be disposed": {
+          "rust": "crates/core/tests/vellium_transport.rs::useful_timeout_and_disposal"
+        }
+      }
+    },
+    "server/services/runtimeTuning.test.ts": {
+      "scope": "target",
+      "targets": {
+        "supplies stable defaults for old settings payloads": {
+          "rust": "crates/core/tests/vellium_inference.rs::runtime_defaults_for_old_settings"
+        },
+        "clamps invalid and excessive values": {
+          "rust": "crates/core/tests/vellium_inference.rs::runtime_tuning_clamps_invalid_and_excessive_values"
+        }
+      }
+    },
+    "server/services/secretFields.test.ts": {
+      "scope": "mixed",
+      "reason": "Provider adapter headers and proxy URLs are provider administration: AoiTalk stores provider credentials in its existing provider settings through field_crypto, and the character engine never receives or stores them (same reason as the createApp provider key storage exclusion).",
+      "excluded": [
+        "stores MCP env encrypted and round-trips masked echoes",
+        "encrypts adapter header values and masks only secret ones",
+        "seals proxy URLs and keeps the stored value for a masked echo"
+      ],
+      "targets": {
+        "recognises credential-bearing names": {
+          "rust": "crates/core/tests/vellium_configuration.rs::identifies_sensitive_names"
+        },
+        "masks URL credentials only": {
+          "rust": "crates/core/tests/vellium_configuration.rs::masks_url_credentials_only"
+        },
+        "refuses ciphertext submitted by a client": {
+          "rust": "crates/core/tests/vellium_configuration.rs::rejects_client_envelopes"
+        },
+        "walks every stored settings secret and reports changes": {
+          "rust": "crates/core/tests/vellium_configuration.rs::walks_stored_secret_fields"
+        }
+      }
+    },
+    "server/services/secretVault.test.ts": {
+      "scope": "target",
+      "targets": {
+        "round-trips secrets with a private key file created on first use": {
+          "rust": "crates/core/tests/vellium_configuration.rs::delegates_protected_round_trip",
+          "host": "tests/character_engine/test_vellium_host_b2_secrets.py::test_round_trips_secrets_with_a_private_key_created_on_first_use"
+        },
+        "passes legacy plaintext and empty values through": {
+          "rust": "crates/core/tests/vellium_configuration.rs::legacy_plaintext_and_empty_values"
+        },
+        "never overwrites an existing key file and returns empty for tampered or foreign ciphertext": {
+          "rust": "crates/core/tests/vellium_configuration.rs::rejects_invalid_or_foreign_host_responses",
+          "host": "tests/character_engine/test_vellium_host_b2_secrets.py::test_never_overwrites_an_existing_key_and_rejects_tampered_or_foreign_ciphertext",
+          "note": "AoiTalk は改ざん・他鍵の暗号文で空文字ではなくサニタイズ済みの FieldCryptoError を返す（失敗を空の秘密として扱わない）。"
+        },
+        "rejects malformed configured keys instead of silently generating new ones": {
+          "rust": "crates/core/tests/vellium_configuration.rs::host_failure_does_not_generate_replacement",
+          "host": "tests/character_engine/test_vellium_host_b2_secrets.py::test_rejects_malformed_configured_keys_instead_of_generating_new_ones"
+        }
+      }
+    },
+    "server/services/settingsSecrets.test.ts": {
+      "scope": "excluded",
+      "reason": "TTS/STT and ComfyUI are explicitly outside the character engine test scope.",
+      "excluded": [
+        "masks TTS and STT keys in outgoing payloads",
+        "keeps the stored secret when a client echoes the masked value",
+        "reuses a stored discovery key only for the endpoint it was saved for"
+      ]
+    },
+    "server/services/speechToText.test.ts": {
+      "scope": "excluded",
+      "reason": "TTS/STT and ComfyUI are explicitly outside the character engine test scope.",
+      "excluded": [
+        "normalizes OpenAI-compatible base URLs without duplicating the API path",
+        "rejects malformed and oversized audio before making an outbound request",
+        "sends a multipart Whisper-compatible transcription request"
+      ]
+    },
+    "server/services/systemCaTrust.test.ts": {
+      "scope": "excluded",
+      "reason": "Host request policy or system trust configuration outside the core dependency closure.",
+      "excluded": [
+        "preserves existing roots and adds system-trusted roots",
+        "does not replace the CA set when system roots are already active",
+        "remains compatible with Node runtimes that lack the system CA APIs",
+        "keeps startup resilient when the operating-system store cannot be read"
+      ]
+    },
+    "server/services/teraTtsProcess.test.ts": {
+      "scope": "excluded",
+      "reason": "TTS/STT and ComfyUI are explicitly outside the character engine test scope.",
+      "excluded": [
+        "encodes Cyrillic requests as UTF-8 bytes",
+        "reuses one loaded child process for consecutive WAV requests",
+        "forwards native 44.1 kHz PCM chunks without turning them into WAV files"
+      ]
+    },
+    "server/services/unifiedGeneration.test.ts": {
+      "scope": "target",
+      "targets": {
+        "sends the schema through the OpenAI-compatible transport and leaves ordinary calls unchanged": {
+          "rust": "crates/core/tests/vellium_generation.rs::structured_and_ordinary"
+        },
+        "falls back exactly once on an explicit schema rejection, preserving messages and sampling": {
+          "rust": "crates/core/tests/vellium_generation.rs::single_schema_retry"
+        },
+        "does not downgrade on auth/model errors or a successful but malformed answer": {
+          "rust": "crates/core/tests/vellium_generation.rs::no_downgrade_for_unrelated_errors"
+        },
+        "does not repeat a failed fallback or a schema request without fallback authorization": {
+          "rust": "crates/core/tests/vellium_generation.rs::retry_authorization_and_limit"
+        }
+      }
+    },
+    "server/services/workspaceCommandPolicy.test.ts": {
+      "scope": "excluded",
+      "reason": "Excluded upstream subsystem (novels, live avatar, plugins/MCP or agent workspace).",
+      "excluded": [
+        "detects clustered and alternate inline-eval flags",
+        "auto-approves read-only commands confined to the workspace",
+        "requires confirmation for anything that can execute code or leave the workspace",
+        "rejects auto-approval when cwd escapes the workspace",
+        "blocks inline interpreter bypasses when shell commands are disabled",
+        "protects .git metadata from workspace edit tools",
+        "strips server credentials from command environments"
+      ]
+    },
+    "server/services/workspaceTools.test.ts": {
+      "scope": "excluded",
+      "reason": "Excluded upstream subsystem (novels, live avatar, plugins/MCP or agent workspace).",
+      "excluded": [
+        "blocks reads through symlinks that resolve outside the workspace",
+        "blocks writes through symlinked parent directories outside the workspace"
+      ]
+    }
+  }
+}

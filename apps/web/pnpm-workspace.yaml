@@ -1,0 +1,21 @@
+# edition:personal begin voice
+packages:
+  - '.'
+  - 'src/features/local-tts'
+# edition:personal end voice
+permissions:
+  solid-js:
+    skills: false
+  '@solidjs/web':
+    skills: false
+  '@solidjs/diagnostics':
+    skills: false
+# CodeMirror extensions share state and view identity across modules.
+overrides:
+  '@codemirror/state': '6.6.0'
+  '@codemirror/view': '6.41.0'
+  '@codemirror/lint': '6.9.5'
+# edition:personal begin voice
+minimumReleaseAgeExclude:
+  - chibi-runtime@0.6.0
+# edition:personal end voice

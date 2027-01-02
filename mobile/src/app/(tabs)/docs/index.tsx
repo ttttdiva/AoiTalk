@@ -1,3 +1,4 @@
+import { workspacePalette } from "../../../components/workspace-palette";
 /**
  * Docs 一覧画面
  *
@@ -34,6 +35,8 @@ import {
 import { useFocusEffect, usePathname, useRouter } from "expo-router";
 import { ScreenHeader, type ScreenHeaderInteractionEvent } from "../../../components/screen-header";
 import { RichTitle } from "../../../components/docs/rich-title";
+import { DocsSupertagBrowser } from "../../../components/docs/docs-cards";
+import { SupertagAppsBrowser } from "../../../components/docs/supertag-apps-browser";
 import { ClipIngestDialog } from "../../../components/docs/clip-ingest-dialog";
 import { createDocsListLayoutTrace, type DocsListLayoutSnapshot } from "../../../components/docs/list-layout-trace";
 import { runDocsSyncDiagnostic, type DocsSyncDiagnosticSnapshot } from "../../../sync/api";
@@ -55,6 +58,7 @@ import {
   saveDocsRootSnapshot,
 } from "../../../repositories/docs-root-snapshot";
 import { docsApi } from "../../../lib/docs-api";
+import { fetchApi } from "../../../lib/api-client";
 import { useNetworkStore } from "../../../stores/network";
 import { useSyncStatusStore } from "../../../stores/sync-status";
 import {
@@ -821,6 +825,15 @@ export default function DocsListScreen() {
     ? `user:${auth.user.user_id}`
     : `${auth.authState}:${authIdentityUnknown ? "unknown" : "none"}`;
   const docsRootSnapshotUserId = auth.user?.user_id ?? null;
+  const [rosterPersonal, setRosterPersonal] = useState(false);
+  useEffect(() => {
+    let active = true;
+    setRosterPersonal(false);
+    void fetchApi<{ profile: string }>("/api/capabilities")
+      .then((result) => { if (active) setRosterPersonal(result.profile === "personal"); })
+      .catch(() => { if (active) setRosterPersonal(false); });
+    return () => { active = false; };
+  }, [authIdentityKey, auth.authServerFingerprint]);
   const creatingRef = useRef(false);
   const [creating, setCreating] = useState(false);
   // AoiTalk may be reachable on the current LAN even when Android reports no
@@ -832,8 +845,18 @@ export default function DocsListScreen() {
   const [searchVisible, setSearchVisible] = useState(false);
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<SearchResult[]>([]);
+  const [searchLoading, setSearchLoading] = useState(false);
+  const searchRequestRef = useRef(0);
+  useLayoutEffect(() => {
+    setQuery("");
+    setResults([]);
+    setSearchLoading(false);
+    return () => { searchRequestRef.current += 1; };
+  }, [authIdentityKey, auth.authServerFingerprint]);
   const [busyToday, setBusyToday] = useState(false);
   const [clipIngestVisible, setClipIngestVisible] = useState(false);
+  const [tagBrowserVisible, setTagBrowserVisible] = useState(false);
+  const [supertagAppsVisible, setSupertagAppsVisible] = useState(false);
   const [hasRead, setHasRead] = useState(false);
   const [rootSnapshotDisplayed, setRootSnapshotDisplayed] = useState(false);
   const [readError, setReadError] = useState<string | null>(null);
@@ -1913,41 +1936,38 @@ export default function DocsListScreen() {
 
   const runSearch = useCallback(
     async (value: string) => {
+      const requestId = ++searchRequestRef.current;
+      const isCurrent = () => requestId === searchRequestRef.current;
       const q = value.trim();
-      if (!q) {
-        setResults([]);
-        return;
-      }
+      setResults([]);
+      setSearchLoading(Boolean(q));
+      if (!q) return;
+
       try {
         if (online) {
-          const hits = await docsApi.search(q);
-          setResults(
-            hits.map((hit) => ({
+          const hits = await docsApi.search(q).catch(() => null);
+          if (!isCurrent()) return;
+          if (hits !== null) {
+            setResults(hits.map((hit) => ({
               id: hit.id,
               title: hit.title,
               subtitle: hit.parent_title ?? undefined,
-            })),
-          );
-        } else {
-          const rows = await docsRepo.searchLocal(q);
-          setResults(
-            rows.map((row) => ({
-              id: row.id,
-              title: row.title,
-              subtitle: row.description ?? undefined,
-            })),
-          );
+            })));
+            return;
+          }
         }
+
+        const rows = await docsRepo.searchLocal(q);
+        if (!isCurrent()) return;
+        setResults(rows.map((row) => ({
+          id: row.id,
+          title: row.title,
+          subtitle: row.description ?? undefined,
+        })));
       } catch {
-        // オフライン等の失敗時はローカル検索へフォールバック
-        try {
-          const rows = await docsRepo.searchLocal(q);
-          setResults(
-            rows.map((row) => ({ id: row.id, title: row.title })),
-          );
-        } catch {
-          setResults([]);
-        }
+        // Keep the current search empty if the local lookup also fails.
+      } finally {
+        if (isCurrent()) setSearchLoading(false);
       }
     },
     [online],
@@ -1983,19 +2003,19 @@ export default function DocsListScreen() {
 
   const openToday = async () => {
     if (busyToday) return;
+    // Match the FastAPI and Web Docs Today calendar even on devices outside Japan.
+    const parts = new Intl.DateTimeFormat("en-CA", {
+      timeZone: "Asia/Tokyo", year: "numeric", month: "2-digit", day: "2-digit",
+    }).formatToParts(new Date());
+    const part = (type: Intl.DateTimeFormatPartTypes) => parts.find((value) => value.type === type)?.value;
+    const today = `${part("year")}-${part("month")}-${part("day")}`;
     setBusyToday(true);
     try {
-      const result = await docsApi.today();
+      const result = await docsApi.today(today);
       openNode(result.node.id);
     } catch {
       // オフライン時はローカルキャッシュ済みの Day ノードへフォールバックする。
       // 新規作成はサーバ ensure が重複排除を担うためオフラインでは行わない。
-      const now = new Date();
-      const today = [
-        now.getFullYear(),
-        String(now.getMonth() + 1).padStart(2, "0"),
-        String(now.getDate()).padStart(2, "0"),
-      ].join("-");
       const cached = await docsRepo.findDayNode(today).catch(() => null);
       if (cached) {
         openNode(cached.id);
@@ -2019,10 +2039,13 @@ export default function DocsListScreen() {
         onSettingsInteraction={diagnosticsExpanded ? recordSettingsInteraction : undefined}
         right={
           <>
+            {rosterPersonal ? <IconButton icon="account-group-outline" accessibilityLabel="アカウント名簿" onPress={() => router.push("/(tabs)/docs/roster")} /> : null}
+            <IconButton icon="view-grid-outline" accessibilityLabel="スーパータグ" onPress={() => setSupertagAppsVisible(true)} />
+            <IconButton icon="tag-multiple" accessibilityLabel="タグから探す" onPress={() => setTagBrowserVisible(true)} />
             <IconButton
               icon="tray-arrow-down"
               size={22}
-              iconColor="#a6adc8"
+              iconColor={workspacePalette.muted}
               style={styles.headerIcon}
               accessibilityLabel="クリップ取り込み"
               onPress={() => setClipIngestVisible(true)}
@@ -2030,21 +2053,18 @@ export default function DocsListScreen() {
             <IconButton
               icon={searchVisible ? "magnify-close" : "magnify"}
               size={22}
-              iconColor="#a6adc8"
+              iconColor={workspacePalette.muted}
               style={styles.headerIcon}
               accessibilityLabel={searchVisible ? "Docs検索を閉じる" : "Docsを検索"}
               onPress={() => {
                 setSearchVisible((prev) => !prev);
-                if (searchVisible) {
-                  setQuery("");
-                  setResults([]);
-                }
+                if (searchVisible) handleQueryChange("");
               }}
             />
             <IconButton
               icon="calendar-today"
               size={22}
-              iconColor="#a6adc8"
+              iconColor={workspacePalette.muted}
               style={styles.headerIcon}
               accessibilityLabel="今日のページを開く"
               disabled={busyToday}
@@ -2098,7 +2118,11 @@ export default function DocsListScreen() {
           )}
           ListEmptyComponent={
             <View style={styles.center}>
-              <Text style={styles.emptyText}>該当するページがありません</Text>
+              {searchLoading ? (
+                <ActivityIndicator color="#7c3aed" accessibilityLabel="Docsを検索中" />
+              ) : (
+                <Text style={styles.emptyText}>該当するページがありません</Text>
+              )}
             </View>
           }
         />
@@ -2316,7 +2340,7 @@ export default function DocsListScreen() {
         icon="plus"
         style={styles.fab}
         onPress={() => void createPage()}
-        color="#cdd6f4"
+        color={workspacePalette.text}
       />
       <ClipIngestDialog
         visible={clipIngestVisible}
@@ -2326,18 +2350,20 @@ export default function DocsListScreen() {
           openNode(nodeId);
         }}
       />
+      <SupertagAppsBrowser key={JSON.stringify([authIdentityKey, auth.authServerFingerprint, authNeedsReauth, authIsAnonymous])} visible={supertagAppsVisible} onClose={() => setSupertagAppsVisible(false)} onOpen={openNode} onOpenRoster={rosterPersonal ? () => router.push("/(tabs)/docs/roster") : undefined} />
+      <DocsSupertagBrowser key={authIdentityKey} visible={tagBrowserVisible} onClose={() => setTagBrowserVisible(false)} onOpen={openNode} />
       <DocsListLayoutInspector snapshot={layoutSnapshot} onDismiss={() => setLayoutSnapshot(null)} />
     </View>
   );
 }
 
 const styles = StyleSheet.create({
-  container: { flex: 1, backgroundColor: "#11111b" },
+  container: { flex: 1, backgroundColor: workspacePalette.background },
   headerIcon: { margin: 0, width: 44, height: 44, flexShrink: 0 },
   searchRow: {
     paddingHorizontal: 12,
     paddingVertical: 8,
-    backgroundColor: "#181825",
+    backgroundColor: workspacePalette.low,
   },
   center: { flex: 1, alignItems: "center", justifyContent: "center", paddingTop: 60 },
   statusCard: {
@@ -2350,38 +2376,38 @@ const styles = StyleSheet.create({
   notice: {
     paddingHorizontal: 16,
     paddingVertical: 10,
-    backgroundColor: "#181825",
+    backgroundColor: workspacePalette.low,
     borderBottomWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: "#313244",
+    borderBottomColor: workspacePalette.raised,
   },
   syncHint: {
     paddingHorizontal: 14,
     paddingTop: 8,
-    color: "#a6adc8",
+    color: workspacePalette.muted,
     fontSize: 11,
   },
   emptyContainer: { flexGrow: 1 },
-  emptyText: { color: "#a6adc8", fontSize: 16 },
-  emptySubtext: { color: "#585b70", fontSize: 13, marginTop: 4 },
-  diagnosticText: { color: "#6c7086", fontSize: 11, marginTop: 8, textAlign: "center" },
-  diagnostics: { width: "100%", marginTop: 10, backgroundColor: "#181825", borderRadius: 6 },
+  emptyText: { color: workspacePalette.muted, fontSize: 16 },
+  emptySubtext: { color: workspacePalette.dim, fontSize: 13, marginTop: 4 },
+  diagnosticText: { color: workspacePalette.dim, fontSize: 11, marginTop: 8, textAlign: "center" },
+  diagnostics: { width: "100%", marginTop: 10, backgroundColor: workspacePalette.low, borderRadius: 6 },
   diagnosticsToggle: { paddingHorizontal: 10, paddingVertical: 8 },
   diagnosticsAction: { minHeight: 44, justifyContent: "center" },
   diagnosticsToggleText: { color: "#89b4fa", fontSize: 12 },
   diagnosticsDetails: { paddingHorizontal: 10, paddingBottom: 8 },
-  diagnosticsLine: { color: "#a6adc8", fontSize: 11, lineHeight: 17 },
+  diagnosticsLine: { color: workspacePalette.muted, fontSize: 11, lineHeight: 17 },
   diagnosticsPull: { marginTop: 6 },
   statusActions: { flexDirection: "row", gap: 8, marginTop: 12 },
   statusAction: {
     paddingHorizontal: 14,
     paddingVertical: 8,
     borderRadius: 6,
-    backgroundColor: "#313244",
+    backgroundColor: workspacePalette.raised,
   },
-  statusActionText: { color: "#cdd6f4", fontSize: 13 },
-  listItem: { backgroundColor: "#11111b", paddingVertical: 4 },
-  itemDesc: { color: "#a6adc8", fontSize: 12 },
-  divider: { backgroundColor: "#313244" },
+  statusActionText: { color: workspacePalette.text, fontSize: 13 },
+  listItem: { backgroundColor: workspacePalette.background, paddingVertical: 4 },
+  itemDesc: { color: workspacePalette.muted, fontSize: 12 },
+  divider: { backgroundColor: workspacePalette.raised },
   fab: {
     position: "absolute",
     right: 16,

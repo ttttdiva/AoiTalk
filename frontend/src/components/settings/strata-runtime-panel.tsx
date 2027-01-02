@@ -11,7 +11,8 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import type { LocalRuntimeStatus, LocalRuntimeTask, StrataSetupRequest } from "./llm-model-section-types";
+import { strataRuntimePrepared, type LocalRuntimeStatus, type LocalRuntimeTask, type StrataSetupRequest } from "./llm-model-section-types";
+import { HelpPopover } from "@/components/ui/help-popover";
 
 const STARTUP_PHASE_LABELS = {
   loading: "読込準備中",
@@ -43,12 +44,15 @@ export function StrataRuntimePanel({ status, task, busy, onAction, onCancel }: {
   const [ggufDir, setGgufDir] = useState("");
   const [context, setContext] = useState(settings?.context_size ?? 32768);
   const [vision, setVision] = useState(settings?.vision ?? "none");
+  const [mtp, setMtp] = useState(settings?.mtp_enabled === true);
   const [port, setPort] = useState(settings?.port ?? 8080);
   const [managed, setManaged] = useState(settings?.auto_start ?? true);
   const [baseUrl, setBaseUrl] = useState(status?.server.base_url ?? "http://127.0.0.1:8080/v1");
   const [confirmed, setConfirmed] = useState(false);
   const [validationError, setValidationError] = useState("");
   const operatorOnly = settings?.operator_only === true;
+  const offlinePrepare = settings?.offline_prepare === true;
+  const sharedGguf = status?.model === "qwen4-35b-a3b-abliterated-ud-q4-k-xl-strata";
   const activeTask = task && !task.done ? task : null;
   const active = activeTask ?? status;
   const server = status?.server;
@@ -61,7 +65,7 @@ export function StrataRuntimePanel({ status, task, busy, onAction, onCancel }: {
       : server
         ? "loading"
         : "未確認";
-  const setupComplete = Boolean(status?.done && status.prepared);
+  const setupComplete = strataRuntimePrepared(status);
   const startupProgress = startupProgressText(status);
   const showRuntimeStatus = Boolean(
     (busy && activeTask) || startupProgress || serverLabel === "モデル未ロード／読込待ち" || serverLabel === "not_checked",
@@ -73,7 +77,7 @@ export function StrataRuntimePanel({ status, task, busy, onAction, onCancel }: {
       setValidationError("Portは1〜65535の整数で指定してください");
       return;
     }
-    if (action === "setup" && !dataDir.trim()) {
+    if (action === "setup" && !offlinePrepare && !dataDir.trim()) {
       setValidationError("大容量データの保存先を指定してください");
       return;
     }
@@ -85,9 +89,10 @@ export function StrataRuntimePanel({ status, task, busy, onAction, onCancel }: {
       strata: {
         ...(sourceRoot.trim() ? { source_root: sourceRoot.trim() } : {}),
         ...(dataDir.trim() ? { data_dir: dataDir.trim() } : {}),
-        ...(ggufDir.trim() ? { gguf_dir: ggufDir.trim() } : {}),
+        ...((!offlinePrepare || sharedGguf) && ggufDir.trim() ? { gguf_dir: ggufDir.trim() } : {}),
         context_size: context,
         vision,
+        ...(offlinePrepare ? { mtp_enabled: mtp } : {}),
         port,
         auto_start: managed,
       },
@@ -111,23 +116,30 @@ export function StrataRuntimePanel({ status, task, busy, onAction, onCancel }: {
             <label className="block space-y-1">外部API endpoint<Input aria-label="Strata external endpoint" value={baseUrl} onChange={(event) => { setBaseUrl(event.target.value); change(); }} /></label>
           ) : (
             <>
-              <p>{settings?.setup_notice ?? "公式setupはモデル約66〜84GB、MTP約6GB、画像約1GB、Q2_0/AVX-512では追加約40GBを使用します。統合GPUは非対応です"}</p>
-              <label className="block space-y-1">Source folder（空欄は管理領域へ固定source取得）<Input aria-label="Strata source folder" value={sourceRoot} onChange={(event) => { setSourceRoot(event.target.value); change(); }} /></label>
+              {!offlinePrepare && <p>{settings?.setup_notice ?? "公式setupはモデル約66〜84GB、MTP約6GB、画像約1GB、Q2_0/AVX-512では追加約40GBを使用します。統合GPUは非対応です"}</p>}
+              {!offlinePrepare && <label className="block space-y-1">Source folder（空欄は管理領域へ固定source取得）<Input aria-label="Strata source folder" value={sourceRoot} onChange={(event) => { setSourceRoot(event.target.value); change(); }} /></label>}
               <label className="block space-y-1">大容量データ保存先（repository外）<Input aria-label="Strata data folder" placeholder="例: <configured-model-root>\strata" value={dataDir} onChange={(event) => { setDataDir(event.target.value); change(); }} /></label>
-              <label className="block space-y-1">既存GGUF folder（任意・全shard、空欄は保存済み設定を保持）<Input aria-label="Strata GGUF folder" value={ggufDir} onChange={(event) => { setGgufDir(event.target.value); change(); }} /></label>
-              <p className="text-muted-foreground">GGUF指定でも未準備のMTP・依存があれば公式setupが取得します。完全offlineでは準備済みsource/engine/tokenizer/MTP/visionも配置してください</p>
+              {(!offlinePrepare || sharedGguf) && <div className="space-y-1">
+                <label className="flex items-center gap-2" htmlFor="strata-gguf-folder">{sharedGguf ? "共有GGUFフォルダ（SC117、画像・MTPを含む）" : "既存GGUF folder（任意・全shard、空欄は保存済み設定を保持）"}</label>
+                <Input id="strata-gguf-folder" aria-label="Strata GGUF folder" value={ggufDir} onChange={(event) => { setGgufDir(event.target.value); change(); }} />
+              </div>}
+              {!offlinePrepare && <p className="text-muted-foreground">GGUF指定でも未準備のMTP・依存があれば公式setupが取得します。完全offlineでは準備済みsource/engine/tokenizer/MTP/visionも配置してください</p>}
               <div className="grid gap-2 sm:grid-cols-3">
                 <label className="space-y-1">Context<Select value={String(context)} onValueChange={(value) => { if (value) { setContext(Number(value)); change(); } }}><SelectTrigger aria-label="Strata context" className="w-full"><SelectValue /></SelectTrigger><SelectContent>{[8192, 32768, 65536, 131072, 262144].map((value) => <SelectItem key={value} value={String(value)}>{value}</SelectItem>)}</SelectContent></Select></label>
-                <label className="space-y-1">Vision<Select value={vision} onValueChange={(value) => { if (value === "none" || value === "cpu" || value === "gpu") { setVision(value); change(); } }}><SelectTrigger aria-label="Strata vision" className="w-full"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="none">OFF</SelectItem><SelectItem value="cpu">CPU（AMD HIP）</SelectItem><SelectItem value="gpu">GPU（NVIDIA）</SelectItem></SelectContent></Select></label>
+                <label className="space-y-1">Vision<Select value={vision} onValueChange={(value) => { if (value === "none" || value === "cpu" || value === "gpu") { setVision(value); change(); } }}><SelectTrigger aria-label="Strata vision" className="w-full"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="none">OFF</SelectItem><SelectItem value="cpu">{offlinePrepare ? "CPU" : "CPU（AMD HIP）"}</SelectItem>{!sharedGguf && <SelectItem value="gpu">GPU（NVIDIA）</SelectItem>}</SelectContent></Select></label>
                 <label className="space-y-1">Port<Input aria-label="Strata port" type="number" value={port} min={1} max={65535} onChange={(event) => { setPort(Number(event.target.value)); change(); }} /></label>
               </div>
-              <label className="flex items-start gap-2"><Checkbox checked={confirmed} onCheckedChange={(checked) => setConfirmed(checked === true)} />公式setupによるソフトウェア導入と大容量downloadを確認しました（Windows: START-HERE.bat / Linux: setup.sh）</label>
+              {offlinePrepare && <label className="flex items-center gap-2"><Checkbox checked={mtp} onCheckedChange={(checked) => { setMtp(checked === true); change(); }} />{sharedGguf ? "Unsloth Q8_0 MTPを使用" : "モデル付属のMTPを使用"}</label>}
+              <div className="flex items-center gap-2">
+                <label className="flex items-start gap-2"><Checkbox checked={confirmed} onCheckedChange={(checked) => setConfirmed(checked === true)} />{offlinePrepare ? "配置済みモデルの起動設定を生成する" : "公式setupによるソフトウェア導入と大容量downloadを確認しました（Windows: START-HERE.bat / Linux: setup.sh）"}</label>
+                {offlinePrepare && <HelpPopover label="ローカル準備">{settings?.setup_notice}</HelpPopover>}
+              </div>
             </>
           )}
-          <p className="text-muted-foreground">Context/Visionの変更は公式setupで適用します。既に準備したoffline runtimeは設定保存で接続できます</p>
+          {!offlinePrepare && <p className="text-muted-foreground">Context/Visionの変更は公式setupで適用します。既に準備したoffline runtimeは設定保存で接続できます</p>}
           <div className="flex flex-wrap gap-2">
             {managed && <Button type="button" size="sm" variant="outline" onClick={() => void submit("configure")}>設定保存 / 準備済みruntimeへ接続</Button>}
-            <Button type="button" size="sm" disabled={managed && (!confirmed || !dataDir.trim())} onClick={() => void submit(managed ? "setup" : "configure")}>{managed ? "初回セットアップ / 再試行" : "外部接続設定を保存"}</Button>
+            <Button type="button" size="sm" disabled={managed && (!confirmed || (!offlinePrepare && !dataDir.trim()))} onClick={() => void submit(managed ? "setup" : "configure")}>{managed ? (offlinePrepare ? "ローカル準備 / 再試行" : "初回セットアップ / 再試行") : "外部接続設定を保存"}</Button>
             {settings?.auto_start && status?.prepared && <Button type="button" size="sm" variant="outline" onClick={() => void onAction({ action: "start" })}>起動</Button>}
             {settings?.auto_start && status?.server.ready && <Button type="button" size="sm" variant="outline" onClick={() => void onAction({ action: "stop" })}>停止</Button>}
           </div>
@@ -145,10 +157,10 @@ export function StrataRuntimePanel({ status, task, busy, onAction, onCancel }: {
           : startupProgress
             ? `Strata ${startupProgress}。`
           : `Server: ${serverLabel}。`}
-        {busy && " 公式setupの進捗は logs/models/strata-setup.log に記録します"}
+        {busy && " 準備の進捗は logs/models/strata-setup.log に記録します"}
       </p>}
       {(validationError || active?.error) && <p role="alert" className="text-destructive">{validationError || active?.reason || active?.error}</p>}
-      {active?.status === "failed" && <p>部分downloadは公式setupが再利用します。同じ保存先で再試行してください</p>}
+      {active?.status === "failed" && !offlinePrepare && <p>部分downloadは公式setupが再利用します。同じ保存先で再試行してください</p>}
     </section>
   );
 }

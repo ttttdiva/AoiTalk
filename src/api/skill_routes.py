@@ -4,12 +4,14 @@ Skills API Routes
 スキルの一覧取得・詳細・作成・更新・削除を提供する REST API。
 """
 import logging
-from typing import Any, Dict, Optional, List
+from typing import Any, Awaitable, Dict, Optional, List
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, Depends, Request
-from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from src.api.operations import Operations, Depends
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+from pydantic import BaseModel
 
 logger = logging.getLogger(__name__)
 
@@ -39,29 +41,15 @@ class UpdateSkillRequest(BaseModel):
     parameters: Optional[dict] = None
 
 
-class CreateSkillProposalRequest(BaseModel):
-    operation: str
-    target_scope: str
-    target_name: str
-    project_id: Optional[str] = None
-    reason_type: str = "manual"
-    proposed_content: Dict[str, Any]
-    receipt_id: Optional[str] = None
-    evidence: List[Dict[str, Any]] = Field(default_factory=list)
-    provenance: Dict[str, Any] = Field(default_factory=dict)
-    idempotency_key: Optional[str] = None
-
-
 class UpdateSkillProposalRequest(BaseModel):
     proposed_content: Dict[str, Any]
-    provenance: Dict[str, Any] = Field(default_factory=dict)
 
 
-class RejectSkillProposalRequest(BaseModel):
-    reason: Optional[str] = None
+class UpdateSkillSuggestionSettingsRequest(BaseModel):
+    enabled: bool
 
 
-def create_skill_router(require_auth, get_current_user=None) -> APIRouter:
+def create_skill_router(require_auth, get_current_user=None) -> Operations:
     """スキルAPI ルーターを作成
 
     Args:
@@ -70,7 +58,7 @@ def create_skill_router(require_auth, get_current_user=None) -> APIRouter:
     Returns:
         APIRouter
     """
-    router = APIRouter(prefix="/api/skills", tags=["skills"])
+    router = Operations(prefix="/api/skills", tags=["skills"])
 
     # ``WebChatServer`` passes its bound ``_get_user_info_from_request`` method.
     # That method intentionally returns no principal in auth-disabled mode,
@@ -121,29 +109,64 @@ def create_skill_router(require_auth, get_current_user=None) -> APIRouter:
             raise HTTPException(status_code=401, detail="認証が必要です")
         return str(actor_id)
 
-    def translate_skill_learning_error(exc: Exception) -> HTTPException:
+    async def load_own_skills(request: Request) -> Optional[str]:
+        """本人専用スキルを読み込み、その所有者キーを返す。"""
+        from ..services.user_skill_scope import skill_owner_key
+        from ..skills.loader import load_user_skills
+
+        try:
+            owner = skill_owner_key(await actor_id_for_request(request))
+        except HTTPException:
+            return None
+        if owner:
+            load_user_skills(owner)
+        return owner
+
+    def suggestion_service():
+        from ..services.skill_suggestion_service import get_skill_suggestion_service
+
+        return get_skill_suggestion_service()
+
+    async def suggestion_owner(request: Request) -> str:
+        """頻出依頼のスキル提案を使える本人。会社版だけの機能で、個人版では存在しない扱いにする。"""
+        from ..features import Features
+        from ..services.user_skill_scope import skill_owner_key
+
+        if not Features.is_enterprise():
+            raise HTTPException(status_code=404, detail="Not Found")
+        owner = skill_owner_key(await actor_id_for_request(request))
+        if not owner:
+            raise HTTPException(status_code=403, detail="このユーザーでは利用できません")
+        return owner
+
+    async def proposal_result(operation: Awaitable[dict[str, Any]]) -> JSONResponse:
         from ..services.skill_learning_service import (
             SkillLearningConflict,
-            SkillLearningForbidden,
             SkillLearningNotFound,
             SkillLearningStale,
             SkillLearningValidationError,
         )
 
-        if isinstance(exc, SkillLearningStale):
-            return HTTPException(
-                status_code=409,
-                detail={"message": str(exc), "proposal": exc.proposal},
-            )
-        if isinstance(exc, SkillLearningValidationError):
-            return HTTPException(status_code=400, detail=str(exc))
-        if isinstance(exc, SkillLearningForbidden):
-            return HTTPException(status_code=403, detail=str(exc))
-        if isinstance(exc, SkillLearningNotFound):
-            return HTTPException(status_code=404, detail=str(exc))
-        if isinstance(exc, SkillLearningConflict):
-            return HTTPException(status_code=409, detail=str(exc))
-        return HTTPException(status_code=500, detail="Skill learning operation failed")
+        try:
+            return JSONResponse(content={"success": True, "proposal": await operation})
+        except SkillLearningStale as exc:
+            raise HTTPException(
+                status_code=409, detail={"message": str(exc), "proposal": exc.proposal}
+            ) from exc
+        except SkillLearningConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except SkillLearningValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except SkillLearningNotFound as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            logger.exception("Skill proposal operation failed")
+            raise HTTPException(status_code=500, detail="Skill proposal operation failed") from exc
+
+    def proposal_service():
+        from ..services.skill_learning_service import SkillLearningService
+
+        return SkillLearningService()
 
     @router.get("")
     async def list_skills(request: Request, project_id: Optional[str] = None, _=Depends(require_auth)):
@@ -155,7 +178,8 @@ def create_skill_router(require_auth, get_current_user=None) -> APIRouter:
             registry = get_skill_registry()
             if project_id:
                 load_project_skills(project_id)
-            skills = [s.to_dict() for s in registry.get_all(project_id)]
+            owner = await load_own_skills(request)
+            skills = [s.to_dict() for s in registry.get_all(project_id, user_id=owner)]
             return JSONResponse(content={"success": True, "skills": skills})
         except HTTPException:
             raise
@@ -164,83 +188,14 @@ def create_skill_router(require_auth, get_current_user=None) -> APIRouter:
             raise HTTPException(status_code=500, detail=str(e))
 
     @router.get("/proposals")
-    async def list_skill_proposals(
-        request: Request,
-        status: Optional[str] = None,
-        project_id: Optional[str] = None,
-        limit: int = 100,
-        _=Depends(require_auth),
-    ):
-        from ..services.skill_learning_service import SkillLearningService
-
-        actor_id = await actor_id_for_request(request)
+    async def list_skill_proposals(request: Request, limit: int = 100, _=Depends(require_auth)):
+        owner = await suggestion_owner(request)
         try:
-            proposals = await SkillLearningService().list_proposals(
-                actor_id=actor_id,
-                status=status,
-                project_id=project_id,
-                limit=limit,
-            )
-            return JSONResponse(content={"success": True, "proposals": proposals})
-        except HTTPException:
-            raise
+            proposals = await proposal_service().list_proposals(actor_id=owner, limit=limit)
         except Exception as exc:
             logger.exception("Skill proposal list failed")
-            raise translate_skill_learning_error(exc) from exc
-
-    @router.post("/proposals")
-    async def create_skill_proposal(
-        req: CreateSkillProposalRequest,
-        request: Request,
-        _=Depends(require_auth),
-    ):
-        from ..services.skill_learning_service import SkillLearningService
-
-        actor_id = await actor_id_for_request(request)
-        try:
-            proposal = await SkillLearningService().create_proposal(
-                actor_id=actor_id,
-                operation=req.operation,
-                target_scope=req.target_scope,
-                target_name=req.target_name,
-                project_id=req.project_id,
-                reason_type=req.reason_type,
-                proposed_content=req.proposed_content,
-                receipt_id=req.receipt_id,
-                evidence=req.evidence,
-                provenance=req.provenance,
-                idempotency_key=req.idempotency_key,
-            )
-            return JSONResponse(
-                content={"success": True, "proposal": proposal},
-                status_code=201,
-            )
-        except HTTPException:
-            raise
-        except Exception as exc:
-            logger.exception("Skill proposal create failed")
-            raise translate_skill_learning_error(exc) from exc
-
-    @router.get("/proposals/{proposal_id}")
-    async def get_skill_proposal(
-        proposal_id: str,
-        request: Request,
-        _=Depends(require_auth),
-    ):
-        from ..services.skill_learning_service import SkillLearningService
-
-        actor_id = await actor_id_for_request(request)
-        try:
-            proposal = await SkillLearningService().get_proposal(
-                proposal_id,
-                actor_id=actor_id,
-            )
-            return JSONResponse(content={"success": True, "proposal": proposal})
-        except HTTPException:
-            raise
-        except Exception as exc:
-            logger.exception("Skill proposal get failed")
-            raise translate_skill_learning_error(exc) from exc
+            raise HTTPException(status_code=500, detail="提案を取得できません") from exc
+        return JSONResponse(content={"success": True, "proposals": proposals})
 
     @router.put("/proposals/{proposal_id}")
     async def revise_skill_proposal(
@@ -249,140 +204,57 @@ def create_skill_router(require_auth, get_current_user=None) -> APIRouter:
         request: Request,
         _=Depends(require_auth),
     ):
-        from ..services.skill_learning_service import SkillLearningService
-
-        actor_id = await actor_id_for_request(request)
-        try:
-            proposal = await SkillLearningService().revise_proposal(
-                proposal_id,
-                actor_id=actor_id,
-                proposed_content=req.proposed_content,
-                provenance=req.provenance,
-            )
-            return JSONResponse(content={"success": True, "proposal": proposal})
-        except HTTPException:
-            raise
-        except Exception as exc:
-            logger.exception("Skill proposal revise failed")
-            raise translate_skill_learning_error(exc) from exc
+        owner = await suggestion_owner(request)
+        return await proposal_result(proposal_service().revise_proposal(
+            proposal_id, actor_id=owner, proposed_content=req.proposed_content
+        ))
 
     @router.post("/proposals/{proposal_id}/apply")
-    async def apply_skill_proposal(
-        proposal_id: str,
-        request: Request,
-        _=Depends(require_auth),
-    ):
-        from ..services.skill_learning_service import SkillLearningService
-
-        actor_id = await actor_id_for_request(request)
-        try:
-            proposal = await SkillLearningService().apply_proposal(
-                proposal_id,
-                actor_id=actor_id,
-            )
-            return JSONResponse(content={"success": True, "proposal": proposal})
-        except HTTPException:
-            raise
-        except Exception as exc:
-            logger.exception("Skill proposal apply failed")
-            raise translate_skill_learning_error(exc) from exc
+    async def apply_skill_proposal(proposal_id: str, request: Request, _=Depends(require_auth)):
+        owner = await suggestion_owner(request)
+        return await proposal_result(proposal_service().apply_proposal(proposal_id, actor_id=owner))
 
     @router.post("/proposals/{proposal_id}/reject")
-    async def reject_skill_proposal(
-        proposal_id: str,
-        req: RejectSkillProposalRequest,
-        request: Request,
-        _=Depends(require_auth),
-    ):
-        from ..services.skill_learning_service import SkillLearningService
-
-        actor_id = await actor_id_for_request(request)
-        try:
-            proposal = await SkillLearningService().reject_proposal(
-                proposal_id,
-                actor_id=actor_id,
-                reason=req.reason,
-            )
-            return JSONResponse(content={"success": True, "proposal": proposal})
-        except HTTPException:
-            raise
-        except Exception as exc:
-            logger.exception("Skill proposal reject failed")
-            raise translate_skill_learning_error(exc) from exc
+    async def reject_skill_proposal(proposal_id: str, request: Request, _=Depends(require_auth)):
+        owner = await suggestion_owner(request)
+        return await proposal_result(proposal_service().reject_proposal(proposal_id, actor_id=owner))
 
     @router.post("/proposals/{proposal_id}/rollback")
-    async def rollback_skill_proposal(
-        proposal_id: str,
+    async def rollback_skill_proposal(proposal_id: str, request: Request, _=Depends(require_auth)):
+        owner = await suggestion_owner(request)
+        return await proposal_result(proposal_service().rollback_proposal(proposal_id, actor_id=owner))
+
+    @router.get("/suggestions")
+    async def get_skill_suggestion_status(request: Request, _=Depends(require_auth)):
+        """本人の頻出依頼の検知の設定と最後の結果"""
+        owner = await suggestion_owner(request)
+        try:
+            status = await suggestion_service().status(owner)
+        except Exception as exc:
+            logger.exception("Skill suggestion status failed")
+            raise HTTPException(status_code=500, detail="検知の状態を取得できません") from exc
+        return JSONResponse(content={"success": True, "status": status})
+
+    @router.put("/suggestions/settings")
+    async def update_skill_suggestion_settings(
+        req: UpdateSkillSuggestionSettingsRequest,
         request: Request,
         _=Depends(require_auth),
     ):
-        from ..services.skill_learning_service import SkillLearningService
-
-        actor_id = await actor_id_for_request(request)
+        owner = await suggestion_owner(request)
         try:
-            proposal = await SkillLearningService().rollback_proposal(
-                proposal_id,
-                actor_id=actor_id,
-            )
-            return JSONResponse(content={"success": True, "proposal": proposal})
-        except HTTPException:
-            raise
+            status = await suggestion_service().set_enabled(owner, req.enabled)
         except Exception as exc:
-            logger.exception("Skill proposal rollback failed")
-            raise translate_skill_learning_error(exc) from exc
+            logger.exception("Skill suggestion settings update failed")
+            raise HTTPException(status_code=500, detail="検知の設定を保存できません") from exc
+        return JSONResponse(content={"success": True, "status": status})
 
-    @router.get("/usage-receipts")
-    async def list_skill_usage_receipts(
-        request: Request,
-        session_id: Optional[str] = None,
-        project_id: Optional[str] = None,
-        skill_name: Optional[str] = None,
-        limit: int = 50,
-        _=Depends(require_auth),
-    ):
-        from ..services.skill_learning_service import SkillLearningService
-
-        actor_id = await actor_id_for_request(request)
-        try:
-            receipts = await SkillLearningService().list_receipts(
-                actor_id=actor_id,
-                session_id=session_id,
-                project_id=project_id,
-                skill_name=skill_name,
-                limit=limit,
-            )
-            return JSONResponse(
-                content={
-                    "success": True,
-                    "receipts": receipts,
-                }
-            )
-        except HTTPException:
-            raise
-        except Exception as exc:
-            logger.exception("Skill usage receipt list failed")
-            raise translate_skill_learning_error(exc) from exc
-
-    @router.get("/usage-receipts/{receipt_id}")
-    async def get_skill_usage_receipt(
-        receipt_id: str,
-        request: Request,
-        _=Depends(require_auth),
-    ):
-        from ..services.skill_learning_service import SkillLearningService
-
-        actor_id = await actor_id_for_request(request)
-        try:
-            receipt = await SkillLearningService().get_receipt(
-                receipt_id,
-                actor_id=actor_id,
-            )
-            return JSONResponse(content={"success": True, "receipt": receipt})
-        except HTTPException:
-            raise
-        except Exception as exc:
-            logger.exception("Skill usage receipt get failed")
-            raise translate_skill_learning_error(exc) from exc
+    @router.post("/suggestions/scan")
+    async def scan_skill_suggestions(request: Request, _=Depends(require_auth)):
+        """本人の依頼だけを今すぐ確認する。結果は状態の取得で確認する。"""
+        owner = await suggestion_owner(request)
+        started = suggestion_service().start_scan(owner)
+        return JSONResponse(content={"success": True, "started": started}, status_code=202)
 
     @router.get("/{name}")
     async def get_skill(name: str, request: Request, project_id: Optional[str] = None, _=Depends(require_auth)):
@@ -394,7 +266,10 @@ def create_skill_router(require_auth, get_current_user=None) -> APIRouter:
             registry = get_skill_registry()
             if project_id:
                 load_project_skills(project_id)
-            skill = registry.get_by_alias(name, project_id) or registry.get(name, project_id)
+            owner = await load_own_skills(request)
+            skill = registry.get_by_alias(name, project_id, user_id=owner) or registry.get(
+                name, project_id, user_id=owner
+            )
             if not skill:
                 raise HTTPException(status_code=404, detail=f"スキル '{name}' が見つかりません")
             return JSONResponse(content={"success": True, "skill": skill.to_dict()})
@@ -525,7 +400,10 @@ def create_skill_router(require_auth, get_current_user=None) -> APIRouter:
             registry = get_skill_registry()
             if project_id:
                 load_project_skills(project_id)
-            skill = registry.get_by_alias(name, project_id) or registry.get(name, project_id)
+            owner = await load_own_skills(request)
+            skill = registry.get_by_alias(name, project_id, user_id=owner) or registry.get(
+                name, project_id, user_id=owner
+            )
             if not skill:
                 raise HTTPException(status_code=404, detail=f"スキル '{name}' が見つかりません")
 

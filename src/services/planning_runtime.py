@@ -12,7 +12,6 @@ from typing import Any, Iterator, Optional
 
 from ..llm.generation_policy import GenerationPolicy, get_current_generation_policy
 from ..llm.generation_cancellation import (
-    AgentDialogueInputPending,
     PlanningInteractionTerminated,
 )
 from ..llm.planning_policy import (
@@ -709,57 +708,6 @@ async def execute_ask_user_question(
     revision: int = 0,
     input_kind: str = "agent_question",
 ) -> dict[str, Any]:
-    # A worker dialogue has a durable answer ledger and must never suspend on
-    # the process-local HumanInteraction Future.  Persist the question and
-    # fence the worker Run/Work first; the typed signal is caught by the
-    # terminal stream boundary and stops provider continuation.
-    turn = get_turn_context()
-    dialogue_role = str(turn.agent_dialogue_role or "").strip().casefold()
-    dialogue_binding = turn.agent_execution_binding
-    if not dialogue_role and isinstance(dialogue_binding, ABCMapping):
-        dialogue_role = str(
-            dialogue_binding.get("agent_dialogue_role")
-            or dialogue_binding.get("dialogue_role")
-            or dialogue_binding.get("role")
-            or ""
-        ).strip().casefold()
-    if dialogue_role == "worker":
-        from .agent_run_service import AgentRunService
-
-        requested_input_kind = str(input_kind or "agent_question").strip().casefold()
-        if requested_input_kind not in {"agent_question", "human_question"}:
-            raise AgentDialogueInputPending(
-                input_id=str(turn.agent_dialogue_input_id or ""),
-                dialogue_id=turn.agent_dialogue_id,
-                reason="dialogue_input_kind_invalid",
-                user_message="質問の送信先種別が不正なため、処理を停止しました。",
-            )
-        run_id = str(agent_run_id or get_current_agent_run_id() or "").strip()
-        service = AgentRunService()
-        pause = await service.pause_agent_dialogue_for_input(
-            run_id=run_id,
-            question=question,
-            input_type=input_type,
-            choices=choices or [],
-            allow_multiple=bool(allow_multiple),
-            allow_free_text=bool(allow_free_text),
-            dialogue_id=turn.agent_dialogue_id,
-            expected_control_revision=turn.agent_dialogue_control_revision,
-            input_kind=requested_input_kind,
-        )
-        if not isinstance(pause, ABCMapping) or not pause.get("input_id"):
-            raise AgentDialogueInputPending(
-                input_id=str(turn.agent_dialogue_input_id or ""),
-                dialogue_id=turn.agent_dialogue_id,
-                reason="dialogue_input_persist_failed",
-                user_message="担当Agentの質問を保存できなかったため、処理を停止しました。",
-            )
-        raise AgentDialogueInputPending(
-            input_id=str(pause["input_id"]),
-            dialogue_id=str(pause.get("dialogue_id") or turn.agent_dialogue_id or "")
-            or None,
-        )
-
     manager = get_human_interaction_manager()
     if manager is None:
         return {"success": False, "error": "human_interaction_unavailable"}
@@ -786,29 +734,66 @@ async def execute_ask_user_question(
         revision=revision,
     )
     pending_id = str(result.get("pending_interaction_id") or "") if isinstance(result, dict) else ""
+    result_status = str(result.get("status") or "").strip().lower() if isinstance(result, dict) else ""
+    is_unavailable = isinstance(result, dict) and result_status == "unavailable"
+    is_timeout = (
+        not isinstance(result, dict)
+        or bool(result.get("timed_out"))
+        or result_status == "timeout"
+    )
+    is_cancelled = isinstance(result, dict) and (
+        bool(result.get("cancelled")) or result_status == "cancelled"
+    )
+    is_answered = isinstance(result, dict) and not is_unavailable and not is_timeout and not is_cancelled
     await _record_planning_audit_event(
-        "interaction.resolution" if isinstance(result, dict) and not result.get("cancelled") else "interaction.cancelled",
-        status="resolved" if isinstance(result, dict) and not result.get("cancelled") else "cancelled",
+        "interaction.resolution" if is_answered else "interaction.cancelled",
+        status="resolved" if is_answered else ("timeout" if is_timeout else "cancelled"),
         payload={
             "pending_interaction_id": pending_id,
             "interaction_kind": HumanInteractionKind.ASK_USER_QUESTION.value,
             "revision": revision,
-            "cancelled": bool(isinstance(result, dict) and result.get("cancelled")),
+            "cancelled": bool(is_cancelled),
         },
     )
     if state is not None:
         resume_phase = state.metadata.pop("phase_before_interaction", None)
-        if isinstance(result, dict) and not result.get("cancelled"):
+        if is_answered:
             if isinstance(resume_phase, PlanningRunPhase):
                 state.phase = resume_phase
             elif previous_phase is not None:
                 state.phase = previous_phase
         else:
             state.phase = PlanningRunPhase.CANCELLED
-    if not isinstance(result, dict):
-        return {"success": False, "error": "timeout_or_cancelled"}
-    if result.get("cancelled"):
-        return {"success": False, "error": "cancelled"}
+    if is_unavailable:
+        code = str(result.get("error_code") or "interaction_transport_unavailable")
+        return {
+            "success": False,
+            "error_code": code,
+            "system_failure": True,
+            "error": (
+                f"{code}: ユーザー確認ダイアログを配信できません。"
+                "通常のチャット返信で直接質問してください。"
+            ),
+        }
+    if is_cancelled:
+        return {
+            "success": False,
+            "outcome": "user_cancelled",
+            "system_failure": False,
+            "error_code": "user_question_cancelled",
+            "error": "user_question_cancelled: ユーザーが質問をキャンセルしました。",
+        }
+    if is_timeout:
+        return {
+            "success": False,
+            "outcome": "user_timeout",
+            "system_failure": False,
+            "error_code": "user_question_timeout",
+            "error": (
+                "user_question_timeout: ユーザーからの回答が時間内に得られませんでした。"
+                "通常のテキスト返信で質問を残してターンを終えてください。"
+            ),
+        }
     return {
         "success": True,
         "answer": result.get("answer"),
@@ -842,9 +827,8 @@ ASK_USER_QUESTION_TOOL = ToolDefinition(
     name="ask_user_question",
     description=(
         "Ask the user a structured question and wait for a correlated answer. "
-        "Use for ambiguity, preference, or approval checkpoints. "
-        "Agent Team specialist subagents must escalate to the root agent; "
-        "a server-bound AoiDots Worker may ask through its durable AgentDialogue input path."
+        "通常のチャット返信でユーザーに質問してターンを終えられる場合はこのツールを使わず、"
+        "実行途中で構造化された選択・承認を受け取って即続行する必要がある場合だけ使うこと。"
     ),
     function=_ask_user_question_tool,
     parameters=[
@@ -994,7 +978,11 @@ async def submit_plan_for_approval_tool(
                 revision=revision,
                 plan=candidate,
             )
-            if not isinstance(approval, dict):
+            if (
+                not isinstance(approval, dict)
+                or approval.get("timed_out")
+                or approval.get("status") in {"timeout", "unavailable"}
+            ):
                 state.phase = PlanningRunPhase.CANCELLED
                 state.metadata["pending_plan_binding"] = requested_binding
                 await _record_planning_audit_event(
@@ -1337,14 +1325,11 @@ def planning_turn_scope(
         generation_policy=generation_policy,
         planning_policy=policy,
     )
-    run_token = (
-        set_current_planning_run_state(state) if state is not None else None
-    )
+    run_token = set_current_planning_run_state(state)
     try:
         yield state
     finally:
-        if run_token is not None:
-            reset_current_planning_run_state(run_token)
+        reset_current_planning_run_state(run_token)
         reset_current_planning_policy(policy_token)
 
 

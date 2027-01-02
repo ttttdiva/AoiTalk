@@ -15,6 +15,9 @@ type FullScreenModalShellProps = {
   title: string;
   onClose: () => void;
   closeDisabled?: boolean;
+  onBack?: () => void;
+  headerAction?: ReactNode;
+  headerContent?: ReactNode;
   testID: string;
   children: ReactNode;
 };
@@ -25,6 +28,9 @@ export function FullScreenModalShell({
   title,
   onClose,
   closeDisabled = false,
+  onBack,
+  headerAction,
+  headerContent,
   testID,
   children,
 }: FullScreenModalShellProps) {
@@ -39,7 +45,7 @@ export function FullScreenModalShell({
       visible
       animationType="slide"
       presentationStyle="fullScreen"
-      onRequestClose={close}
+      onRequestClose={onBack ?? close}
       testID={testID}
     >
       <SafeAreaProvider style={{ backgroundColor: theme.colors.background }}>
@@ -49,9 +55,11 @@ export function FullScreenModalShell({
           testID={`${testID}-safe-area`}
         >
           <View style={styles.header} testID={`${testID}-header`}>
-            <Text variant="titleLarge" accessibilityRole="header" style={styles.title}>
+            {onBack ? <IconButton icon="arrow-left" accessibilityLabel="戻る" onPress={onBack} style={styles.close} /> : null}
+            <Text numberOfLines={1} variant="titleLarge" accessibilityRole="header" style={styles.title}>
               {title}
             </Text>
+            {headerAction}
             <IconButton
               icon="close"
               accessibilityLabel="閉じる"
@@ -61,6 +69,7 @@ export function FullScreenModalShell({
               style={styles.close}
             />
           </View>
+          {headerContent ? <View style={styles.headerContent}>{headerContent}</View> : null}
           <KeyboardAvoidingView
             style={styles.fill}
             behavior={Platform.OS === "ios" ? "padding" : "height"}
@@ -92,5 +101,6 @@ const styles = StyleSheet.create({
   },
   title: { flex: 1, minWidth: 0, paddingVertical: 8 },
   close: { width: 48, height: 48, margin: 0, flexShrink: 0 },
+  headerContent: { paddingHorizontal: 16, paddingBottom: 8 },
   content: { padding: 16, gap: 12, flexGrow: 1 },
 });

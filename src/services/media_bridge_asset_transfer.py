@@ -21,6 +21,7 @@ from uuid import UUID, uuid4
 from pc_bridge.media_asset_transfer import (
     CHUNK_BYTES, IMAGE_MAX_BYTES, VIDEO_MAX_BYTES, MIME_EXTENSIONS, YOUTUBE_PREPARE_MAX_BYTES,
 )
+from src.runtime_paths import HOME_ROOT
 from .media_asset_service import MediaAssetService
 
 
@@ -50,7 +51,7 @@ class MediaBridgeAssetTransfer:
         self.bridge = bridge
         self.assets = asset_service or MediaAssetService()
         self.scratch_root = Path(scratch_root) if scratch_root is not None else (
-            Path(__file__).resolve().parents[2] / ".local" / "media-bridge-assets")
+            HOME_ROOT / ".local" / "media-bridge-assets")
 
     async def _call(self, action, params, transfer_id):
         try:

@@ -1,0 +1,29 @@
+.line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+}
+.line form { align-self: center; }
+.name { flex: 1 1 12rem; min-width: 0; }
+.due, .balance { font-variant-numeric: tabular-nums; font-weight: 600; }
+.balance { text-align: right; }
+.quantity { width: 8rem; }
+.unit { width: 6rem; }
+.destination { display: grid; gap: 4px; min-width: 0; }
+.list { container-type: inline-size; }
+.list article:last-child { border-bottom: 1px solid var(--border); }
+@container (min-width: 48rem) {
+  .deadline {
+    display: grid;
+    grid-template-columns: 6rem minmax(0, 1fr) 5rem 18rem;
+    justify-items: start;
+  }
+}
+@container (max-width: 48rem) {
+  .line { gap: 8px; }
+  .line > div:last-child { flex-basis: 100%; }
+}
+@container (max-width: 27rem) {
+  .line .name { flex-basis: 100%; }
+}

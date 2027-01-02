@@ -1,0 +1,1 @@
+@"%AOITALK_PYTHON%" -I -S "%AOITALK_TRASH%" %*

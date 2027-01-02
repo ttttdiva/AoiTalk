@@ -140,6 +140,8 @@ export async function GET(request: NextRequest) {
     ),
     eq(conversationSessions.isActive, true),
     isNull(conversationSessions.deletedAt),
+    sql`not (coalesce(${conversationSessions.context}::jsonb, '{}'::jsonb) ? 'job_work_session')`,
+    sql`coalesce(${conversationSessions.context}::jsonb ->> 'surface', '') <> 'aoidots'`,
   ];
   if (projectId) {
     sessionConditions.push(eq(conversationSessions.projectId, projectId));

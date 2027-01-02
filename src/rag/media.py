@@ -7,19 +7,23 @@ never itself authorization. OCR and ASR remain lexical/citation evidence.
 """
 from __future__ import annotations
 
+import asyncio
+import contextvars
 import hashlib
 import json
 import math
 import os
 import shutil
 import subprocess
+import tempfile
 import uuid
-from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
 
 import numpy as np
+
+_decode_bridge = contextvars.ContextVar("media_decode_bridge", default=None)
 
 AUDIO_SAMPLE_RATE = 16_000
 AUDIO_CHUNK_SAMPLES = 480_000
@@ -313,11 +317,58 @@ class MediaPreparationService:
 
     def _run(self, args: list[str]) -> subprocess.CompletedProcess:
         try:
-            return subprocess.run(args, capture_output=True, check=True, timeout=self.timeout_seconds)
+            return subprocess.run(args, capture_output=True, check=True, timeout=self.timeout_seconds,
+                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except subprocess.TimeoutExpired as exc:
             raise MediaPreparationError("media_decode_timeout", "メディアの準備が時間制限を超えました") from exc
         except (OSError, subprocess.CalledProcessError) as exc:
             raise MediaPreparationError("media_decode_failed", "メディア原本をデコードできません") from exc
+
+    def _decode(self, args: list[str]) -> subprocess.CompletedProcess:
+        bridge = _decode_bridge.get()
+        if bridge is None or bridge[2]:
+            return self._run(args)
+        loop, runtime, _ = bridge
+
+        async def execute():
+            from ..services.shared_resources.boundary import _context, bind_resource_context, resource_section
+            from contextlib import nullcontext
+            binding = (nullcontext() if _context.get() is not None and _context.get()[1] is runtime else
+                       bind_resource_context(owner_user_id="embedding", runtime=runtime))
+            tree = None
+            try:
+                with binding:
+                    context = _context.get()
+                    operation_id = (hashlib.sha256(json.dumps(args[:-1]).encode()).hexdigest()
+                                    if context and context[0].get("job_id") else uuid.uuid4().hex)
+                    async with resource_section("cpu", "local", operation_id="media-decode:" + operation_id) as section:
+                        try:
+                            tree = await runtime.spawn_owned_process(
+                                section.request_id, section.resource_id, args,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                            )
+                        except OSError as exc:
+                            await runtime.record_command_not_started(section.request_id, section.owner, section.resource_id)
+                            raise MediaPreparationError("media_decode_failed", "メディア原本をデコードできません") from exc
+                        try:
+                            code = await asyncio.to_thread(tree.process.wait, self.timeout_seconds)
+                        except subprocess.TimeoutExpired as exc:
+                            tree.process.kill()
+                            await asyncio.to_thread(tree.process.wait)
+                            raise MediaPreparationError("media_decode_timeout", "メディアの準備が時間制限を超えました") from exc
+                        except asyncio.CancelledError:
+                            if tree.process.poll() is None:
+                                tree.process.kill()
+                            await asyncio.shield(asyncio.to_thread(tree.process.wait))
+                            raise
+                        if code:
+                            raise MediaPreparationError("media_decode_failed", "メディア原本をデコードできません")
+            finally:
+                if tree is not None:
+                    tree.close()
+
+        return asyncio.run_coroutine_threadsafe(execute(), loop).result()
 
     def _probe(self, path: Path, *, count_frames: bool = False) -> dict[str, Any]:
         result = self._run([self._executable("ffprobe"), "-v", "error", *(["-count_frames"] if count_frames else []), "-show_streams",
@@ -329,19 +380,37 @@ class MediaPreparationService:
 
     @staticmethod
     def _stream_duration(probe: dict[str, Any], stream: dict[str, Any]) -> float:
-        value = stream.get("duration")
-        if not value:
+        def positive_duration(value: Any) -> float | None:
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                return None
+            return number if math.isfinite(number) and number > 0 else None
+
+        value = positive_duration(stream.get("duration"))
+        if value is None:
             tagged = stream.get("tags", {}).get("DURATION")
             if tagged:
                 try:
                     hours, minutes, seconds = tagged.split(":")
-                    value = int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+                    tagged_end = int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+                    # Matroska DURATION tags are end timestamps, unlike the
+                    # stream duration field. Remove the stream start to avoid
+                    # inventing a fractional tail for shifted streams.
+                    formats = str(probe.get("format", {}).get("format_name") or "").split(",")
+                    if {"matroska", "webm"}.intersection(formats):
+                        try:
+                            start_time = float(stream.get("start_time") or 0)
+                        except (TypeError, ValueError):
+                            start_time = 0.0
+                        if math.isfinite(start_time):
+                            tagged_end -= start_time
+                    value = positive_duration(tagged_end)
                 except (ValueError, TypeError):
                     value = None
-        try:
-            duration = float(value or probe.get("format", {}).get("duration", 0))
-        except (TypeError, ValueError) as exc:
-            raise MediaPreparationError("invalid_duration", "メディアストリームの長さを取得できません") from exc
+        duration = value if value is not None else positive_duration(probe.get("format", {}).get("duration"))
+        if duration is None:
+            raise MediaPreparationError("invalid_duration", "メディアストリームの長さを取得できません")
         time_ranges(duration, duration)
         return duration
 
@@ -392,52 +461,39 @@ class MediaPreparationService:
         executable = self._executable("ffmpeg")
         args = [executable, "-v", "error", "-nostdin", "-i", self._decoder_path(path), "-map", "0:a:0",
                 "-vn", "-ac", "1", "-ar", str(AUDIO_SAMPLE_RATE), "-af", "asetpts=N/SR/TB"]
-        # Container durations include codec padding and may exceed decoded sound.
-        # Count the actual resampled PCM timeline before partitioning it. This is
-        # two linear decode passes, rather than repeatedly decoding a long prefix.
-        measured = self._run([*args, "-progress", "pipe:1", "-nostats", "-f", "f32le", "-y", os.devnull])
-        sizes = [line.split("=", 1)[1] for line in measured.stdout.decode().splitlines()
-                 if line.startswith("total_size=")]
-        size = int(sizes[-1]) if sizes else 0
-        if size % 4:
-            raise MediaPreparationError("invalid_audio_samples", "音声PCMのバイト数が無効です")
-        duration = size / 4 / AUDIO_SAMPLE_RATE
-        if budget:
-            budget.check(size, working=1, units=math.ceil(duration / 30))
-        ranges = time_ranges(duration, AUDIO_CHUNK_SAMPLES / AUDIO_SAMPLE_RATE)
-        process = subprocess.Popen([*args, "-f", "f32le", "pipe:1"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        reader = ThreadPoolExecutor(max_workers=1, thread_name_prefix="media-audio-reader")
+        # Decode once into private scratch, and release CPU before yielding chunks.
         try:
-            for start, end in ranges:
-                expected = round((end - start) * AUDIO_SAMPLE_RATE)
+            with tempfile.TemporaryDirectory(prefix="aoitalk-pcm-") as scratch:
+                pcm = Path(scratch) / "audio.f32le"
+                self._decode([*args, "-f", "f32le", "-y", str(pcm)])
+                size = pcm.stat().st_size
+                if size % 4:
+                    raise MediaPreparationError("invalid_audio_samples", "音声PCMのバイト数が無効です")
+                duration = size / 4 / AUDIO_SAMPLE_RATE
                 if budget:
-                    budget.reserve(expected * 4)
-                try:
-                    raw = reader.submit(process.stdout.read, expected * 4).result(timeout=self.timeout_seconds)
-                except TimeoutError as exc:
-                    raise MediaPreparationError("media_decode_timeout", "音声デコードが時間制限を超えました") from exc
-                samples = np.frombuffer(raw, dtype="<f4").copy()
-                if not 0 < samples.size <= AUDIO_CHUNK_SAMPLES or not np.isfinite(samples).all():
-                    raise MediaPreparationError("invalid_audio_samples", "音声区間のサンプル数または値が無効です")
-                if samples.size != expected:
-                    raise MediaPreparationError("audio_coverage_incomplete", "デコード音声のサンプル数が原本と一致しません")
-                yield self._chunk(
-                    "audio", samples, base, self._lexical(text, segments, start=start + offset, end=end + offset),
-                    start_seconds=start + offset, end_seconds=end + offset, duration_seconds=duration,
-                    timeline_start_seconds=offset, sample_rate=AUDIO_SAMPLE_RATE, sample_count=int(samples.size),
-                    full_coverage=verify_full_coverage(ranges, duration),
-                )
-            extra = reader.submit(process.stdout.read, 4).result(timeout=self.timeout_seconds)
-            if extra or process.wait(timeout=self.timeout_seconds) != 0:
-                raise MediaPreparationError("audio_coverage_incomplete", "デコード音声の全サンプルを検証できません")
-        except (TimeoutError, subprocess.TimeoutExpired) as exc:
-            raise MediaPreparationError("media_decode_timeout", "音声デコードが時間制限を超えました") from exc
-        finally:
-            if process.poll() is None:
-                process.kill()
-            process.wait()
-            reader.shutdown(wait=True)
-            process.stdout.close()
+                    budget.check(size, working=1, units=math.ceil(duration / 30))
+                ranges = time_ranges(duration, AUDIO_CHUNK_SAMPLES / AUDIO_SAMPLE_RATE)
+                with pcm.open("rb") as handle:
+                    for start, end in ranges:
+                        expected = round((end - start) * AUDIO_SAMPLE_RATE)
+                        if budget:
+                            budget.reserve(expected * 4)
+                        raw = handle.read(expected * 4)
+                        samples = np.frombuffer(raw, dtype="<f4").copy()
+                        if not 0 < samples.size <= AUDIO_CHUNK_SAMPLES or not np.isfinite(samples).all():
+                            raise MediaPreparationError("invalid_audio_samples", "音声区間のサンプル数または値が無効です")
+                        if samples.size != expected:
+                            raise MediaPreparationError("audio_coverage_incomplete", "デコード音声のサンプル数が原本と一致しません")
+                        yield self._chunk(
+                            "audio", samples, base, self._lexical(text, segments, start=start + offset, end=end + offset),
+                            start_seconds=start + offset, end_seconds=end + offset, duration_seconds=duration,
+                            timeline_start_seconds=offset, sample_rate=AUDIO_SAMPLE_RATE, sample_count=int(samples.size),
+                            full_coverage=verify_full_coverage(ranges, duration),
+                        )
+                    if handle.read(4):
+                        raise MediaPreparationError("audio_coverage_incomplete", "デコード音声の全サンプルを検証できません")
+        except OSError as exc:
+            raise MediaPreparationError("media_decode_failed", "メディア原本をデコードできません") from exc
 
     def _video(self, path: Path, base: dict[str, Any], text: str,
                segments: Sequence[Mapping[str, Any]]) -> Iterator[PreparedMediaChunk]:
@@ -468,7 +524,7 @@ class MediaPreparationService:
             if not clip.is_file():
                 temporary = self.cache_dir / f"{key}.{uuid.uuid4().hex}.mkv"
                 try:
-                    self._run([
+                    self._decode([
                         self._executable("ffmpeg"), "-v", "error", "-nostdin", "-ss", str(start + offset),
                         "-i", self._decoder_path(path), "-map", "0:v:0", "-an",
                         "-vf", f"trim=duration={end - start},setpts=PTS-STARTPTS,fps=1:start_time=0:round=up",

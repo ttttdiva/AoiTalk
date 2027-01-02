@@ -51,6 +51,7 @@ _SCOPED_PROVIDER_ENV_NAMES = frozenset(
         "AOITALK_AGENT_AUTHORITY_DIGEST",
         "AOITALK_AGENT_LEASE_OWNER",
         "AOITALK_AGENT_LEASE_TOKEN",
+        "AOITALK_AGENT_NATIVE_MCP_EPOCH",
         "POSTGRES_HOST",
         "POSTGRES_PORT",
         "POSTGRES_DB",
@@ -167,22 +168,6 @@ def _decode_cli_output(data: bytes | str | None) -> str:
             continue
 
     return data.decode("utf-8", errors="replace")
-
-
-def _scoped_output_limit(scope: Any, *, default: int = 32_768) -> int:
-    """Return the server-issued capture limit without trusting a lower scope."""
-
-    try:
-        from ...security.harness_execution_scope import (
-            get_current_harness_execution_scope,
-        )
-
-        upper = get_current_harness_execution_scope()
-        limits = getattr(upper, "resource_limits", None)
-        value = getattr(limits, "max_output_bytes", default)
-        return max(1, int(value))
-    except (ImportError, TypeError, ValueError):
-        return max(1, int(default))
 
 
 def _append_bounded_bytes(buffer: bytearray, chunk: bytes, limit: int) -> None:
@@ -458,6 +443,15 @@ class CLIBackendBase(ABC):
     prompt_stdin_supported = True
     direct_prompt_max_length = _MAX_ARG_LENGTH
 
+    # Most providers accept the system instructions on stdin next to a short
+    # ``-p`` request.  A provider whose headless mode treats only the ``-p``
+    # text as the request (stdin is auxiliary data, below the CLI's own agent
+    # prompt) must receive the instructions and the user turn as ONE ordered
+    # stdin payload instead; the request is then never split across channels.
+    # Opt in with this flag and, if the payload needs framing, override
+    # ``compose_single_stdin_prompt``.
+    single_stdin_prompt = False
+
     # A scoped CLI invocation is only considered safe when this generic
     # backend path is used.  Provider-specific wrappers may still override
     # ``execute_prompt`` for formatting, but they must delegate to
@@ -494,7 +488,7 @@ class CLIBackendBase(ABC):
         # parser.  ``get_last_cli_diagnostics`` never exposes these buffers.
         self._last_cli_raw_stdout = ""
         self._last_cli_raw_stderr = ""
-        logger.info(f"[{self.provider_name}] Backend initialized")
+        logger.debug("[%s] Backend initialized", self.provider_name)
 
     def get_invocation_options(self) -> Optional[CLIInvocationOptions]:
         """Return the options bound to the current provider invocation."""
@@ -1125,12 +1119,42 @@ class CLIBackendBase(ABC):
         bound_env["AOITALK_PROVIDER_AUTH_STDIN"] = _SCOPED_PROVIDER_ENV_MARKER
         return bound_input, bound_env
 
+    def compose_single_stdin_prompt(self, system_context: str, prompt: str) -> str:
+        """Join system instructions and the user turn into one stdin payload.
+
+        Only used by providers with ``single_stdin_prompt``.  The order is
+        fixed (instructions first, user turn last) and neither part is
+        altered, so the provider sees exactly what the caller supplied.
+        """
+
+        if not str(prompt or "").strip():
+            return str(system_context)
+        return f"{system_context}\n\n{prompt}"
+
     def get_cwd_args(self, cwd: Optional[Path]) -> List[str]:
         """Return provider-specific working-directory arguments.
 
         Most CLIs inherit the subprocess working directory.  A provider may
         additionally require its explicit ``--cwd`` option for headless mode.
         """
+        return []
+
+    def stream_line_events(self, line: str) -> List[Tuple[str, Dict[str, Any]]]:
+        """1 行の stdout を ``(event_type, data)`` の列にする（チャットの ``handle_stream_output_line`` と同じ正規化）。
+
+        仕事の試行の途中経過（``src/jobs/transcript.py``）はこれを使って保存する。チャットの表示と同じ変換を通すため、
+        backend ごとの解釈を二重に持たない。backend の状態（保留中の本文など）を持つので、1 試行に 1 つの instance を使う。
+        """
+        events: List[Tuple[str, Dict[str, Any]]] = []
+
+        def collect(event_type: str, data: Dict[str, Any]) -> None:
+            events.append((str(event_type), dict(data or {})))
+
+        self.handle_stream_output_line(line, collect)
+        return events
+
+    def flush_stream_events(self) -> List[Tuple[str, Dict[str, Any]]]:
+        """ストリーム終了・中断時に保留中の発言などを取り出す。"""
         return []
 
     def handle_stream_output_line(
@@ -1407,6 +1431,17 @@ class CLIBackendBase(ABC):
             # Preserve the complete raw turn through the existing stdin path.
             cmd = self.get_cli_command("")
             stdin_input = f"{system_context}\n\n{prompt}" if system_context else prompt
+        elif (
+            system_context
+            and prompt_stdin_supported
+            and bool(getattr(self, "single_stdin_prompt", False))
+        ):
+            # The provider ranks only ``-p`` as the request.  Deliver the
+            # instructions and the user turn together on stdin, regardless of
+            # length, so no part of the request travels on a second channel.
+            cmd = self.get_cli_command("")
+            stdin_input = self.compose_single_stdin_prompt(system_context, prompt)
+            logger.info(f"[{self.provider_name}] Using one ordered stdin payload for system_context + prompt")
         elif system_context:
             # system_context → stdin, prompt → -p
             if not prompt_stdin_supported:
@@ -2023,7 +2058,7 @@ class CLIBackendBase(ABC):
     ) -> tuple[int, str, str]:
         """Stream a backend-owned WSL process without host ``Popen``."""
 
-        max_output_bytes = _scoped_output_limit(scope)
+        max_output_bytes = 32_768
         # A bounded queue applies pipe backpressure when event handling is
         # slower than the child.  Reading fixed-size chunks also avoids one
         # attacker-controlled no-newline record becoming a giant allocation.

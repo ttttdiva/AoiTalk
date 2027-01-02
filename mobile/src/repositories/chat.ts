@@ -183,7 +183,7 @@ export async function forkChatSessionToEnd(
     );
   }
   if (messages.length === 0) throw new Error("メッセージがない会話はフォークできません。");
-  if (source.is_group_chat || source.agent_id || source.app_id || ("private_agent_root" in source && source.private_agent_root === true)) {
+  if (source.is_group_chat || source.agent_id || source.app_id) {
     throw new Error("この種類の会話はローカルでフォークできません。未同期の入力と会話をサーバーへ同期してから再試行してください。");
   }
   const forked = await conversationsRepo.createLocalSession(source.character_name, source.project_id ?? null, source.user_id);

@@ -11,16 +11,12 @@ from datetime import datetime
 from typing import Annotated, Any, AsyncIterator
 from uuid import UUID, uuid4
 
-from fastapi import (
-    APIRouter,
-    Header,
-    HTTPException,
-    Request,
-    Security,
-    status,
-)
-from fastapi.responses import JSONResponse
-from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from src.api.operations import Operations, Header, Security
+from starlette import status
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+from src.api.operations import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, ValidationError
 from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
@@ -692,8 +688,8 @@ def create_meeting_processing_router(
     resolve_long_lived_token: TokenResolver | None,
     readiness_provider: ReadinessProvider | None = None,
     storage: MeetingAudioStorage | None = None,
-) -> APIRouter:
-    router = APIRouter(
+) -> Operations:
+    router = Operations(
         prefix="/api/v1/meeting-processing",
         tags=["meeting-processing"],
     )

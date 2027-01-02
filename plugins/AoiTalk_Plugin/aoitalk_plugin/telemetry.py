@@ -25,12 +25,12 @@ _SAFE_LITERAL_KEYS = {
     "algorithm", "case_sensitive", "cwd", "destination", "file_glob", "force",
     "full_page", "host", "job_id", "max_chars", "max_output_chars", "max_results",
     "method", "name", "overwrite", "parents", "path", "pid", "port", "recursive",
-    "remote", "repository_path", "root", "serial", "session_id", "source",
+    "remote", "repository_path", "root", "serial", "session_id",
     "timeout_sec", "verify_tls", "wait_until", "task_id", "workspace", "mode", "wait_seconds",
 }
 _SENSITIVE_KEYS = {
     "body", "body_base64", "command", "code", "env", "headers", "password",
-    "query", "script", "secret", "text", "token", "value",
+    "query", "script", "secret", "source", "text", "token", "value",
 }
 
 
@@ -233,7 +233,9 @@ def instrument_tool(target: Callable[..., Any]) -> Callable[..., Any]:
             "internal_duration_ms": internal_duration_ms,
             "duration_ms": tool_duration_ms,
             "args": {key: _summarize_arg(key, value) for key, value in kwargs.items()},
-            "outcome": "error" if error is not None else "ok",
+            "outcome": "error" if error is not None or (
+                isinstance(result, dict) and result.get("ok") is False
+            ) else "ok",
         }
         if error is not None:
             event["error_type"] = type(error).__name__

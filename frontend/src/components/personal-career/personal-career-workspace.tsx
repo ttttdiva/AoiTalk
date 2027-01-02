@@ -1,4 +1,6 @@
 "use client";
+import { Textarea } from "@/components/ui/textarea";
+import { Input } from "@/components/ui/input";
 
 import { useId, useLayoutEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
@@ -36,6 +38,8 @@ export function PersonalCareerWorkspace() {
   const [sources, setSources] = useState<CareerSourceOut[]>([]);
   const [versions, setVersions] = useState<CareerProfileVersionOut[]>([]);
   const [loading, setLoading] = useState(true);
+  const [listError, setListError] = useState<string | null>(null);
+  const [reloadVersion, setReloadVersion] = useState(0);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const [pending, setPending] = useState<PendingAction | null>(null);
@@ -60,15 +64,21 @@ export function PersonalCareerWorkspace() {
   const reviewCheckboxId = useId();
 
   async function loadData(scope: string, epoch: number, signal?: AbortSignal) {
-    const [availablePage, sourcePage, versionPage] = await Promise.all([
-      personalCareerApi.availableSources(signal),
-      personalCareerApi.sources(signal),
-      personalCareerApi.versions(signal),
-    ]);
-    if (epoch !== dataEpoch.current || ownerRef.current !== scope) return;
-    setAvailable(availablePage.sources);
-    setSources(sourcePage.sources);
-    setVersions(versionPage.versions);
+    try {
+      const [availablePage, sourcePage, versionPage] = await Promise.all([
+        personalCareerApi.availableSources(signal),
+        personalCareerApi.sources(signal),
+        personalCareerApi.versions(signal),
+      ]);
+      if (epoch !== dataEpoch.current || ownerRef.current !== scope) return;
+      setAvailable(availablePage.sources);
+      setSources(sourcePage.sources);
+      setVersions(versionPage.versions);
+      setListError(null);
+    } catch (error) {
+      if (!signal?.aborted && epoch === dataEpoch.current && ownerRef.current === scope) setListError(errorMessage(error));
+      throw error;
+    }
   }
 
   // Clear owner-scoped private state before the owner transition can paint.
@@ -92,6 +102,7 @@ export function PersonalCareerWorkspace() {
       setSourceMimeInput("application/pdf");
       setSourceBytesInput("");
       setMessage("");
+      setListError(null);
     }
     const epoch = ++dataEpoch.current;
     const controller = new AbortController();
@@ -102,14 +113,13 @@ export function PersonalCareerWorkspace() {
       setMessage("ログイン状態を確認してください");
       return () => controller.abort();
     }
-    void loadData(ownerKey, epoch, controller.signal).catch((error: unknown) => {
-      if (controller.signal.aborted || epoch !== dataEpoch.current || ownerRef.current !== ownerKey) return;
-      setMessage(errorMessage(error));
+    void loadData(ownerKey, epoch, controller.signal).catch(() => {
+      // The scoped list loader records this error; do not overwrite action feedback.
     }).finally(() => {
       if (!controller.signal.aborted && epoch === dataEpoch.current && ownerRef.current === ownerKey) setLoading(false);
     });
     return () => controller.abort();
-  }, [ownerKey]);
+  }, [ownerKey, reloadVersion]);
 
   async function runAction(operation: PendingAction) {
     if (busy || inFlight.current || ownerRef.current !== operation.ownerKey) return;
@@ -311,7 +321,7 @@ export function PersonalCareerWorkspace() {
   const locked = busy || pending !== null;
 
   return (
-    <div className="mx-auto max-w-5xl space-y-6 p-4 text-sm" data-testid="personal-career-workspace">
+    <div className="mx-auto w-full min-w-0 max-w-5xl space-y-4 p-4 text-sm" data-testid="personal-career-workspace">
       <header><h1 className="text-xl font-semibold">転職・キャリア</h1></header>
       {message && <p role="status" aria-live="polite">{message}</p>}
       {!ownerKey && <p role="alert">ログイン状態を確認してください。</p>}
@@ -329,7 +339,8 @@ export function PersonalCareerWorkspace() {
             </li>
           ))}
         </ul>
-        {available.length === 0 && !loading && <p>登録できる本人用資料はありません。</p>}
+        {listError && <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/5 p-2.5 text-destructive"><span>本人用資料・プロフィールを取得できませんでした。{listError}</span><Button type="button" size="sm" variant="outline" disabled={loading || busy || !ownerKey} onClick={() => setReloadVersion(v => v + 1)}>再試行</Button></div>}
+        {available.length === 0 && !loading && !listError && ownerKey && <p className="text-muted-foreground">登録できる本人用資料はありません。</p>}
         {sources.map((source) => (
           <label key={source.source_ref} className="flex min-h-10 items-center gap-2 border-t pt-2">
             {/* eslint-disable-next-line no-restricted-syntax -- existing source selection field; preserve its stable label contract. */}
@@ -340,10 +351,10 @@ export function PersonalCareerWorkspace() {
         <details>
           <summary className="cursor-pointer">資料IDなどを指定して登録</summary>
           <fieldset className="mt-2 grid gap-2 sm:grid-cols-2" disabled={locked}>
-            <label className="grid gap-1">本人用source ref<input aria-label="career source ref" value={sourceRefInput} onChange={(event) => setSourceRefInput(event.target.value)} /></label>
-            <label className="grid gap-1">SHA-256<input aria-label="career source hash" value={sourceHashInput} onChange={(event) => setSourceHashInput(event.target.value)} /></label>
-            <label className="grid gap-1">MIME type<input aria-label="career source mime" value={sourceMimeInput} onChange={(event) => setSourceMimeInput(event.target.value)} /></label>
-            <label className="grid gap-1">サイズ（bytes）<input aria-label="career source bytes" inputMode="numeric" value={sourceBytesInput} onChange={(event) => setSourceBytesInput(event.target.value)} /></label>
+            <label className="grid gap-1">本人用source ref<Input aria-label="career source ref" value={sourceRefInput} onChange={(event) => setSourceRefInput(event.target.value)} /></label>
+            <label className="grid gap-1">SHA-256<Input aria-label="career source hash" value={sourceHashInput} onChange={(event) => setSourceHashInput(event.target.value)} /></label>
+            <label className="grid gap-1">MIME type<Input aria-label="career source mime" value={sourceMimeInput} onChange={(event) => setSourceMimeInput(event.target.value)} /></label>
+            <label className="grid gap-1">サイズ（bytes）<Input aria-label="career source bytes" inputMode="numeric" value={sourceBytesInput} onChange={(event) => setSourceBytesInput(event.target.value)} /></label>
           </fieldset>
           <Button type="button" className="mt-2" variant="outline" disabled={locked || !sourceRefInput || !sourceHashInput || !/^\d+$/.test(sourceBytesInput)} onClick={registerPastedSource}>owner scopeを検証して登録</Button>
         </details>
@@ -352,9 +363,9 @@ export function PersonalCareerWorkspace() {
       <section className="space-y-3 rounded-lg border p-4" aria-labelledby="career-profile-title">
         <h2 id="career-profile-title" className="font-semibold">プロフィール版を作成</h2>
         <fieldset className="grid gap-3 sm:grid-cols-3" disabled={locked}>
-          <label className="grid gap-1">スキル（1行1項目）<textarea aria-label="キャリアスキル" rows={5} value={skillsText} onChange={(event) => setSkillsText(event.target.value)} /></label>
-          <label className="grid gap-1">希望（1行1項目）<textarea aria-label="キャリア希望" rows={5} value={preferencesText} onChange={(event) => setPreferencesText(event.target.value)} /></label>
-          <label className="grid gap-1">制約（1行1項目）<textarea aria-label="キャリア制約" rows={5} value={constraintsText} onChange={(event) => setConstraintsText(event.target.value)} /></label>
+          <label className="grid gap-1">スキル（1行1項目）<Textarea aria-label="キャリアスキル" rows={5} value={skillsText} onChange={(event) => setSkillsText(event.target.value)} /></label>
+          <label className="grid gap-1">希望（1行1項目）<Textarea aria-label="キャリア希望" rows={5} value={preferencesText} onChange={(event) => setPreferencesText(event.target.value)} /></label>
+          <label className="grid gap-1">制約（1行1項目）<Textarea aria-label="キャリア制約" rows={5} value={constraintsText} onChange={(event) => setConstraintsText(event.target.value)} /></label>
         </fieldset>
         <Button type="button" disabled={locked || !ownerKey} onClick={createProfileVersion}>未確認プロフィール版を作成</Button>
       </section>
@@ -405,7 +416,7 @@ export function PersonalCareerWorkspace() {
         <h2 id="career-context-title" className="font-semibold">確認済みプロフィールを明示指定して context を確認</h2>
         <label className="grid max-w-xl gap-1">本人が選択する accepted_profile_ref
         {/* eslint-disable-next-line no-restricted-syntax -- the native control preserves keyboard/form semantics for this owner-only identifier picker. */}
-        <select aria-label="accepted_profile_ref" value={acceptedProfileRef} disabled={locked} onChange={(event) => { contextEpoch.current += 1; acceptedProfileRefRef.current = event.target.value; setAcceptedProfileRef(event.target.value); setContext(null); setContextLoading(false); }}>
+        <select className="h-8 w-full min-w-0 rounded-lg border border-input bg-card px-2 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50" aria-label="accepted_profile_ref" value={acceptedProfileRef} disabled={locked} onChange={(event) => { contextEpoch.current += 1; acceptedProfileRefRef.current = event.target.value; setAcceptedProfileRef(event.target.value); setContext(null); setContextLoading(false); }}>
             <option value="">選択してください</option>
             {versions.filter((version) => version.confirmed).map((version) => <option key={version.version_ref} value={version.version_ref}>版 {version.version}・{version.version_ref.slice(-6)}</option>)}
           </select>

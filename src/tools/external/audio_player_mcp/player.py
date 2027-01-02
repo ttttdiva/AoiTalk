@@ -4,10 +4,11 @@ import sys
 os.environ['PYGAME_HIDE_SUPPORT_PROMPT'] = "1"
 
 # WSL2環境の自動設定
-if 'microsoft' in os.uname().release.lower():
+if hasattr(os, 'uname') and 'microsoft' in os.uname().release.lower():
     # Load environment variables
     from dotenv import load_dotenv
-    load_dotenv()
+    from src.runtime_paths import HOME_ROOT
+    load_dotenv(HOME_ROOT / ".env")
     
     # PULSE_RUNTIME_PATH設定
     pulse_runtime_path = os.getenv('PULSE_RUNTIME_PATH', '/mnt/wslg/runtime-dir/pulse')
@@ -18,6 +19,10 @@ if 'microsoft' in os.uname().release.lower():
     os.environ['SDL_AUDIODRIVER'] = 'pulse'
 
 # Redirect stdout to stderr for anything that bypasses our controls
+if __name__ == "__main__":
+    from src.mcp_logging import configure_logging
+    configure_logging("audio_player_mcp")
+
 real_stdout = sys.stdout
 sys.stdout = sys.stderr
 
@@ -32,12 +37,6 @@ import asyncio
 import subprocess
 import tempfile
 
-# Configure logging to stderr
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
-    stream=sys.stderr
-)
 logger = logging.getLogger("audio-player")
 
 # Restore stdout for MCP protocol messages only
@@ -261,7 +260,7 @@ async def play_audio(filename: str, ctx: Context) -> dict:
         if not pygame.mixer.get_init():
             try:
                 # SDL audio driver for WSL2 is already set at the top
-                if 'microsoft' in os.uname().release.lower():
+                if hasattr(os, 'uname') and 'microsoft' in os.uname().release.lower():
                     # Try multiple initialization strategies
                     init_attempts = [
                         # Try with default device

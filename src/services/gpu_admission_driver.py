@@ -340,6 +340,7 @@ class GpuAdmissionDriver:
         self._cancel_sent: asyncio.Task | None = None  # the job a cancel was already requested for
         self.driver_error: str | None = None
         self.last_observation: dict | None = None
+        self._startup_recovery_pending = coordinator.phase == "RECOVERY"
         self._task: asyncio.Task | None = None
         self._job: asyncio.Task | None = None
         self._job_name: str | None = None
@@ -349,6 +350,7 @@ class GpuAdmissionDriver:
         self._not_before = 0.0
         self._abandoned: list[SpawnScope] = []
         self._scopes: list[SpawnScope] = []
+        self._shared_gate_job: asyncio.Task | None = None
 
     @property
     def backend_configured(self) -> bool:
@@ -557,7 +559,23 @@ class GpuAdmissionDriver:
             self._reap()
             if self._job is not None:
                 self._check_overdue()
-        return coordinator.tick()
+        phase = coordinator.tick()
+        gate = getattr(self, "shared_resource_gate", None)
+        if gate is not None:
+            job = self._shared_gate_job
+            if job is not None and job.done():
+                try:
+                    job.result()
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    log.exception("GPU trial shared resource release failed")
+                self._shared_gate_job = job = None
+            if job is None:
+                job = self._shared_gate_job = asyncio.create_task(gate.post_step(self))
+            # The ledger may be slow or unavailable; the watchdog must keep ticking.
+            await asyncio.wait({job}, timeout=min(max(self.step_wait, 0), 0.1))
+        return phase
 
     # -- routines (each runs as the single in-flight job) --------------------
 
@@ -649,6 +667,11 @@ class GpuAdmissionDriver:
         if not reopened:
             raise BackendError("cleanup_unproven")
         self._succeeded()
+        if self._startup_recovery_pending:
+            self._startup_recovery_pending = False
+            gate = getattr(self, "shared_resource_gate", None)
+            if gate is not None:
+                gate.startup_recovered(self)
         try:
             await self._call("trial_closed", self.backend.trial_closed())
         except Exception:

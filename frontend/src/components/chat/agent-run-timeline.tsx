@@ -32,7 +32,6 @@ import {
   toolRowSummary,
 } from "@/lib/agent-run-timeline-format";
 import {
-  collapseAgentLifecycleRows,
   isDisplayableTimelineItem,
   isOperationRow,
   liveTimelineActivityLabel,
@@ -448,14 +447,9 @@ export function AgentRunTimeline({
     run,
     error,
     refresh: refreshRun,
-  } = useAgentRun(runId, {
-    // 同じRunを表示する右パネルと取得を共有し、terminalになるまでだけ更新する。
-    poll: Boolean(runId),
-    pollTimeoutMs: live ? null : 30_000,
-  });
+  } = useAgentRun(runId);
 
   const shouldPollLive = shouldPollAgentRunTimeline(live, runId, run?.status);
-  const liveClockActive = live && (!runId || shouldPollLive);
   const hasRunError = Boolean(run?.error);
   const hasLoadedRun = run !== null;
 
@@ -470,7 +464,6 @@ export function AgentRunTimeline({
       ? Date.parse(generationStartedAt)
       : NaN;
     setClientStartMs(Number.isFinite(parsedStart) ? parsedStart : Date.now());
-    setNowMs(Date.now());
   }, [generationStartedAt, lifecycleKey, lifecycleResetRunId, live]);
 
   useEffect(() => {
@@ -494,18 +487,22 @@ export function AgentRunTimeline({
     void refreshRun();
   }, [live, refreshRun, runId]);
 
-  // 経過時間表示だけを1秒ごとに更新し、既存のAPIポーリング周期は変えない。
   useEffect(() => {
-    if (!liveClockActive) return;
-    const updateNow = () => setNowMs(Date.now());
-    updateNow();
-    const intervalId = window.setInterval(updateNow, 1000);
-    return () => window.clearInterval(intervalId);
-  }, [lifecycleKey, liveClockActive]);
+    let cancelled = false;
+    queueMicrotask(() => { if (!cancelled) setNowMs(Date.now()); });
+    return () => { cancelled = true; };
+  }, [run]);
+
+  // This clock updates only the display; run details remain event-driven.
+  useEffect(() => {
+    if (!live || (runId && !shouldPollLive)) return;
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1_000);
+    return () => window.clearInterval(timer);
+  }, [live, runId, shouldPollLive]);
 
   const items = useMemo(() => run?.timeline ?? [], [run]);
   const displayItems = useMemo(
-    () => collapseAgentLifecycleRows(items.filter(isDisplayableTimelineItem)),
+    () => items.filter(isDisplayableTimelineItem),
     [items],
   );
   const liveActivityLabel = useMemo(

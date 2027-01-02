@@ -1,13 +1,11 @@
 "use client";
 
-import { useState, useCallback } from "react";
+import { useState, useCallback, useEffect, useRef } from "react";
 import useSWR from "swr";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
-import { Checkbox } from "@/components/ui/checkbox";
-import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
-import { SettingsDisclosure } from "@/components/settings/settings-disclosure";
+import { SettingsDisclosure, SettingsToggleField } from "@/components/settings/settings-disclosure";
 import {
   Plug,
   ChevronDown,
@@ -91,12 +89,18 @@ export function McpSection({
     }
   }, [mutateServers]);
 
-  const handleOpenChange = useCallback(
-    (open: boolean) => {
-      if (open && servers.length === 0) void fetchServers();
-    },
-    [fetchServers, servers.length],
-  );
+  // 開いていて MCP が ON の時だけ一覧を取得する（OFF の時は backend が 503 を返すため取得しない）。
+  const [open, setOpen] = useState(false);
+  const requestedRef = useRef(false);
+  useEffect(() => {
+    if (!open || enabled !== true) {
+      requestedRef.current = false;
+      return;
+    }
+    if (requestedRef.current || servers.length > 0) return;
+    requestedRef.current = true;
+    void fetchServers();
+  }, [open, enabled, servers.length, fetchServers]);
 
   const handleRestart = useCallback(
     async (serverName: string) => {
@@ -127,10 +131,12 @@ export function McpSection({
       targetId="mcp"
       summary={
         <span className="flex items-center gap-2">
-          <Badge variant={enabled ? "default" : "secondary"}>
-            {enabled === null ? "未取得" : enabled ? "ON" : "OFF"}
-          </Badge>
-          {servers.length > 0 && (
+          {enabled !== null && (
+            <Badge variant={enabled ? "default" : "secondary"}>
+              {enabled ? "ON" : "OFF"}
+            </Badge>
+          )}
+          {enabled === true && servers.length > 0 && (
             <Badge variant="secondary" className="text-[10px]">
               {runningCount}/{servers.length} 稼働中
             </Badge>
@@ -138,25 +144,21 @@ export function McpSection({
         </span>
       }
       help="MCP連携と登録済みMCPサーバーの利用を切り替えます。登録済みサーバーの状態・ツールを確認し、必要に応じて再起動できます。"
-      onOpenChange={handleOpenChange}
+      onOpenChange={setOpen}
     >
       {settingsLoading ? (
         <Skeleton className="h-10 w-full rounded" />
       ) : (
-        <div className="flex items-start justify-between gap-3 rounded border p-3">
-          <div className="space-y-1">
-            <Label htmlFor="mcp-enabled" className="text-sm font-medium">
-              MCPを有効化
-            </Label>
-          </div>
-          <Checkbox
-            id="mcp-enabled"
-            checked={enabled === true}
-            onCheckedChange={(checked) => onToggle(checked === true)}
-          />
-        </div>
+        <SettingsToggleField
+          label="MCPを有効化"
+          checked={enabled === true}
+          onCheckedChange={(checked) => onToggle(checked)}
+        />
       )}
 
+      {enabled === false ? (
+        <p className="border-t pt-3 text-sm text-muted-foreground">MCP は OFF です</p>
+      ) : (
       <div className="space-y-3 border-t pt-3">
         <div className="flex items-center justify-between gap-3">
           <p className="text-sm font-medium">MCPサーバー</p>
@@ -298,6 +300,7 @@ export function McpSection({
           </div>
         )}
       </div>
+      )}
     </SettingsDisclosure>
   );
 }

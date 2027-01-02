@@ -3535,6 +3535,55 @@ async function applyDocsPullOnce(
   };
 }
 
+/** Re-read only definitions after an old client consumed the role migration. */
+async function refreshV2DefinitionRoles(
+  authScope: string,
+  context: SyncExecutionContext,
+  scopeId?: string,
+  projectId?: string | null,
+): Promise<void> {
+  const [required] = await getDb().select({ id: schema.appMigrations.id }).from(schema.appMigrations)
+    .where(eq(schema.appMigrations.id, "docs_definition_roles_refresh_v1")).limit(1);
+  if (!required) return;
+  const key = `docs_definition_roles_v2:v1:${JSON.stringify([authScope, scopeId ?? null, projectId ?? null])}`;
+  const [done] = await getDb().select({ cursor: schema.syncState.cursor }).from(schema.syncState)
+    .where(eq(schema.syncState.tableName, key)).limit(1);
+  if (done?.cursor === "done") return;
+  let cursor: string | null = null;
+  let snapshot: string | undefined;
+  let revision: string | undefined;
+  do {
+    assertSyncExecutionActive(context);
+    const response = await pullSync({
+      since: null,
+      tables: ["knowledge_supertags"],
+      docs_pagination: true,
+      ...(scopeId ? { docs_scope_id: scopeId } : {}),
+      ...(projectId ? { project_id: projectId } : {}),
+      ...(cursor ? { docs_cursors: { knowledge_supertags: cursor } } : {}),
+      ...(snapshot ? { docs_snapshot_token: snapshot } : {}),
+      ...(revision ? { docs_scope_revision: revision } : {}),
+      signal: context.controller.signal,
+    });
+    const page = response.tables.knowledge_supertags;
+    if (!page || !Array.isArray(page.changes)) throw new Error("definition role refresh response missing");
+    // Retry on a future sync when the server has not yet been upgraded.
+    if (page.changes.some((row) => typeof row.definition_role !== "string")) return;
+    if (page.changes.length) await applyRemoteDocsSupertags(page.changes as unknown as DocsSupertag[]);
+    assertSyncExecutionActive(context);
+    const next = page.cursor ?? null;
+    if (next && next === cursor) throw new Error("definition role refresh cursor did not advance");
+    cursor = next;
+    snapshot = response.docs_snapshot_token;
+    revision = response.docs_scope_revision;
+  } while (cursor);
+  await runBackgroundSqliteWrite(() => {
+    assertSyncExecutionActive(context);
+    getDb().insert(schema.syncState).values({ tableName: key, lastPulledAt: null, lastPushedAt: null, cursor: "done" })
+      .onConflictDoUpdate({ target: schema.syncState.tableName, set: { cursor: "done" } }).run();
+  });
+}
+
 async function resetGeneralSyncCheckpoint(authScope: string): Promise<void> {
   const previous = await getGeneralSyncCheckpoint(authScope);
   if (previous?.messageSyncDigest && previous.messageSyncServerTime) {
@@ -4806,7 +4855,7 @@ async function applyDocsPull(
         diagnosticPromotionGeneration = ++nextSyncDiagnosticPromotionGeneration;
       }
       try {
-        return await applyDocsPullOnce(
+        const result = await applyDocsPullOnce(
           authScope,
           docsSince,
           docsDigests,
@@ -4824,6 +4873,8 @@ async function applyDocsPull(
             diagnosticPromotionGeneration: diagnosticPromotionGeneration ?? undefined,
           },
         );
+        await refreshV2DefinitionRoles(authScope, context, scopeId, projectId);
+        return result;
       } catch (error) {
         if (
           error instanceof DocsPullTransportError
@@ -5056,7 +5107,10 @@ async function applyDocsPull(
   }
   for (const scope of discoveredScopes) {
     if (scope.source === "personal" && scope.access === "owner") continue;
-    if (rootCoveredScopeKeys.has(getDocsScopeKey(scope.workspace_id, scope.project_id))) continue;
+    if (rootCoveredScopeKeys.has(getDocsScopeKey(scope.workspace_id, scope.project_id))) {
+      await refreshV2DefinitionRoles(authScope, context, scope.workspace_id, scope.project_id);
+      continue;
+    }
     assertSyncExecutionActive(context);
     await pullScope(scope.workspace_id, scope.project_id);
   }
@@ -5612,6 +5666,7 @@ async function resolveDocsConflict(
   if (operation.tableName === "knowledge_supertags" && operation.action === "create") {
     if (
       serverEntity.deleted === true ||
+      (serverEntity.definition_role ?? "label") !== (payload.definition_role ?? "label") ||
       !["name", "base_type", "color", "icon"]
         .every((key) => jsonEqual(serverEntity[key], payload[key]))
     ) {

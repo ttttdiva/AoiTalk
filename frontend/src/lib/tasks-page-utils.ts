@@ -194,6 +194,45 @@ export function persistProjectTabSelection(
   }
 }
 
+/**
+ * タスクのサイドバーで格納したスペースの ID。既定は展開なので、格納したものだけを
+ * 記録する。`tasks-sidebar-view-state` は layout 側のタスクサイドバーも読み書き
+ * するため（古い内容で上書きされうる）、別のキーに分けて持つ。
+ */
+export const TASK_SIDEBAR_COLLAPSED_SPACES_KEY = "tasks-sidebar-collapsed-spaces";
+
+export function readCollapsedTaskSpaceIds(): Set<string> {
+  if (typeof window === "undefined") return new Set();
+  try {
+    const parsed = JSON.parse(
+      window.localStorage.getItem(TASK_SIDEBAR_COLLAPSED_SPACES_KEY) ?? "[]",
+    ) as unknown;
+    return new Set(
+      Array.isArray(parsed)
+        ? parsed.filter((value): value is string => typeof value === "string")
+        : [],
+    );
+  } catch {
+    return new Set();
+  }
+}
+
+export function writeCollapsedTaskSpaceIds(value: Set<string>) {
+  if (typeof window === "undefined") return;
+  try {
+    if (value.size === 0) {
+      window.localStorage.removeItem(TASK_SIDEBAR_COLLAPSED_SPACES_KEY);
+    } else {
+      window.localStorage.setItem(
+        TASK_SIDEBAR_COLLAPSED_SPACES_KEY,
+        JSON.stringify(Array.from(value)),
+      );
+    }
+  } catch {
+    // 保存できない環境では、その表示の間だけ覚える。
+  }
+}
+
 export function getSavedProjectTabsCollapsed(): boolean {
   return readTaskSidebarViewState().projectTabsCollapsed === true;
 }

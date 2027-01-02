@@ -19,15 +19,19 @@ let cachedToken: string | null | undefined;
 let tokenLoadPromise: Promise<string | null> | null = null;
 let tokenRevision = 0;
 let authScopeRevision = 0;
+let authPrincipalRevision = 0;
 let knownActor: string | null | undefined;
 const authScopeListeners = new Set<() => void>();
 export const getAuthScopeRevision = (): number => authScopeRevision;
+/** Account/server lifecycle only; local Project/Space projection is not a new login. */
+export const getAuthPrincipalRevision = (): number => authPrincipalRevision;
 export function subscribeAuthScope(listener: () => void): () => void {
   authScopeListeners.add(listener);
   return () => { authScopeListeners.delete(listener); };
 }
-function invalidateAuthScope(): void {
+function invalidateAuthScope(principalChanged = true): void {
   authScopeRevision += 1;
+  if (principalChanged) authPrincipalRevision += 1;
   authScopeListeners.forEach((listener) => listener());
 }
 let tokenMutationQueue: Promise<void> = Promise.resolve();
@@ -211,11 +215,30 @@ export async function hasStoredToken(): Promise<boolean> {
   return Boolean(await getToken());
 }
 
+// Serialize compare-and-write so equal saves neither invalidate readers nor race
+// a real change. Preserve the before/after fence for every actual mutation.
+const scopeSettingWrites = new Map<string, Promise<void>>();
+function saveScopeSetting(key: string, value: string, principalChanged: boolean): Promise<void> {
+  const previous = scopeSettingWrites.get(key) ?? Promise.resolve();
+  const operation = previous.then(async () => {
+    const stored = await SecureStore.getItemAsync(key);
+    if ((stored ?? "") === value) return;
+    invalidateAuthScope(principalChanged);
+    try {
+      await SecureStore.setItemAsync(key, value);
+    } finally {
+      invalidateAuthScope(principalChanged);
+    }
+  });
+  const tail = operation.catch(() => undefined);
+  scopeSettingWrites.set(key, tail);
+  void tail.then(() => { if (scopeSettingWrites.get(key) === tail) scopeSettingWrites.delete(key); });
+  return operation;
+}
+
 /** API URLを保存 */
-export async function saveApiUrl(url: string): Promise<void> {
-  invalidateAuthScope();
-  await SecureStore.setItemAsync(STORAGE_KEYS.API_URL, normalizeApiUrl(url));
-  invalidateAuthScope();
+export function saveApiUrl(url: string): Promise<void> {
+  return saveScopeSetting(STORAGE_KEYS.API_URL, normalizeApiUrl(url), true);
 }
 
 /** API URLを取得 */
@@ -224,10 +247,8 @@ export async function getApiUrl(): Promise<string | null> {
 }
 
 /** 選択中プロジェクトIDを保存 */
-export async function saveSelectedProjectId(id: string): Promise<void> {
-  invalidateAuthScope();
-  await SecureStore.setItemAsync(STORAGE_KEYS.SELECTED_PROJECT_ID, id);
-  invalidateAuthScope();
+export function saveSelectedProjectId(id: string): Promise<void> {
+  return saveScopeSetting(STORAGE_KEYS.SELECTED_PROJECT_ID, id, false);
 }
 
 /** 選択中プロジェクトIDを取得 */
@@ -235,10 +256,8 @@ export async function getSelectedProjectId(): Promise<string | null> {
   return SecureStore.getItemAsync(STORAGE_KEYS.SELECTED_PROJECT_ID);
 }
 
-export async function saveSelectedSpaceId(id: string): Promise<void> {
-  invalidateAuthScope();
-  await SecureStore.setItemAsync(STORAGE_KEYS.SELECTED_SPACE_ID, id);
-  invalidateAuthScope();
+export function saveSelectedSpaceId(id: string): Promise<void> {
+  return saveScopeSetting(STORAGE_KEYS.SELECTED_SPACE_ID, id, false);
 }
 
 export async function getSelectedSpaceId(): Promise<string | null> {

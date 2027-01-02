@@ -1,0 +1,129 @@
+{
+  "version": 1,
+  "name": "test",
+  "canvas": {
+    "width": 8,
+    "height": 8
+  },
+  "atlases": [
+    {
+      "file": "atlas.png",
+      "width": 8,
+      "height": 8
+    }
+  ],
+  "rig": {
+    "head": {
+      "center": [
+        4,
+        4
+      ],
+      "pivot": [
+        4,
+        7
+      ],
+      "radius": [
+        3,
+        3,
+        3
+      ],
+      "shift": [
+        1,
+        1,
+        1
+      ],
+      "yawScale": 1,
+      "pitchScale": 1,
+      "rollScale": 1,
+      "focal": 200,
+      "mode": "rigid"
+    },
+    "body": {
+      "axisX": 4,
+      "pivot": [
+        4,
+        7
+      ],
+      "twistScale": 1,
+      "pitchScale": 1,
+      "leanScale": 1,
+      "breathLift": 1,
+      "breathWiden": 0
+    }
+  },
+  "drawables": [
+    {
+      "id": "part",
+      "atlas": 0,
+      "order": 0,
+      "vertexCount": 3,
+      "positions": {
+        "b64": "AAAAAAAAAAAAAABBAAAAAAAAAAAAAABB",
+        "dtype": "f32"
+      },
+      "uvs": {
+        "b64": "AAAAAAAAAAAAAIA/AAAAAAAAAAAAAIA/",
+        "dtype": "f32"
+      },
+      "indices": {
+        "b64": "AAABAAIA",
+        "dtype": "u16"
+      },
+      "attrs": {
+        "z": {
+          "b64": "AAAAAAAAAAAAAAAA",
+          "dtype": "f32"
+        },
+        "head": {
+          "b64": "AAAAAAAAAAAAAAAA",
+          "dtype": "f32"
+        },
+        "zb": {
+          "b64": "AAAAAAAAAAAAAAAA",
+          "dtype": "f32"
+        },
+        "twist": {
+          "b64": "AAAAAAAAAAAAAAAA",
+          "dtype": "f32"
+        },
+        "lean": {
+          "b64": "AAAAAAAAAAAAAAAA",
+          "dtype": "f32"
+        },
+        "breath": {
+          "b64": "AAAAAAAAAAAAAAAA",
+          "dtype": "f32"
+        }
+      },
+      "deformers": [],
+      "opacity": [
+        {
+          "param": "MouthOpenY",
+          "keys": [
+            [
+              0,
+              0
+            ],
+            [
+              1,
+              1
+            ]
+          ]
+        }
+      ]
+    }
+  ],
+  "expressions": [
+    {
+      "id": "neutral",
+      "params": {}
+    }
+  ],
+  "views": {
+    "full": {
+      "x": 4,
+      "y": 4,
+      "zoom": 1
+    }
+  }
+}

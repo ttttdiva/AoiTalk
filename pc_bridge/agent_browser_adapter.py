@@ -22,12 +22,14 @@ from uuid import uuid4
 from .edge import EdgeBridgeError
 from .browser_commands import GENERAL_BROWSER_COMMANDS
 
+from .sites import FAILURE_CODES, OPEN_TARGET_URLS, READ_COMMANDS, READ_COMMAND_CAPABILITIES
+
 REQUIRED_CAPABILITIES = frozenset({
     "metadata-targets-v1", "existing-target-v1", "strict-refs-v1",
     "redact-editable-values-v1", "private-command-v1", "local-verify-v1", "persistent-session-v1",
     "existing-target-discovery-v1",
     "local-target-labels-v1",
-    "crowdworks-inspection-v1",
+    *READ_COMMAND_CAPABILITIES.values(),
 })
 _ACTION_ROLES = {
     "click": frozenset({"button", "link", "checkbox", "radio", "switch", "tab",
@@ -53,7 +55,7 @@ _BROWSER_RESPONSE_CODES = frozenset({
     "edge_broker_client_connect_failed", "edge_broker_default_context_unavailable",
     "edge_broker_client_command_failed", "agent_browser_target_open_failed",
     "agent_browser_target_open_scope_invalid", "unrecognized",
-    "edge_broker_event_monitor_unavailable", "edge_broker_browser_disconnected",
+    "edge_broker_disconnect_listener_unavailable", "edge_broker_browser_disconnected",
     "edge_broker_browser_context_closed", "edge_broker_probe_timeout",
 })
 _CONNECTION_METHODS = {
@@ -98,7 +100,7 @@ def _browser_operation_for_args(args) -> str:
         return "navigate"
     if values[:1] in {("verify",), ("resolve_tab",)}:
         return "verify"
-    if values[:1] in {("snapshot",), ("crowdworks-inspect",), ("observe",)}:
+    if values[:1] in {("snapshot",), ("observe",), *READ_COMMANDS}:
         return "read"
     if values[:1] in {("act",), ("click",), ("type",), ("fill",), ("select",),
                        ("check",), ("uncheck",), ("press",)}:
@@ -148,7 +150,21 @@ class _HelperFailure(Exception):
         super().__init__(code)
 
 
-class AgentBrowserBridge:
+class _SiteCommands:
+    """サイト個別の読取コマンドの差し込み口。"""
+
+    def _site_command(self, command, target):
+        return None
+
+
+_SITE_MIXINS: tuple = ()
+# edition:personal begin crowdworks
+from .crowdworks_inspection import AdapterInspection
+_SITE_MIXINS += (AdapterInspection,)
+# edition:personal end crowdworks
+
+
+class AgentBrowserBridge(*_SITE_MIXINS, _SiteCommands):
     """Synchronous IPC-shaped surface plus an async, cancellation-safe wrapper.
 
     ``runtime_factory`` is called once by the first explicit ``resolve_tab``.
@@ -368,8 +384,9 @@ class AgentBrowserBridge:
                 return self._act(params, handle, target)
             if command == "verify":
                 return self._verify(params, target)
-            if command == "crowdworks_inspect":
-                return self._crowdworks_inspect(target)
+            handled = self._site_command(command, target)
+            if handled is not None:
+                return handled
             return self._page_action(command, params, handle, target)
 
     def _fault(self, *, error_code=None, operation=None):
@@ -472,16 +489,15 @@ class AgentBrowserBridge:
                           "REDACTION_UNAVAILABLE", "STRICT_REFS_UNAVAILABLE", "outcome_unknown",
                           "EXACT_TARGET_REQUIRED", "target_unavailable", "STRICT_INPUT_UNSUPPORTED",
                           "connection_blocked", "connection_required", "TARGET_SELECTION_REQUIRED",
-                          "CROWDWORKS_SCOPE_UNSUPPORTED", "CROWDWORKS_SCOPE_OVERFLOW",
+                          *FAILURE_CODES,
                           "unavailable", "invalid_endpoint", "invalid_arguments",
                           "edge_broker_endpoint_required", "edge_broker_endpoint_invalid",
                           "edge_broker_client_connect_failed", "edge_broker_default_context_unavailable",
-                          "edge_broker_client_command_failed", "edge_broker_event_monitor_unavailable",
+                          "edge_broker_client_command_failed", "edge_broker_disconnect_listener_unavailable",
                           "edge_broker_browser_disconnected", "edge_broker_browser_context_closed",
                           "edge_broker_probe_timeout",
                           "agent_browser_target_open_failed",
-                          "agent_browser_target_open_scope_invalid",
-                          "CROWDWORKS_INSPECTION_UNAVAILABLE"}
+                          "agent_browser_target_open_scope_invalid"}
             code = code if code in safe_codes else "agent_browser_command_failed"
             if (operation == "health_check" and code == "edge_broker_probe_timeout"
                     and executed is False):
@@ -490,7 +506,8 @@ class AgentBrowserBridge:
                 }
                 raise _HelperFailure("agent_browser_probe_timeout", executed=False)
             if executed is not False or code in {"rebind_pending", "tab_gone", "target_unavailable",
-                                                "EXACT_TARGET_REQUIRED", "connection_blocked", "connection_required"}:
+                                                "EXACT_TARGET_REQUIRED", "connection_blocked", "connection_required",
+                                                "outcome_unknown"}:
                 mapped = {
                     "outcome_unknown": "edge_broker_operation_outcome_unknown",
                     "target_unavailable": "agent_browser_target_unavailable",
@@ -535,8 +552,14 @@ class AgentBrowserBridge:
         try:
             return self._runtime_call(args, private=private, timeout_seconds=timeout_seconds)
         except _HelperFailure as exc:
-            self._diagnostic_error = _public_error(exc.code)
-            raise EdgeBridgeError(_public_error(exc.code)) from None
+            code = _public_error(exc.code)
+            self._diagnostic_error = code
+            error = EdgeBridgeError(code)
+            if code != exc.code:
+                # 公開コードだけでは原因が分からない失敗（agent_browser_command_blocked）を
+                # ログから追えるように、helper が返した生のコードを添える。
+                error.source_code = exc.code
+            raise error from None
 
     def _begin(self):
         if self._preflight_done:
@@ -629,7 +652,11 @@ class AgentBrowserBridge:
                 raise EdgeBridgeError("agent_browser_targets_invalid")
             target = item["targetId"]
             seen.add(target)
-            if item["active"] != (target == self._bound_target):
+            # Before a target is bound this call exists to list what the
+            # dedicated Edge already shows, so whichever page happens to be in
+            # front is the normal state, not a change.  Only a bound session
+            # requires its own target to stay the active one.
+            if self._bound_target is not None and item["active"] != (target == self._bound_target):
                 self._fault()
                 raise EdgeBridgeError("agent_browser_target_changed")
             title = item.get("title")
@@ -650,10 +677,9 @@ class AgentBrowserBridge:
                 "available": bool(targets), "error": self._diagnostic_error}
 
     def _open_target(self, params):
-        allowed = {"https://crowdworks.jp/", "https://www.crowdworks.jp/"}
         url = params.get("url") if isinstance(params, dict) else None
         if (not isinstance(params, dict) or set(params) != {"url"}
-                or not isinstance(url, str) or url not in allowed):
+                or not isinstance(url, str) or url not in OPEN_TARGET_URLS):
             raise EdgeBridgeError("agent_browser_target_open_scope_invalid")
         self._connect_initial()
         self._read(("open-target", url), private=True)
@@ -782,24 +808,6 @@ class AgentBrowserBridge:
                 raise EdgeBridgeError("agent_browser_scope_invalid")
             args.extend(("--depth", str(depth)))
         return scope, args
-
-    def _crowdworks_inspect(self, target):
-        # The helper owns this fixed, read-only projection. cw_N identifiers
-        # are observations, never strict refs or authority for later actions.
-        self._invalidate()
-        before = self._assert_bound(target)
-        if not isinstance(before.get("origin"), str) or before["origin"] not in _CROWDWORKS_ORIGINS:
-            raise EdgeBridgeError("crowdworks_selected_target_required")
-        data = self._read(("crowdworks-inspect",), private=True)
-        after = self._assert_bound(target)
-        try:
-            result = _crowdworks_projection(data)
-            if result["origin"] != before.get("origin") or result["origin"] != after.get("origin"):
-                raise ValueError
-        except (ValueError, TypeError, UnicodeError, OverflowError, RecursionError):
-            self._fault()
-            raise EdgeBridgeError("crowdworks_inspection_invalid") from None
-        return result
 
     def _observe(self, params, handle, target):
         action = params.get("action", "read")
@@ -1018,7 +1026,9 @@ def _public_error(code):
             "edge_broker_client_connect_failed": "edge_broker_client_connect_failed",
             "edge_broker_default_context_unavailable": "edge_broker_default_context_unavailable",
             "edge_broker_client_command_failed": "edge_broker_client_command_failed",
-            "edge_broker_event_monitor_unavailable": "edge_broker_event_monitor_unavailable",
+            # edition:personal begin integrations
+            "edge_broker_disconnect_listener_unavailable": "edge_broker_disconnect_listener_unavailable",
+            # edition:personal end integrations
             "edge_broker_browser_disconnected": "edge_broker_browser_disconnected",
             "edge_broker_browser_context_closed": "edge_broker_browser_context_closed",
             "unavailable": "agent_browser_helper_unavailable",
@@ -1028,50 +1038,10 @@ def _public_error(code):
             "DIALOG_BLOCKED": "agent_browser_dialog_blocked",
             "FOCUS_CHANGED": "agent_browser_focus_required",
             "TARGET_SELECTION_REQUIRED": "agent_browser_target_selection_required",
-            "CROWDWORKS_SCOPE_UNSUPPORTED": "crowdworks_scope_unsupported",
-            "CROWDWORKS_SCOPE_OVERFLOW": "crowdworks_scope_overflow",
-            "CROWDWORKS_INSPECTION_UNAVAILABLE": "crowdworks_inspection_unavailable",
+            **FAILURE_CODES,
             "connection_blocked": "agent_browser_connection_blocked",
             "connection_required": "agent_browser_connection_required"}.get(code, code if code.startswith("agent_browser_")
                                                                    else "agent_browser_command_blocked")
-
-
-_CROWDWORKS_ORIGINS = frozenset({"https://crowdworks.jp", "https://www.crowdworks.jp"})
-_CROWDWORKS_HREF = re.compile(r"https://crowdworks\.jp/public/jobs/[0-9]+\Z")
-
-
-def _crowdworks_projection(data):
-    """Validate the complete v1 safe projection, without truncating any field."""
-    if (set(data) != {"origin", "candidates", "text", "coverage"}
-            or data.get("origin") not in _CROWDWORKS_ORIGINS
-            or not isinstance(data.get("candidates"), dict)
-            or not isinstance(data.get("text"), str)
-            or not isinstance(data.get("coverage"), dict)):
-        raise ValueError
-    candidates, coverage = data["candidates"], data["coverage"]
-    count = len(candidates)
-    if (count > 200 or set(candidates) != {f"cw_{index}" for index in range(count)}
-            or set(coverage) != {"complete", "frame_scope", "shadow_scope", "candidate_count", "truncated", "unscanned"}
-            or coverage.get("complete") is not True or coverage.get("truncated") is not False
-            or coverage.get("unscanned") is not False or coverage.get("frame_scope") != "main"
-            or coverage.get("shadow_scope") != "none"
-            or type(coverage.get("candidate_count")) is not int or coverage["candidate_count"] != count):
-        raise ValueError
-    total = len(data["text"].encode("utf-8"))
-    if total > 131072:
-        raise ValueError
-    for candidate in candidates.values():
-        if (not isinstance(candidate, dict) or set(candidate) != {"href", "label", "context"}
-                or any(not isinstance(candidate.get(key), str) for key in ("href", "label", "context"))
-                or not _CROWDWORKS_HREF.fullmatch(candidate["href"])):
-            raise ValueError
-        label_bytes, context_bytes = len(candidate["label"].encode("utf-8")), len(candidate["context"].encode("utf-8"))
-        if label_bytes > 4096 or context_bytes > 16000:
-            raise ValueError
-        total += len(candidate["href"].encode("utf-8")) + label_bytes + context_bytes
-    if (total > 524288 or len(json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) > 786432):
-        raise ValueError
-    return deepcopy(data)
 
 
 def _navigation_url(value):

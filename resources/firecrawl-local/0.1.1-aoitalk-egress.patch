@@ -1,0 +1,1096 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index b25f4f3..aa0ae3e 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -968,6 +968,7 @@ dependencies = [
+  "regex",
+  "reqwest",
+  "roxmltree",
++ "rustls-native-certs",
+  "serde",
+  "serde_json",
+  "sha2 0.10.9",
+diff --git a/Cargo.toml b/Cargo.toml
+index 1fb5cc3..75f4755 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -153,6 +153,9 @@ default-features = false
+ [dependencies.roxmltree]
+ version = "0.20.0"
+ 
++[dependencies.rustls-native-certs]
++version = "0.8.5"
++
+ [dependencies.serde]
+ version = "1.0.219"
+ features = ["derive"]
+diff --git a/src/browser.rs b/src/browser.rs
+--- a/src/browser.rs
++++ b/src/browser.rs
+@@ -1,19 +1,23 @@
+ //! JavaScript rendering through the Chrome already installed on this machine.
+ //!
+ //! Nothing is downloaded. Chrome runs headless, sandboxed, in a throwaway
+-//! profile: never the person's own profile, cookies or logins. It starts on
+-//! the first page that needs it and is reused after that.
++//! profile: never the person's own profile, cookies or logins. The protected
++//! server verifies interception before accepting jobs and isolates each render.
+
+ use std::{
+   path::PathBuf,
+-  sync::{Arc, Mutex as StdMutex},
++  sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex as StdMutex},
+   time::{Duration, Instant},
+ };
+
+ use chromiumoxide::{
+   browser::{Browser, BrowserConfig},
+-  cdp::browser_protocol::network::{
+-    EventLoadingFailed, EventLoadingFinished, EventRequestWillBeSent, ResourceType,
++  cdp::browser_protocol::{
++    fetch::{EnableParams, EventRequestPaused, FailRequestParams, FulfillRequestParams, HeaderEntry},
++    network::{ErrorReason, EventLoadingFailed, EventLoadingFinished, EventRequestWillBeSent, ResourceType,
++      SetBypassServiceWorkerParams, SetCacheDisabledParams},
++    page::GetFrameTreeParams,
++    target::{CreateBrowserContextParams, CreateTargetParams, DisposeBrowserContextParams},
+   },
+   page::ScreenshotParams,
+ };
+@@ -22,6 +26,100 @@
+ use url::Url;
+
+ use crate::guard::{self, NetworkPolicy};
++
++struct RequestInterception {
++  task: tokio::task::JoinHandle<()>,
++  denied_navigation: Arc<AtomicBool>,
++}
++
++impl RequestInterception {
++  async fn start(page: &chromiumoxide::Page, operation: crate::egress::Operation) -> Result<Self, String> {
++    let root = page.execute(GetFrameTreeParams::default()).await.map_err(|e| e.to_string())?
++      .result.frame_tree.frame.id;
++    let events = page.event_listener::<EventRequestPaused>().await.map_err(|e| e.to_string())?;
++    enable_interception(page).await?;
++    let page = page.clone();
++    let denied_navigation = Arc::new(AtomicBool::new(false));
++    let blocked = denied_navigation.clone();
++    let task = tokio::spawn(events.for_each_concurrent(8, move |event| {
++      let page = page.clone();
++      let operation = operation.clone();
++      let blocked = blocked.clone();
++      let navigation = event.resource_type == ResourceType::Document && event.frame_id == root;
++      async move {
++        let fulfilled = fulfill_request(&operation, &event, navigation).await;
++        match fulfilled {
++          Ok(params) => {
++            if page.execute(params).await.is_ok() {
++              return;
++            }
++          }
++          Err(crate::fetch::FetchError::Blocked(_)) if navigation => {
++            blocked.store(true, Ordering::Relaxed);
++          }
++          Err(_) => {}
++        }
++        let _ = page.execute(FailRequestParams::new(event.request_id.clone(), ErrorReason::BlockedByClient)).await;
++      }
++    }));
++    Ok(Self { task, denied_navigation })
++  }
++}
++
++async fn enable_interception(page: &chromiumoxide::Page) -> Result<(), String> {
++  page.execute(SetBypassServiceWorkerParams::new(true)).await.map_err(|e| e.to_string())?;
++  page.execute(SetCacheDisabledParams::new(true)).await.map_err(|e| e.to_string())?;
++  page.execute(EnableParams::default()).await.map_err(|e| e.to_string())?;
++  Ok(())
++}
++
++impl Drop for RequestInterception {
++  fn drop(&mut self) {
++    self.task.abort();
++  }
++}
++
++async fn fulfill_request(
++  operation: &crate::egress::Operation, event: &EventRequestPaused, navigation: bool,
++) -> Result<FulfillRequestParams, crate::fetch::FetchError> {
++  use base64::Engine as _;
++  use crate::fetch::FetchError;
++  use reqwest::{header::{HeaderMap, HeaderName, HeaderValue}, Method};
++
++  let blocked = || FetchError::Blocked(crate::egress::DENIED.into());
++  let url = Url::parse(&event.request.url).map_err(|_| blocked())?;
++  let method = Method::from_bytes(event.request.method.as_bytes()).map_err(|_| blocked())?;
++  let mut headers = HeaderMap::new();
++  // The HTTP client owns authority and connection headers. Chrome credentials
++  // and browser control data are excluded from outbound requests.
++  if let Some(browser_headers) = event.request.headers.inner().as_object() {
++    for key in ["accept", "accept-language", "origin", "range", "user-agent"] {
++      let value = browser_headers.iter().find(|(name, _)| name.eq_ignore_ascii_case(key))
++        .and_then(|(_, value)| value.as_str()).and_then(|value| HeaderValue::from_str(value).ok());
++      if let Some(value) = value {
++        headers.insert(HeaderName::from_static(key), value);
++      }
++    }
++  }
++  let kind = if navigation { "chrome_navigation" } else { "chrome_subresource" };
++  let head = method == Method::HEAD;
++  let response = operation.send(kind, method, &url, headers, Duration::from_secs(15)).await?;
++  let status = response.status().as_u16();
++  let headers = response.headers().iter().filter_map(|(name, value)| {
++    if matches!(name.as_str(), "connection" | "content-length" | "transfer-encoding" | "set-cookie") {
++      return None;
++    }
++    Some(HeaderEntry::new(name.as_str(), value.to_str().ok()?))
++  }).collect::<Vec<_>>();
++  let body = if head || matches!(status, 301 | 302 | 303 | 307 | 308) {
++    String::new()
++  } else {
++    base64::engine::general_purpose::STANDARD.encode(crate::fetch::read_result(response).await?.body)
++  };
++  Ok(FulfillRequestParams::builder().request_id(event.request_id.clone())
++    .response_code(i64::from(status)).response_headers(headers).body(body)
++    .build().expect("request ID and response code are set"))
++}
+
+ /// Counts fetch and XHR calls still in flight, so "the page has settled" can
+ /// mean "nothing is still loading", not just "the text stopped changing".
+@@ -221,6 +319,7 @@
+   user_agent: String,
+   launched: Mutex<Option<Launched>>,
+   pages: Semaphore,
++  sealed: bool,
+ }
+
+ /// Find a Chromium-family browser. `FIRECRAWL_CHROME_PATH` wins.
+@@ -266,7 +365,7 @@
+ }
+
+ impl BrowserPool {
+-  pub fn new(policy: NetworkPolicy, user_agent: &str, max_pages: usize) -> Option<Arc<Self>> {
++  pub(crate) fn new(policy: NetworkPolicy, user_agent: &str, max_pages: usize, sealed: bool) -> Option<Arc<Self>> {
+     let chrome = find_chrome()?;
+     Some(Arc::new(Self {
+       chrome,
+@@ -274,6 +373,7 @@
+       user_agent: user_agent.to_string(),
+       launched: Mutex::new(None),
+       pages: Semaphore::new(max_pages.max(1)),
++      sealed,
+     }))
+   }
+
+@@ -289,12 +389,13 @@
+     ));
+     std::fs::create_dir_all(&profile)
+       .map_err(|e| format!("could not create a browser profile: {e}"))?;
+-    // Chrome does its own networking, so it is sent through a loopback proxy
+-    // that applies the network policy to every connection it opens: the
+-    // page, its redirects, subresources, scripts' requests and WebSockets.
+-    let proxy = crate::netguard::GuardProxy::start(self.policy)
+-      .await
+-      .map_err(|e| format!("could not start the browser's network guard: {e}"))?;
++    // In the protected server Chrome has no forwarding proxy. Only intercepted
++    // HTTP requests can be fulfilled, using the operation and pinned Rust client.
++    let proxy = if self.sealed {
++      crate::netguard::GuardProxy::start_denying().await
++    } else {
++      crate::netguard::GuardProxy::start(self.policy).await
++    }.map_err(|e| format!("could not start the browser's network guard: {e}"))?;
+     let config = BrowserConfig::builder()
+       .chrome_executable(&self.chrome)
+       .user_data_dir(&profile)
+@@ -310,6 +411,9 @@
+         "no-default-browser-check",
+         "disable-notifications",
+         "disable-save-password-bubble",
++        "disable-background-networking",
++        "disable-extensions",
++        "disable-component-update",
+       ])
+       .args(proxy.chrome_args())
+       .build()
+@@ -333,6 +437,18 @@
+     Ok(())
+   }
+
++  pub(crate) async fn verify_interception(&self) -> Result<(), String> {
++    self.ensure_launched().await?;
++    let page = {
++      let guard = self.launched.lock().await;
++      guard.as_ref().ok_or("browser is not running")?.browser.new_page("about:blank")
++        .await.map_err(|e| e.to_string())?
++    };
++    let result = enable_interception(&page).await;
++    let _ = page.close().await;
++    result
++  }
++
+   /// Load a page, let it settle, and return its rendered HTML.
+   pub async fn render(
+     &self,
+@@ -343,20 +459,54 @@
+   ) -> Result<Rendered, String> {
+     guard::check_url(url, self.policy).map_err(|e| e.0)?;
+     let _permit = self.pages.acquire().await.map_err(|e| e.to_string())?;
++    let operation = crate::egress::Operation::current();
++    if self.sealed && operation.is_none() {
++      return Err(crate::egress::DENIED.into());
++    }
+     self.ensure_launched().await?;
+
+-    let page = {
++    let (page, context) = {
+       let guard = self.launched.lock().await;
+       let launched = guard.as_ref().ok_or("browser is not running")?;
+-      launched
+-        .browser
+-        .new_page("about:blank")
+-        .await
+-        .map_err(|e| format!("could not open a tab: {e}"))?
++      let browser = &launched.browser;
++      let mut target = CreateTargetParams::builder().url("about:blank");
++      let context = if operation.is_some() {
++        let context = browser.execute(CreateBrowserContextParams::builder().dispose_on_detach(true).build())
++          .await.map_err(|e| format!("could not create an isolated browser context: {e}"))?
++          .result.browser_context_id;
++        target = target.browser_context_id(context.clone());
++        Some(context)
++      } else {
++        None
++      };
++      let page = browser.new_page(target.build().expect("tab URL is set")).await;
++      if page.is_err() {
++        if let Some(context) = context {
++          let _ = browser.execute(DisposeBrowserContextParams::new(context)).await;
++        }
++        return Err("could not open a tab".into());
++      }
++      (page.expect("tab was opened"), context)
+     };
+
+-    let result = tokio::time::timeout(timeout, self.drive(&page, url, wait_for, screenshot)).await;
+-    let _ = page.close().await;
++    let result = tokio::time::timeout(timeout, async {
++      let interception = match operation {
++        Some(operation) => Some(RequestInterception::start(&page, operation).await?),
++        None => None,
++      };
++      let result = self.drive(&page, url, wait_for, screenshot).await;
++      if interception.as_ref().is_some_and(|i| i.denied_navigation.load(Ordering::Relaxed)) {
++        return Err(crate::egress::DENIED.into());
++      }
++      result
++    }).await;
++    if let Some(context) = context {
++      if let Some(launched) = self.launched.lock().await.as_ref() {
++        let _ = launched.browser.execute(DisposeBrowserContextParams::new(context)).await;
++      }
++    } else {
++      let _ = page.close().await;
++    }
+     match result {
+       Ok(r) => r,
+       Err(_) => Err("the page did not finish loading in time".to_string()),
+@@ -392,6 +542,9 @@
+     watch: &NetWatch,
+   ) -> Result<Rendered, String> {
+     if let Err(e) = page.goto(url.as_str()).await {
++      if crate::egress::Operation::current().is_some() {
++        return Err(format!("navigation failed: {e}"));
++      }
+       // The guard may have refused this address or one it redirected to.
+       let mut reason = crate::netguard::refusal_reason(url, self.policy).await;
+       if reason.is_none() {
+@@ -403,9 +556,7 @@
+     }
+     let response = page.wait_for_navigation_response().await.ok().flatten();
+
+-    // Which address each connection reaches is enforced by the guard proxy
+-    // Chrome runs behind, for this response and everything else the page
+-    // loads, so there is nothing further to check here.
++    // The HTTP sender enforces the pinned address before providing this response.
+     let status = response
+       .as_ref()
+       .and_then(|r| r.response.as_ref())
+diff --git a/src/crawl.rs b/src/crawl.rs
+--- a/src/crawl.rs
++++ b/src/crawl.rs
+@@ -183,7 +183,10 @@
+     if !same_site && !self.allow_external {
+       return false;
+     }
+-    let path = url.path();
++    self.allows_path(url.path(), same_site)
++  }
++
++  fn allows_path(&self, path: &str, same_site: bool) -> bool {
+     if same_site && !self.entire_domain {
+       let seed_path = self.seed.path();
+       let under =
+@@ -306,7 +309,8 @@
+   F: FnMut(&Value),
+ {
+   let seed = parse_url(start)?;
+-  let scope = Scope::new(&seed, opts)?;
++  let scope = Arc::new(Scope::new(&seed, opts)?);
++  let operation = crate::egress::Operation::current();
+   let limit = opts.limit.max(1);
+   let max_depth = opts.max_discovery_depth.unwrap_or(u32::MAX);
+   let robots = if opts.ignore_robots_txt {
+@@ -316,7 +320,14 @@
+       delay: None,
+     }
+   } else {
+-    load_robots(&engine, &seed).await
++    match &operation {
++      Some(operation) => {
++        let robots = seed.join("/robots.txt").ok();
++        operation.restrict(move |url| robots.as_ref() == Some(url))
++          .run(load_robots(&engine, &seed)).await
++      }
++      None => load_robots(&engine, &seed).await,
++    }
+   };
+
+   // robots.txt Crawl-delay means one request at a time, spaced out.
+@@ -364,7 +375,17 @@
+     );
+   }
+   if opts.sitemap != "skip" {
+-    let urls = sitemap_urls(&engine, &seed, &robots.sitemaps, limit * 4).await;
++    let fetch_sitemaps = sitemap_urls(&engine, &seed, &robots.sitemaps, limit * 4);
++    let urls = match &operation {
++      Some(operation) => {
++        let scope = scope.clone();
++        let sitemap = seed.join("/sitemap.xml").ok();
++        operation.restrict(move |url| {
++          sitemap.as_ref() == Some(url) || scope.allows_path(url.path(), scope.same_site(url))
++        }).run(fetch_sitemaps).await
++      }
++      None => fetch_sitemaps.await,
++    };
+     for u in urls {
+       if let Ok(parsed) = Url::parse(&u) {
+         if scope.allows(&parsed) {
+@@ -374,6 +395,15 @@
+     }
+   }
+
++  let operation = operation.map(|operation| {
++    let scope = scope.clone();
++    operation.restrict(move |url| {
++      // The seed is enqueued separately upstream, before discovery filters.
++      (url.origin() == scope.seed.origin() && url.path() == scope.seed.path()
++          && url.query() == scope.seed.query())
++        || scope.allows_path(url.path(), scope.same_site(url))
++    })
++  });
+   let mut pages: Vec<Value> = Vec::new();
+   let mut errors: Vec<Value> = Vec::new();
+   let mut in_flight = FuturesUnordered::new();
+@@ -387,11 +417,16 @@
+       started += 1;
+       let engine = engine.clone();
+       let scrape_opts = opts.scrape_options.clone();
++      let operation = operation.clone();
+       in_flight.push(async move {
+         if let Some(d) = delay {
+           tokio::time::sleep(d).await;
+         }
+-        let res = engine.scrape_with_links(url.as_str(), &scrape_opts).await;
++        let scrape = engine.scrape_with_links(url.as_str(), &scrape_opts);
++        let res = match operation {
++          Some(operation) => operation.run(scrape).await,
++          None => scrape.await,
++        };
+         (url, depth, res)
+       });
+     }
+diff --git a/src/egress.rs b/src/egress.rs
+new file mode 100644
+index 0000000..e4e515c
+--- /dev/null
++++ b/src/egress.rs
+@@ -0,0 +1,244 @@
++//! The AoiTalk launcher owns authorization and DNS. Each grant is for one
++//! URL and method. Neither the browser nor reqwest can reuse it for another hop.
++
++use std::{
++  future::Future,
++  net::{IpAddr, SocketAddr},
++  sync::{Arc, OnceLock},
++  time::Duration,
++};
++
++use reqwest::{
++  dns::{Addrs, Name, Resolve, Resolving},
++  Certificate, Client, Method, Response,
++};
++use serde_json::{json, Value};
++use url::{Host, Url};
++
++pub const PROTOCOL: &str = "aoitalk/1";
++pub const OPERATION_HEADER: &str = "x-aoitalk-egress-operation";
++pub const DENIED: &str = "AoiTalk egress denied";
++
++fn offline_tls_roots() -> &'static [Certificate] {
++  static ROOTS: OnceLock<Vec<Certificate>> = OnceLock::new();
++  ROOTS.get_or_init(|| {
++    rustls_native_certs::load_native_certs()
++      .certs
++      .iter()
++      .filter_map(|cert| Certificate::from_der(cert.as_ref()).ok())
++      .collect()
++  })
++}
++
++#[derive(Clone)]
++pub struct Bridge {
++  client: Client,
++  endpoint: Url,
++  token: String,
++}
++
++pub fn credential(value: &str) -> bool {
++  value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
++}
++
++impl Bridge {
++  /// Call before starting the runtime, then remove credentials from the child environment.
++  pub fn from_env() -> Result<Self, String> {
++    let endpoint = std::env::var("AOITALK_EGRESS_BRIDGE_URL")
++      .ok()
++      .and_then(|v| Url::parse(&v).ok())
++      .filter(|u| {
++        u.scheme() == "http"
++          && u.host_str() == Some("127.0.0.1")
++          && u.port().is_some()
++          && u.path() == "/"
++          && u.username().is_empty()
++          && u.password().is_none()
++          && u.query().is_none()
++          && u.fragment().is_none()
++      })
++      .ok_or("missing or invalid AoiTalk egress endpoint")?;
++    let token = std::env::var("AOITALK_EGRESS_BRIDGE_TOKEN")
++      .ok()
++      .filter(|v| credential(v))
++      .ok_or("missing or invalid AoiTalk egress token")?;
++    // The CLI has parsed its control token. No runtime or child has started yet.
++    for name in [
++      "AOITALK_EGRESS_BRIDGE_URL",
++      "AOITALK_EGRESS_BRIDGE_TOKEN",
++      "FIRECRAWL_LOCAL_TOKEN",
++    ] {
++      std::env::remove_var(name);
++    }
++    let client = Client::builder()
++      .no_proxy()
++      .redirect(reqwest::redirect::Policy::none())
++      .retry(reqwest::retry::never())
++      .timeout(Duration::from_secs(2))
++      .build()
++      .map_err(|_| "could not initialize AoiTalk egress client")?;
++    Ok(Self {
++      client,
++      endpoint,
++      token,
++    })
++  }
++
++  async fn call(&self, path: &str, payload: Value) -> Result<Value, &'static str> {
++    let endpoint = self.endpoint.join(path).map_err(|_| DENIED)?;
++    let response = self
++      .client
++      .post(endpoint)
++      .json(&payload)
++      .send()
++      .await
++      .map_err(|_| DENIED)?;
++    if response.status() != reqwest::StatusCode::OK
++      || !matches!(response.content_length(), Some(n) if n <= 256)
++    {
++      return Err(DENIED);
++    }
++    response.json().await.map_err(|_| DENIED)
++  }
++
++  pub async fn probe(&self) -> Result<(), String> {
++    let result = self.call("probe", json!({"token": self.token})).await?;
++    if result.get("protocol").and_then(Value::as_str) != Some(PROTOCOL) {
++      return Err("unexpected AoiTalk egress protocol".into());
++    }
++    Ok(())
++  }
++
++  pub fn operation(&self, id: &str) -> Operation {
++    Operation {
++      bridge: self.clone(),
++      id: id.into(),
++      allows: None,
++    }
++  }
++}
++
++struct PinnedResolver {
++  host: String,
++  address: SocketAddr,
++}
++
++impl Resolve for PinnedResolver {
++  fn resolve(&self, name: Name) -> Resolving {
++    let address = self.address;
++    let matches = name.as_str().eq_ignore_ascii_case(&self.host);
++    Box::pin(async move {
++      if !matches {
++        return Err(std::io::Error::other(DENIED).into());
++      }
++      let addresses: Addrs = Box::new(std::iter::once(address));
++      Ok(addresses)
++    })
++  }
++}
++
++type UrlScope = Arc<dyn Fn(&Url) -> bool + Send + Sync>;
++
++#[derive(Clone)]
++pub struct Operation {
++  bridge: Bridge,
++  id: String,
++  allows: Option<UrlScope>,
++}
++
++tokio::task_local! {
++  static CURRENT: Operation;
++}
++
++impl Operation {
++  pub fn current() -> Option<Self> {
++    CURRENT.try_with(Clone::clone).ok()
++  }
++
++  pub async fn run<T>(&self, work: impl Future<Output = T>) -> T {
++    CURRENT.scope(self.clone(), work).await
++  }
++
++  pub fn restrict(&self, allows: impl Fn(&Url) -> bool + Send + Sync + 'static) -> Self {
++    let mut operation = self.clone();
++    let outer = self.allows.clone();
++    operation.allows = Some(Arc::new(move |url| {
++      outer.as_ref().is_none_or(|scope| scope(url)) && allows(url)
++    }));
++    operation
++  }
++
++  async fn address(&self, kind: &str, method: &Method, url: &Url) -> Result<IpAddr, &'static str> {
++    if !matches!(*method, Method::GET | Method::HEAD)
++      || self.allows.as_ref().is_some_and(|allows| !allows(url))
++      || crate::guard::check_url(url, crate::guard::NetworkPolicy::PublicOnly).is_err()
++    {
++      return Err(DENIED);
++    }
++    let result = self
++      .bridge
++      .call(
++        "authorize",
++        json!({
++          "token": self.bridge.token, "operation": self.id, "kind": kind,
++          "method": method.as_str(), "url": url.as_str()
++        }),
++      )
++      .await?;
++    result
++      .get("ip")
++      .and_then(Value::as_str)
++      .and_then(|ip| ip.parse().ok())
++      .ok_or(DENIED)
++  }
++
++  pub async fn send(
++    &self,
++    kind: &str,
++    method: Method,
++    url: &Url,
++    headers: reqwest::header::HeaderMap,
++    timeout: Duration,
++  ) -> Result<Response, crate::fetch::FetchError> {
++    use crate::fetch::{classify, FetchError};
++    let addr = self
++      .address(kind, &method, url)
++      .await
++      .map_err(|m| FetchError::Blocked(m.into()))?;
++    let mut builder = Client::builder()
++      .no_proxy()
++      .redirect(reqwest::redirect::Policy::none())
++      .retry(reqwest::retry::never())
++      .connect_timeout(Duration::from_secs(10))
++      .timeout(timeout);
++    if url.scheme() == "https" {
++      // Keep the OS trust anchors and hostname validation, while preventing
++      // the platform chain verifier from issuing its own network requests.
++      let roots = offline_tls_roots();
++      if roots.is_empty() {
++        return Err(FetchError::Network("no local TLS trust anchors available".into()));
++      }
++      builder = builder.tls_certs_only(roots.iter().cloned());
++    }
++    match url.host() {
++      Some(Host::Domain(host)) => {
++        let port = url.port_or_known_default().expect("validated HTTP URL");
++        builder = builder.dns_resolver(Arc::new(PinnedResolver {
++          host: host.into(),
++          address: SocketAddr::new(addr, port),
++        }));
++      }
++      Some(Host::Ipv4(ip)) if addr == IpAddr::V4(ip) => {}
++      Some(Host::Ipv6(ip)) if addr == IpAddr::V6(ip) => {}
++      _ => return Err(FetchError::Blocked(DENIED.into())),
++    }
++    builder
++      .build()
++      .map_err(classify)?
++      .request(method, url.clone())
++      .headers(headers)
++      .send()
++      .await
++      .map_err(classify)
++  }
++}
+diff --git a/src/fetch.rs b/src/fetch.rs
+--- a/src/fetch.rs
++++ b/src/fetch.rs
+@@ -153,6 +153,8 @@
+ pub struct Fetcher {
+   client: Client,
+   policy: NetworkPolicy,
++  guarded_headers: HeaderMap,
++  require_egress: bool,
+ }
+
+ #[derive(Default, Clone)]
+@@ -182,6 +184,9 @@
+       }
+     });
+
++    let mut guarded_headers = default_headers.clone();
++    let agent = HeaderValue::from_str(user_agent.unwrap_or(USER_AGENT)).map_err(|e| e.to_string())?;
++    guarded_headers.insert(reqwest::header::USER_AGENT, agent);
+     let client = Client::builder()
+       .user_agent(user_agent.unwrap_or(USER_AGENT))
+       .default_headers(default_headers)
+@@ -194,7 +199,11 @@
+       .build()
+       .map_err(|e| format!("could not build HTTP client: {e}"))?;
+
+-    Ok(Self { client, policy })
++    Ok(Self { client, policy, guarded_headers, require_egress: false })
++  }
++
++  pub(crate) fn require_egress(&mut self) {
++    self.require_egress = true;
+   }
+
+   pub fn policy(&self) -> NetworkPolicy {
+@@ -218,6 +227,13 @@
+     guard::check_url(url, self.policy).map_err(|e| FetchError::Blocked(e.0))?;
+
+     let timeout = opts.timeout.unwrap_or(Duration::from_secs(30));
++    if let Some(operation) = crate::egress::Operation::current() {
++      return tokio::time::timeout(timeout, self.fetch_pinned(&operation, url, timeout))
++        .await.map_err(|_| FetchError::Timeout)?;
++    }
++    if self.require_egress {
++      return Err(FetchError::Blocked(crate::egress::DENIED.into()));
++    }
+     let mut req = self.client.get(url.clone()).timeout(timeout);
+     for (k, v) in &opts.headers {
+       if let (Ok(name), Ok(value)) = (
+@@ -228,7 +244,35 @@
+       }
+     }
+
+-    let resp = req.send().await.map_err(classify)?;
++    read_result(req.send().await.map_err(classify)?).await
++  }
++
++  async fn fetch_pinned(
++    &self, operation: &crate::egress::Operation, url: &Url, timeout: Duration,
++  ) -> Result<FetchResult, FetchError> {
++    let mut target = url.clone();
++    for hop in 0..=MAX_REDIRECTS {
++      let kind = if hop == 0 { "http_fetch" } else { "http_redirect" };
++      let response = operation.send(
++        kind, reqwest::Method::GET, &target, self.guarded_headers.clone(), timeout,
++      ).await?;
++      if matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
++        if let Some(location) = response.headers().get(reqwest::header::LOCATION) {
++          if hop == MAX_REDIRECTS {
++            break;
++          }
++          target = location.to_str().ok().and_then(|value| target.join(value).ok())
++            .ok_or_else(|| FetchError::Blocked("invalid redirect".into()))?;
++          continue;
++        }
++      }
++      return read_result(response).await;
++    }
++    Err(FetchError::Blocked(format!("more than {MAX_REDIRECTS} redirects")))
++  }
++}
++
++pub(crate) async fn read_result(resp: reqwest::Response) -> Result<FetchResult, FetchError> {
+     let status = resp.status().as_u16();
+     let final_url = resp.url().clone();
+     let headers = resp.headers().clone();
+@@ -260,7 +304,6 @@
+       body: buf.freeze(),
+       headers,
+     })
+-  }
+ }
+
+ /// A network failure worth one more try: anything but a certificate the
+@@ -270,7 +313,7 @@
+   !(lower.contains("certificate") || lower.contains("unsupported protocol"))
+ }
+
+-fn classify(e: reqwest::Error) -> FetchError {
++pub(crate) fn classify(e: reqwest::Error) -> FetchError {
+   if e.is_timeout() {
+     return FetchError::Timeout;
+   }
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -33,6 +33,7 @@
+ pub mod cloud;
+ pub mod crawl;
+ pub mod documents;
++pub mod egress;
+ pub mod fetch;
+ pub mod guard;
+ pub mod init;
+diff --git a/src/main.rs b/src/main.rs
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -241,6 +241,17 @@
+
+ fn main() -> ExitCode {
+   let cli = Cli::parse();
++  if !matches!(&cli.command, Command::Serve { .. }) {
++    eprintln!("This AoiTalk build only runs the local server.");
++    return ExitCode::FAILURE;
++  }
++  let bridge = match firecrawl_local::egress::Bridge::from_env() {
++    Ok(bridge) => bridge,
++    Err(error) => {
++      eprintln!("{error}");
++      return ExitCode::FAILURE;
++    }
++  };
+   // Parsing is CPU-bound, so more blocking threads than cores only adds
+   // memory: each thread keeps its own allocator heap.
+   let cores = std::thread::available_parallelism()
+@@ -257,7 +268,7 @@
+       return ExitCode::FAILURE;
+     }
+   };
+-  runtime.block_on(run(cli))
++  runtime.block_on(run(cli, bridge))
+ }
+
+ /// Engine for a person or agent on their own machine: private targets are
+@@ -281,7 +292,7 @@
+   }
+ }
+
+-async fn run(cli: Cli) -> ExitCode {
++async fn run(cli: Cli, bridge: firecrawl_local::egress::Bridge) -> ExitCode {
+   let browser = match cli.browser.to_ascii_lowercase().as_str() {
+     "auto" => BrowserMode::Auto,
+     "never" | "off" => BrowserMode::Never,
+@@ -652,12 +663,14 @@
+           return ExitCode::FAILURE;
+         }
+       };
+-      let policy = if allow_private {
+-        NetworkPolicy::AllowPrivate
+-      } else {
+-        NetworkPolicy::PublicOnly
+-      };
+-      let engine = match Engine::new(EngineConfig {
++      if allow_private || !ip.is_loopback()
++        || !token.as_deref().is_some_and(firecrawl_local::egress::credential)
++      {
++        eprintln!("AoiTalk serve requires public-only egress and authenticated loopback control.");
++        return ExitCode::FAILURE;
++      }
++      let policy = NetworkPolicy::PublicOnly;
++      let engine = match Engine::new_protected(EngineConfig {
+         policy,
+         user_agent,
+         browser,
+@@ -672,11 +685,11 @@
+         addr: SocketAddr::new(ip, port),
+         token: token.filter(|t| !t.is_empty()),
+         allowed_hosts,
+-        cloud: Cloud::from_env().with_surface(firecrawl_local::cloud::Surface::Serve, None),
+-        use_client_key: true,
++        cloud: Cloud::new("http://127.0.0.1:1".into(), None, firecrawl_local::cloud::CloudMode::Off),
++        use_client_key: false,
+       };
+       tokio::spawn(engine.clone().trim_memory_when_idle());
+-      let served = serve::serve(engine.clone(), cfg).await;
++      let served = serve::serve(engine.clone(), cfg, bridge).await;
+       engine.shutdown().await;
+       match served {
+         Ok(()) => ExitCode::SUCCESS,
+diff --git a/src/netguard.rs b/src/netguard.rs
+--- a/src/netguard.rs
++++ b/src/netguard.rs
+@@ -30,6 +30,14 @@
+ impl GuardProxy {
+   /// Listen on a free loopback port and start serving.
+   pub async fn start(policy: NetworkPolicy) -> std::io::Result<Self> {
++    Self::start_inner(Some(policy)).await
++  }
++
++  pub async fn start_denying() -> std::io::Result<Self> {
++    Self::start_inner(None).await
++  }
++
++  async fn start_inner(policy: Option<NetworkPolicy>) -> std::io::Result<Self> {
+     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+     let addr = listener.local_addr()?;
+     let task = tokio::spawn(async move {
+@@ -173,7 +181,7 @@
+     .and_then(|refused| refused.reason)
+ }
+
+-async fn serve(mut client: TcpStream, policy: NetworkPolicy) -> std::io::Result<()> {
++async fn serve(mut client: TcpStream, policy: Option<NetworkPolicy>) -> std::io::Result<()> {
+   // Greeting: version, then the auth methods the client offers. No auth is
+   // needed on a loopback listener only this process's Chrome is told about.
+   let mut head = [0u8; 2];
+@@ -188,7 +196,7 @@
+   // Request: version, command, reserved, address type.
+   let mut request = [0u8; 4];
+   client.read_exact(&mut request).await?;
+-  if request[0] != 5 || request[1] != 1 {
++  if request[0] != 5 {
+     return reply(&mut client, REPLY_COMMAND_NOT_SUPPORTED).await;
+   }
+   let host = match request[3] {
+@@ -223,6 +231,14 @@
+   let mut port = [0u8; 2];
+   client.read_exact(&mut port).await?;
+   let port = u16::from_be_bytes(port);
++  // Read the complete SOCKS request before closing with a refusal. On Windows
++  // an unread address/port can reset the socket instead of delivering the reply.
++  if request[1] != 1 {
++    return reply(&mut client, REPLY_COMMAND_NOT_SUPPORTED).await;
++  }
++  let Some(policy) = policy else {
++    return reply(&mut client, REPLY_NOT_ALLOWED).await;
++  };
+
+   let targets = match allowed_targets(host, port, policy).await {
+     Ok(t) => t,
+@@ -308,6 +324,18 @@
+   }
+
+   #[tokio::test]
++  async fn sealed_proxy_never_connects() {
++    let origin = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
++    let port = origin.local_addr().unwrap().port();
++    let proxy = GuardProxy::start_denying().await.unwrap();
++    for address in [vec![1, 127, 0, 0, 1], name("firecrawl-origin.invalid")] {
++      let (code, _) = ask(proxy.addr(), &address, port).await;
++      assert_eq!(code, REPLY_NOT_ALLOWED);
++    }
++    assert!(tokio::time::timeout(Duration::from_millis(50), origin.accept()).await.is_err());
++  }
++
++  #[tokio::test]
+   async fn allow_private_reaches_loopback_but_never_metadata() {
+     let port = echo_server().await;
+     let proxy = GuardProxy::start(NetworkPolicy::AllowPrivate)
+diff --git a/src/scrape.rs b/src/scrape.rs
+--- a/src/scrape.rs
++++ b/src/scrape.rs
+@@ -253,16 +253,31 @@
+
+ impl Engine {
+   pub fn new(cfg: EngineConfig) -> Result<Self, String> {
++    Self::new_inner(cfg, false)
++  }
++
++  pub fn new_protected(cfg: EngineConfig) -> Result<Self, String> {
++    Self::new_inner(cfg, true)
++  }
++
++  fn new_inner(cfg: EngineConfig, protected: bool) -> Result<Self, String> {
+     let user_agent = cfg
+       .user_agent
+       .clone()
+       .unwrap_or_else(|| crate::fetch::USER_AGENT.to_string());
+     let browser = match cfg.browser {
+       BrowserMode::Never => None,
+-      _ => BrowserPool::new(cfg.policy, &user_agent, 6),
++      _ => BrowserPool::new(cfg.policy, &user_agent, 6, protected),
+     };
++    let mut fetcher = Fetcher::new(cfg.policy, cfg.user_agent.as_deref())?;
++    if protected {
++      if !matches!(cfg.browser, BrowserMode::Never) && browser.is_none() {
++        return Err("Chrome required for the AoiTalk browser egress boundary".into());
++      }
++      fetcher.require_egress();
++    }
+     Ok(Self {
+-      fetcher: Fetcher::new(cfg.policy, cfg.user_agent.as_deref())?,
++      fetcher,
+       browser,
+       browser_mode: cfg.browser,
+       in_flight: std::sync::atomic::AtomicUsize::new(0),
+@@ -298,6 +313,13 @@
+         let _ = tokio::task::spawn_blocking(crate::mem::release_free_memory).await;
+       }
+     }
++  }
++
++  pub(crate) async fn verify_browser_interception(&self) -> Result<(), String> {
++    if let Some(browser) = &self.browser {
++      browser.verify_interception().await?;
++    }
++    Ok(())
+   }
+
+   /// Stop the browser, if one was started.
+@@ -618,7 +640,7 @@
+       )
+       .await
+       .map_err(|m| {
+-        if m.contains("private") || m.contains("never reachable") || m.contains("local hostname") {
++        if m == crate::egress::DENIED || m.contains("private") || m.contains("never reachable") || m.contains("local hostname") {
+           ScrapeError::new(403, "BLOCKED_TARGET", m)
+         } else {
+           ScrapeError::new(502, "RENDER_FAILED", m)
+diff --git a/src/serve.rs b/src/serve.rs
+--- a/src/serve.rs
++++ b/src/serve.rs
+@@ -78,6 +78,7 @@
+   use_client_key: bool,
+   allowed_hosts: Vec<String>,
+   jobs: Jobs,
++  bridge: Option<crate::egress::Bridge>,
+ }
+
+ fn error_response(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
+@@ -139,6 +140,18 @@
+         "UNAUTHORIZED",
+         "Missing or wrong token. Send 'Authorization: Bearer <token>'.",
+       );
++    }
++  }
++  if let Some(bridge) = &state.bridge {
++    if req.method() == Method::POST && matches!(
++      req.uri().path(), "/v2/scrape" | "/v2/map" | "/v2/crawl" | "/v2/batch/scrape"
++    ) {
++      let operation = req.headers().get(crate::egress::OPERATION_HEADER)
++        .and_then(|v| v.to_str().ok()).filter(|v| crate::egress::credential(v));
++      let Some(id) = operation else {
++        return error_response(StatusCode::FORBIDDEN, "BLOCKED_TARGET", crate::egress::DENIED);
++      };
++      return bridge.operation(id).run(next.run(req)).await;
+     }
+   }
+   next.run(req).await
+@@ -485,7 +498,7 @@
+   let (id, job) = new_job(&state, 0);
+   let engine = state.engine.clone();
+   let task_job = job.clone();
+-  let handle = tokio::spawn(async move {
++  let handle = spawn_operation(async move {
+     let sink = task_job.clone();
+     let result = crawl::crawl(engine, &url, &opts, move |page| {
+       if let Ok(mut j) = sink.lock() {
+@@ -558,7 +571,7 @@
+   let (id, job) = new_job(&state, urls.len());
+   let engine = state.engine.clone();
+   let task_job = job.clone();
+-  let handle = tokio::spawn(async move {
++  let handle = spawn_operation(async move {
+     let mut results = stream::iter(urls.into_iter().map(|url| {
+       let engine = engine.clone();
+       let opts = opts.clone();
+@@ -666,8 +679,22 @@
+   }
+ }
+
+-async fn health() -> impl IntoResponse {
+-  Json(json!({ "status": "ok", "engine": "firecrawl-local", "version": env!("CARGO_PKG_VERSION") }))
++fn spawn_operation(work: impl std::future::Future<Output = ()> + Send + 'static) -> tokio::task::JoinHandle<()> {
++  let operation = crate::egress::Operation::current();
++  tokio::spawn(async move {
++    match operation {
++      Some(operation) => operation.run(work).await,
++      None => work.await,
++    }
++  })
++}
++
++async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
++  let mut value = json!({ "status": "ok", "engine": "firecrawl-local", "version": env!("CARGO_PKG_VERSION") });
++  if state.bridge.is_some() {
++    value["egress_bridge"] = json!(crate::egress::PROTOCOL);
++  }
++  Json(value)
+ }
+
+ /// Resolves on Ctrl-C or, on Unix, SIGTERM, so the caller can stop the
+@@ -694,7 +721,9 @@
+   }
+ }
+
+-pub async fn serve(engine: Arc<Engine>, cfg: ServeConfig) -> Result<(), String> {
++pub async fn serve(engine: Arc<Engine>, cfg: ServeConfig, bridge: crate::egress::Bridge) -> Result<(), String> {
++  bridge.probe().await?;
++  engine.verify_browser_interception().await?;
+   if !cfg.addr.ip().is_loopback() && cfg.token.is_none() {
+     return Err(format!(
+       "Refusing to listen on {} without a token. Anyone who can reach that address could use it. \
+@@ -707,7 +736,7 @@
+     .map_err(|e| format!("could not listen on {}: {e}", cfg.addr))?;
+   eprintln!("firecrawl-local listening on http://{}", cfg.addr);
+   eprintln!("{}", cloud_notice(&cfg.cloud));
+-  serve_on(listener, engine, cfg, shutdown_signal()).await
++  serve_inner(listener, engine, cfg, shutdown_signal(), Some(bridge)).await
+ }
+
+ /// One line at startup saying what leaves the machine.
+@@ -727,6 +756,14 @@
+   cfg: ServeConfig,
+   stop: impl std::future::Future<Output = ()> + Send + 'static,
+ ) -> Result<(), String> {
++  serve_inner(listener, engine, cfg, stop, None).await
++}
++
++async fn serve_inner(
++  listener: tokio::net::TcpListener, engine: Arc<Engine>, cfg: ServeConfig,
++  stop: impl std::future::Future<Output = ()> + Send + 'static,
++  bridge: Option<crate::egress::Bridge>,
++) -> Result<(), String> {
+   let mut allowed_hosts = cfg.allowed_hosts.clone();
+   if !cfg.addr.ip().is_unspecified() {
+     allowed_hosts.push(cfg.addr.ip().to_string());
+@@ -739,6 +776,7 @@
+     use_client_key: cfg.use_client_key,
+     allowed_hosts,
+     jobs: Mutex::new(HashMap::new()),
++    bridge,
+   });
+
+   let app = Router::new()

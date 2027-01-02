@@ -156,8 +156,10 @@ AUTHORITY_DENIAL_CODES = frozenset(
         "memory_scope_denied",
         "pack_not_allowed",
         "pack_unknown",
+        "project_reference_unresolved",
         "project_scope_denied",
         "resource_scope_denied",
+        "resource_discovery_required",
         "run_missing",
         "run_scope_invalid",
         "run_scope_mismatch",
@@ -184,6 +186,163 @@ AUTHORITY_DECISION_LAYERS = frozenset(
     }
 )
 _AUTHORITY_IDENTIFIER_RE = re.compile(r"[a-z][a-z0-9_]{0,63}\Z")
+SAFE_CODE_RE = re.compile(r"[a-z][a-z0-9_]{2,63}")
+
+
+@dataclass(frozen=True)
+class ToolFailureInfo:
+    """Safe, fixed-vocabulary classification of a tool exception."""
+
+    code: str
+    hint: str = ""
+    category: str = "tool_error"
+    system_failure: bool = True
+
+
+def _safe_identifier(value: Any, fallback: str) -> str:
+    text = str(value or "").strip()
+    return text if SAFE_CODE_RE.fullmatch(text) else fallback
+
+
+def classify_tool_exception(
+    exc: BaseException,
+    *,
+    tool_name: str = "",
+) -> ToolFailureInfo:
+    """Classify any tool exception into a fixed code and secret-free hint."""
+
+    # 1. Explicit opt-in safe_code / safe_hint on the exception itself.
+    raw_safe_code = getattr(exc, "safe_code", None)
+    if isinstance(raw_safe_code, str) and SAFE_CODE_RE.fullmatch(raw_safe_code.strip()):
+        raw_hint = getattr(exc, "safe_hint", None)
+        hint = (
+            raw_hint.strip()[:200]
+            if isinstance(raw_hint, str) and raw_hint.strip()
+            else ""
+        )
+        raw_sf = getattr(exc, "safe_system_failure", None)
+        return ToolFailureInfo(
+            code=raw_safe_code.strip(),
+            hint=hint,
+            category="tool_error",
+            system_failure=raw_sf if isinstance(raw_sf, bool) else True,
+        )
+
+    # 2. Framework / known domain exceptions.
+    if isinstance(exc, ToolArgumentValidationError):
+        return ToolFailureInfo(
+            code=_safe_identifier(getattr(exc, "code", ""), "tool_argument_invalid"),
+            hint="引数の名前・型・必須項目を確認してください。",
+            category="invalid_input",
+        )
+    if isinstance(exc, AgentAuthorityDeniedError):
+        return ToolFailureInfo(
+            code=_safe_identifier(getattr(exc, "reason_code", ""), "agent_authority_denied"),
+            hint="この操作は現在の権限範囲で許可されていません。",
+            category="permission",
+        )
+    if isinstance(exc, ToolPolicyDeniedError):
+        return ToolFailureInfo(
+            code=_safe_identifier(getattr(exc, "code", ""), "tool_policy_denied"),
+            hint="",
+            category="policy",
+        )
+
+    try:
+        from ..services.task_management._shared import TaskManagementError
+    except Exception:
+        TaskManagementError = None  # type: ignore[assignment]
+    if TaskManagementError is not None and isinstance(exc, TaskManagementError):
+        detail = getattr(exc, "detail", None)
+        detail_code = detail.get("code") if isinstance(detail, Mapping) else None
+        if isinstance(detail_code, str) and SAFE_CODE_RE.fullmatch(detail_code.strip()):
+            return ToolFailureInfo(
+                code=detail_code.strip(),
+                hint="タスク操作の条件または対象を確認してください。",
+                category="task_management",
+            )
+        status = getattr(exc, "status_code", 400)
+        if status == 404:
+            code, hint = "task_not_found", "指定されたタスクまたは対象が見つかりません。"
+        elif status == 403:
+            code, hint = "task_permission_denied", "このタスク操作の権限がありません。"
+        elif status == 409:
+            code, hint = "task_conflict", "既存のタスク状態と競合しています。"
+        elif isinstance(status, int) and status >= 500:
+            code, hint = "task_service_unavailable", "タスク管理サービスが一時的に利用できません。"
+        else:
+            code, hint = "task_validation_error", "タスクの入力値（日時・ID・プロジェクト等）を確認してください。"
+        return ToolFailureInfo(code=code, hint=hint, category="task_management")
+
+    browser_exc_types: list[tuple[type, str]] = []
+    try:
+        from ..services.browser_agent_models import BrowserAgentError
+
+        browser_exc_types.append((BrowserAgentError, "browser_agent_failed"))
+    except Exception:
+        pass
+    try:
+        from ..services.pc_bridge_store import PcBridgeError
+
+        browser_exc_types.append((PcBridgeError, "pc_bridge_error"))
+    except Exception:
+        pass
+    try:
+        from pc_bridge.edge import EdgeBridgeError
+
+        browser_exc_types.append((EdgeBridgeError, "pc_bridge_error"))
+    except Exception:
+        pass
+    try:
+        from ..services.candidate_decision_service import CandidateDecisionError
+
+        browser_exc_types.append((CandidateDecisionError, "browser_agent_failed"))
+    except Exception:
+        pass
+    for exc_type, fallback_code in browser_exc_types:
+        if isinstance(exc, exc_type):
+            raw_text = str(exc).strip()
+            code = raw_text if SAFE_CODE_RE.fullmatch(raw_text) else fallback_code
+            return ToolFailureInfo(code=code, hint="", category="browser_agent")
+
+    # 3. Standard Python exceptions (by type only; never include raw message/path).
+    if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
+        return ToolFailureInfo(
+            code="tool_timeout",
+            hint="処理が時間内に完了しませんでした。",
+            category="timeout",
+        )
+    if isinstance(exc, PermissionError):
+        return ToolFailureInfo(
+            code="permission_denied",
+            hint="この操作の権限がありません。",
+            category="permission",
+        )
+    if isinstance(exc, FileNotFoundError):
+        return ToolFailureInfo(
+            code="resource_not_found",
+            hint="指定された対象が見つかりません。",
+            category="not_found",
+        )
+    if isinstance(exc, LookupError):
+        return ToolFailureInfo(
+            code="resource_not_found",
+            hint="指定された対象が見つかりません。",
+            category="not_found",
+        )
+    if isinstance(exc, (ValueError, TypeError)):
+        return ToolFailureInfo(
+            code="invalid_input",
+            hint="引数の形式または値を確認してください。",
+            category="invalid_input",
+        )
+    if isinstance(exc, (ConnectionError, OSError)):
+        return ToolFailureInfo(
+            code="io_or_connection_error",
+            hint="外部接続または入出力に失敗しました。",
+            category="io",
+        )
+    return ToolFailureInfo(code="unexpected_tool_error", hint="", category="tool_error")
 
 
 def safe_argument_rejection(value: Any) -> Dict[str, str]:
@@ -253,6 +412,7 @@ class ToolArgumentValidationError(ValueError):
         *,
         code: str,
         argument_names: Iterable[str] = (),
+        accepted: Iterable[str] = (),
     ) -> None:
         self.tool_name = str(tool_name or "tool").strip() or "tool"
         self.code = str(code or "tool_argument_invalid").strip()
@@ -265,6 +425,12 @@ class ToolArgumentValidationError(ValueError):
                 }
             )
         )
+        # Schema-side facts only (parameter names and types from the tool
+        # definition); never caller-supplied values.
+        self.accepted = tuple(
+            str(item) for item in accepted
+            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}\([a-z]+\)", str(item))
+        )
         label = {
             "tool_argument_unknown": "unknown arguments",
             "tool_argument_conflict": "conflicting arguments",
@@ -274,6 +440,54 @@ class ToolArgumentValidationError(ValueError):
         # Values and caller-controlled property names intentionally stay out
         # of exception text because provider/tool failures can reach logs.
         super().__init__(f"{self.tool_name}: {label}")
+
+    def model_message(self) -> str:
+        """Feedback for the calling model, which already knows its own call.
+
+        Naming the offending argument and the accepted schema lets the model
+        correct itself in the next call instead of repeating the mistake.
+        Only identifier-shaped names are echoed; anything else is masked.
+        """
+        label = {
+            "tool_argument_unknown": "unknown argument",
+            "tool_argument_conflict": "conflicting arguments",
+            "tool_argument_missing": "missing argument",
+            "tool_argument_invalid": "invalid argument",
+        }.get(self.code, "invalid argument")
+        names = [
+            name if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", name) else "<invalid>"
+            for name in self.argument_names
+        ]
+        message = f"{self.tool_name}: {label}"
+        if names:
+            message += " " + ", ".join(f"'{name}'" for name in names)
+        if self.accepted:
+            message += ". Accepted: " + ", ".join(self.accepted)
+        return message
+
+
+class AgentAuthorityDeniedError(PermissionError):
+    """The central Agent authority guard refused one tool invocation.
+
+    The message carries only fixed identifiers (the audit reason code and,
+    when it is one, the resolver's first deny reason), so it can be shown to
+    the model and persisted on the Job Attempt without free text.
+    """
+
+    def __init__(self, tool_name: str, decision: Any = None) -> None:
+        self.tool_name = str(tool_name or "")
+        code = str(getattr(decision, "reason_code", "") or "").strip()
+        self.reason_code = code if re.fullmatch(r"[a-z][a-z0-9_]{0,63}", code) else "authority_denied"
+        detail = str(getattr(decision, "reason", "") or "").strip()
+        self.detail = detail if re.fullmatch(r"[a-z][a-z0-9_]{0,63}", detail) and detail != self.reason_code else None
+        self.decision_layer = str(getattr(decision, "decision_layer", "") or "") or None
+        suffix = f"{self.reason_code}: {self.detail}" if self.detail else self.reason_code
+        super().__init__(f"Agent authority denied tool {self.tool_name} ({suffix})")
+
+    def to_record(self) -> Dict[str, Any]:
+        return {"tool": self.tool_name, "reason_code": self.reason_code,
+                **({"detail": self.detail} if self.detail else {}),
+                **({"decision_layer": self.decision_layer} if self.decision_layer else {})}
 
 
 class ToolPolicyDeniedError(Exception):
@@ -462,6 +676,7 @@ class ToolDefinition:
                 self.name,
                 code="tool_argument_invalid",
                 argument_names=invalid_aliases,
+            accepted=self._accepted_arguments(),
             )
 
         unknown = sorted(set(raw) - canonical_names - alias_names - hidden_names)
@@ -470,6 +685,7 @@ class ToolDefinition:
                 self.name,
                 code="tool_argument_unknown",
                 argument_names=unknown,
+            accepted=self._accepted_arguments(),
             )
 
         normalized = dict(raw)
@@ -490,6 +706,7 @@ class ToolDefinition:
                         self.name,
                         code="tool_argument_conflict",
                         argument_names=(canonical, alias),
+                    accepted=self._accepted_arguments(),
                     )
                 continue
             normalized[canonical] = alias_value
@@ -506,6 +723,7 @@ class ToolDefinition:
                 self.name,
                 code="tool_argument_missing",
                 argument_names=missing,
+            accepted=self._accepted_arguments(),
             )
         for param in self.parameters:
             if param.type == "boolean" and param.name in normalized:
@@ -513,6 +731,18 @@ class ToolDefinition:
                     self.name, param.name, normalized[param.name]
                 )
         return normalized
+
+    def _accepted_arguments(self) -> tuple[str, ...]:
+        hidden = {
+            str(name or "").strip()
+            for name in self.hidden_argument_names
+            if str(name or "").strip()
+        }
+        return tuple(
+            f"{param.name}({param.type})"
+            for param in self.parameters
+            if param.name not in hidden
+        )
 
     def to_json_schema(self) -> Dict[str, Any]:
         """標準 JSON Schema フォーマットでパラメータ定義を返す"""
@@ -564,9 +794,12 @@ class ToolDefinition:
 
     def execute(self, **kwargs) -> Any:
         """ツールを実行（全バックエンドで共通）"""
+        if self.name == "execute_command":
+            from ..services.shared_resources.command import execute_command_sync
+            return execute_command_sync(self, kwargs)
         self._check_execution()
         normalized = self.normalize_arguments(kwargs)
-        from ..services.agent_authority_guard import guard_agent_tool_call_sync
+        from ..services.agent_authority_guard import authorized_tool_turn, guard_agent_tool_call_sync
         from ..services.turn_context import get_turn_context
 
         authority = guard_agent_tool_call_sync(
@@ -576,7 +809,14 @@ class ToolDefinition:
             config=get_turn_context().agent_execution_config,
         )
         if not authority.allowed:
-            raise PermissionError(f"Agent authority denied tool {self.name}")
+            raise AgentAuthorityDeniedError(self.name, authority)
+        # Run with what the guard authorized: a Project given by name is passed as the Project id the guard resolved
+        # and authorized, so the tool never resolves the name again.  ``authority`` is always the guard's
+        # ``AgentToolAuthorityDecision`` (``resolved_arguments`` is one of its fields); a result without it is not a
+        # guard decision, and reading it here fails closed -- the tool does not run, the name is never passed through.
+        normalized = {**normalized, **dict(authority.resolved_arguments)}
+
+        from ..llm.run_tool_guidance import after_tool
 
         def invoke() -> Any:
             result = self.function(**normalized)
@@ -612,12 +852,25 @@ class ToolDefinition:
             execute_with_mutation_resource_lease_sync,
         )
 
-        return execute_with_mutation_resource_lease_sync(
-            self,
-            normalized,
-            invoke,
-            context=get_turn_context(),
-        )
+        try:
+            with authorized_tool_turn(authority):
+                result = execute_with_mutation_resource_lease_sync(
+                    self, normalized, invoke, context=get_turn_context(),
+                )
+        except Exception:
+            after_tool(self.name, normalized, None, succeeded=False, side_effect=self.side_effect)
+            raise
+        if inspect.isawaitable(result):
+            async def finish() -> Any:
+                try:
+                    with authorized_tool_turn(authority):
+                        resolved = await result
+                except Exception:
+                    after_tool(self.name, normalized, None, succeeded=False, side_effect=self.side_effect)
+                    raise
+                return after_tool(self.name, normalized, resolved, succeeded=True, side_effect=self.side_effect)
+            return finish()
+        return after_tool(self.name, normalized, result, succeeded=True, side_effect=self.side_effect)
 
     async def execute_async(self, **kwargs) -> Any:
         """ツールを非同期実行
@@ -628,7 +881,7 @@ class ToolDefinition:
         """
         self._check_execution()
         normalized = self.normalize_arguments(kwargs)
-        from ..services.agent_authority_guard import guard_agent_tool_call_async
+        from ..services.agent_authority_guard import authorized_tool_turn, guard_agent_tool_call_async
 
         from ..services.turn_context import get_turn_context
 
@@ -639,28 +892,69 @@ class ToolDefinition:
             config=get_turn_context().agent_execution_config,
         )
         if not authority.allowed:
-            raise PermissionError(f"Agent authority denied tool {self.name}")
+            raise AgentAuthorityDeniedError(self.name, authority)
+        # Run with what the guard authorized: a Project given by name is passed as the Project id the guard resolved
+        # and authorized, so the tool never resolves the name again.  ``authority`` is always the guard's
+        # ``AgentToolAuthorityDecision`` (``resolved_arguments`` is one of its fields); a result without it is not a
+        # guard decision, and reading it here fails closed -- the tool does not run, the name is never passed through.
+        normalized = {**normalized, **dict(authority.resolved_arguments)}
 
+        from ..llm.run_tool_guidance import after_tool
+
+        from ..services.shared_resources.command import (
+            execute_command_resource, plan_tool_command, run_device_session,
+        )
+        plan, plans, session, authorized_commands = await plan_tool_command(self, normalized)
         async def invoke() -> Any:
             if self.is_async or inspect.iscoroutinefunction(self.function):
                 return await self._await_with_timeout(self.function(**normalized))
-            return await self._await_with_timeout(
-                asyncio.to_thread(lambda: self.function(**normalized))
-            )
+            if plan is None:
+                return await self._await_with_timeout(
+                    asyncio.to_thread(lambda: self.function(**normalized))
+                )
+            async def run_sync():
+                worker = asyncio.create_task(asyncio.to_thread(lambda: self.function(**normalized)))
+                try:
+                    return await asyncio.shield(worker)
+                except asyncio.CancelledError:
+                    # The thread may still own a child process. Keep its resource
+                    # section alive until the executor has observed completion.
+                    await worker
+                    raise
+            return await self._await_with_timeout(run_sync())
 
         from ..services.tool_mutation_resource_guard import (
             execute_with_mutation_resource_lease,
         )
 
-        return await execute_with_mutation_resource_lease(
-            self,
-            normalized,
-            invoke,
-            context=get_turn_context(),
-        )
+        try:
+            async def guarded_invoke():
+                with authorized_tool_turn(authority):
+                    return await execute_with_mutation_resource_lease(
+                        self, normalized, invoke, context=get_turn_context(),
+                    )
+
+            async def run_session():
+                return await run_device_session(normalized, authorized_commands, plans, guarded_invoke)
+
+            result = await execute_command_resource(
+                plan, run_session if session else guarded_invoke, get_turn_context(),
+                plans=plans, session=session,
+            )
+        except Exception:
+            after_tool(self.name, normalized, None, succeeded=False, side_effect=self.side_effect)
+            raise
+        return after_tool(self.name, normalized, result, succeeded=True, side_effect=self.side_effect)
 
     def _check_execution(self) -> None:
         """Recheck server-owned availability even for a retained definition."""
+        # A retained definition or a deferred pack may be invoked without
+        # passing through the normal schema/execution router.  Enforce the
+        # consulting Chat boundary here too, before invoking its callable.
+        from ..llm.tool_policy import consulting_chat_tool_allowed, get_current_agent_tool_scope
+        scope = get_current_agent_tool_scope()
+        if isinstance(scope, dict) and scope.get("consulting_chat") and not consulting_chat_tool_allowed(self.name, self):
+            raise PermissionError("この会話ではこのツールを使えません。作業は担当へ委任してください")
         if self.execution_check is not None:
             reason = self.execution_check()
             if reason:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
 import math
 import re
 from dataclasses import dataclass, replace
@@ -23,7 +24,12 @@ from ...memory.models.operations import (
 from ..operations_service import OperationsService
 from .bridge_inspection import BridgeInspectionLease, require_crowdworks_job_url, require_crowdworks_url
 from .crowdworks_deadline import crowdworks_deadline
-from .crowdworks_brief import MINIMUM_CROWDWORKS_DETAIL_CHARS, crowdworks_brief_status
+from .crowdworks_brief import (
+    DETAIL_UNAVAILABLE_ERROR_CODES,
+    MINIMUM_CROWDWORKS_DETAIL_CHARS,
+    crowdworks_brief_status,
+    crowdworks_detail_page_problem,
+)
 from .crowdworks_browser_provider import BrowserBridgeProvider, BrowserBridgeResolution, resolve_browser_bridge
 
 
@@ -46,7 +52,7 @@ _COMPENSATION_UNIT_RATE = re.compile(
 _HOURLY_COMPENSATION = re.compile(
     r"時給|時間単価|(?:円|千円|万円)\s*[／/]\s*(?:時|時間)"
 )
-_MIN_PLAUSIBLE_REWARD_DEFAULT = 1_000.0
+MIN_PLAUSIBLE_REWARD_YEN = 1_000.0
 _DETAIL_INSPECTION_ERRORS = frozenset({
     "crowdworks_detail_url_invalid", "crowdworks_detail_navigation_failed",
     "crowdworks_detail_url_unverified", "crowdworks_detail_inspection_incomplete",
@@ -58,7 +64,18 @@ _DETAIL_INSPECTION_ERRORS = frozenset({
     "crowdworks_browser_busy", "crowdworks_run_release_unverified",
     "edge_broker_browser_disconnected", "edge_broker_operation_outcome_unknown",
     "agent_browser_session_faulted", "agent_browser_operation_outcome_unknown",
-})
+    # Target/run state of the one shared dedicated-browser connection.  These
+    # used to collapse into the opaque crowdworks_detail_capture_failed, which
+    # hid why the listing worked and the detail reads did not.
+    "agent_browser_target_selection_required", "agent_browser_target_changed",
+    "agent_browser_target_gone", "agent_browser_target_mismatch",
+    "agent_browser_targets_invalid", "agent_browser_target_binding_failed",
+    "agent_browser_tab_handle_invalid", "agent_browser_run_mismatch",
+    "agent_browser_run_active", "agent_browser_rebind_pending",
+    "agent_browser_epoch_changed", "agent_browser_reconnect_required",
+    "agent_browser_command_blocked", "browser_target_not_found",
+    "browser_target_selection_unverified",
+}) | frozenset(DETAIL_UNAVAILABLE_ERROR_CODES.values())
 _DETAIL_BRIDGE_ERROR_CODES = frozenset({
     "bridge_already_connected", "bridge_authenticated_user_required",
     "bridge_browser_backend_invalid", "bridge_browser_commands_invalid",
@@ -85,6 +102,120 @@ DETAIL_CANDIDATE_REASON_CODES = frozenset({
     "detail_source_unsupported",
     "detail_unit_stopped",
 })
+
+
+# --- 一覧ページの描画待ちと、「0件」と「取得できていない」の区別 ----------------------
+# CrowdWorks の一覧ページ（/public/jobs/）は、DOMContentLoaded の後に Vue が案件カードを
+# 描画する。読み込み完了直後に観測すると案件リンクが 0 件のことがあり、それを「案件なし」
+# の成功として扱うと、検索 run の一覧取得件数が 0 になって原因が見えなくなる。
+LISTING_UNAVAILABLE = "crowdworks_listing_unavailable"
+LISTING_BLOCKED = "crowdworks_listing_blocked"
+LISTING_MARKUP_CHANGED = "crowdworks_listing_markup_changed"
+# 既存のブラウザ前提コード。crowdworks_agent._browser_skip_code が
+# skipped_browser_login_required に写し、既存の利用者通知に乗る。
+LISTING_LOGIN_REQUIRED = "browser_login_required"
+# 案件カードが現れないとき、再観測するまでの待ち秒数（合計約10秒）。描画済みと判断できる
+# ページ（件数表示がある・ログイン要求・アクセス制限）では待たない。
+LISTING_RENDER_DELAYS: tuple[float, ...] = (1.0, 2.0, 3.0, 4.0)
+# 一覧の観測（読み取りだけ）が失敗したときに、待って読み直すブラウザ側のコード。読み取りは
+# 何度やり直しても副作用が無いので、共有ブラウザの一時的な失敗はここで吸収する。応募・送信
+# のような副作用のある操作へは広げない。
+# 2026-12-31 12:30 の巡回では、共有ブラウザの観測が agent_browser_command_blocked で 1 回
+# 失敗し、再試行が無いため run 全体が dispatch_failed になっていた（生の helper コードは
+# pc_bridge.agent_browser_adapter が EdgeBridgeError.source_code に残す）。
+LISTING_INSPECTION_RETRY_CODES: frozenset[str] = frozenset({
+    "agent_browser_command_blocked",
+    "agent_browser_command_failed",
+    "agent_browser_helper_unavailable",
+    "crowdworks_scope_unsupported",
+    "crowdworks_scope_overflow",
+    "crowdworks_inspection_unavailable",
+})
+_LISTING_COUNT = re.compile(r"([0-9][0-9,]*)\s*件のうち")
+_LISTING_NO_RESULTS = re.compile(
+    r"(?:該当|一致|合致)する(?:仕事|案件|求人)[^。\n]{0,12}(?:ありません|見つかりません|ございません)"
+)
+_LISTING_LOGIN_WALL = re.compile(
+    r"ログインしてください|ログインが必要|ログインまたは会員登録|会員登録またはログイン"
+)
+_LISTING_BLOCKED = re.compile(
+    r"アクセスが(?:集中|制限|拒否)|アクセスを制限|アクセスできません|Access Denied|403 Forbidden|"
+    r"Too Many Requests|Just a moment|Verify you are human|人間であることを確認|"
+    r"ロボットではありません|CAPTCHA|メンテナンス中|Service Unavailable|Bad Gateway|Gateway Time-?out",
+    re.IGNORECASE,
+)
+
+
+_logger = logging.getLogger(__name__)
+
+
+class CrowdWorksListingUnavailable(RuntimeError):
+    """一覧ページには着いたが、案件カードを読み取れなかった（「案件なし」ではない）。
+
+    ``crowdworks_error_code`` は機械可読の理由コード。ログイン要求だけは既存の
+    ``browser_login_required`` で、呼び出し側が既存のログイン通知に写す。
+    """
+
+    def __init__(self, code: str, *, page: int = 1):
+        super().__init__(code)
+        self.crowdworks_error_code = code
+        self.code = code
+        self.page = page
+
+
+def _bridge_error_code(error: BaseException) -> str:
+    """ブリッジの失敗コードを取り出す。
+
+    ``pc_bridge.edge.EdgeBridgeError`` はコードそのものを message に持つ。生の helper コードが
+    分かる実装（agent_browser_adapter）は ``source_code`` を添えるので、ログには両方を残す。
+    """
+    value = getattr(error, "code", None)
+    if not isinstance(value, str) or not value:
+        value = str(error)
+    return value
+
+
+def _observation_text(observation: Any) -> str | None:
+    text = observation.get("text") if isinstance(observation, dict) else None
+    return " ".join(text.split()) if isinstance(text, str) else None
+
+
+def listing_page_state(observation: Any) -> str:
+    """案件カードが 0 件だった一覧ページの状態を、観測した本文から判定する。
+
+    rendered: 件数表示（「N件のうち」）か該当なしの表示があり、描画は済んでいる。
+    login / blocked: ログイン要求、またはアクセス制限・ボット対策・障害ページ。
+    pending: 本文はあるが一覧の表示を確認できない（描画待ち・描画失敗）。
+    unknown: この取得経路は本文を返さず、判断材料がない。
+    """
+    text = _observation_text(observation)
+    if text is None:
+        return "unknown"
+    if _LISTING_COUNT.search(text) or _LISTING_NO_RESULTS.search(text):
+        return "rendered"
+    if _LISTING_LOGIN_WALL.search(text):
+        return "login"
+    if _LISTING_BLOCKED.search(text):
+        return "blocked"
+    return "pending"
+
+
+def listing_failure_code(observation: Any, *, first_page: bool) -> str | None:
+    """案件カードが 0 件だったときの失敗理由コード。None は「本当に案件がない／最終ページ」。"""
+    state = listing_page_state(observation)
+    if state == "unknown":
+        return None
+    if state == "rendered":
+        count = _LISTING_COUNT.search(_observation_text(observation) or "")
+        if first_page and count and int(count.group(1).replace(",", "")) > 0:
+            # 件数は出ているのに案件リンクを 1 件も認識できない: 画面構造の変更。
+            return LISTING_MARKUP_CHANGED
+        return None
+    if state == "login":
+        return LISTING_LOGIN_REQUIRED
+    if state == "blocked":
+        return LISTING_BLOCKED
+    return LISTING_UNAVAILABLE
 
 
 @dataclass(frozen=True)
@@ -127,19 +258,6 @@ class CrowdWorksListing:
         }
 
 
-def _min_plausible_reward(config: Any = None) -> float:
-    from .config_utils import config_get
-
-    value = config_get(
-        config,
-        "crowdworks.estimate_sanity.min_plausible_reward",
-        _MIN_PLAUSIBLE_REWARD_DEFAULT,
-    )
-    if type(value) not in (int, float) or not math.isfinite(float(value)) or value <= 0:
-        return _MIN_PLAUSIBLE_REWARD_DEFAULT
-    return float(value)
-
-
 def _yen_value(number: str, unit: str) -> float:
     amount = float(number.replace(",", ""))
     multiplier = 10_000 if unit == "万円" else 1_000 if unit == "千円" else 1
@@ -153,8 +271,6 @@ def _compensation_evidence(scope: str, start: int, end: int, *, unit_rate: bool)
 
 def parse_compensation(
     context: str,
-    *,
-    min_plausible_reward: float = _MIN_PLAUSIBLE_REWARD_DEFAULT,
 ) -> tuple[str | None, float | None, str | None, str]:
     """Parse a total fixed reward or hourly rate from one CrowdWorks card.
 
@@ -183,7 +299,7 @@ def parse_compensation(
         )
         if is_unit_rate:
             return evidence, None, compensation_type, "reward_total_unknown_unit_rate"
-        if compensation_type != "hourly" and amount < min_plausible_reward:
+        if compensation_type != "hourly" and amount < MIN_PLAUSIBLE_REWARD_YEN:
             return evidence, None, compensation_type, "reward_implausible_treated_unknown"
         return evidence, amount, compensation_type, "reward_parsed"
 
@@ -206,10 +322,10 @@ def parse_compensation(
     # An amount followed by 以下/まで is an upper bound.  税込/税抜 only
     # qualifies the nominal amount and does not change the parsed yen value.
     if re.search(r"以下|まで|未満", trailing) or re.search(r"(?:〜|～|~|\-|−|―|–)\s*$", preceding):
-        if compensation_type != "hourly" and amount < min_plausible_reward:
+        if compensation_type != "hourly" and amount < MIN_PLAUSIBLE_REWARD_YEN:
             return evidence, None, compensation_type, "reward_implausible_treated_unknown"
         return evidence, amount, compensation_type, "reward_parsed"
-    if compensation_type != "hourly" and amount < min_plausible_reward:
+    if compensation_type != "hourly" and amount < MIN_PLAUSIBLE_REWARD_YEN:
         return evidence, None, compensation_type, "reward_implausible_treated_unknown"
     return evidence, amount, compensation_type, "reward_parsed"
 
@@ -225,7 +341,6 @@ def _page_url(url: str, page: int) -> str:
 def extract_listings(
     observation: dict[str, Any], *, base_url: str, captured_at: datetime | None = None,
     now: datetime | None = None,
-    min_plausible_reward: float = _MIN_PLAUSIBLE_REWARD_DEFAULT,
 ) -> list[CrowdWorksListing]:
     candidates = observation.get("candidates") if isinstance(observation, dict) else {}
     if not isinstance(candidates, dict):
@@ -271,7 +386,6 @@ def extract_listings(
         # budget is not confused with a price mentioned in the title.
         compensation_text, compensation, kind, parse_code = parse_compensation(
             context,
-            min_plausible_reward=min_plausible_reward,
         )
         deadline_at, deadline_status = crowdworks_deadline(
             source_snapshot={"context": context}, captured_at=captured_at, now=now
@@ -299,6 +413,11 @@ class CrowdWorksSource:
         self.config = config
         self.last_detail_summary = self._empty_detail_summary()
         self.last_scan_summary = self._empty_scan_summary()
+        # 直近の fetch_pages が、描画できないページで途中までしか読めなかったときの理由コード。
+        self.last_listing_incomplete_code: str | None = None
+        # 案件カードが現れないページを再観測するまでの待ち。テストや運用で差し替えられる。
+        self.listing_render_delays: tuple[float, ...] = LISTING_RENDER_DELAYS
+        self._sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep
 
     @staticmethod
     def _empty_detail_summary() -> dict[str, Any]:
@@ -396,6 +515,56 @@ class CrowdWorksSource:
             return await bridge.request("resolve_tab", tab_id=reusable["tab_id"], url=url)
         return await bridge.request("resolve_tab", url=url)
 
+    async def _observe_listing_page(
+        self,
+        bridge: BrowserBridgeProvider,
+        tab_id: int,
+        url: str,
+        *,
+        captured_at: datetime | None,
+        page: int = 1,
+    ) -> tuple[list[CrowdWorksListing], Any]:
+        """一覧ページを観測する。案件カードが現れなければ、描画を待って再観測する。
+
+        CrowdWorks は DOMContentLoaded の後に案件カードを描画するため、遷移直後の観測は
+        案件リンクが 0 件のことがある。待つのは「本文はあるが一覧の表示を確認できない」
+        ページだけで、件数表示のある描画済みページ・ログイン要求・アクセス制限は待たない。
+
+        観測そのものが一時的に失敗したとき（LISTING_INSPECTION_RETRY_CODES）も同じ待ち時間で
+        読み直す。読み取りだけなので再試行してよく、それでも読めなければ run 全体を dispatch
+        失敗にせず、理由コード付きの一覧失敗として呼び出し側へ返す。
+        """
+        delays = tuple(self.listing_render_delays)
+        attempt = 0
+        while True:
+            try:
+                observation = await bridge.request("crowdworks_inspect", tab_id=tab_id)
+            except Exception as exc:
+                code = _bridge_error_code(exc)
+                source_code = getattr(exc, "source_code", None)
+                if code not in LISTING_INSPECTION_RETRY_CODES:
+                    raise
+                if source_code == "outcome_unknown" or attempt >= len(delays):
+                    raise CrowdWorksListingUnavailable(code, page=page) from None
+                _logger.warning(
+                    "listing observation failed; retrying (code=%s source=%s attempt=%d)",
+                    code,
+                    getattr(exc, "source_code", None),
+                    attempt + 1,
+                )
+                await self._sleep(delays[attempt])
+                attempt += 1
+                continue
+            items = extract_listings(
+                observation,
+                base_url=url,
+                captured_at=captured_at,
+            )
+            if items or attempt >= len(delays) or listing_page_state(observation) != "pending":
+                return items, observation
+            await self._sleep(delays[attempt])
+            attempt += 1
+
     async def fetch_pages(
         self,
         *,
@@ -413,6 +582,7 @@ class CrowdWorksSource:
         if type(max_items) is not int or not 1 <= max_items <= 500:
             raise ValueError("crowdworks_listing_item_limit_invalid")
 
+        self.last_listing_incomplete_code = None
         resolution = await self._bridge(owner_user_id, device_id)
         if not resolution.ready or resolution.bridge is None:
             raise RuntimeError(resolution.reason_code or "browser_backend_unavailable")
@@ -441,15 +611,26 @@ class CrowdWorksSource:
                             or target.get("tab_id", tab_id) != tab_id):
                         raise RuntimeError("crowdworks_navigation_failed")
                     tab_id = target.get("tab_id", tab_id)
-                observation = await bridge.request("crowdworks_inspect", tab_id=tab_id)
-                page_items = extract_listings(
-                    observation,
-                    base_url=url,
-                    captured_at=captured_at,
-                    min_plausible_reward=_min_plausible_reward(self.config),
-                )
-                if not page_items:
+                try:
+                    page_items, observation = await self._observe_listing_page(
+                        bridge, tab_id, url, captured_at=captured_at, page=page,
+                    )
+                except CrowdWorksListingUnavailable as failure:
+                    if page == 1:
+                        raise
+                    # 2 ページ目以降で観測できなかった: 読めた分までを返し、不完全を記録する。
+                    self.last_listing_incomplete_code = failure.crowdworks_error_code
                     break
+                if not page_items:
+                    failure = listing_failure_code(observation, first_page=page == 1)
+                    if failure is not None and page == 1:
+                        # 0 件の成功にしない。理由付きの失敗として呼び出し側に伝える。
+                        raise CrowdWorksListingUnavailable(failure, page=page)
+                    if failure is not None:
+                        # 2 ページ目以降で描画できなかった: 読めた分までを返し、不完全を記録する。
+                        self.last_listing_incomplete_code = failure
+                    break
+                page_fresh = 0
                 for item in page_items:
                     if item.remote_id in seen:
                         continue
@@ -457,9 +638,14 @@ class CrowdWorksSource:
                     result.append(item)
                     if item.url not in existing_urls:
                         fresh_count += 1
+                        page_fresh += 1
                     if fresh_count >= max_items:
                         break
                 if fresh_count >= max_items:
+                    break
+                if existing_urls and page_fresh == 0:
+                    # 一覧は新しい順。このページがすべて保存済みなら、奥のページも保存済みなので読まない
+                    # （職種の一覧を複数巡回しても、毎時の巡回で読むページ数を増やさない）。
                     break
 
         self.last_scan_summary["listing_count"] = len(result)
@@ -539,25 +725,42 @@ class CrowdWorksSource:
         }
         seen_urls: set[str] = set()
         created_count = 0
+        created_ids: list[str] = []
         captured_at = datetime.now(timezone.utc)
+        # 一覧を取得できなかった URL の理由。全 URL が取得できなかったときだけ失敗にする。
+        listing_failures: list[CrowdWorksListingUnavailable] = []
+        incomplete_codes: list[str] = []
+        attempted_urls = 0
 
-        for search_url in search_urls:
+        for index, search_url in enumerate(search_urls):
             remaining = max_items - created_count
             if remaining <= 0:
                 break
-            listings = await self.fetch_pages(
-                owner_user_id=owner_user_id,
-                search_url=search_url,
-                max_pages=max_pages,
-                max_items=remaining,
-                device_id=device_id,
-                captured_at=captured_at,
-                existing_source_urls=existing_urls | seen_urls,
-            )
+            # 新規の件数の上限を、残りの検索 URL で分け合う。最初の職種の一覧だけで上限が埋まり、
+            # 後ろの職種の一覧を一度も読まない状態にしない（余った分は次の URL へ回る）。
+            allowance = max(1, math.ceil(remaining / (len(search_urls) - index)))
+            attempted_urls += 1
+            try:
+                listings = await self.fetch_pages(
+                    owner_user_id=owner_user_id,
+                    search_url=search_url,
+                    max_pages=max_pages,
+                    max_items=allowance,
+                    device_id=device_id,
+                    captured_at=captured_at,
+                    existing_source_urls=existing_urls | seen_urls,
+                )
+            except CrowdWorksListingUnavailable as failure:
+                listing_failures.append(failure)
+                continue
+            if self.last_listing_incomplete_code:
+                incomplete_codes.append(self.last_listing_incomplete_code)
+            url_created = 0
             for item in listings:
                 seen_urls.add(item.url)
-                if item.url in existing_urls or created_count >= max_items:
+                if item.url in existing_urls or created_count >= max_items or url_created >= allowance:
                     continue
+                url_created += 1
                 pending = replace(
                     item,
                     deadline_at=None,
@@ -582,7 +785,7 @@ class CrowdWorksSource:
                     "screening_status": "deadline_unverified",
                     "screening_reason": "詳細取得と応募期限の確認が完了するまで評価を保留しています",
                 }
-                await self.operations.create_opportunity(
+                created = await self.operations.create_opportunity(
                     session,
                     actor,
                     title=pending.title,
@@ -593,18 +796,43 @@ class CrowdWorksSource:
                     project_id=project_id,
                     metadata=metadata,
                 )
+                if isinstance(created, dict) and created.get("id"):
+                    created_ids.append(str(created["id"]))
                 existing_urls.add(pending.url)
                 created_count += 1
                 self._record_gate(pending)
 
-        self.last_scan_summary["listing_count"] = min(max_items, len(seen_urls))
+        if listing_failures and len(listing_failures) == attempted_urls:
+            # どの検索 URL からも案件カードを読めなかった。0 件の成功として返さない。
+            raise listing_failures[0]
+        # ``max_items`` bounds newly created rows only.  The listing count is
+        # every distinct job seen on the listing pages, the same rows the scan
+        # run records as ``listed``; capping it at ``max_items`` reported 30
+        # while the run recorded 124.
+        self.last_scan_summary["listing_count"] = len(seen_urls)
         self.last_scan_summary["created_count"] = created_count
-        return {
+        # The scan run records every listing it saw (new and already known),
+        # so its assessments can be joined back to this search result.
+        seen_ids = [str(value) for value in (await session.scalars(
+            select(EngagementOpportunity.id).where(
+                EngagementOpportunity.owner_user_id == owner_uuid,
+                EngagementOpportunity.connection_id == connection_id,
+                EngagementOpportunity.source_url.in_(sorted(seen_urls)),
+            )
+        )).all()] if seen_urls else []
+        result = {
             "listing_count": self.last_scan_summary["listing_count"],
             "created_count": created_count,
+            "created_opportunity_ids": created_ids,
+            "seen_opportunity_ids": list(dict.fromkeys([*created_ids, *seen_ids])),
             "gate_counts": dict(self.last_scan_summary["gate_counts"]),
             "error_code": None,
         }
+        partial = [failure.crowdworks_error_code for failure in listing_failures] + incomplete_codes
+        if partial:
+            # 読めた分は保存したが、取得できなかった URL / ページがあった。
+            result["listing_incomplete_code"] = partial[0]
+        return result
 
     async def fetch_one_pending_detail(
         self,
@@ -763,6 +991,7 @@ class CrowdWorksSource:
         candidate_query = select(EngagementOpportunity).where(
             EngagementOpportunity.owner_user_id == owner_uuid,
             EngagementOpportunity.connection_id == connection_id,
+            EngagementOpportunity.status != "archived",
         )
         if opportunity_id is not None:
             candidate_query = (
@@ -871,7 +1100,6 @@ class CrowdWorksSource:
         compensation_text, compensation_yen, compensation_type, compensation_parse_code = (
             parse_compensation(
                 raw_compensation,
-                min_plausible_reward=_min_plausible_reward(self.config),
             )
         )
         listing = CrowdWorksListing(
@@ -1045,6 +1273,11 @@ class CrowdWorksSource:
         normalized = " ".join(text.split())
         if not normalized:
             raise RuntimeError("crowdworks_detail_brief_empty")
+        # 非公開・削除・ログイン要求の案内ページは 120 文字を超えるため、長さだけでは本文と
+        # 区別できない。「仕事の詳細」欄が実在しないページを取得済みとして保存しない。
+        problem = crowdworks_detail_page_problem(normalized)
+        if problem is not None:
+            raise RuntimeError(DETAIL_UNAVAILABLE_ERROR_CODES[problem])
         return normalized
 
     @staticmethod

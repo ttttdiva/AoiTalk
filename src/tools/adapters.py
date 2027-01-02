@@ -174,6 +174,8 @@ class OpenAIAPIAdapter:
 class CLIAdapter:
     """Prompt formatting and tool-call parsing for CLI backends."""
 
+    _INLINE_TOOL_EXAMPLE = r"(?<!`)(?P<ticks>`+)(?!`)[ \t]*\[TOOL_CALL\s*:[^\r\n]*?\][ \t]*(?P=ticks)(?!`)"
+
     @staticmethod
     def to_prompt_text(tools: List[ToolDefinition]) -> str:
         if not tools:
@@ -198,18 +200,29 @@ class CLIAdapter:
         return "\n".join(lines)
 
     @staticmethod
-    def parse_tool_calls(cli_output: str) -> List[Dict[str, Any]]:
+    def parse_tool_calls(cli_output: str, *, validate_arguments: bool = False) -> List[Dict[str, Any]]:
         tool_calls: List[Dict[str, Any]] = []
-        pattern = r"\[TOOL_CALL:\s*(\w+)\((.*?)\)\]"
+        pattern = CLIAdapter._INLINE_TOOL_EXAMPLE + r"|\[TOOL_CALL:\s*(?P<tool>\w+)\((?P<args>.*?)\)\]"
         for match in re.finditer(pattern, cli_output, re.IGNORECASE | re.DOTALL):
-            tool_name = match.group(1)
-            args = CLIAdapter._parse_tool_args(match.group(2))
+            tool_name = match.group("tool")
+            if tool_name is None:
+                continue
+            try:
+                args = CLIAdapter._parse_tool_args(match.group("args"), strict=validate_arguments)
+            except ValueError:
+                tool_calls.append({"name": tool_name, "argument_error": "引数は重複しない名前付きの値で指定してください。"})
+                continue
             tool_calls.append({"name": tool_name, "args": args})
             logger.debug("[CLIAdapter] Parsed tool call: %s %s", tool_name, args)
         return tool_calls
 
     @staticmethod
-    def _parse_tool_args(args_str: str) -> Dict[str, Any]:
+    def has_tool_call_markup(cli_output: str) -> bool:
+        unquoted = re.sub(CLIAdapter._INLINE_TOOL_EXAMPLE, "", cli_output, flags=re.IGNORECASE)
+        return bool(re.search(r"\[TOOL_CALL\s*:", unquoted, re.IGNORECASE))
+
+    @staticmethod
+    def _parse_tool_args(args_str: str, *, strict: bool = False) -> Dict[str, Any]:
         args: Dict[str, Any] = {}
         if not args_str or not args_str.strip():
             return args
@@ -218,12 +231,18 @@ class CLIAdapter:
             parsed = ast.parse(f"_tool({args_str})", mode="eval")
             call = parsed.body
             if isinstance(call, ast.Call):
+                if strict and call.args:
+                    raise ValueError("positional tool arguments")
                 for keyword in call.keywords:
+                    if strict and (keyword.arg is None or keyword.arg in args):
+                        raise ValueError("invalid or duplicate tool argument")
                     if keyword.arg is None:
                         continue
                     args[keyword.arg] = CLIAdapter._ast_value_to_python(keyword.value)
                 return args
-        except Exception:
+        except Exception as exc:
+            if strict:
+                raise ValueError("invalid tool arguments") from exc
             logger.debug("[CLIAdapter] Falling back to legacy arg parser", exc_info=True)
 
         for pair in args_str.split(","):
@@ -235,6 +254,8 @@ class CLIAdapter:
 
     @staticmethod
     def _ast_value_to_python(node: ast.AST) -> Any:
+        if isinstance(node, ast.Constant):
+            return node.value
         if isinstance(node, ast.Name):
             lowered = node.id.lower()
             if lowered == "true":
@@ -244,6 +265,22 @@ class CLIAdapter:
             if lowered in {"none", "null"}:
                 return None
             return node.id
+        if isinstance(node, ast.List):
+            return [CLIAdapter._ast_value_to_python(item) for item in node.elts]
+        if isinstance(node, ast.Tuple):
+            return tuple(CLIAdapter._ast_value_to_python(item) for item in node.elts)
+        if isinstance(node, ast.Set):
+            return {CLIAdapter._ast_value_to_python(item) for item in node.elts}
+        if isinstance(node, ast.Dict):
+            return {
+                CLIAdapter._ast_value_to_python(k): CLIAdapter._ast_value_to_python(v)
+                for k, v in zip(node.keys, node.values)
+                if k is not None
+            }
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+            operand = CLIAdapter._ast_value_to_python(node.operand)
+            if isinstance(operand, (int, float)) and not isinstance(operand, bool):
+                return +operand if isinstance(node.op, ast.UAdd) else -operand
         return ast.literal_eval(node)
 
     @staticmethod
@@ -270,5 +307,11 @@ class CLIAdapter:
             if result["success"]:
                 lines.append(f"  [{result['name']}] {result['result']}")
             else:
-                lines.append(f"  [{result['name']}] Error: {result['error']}")
+                detail = result.get("error") or result.get("result") or "Tool call failed"
+                if isinstance(detail, (dict, list)):
+                    detail = json.dumps(detail, ensure_ascii=False)
+                lines.append(f"  [{result['name']}] Error: {detail}")
+            if "executed" in result:
+                evidence = {key: result[key] for key in ("executed", "side_effects", "note") if key in result}
+                lines.append("  " + json.dumps(evidence, ensure_ascii=False))
         return "\n".join(lines)

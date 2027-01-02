@@ -30,6 +30,11 @@ def redact_http_diagnostic(value: str) -> str:
 
 class HttpSecretLogFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
+        # Console and file handlers each own a copy of this filter. Redacting an
+        # already redacted message would match the replacement itself, consume
+        # its closing bracket and hide which field was removed.
+        if getattr(record, "http_diagnostic_redacted", False):
+            return True
         try:
             message = record.getMessage()
             # HTTPCore's DEBUG records expose arbitrary response-header bytes
@@ -45,6 +50,8 @@ class HttpSecretLogFilter(logging.Filter):
         except Exception:
             record.msg, record.args = "HTTP diagnostic redacted", ()
             record.exc_info, record.exc_text = None, None
+        finally:
+            record.http_diagnostic_redacted = True
         return True
 
 

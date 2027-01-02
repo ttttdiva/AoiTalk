@@ -10,13 +10,6 @@ class LinkErrorCode(StrEnum):
     MUSE_VM_UNAVAILABLE = "muse_vm_unavailable"
     MUSE_HATCH_TOKEN_FAILED = "muse_hatch_token_failed"
     MUSE_CONNECT_FAILED = "muse_connect_failed"
-    MUSE_HANDSHAKE_FAILED = "muse_handshake_failed"
-    MUSE_HANDSHAKE_UNSUPPORTED = "muse_handshake_unsupported"
-    MUSE_TRANSPORT_CORRUPT = "muse_transport_corrupt"
-    MUSE_GATEWAY_STATUS = "muse_gateway_status"
-    MUSE_SEND_UNCERTAIN = "muse_send_uncertain"
-    MUSE_SEND_REJECTED = "muse_send_rejected"
-    MUSE_REPLY_PENDING = "muse_reply_pending"
     MUSE_CONTRACT_CHANGED = "muse_contract_changed"
     MUSE_HTTP_FORBIDDEN = "muse_http_forbidden"
 

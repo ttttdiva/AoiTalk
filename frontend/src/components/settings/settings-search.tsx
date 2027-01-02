@@ -67,7 +67,11 @@ export function filterSettingsSearchResults(
       type: "category" as const,
       key: `category:${category.id}` as const,
       category,
-      score: matchScore([category.label, category.description], query),
+      // A category found only through its description ranks after an item
+      // whose own name matches (「パスワード」 opens the password row first).
+      score: includesQuery([category.label], query)
+        ? matchScore([category.label], query)
+        : 2,
     }));
 
   const categoryById = new Map(SETTINGS_CATEGORIES.map((item) => [item.id, item]));

@@ -6,6 +6,8 @@ import { AppSelect } from "@/components/ui/app-select";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { pyFetch } from "./llm-model-section-types";
+import { describeSettingsSaveError } from "@/components/settings/settings-connection";
+import { formatJaDateTime, stopReasonLabel } from "@/lib/model-role-billing";
 
 type Context = components["schemas"]["OpenAIConfirmationResponse"];
 type SaveRequest = components["schemas"]["OpenAIConfirmationRequest"];
@@ -28,7 +30,7 @@ export function OpenAIConfirmationPanel({ onChanged }: { onChanged: () => Promis
       setTier(data.usage_tier === "tier_1_2" ? "tier_1_2" : "tier_3_plus");
       if (data.record.source_reference) setSource(data.record.source_reference);
     } catch (error) {
-      setContext(null); setMessage(error instanceof Error ? error.message : "確認記録を取得できませんでした");
+      setContext(null); setMessage(describeSettingsSaveError(error, "確認記録を取得できませんでした"));
     } finally { setBusy(false); }
   }
 
@@ -46,7 +48,7 @@ export function OpenAIConfirmationPanel({ onChanged }: { onChanged: () => Promis
       setContext(data); setMessage(revoke ? "確認記録を失効させました" : "本人申告の確認記録を保存しました");
       await onChanged();
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : "確認記録を保存できませんでした");
+      setMessage(describeSettingsSaveError(error, "確認記録を保存できませんでした"));
     } finally { setBusy(false); }
   }
 
@@ -56,21 +58,21 @@ export function OpenAIConfirmationPanel({ onChanged }: { onChanged: () => Promis
     }}>確認済み無料枠の記録</Button>
     {open && <div className="space-y-3">
       <p>現在のキーで確認済みの対象資格・参加状態を、本人申告として記録します。OpenAI側の登録・共有設定や資格情報は変更しません。</p>
-      <p className="text-muted-foreground">Providerの自動attestationではありません。組織外部の同時消費はこの記録では把握できません。</p>
+      <p className="text-muted-foreground">OpenAI 側が自動で証明したものではありません。組織の外で同時に使われた分は、この記録では分かりません。</p>
       {context && <>
         <div className="grid gap-3 sm:grid-cols-2">
-          <div className="space-y-1"><span>使用する資格情報</span><p>通常のOpenAIキー（共有client）</p></div>
-          <label>確認済み請求組織scope<Input value={scope} maxLength={200} onChange={(event) => setScope(event.target.value)} placeholder="org-…" /></label>
+          <div className="space-y-1"><span>使用する資格情報</span><p>通常の OpenAI キー（共有）</p></div>
+          <label>確認済みの請求先組織 ID<Input value={scope} maxLength={200} onChange={(event) => setScope(event.target.value)} placeholder="org-…" /></label>
           <label>確認済み無料枠<AppSelect value={tier} onChange={(event) => setTier(event.target.value as SaveRequest["usage_tier"])}>
-            <option value="tier_3_plus">Sol 1M / Luna 10M token/日</option>
-            <option value="tier_1_2">Sol 250K / Luna 2.5M token/日</option>
+            <option value="tier_3_plus">Sol 1M / Luna 10M トークン/日</option>
+            <option value="tier_1_2">Sol 250K / Luna 2.5M トークン/日</option>
           </AppSelect></label>
           <label>本人申告の出典メモ<Input value={source} maxLength={500} onChange={(event) => setSource(event.target.value)} /></label>
         </div>
-        <p className="break-all text-muted-foreground">Fingerprint (SHA-256): {credential?.fingerprint || "資格情報未設定"}<br />Project: {credential?.project_id || "SDK指定なし"} / 接続先: {credential?.base_url}</p>
+        <p className="break-all text-muted-foreground">キーの指紋（SHA-256）: {credential?.fingerprint || "資格情報未設定"}<br />プロジェクト: {credential?.project_id || "指定なし"} / 接続先: {credential?.base_url}</p>
         <div role="status" className="space-y-1">
-          <p>記録状態: {context.record.revoked_at ? "失効済み" : context.stop_reason ? `停止（${context.stop_reason}）` : "確認済み（本人申告）"}</p>
-          {context.record.record_id && <p>操作actor: {context.record.actor_user_id}<br />記録時刻: {context.record.recorded_at}<br />出典: {context.record.source_kind} / {context.record.source_reference}</p>}
+          <p>記録状態: {context.record.revoked_at ? "失効済み" : context.stop_reason ? `停止（${stopReasonLabel(context.stop_reason) ?? context.stop_reason}）` : "確認済み（本人申告）"}</p>
+          {context.record.record_id && <p>記録した人: {context.record.actor_user_id}<br />記録時刻: {formatJaDateTime(context.record.recorded_at)}<br />出典: {context.record.source_kind === "owner_declaration" ? "本人申告" : context.record.source_kind} / {context.record.source_reference}</p>}
         </div>
         <div className="flex flex-wrap gap-2">
           <Button size="sm" disabled={busy || !credential?.configured || !scope.trim() || !source.trim()} onClick={() => void write()}>確認済みの無料枠を記録</Button>

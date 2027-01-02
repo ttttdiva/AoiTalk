@@ -3,12 +3,12 @@ import {
   createStableClientSessionId,
   type ConversationSession,
 } from "@/lib/chat-api";
+import type { SessionLlmSettingsResponse } from "@/lib/chat-llm-settings";
 import {
-  fetchNewChatLlmDefaultsAfterLastUsedFlush,
-  type SessionLlmSettingsResponse,
-  type SessionMainRoute,
-} from "@/lib/chat-llm-settings";
-import { applyPendingNewChatLlmSettingsToSession } from "@/lib/new-chat-llm-settings-store";
+  applyPendingNewChatLlmSettingsToSession,
+  getPendingNewChatLlmSettings,
+  hydratePendingNewChatLlmSettings,
+} from "@/lib/new-chat-llm-settings-store";
 import { hasExplicitSessionRoute } from "@/lib/chat-session-route";
 import { PendingLlmHandoffError } from "@/lib/chat-session-route-handoff";
 
@@ -22,27 +22,15 @@ export type CreateRegularNewChatSessionInput = {
 
 export type CreateRegularNewChatSessionResult = {
   session: ConversationSession;
-  /** Agent-bound creation is authoritative on the server and has no human route handoff. */
+  /** Null for an Agent-bound or おまかせ creation: there is no route handoff. */
   settings: SessionLlmSettingsResponse | null;
 };
 
-function pickExplicitLastUsedRoute(
-  lastUsedMain: SessionMainRoute | undefined,
-  effectiveMain: SessionMainRoute | undefined,
-): SessionMainRoute | null {
-  if (hasExplicitSessionRoute(effectiveMain) && effectiveMain) {
-    return { ...effectiveMain };
-  }
-  if (hasExplicitSessionRoute(lastUsedMain) && lastUsedMain) {
-    return { ...lastUsedMain };
-  }
-  return null;
-}
-
 /**
  * History / Quick Panel の「＋ 新規会話」。
- * Character-only Chat は last-used を GET /llm/new-chat-defaults から解決し、
- * session-settings handoff が成功するまで `/chat?s=` へ渡さない。Agent-bound Chat は
+ * Character-only Chat は新しい会話の下書きでモデルを選んでいればその 1 本で作り、
+ * session-settings handoff が成功するまで `/chat?s=` へ渡さない。選んでいなければ
+ * 経路を送らずに作る（おまかせ: 窓口の Agent の経路で答える）。Agent-bound Chat は
  * canonical Agent create を正本とし、human route handoff を行わない。
  */
 export async function createRegularNewChatSession({
@@ -65,16 +53,19 @@ export async function createRegularNewChatSession({
     return { session: created.session, settings: null };
   }
 
-  const defaults = await fetchNewChatLlmDefaultsAfterLastUsedFlush(userId);
-  const route = pickExplicitLastUsedRoute(
-    defaults.last_used_main,
-    defaults.effective_main,
-  );
-  if (!route || !hasExplicitSessionRoute(route)) {
-    throw new PendingLlmHandoffError(
-      "last-used の Provider / Model を確定できないため、新規会話を開きませんでした。",
+  hydratePendingNewChatLlmSettings(userId);
+  const picked = getPendingNewChatLlmSettings(userId).main_route;
+  if (!hasExplicitSessionRoute(picked) || !picked) {
+    const created = await chatApi.createSession(
+      characterName,
+      projectId,
+      undefined,
+      null,
+      undefined,
     );
+    return { session: created.session, settings: null };
   }
+  const route = { ...picked };
 
   const created = await chatApi.createSession(
     characterName,
@@ -96,12 +87,12 @@ export async function createRegularNewChatSession({
     throw new PendingLlmHandoffError(
       error instanceof Error
         ? error.message
-        : "last-used の Provider / Model をセッションへ確定できませんでした。",
+        : "選んだ Provider / Model をセッションへ確定できませんでした。",
     );
   }
   if (!applied) {
     throw new PendingLlmHandoffError(
-      "last-used の Provider / Model をセッションへ確定できませんでした。",
+      "選んだ Provider / Model をセッションへ確定できませんでした。",
     );
   }
 

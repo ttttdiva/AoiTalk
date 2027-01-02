@@ -11,6 +11,7 @@ from datetime import datetime
 
 from ..rag.embedding_identity import DIMENSION, EMBEDDING_FINGERPRINT, document_input, embedding_collection_name
 from .models import ContextMemory, ConversationSession, Project, Task
+from .context_memory_timing import current_timing, switch as timing_switch
 
 INPUT_VERSION = 1
 COLLECTION_NAME = embedding_collection_name("aoitalk_context_memory")
@@ -212,14 +213,28 @@ class ContextMemoryIndex:
 
     async def search(self, service, scope_ids, query, *, limit=24):
         """Search every currently authorized ID, with bounded ID/vector pages."""
-        await self.initialize()
-        if not await self.encoder.initialize():
-            raise ContextMemoryIndexUnavailable("context_memory_encoder_unavailable")
-        vector = await self.encoder.embed_query(query)
+        timing_switch("database")
+        try:
+            await self.initialize()
+        finally:
+            timing_switch("other")
+        timing_switch("embedding")
+        try:
+            if not await self.encoder.initialize():
+                raise ContextMemoryIndexUnavailable("context_memory_encoder_unavailable")
+            vector = await self.encoder.embed_query(query)
+        except Exception:
+            timing = current_timing.get()
+            if timing is not None:
+                timing.embedding_failed = True
+            raise
+        finally:
+            timing_switch("other")
         if (len(vector) != DIMENSION or any(not math.isfinite(float(value)) for value in vector)
                 or abs(sum(float(value) ** 2 for value in vector) - 1) > .01):
             raise ContextMemoryIndexUnavailable("context_memory_invalid_query_vector")
         best = {}
+        timing_switch("database")
         async with await service._new_session() as session:
             statement = await service._active_retrieval_statement(session, scope_ids)
             rows = await session.stream_scalars(statement.order_by(ContextMemory.id).execution_options(yield_per=ACL_BATCH_SIZE))
@@ -244,6 +259,7 @@ class ContextMemoryIndex:
                 hit = best[str(row.id)]
                 if matches(hit.metadata, row):
                     result.append((float(hit.score), row, "semantic_match"))
+            timing_switch("other")
             return sorted(result, key=lambda item: (item[0], str(item[1].id)), reverse=True)[:limit]
 
     async def _search_batch(self, rows, vector, best, limit):

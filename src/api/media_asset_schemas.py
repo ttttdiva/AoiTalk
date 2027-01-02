@@ -58,23 +58,6 @@ class MediaAssetCapabilitiesResponse(AssetModel):
     upload_transport: Literal["binary_stream"]
 
 
-class MediaProductArtifactRequest(AssetModel):
-    expected_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
-    expected_revision_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
-
-
-class MediaProductArtifactResponse(AssetModel):
-    generation_output_id: UUID
-    asset_revision_id: UUID
-    artifact_version_id: UUID
-    owner_user_id: UUID
-    project_id: UUID | None
-    revision_hash: str
-    sha256: str
-    mime_type: str
-    size_bytes: int
-
-
 class MediaProductFile(AssetModel):
     source_id: UUID
     filename: str

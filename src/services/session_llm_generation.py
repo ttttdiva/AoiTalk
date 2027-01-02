@@ -11,7 +11,9 @@ from dataclasses import replace
 from collections.abc import Mapping
 from typing import Any
 
+from .agent_model_routing import chat_client_model
 from .turn_context import get_turn_context
+from ..persona_slot import current as persona
 
 logger = logging.getLogger(__name__)
 
@@ -274,6 +276,20 @@ async def _direct_generate_response_async(
     user_input: str,
     **kwargs: Any,
 ) -> str:
+    window = persona().private_window()
+    if window is not None:
+        from ..llm.manager_parts.turn_execution import TurnExecutionMixin
+
+        if not isinstance(client, TurnExecutionMixin):
+            # Resolve the actual provider through the normal route/credit path
+            # first. Its ordinary entry may implicitly resume the entire session.
+            return await persona().explicit_completion(
+                client,
+                window,
+                user_input,
+                kwargs.get("image_data"),
+                stream_callback=kwargs.get("stream_callback"),
+            )
     generate_impl = getattr(client, "_generate_async", None)
     if callable(generate_impl):
         return await generate_impl(
@@ -290,34 +306,6 @@ async def _direct_generate_response_async(
         return await unwrapped(user_input, **_filter_call_kwargs(unwrapped, kwargs))
 
     raise TypeError(f"Client does not support async generation: {type(client)!r}")
-
-
-async def _record_generation_last_used_route(
-    client: Any,
-    executed_route: dict[str, Any],
-) -> None:
-    """Preference write: last-used includes the route actually bound for generation."""
-    try:
-        from .user_llm_preference_service import (
-            has_explicit_last_used_route,
-            record_user_last_used_main_route,
-        )
-
-        if not has_explicit_last_used_route(executed_route):
-            return
-        user_id = str(
-            getattr(client, "session_user_id", None)
-            or getattr(client, "user_id", None)
-            or ""
-        ).strip()
-        if not user_id:
-            return
-        await record_user_last_used_main_route(user_id, executed_route)
-    except Exception:
-        logger.debug(
-            "Failed to record last-used LLM route after successful generation",
-            exc_info=True,
-        )
 
 
 def _response_model_main_route(client: Any) -> dict[str, str] | None:
@@ -369,6 +357,32 @@ def _local_llm_ensure_user_error(exc: BaseException) -> str:
     return LOCAL_MODEL_SERVER_START_FAILED_RESPONSE
 
 
+_TOOLLESS_CHAT_PROVIDERS = frozenset({
+    # edition:personal begin personal-ai
+    "grok-bot",
+    # edition:personal end personal-ai
+})
+
+
+def _answered_route_group(execution: Any, route_for_attempt: Any, selected: Any) -> str:
+    overrides = execution.model_overrides or {}
+    block = overrides.get("chat") or {}
+    if route_for_attempt.route_source == "agent" and "routes" in block:
+        primary_count = block.get("primary_count") or 1
+        candidate = route_for_attempt.candidate_routes[selected.selected_candidate_index]
+
+        def identity(route: Mapping[str, Any]) -> tuple[str, str, str]:
+            return (str(route.get("provider") or "").casefold(),
+                    str(route.get("model") or ""), str(route.get("effort") or ""))
+
+        target = identity(candidate)
+        for index, route in enumerate(block["routes"]):
+            if identity(route) == target:
+                return "primary" if index < primary_count else "fallback"
+        return "fallback"
+    return "primary" if selected.selected_candidate_index == 0 else "fallback"
+
+
 async def run_session_aware_generation(
     client: Any,
     config: Any,
@@ -388,27 +402,59 @@ async def run_session_aware_generation(
         and _SESSION_LLM_DISPATCH_DEPTH.get() == 0
     ):
         from .chat_execution_adapter import bind_chat_agent_execution, build_agent_chat_turn_client
-        from .scoped_agent_work_turn import execute_frozen_candidates
+        from .scoped_agent_work_turn import execute_frozen_candidates, single_chat_model
+
+        explicit = single_chat_model(execution)
 
         start_index = getattr(client, "_frozen_candidate_start_index", 0)
         initial_receipts = getattr(client, "_frozen_candidate_initial_receipts", [])
+        handover_state: dict[str, Any] = {"handed_over": False, "from_native": None, "notes": []}
 
         async def attempt(index: int, selected: Any) -> str:
-            if index != start_index and selected.backend in {"cli", "remote", "pool"}:
-                raise NotImplementedError("secondary native, remote or pool workspace admission is not supported")
             selected_execution = replace(execution, route=selected)
             target = client
             turn = get_turn_context()
+            # A failed provider may have streamed a partial answer before a
+            # later read-only tool round fails. Keep text events per candidate
+            # until success so a retry cannot append a second answer to it.
+            # Tool events still flow immediately and durable Job receipts are
+            # not hidden. Single-candidate turns retain ordinary streaming.
+            stream = kwargs.get("stream_callback")
+            buffered: list[tuple[Any, Any]] = []
+            attempt_kwargs = dict(kwargs)
+            if (not explicit and callable(stream) and len(execution.route.candidate_routes) > 1
+                    and not getattr(execution, "companion", False)):
+                async def candidate_stream(event_type: Any, data: Any) -> Any:
+                    if event_type in {"stream_start", "stream_token", "stream_end"}:
+                        buffered.append((event_type, data))
+                        return None
+                    value = stream(event_type, data)
+                    return await value if inspect.isawaitable(value) else value
+                attempt_kwargs["stream_callback"] = candidate_stream
+
+            async def flush_content() -> None:
+                for event_type, data in buffered:
+                    value = stream(event_type, data)
+                    if inspect.isawaitable(value):
+                        await value
+
             async with bind_chat_agent_execution(
                 selected_execution,
                 user_id=turn.user_id,
                 session_id=turn.session_id,
                 project_id=turn.project_id,
                 config=config,
-                workspace=factory_kwargs.get("workspace"),
             ):
                 try:
                     if index != start_index:
+                        if callable(stream):
+                            notice = stream("model_fallback", {
+                                "status": "model_fallback",
+                                "message": "別のモデルに切り替えて応答しています",
+                                "model": selected.model,
+                            })
+                            if inspect.isawaitable(notice):
+                                await notice
                         target = await asyncio.to_thread(
                             build_agent_chat_turn_client,
                             client,
@@ -416,7 +462,60 @@ async def run_session_aware_generation(
                             selected_execution,
                             **factory_kwargs,
                         )
-                    result = await run_session_aware_generation(target, config, user_input, **kwargs)
+                        from .session_llm_runtime import carry_turn_conversation
+                        carry_turn_conversation(client, target)
+                    if handover_state["handed_over"]:
+                        target._aoidots_handover = {
+                            "handed_over": True,
+                            "from_native": handover_state["from_native"],
+                            "notes": list(handover_state["notes"]),
+                        }
+                    try:
+                        result = await run_session_aware_generation(target, config, user_input, **attempt_kwargs)
+                    except BaseException as exc:
+                        info = getattr(exc, "_aoidots_handover", None)
+                        if isinstance(info, dict):
+                            handover_state["handed_over"] = True
+                            handover_state["from_native"] = bool(info.get("from_native"))
+                            if info.get("note"):
+                                handover_state["notes"].append(str(info["note"]))
+                        # Preserve already-visible partial output for terminal
+                        # errors; only discard it when the candidate can be
+                        # safely retried by the frozen-route boundary.
+                        from .agent_route_fallback_policy import RoutePreflightFailure, should_fallback_after_preflight_failure
+                        retryable = (isinstance(exc, RoutePreflightFailure)
+                                     and should_fallback_after_preflight_failure(route_for_attempt.fallback_on, exc))
+                        transport = current_frozen_transport()
+                        if not retryable and transport is not None:
+                            # Mirror the generation-time fallback in
+                            # execute_frozen_candidates so buffered partial
+                            # output is discarded only when a fallback
+                            # candidate will actually answer instead.
+                            from .scoped_agent_work_turn import _generation_fallback_code
+                            code = _generation_fallback_code(exc)
+                            retryable = bool(
+                                code
+                                and transport.permits_preflight_fallback()
+                                and not getattr(exc, "_aoitalk_output_already_emitted", False)
+                                and (route_for_attempt.fallback_on is None
+                                     or code in route_for_attempt.fallback_on)
+                            )
+                        if retryable:
+                            from .model_roles_service import route_billing_class
+                            eligible = False
+                            for candidate in route_for_attempt.candidate_routes[index + 1:]:
+                                try:
+                                    if route_for_attempt.allow_paid_fallback or route_billing_class(config, candidate) != "paid":
+                                        eligible = True
+                                        break
+                                except Exception:
+                                    continue
+                            retryable = eligible
+                        if buffered and not retryable and not isinstance(exc, asyncio.CancelledError):
+                            await flush_content()
+                        raise
+                    if buffered:
+                        await flush_content()
                     if target is not client:
                         _copy_generation_result_state(client, target)
                         client._agent_route = target._agent_route
@@ -442,24 +541,45 @@ async def run_session_aware_generation(
             except Exception:
                 logger.warning("Failed to record candidate attempts for agent run %s", run_id, exc_info=True)
 
+        route_for_attempt = execution.route
         try:
             result, receipts, selected = await execute_frozen_candidates(
-                execution.route, config, attempt, start_index=start_index
+                route_for_attempt, config, attempt, start_index=start_index, chat=True,
+                explicit_session_route=explicit
             )
         except Exception as exc:
             receipts = initial_receipts + getattr(exc, "candidate_attempts", [])
             if receipts:
                 await record_attempts(receipts)
+            if explicit:
+                exc.explicit_session_route = {"provider": route_for_attempt.provider, "model": chat_client_model(route_for_attempt)}
             raise
         await record_attempts(initial_receipts + receipts)
         client._agent_route = selected.provenance()
-        _SESSION_GENERATION_ROUTE_METADATA.set(
-            (client, asyncio.current_task(), {
-                "provider": selected.provider,
-                "model": selected.model,
-                "route_source": selected.route_source,
-            })
-        )
+        all_receipts = initial_receipts + receipts
+        projection = {"provider": selected.provider, "model": selected.model, "route_source": selected.route_source}
+        failures = [receipt for receipt in all_receipts if receipt.get("failure_code")]
+        if failures and selected.selected_candidate_index > failures[0]["candidate_index"]:
+            first = failures[0]
+            answered = {"provider": selected.provider, "model": selected.model}
+            try:
+                # The screen marks the route that answered; a pay-per-use route must not read as the free tier.
+                from .model_roles_service import route_billing_class
+                if route_billing_class(config, route_for_attempt.candidate_routes[selected.selected_candidate_index]) == "paid":
+                    answered["billing"] = "paid"
+            except Exception:
+                pass
+            try:
+                group = _answered_route_group(execution, route_for_attempt, selected)
+                toolless = selected.provider.casefold() in _TOOLLESS_CHAT_PROVIDERS
+                answered["group"] = group
+                if toolless:
+                    answered["tools"] = False
+            except Exception:
+                pass
+            projection["route_fallback"] = {"from": {"provider": first["provider"], "model": first["model"]},
+                "to": answered, "reason": first["failure_code"]}
+        _SESSION_GENERATION_ROUTE_METADATA.set((client, asyncio.current_task(), projection))
         return result
 
     depth = _SESSION_LLM_DISPATCH_DEPTH.get()
@@ -491,13 +611,7 @@ async def run_session_aware_generation(
     depth_token = _SESSION_LLM_DISPATCH_DEPTH.set(depth + 1)
     binding = None
     response_route_token = None
-    aoi_route_token = None
-    aoi_run_budget_token = None
     ephemeral = None
-    aoi_runtime: dict[str, Any] | None = None
-    aoi_route_source = ""
-    aoi_prompt_snapshot: dict[str, Any] | None = None
-    aoi_tool_ids_snapshot: dict[str, Any] | None = None
     execution_route_metadata: dict[str, str] | None = None
     try:
         suppress_automatic_context = bool(
@@ -507,13 +621,14 @@ async def run_session_aware_generation(
             get_turn_context(), "agent_execution_binding", None
         )
         agent_turn = agent_execution_binding is not None
+        ordinary_chat = not agent_turn or bool(getattr(get_turn_context(), "default_chat_agent", False))
         # AoiTalk Help is a Guide-only controller turn.  Refreshing the
         # ConversationSession here would read Project/Story/session settings
         # before the provider's own suppression guards run and could also
-        # restore Agent Team state from the prior ordinary turn.
+        # restore Job state from the prior ordinary turn.
         session_context_available = (
             False
-            if suppress_automatic_context or agent_turn
+            if suppress_automatic_context or not ordinary_chat
             else await refresh_session_chat_llm_context(client)
         )
         session_id = getattr(client, "current_session_id", None)
@@ -523,7 +638,7 @@ async def run_session_aware_generation(
         # refresh seam which did not return a status.
         if (
             not suppress_automatic_context
-            and not agent_turn
+            and ordinary_chat
             and session_id
             and session_context_available is not False
             and isinstance(session_context, dict)
@@ -550,96 +665,6 @@ async def run_session_aware_generation(
                 # Keep the session Team/loaded-pack/profile binding, but the
                 # selected response model owns Main for this turn only.
                 response_route_token = bind_session_main_route_override(response_route)
-
-        # Ordinary Chat keeps its existing request/stream/voice pipeline. Read
-        # the owner's migrated Aoi revision only as a request-local overlay;
-        # typed Agent/Dialogue turns already carry their immutable execution
-        # binding and must not be re-resolved here.
-        if not suppress_automatic_context and not agent_turn:
-            try:
-                from .chat_execution_adapter import (
-                    resolve_default_chat_agent_runtime,
-                )
-
-                aoi_session_route = session_main_route_override()
-                owner_id = str(
-                    getattr(client, "session_user_id", None)
-                    or getattr(get_turn_context(), "user_id", None)
-                    or ""
-                ).strip()
-                aoi_runtime_value = await resolve_default_chat_agent_runtime(
-                    owner_user_id=owner_id,
-                    config=config,
-                    session_route=(
-                        aoi_session_route
-                        if isinstance(aoi_session_route, dict)
-                        else None
-                    ),
-                )
-                if isinstance(aoi_runtime_value, Mapping):
-                    aoi_runtime = dict(aoi_runtime_value)
-                    # Ordinary P4 Chat stays on the legacy streaming pipeline
-                    # without an immutable agent_execution_binding, so the
-                    # AgentRun-wide token/tool limits are off by default. Turn
-                    # them on only for automation (background_worker)
-                    # conversations, so an endless worker loop ends without
-                    # limiting the user's own Chat.
-                    if (
-                        aoi_runtime.get("agent_id")
-                        and aoi_runtime.get("agent_revision_id")
-                        and isinstance(session_context, dict)
-                        and session_context.get("background_worker") is True
-                    ):
-                        from ..llm.agent_run_budget import (
-                            enable_session_agent_run_budget,
-                            get_agent_run_budget,
-                        )
-                        from .agent_run_service import get_current_agent_run_id
-
-                        aoi_run_budget_token = enable_session_agent_run_budget()
-                        current_run_id = get_current_agent_run_id()
-                        if current_run_id:
-                            get_agent_run_budget(
-                                client,
-                                run_id=current_run_id,
-                                config=config,
-                                require_typed_agent=False,
-                            )
-                    aoi_route_source = str(
-                        getattr(aoi_runtime.get("route"), "route_source", "")
-                        or ""
-                    ).strip()
-                    if not isinstance(aoi_session_route, dict):
-                        route = aoi_runtime.get("route")
-                        provider = str(getattr(route, "provider", "") or "").strip()
-                        model = str(getattr(route, "model", "") or "").strip()
-                        if provider and model:
-                            route_overlay = {
-                                "provider": provider,
-                                "model": model,
-                            }
-                            notes = getattr(route, "notes", ())
-                            if isinstance(notes, (list, tuple)):
-                                for note in notes:
-                                    text = str(note or "").strip()
-                                    if text.startswith("pool_id:"):
-                                        route_overlay["pool_id"] = text[
-                                            len("pool_id:") :
-                                        ].strip()[:128]
-                                        break
-                            effort = str(getattr(route, "effort", "") or "").strip()
-                            if effort:
-                                route_overlay["effort"] = effort
-                            aoi_route_token = bind_session_main_route_override(
-                                route_overlay
-                            )
-            except Exception:
-                # Aoi is an optional P2 overlay. Its read failure must leave
-                # the pre-P2 session route and Character runtime intact.
-                logger.debug(
-                    "Aoi default Chat overlay unavailable; using legacy Chat runtime",
-                    exc_info=True,
-                )
 
         # Resolve and publish an explicit managed-local session route before
         # constructing its request client.  Client construction also performs
@@ -668,8 +693,6 @@ async def run_session_aware_generation(
             if fixed_deployment
             else "response_model"
             if response_route_token is not None
-            else aoi_route_source or "agent_revision"
-            if aoi_route_token is not None
             else "session_main_route"
             if isinstance(session_override, dict)
             and str(session_override.get("provider") or "").strip()
@@ -691,7 +714,8 @@ async def run_session_aware_generation(
             else None
         )
         selected_session_local_route = bool(
-            route_source == "session_main_route"
+            not agent_turn
+            and route_source == "session_main_route"
             and isinstance(session_override, dict)
             and str(session_override.get("provider") or "").strip().lower()
             == "openai_compatible_local"
@@ -730,12 +754,9 @@ async def run_session_aware_generation(
             and (
                 binding
                 or response_route is not None
-                or aoi_route_token is not None
-                or aoi_runtime is not None
             )
             and (
-                aoi_runtime is not None
-                or session_route_differs_from_client(
+                session_route_differs_from_client(
                     client,
                     config,
                 )
@@ -763,73 +784,6 @@ async def run_session_aware_generation(
                 raise
             target = ephemeral
 
-        if aoi_runtime is not None and not agent_turn:
-            # Apply the Aoi operational text after the request target has been
-            # constructed and its Character prompt has been rebuilt. This
-            # keeps Character selection/history intact while layering the
-            # immutable Agent instructions for this turn.
-            instructions = str(
-                aoi_runtime.get("operational_instructions") or ""
-            ).strip()
-            if instructions:
-                previous_isolated = getattr(
-                    target,
-                    "_isolated_system_prompt_override",
-                    None,
-                )
-                previous_system = getattr(target, "system_prompt", None)
-                aoi_prompt_snapshot = {
-                    "client": target,
-                    "had_isolated": hasattr(
-                        target,
-                        "_isolated_system_prompt_override",
-                    ),
-                    "isolated": previous_isolated,
-                    "had_system": hasattr(target, "system_prompt"),
-                    "system": previous_system,
-                    "had_agent": hasattr(target, "agent"),
-                    "agent": getattr(target, "agent", None),
-                }
-                effective_prompt_getter = getattr(
-                    target,
-                    "_build_effective_system_prompt",
-                    None,
-                ) or getattr(target, "_build_effective_instructions", None)
-                try:
-                    effective_prompt = (
-                        effective_prompt_getter()
-                        if callable(effective_prompt_getter)
-                        else None
-                    )
-                except Exception:
-                    effective_prompt = None
-                base_prompt = str(
-                    previous_isolated or effective_prompt or previous_system or ""
-                ).strip()
-                composed = (
-                    f"{base_prompt}\n\n{instructions}"
-                    if base_prompt
-                    else instructions
-                )
-                setter = getattr(target, "set_isolated_system_prompt", None)
-                if callable(setter):
-                    setter(composed)
-                else:
-                    setter = getattr(target, "set_system_prompt", None)
-                    if callable(setter):
-                        setter(composed)
-                    elif hasattr(target, "system_prompt"):
-                        target.system_prompt = composed
-
-            tool_ids = aoi_runtime.get("tool_ids")
-            if isinstance(tool_ids, (list, tuple, set, frozenset)):
-                aoi_tool_ids_snapshot = {
-                    "client": target,
-                    "had": hasattr(target, "_agent_tool_ids"),
-                    "value": getattr(target, "_agent_tool_ids", None),
-                }
-                target._agent_tool_ids = list(tool_ids)
-
         # The target's provider/model is the source of truth after construction.
         # For a managed local session route, fail closed if construction ever
         # returns a different client (including when the base client happened
@@ -853,7 +807,8 @@ async def run_session_aware_generation(
             session_override.get("model") or ""
         ).strip() if isinstance(session_override, Mapping) else ""
         if (
-            route_source in {"session_main_route", "response_model"}
+            not agent_turn
+            and route_source in {"session_main_route", "response_model"}
             and selected_bound_provider
             and selected_bound_model
         ):
@@ -874,7 +829,8 @@ async def run_session_aware_generation(
             session_override.get("effort") or ""
         ).strip().lower() if isinstance(session_override, Mapping) else ""
         if (
-            route_source == "session_main_route"
+            not agent_turn
+            and route_source == "session_main_route"
             and selected_bound_provider
             and selected_bound_model
             and selected_bound_effort
@@ -914,26 +870,10 @@ async def run_session_aware_generation(
             user_input,
             **generation_kwargs,
         )
-        if not suppress_automatic_context and not agent_turn:
+        # 担当専用の文脈窓の返答は、後から添付を付けるため同じ message ID で保存する。
+        if not suppress_automatic_context and (ordinary_chat or persona().private_window() is not None):
             client.current_assistant_message_id = getattr(
                 target, "current_assistant_message_id", None
-            )
-        if (
-            not suppress_automatic_context
-            and not agent_turn
-            and session_id
-            and session_context_available is not False
-            and isinstance(session_context, dict)
-            # Gateway worker conversations must not become the user's default route.
-            and session_context.get("background_worker") is not True
-        ):
-            await _record_generation_last_used_route(
-                client,
-                {
-                    "provider": actual_provider,
-                    "model": actual_model,
-                    "effort": reasoning_effort,
-                },
             )
         if ephemeral is not None and route_source in {
             "session_main_route",
@@ -946,33 +886,7 @@ async def run_session_aware_generation(
             }
         return result
     finally:
-        if aoi_prompt_snapshot is not None:
-            prompt_client = aoi_prompt_snapshot.get("client")
-            try:
-                if aoi_prompt_snapshot.get("had_isolated"):
-                    prompt_client._isolated_system_prompt_override = (
-                        aoi_prompt_snapshot.get("isolated")
-                    )
-                elif hasattr(prompt_client, "_isolated_system_prompt_override"):
-                    delattr(prompt_client, "_isolated_system_prompt_override")
-                if aoi_prompt_snapshot.get("had_system"):
-                    prompt_client.system_prompt = aoi_prompt_snapshot.get("system")
-                elif hasattr(prompt_client, "system_prompt"):
-                    delattr(prompt_client, "system_prompt")
-                if aoi_prompt_snapshot.get("had_agent"):
-                    prompt_client.agent = aoi_prompt_snapshot.get("agent")
-            except Exception:
-                logger.debug("Failed to restore Aoi Chat prompt state", exc_info=True)
-        if aoi_tool_ids_snapshot is not None:
-            tool_client = aoi_tool_ids_snapshot.get("client")
-            try:
-                if aoi_tool_ids_snapshot.get("had"):
-                    tool_client._agent_tool_ids = aoi_tool_ids_snapshot.get("value")
-                elif hasattr(tool_client, "_agent_tool_ids"):
-                    delattr(tool_client, "_agent_tool_ids")
-            except Exception:
-                logger.debug("Failed to restore Aoi Chat tool state", exc_info=True)
-        if ephemeral is not None and not suppress_automatic_context:
+        if ephemeral is not None and not suppress_automatic_context and persona().private_window() is None:
             _copy_generation_result_state(
                 client,
                 ephemeral,
@@ -980,14 +894,8 @@ async def run_session_aware_generation(
             client.current_assistant_message_id = getattr(
                 ephemeral, "current_assistant_message_id", None
             )
-        if aoi_route_token is not None:
-            reset_session_main_route_override(aoi_route_token)
         if response_route_token is not None:
             reset_session_main_route_override(response_route_token)
-        if aoi_run_budget_token is not None:
-            from ..llm.agent_run_budget import reset_session_agent_run_budget
-
-            reset_session_agent_run_budget(aoi_run_budget_token)
         reset_session_llm_runtime(binding)
         _SESSION_LLM_DISPATCH_DEPTH.reset(depth_token)
         if ephemeral is not None:

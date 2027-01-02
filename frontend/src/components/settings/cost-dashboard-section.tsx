@@ -1,10 +1,10 @@
 "use client";
 
 import { useState, useEffect, useCallback, useMemo, useRef } from "react";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { SettingsDisclosure, SettingsToggleField } from "./settings-disclosure";
+import { describeSettingsSaveError } from "./settings-connection";
 import { HelpPopover } from "@/components/ui/help-popover";
 import { Badge } from "@/components/ui/badge";
-import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { AppSelect } from "@/components/ui/app-select";
@@ -14,8 +14,6 @@ import {
   Hash,
   Activity,
   AlertTriangle,
-  ChevronDown,
-  ChevronUp,
   Gift,
   Loader2,
   RefreshCw,
@@ -48,6 +46,8 @@ import {
   type UsageCostMetrics,
 } from "@/lib/ecc-api";
 import { pyFetch } from "./llm-model-section-types";
+import useSWR from "swr";
+import { getLlmModelCatalog } from "@/lib/chat-api";
 
 type BreakdownTab = "model" | "project" | "agent" | "user";
 type DetailPeriod = "today" | "week" | "month" | "custom";
@@ -254,8 +254,8 @@ const FREE_TIER_GROUP_LABELS: Record<string, string> = {
 };
 
 const USAGE_TIER_OPTIONS = [
-  { value: "tier_1_2", label: "Tier 1-2（250K / 2.5M）" },
-  { value: "tier_3_plus", label: "Tier 3 以上（1M / 10M）" },
+  { value: "tier_1_2", label: "利用ティア 1-2（250K / 2.5M）" },
+  { value: "tier_3_plus", label: "利用ティア 3 以上（1M / 10M）" },
 ];
 
 /** 表示対象コスト。無料枠反映 ON なら推定請求額、OFF なら定価換算を返す。 */
@@ -335,6 +335,13 @@ export function CostDashboardSection({ isAdmin }: { isAdmin: boolean }) {
 
   // 管理者向け設定ドラフト
   const [incentiveEnabled, setIncentiveEnabled] = useState(false);
+  // Display names for the provider / model ids in the breakdown (ids stay as the tooltip).
+  const { data: modelCatalog } = useSWR("cost-dashboard-model-catalog", () => getLlmModelCatalog(), { shouldRetryOnError: false, revalidateOnFocus: false });
+  const providerLabels = useMemo(() => new Map([
+    ["jev", "Jev (Decision)"] as const,
+    ...(modelCatalog?.providers ?? []).map((p) => [p.id, p.label || p.id] as const),
+  ]), [modelCatalog]);
+  const modelLabels = useMemo(() => new Map((modelCatalog?.providers ?? []).flatMap((p) => (p.models ?? []).filter((m) => m.label && m.label !== m.id).map((m) => [`${p.id}:${m.id}`, m.label] as const))), [modelCatalog]);
   const [usageTier, setUsageTier] = useState("tier_1_2");
   const [savingIncentive, setSavingIncentive] = useState(false);
 
@@ -558,12 +565,15 @@ export function CostDashboardSection({ isAdmin }: { isAdmin: boolean }) {
     [],
   );
 
-  const handleToggle = useCallback(() => {
-    if (!expanded && !dashboard) {
-      fetchDashboard();
-    }
-    setExpanded((v) => !v);
-  }, [expanded, dashboard, fetchDashboard]);
+  const handleOpenChange = useCallback(
+    (next: boolean) => {
+      if (next && !dashboard) {
+        fetchDashboard();
+      }
+      setExpanded(next);
+    },
+    [dashboard, fetchDashboard],
+  );
 
   const handleRefresh = useCallback(() => {
     fetchDashboard();
@@ -584,7 +594,7 @@ export function CostDashboardSection({ isAdmin }: { isAdmin: boolean }) {
     } catch (err) {
       console.error("料金表更新失敗:", err);
       setPricingMessage(
-        `料金表の更新に失敗しました: ${err instanceof Error ? err.message : String(err)}`,
+        describeSettingsSaveError(err, "料金表の更新に失敗しました。"),
       );
     } finally {
       setRefreshingPricing(false);
@@ -612,7 +622,7 @@ export function CostDashboardSection({ isAdmin }: { isAdmin: boolean }) {
     } catch (err) {
       console.error("無料枠設定の保存失敗:", err);
       setPricingMessage(
-        `無料枠設定の保存に失敗しました: ${err instanceof Error ? err.message : String(err)}`,
+        describeSettingsSaveError(err, "無料枠設定の保存に失敗しました。"),
       );
     } finally {
       setSavingIncentive(false);
@@ -628,7 +638,7 @@ export function CostDashboardSection({ isAdmin }: { isAdmin: boolean }) {
   useEffect(() => {
     if (!expanded || !dashboard) return;
 
-    const rangeKey = `${dateFrom}:${dateTo}`;
+    const rangeKey = `${detailPeriod}:${dateFrom}:${dateTo}`;
     if (detailRangeKeyRef.current === rangeKey) return;
     detailRangeKeyRef.current = rangeKey;
     detailTabRef.current = breakdownTab;
@@ -741,26 +751,22 @@ export function CostDashboardSection({ isAdmin }: { isAdmin: boolean }) {
   }, [pricing]);
 
   return (
-    <Card size="sm" className="rounded-md border-border dark:border-[#333335] bg-card dark:bg-[#1a1a1b] py-0">
-      <CardHeader className="cursor-pointer select-none" role="button" tabIndex={0} aria-expanded={expanded} data-settings-target-activation="cost-dashboard" onClick={handleToggle} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); handleToggle(); } }}>
-        <CardTitle className="flex items-center justify-between text-sm">
-          <span className="flex items-center gap-2">
-            <DollarSign className="size-4" />
-            トークン使用量 / コストダッシュボード
-            <Badge variant="outline" className="text-[10px]">
-              {isAdmin ? "全体" : "自分"}
-            </Badge>
-          </span>
-          {expanded ? (
-            <ChevronUp className="size-4" />
-          ) : (
-            <ChevronDown className="size-4" />
-          )}
-        </CardTitle>
-      </CardHeader>
-
+    <SettingsDisclosure
+      title="トークン使用量 / コストダッシュボード"
+      icon={<DollarSign className="size-4" />}
+      summary={
+        <Badge variant="secondary" className="text-[10px]">
+          {isAdmin ? "全体" : "自分"}
+        </Badge>
+      }
+      id="cost-dashboard"
+      targetId="cost-dashboard"
+      open={expanded}
+      onOpenChange={handleOpenChange}
+      contentClassName="space-y-4"
+    >
       {expanded && (
-        <CardContent className="space-y-4">
+        <>
           {loading ? (
             <div className="flex items-center gap-2 text-sm text-muted-foreground">
               <Loader2 className="size-3 animate-spin" />
@@ -773,22 +779,12 @@ export function CostDashboardSection({ isAdmin }: { isAdmin: boolean }) {
           ) : (
             <>
               {/* 無料枠反映トグル */}
-              <div className="flex w-fit items-center gap-2 text-xs">
-                <label className="flex items-center gap-2">
-                  <Checkbox
-                    checked={applyFreeTier}
-                    onCheckedChange={(checked) =>
-                      setApplyFreeTier(checked === true)
-                    }
-                  />
-                  <span>無料枠を反映</span>
-                </label>
-                <span className="text-muted-foreground">
-                  {applyFreeTier
-                    ? "（推定請求額を表示中）"
-                    : "（定価換算を表示中）"}
-                </span>
-              </div>
+              <SettingsToggleField
+                label="無料枠を反映"
+                description={applyFreeTier ? "推定請求額を表示中（Jevはクレジット控除前の利用額）" : "定価換算を表示中"}
+                checked={applyFreeTier}
+                onCheckedChange={setApplyFreeTier}
+              />
 
               {/* サマリーカード */}
               <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
@@ -873,7 +869,7 @@ export function CostDashboardSection({ isAdmin }: { isAdmin: boolean }) {
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div className="rounded-lg border p-3">
                   <div className="text-xs text-muted-foreground mb-1">
-                    定価換算 (list_cost)
+                    定価換算
                   </div>
                   <p
                     className="text-sm font-semibold"
@@ -884,7 +880,7 @@ export function CostDashboardSection({ isAdmin }: { isAdmin: boolean }) {
                 </div>
                 <div className="rounded-lg border p-3">
                   <div className="text-xs text-muted-foreground mb-1">
-                    推定請求額 (estimated_billed_cost)
+                    推定請求額
                   </div>
                   <p
                     className="text-sm font-semibold"
@@ -899,7 +895,7 @@ export function CostDashboardSection({ isAdmin }: { isAdmin: boolean }) {
                 </div>
                 <div className="rounded-lg border p-3">
                   <div className="text-xs text-muted-foreground mb-1">
-                    削減額 (savings)
+                    削減額
                   </div>
                   <p
                     className="text-sm font-semibold"
@@ -1008,6 +1004,32 @@ export function CostDashboardSection({ isAdmin }: { isAdmin: boolean }) {
 
                 {isAdmin && (
                   <div className="space-y-2 border-t pt-2">
+                    <SettingsToggleField
+                      label="データ共有インセンティブ"
+                      checked={incentiveEnabled}
+                      onCheckedChange={setIncentiveEnabled}
+                    />
+                    <div className="flex items-center justify-between gap-4">
+                      <label
+                        htmlFor="cost-dashboard-usage-tier"
+                        className="text-sm font-medium"
+                      >
+                        利用ティア
+                      </label>
+                      <AppSelect
+                        id="cost-dashboard-usage-tier"
+                        aria-label="利用ティア"
+                        value={usageTier}
+                        onChange={(event) => setUsageTier(event.target.value)}
+                        className="h-8 w-56 rounded-lg border border-input bg-transparent px-2.5 text-xs"
+                      >
+                        {USAGE_TIER_OPTIONS.map((option) => (
+                          <option key={option.value} value={option.value}>
+                            {option.label}
+                          </option>
+                        ))}
+                      </AppSelect>
+                    </div>
                     <div className="flex flex-wrap items-center gap-2">
                       <Button
                         variant="outline"
@@ -1022,32 +1044,6 @@ export function CostDashboardSection({ isAdmin }: { isAdmin: boolean }) {
                         )}
                         料金表を更新
                       </Button>
-                      <label className="flex items-center gap-2">
-                        <Checkbox
-                          checked={incentiveEnabled}
-                          onCheckedChange={(checked) =>
-                            setIncentiveEnabled(checked === true)
-                          }
-                        />
-                        <span>データ共有インセンティブ</span>
-                      </label>
-                      <label className="flex items-center gap-2">
-                        <span className="text-muted-foreground">
-                          Usage Tier
-                        </span>
-                        <AppSelect
-                          aria-label="Usage Tier"
-                          value={usageTier}
-                          onChange={(event) => setUsageTier(event.target.value)}
-                          className="h-8 w-56 rounded-lg border border-input bg-transparent px-2.5 text-xs"
-                        >
-                          {USAGE_TIER_OPTIONS.map((option) => (
-                            <option key={option.value} value={option.value}>
-                              {option.label}
-                            </option>
-                          ))}
-                        </AppSelect>
-                      </label>
                       <Button
                         variant="outline"
                         size="sm"
@@ -1114,7 +1110,11 @@ export function CostDashboardSection({ isAdmin }: { isAdmin: boolean }) {
                       className="h-64 w-full"
                       data-testid="cost-dashboard-trend-chart"
                     >
-                      <ResponsiveContainer width="100%" height="100%">
+                      <ResponsiveContainer
+                        width="100%"
+                        height="100%"
+                        initialDimension={{ width: 640, height: 256 }}
+                      >
                         <LineChart
                           data={dailyTrendData}
                           margin={{ top: 8, right: 12, bottom: 4, left: 8 }}
@@ -1512,11 +1512,11 @@ export function CostDashboardSection({ isAdmin }: { isAdmin: boolean }) {
                                   variant="outline"
                                   className="text-[10px]"
                                 >
-                                  {row.provider}
+                                  {providerLabels.get(row.provider) ?? row.provider}
                                 </Badge>
                               </td>
-                              <td className="py-1.5 pr-2 font-mono">
-                                {row.model}
+                              <td className="py-1.5 pr-2" title={row.model}>
+                                {modelLabels.get(`${row.provider}:${row.model}`) ?? <span className="font-mono">{row.model}</span>}
                               </td>
                               <td className="py-1.5 pr-2">
                                 {meta ? (
@@ -1661,8 +1661,8 @@ export function CostDashboardSection({ isAdmin }: { isAdmin: boolean }) {
               </div>
             </>
           )}
-        </CardContent>
+        </>
       )}
-    </Card>
+    </SettingsDisclosure>
   );
 }

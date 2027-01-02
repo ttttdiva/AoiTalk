@@ -16,6 +16,7 @@ from typing import Any
 
 from sqlalchemy import and_, func, or_, select
 
+from ..memory.conversation_repository import exclude_work_chats
 from ..memory.models import ConversationMessage, ConversationParticipant, ConversationSession, Project
 from .privacy_masking_projection import is_privacy_masking_source, public_model_message_metadata
 
@@ -222,6 +223,7 @@ class ProjectScopedChatSearch:
                 ConversationSession.id == requested,
                 ConversationSession.project_id == self.project_id,
                 ConversationSession.deleted_at.is_(None),
+                exclude_work_chats(),
                 or_(ConversationSession.user_id == actor_text, participant_exists),
             ).limit(1),
         )
@@ -256,6 +258,7 @@ class ProjectScopedChatSearch:
             session_conditions = [
                 ConversationSession.project_id == self.project_id,
                 ConversationSession.deleted_at.is_(None),
+                exclude_work_chats(),
                 or_(ConversationSession.user_id == actor_text, participant_exists),
             ]
             if session_filter is not None:

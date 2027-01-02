@@ -3,7 +3,7 @@
 # 初期状態は loopback 限定・Caddy無効。公開する場合はTLS境界を明示的に構成し、
 # ./run.sh --public --with-caddy または Docker Compose の caddy サービスを使う。
 
-set -uo pipefail
+set -Eeuo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$SCRIPT_DIR"
@@ -17,21 +17,28 @@ usage() {
 EOF
 }
 
-public_mode="${AOITALK_PUBLIC_MODE:-false}"
-with_caddy="${AOITALK_SKIP_CADDY:-true}"
+as_boolean() {
+    case "${1,,}" in
+        true|1|yes|on) printf true ;;
+        false|0|no|off) printf false ;;
+        *) echo "公開・Caddy設定には true または false を指定してください。" >&2; return 2 ;;
+    esac
+}
+
+public_mode="$(as_boolean "${AOITALK_PUBLIC_MODE:-false}")"
+skip_caddy="$(as_boolean "${AOITALK_SKIP_CADDY:-true}")"
 main_args=()
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --help|-h) usage; exit 0 ;;
         --public) public_mode=true; shift ;;
-        --with-caddy) with_caddy=false; shift ;;
-        --skip-caddy) with_caddy=true; shift ;;
+        --with-caddy) skip_caddy=false; shift ;;
+        --skip-caddy) skip_caddy=true; shift ;;
         *) main_args+=("$1"); shift ;;
     esac
 done
 
-if { [ "$public_mode" = "true" ] || [ "$public_mode" = "1" ] || [ "$public_mode" = "yes" ]; } && \
-   { [ "$with_caddy" = "true" ] || [ "$with_caddy" = "1" ] || [ "$with_caddy" = "yes" ]; }; then
+if [ "$public_mode" = "true" ] && [ "$skip_caddy" = "true" ]; then
     echo "--public は --with-caddy と併用し、TLS境界なしで直接公開しないでください。" >&2
     exit 2
 fi
@@ -42,20 +49,21 @@ if [ ! -x venv/bin/python ]; then
 fi
 
 # shellcheck disable=SC1091
-. venv/bin/activate
-if ! python -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)'; then
+. venv/bin/activate || exit 1
+python_cmd="$SCRIPT_DIR/venv/bin/python"
+if ! "$python_cmd" -B scripts/python_312_gate.py; then
     echo "Python 3.12以上の仮想環境が必要です。setup.shを実行してください。" >&2
     exit 1
 fi
 
-if [ -f .env ]; then
-    install -m 600 .env frontend/.env 2>/dev/null || true
-fi
+# main.py は .env を読み、サービスを起動する前に選択世代と ABI を検証する。
 
-if [ "$public_mode" = "true" ] || [ "$public_mode" = "1" ] || [ "$public_mode" = "yes" ]; then
+if [ "$public_mode" = "true" ]; then
     export AOITALK_PUBLIC_MODE=true
     # Caddy is the only public listener. Keep application upstreams on
     # loopback even when the proxy listens on a company interface.
+    # Ignore a stale standalone native bind override, including values in .env.
+    export AOITALK_NATIVE_WEB_ADDR=""
     export AOITALK_WEB_HOST=127.0.0.1
     export AOITALK_NEXT_HOST=127.0.0.1
     export AOITALK_FRONTEND_HOST=127.0.0.1
@@ -65,7 +73,7 @@ else
     export AOITALK_NEXT_HOST="${AOITALK_NEXT_HOST:-127.0.0.1}"
     export AOITALK_FRONTEND_HOST="${AOITALK_FRONTEND_HOST:-127.0.0.1}"
 fi
-export AOITALK_SKIP_CADDY="$with_caddy"
+export AOITALK_SKIP_CADDY="$skip_caddy"
 export AOITALK_WEB_AUTO_OPEN="${AOITALK_WEB_AUTO_OPEN:-false}"
 if [ "${AIVTUBER_ENV:-}" = "enterprise" ] || [ "${AOITALK_PROFILE:-}" = "enterprise" ]; then
     # Enterprise native mode is also a supervised WebUI service; stdin is not
@@ -89,14 +97,14 @@ while :; do
     if [ "$shutdown_requested" = "true" ]; then
         exit 0
     fi
-    python main.py "${main_args[@]}" &
+    "$python_cmd" -B main.py "${main_args[@]}" &
     child_pid=$!
-    wait "$child_pid"
-    rc=$?
+    rc=0
+    wait "$child_pid" || rc=$?
     if [ "$shutdown_requested" = "true" ]; then
         # Bash may interrupt wait(2) when the wrapper receives SIGTERM/SIGINT.
         # Wait once more so main.py can finish its async cleanup and close
-        # FastAPI/Next/Caddy child processes before the supervisor exits.
+        # Axum and Caddy before the supervisor exits.
         while kill -0 "$child_pid" 2>/dev/null; do
             wait "$child_pid" 2>/dev/null || true
         done
@@ -110,5 +118,4 @@ while :; do
     echo
     echo "=== AoiTalkを再起動します ==="
     echo
-    [ -f .env ] && install -m 600 .env frontend/.env 2>/dev/null || true
 done

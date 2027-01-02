@@ -10,117 +10,259 @@
 本モジュールではなくパッケージ `__init__.py`（ファサード）側に定義している。
 """
 
+import json
 import logging
 import math
 import os
 import socket
 import subprocess
 import sys
+import threading
 import time
-from dataclasses import dataclass
 from pathlib import Path
 
 import psutil
 
-from src.runtime_release_contract import persistent_path
 from src.utils.logging_config import FILE_ONLY_LOG_EXTRA
+from src.utils.owned_launch import (
+    ProcessIdentity as _OwnedProcessIdentity,
+    canonical_path as _canonical_process_path,
+    capture_tree,
+    identity_matches as _owned_process_identity_matches,
+    read_identity as _read_owned_process_identity,
+)
 
 _IS_WINDOWS = sys.platform == "win32"
 
 _child_processes: list[subprocess.Popen] = []
 _openai_compatible_local_processes: list[subprocess.Popen] = []
+_OWNED_LOCAL_RUNTIME_LEDGER_LOCK = threading.RLock()
+_OWNED_CREATE_TIME_TOLERANCE = 0.01
 logger = logging.getLogger(__name__)
 
-SUPERVISED_STARTUP_ENV = "AOITALK_SUPERVISED_STARTUP"
+
+def _owned_local_runtime_ledger_path() -> Path:
+    from src.runtime_paths import HOME_ROOT
+
+    return HOME_ROOT / "cache" / "owned_local_runtime_processes.json"
 
 
-@dataclass(frozen=True)
-class _OwnedProcessIdentity:
-    """Stable identity captured for one process in an owned launch tree.
-
-    A PID alone can be recycled while a stale launcher is being cleaned up.
-    Keep the immutable launch metadata in memory with the tracked Popen object;
-    it is never persisted or included in user-facing logs.
-    """
-
-    pid: int
-    create_time: float
-    parent_pid: int
-    executable: str
-    cwd: str
-    command_line: tuple[str, ...]
+def _normalize_owned_endpoint(endpoint: str | None) -> str:
+    value = str(endpoint or "").strip().rstrip("/")
+    return value.casefold() if value else ""
 
 
-def _canonical_process_path(value: object) -> str:
-    text = str(value or "").strip().strip('"')
-    if not text:
-        return ""
+def _read_owned_local_runtime_ledger_unlocked() -> list[dict[str, object]]:
+    path = _owned_local_runtime_ledger_path()
     try:
-        return os.path.normcase(os.path.abspath(os.path.normpath(text)))
-    except (OSError, TypeError, ValueError):
-        return ""
+        if not path.is_file():
+            return []
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(payload, list):
+            return [row for row in payload if isinstance(row, dict)]
+    except Exception:
+        logger.debug("owned local runtime ledger read failed", exc_info=True)
+    return []
 
 
-def _read_owned_process_identity(pid: int) -> _OwnedProcessIdentity | None:
-    """Read exact process metadata, returning ``None`` on any uncertainty."""
+def _write_owned_local_runtime_ledger_unlocked(records: list[dict[str, object]]) -> None:
+    path = _owned_local_runtime_ledger_path()
     try:
-        process = psutil.Process(int(pid))
-        if not process.is_running():
-            return None
-        created = float(process.create_time())
-        if not math.isfinite(created) or created <= 0:
-            return None
-        executable = _canonical_process_path(process.exe())
-        cwd = _canonical_process_path(process.cwd())
-        command_line = tuple(str(value) for value in process.cmdline())
-        parent_pid = int(process.ppid())
-        if int(process.pid) <= 0 or parent_pid < 0 or not executable or not cwd:
-            return None
-        return _OwnedProcessIdentity(
-            pid=int(process.pid),
-            create_time=created,
-            parent_pid=parent_pid,
-            executable=executable,
-            cwd=cwd,
-            command_line=command_line,
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(f".{os.getpid()}.tmp")
+        tmp.write_text(
+            json.dumps(records, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
         )
-    except (psutil.Error, OSError, TypeError, ValueError, OverflowError):
-        return None
+        os.replace(tmp, path)
+    except Exception:
+        logger.debug("owned local runtime ledger write failed", exc_info=True)
+
+
+def _record_owned_local_runtime_process(
+    proc: object,
+    *,
+    runtime: str,
+    model: str,
+    endpoint: str,
+) -> bool:
+    """Persist AoiTalk ownership of a launched local runtime process."""
+    try:
+        pid = int(getattr(proc, "pid", None))
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    try:
+        create_time = float(psutil.Process(pid).create_time())
+    except (psutil.Error, OSError, TypeError, ValueError):
+        return False
+    record = {
+        "pid": pid,
+        "create_time": create_time,
+        "runtime": str(runtime or "").strip(),
+        "model": str(model or "").strip(),
+        "endpoint": _normalize_owned_endpoint(endpoint),
+    }
+    if not record["runtime"] or not record["endpoint"]:
+        return False
+    with _OWNED_LOCAL_RUNTIME_LEDGER_LOCK:
+        records = [
+            row
+            for row in _read_owned_local_runtime_ledger_unlocked()
+            if int(row.get("pid") or 0) != pid
+        ]
+        records.append(record)
+        _write_owned_local_runtime_ledger_unlocked(records)
+    return True
+
+
+def _forget_owned_local_runtime_process(
+    *,
+    pid: int | None = None,
+    runtime: str | None = None,
+    model: str | None = None,
+    endpoint: str | None = None,
+) -> int:
+    """Remove matching entries from the persistent ownership ledger."""
+    norm_endpoint = _normalize_owned_endpoint(endpoint)
+    target_runtime = str(runtime or "").strip()
+    target_model = str(model or "").strip()
+    with _OWNED_LOCAL_RUNTIME_LEDGER_LOCK:
+        existing = _read_owned_local_runtime_ledger_unlocked()
+        if not existing:
+            return 0
+        kept: list[dict[str, object]] = []
+        removed = 0
+        for row in existing:
+            matches = True
+            if pid is not None and int(row.get("pid") or 0) != int(pid):
+                matches = False
+            if target_runtime and str(row.get("runtime") or "").strip() != target_runtime:
+                matches = False
+            if target_model and str(row.get("model") or "").strip() != target_model:
+                matches = False
+            if norm_endpoint and _normalize_owned_endpoint(str(row.get("endpoint") or "")) != norm_endpoint:
+                matches = False
+            if matches:
+                removed += 1
+            else:
+                kept.append(row)
+        if removed:
+            _write_owned_local_runtime_ledger_unlocked(kept)
+        return removed
+
+
+def _owned_record_is_alive(row: dict[str, object]) -> bool:
+    try:
+        pid = int(row.get("pid") or 0)
+        expected_created = float(row.get("create_time"))
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0 or not math.isfinite(expected_created):
+        return False
+    try:
+        proc = psutil.Process(pid)
+        if not proc.is_running() or proc.status() == psutil.STATUS_ZOMBIE:
+            return False
+        actual_created = float(proc.create_time())
+    except (psutil.Error, OSError, TypeError, ValueError):
+        return False
+    return math.isclose(
+        actual_created,
+        expected_created,
+        rel_tol=0.0,
+        abs_tol=_OWNED_CREATE_TIME_TOLERANCE,
+    )
+
+
+def _find_owned_local_runtime_records(
+    *,
+    runtime: str | None = None,
+    model: str | None = None,
+    endpoint: str | None = None,
+) -> list[dict[str, object]]:
+    """Return live persisted records whose PID and create_time still match."""
+    norm_endpoint = _normalize_owned_endpoint(endpoint)
+    target_runtime = str(runtime or "").strip()
+    target_model = str(model or "").strip()
+    with _OWNED_LOCAL_RUNTIME_LEDGER_LOCK:
+        existing = _read_owned_local_runtime_ledger_unlocked()
+        if not existing:
+            return []
+        alive_rows: list[dict[str, object]] = []
+        matched: list[dict[str, object]] = []
+        pruned = False
+        for row in existing:
+            if not _owned_record_is_alive(row):
+                pruned = True
+                continue
+            alive_rows.append(row)
+            if target_runtime and str(row.get("runtime") or "").strip() != target_runtime:
+                continue
+            if target_model and str(row.get("model") or "").strip() != target_model:
+                continue
+            if norm_endpoint and _normalize_owned_endpoint(str(row.get("endpoint") or "")) != norm_endpoint:
+                continue
+            matched.append(dict(row))
+        if pruned:
+            _write_owned_local_runtime_ledger_unlocked(alive_rows)
+        return matched
+
+
+def _stop_persisted_owned_local_runtime_records(
+    *,
+    runtime: str | None = None,
+    model: str | None = None,
+    endpoint: str | None = None,
+) -> int:
+    """Stop live persisted AoiTalk-owned processes by exact PID + create_time."""
+    records = _find_owned_local_runtime_records(
+        runtime=runtime,
+        model=model,
+        endpoint=endpoint,
+    )
+    stopped = 0
+    for row in records:
+        pid = int(row.get("pid") or 0)
+        if not _owned_record_is_alive(row):
+            _forget_owned_local_runtime_process(pid=pid)
+            continue
+        try:
+            parent = psutil.Process(pid)
+            children = parent.children(recursive=True)
+            targets = list(reversed(children)) + [parent]
+            for proc in targets:
+                try:
+                    proc.terminate()
+                except psutil.Error:
+                    pass
+            _, alive = psutil.wait_procs(targets, timeout=5.0)
+            for proc in alive:
+                try:
+                    proc.kill()
+                except psutil.Error:
+                    pass
+            if alive:
+                psutil.wait_procs(alive, timeout=2.0)
+            stopped += 1
+        except psutil.NoSuchProcess:
+            pass
+        except Exception:
+            logger.warning("Failed to stop persisted local runtime PID %s", pid, exc_info=True)
+            continue
+        _forget_owned_local_runtime_process(pid=pid)
+    return stopped
+
+SUPERVISED_STARTUP_ENV = "AOITALK_SUPERVISED_STARTUP"
 
 
 def _capture_owned_process_tree(proc: subprocess.Popen) -> tuple[_OwnedProcessIdentity, ...] | None:
     """Capture the launcher and every current descendant with stable identity."""
     try:
-        root = psutil.Process(int(proc.pid))
-        processes = [root, *root.children(recursive=True)]
-    except (psutil.Error, OSError, TypeError, ValueError):
+        return capture_tree(int(proc.pid), strict=True)
+    except (TypeError, ValueError):
         return None
-    identities = []
-    for process in processes:
-        identity = _read_owned_process_identity(int(process.pid))
-        if identity is None:
-            return None
-        identities.append(identity)
-    return tuple(identities)
-
-
-def _owned_process_identity_matches(
-    expected: _OwnedProcessIdentity,
-    current: _OwnedProcessIdentity,
-) -> bool:
-    """Compare all reusable identity fields except the mutable parent PID."""
-    return (
-        expected.pid == current.pid
-        and math.isclose(
-            expected.create_time,
-            current.create_time,
-            rel_tol=0.0,
-            abs_tol=1e-6,
-        )
-        and expected.executable == current.executable
-        and expected.cwd == current.cwd
-        and expected.command_line == current.command_line
-    )
 
 
 def _supervised_startup_enabled() -> bool:
@@ -157,6 +299,13 @@ def _remove_tracked_process(proc: subprocess.Popen) -> None:
         _openai_compatible_local_processes.remove(proc)
     except ValueError:
         pass
+    if getattr(proc, "_aoi_local_runtime", None):
+        try:
+            pid = int(getattr(proc, "pid", None))
+        except (TypeError, ValueError):
+            pid = 0
+        if pid > 0:
+            _forget_owned_local_runtime_process(pid=pid)
 
 
 def _extract_port_from_netstat_address(address: str) -> int | None:
@@ -347,14 +496,14 @@ def _read_log_tail(path: Path, max_chars: int = 3000) -> str:
 
 def _web_log_dir(project_root: Path) -> Path:
     """HTTP 境界ログ（frontend / Caddy）用ディレクトリ。"""
-    log_dir = persistent_path("logs/web", project_root)
+    log_dir = project_root / "logs/web"
     log_dir.mkdir(parents=True, exist_ok=True)
     return log_dir
 
 
 def _models_log_dir(project_root: Path) -> Path:
     """ローカル LLM サーバーログ用ディレクトリ。"""
-    log_dir = persistent_path("logs/models", project_root)
+    log_dir = project_root / "logs/models"
     log_dir.mkdir(parents=True, exist_ok=True)
     return log_dir
 

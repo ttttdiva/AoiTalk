@@ -6,15 +6,16 @@ Used for managing chat history with PostgreSQL persistence.
 """
 
 import copy
+from contextvars import ContextVar
 import hashlib
 import json
 import logging
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional, List, Dict, Any, Union, Awaitable, Callable
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import case, select, update, delete, desc, and_, or_, func
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import load_only, selectinload
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 
 from .models import (
@@ -29,11 +30,33 @@ from .conversation_sync_receipts import conversation_message_sync_fingerprint_ex
 from .database import get_database_manager
 from .conversation_titles import update_title_in_transaction
 from ..features import Features
+from ..persona_slot import current as current_persona
 from ..services.project_permissions import has_effective_project_permission
 from ..services.agent_automation_events import record_chat_message_event
 
 
 logger = logging.getLogger(__name__)
+
+# Recovery can protect per-operation session cleanup without changing the
+# repository instance or the ordinary session ownership contract.
+_session_close_handler: ContextVar[Callable[[Callable[[], Awaitable[None]]], Awaitable[None]] | None] = ContextVar(
+    "conversation_session_close_handler", default=None
+)
+
+
+# Only set for the current assistant report task. Keep Job/Step fencing in
+# the message transaction without changing A's post_assistant_message contract.
+_aoidots_report_authorizer: ContextVar[Callable[[AsyncSession], Awaitable[bool]] | None] = ContextVar(
+    "aoidots_report_authorizer", default=None
+)
+
+
+async def _close_owned_session(session: AsyncSession) -> None:
+    handler = _session_close_handler.get()
+    if handler is None:
+        await session.close()
+    else:
+        await handler(session.close)
 
 
 class ConversationMessageIdempotencyConflict(ValueError):
@@ -44,14 +67,20 @@ class ConversationWriteAuthorizationError(PermissionError):
     """The actor lost write access before the locked message insert."""
 
 
+class ConversationMessageAuthorizationRejected(PermissionError):
+    """A server-side in-transaction authorization refused the message insert."""
+
+
 class ConversationSessionCreateConflict(ValueError):
     """A client creation key cannot be replayed for this request."""
 
 
 _CLIENT_CREATE_CONTEXT_KEY = "_client_session_creation"
-_CLIENT_CREATE_NAMESPACE = uuid.uuid5(
-    uuid.NAMESPACE_URL, "https://github.com/ttttdiva/41_AoiTalk/client-session/v1"
-)
+_CLIENT_CREATE_NAMESPACE_NAME = "urn:aoitalk:client-session:v1"
+# edition:personal begin personal
+_CLIENT_CREATE_NAMESPACE_NAME = "https://github.com/ttttdiva/41_AoiTalk/client-session/v1"
+# edition:personal end personal
+_CLIENT_CREATE_NAMESPACE = uuid.uuid5(uuid.NAMESPACE_URL, _CLIENT_CREATE_NAMESPACE_NAME)
 
 
 def client_session_uuid(user_id: str, client_session_id: str) -> uuid.UUID:
@@ -69,6 +98,181 @@ def _monotonic_activity(value):
         (ConversationSession.last_activity < value, value),
         else_=ConversationSession.last_activity,
     )
+
+
+def parse_participant_timestamp(value: Any) -> Optional[datetime]:
+    """Parse an ISO8601/datetime value into naive UTC for comparisons."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, datetime):
+        return (
+            value.astimezone(timezone.utc).replace(tzinfo=None)
+            if value.tzinfo is not None
+            else value
+        )
+    try:
+        normalized = str(value).strip()
+        if normalized.endswith("Z"):
+            normalized = f"{normalized[:-1]}+00:00"
+        parsed = datetime.fromisoformat(normalized)
+    except (TypeError, ValueError):
+        return None
+    return (
+        parsed.astimezone(timezone.utc).replace(tzinfo=None)
+        if parsed.tzinfo is not None
+        else parsed
+    )
+
+
+def format_participant_timestamp(value: Any) -> Optional[str]:
+    """Serialize a timestamp as explicit UTC ISO8601 (``Z`` suffix)."""
+    parsed = parse_participant_timestamp(value)
+    if parsed is None:
+        return None
+    return parsed.replace(tzinfo=timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def participant_for_user(
+    session: Any,
+    user_id: Optional[str],
+    *,
+    joined_only: bool = True,
+) -> Optional[ConversationParticipant]:
+    """Return the already-loaded user participant row without triggering lazy IO."""
+    actor = str(user_id or "").strip()
+    if not actor or session is None:
+        return None
+    loaded = getattr(session, "__dict__", {}).get("participants")
+    if not loaded:
+        return None
+    for participant in loaded:
+        if (
+            getattr(participant, "participant_type", None) == "user"
+            and str(getattr(participant, "participant_id", "") or "") == actor
+            and (not joined_only or getattr(participant, "status", None) == "joined")
+        ):
+            return participant
+    return None
+
+
+def _is_session_owner(session: Any, user_id: Optional[str]) -> bool:
+    actor = str(user_id or "").strip()
+    if not actor:
+        return True
+    return str(getattr(session, "user_id", "") or "") == actor
+
+
+def viewer_last_read_at(
+    session: Any,
+    user_id: Optional[str] = None,
+) -> Optional[datetime]:
+    """Return the effective read fence for ``user_id``.
+
+    The session column holds the owner's read fence for compatibility with
+    single-owner chats and existing sync queries.  Non-owner participants read
+    exclusively from their own ``conversation_participants.participant_metadata``
+    so one member reading never clears another member's unread state.
+    """
+    if _is_session_owner(session, user_id):
+        owner_read = parse_participant_timestamp(getattr(session, "last_read_at", None))
+        participant = participant_for_user(session, user_id)
+        meta = getattr(participant, "participant_metadata", None) if participant is not None else None
+        meta_read = (
+            parse_participant_timestamp(meta.get("last_read_at"))
+            if isinstance(meta, dict)
+            else None
+        )
+        if owner_read is None:
+            return meta_read
+        if meta_read is None:
+            return owner_read
+        return max(owner_read, meta_read)
+
+    participant = participant_for_user(session, user_id)
+    if participant is None:
+        return None
+    meta = getattr(participant, "participant_metadata", None)
+    if not isinstance(meta, dict):
+        return None
+    return parse_participant_timestamp(meta.get("last_read_at"))
+
+
+def viewer_pin_state(
+    session: Any,
+    user_id: Optional[str] = None,
+) -> tuple[bool, Optional[datetime], Optional[datetime]]:
+    """Return ``(is_pinned, pinned_at, pin_updated_at)`` for ``user_id``."""
+    if _is_session_owner(session, user_id):
+        return (
+            bool(getattr(session, "is_pinned", False)),
+            parse_participant_timestamp(getattr(session, "pinned_at", None)),
+            parse_participant_timestamp(getattr(session, "pin_updated_at", None)),
+        )
+    participant = participant_for_user(session, user_id)
+    if participant is None:
+        return (False, None, None)
+    meta = getattr(participant, "participant_metadata", None)
+    if not isinstance(meta, dict):
+        return (False, None, None)
+    return (
+        bool(meta.get("is_pinned", False)),
+        parse_participant_timestamp(meta.get("pinned_at")),
+        parse_participant_timestamp(meta.get("pin_updated_at")),
+    )
+
+
+def viewer_participant_updated_at(
+    session: Any,
+    user_id: Optional[str] = None,
+) -> Optional[datetime]:
+    """Return the viewer participant row's ``updated_at`` when loaded."""
+    if _is_session_owner(session, user_id):
+        return None
+    participant = participant_for_user(session, user_id)
+    if participant is None:
+        return None
+    return parse_participant_timestamp(getattr(participant, "updated_at", None))
+
+
+def project_session_dict_for_viewer(
+    payload: Dict[str, Any],
+    session: Any,
+    user_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Overlay per-user read and pin state onto a serialized session dict."""
+    is_pinned, pinned_at, pin_updated_at = viewer_pin_state(session, user_id)
+    read_at = viewer_last_read_at(session, user_id)
+    payload["is_pinned"] = is_pinned
+    payload["pinned_at"] = format_participant_timestamp(pinned_at)
+    payload["pin_updated_at"] = format_participant_timestamp(pin_updated_at)
+    payload["last_read_at"] = format_participant_timestamp(read_at)
+    return payload
+
+
+def chat_surface_condition():
+    """Only ordinary conversations appear in the character and agent lists."""
+    surface = ConversationSession.context["surface"].as_string()
+    return or_(surface.is_(None), surface.not_in(("aoidots", "chat")))
+
+
+def exclude_work_chats():
+    """Work chats have their own API. Keep legacy sessions without a surface and the AoiDots desk."""
+    return ConversationSession.context["surface"].as_string().is_distinct_from("chat")
+
+
+CHAT_MODES = ("agent", "character")
+
+
+def chat_mode_condition(mode: Optional[str]):
+    """Chat mode filter: ``character`` = persona conversations, ``agent`` = all others.
+
+    ``None`` keeps every session (the historical, unfiltered list).
+    """
+    if mode is None:
+        return None
+    if mode not in CHAT_MODES:
+        raise ValueError(f"unknown chat mode: {mode}")
+    return current_persona().chat_mode_condition(mode)
 
 
 class ConversationRepository:
@@ -97,13 +301,14 @@ class ConversationRepository:
         character_name: str,
         exclude_session_id: uuid.UUID | None = None,
     ) -> uuid.UUID | None:
-        """Pick the previous normal session without deactivating AoiDots Root."""
+        """Pick the previous active session."""
 
         conditions = [
             ConversationSession.user_id == user_id,
             ConversationSession.character_name == character_name,
             ConversationSession.is_active.is_(True),
             ConversationSession.deleted_at.is_(None),
+            exclude_work_chats(),
         ]
         if exclude_session_id is not None:
             conditions.append(ConversationSession.id != exclude_session_id)
@@ -125,14 +330,7 @@ class ConversationRepository:
                 .with_for_update()
             )
         ).scalars().all()
-        from ..services.agent_root_lifecycle import find_private_agent_root
-
-        for candidate_id in candidates:
-            if (
-                await find_private_agent_root(session, candidate_id)
-            ) is None:
-                return candidate_id
-        return None
+        return candidates[0] if candidates else None
 
     async def _assert_locked_message_write_access(
         self,
@@ -355,7 +553,7 @@ class ConversationRepository:
                         created.message_count = 1
                         created.last_activity = datetime.utcnow()
                         created.development_status = "waiting_for_user"
-                        if Features.virtual_company() and Features.autonomous_agent_runtime():
+                        if Features.autonomous_agent_runtime():
                             await record_chat_message_event(session, message, created)
                     if initial_user_message_id is not None:
                         user_message = ConversationMessage(
@@ -378,7 +576,7 @@ class ConversationRepository:
                         created.message_count = int(created.message_count or 0) + 1
                         created.last_activity = datetime.utcnow()
                         created.development_status = "working"
-                        if Features.virtual_company() and Features.autonomous_agent_runtime():
+                        if Features.autonomous_agent_runtime():
                             await record_chat_message_event(session, user_message, created)
                     await session.flush()
                 # Load the API projection before commit. There is no follow-up
@@ -425,7 +623,7 @@ class ConversationRepository:
             logger.info(
                 "client_session_create phase=close_begin session_id=%s", session_id,
             )
-            await session.close()
+            await _close_owned_session(session)
             logger.info(
                 "client_session_create phase=close_complete session_id=%s", session_id,
             )
@@ -508,7 +706,7 @@ class ConversationRepository:
             raise e
         finally:
             if not self._session:
-                await session.close()
+                await _close_owned_session(session)
 
     async def fork_session(
         self,
@@ -517,8 +715,13 @@ class ConversationRepository:
         *,
         user_id: str,
         title: str | None = None,
+        copy_state=None,
     ) -> ConversationSession:
-        """指定メッセージまでの経路を独立した会話セッションへ複製する。"""
+        """指定メッセージまでの経路を独立した会話セッションへ複製する。
+
+        ``copy_state(session, source, forked, pairs)`` は同じトランザクション内で
+        (元の発言, 複製した発言) の組を受け取り、発言に紐づく状態を写す。
+        """
 
         session = await self._get_session()
         try:
@@ -539,18 +742,6 @@ class ConversationRepository:
             if source is None:
                 raise ValueError("Source session not found")
 
-            # The canonical AoiDots root is still an ordinary session, but it
-            # is identity-bearing.  Resolve the durable root row while the
-            # source lock is held so a forged client marker cannot turn it
-            # into a forkable/rebindable session.
-            from ..services.agent_root_lifecycle import guard_private_root_operation
-
-            await guard_private_root_operation(
-                session,
-                source,
-                operation="fork",
-                actor_user_id=user_id,
-            )
 
             target = await session.get(ConversationMessage, message_uuid)
             if target is None or target.session_id != source_uuid:
@@ -636,11 +827,6 @@ class ConversationRepository:
                     mission=source_binding.mission,
                     responsibility_summary=source_binding.responsibility_summary,
                     operational_instructions=source_binding.operational_instructions,
-                    agent_team_id=source_binding.agent_team_id,
-                    execution_profile_id=source_binding.execution_profile_id,
-                    allowed_subagent_ids=copy.deepcopy(
-                        source_binding.allowed_subagent_ids or []
-                    ),
                     capability_ceiling_json=copy.deepcopy(
                         source_binding.capability_ceiling_json or []
                     ),
@@ -659,9 +845,6 @@ class ConversationRepository:
                     mission=source_binding.mission or "",
                     responsibility_summary=source_binding.responsibility_summary or "",
                     operational_instructions=source_binding.operational_instructions or "",
-                    agent_team_id=source_binding.agent_team_id or "",
-                    execution_profile_id=source_binding.execution_profile_id or "",
-                    allowed_subagent_ids=tuple(source_binding.allowed_subagent_ids or []),
                     capability_ceiling=tuple(source_binding.capability_ceiling_json or []),
                     route_snapshot=copy.deepcopy(source_binding.route_snapshot or {}),
                     revision_content_hash=source_binding.revision_content_hash,
@@ -715,10 +898,12 @@ class ConversationRepository:
                 )
 
             copied_ids: dict[uuid.UUID, uuid.UUID] = {}
+            pairs: list[tuple[ConversationMessage, ConversationMessage]] = []
             for source_message in path:
                 new_id = uuid.uuid4()
                 copied_ids[source_message.id] = new_id
                 metadata = copy.deepcopy(source_message.message_metadata or {})
+                metadata.pop("reactions", None)
                 metadata.pop("agent_run_id", None)
                 metadata.pop("context_snapshot", None)
                 metadata.pop("context_manifest", None)
@@ -744,9 +929,12 @@ class ConversationRepository:
                     is_active_branch=True,
                 )
                 session.add(copied_message)
-                if Features.virtual_company() and Features.autonomous_agent_runtime():
+                pairs.append((source_message, copied_message))
+                if Features.autonomous_agent_runtime():
                     await record_chat_message_event(session, copied_message, forked)
 
+            if copy_state is not None:
+                await copy_state(session, source, forked, pairs)
             await session.commit()
             await session.refresh(forked)
             return forked
@@ -755,7 +943,7 @@ class ConversationRepository:
             raise
         finally:
             if not self._session:
-                await session.close()
+                await _close_owned_session(session)
     
     async def get_session_by_id(
         self,
@@ -773,9 +961,13 @@ class ConversationRepository:
         Returns:
             ConversationSession or None
         """
+        try:
+            session_uuid = uuid.UUID(session_id)
+        except ValueError:
+            return None
         session = await self._get_session()
         try:
-            conditions = [ConversationSession.id == uuid.UUID(session_id)]
+            conditions = [ConversationSession.id == session_uuid, exclude_work_chats()]
             if not include_deleted:
                 conditions.append(ConversationSession.deleted_at.is_(None))
 
@@ -789,14 +981,10 @@ class ConversationRepository:
             
             result = await session.execute(query)
             row = result.scalar_one_or_none()
-            if row is not None:
-                from ..services.agent_root_lifecycle import attach_private_root_metadata
-
-                await attach_private_root_metadata(session, [row])
             return row
         finally:
             if not self._session:
-                await session.close()
+                await _close_owned_session(session)
     
     async def get_user_sessions(
         self,
@@ -806,9 +994,11 @@ class ConversationRepository:
         include_inactive: bool = True,
         project_id: Optional[str] = None,
         app_id: Optional[str] = None,
+        exclude_work_sessions: bool = False,
+        chat_mode: Optional[str] = None,
     ) -> List[ConversationSession]:
         """Get sessions for a user
-        
+
         Args:
             user_id: User ID or list of visible user IDs
             limit: Max number of sessions to return
@@ -818,6 +1008,8 @@ class ConversationRepository:
                        - None: all sessions
                        - "": only sessions without project_id (NULL)
                        - "<uuid>": sessions with that specific project_id
+            chat_mode: Optional ``agent`` / ``character`` filter by the
+                       session character's type (see ``chat_mode_condition``)
             
         Returns:
             List of ConversationSession
@@ -843,6 +1035,11 @@ class ConversationRepository:
                 ),
                 ConversationSession.deleted_at.is_(None)  # ソフトデリートされていないもののみ
             ]
+            if exclude_work_sessions:
+                conditions.append(ConversationSession.context["job_work_session"].as_string().is_(None))
+                conditions.append(chat_surface_condition())
+            else:
+                conditions.append(exclude_work_chats())
             
             # Handle project_id filtering
             if project_id is not None:
@@ -856,7 +1053,11 @@ class ConversationRepository:
 
             if app_id is not None:
                 conditions.append(ConversationSession.app_id == uuid.UUID(app_id))
-            
+
+            mode_condition = chat_mode_condition(chat_mode)
+            if mode_condition is not None:
+                conditions.append(mode_condition)
+
             query = select(ConversationSession).where(and_(*conditions)).options(
                 selectinload(ConversationSession.participants)
             )
@@ -882,20 +1083,49 @@ class ConversationRepository:
             
             result = await session.execute(query)
             rows = list(result.scalars().all())
-            from ..services.agent_root_lifecycle import attach_private_root_metadata
-
-            await attach_private_root_metadata(session, rows)
             return rows
         finally:
             if not self._session:
-                await session.close()
+                await _close_owned_session(session)
     
+    async def last_visible_messages(self, session_ids: list[uuid.UUID]) -> dict[uuid.UUID, ConversationMessage]:
+        """One indexed lookup per readable session, in a single round trip."""
+        if not session_ids:
+            return {}
+        message = ConversationMessage
+        latest = (
+            select(message.id)
+            .where(
+                message.session_id == ConversationSession.id,
+                message.deleted_at.is_(None),
+                message.is_active_branch.is_not(False),
+                message.role.in_(("user", "assistant")),
+                message._content != "",
+            )
+            .order_by(message.created_at.desc(), message.id.desc())
+            .limit(1)
+            .correlate(ConversationSession)
+            .scalar_subquery()
+        )
+        session = await self._get_session()
+        try:
+            rows = await session.scalars(
+                select(message)
+                .options(load_only(message.session_id, message._content))
+                .where(message.id.in_(select(latest).where(ConversationSession.id.in_(session_ids))))
+            )
+            return {row.session_id: row for row in rows}
+        finally:
+            if not self._session:
+                await _close_owned_session(session)
+
     async def get_sessions_by_project(
         self,
         project_id: str,
         user_id: Optional[str] = None,
         limit: int = 50,
-        offset: int = 0
+        offset: int = 0,
+        exclude_work_sessions: bool = False,
     ) -> List[ConversationSession]:
         """Get sessions for a specific project
         
@@ -914,6 +1144,11 @@ class ConversationRepository:
                 ConversationSession.project_id == uuid.UUID(project_id),
                 ConversationSession.deleted_at.is_(None)
             ]
+            if exclude_work_sessions:
+                conditions.append(ConversationSession.context["job_work_session"].as_string().is_(None))
+                conditions.append(chat_surface_condition())
+            else:
+                conditions.append(exclude_work_chats())
             
             if user_id:
                 conditions.append(ConversationSession.user_id == user_id)
@@ -936,13 +1171,10 @@ class ConversationRepository:
             
             result = await session.execute(query)
             rows = list(result.scalars().all())
-            from ..services.agent_root_lifecycle import attach_private_root_metadata
-
-            await attach_private_root_metadata(session, rows)
             return rows
         finally:
             if not self._session:
-                await session.close()
+                await _close_owned_session(session)
     
     async def get_active_session(
         self,
@@ -975,6 +1207,7 @@ class ConversationRepository:
                 ConversationSession.user_id == user_id,
                 ConversationSession.is_active == True,
                 ConversationSession.deleted_at.is_(None),
+                exclude_work_chats(),
             ]
             if character_name:
                 conditions.append(ConversationSession.character_name == character_name)
@@ -994,14 +1227,10 @@ class ConversationRepository:
             
             result = await session.execute(query)
             row = result.scalar_one_or_none()
-            if row is not None:
-                from ..services.agent_root_lifecycle import attach_private_root_metadata
-
-                await attach_private_root_metadata(session, [row])
             return row
         finally:
             if not self._session:
-                await session.close()
+                await _close_owned_session(session)
     
     async def update_session(
         self,
@@ -1028,86 +1257,6 @@ class ConversationRepository:
         """
         session = await self._get_session()
         try:
-            mutation_row = None
-            explicit_child_binding_change = False
-            if (
-                "project_id" in kwargs
-                or "character_name" in kwargs
-                or "user_id" in kwargs
-            ):
-                mutation_row = await session.scalar(
-                    select(ConversationSession)
-                    .where(ConversationSession.id == uuid.UUID(session_id))
-                    .with_for_update()
-                )
-                if mutation_row is not None:
-                    old_project_id = mutation_row.project_id
-                    old_character_name = mutation_row.character_name
-                    explicit_child_binding_change = (
-                        (
-                            "project_id" in kwargs
-                            and str(old_project_id) != str(kwargs.get("project_id"))
-                        )
-                        or (
-                            "character_name" in kwargs
-                            and str(old_character_name)
-                            != str(kwargs.get("character_name"))
-                        )
-                    )
-            if kwargs:
-                from ..services.agent_root_lifecycle import guard_private_root_update
-
-                # This repository method is also called by non-HTTP writers;
-                # structural root updates are blocked here as a second
-                # boundary even when the route-level actor check is skipped.
-                await guard_private_root_update(
-                    session,
-                    mutation_row or session_id,
-                    # Pass proposed values so the root lifecycle guard can
-                    # distinguish an idempotent owner write from an owner
-                    # replacement.  Other protected fields retain their
-                    # existing structural-update behavior.
-                    fields=kwargs,
-                    actor_user_id=actor_user_id,
-                )
-            if explicit_child_binding_change and actor_user_id:
-                from ..services.agent_root_lifecycle import (
-                    fence_child_dialogues_for_binding_change,
-                )
-
-                await fence_child_dialogues_for_binding_change(
-                    session,
-                    mutation_row,
-                    actor_user_id=actor_user_id,
-                    current_binding={
-                        "agent_id": (
-                            str(mutation_row.agent_id)
-                            if mutation_row is not None and mutation_row.agent_id
-                            else None
-                        ),
-                        "project_id": (
-                            str(kwargs.get("project_id"))
-                            if "project_id" in kwargs and kwargs.get("project_id")
-                            else (
-                                str(mutation_row.project_id)
-                                if mutation_row is not None and mutation_row.project_id
-                                else None
-                            )
-                        ),
-                        "character_name": kwargs.get(
-                            "character_name",
-                            mutation_row.character_name if mutation_row is not None else None,
-                        ),
-                    },
-                    project_id=kwargs.get(
-                        "project_id",
-                        mutation_row.project_id if mutation_row is not None else None,
-                    ),
-                    character_name=kwargs.get(
-                        "character_name",
-                        mutation_row.character_name if mutation_row is not None else None,
-                    ),
-                )
             if touch_activity:
                 kwargs['last_activity'] = datetime.utcnow()
             if kwargs.get("last_activity") is not None:
@@ -1115,7 +1264,7 @@ class ConversationRepository:
                     kwargs["last_activity"]
                 )
             
-            conditions = [ConversationSession.id == uuid.UUID(session_id)]
+            conditions = [ConversationSession.id == uuid.UUID(session_id), exclude_work_chats()]
             if "deleted_at" not in kwargs:
                 conditions.append(ConversationSession.deleted_at.is_(None))
             if expected_character_name is not None:
@@ -1135,45 +1284,173 @@ class ConversationRepository:
             raise e
         finally:
             if not self._session:
-                await session.close()
+                await _close_owned_session(session)
 
     async def mark_session_read_monotonic(
         self,
         session_id: str,
         read_at: datetime,
+        *,
+        user_id: Optional[str] = None,
     ) -> datetime | None:
-        """Advance a session read fence without regressing a newer read.
+        """Advance a viewer's session read fence without regressing a newer read.
 
-        The caller captures ``read_at`` at request entry.  A CAS-style SQL
-        expression preserves a later concurrent read and returns the durable
-        timestamp that the wire response must expose.
+        The caller captures ``read_at`` at request entry.  For the owner (or
+        legacy callers omitting ``user_id``), ``conversation_sessions.last_read_at``
+        is updated atomically.  For any other joined participant, only that
+        participant's ``participant_metadata.last_read_at`` advances so other
+        members keep their unread state.
         """
 
+        normalized_read_at = parse_participant_timestamp(read_at) or read_at
+        session_uuid = uuid.UUID(session_id)
+        actor = str(user_id or "").strip() or None
         session = await self._get_session()
         try:
-            effective_read_at = case(
-                (ConversationSession.last_read_at.is_(None), read_at),
-                (ConversationSession.last_read_at < read_at, read_at),
-                else_=ConversationSession.last_read_at,
-            )
-            result = await session.execute(
-                update(ConversationSession)
-                .where(
-                    ConversationSession.id == uuid.UUID(session_id),
-                    ConversationSession.deleted_at.is_(None),
+            owner_row = (
+                await session.execute(
+                    select(ConversationSession.id, ConversationSession.user_id).where(
+                        ConversationSession.id == session_uuid,
+                        ConversationSession.deleted_at.is_(None),
+                    )
                 )
-                .values(last_read_at=effective_read_at)
-                .returning(ConversationSession.last_read_at)
-            )
-            durable_read_at = result.scalar_one_or_none()
+            ).first()
+            if owner_row is None:
+                return None
+            if actor is None or str(owner_row[1] or "") == actor:
+                effective_read_at = case(
+                    (ConversationSession.last_read_at.is_(None), normalized_read_at),
+                    (ConversationSession.last_read_at < normalized_read_at, normalized_read_at),
+                    else_=ConversationSession.last_read_at,
+                )
+                result = await session.execute(
+                    update(ConversationSession)
+                    .where(
+                        ConversationSession.id == session_uuid,
+                        ConversationSession.deleted_at.is_(None),
+                    )
+                    .values(last_read_at=effective_read_at)
+                    .returning(ConversationSession.last_read_at)
+                )
+                durable_read_at = result.scalar_one_or_none()
+                await session.commit()
+                return durable_read_at
+
+            participant = (
+                await session.execute(
+                    select(ConversationParticipant)
+                    .where(
+                        ConversationParticipant.session_id == session_uuid,
+                        ConversationParticipant.participant_type == "user",
+                        ConversationParticipant.participant_id == actor,
+                        ConversationParticipant.status == "joined",
+                    )
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if participant is None:
+                # A non-participating global admin can still clear their own
+                # inbox notifications without mutating the owner's read fence
+                # or silently enrolling themselves as a participant.
+                return normalized_read_at
+            meta = dict(participant.participant_metadata or {}) if isinstance(
+                participant.participant_metadata, dict
+            ) else {}
+            existing = parse_participant_timestamp(meta.get("last_read_at"))
+            if existing is not None and existing >= normalized_read_at:
+                await session.commit()
+                return existing
+            meta["last_read_at"] = format_participant_timestamp(normalized_read_at)
+            participant.participant_metadata = meta
+            participant.updated_at = normalized_read_at
             await session.commit()
-            return durable_read_at
+            return normalized_read_at
         except Exception:
             await session.rollback()
             raise
         finally:
             if not self._session:
-                await session.close()
+                await _close_owned_session(session)
+
+    async def set_session_pin(
+        self,
+        session_id: str,
+        *,
+        user_id: str,
+        is_pinned: bool,
+        changed_at: Optional[datetime] = None,
+    ) -> tuple[bool, Optional[datetime], Optional[datetime]] | None:
+        """Persist a per-user pin without moving ``last_activity``.
+
+        Returns the resulting ``(is_pinned, pinned_at, pin_updated_at)`` tuple,
+        or ``None`` when the session does not exist or the non-owner actor has
+        no joined participant row to store a personal pin on.
+        """
+
+        session_uuid = uuid.UUID(session_id)
+        actor = str(user_id or "").strip()
+        if not actor:
+            return None
+        stamp = parse_participant_timestamp(changed_at) or datetime.utcnow()
+        pinned_at = stamp if is_pinned else None
+        session = await self._get_session()
+        try:
+            owner_row = (
+                await session.execute(
+                    select(ConversationSession.id, ConversationSession.user_id).where(
+                        ConversationSession.id == session_uuid,
+                        ConversationSession.deleted_at.is_(None),
+                    )
+                )
+            ).first()
+            if owner_row is None:
+                return None
+            if str(owner_row[1] or "") == actor:
+                await session.execute(
+                    update(ConversationSession)
+                    .where(
+                        ConversationSession.id == session_uuid,
+                        ConversationSession.deleted_at.is_(None),
+                    )
+                    .values(
+                        is_pinned=bool(is_pinned),
+                        pinned_at=pinned_at,
+                        pin_updated_at=stamp,
+                    )
+                )
+                await session.commit()
+                return (bool(is_pinned), pinned_at, stamp)
+
+            participant = (
+                await session.execute(
+                    select(ConversationParticipant)
+                    .where(
+                        ConversationParticipant.session_id == session_uuid,
+                        ConversationParticipant.participant_type == "user",
+                        ConversationParticipant.participant_id == actor,
+                        ConversationParticipant.status == "joined",
+                    )
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if participant is None:
+                return None
+            meta = dict(participant.participant_metadata or {}) if isinstance(
+                participant.participant_metadata, dict
+            ) else {}
+            meta["is_pinned"] = bool(is_pinned)
+            meta["pinned_at"] = format_participant_timestamp(pinned_at)
+            meta["pin_updated_at"] = format_participant_timestamp(stamp)
+            participant.participant_metadata = meta
+            participant.updated_at = stamp
+            await session.commit()
+            return (bool(is_pinned), pinned_at, stamp)
+        except Exception:
+            await session.rollback()
+            raise
+        finally:
+            if not self._session:
+                await _close_owned_session(session)
     
     async def update_session_title(
         self,
@@ -1207,7 +1484,7 @@ class ConversationRepository:
             raise
         finally:
             if not self._session:
-                await session.close()
+                await _close_owned_session(session)
     
     async def deactivate_session(
         self,
@@ -1244,12 +1521,20 @@ class ConversationRepository:
         """
         # Soft deletion is lifecycle metadata; do not move a session's
         # activity marker immediately before it leaves the history list.
-        return await self.update_session(
+        deleted = await self.update_session(
             session_id,
             touch_activity=False,
             actor_user_id=actor_user_id,
             deleted_at=datetime.utcnow(),
         )
+        if deleted:
+            # The transcript is retained, but the private persona state is not.
+            try:
+                await current_persona().discard_conversation(session_id)
+            except Exception as error:
+                # The conversation is already deleted; report the cleanup failure without a retry loop.
+                logger.warning("削除した会話の担当の状態を消去できませんでした (%s)", type(error).__name__)
+        return deleted
     
     async def permanently_delete_old_sessions(self, days: int | None = None) -> int:
         """Permanently delete sessions past the shared deletion retention.
@@ -1289,7 +1574,7 @@ class ConversationRepository:
             raise e
         finally:
             if not self._session:
-                await session.close()
+                await _close_owned_session(session)
     
     # ─── Participant CRUD ────────────────────────────────────────────────
 
@@ -1345,7 +1630,7 @@ class ConversationRepository:
             raise e
         finally:
             if not self._session:
-                await session.close()
+                await _close_owned_session(session)
 
     async def get_session_participants(
         self, session_id: str
@@ -1360,7 +1645,7 @@ class ConversationRepository:
             return list(result.scalars().all())
         finally:
             if not self._session:
-                await session.close()
+                await _close_owned_session(session)
 
     async def user_has_session_access(self, session_id: str, user_id: str) -> bool:
         session = await self._get_session()
@@ -1407,10 +1692,19 @@ class ConversationRepository:
             )
         finally:
             if not self._session:
-                await session.close()
+                await _close_owned_session(session)
 
     async def user_has_session_write_access(self, session_id: str, user_id: str) -> bool:
-        """Return whether a user may generate or mutate a conversation."""
+        """Return whether a user may generate or mutate a conversation.
+
+        Participation in a conversation is governed by the participant list
+        plus project *read*: an invited participant (role ``member``) of a
+        shared conversation may post human messages even when the project
+        grants them no project *write*. Project write still guards project
+        resources themselves (file transforms via slash commands and group
+        management re-check it explicitly), and non-participants are denied
+        by the participant lookup above.
+        """
         session = await self._get_session()
         try:
             result = await session.execute(
@@ -1453,12 +1747,14 @@ class ConversationRepository:
                 return False
             from .project_repository import ProjectRepository
 
+            # See the docstring: conversation participation needs project
+            # read, not project write.
             return await ProjectRepository.has_permission(
-                session, project_id, user_uuid, "write"
+                session, project_id, user_uuid, "read"
             )
         finally:
             if not self._session:
-                await session.close()
+                await _close_owned_session(session)
 
     # ─── Message CRUD ───────────────────────────────────────────────────
 
@@ -1535,6 +1831,9 @@ class ConversationRepository:
         message_id: Optional[str] = None,
         explicit_parent_message_id: Optional[str] = None,
         is_active_branch: bool = True,
+        authorize_in_transaction: Optional[
+            Callable[[AsyncSession], Awaitable[bool]]
+        ] = None,
     ) -> ConversationMessage:
         """Add a message to a session
         
@@ -1544,6 +1843,14 @@ class ConversationRepository:
             content: Message content
             metadata: Optional message metadata
             token_count: Optional token count
+            authorize_in_transaction: Optional server-side check that runs in
+                the same database transaction as the INSERT, before the
+                Project / ConversationSession row locks (so callers that lock
+                Job / Step rows keep the Step -> Job -> Session order).  The
+                rows it locks stay locked until the insert commits.  A False
+                verdict never removes an already persisted message with the
+                same ``client_message_id`` (a replay still returns it); a new
+                insert is refused with ``ConversationMessageAuthorizationRejected``.
             
         Returns:
             Created ConversationMessage
@@ -1551,6 +1858,12 @@ class ConversationRepository:
         session = await self._get_session()
         try:
             session_uuid = uuid.UUID(session_id)
+            authorized = True
+            if authorize_in_transaction is not None:
+                authorized = bool(await authorize_in_transaction(session))
+            report_authorize = _aoidots_report_authorizer.get() if role == "assistant" else None
+            if authorized and report_authorize is not None:
+                authorized = bool(await report_authorize(session))
             # Project-bound automatic memory validation locks Project before
             # ConversationSession.  Discover the binding without a lock, then
             # acquire the parent row before the durable session lock so a live
@@ -1631,6 +1944,11 @@ class ConversationRepository:
                     setattr(existing, "_idempotency_replayed", True)
                     return existing
 
+            if not authorized:
+                raise ConversationMessageAuthorizationRejected(
+                    "message insert rejected by in-transaction authorization"
+                )
+
             await self._ensure_linear_parent_links(session, session_id)
 
             parent_message_id: Optional[uuid.UUID] = None
@@ -1641,10 +1959,11 @@ class ConversationRepository:
                     select(ConversationMessage).where(
                         ConversationMessage.id == original_id,
                         ConversationMessage.session_id == session_uuid,
-                    )
+                    ).with_for_update().execution_options(populate_existing=True)
                 )
                 if original is None:
                     raise ValueError(f"Message not found: {branch_from_message_id}")
+                message_metadata = original.edited_metadata(message_metadata)
                 parent_message_id = original.parent_message_id
                 await self._deactivate_branch_from_message(
                     session, str(original.id), session_id
@@ -1697,7 +2016,7 @@ class ConversationRepository:
                 token_count=token_count
             )
             session.add(message)
-            if Features.virtual_company() and Features.autonomous_agent_runtime():
+            if Features.autonomous_agent_runtime():
                 await record_chat_message_event(session, message, session_row)
             
             # Persist chat activity only for user/assistant turns. System or
@@ -1732,7 +2051,53 @@ class ConversationRepository:
             raise e
         finally:
             if not self._session:
-                await session.close()
+                await _close_owned_session(session)
+
+    async def set_message_reaction(
+        self, session_id: uuid.UUID, message_id: uuid.UUID, reader: str, name: str, emoji: str, on: bool,
+    ) -> tuple[list[dict], bool] | None:
+        """Serialize changes to one post without touching conversation activity or read state."""
+        session = await self._get_session()
+        try:
+            if not await ConversationRepository(session).user_has_session_access(str(session_id), reader):
+                return None
+            message = await session.scalar(
+                select(ConversationMessage)
+                .where(
+                    ConversationMessage.session_id == session_id,
+                    ConversationMessage.id == message_id,
+                    ConversationMessage.deleted_at.is_(None),
+                )
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            if message is None:
+                return None
+            metadata = message.message_metadata or {}
+            reactions = copy.deepcopy(metadata.get("reactions", []))
+            group = next((item for item in reactions if item["emoji"] == emoji), None)
+            users = group["users"] if group else []
+            present = any(user["id"] == reader for user in users)
+            if present == on:
+                return reactions, False
+            if on:
+                if group is None:
+                    reactions.append({"emoji": emoji, "users": users})
+                users.append({"id": reader, "name": name})
+            else:
+                users[:] = [user for user in users if user["id"] != reader]
+                if not users:
+                    reactions.remove(group)
+            message.message_metadata = {**metadata, "reactions": reactions}
+            message.updated_at = datetime.utcnow()
+            await session.commit()
+            return reactions, True
+        except Exception:
+            await session.rollback()
+            raise
+        finally:
+            if not self._session:
+                await _close_owned_session(session)
 
     async def update_message_metadata(
         self,
@@ -1758,6 +2123,7 @@ class ConversationRepository:
             normalized_updates: Dict[str, Any] = {}
         elif isinstance(updates, dict):
             normalized_updates = copy.deepcopy(updates)
+            normalized_updates.pop("reactions", None)
         else:
             return False
 
@@ -1785,6 +2151,7 @@ class ConversationRepository:
                         ConversationMessage.deleted_at.is_(None),
                     )
                     .with_for_update()
+                    .execution_options(populate_existing=True)
                 )
                 if message is None:
                     return False
@@ -1811,8 +2178,8 @@ class ConversationRepository:
             raise
         finally:
             if not self._session:
-                await session.close()
-    
+                await _close_owned_session(session)
+
     async def get_session_messages(
         self,
         session_id: str,
@@ -1845,7 +2212,7 @@ class ConversationRepository:
             )
         finally:
             if not self._session:
-                await session.close()
+                await _close_owned_session(session)
 
     async def _get_session_messages_in_session(
         self,
@@ -1936,7 +2303,7 @@ class ConversationRepository:
             return messages, branch_info
         finally:
             if not self._session:
-                await session.close()
+                await _close_owned_session(session)
     
     async def get_recent_messages(
         self,
@@ -1968,7 +2335,7 @@ class ConversationRepository:
             return list(result.scalars().all())
         finally:
             if not self._session:
-                await session.close()
+                await _close_owned_session(session)
     
     async def get_active_messages_for_turn(
         self, session_id: str, *, count: int = 1,
@@ -2005,7 +2372,7 @@ class ConversationRepository:
             return list(reversed(result.scalars().all()))
         finally:
             if not self._session:
-                await session.close()
+                await _close_owned_session(session)
 
     async def count_user_sessions(self, user_id: str) -> int:
         """Count total sessions for a user
@@ -2020,13 +2387,13 @@ class ConversationRepository:
         try:
             from sqlalchemy import func
             query = select(func.count()).where(
-                ConversationSession.user_id == user_id
+                ConversationSession.user_id == user_id, exclude_work_chats()
             )
             result = await session.execute(query)
             return result.scalar() or 0
         finally:
             if not self._session:
-                await session.close()
+                await _close_owned_session(session)
     
     # ─── Branching Operations ─────────────────────────────────────────────
 
@@ -2085,7 +2452,7 @@ class ConversationRepository:
                 token_count=token_count
             )
             session.add(message)
-            if Features.virtual_company() and Features.autonomous_agent_runtime():
+            if Features.autonomous_agent_runtime():
                 await record_chat_message_event(session, message, session_row)
             
             # Persist chat activity only for user/assistant turns. System or
@@ -2117,7 +2484,7 @@ class ConversationRepository:
             raise e
         finally:
             if not self._session:
-                await session.close()
+                await _close_owned_session(session)
     
     async def edit_message_and_branch(
         self,
@@ -2153,7 +2520,7 @@ class ConversationRepository:
             # Get the original message
             query = select(ConversationMessage).where(
                 ConversationMessage.id == uuid.UUID(message_id)
-            )
+            ).with_for_update().execution_options(populate_existing=True)
             result = await session.execute(query)
             original_msg = result.scalar_one_or_none()
             
@@ -2176,18 +2543,23 @@ class ConversationRepository:
             metadata.pop("context_snapshot", None)
             metadata.pop("context_manifest", None)
             metadata.pop("memory_selection_observation", None)
+            # An edited reply carries no generationStats.
+            metadata.pop("generation_stats", None)
             new_message = ConversationMessage(
                 session_id=original_msg.session_id,
                 role=original_msg.role,
                 content=new_content,
                 parent_message_id=original_msg.parent_message_id,
+                sender_type=original_msg.sender_type,
+                sender_id=original_msg.sender_id,
+                sender_display_name=original_msg.sender_display_name,
                 branch_index=sibling_count,  # New branch
                 is_active_branch=True,
                 message_metadata=metadata,
                 token_count=None  # Will be recalculated
             )
             session.add(new_message)
-            if Features.virtual_company() and Features.autonomous_agent_runtime():
+            if Features.autonomous_agent_runtime():
                 conversation = await session.get(ConversationSession, original_msg.session_id)
                 await record_chat_message_event(session, new_message, conversation)
             await session.execute(
@@ -2210,7 +2582,7 @@ class ConversationRepository:
             raise e
         finally:
             if not self._session:
-                await session.close()
+                await _close_owned_session(session)
     
     async def _deactivate_branch_from_message(
         self,
@@ -2346,7 +2718,7 @@ class ConversationRepository:
             return [s.to_dict() for s in siblings]
         finally:
             if not self._session:
-                await session.close()
+                await _close_owned_session(session)
     
     async def switch_active_branch(
         self,
@@ -2457,7 +2829,7 @@ class ConversationRepository:
             raise e
         finally:
             if not self._session:
-                await session.close()
+                await _close_owned_session(session)
     
     async def _activate_branch_descendants(
         self,
@@ -2514,7 +2886,7 @@ class ConversationRepository:
             )
         finally:
             if not self._session:
-                await session.close()
+                await _close_owned_session(session)
 
     async def _get_active_branch_messages_in_session(
         self,
@@ -2548,7 +2920,7 @@ class ConversationRepository:
             return messages, branch_info
         finally:
             if not self._session:
-                await session.close()
+                await _close_owned_session(session)
 
     async def _get_branch_info_for_messages_in_session(
         self,
@@ -2657,7 +3029,188 @@ class ConversationRepository:
             return result.scalar_one_or_none()
         finally:
             if not self._session:
-                await session.close()
+                await _close_owned_session(session)
+
+    async def delete_message(self, session_id: str, message_id: str) -> bool:
+        """Tombstone exactly one message and the tool rows attached to it.
+
+        Removes only the selected message. The tree
+        links stay, so the following turns remain on the same path. Clients
+        and sync hide a row with ``deleted_at``.
+        """
+        session = await self._get_session()
+        try:
+            session_uuid, message_uuid = uuid.UUID(session_id), uuid.UUID(message_id)
+            row = (await session.execute(
+                select(ConversationMessage).where(
+                    ConversationMessage.id == message_uuid,
+                    ConversationMessage.session_id == session_uuid,
+                    ConversationMessage.deleted_at.is_(None),
+                ).with_for_update()
+            )).scalar_one_or_none()
+            if row is None:
+                return False
+            now = datetime.utcnow()
+            row.deleted_at = now
+            attached = (await session.execute(
+                select(ConversationMessage).where(
+                    ConversationMessage.session_id == session_uuid,
+                    ConversationMessage.parent_message_id == message_uuid,
+                    ConversationMessage.role == "tool",
+                    ConversationMessage.deleted_at.is_(None),
+                )
+            )).scalars().all()
+            for tool in attached:
+                tool.deleted_at = now
+            await session.commit()
+            return True
+        except Exception:
+            await session.rollback()
+            raise
+        finally:
+            if not self._session:
+                await _close_owned_session(session)
+
+    async def restore_message(self, session_id: str, message_id: str) -> Optional[ConversationMessage]:
+        """Clear ``deleted_at`` on a message (and tool rows tombstoned with it).
+
+        Idempotent: restoring an already-visible message returns the row without error.
+        """
+        session = await self._get_session()
+        try:
+            session_uuid, message_uuid = uuid.UUID(session_id), uuid.UUID(message_id)
+            row = (await session.execute(
+                select(ConversationMessage).where(
+                    ConversationMessage.id == message_uuid,
+                    ConversationMessage.session_id == session_uuid,
+                ).with_for_update()
+            )).scalar_one_or_none()
+            if row is None:
+                return None
+            if row.deleted_at is None:
+                return row
+            deleted_stamp = row.deleted_at
+            row.deleted_at = None
+            attached = (await session.execute(
+                select(ConversationMessage).where(
+                    ConversationMessage.session_id == session_uuid,
+                    ConversationMessage.parent_message_id == message_uuid,
+                    ConversationMessage.role == "tool",
+                    ConversationMessage.deleted_at == deleted_stamp,
+                )
+            )).scalars().all()
+            for tool in attached:
+                tool.deleted_at = None
+            await session.commit()
+            return row
+        except Exception:
+            await session.rollback()
+            raise
+        finally:
+            if not self._session:
+                await _close_owned_session(session)
+
+    async def count_unread_messages_for_sessions(
+        self,
+        session_ids: list[uuid.UUID],
+        *,
+        viewer_user_id: Optional[str],
+        last_read_at_by_session: Optional[Dict[str, Optional[datetime]]] = None,
+    ) -> Dict[uuid.UUID, int]:
+        """Count unread visible messages per session for ``viewer_user_id``.
+
+        Counts non-deleted messages created after ``last_read_at`` that are either:
+        - human messages (``role == 'user'``) sent by someone else, or
+        - assistant replies (``role == 'assistant'``) invoked by ``viewer_user_id``.
+        """
+        counts: Dict[uuid.UUID, int] = {sid: 0 for sid in session_ids}
+        viewer = str(viewer_user_id or "").strip()
+        if not session_ids or not viewer:
+            return counts
+        fences = last_read_at_by_session or {}
+        session = await self._get_session()
+        try:
+            rows = (await session.execute(
+                select(
+                    ConversationMessage.session_id,
+                    ConversationMessage.role,
+                    ConversationMessage.sender_id,
+                    ConversationMessage.message_metadata,
+                    ConversationMessage.created_at,
+                ).where(
+                    ConversationMessage.session_id.in_(session_ids),
+                    ConversationMessage.deleted_at.is_(None),
+                    ConversationMessage.role.in_(("user", "assistant")),
+                )
+            )).all()
+            for sid, role, sender_id, metadata, created_at in rows:
+                fence = fences.get(str(sid))
+                if fence is not None and created_at is not None and created_at <= fence:
+                    continue
+                if role == "user":
+                    if str(sender_id or "").strip() != viewer:
+                        counts[sid] = counts.get(sid, 0) + 1
+                elif role == "assistant":
+                    invoker = (
+                        str(metadata.get("invoker_user_id") or "").strip()
+                        if isinstance(metadata, dict)
+                        else ""
+                    )
+                    if invoker == viewer:
+                        counts[sid] = counts.get(sid, 0) + 1
+            return counts
+        finally:
+            if not self._session:
+                await _close_owned_session(session)
+
+
+def can_delete_message(
+    session_obj: Any,
+    message: Any,
+    user_info: Optional[Dict[str, Any]],
+) -> bool:
+    """Single source of truth for whether ``user_info`` may delete or restore ``message``."""
+
+    if not user_info:
+        return False
+    if str(user_info.get("role") or "").strip().lower() == "admin":
+        return True
+    actor_id = str(user_info.get("id") or "").strip()
+    if not actor_id:
+        return False
+
+    msg_role = str(getattr(message, "role", "") or "").strip().lower()
+    sender_id = str(getattr(message, "sender_id", "") or "").strip()
+    owner_id = str(getattr(session_obj, "user_id", "") or "").strip()
+
+    def _is_solo_non_group_owner() -> bool:
+        if bool(getattr(session_obj, "is_group_chat", False)) or owner_id != actor_id:
+            return False
+        participants = getattr(session_obj, "participants", None) or []
+        human_ids = {
+            str(getattr(p, "participant_id", "") or "").strip()
+            for p in participants
+            if getattr(p, "participant_type", None) == "user"
+            and getattr(p, "status", None) == "joined"
+            and str(getattr(p, "participant_id", "") or "").strip()
+        }
+        return not human_ids or human_ids == {actor_id}
+
+    if msg_role == "user":
+        if sender_id:
+            return sender_id == actor_id
+        return owner_id == actor_id
+
+    if msg_role == "assistant":
+        metadata = getattr(message, "message_metadata", None)
+        if not isinstance(metadata, dict):
+            metadata = {}
+        invoker_id = str(metadata.get("invoker_user_id") or "").strip()
+        if invoker_id and invoker_id == actor_id:
+            return True
+        return _is_solo_non_group_owner()
+
+    return _is_solo_non_group_owner()
 
 
 # Convenience function to get repository instance

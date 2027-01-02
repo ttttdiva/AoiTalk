@@ -13,22 +13,15 @@ import type { ManagedCharacter } from "../types/api";
 const CHARACTER_CACHE_PREFIX = "aoitalk_character_profiles_v3";
 
 /**
- * サーバー未接続・初回起動でも通常チャットを開始できる最低限の定義。
- * このslugはサーバーの初期DBでも必ずseedされる。
+ * サーバー未接続時にテスト・後方互換から参照されるニュートラルなオフライン定義。
  */
 export const OFFLINE_DEFAULT_CHARACTER: ManagedCharacter = {
-  id: "offline-project-manager",
-  name: "シビュラ",
-  slug: "project_manager",
+  id: "offline-default-assistant",
+  name: "アシスタント",
+  slug: "",
   character_type: "assistant",
-  description: "案件・タスク・予定の整理を支援する標準キャラクターです。",
-  // scripts/init_db_schema.py / src/memory/migrations.py の標準seedと同じ人格。
-  system_prompt: "通常チャットに答えつつ、ユーザーが案件・タスク・WBS・進捗・予定・台帳などの管理作業を求めた時だけ、AoiTalk の Project を案件の基準IDとして扱って支援する。\n日本語で簡潔、実務的、結論先出しで応答する。",
-  greeting: "案件まわり、確認する？",
-  invalid_content_reply: "その内容は扱えない。別の形で整理しよう。",
-  fallback_reply: "うまく整理できなかった。対象案件か、やりたい操作をもう少し具体的に教えて。",
-  goodbye_reply: "また必要になったら呼んで。",
-  recognition_aliases: ["シビュラ", "案件管理", "案件管理アシスタント", "プロジェクト管理", "進行管理", "PM"],
+  description: "エージェントモードの標準応答です。",
+  system_prompt: "",
   is_enabled: true,
 };
 
@@ -62,6 +55,7 @@ function isManagedCharacter(value: unknown): value is ManagedCharacter {
     typeof record.id === "string" &&
     typeof record.name === "string" &&
     typeof record.slug === "string" &&
+    (record.has_model === undefined || typeof record.has_model === "boolean") &&
     Boolean(record.slug.trim())
   );
 }
@@ -172,9 +166,7 @@ async function readOfflineCharacters(
     // SecureStore/AsyncStorageの読み取り失敗でも同梱定義は返す。
   }
 
-  const bySlug = new Map<string, ManagedCharacter>([
-    [OFFLINE_DEFAULT_CHARACTER.slug, OFFLINE_DEFAULT_CHARACTER],
-  ]);
+  const bySlug = new Map<string, ManagedCharacter>();
   for (const character of cached) {
     bySlug.set(character.slug, character);
   }

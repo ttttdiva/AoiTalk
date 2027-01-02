@@ -4,7 +4,7 @@ import { conversationSessions } from "@/db/schema";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { getSession } from "@/lib/auth";
 import {
-  canManageConversationSession,
+  canReadConversationSession,
   getLiveConversationSession,
 } from "@/lib/server/conversation-route-utils";
 
@@ -29,7 +29,10 @@ export async function POST(
       { status: 404 },
     );
   }
-  if (!(await canManageConversationSession(id, user))) {
+  // Marking a shared conversation read is open to any joined participant,
+  // not only owner/admin managers (a member participant otherwise gets a
+  // 403 on every open, even though opening itself is allowed).
+  if (!(await canReadConversationSession(id, user))) {
     return NextResponse.json(
       { detail: "会話の既読状態を変更する権限がありません" },
       { status: 403 },

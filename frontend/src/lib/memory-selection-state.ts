@@ -22,7 +22,7 @@ export type MemorySelectionStatus =
 export type MemorySelectionObservation = {
   stage: MemorySelectionStage;
   status: MemorySelectionStatus;
-  engine: "host" | "jev" | "eg2";
+  engine: "host" | "jev" | "d1-2b" | "torchcast-decision-4b-v1.3" | "eg2";
   reason?: string;
   candidateCount?: number;
   selectedCount?: number;
@@ -75,10 +75,10 @@ export function parseMemorySelectionObservation(message: Record<string, unknown>
   const status = message.status as MemorySelectionStatus;
   if (!STAGES.has(stage) || !STATUSES.has(status)) return null;
   const engine = message.engine;
-  if (engine !== "host" && engine !== "jev" && engine !== "eg2") return null;
+  if (engine !== "host" && engine !== "jev" && engine !== "d1-2b" && engine !== "torchcast-decision-4b-v1.3" && engine !== "eg2") return null;
   // A host fallback is never a successful provider/semantic evaluation.
   if (stage === "relevance_decision") {
-    if ((status === "running" || status === "completed") && engine !== "jev") return null;
+    if ((status === "running" || status === "completed") && engine !== "jev" && engine !== "d1-2b" && engine !== "torchcast-decision-4b-v1.3") return null;
   } else if (stage === "scope_selection" && engine !== "host" && engine !== "eg2") {
     return null;
   } else if (stage === "context_budget" && engine !== "host") {

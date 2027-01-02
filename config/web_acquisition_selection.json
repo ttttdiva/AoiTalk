@@ -1,0 +1,44 @@
+{
+  "measured_at": "2026-12-01",
+  "versions": {
+    "firecrawl_checksum": "e56944e56b3e259e2e6dd5fa10dae7573a57a17044f908703f5ca1fb0fd3f7f7",
+    "scrapling_version": "0.5.1",
+    "chromium_major": "158",
+    "sanitizer_version": "4",
+    "corpus_revision": "f666acce764bf555"
+  },
+  "choices": {
+    "html": {
+      "primary": "scrapling",
+      "fallback": "http"
+    },
+    "selector": {
+      "primary": "scrapling",
+      "fallback": null
+    },
+    "javascript": {
+      "primary": "firecrawl",
+      "fallback": null
+    },
+    "document": {
+      "primary": "document_worker",
+      "fallback": "firecrawl"
+    },
+    "map": {
+      "primary": "firecrawl",
+      "fallback": null
+    },
+    "crawl": {
+      "primary": "firecrawl",
+      "fallback": null
+    },
+    "batch": {
+      "primary": "firecrawl",
+      "fallback": null
+    },
+    "private": {
+      "primary": "scrapling",
+      "fallback": "http"
+    }
+  }
+}

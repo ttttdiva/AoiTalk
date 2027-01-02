@@ -1,21 +1,17 @@
 "use client";
 
-import { useCallback, useMemo, useState, type MouseEvent } from "react";
+import { useCallback, useMemo, type MouseEvent } from "react";
 import { useRouter } from "next/navigation";
 import { Loader2, MessageSquare, Plus } from "lucide-react";
-import { toast } from "sonner";
-import { chatApi } from "@/lib/chat-api";
 import { withBasePath } from "@/lib/base-path";
-import { createRegularNewChatSession } from "@/lib/create-regular-new-chat-session";
 import { navigateChatSessionInPlace } from "@/lib/chat-navigation";
-import { useCurrentUserId } from "@/components/providers/swr-global-provider";
+import { jobWorkSessionOf } from "@/lib/job-work-session";
 import { formatRelativeTime } from "@/lib/utils";
 import {
   isChatSessionUnread,
   isChatSessionWorking,
   sortChatSessions,
 } from "@/lib/chat-session-view";
-import { useProject } from "@/contexts/project-context";
 import { useChatSessionsOptional } from "@/contexts/chat-session-context";
 import {
   SidebarGroup,
@@ -30,9 +26,9 @@ import { Button } from "@/components/ui/button";
 const QUICK_SESSION_LIMIT = 8;
 const CHAT_LAST_SESSION_KEY = "aoitalk_last_session_id";
 
-function persistLastSessionId(sessionId: string) {
+function clearLastSessionId() {
   try {
-    window.localStorage.setItem(CHAT_LAST_SESSION_KEY, sessionId);
+    window.localStorage.removeItem(CHAT_LAST_SESSION_KEY);
   } catch {
     // localStorage が無効でも作成と遷移は継続する。
   }
@@ -66,36 +62,16 @@ function handleSessionNavigation(
  */
 export function ChatQuickPanelNavigation() {
   const router = useRouter();
-  const { selectedProjectId } = useProject();
-  const userId = useCurrentUserId();
   const chatSessions = useChatSessionsOptional();
-  const [isCreatingSession, setIsCreatingSession] = useState(false);
   const sessions = useMemo(
-    () => sortChatSessions(chatSessions?.sessions ?? []).slice(0, QUICK_SESSION_LIMIT),
+    () => sortChatSessions((chatSessions?.sessions ?? []).filter((session) => !jobWorkSessionOf(session))).slice(0, QUICK_SESSION_LIMIT),
     [chatSessions?.sessions],
   );
 
-  const handleCreateSession = useCallback(async () => {
-    if (isCreatingSession) return;
-    setIsCreatingSession(true);
-    try {
-      const characterName = await chatApi.getCurrentCharacterName();
-      const { session } = await createRegularNewChatSession({
-        characterName,
-        projectId: selectedProjectId ?? undefined,
-        userId,
-      });
-      chatSessions?.addSession(session);
-      persistLastSessionId(session.id);
-      const href = `/chat?s=${encodeURIComponent(session.id)}`;
-      if (!navigateChatSessionInPlace(href)) router.push(href);
-    } catch (error) {
-      console.error("Quick Panel の新規会話作成エラー:", error);
-      toast.error("新規会話を作成できませんでした");
-    } finally {
-      setIsCreatingSession(false);
-    }
-  }, [chatSessions, isCreatingSession, router, selectedProjectId, userId]);
+  const handleCreateSession = useCallback(() => {
+    clearLastSessionId();
+    if (!navigateChatSessionInPlace("/chat")) router.push("/chat");
+  }, [router]);
 
   return (
     <SidebarGroup data-testid="chat-quick-panel-navigation">
@@ -107,14 +83,9 @@ export function ChatQuickPanelNavigation() {
           size="icon-sm"
           aria-label="新規会話"
           title="新規会話"
-          onClick={() => void handleCreateSession()}
-          disabled={isCreatingSession}
+          onClick={handleCreateSession}
         >
-          {isCreatingSession ? (
-            <Loader2 className="size-4 animate-spin" />
-          ) : (
-            <Plus className="size-4" />
-          )}
+          <Plus className="size-4" />
         </Button>
       </div>
       <SidebarGroupContent>

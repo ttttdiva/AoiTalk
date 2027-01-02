@@ -412,15 +412,15 @@ export function ZoomReferences({ references, loading, onOpenNode }: { references
   const hasAny = linkedMentions.length > 0 || references.outgoing.length > 0 || references.field_refs.length > 0;
 
   return (
-    <section className="mt-8 border-t pt-4">
-      <div className="mb-3 flex items-center gap-2 text-sm font-medium">
-        <Link2 className="size-4 text-muted-foreground" />
+    <section aria-label="References" className="mt-6 border-t border-border pt-3">
+      <div className="flex flex-wrap items-center gap-2 text-sm font-medium">
+        <Link2 className="size-4 text-muted-foreground" aria-hidden="true" />
         References
+        {loading ? <span role="status" className="text-xs font-normal text-muted-foreground">読み込み中…</span> : null}
+        {!loading && !hasAny ? <span className="text-xs font-normal text-muted-foreground">参照なし</span> : null}
       </div>
-      {loading ? <div className="mb-3 text-xs text-muted-foreground">Loading...</div> : null}
-      {!loading && !hasAny ? <div className="rounded border border-dashed p-3 text-xs text-muted-foreground">No references</div> : null}
       {!loading && hasAny ? (
-        <div className="grid gap-3 lg:grid-cols-3">
+        <div className="mt-3 grid gap-3 grid-cols-[repeat(auto-fit,minmax(min(100%,13rem),1fr))]">
           {linkedMentions.length > 0 ? (
             <ReferenceSection title="Linked mentions" items={linkedMentions} onOpenNode={onOpenNode} />
           ) : null}

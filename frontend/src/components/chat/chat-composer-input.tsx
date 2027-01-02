@@ -3,6 +3,7 @@ import {
   useEffect,
   useLayoutEffect,
   useRef,
+  useState,
   type ChangeEvent,
   type ClipboardEventHandler,
   type CompositionEvent,
@@ -26,6 +27,8 @@ type ChatComposerCursorContextChange = (
 type ChatComposerInputProps = {
   value: string;
   placeholder: string;
+  /** Shorter alternatives to `placeholder`, longest first. The longest candidate that fits the input width is shown. */
+  placeholderVariants?: readonly string[];
   onValueChange: (value: string, cursor: number, isCodeBlock: boolean) => void;
   onKeyDown: (event: KeyboardEvent<HTMLTextAreaElement>) => void;
   onPaste?: ClipboardEventHandler<HTMLTextAreaElement>;
@@ -35,6 +38,7 @@ type ChatComposerInputProps = {
   onDragLeave?: DragEventHandler<HTMLDivElement>;
   onDrop?: DragEventHandler<HTMLDivElement>;
   isDragOver?: boolean;
+  embedded?: boolean;
 };
 
 type CompositionSession = {
@@ -44,6 +48,59 @@ type CompositionSession = {
   cursor: number;
   ending: boolean;
 };
+
+const PLACEHOLDER_ELLIPSIS = "…";
+
+/**
+ * Picks the longest candidate that fits `maxWidth`; when none fits, the last
+ * (shortest) candidate is cut with an ellipsis. The native placeholder cannot
+ * be ellipsized reliably (text-overflow is ignored on textarea placeholders),
+ * so the text itself is fitted. An unknown width (<= 0) keeps the full text.
+ */
+export function fitPlaceholderText(
+  candidates: readonly string[],
+  maxWidth: number,
+  measure: (text: string) => number,
+): string {
+  if (candidates.length === 0) return "";
+  if (!(maxWidth > 0)) return candidates[0];
+  for (const candidate of candidates) {
+    if (measure(candidate) <= maxWidth) return candidate;
+  }
+  const last = Array.from(candidates[candidates.length - 1]);
+  let low = 0;
+  let high = last.length;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (measure(last.slice(0, mid).join("") + PLACEHOLDER_ELLIPSIS) <= maxWidth) {
+      low = mid;
+    } else {
+      high = mid - 1;
+    }
+  }
+  return low === 0
+    ? PLACEHOLDER_ELLIPSIS
+    : last.slice(0, low).join("") + PLACEHOLDER_ELLIPSIS;
+}
+
+function createTextMeasurer(
+  element: HTMLTextAreaElement,
+): ((text: string) => number) | null {
+  if (typeof document === "undefined") return null;
+  let context: CanvasRenderingContext2D | null = null;
+  try {
+    context = document.createElement("canvas").getContext("2d");
+  } catch {
+    context = null;
+  }
+  if (!context) return null;
+  const style = window.getComputedStyle(element);
+  context.font =
+    style.font ||
+    `${style.fontStyle} ${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+  const ctx = context;
+  return (text) => ctx.measureText(text).width;
+}
 
 function clampSelection(
   element: HTMLTextAreaElement,
@@ -75,6 +132,7 @@ function readSelection(element: HTMLTextAreaElement): {
 export function ChatComposerInput({
   value,
   placeholder,
+  placeholderVariants,
   onValueChange,
   onKeyDown,
   onPaste,
@@ -84,6 +142,7 @@ export function ChatComposerInput({
   onDragLeave,
   onDrop,
   isDragOver = false,
+  embedded = false,
 }: ChatComposerInputProps) {
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const latestValueRef = useRef(value);
@@ -93,6 +152,8 @@ export function ChatComposerInput({
     useRef<ChatComposerCursorContextChange | undefined>(
       onCursorContextChange,
     );
+  const [fittedPlaceholder, setFittedPlaceholder] = useState(placeholder);
+  const placeholderKey = JSON.stringify([placeholder, placeholderVariants ?? []]);
   const compositionRef = useRef<CompositionSession | null>(null);
   const compositionFlushRef = useRef<ReturnType<typeof setTimeout> | null>(
     null,
@@ -324,8 +385,36 @@ export function ChatComposerInput({
     const element = inputRef.current;
     if (!element) return;
     element.style.height = "auto";
-    element.style.height = `${Math.min(Math.max(element.scrollHeight, 36), 120)}px`;
+    // An empty input is always one line: only text the user typed may grow it, never a long placeholder
+    // (the browser counts a wrapped placeholder in scrollHeight).
+    const contentHeight = element.value ? element.scrollHeight : 36;
+    element.style.height = `${Math.min(Math.max(contentHeight, 36), 120)}px`;
   });
+
+  // Fit the placeholder to the available width so a narrow input shows a
+  // shorter variant or an ellipsis instead of a hard clip.
+  useIsomorphicLayoutEffect(() => {
+    const element = inputRef.current;
+    if (!element) return;
+    const [full, variants] = JSON.parse(placeholderKey) as [string, string[]];
+    const candidates = [full, ...variants];
+    const update = () => {
+      let next = full;
+      const style = window.getComputedStyle(element);
+      const padding =
+        (parseFloat(style.paddingLeft) || 0) +
+        (parseFloat(style.paddingRight) || 0);
+      const available = element.clientWidth - padding;
+      const measure = available > 0 ? createTextMeasurer(element) : null;
+      if (measure) next = fitPlaceholderText(candidates, available, measure);
+      setFittedPlaceholder((current) => (current === next ? current : next));
+    };
+    update();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(update);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [placeholderKey]);
 
   useEffect(
     () => () => {
@@ -341,8 +430,8 @@ export function ChatComposerInput({
       data-chat-composer-editor="true"
       style={{ borderRadius: "0.25rem" }}
       className={cn(
-        "w-full overflow-hidden rounded-xl border border-border-subtle bg-surface-charcoal transition-colors",
-        "focus-within:border-primary focus-within:ring-1 focus-within:ring-primary/30",
+        "w-full overflow-hidden transition-colors",
+        embedded ? "bg-transparent" : "rounded-xl border border-border-subtle bg-surface-charcoal focus-within:border-primary focus-within:ring-1 focus-within:ring-primary/30",
         isDragOver && "border-primary ring-1 ring-primary/40",
       )}
       onDragOver={onDragOver}
@@ -362,12 +451,15 @@ export function ChatComposerInput({
         onFocus={handleFocus}
         data-chat-composer-input="true"
         aria-label="メッセージ入力"
-        placeholder={placeholder}
+        placeholder={fittedPlaceholder}
+        title={placeholder}
         rows={1}
         wrap="soft"
         className={cn(
           "block w-full resize-none border-0 bg-transparent px-4 py-2 text-sm leading-5 text-foreground outline-none",
           "placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-0",
+          // The hint stays on one line and is cut with an ellipsis when the input is narrow (the full text is the title).
+          "placeholder:overflow-hidden placeholder:text-ellipsis placeholder:whitespace-nowrap",
         )}
         style={{ height: "36px", minHeight: "36px", maxHeight: "120px" }}
       />

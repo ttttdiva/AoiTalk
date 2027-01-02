@@ -21,6 +21,29 @@ build/
 
 # Frontend build inputs generated locally. Dockerfile rebuilds these in its
 # own stages; copying them into the context can otherwise exceed 20GB.
+target/
+apps/mobile/
+# edition:personal begin character
+resources/seethrough-rig/
+# edition:personal end character
+apps/web/node_modules/
+apps/web/dist/
+apps/browser/node_modules/
+apps/web/src/features/personal*/
+apps/web/src/features/characters/
+apps/web/src/features/chat/personal/
+apps/web/src/features/operations/*
+!apps/web/src/features/operations/protocol.ts
+!apps/web/src/features/operations/SessionRequests.tsx
+!apps/web/src/features/operations/SessionRequests.module.css
+apps/web/src/**/*.test.ts
+apps/web/src/**/*.test.tsx
+frontend/*
+!frontend/src/
+frontend/src/*
+!frontend/src/lib/
+frontend/src/lib/*
+!frontend/src/lib/api-types.gen.ts
 frontend/node_modules/
 frontend/.next/
 frontend/test-results/
@@ -63,6 +86,9 @@ temp/
 # deliberately ships src/tools/workspaces/file_tools.py and Docker would
 # otherwise omit that import closure from the build context.
 /workspaces/
+/data/agents/
+/data/clients/
+/data/maintenance/
 !src/tools/workspaces/
 !src/tools/workspaces/**
 artifacts/
@@ -95,7 +121,7 @@ caddy/*.dll
 caddy/*.pdb
 
 # Documentation (not needed at runtime)
-docs/
+engineering/
 memory-bank/
 *.md
 !README.md
@@ -129,7 +155,9 @@ Thumbs.db
 *.orig
 
 # Retain canonical runtime provenance and redistribution notices.
+# edition:personal begin character
 !resources/seethrough-rig/runtime/**/*.md
 !resources/seethrough-rig/runtime/*.md
 !resources/seethrough-rig/runtime/LICENSE*
 !resources/seethrough-rig/runtime/NOTICE*
+# edition:personal end character

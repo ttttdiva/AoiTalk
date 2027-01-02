@@ -41,7 +41,7 @@ for (const { width, height } of [{ width: 1600, height: 900 }, { width: 390, hei
       return route.fulfill({ contentType: "image/png", body: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64") });
     });
     await page.goto("/operations?tab=agents");
-    const directory = page.getByRole("region", { name: "Agent一覧", exact: true });
+    const directory = page.getByRole("region", { name: "エージェント一覧", exact: true });
     const results = directory.locator('[role="region"][aria-label="Agentの検索結果"]');
     const search = directory.getByRole("searchbox", { name: "Agentを検索" });
     const cards = results.locator('button[aria-pressed]');

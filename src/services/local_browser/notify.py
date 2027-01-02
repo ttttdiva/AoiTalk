@@ -4,16 +4,17 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from datetime import datetime, timezone
-import json
 import logging
 import os
 from pathlib import Path
 import re
-import subprocess
 import threading
 import time
 import uuid
 from typing import Any, Callable
+
+from src.runtime_paths import HOME_ROOT
+from . import owner_store
 
 
 _OWNER_ENV = "AOITALK_LOCAL_BROWSER_OWNER_USER_ID"
@@ -52,7 +53,7 @@ def warn_owner_not_configured_once() -> None:
 
 
 class OwnerNotifier:
-    """Queue one notification using the repository's existing Node helper."""
+    """Queue one deduplicated owner alert into the owner's own inbox."""
 
     def __init__(
         self,
@@ -60,12 +61,24 @@ class OwnerNotifier:
         environ: Mapping[str, str] | None = None,
         repository_root: Path | None = None,
         unix_time: Callable[[], float] = time.time,
-        runner: Callable[..., Any] = subprocess.run,
+        notification_queue: Callable[..., bool] | None = None,
     ) -> None:
         self._environ = environ
-        self._repository_root = repository_root or Path(__file__).resolve().parents[3]
+        self._repository_root = repository_root or HOME_ROOT
         self._unix_time = unix_time
-        self._runner = runner
+        self._queue = notification_queue or self._queue_in_store
+
+    def _queue_in_store(
+        self, user_id: str, dedupe_key: str, title: str, message: str
+    ) -> bool:
+        return owner_store.queue_owner_notification(
+            user_id,
+            dedupe_key,
+            title,
+            message,
+            environ=self._environ,
+            repository_root=self._repository_root,
+        )
 
     def notify(self, reason: str, title: str, message: str) -> bool:
         """Queue a deduplicated owner notification; failures are intentionally contained."""
@@ -86,41 +99,11 @@ class OwnerNotifier:
                 "%Y%m%d%H"
             )
             dedupe_key = f"browser:{reason}:{hour}"
-            frontend = self._repository_root / "frontend"
-            result = self._runner(
-                [
-                    "node",
-                    "scripts/notify-owner.mjs",
-                    "--user-id",
-                    user_id,
-                    "--dedupe-key",
-                    dedupe_key,
-                    "--title",
-                    title,
-                    "--message",
-                    message,
-                ],
-                cwd=str(frontend),
-                shell=False,
-                capture_output=True,
-                text=True,
-                timeout=30,
-                check=False,
-            )
-            if getattr(result, "returncode", None) != 0:
+            inserted = self._queue(user_id, dedupe_key, title, message)
+            if type(inserted) is not bool:
                 self._warn_failure("notify_failed")
                 return False
-            payload = json.loads(result.stdout)
-            if (
-                not isinstance(payload, dict)
-                or type(payload.get("inserted")) is not bool
-            ):
-                self._warn_failure("notify_failed")
-                return False
-            return payload["inserted"]
-        except subprocess.TimeoutExpired:
-            self._warn_failure("notify_timeout")
-            return False
+            return inserted
         except Exception:
             self._warn_failure("notify_failed")
             return False

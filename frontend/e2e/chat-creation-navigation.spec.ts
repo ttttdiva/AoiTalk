@@ -76,7 +76,7 @@ for (const phase of ["create", "handoff"] as const) {
     });
 
     await page.goto("/chat");
-    await expect(page.getByTestId("chat-model-control")).toContainText("mock-model");
+    await expect(page.getByTestId("chat-model-picker-chip")).toContainText("mock-model");
     await page.getByRole("textbox", { name: "メッセージ入力", exact: true }).fill("A message submitted before navigation");
     await page.getByRole("button", { name: "送信", exact: true }).click();
     await expect.poll(() => waiting).toBe(true);

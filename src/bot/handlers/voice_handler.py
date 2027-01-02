@@ -825,11 +825,14 @@ class VoiceHandler:
                                 logger.warning("No suitable text channel found for response")
                     
                     # Generate and play TTS audio when Discord VC output is enabled.
-                    if runtime_feature_manager.feature_enabled("discord_vc_output"):
+                    if (
+                        runtime_feature_manager.feature_enabled("discord_vc_output")
+                        and runtime_feature_manager.feature_enabled("tts")
+                    ):
                         character = session.character or self.config.get('default_character', 'ずんだもん')
                         audio_data = await self._generate_tts(response, character)
 
-                        if audio_data:
+                        if audio_data and runtime_feature_manager.feature_enabled("tts"):
                             await self.play_audio(guild_id, audio_data)
                         
         except Exception as e:
@@ -962,7 +965,10 @@ class VoiceHandler:
             logger.info("Initializing Discord TTS with preferred engine: %s", preferred_engine)
             engine_initialized = await self._initialize_tts_engine(preferred_engine)
 
-            if not engine_initialized and preferred_engine != 'voicevox':
+            if (
+                not engine_initialized
+                and preferred_engine not in {'voicevox', 'drama3_tts'}
+            ):
                 logger.warning("Preferred TTS engine '%s' failed; trying VOICEVOX fallback", preferred_engine)
                 engine_initialized = await self._initialize_tts_engine('voicevox')
 
@@ -1029,6 +1035,8 @@ class VoiceHandler:
                 engine = await self.tts_manager.create_nijivoice_engine(self.config.get('nijivoice_api_key'))
             elif engine_name == 'gemini_tts':
                 engine = await self.tts_manager.create_gemini_tts_engine(self.config.get('gemini_api_key'))
+            elif engine_name == 'drama3_tts':
+                engine = await self.tts_manager.create_drama3_tts_engine()
             else:
                 logger.warning("Unsupported Discord TTS engine: %s", engine_name)
                 return False

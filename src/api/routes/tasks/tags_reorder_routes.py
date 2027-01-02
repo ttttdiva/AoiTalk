@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import logging
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from src.api.operations import Operations, Depends
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
 from sqlalchemy import select
 
 from ....memory.models import Tag
@@ -21,7 +23,7 @@ from ...uuid_http import parse_uuid_or_400
 logger = logging.getLogger(__name__)
 
 
-def register_tag_reorder_routes(router: APIRouter, ctx: TaskRouterContext) -> None:
+def register_tag_reorder_routes(router: Operations, ctx: TaskRouterContext) -> None:
     require_auth_dependency = ctx.require_auth_dependency
     get_db_manager = ctx.get_db_manager
     service = ctx.service

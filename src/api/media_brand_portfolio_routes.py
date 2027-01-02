@@ -4,7 +4,8 @@ from __future__ import annotations
 from typing import Annotated, Any, Callable, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, Request
+from src.api.operations import Operations, Depends, Header
+from starlette.requests import Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from .media_operations_routes import PersonaDetailResponse, _actor, _invoke, _principal_projection, _with_session
@@ -102,8 +103,8 @@ class BrandPortfolioSetupRequest(_PortfolioModel):
 
 def create_media_brand_portfolio_router(get_db_manager: Callable[[], Any],
                                        get_user_from_request: Callable[..., Any],
-                                       require_auth_dependency: Callable[..., Any]) -> APIRouter:
-    router = APIRouter(prefix="/brand-portfolio", tags=["operations-media"])
+                                       require_auth_dependency: Callable[..., Any]) -> Operations:
+    router = Operations(prefix="/brand-portfolio", tags=["operations-media"])
     service = MediaBrandPortfolioService()
 
     async def current_actor(request: Request) -> dict[str, Any]:

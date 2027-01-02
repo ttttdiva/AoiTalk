@@ -21,7 +21,9 @@ _MODEL_GENERATION_KEEP = 3
 _APP_MAX_FILES = 20
 _APP_MAX_AGE_DAYS = 14
 _STARTUP_MAX_FILES = 20
+# edition:personal begin voice
 _DISCORD_MAX_FILES = 20
+# edition:personal end voice
 
 
 def run_log_housekeeping(
@@ -38,7 +40,9 @@ def run_log_housekeeping(
         _housekeep_frontend_generations(layout, active)
         _housekeep_caddy_leftovers(layout, active)
         _housekeep_model_logs(layout, active)
+        # edition:personal begin voice
         _housekeep_discord_logs(layout, active)
+        # edition:personal end voice
     except Exception as exc:
         logger.warning("ログ housekeeping に失敗しました（続行します）: %s", exc)
 
@@ -326,6 +330,7 @@ def _housekeep_model_logs(layout: LogLayout, active_paths: set[Path]) -> None:
             _safe_delete(oldest)
 
 
+# edition:personal begin voice
 def _housekeep_discord_logs(layout: LogLayout, active_paths: set[Path]) -> None:
     discord_dir = layout.discord_dir
     if not discord_dir.is_dir():
@@ -342,3 +347,4 @@ def _housekeep_discord_logs(layout: LogLayout, active_paths: set[Path]) -> None:
         _safe_delete(oldest)
     if latest_pointer.is_file() and _is_active(latest_pointer, active_paths):
         return
+# edition:personal end voice

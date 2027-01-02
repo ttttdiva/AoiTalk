@@ -3,6 +3,8 @@ import { AppState } from "react-native";
 import * as FileSystem from "expo-file-system/legacy";
 import type { components } from "../../types/api-types.gen";
 import { isApiConnectionError } from "../../lib/api-client";
+import { describeRigError, isRigModelUnavailable } from "./rig-errors";
+import { readCachedJson } from "./rig-cache";
 import {
   assertRigScope,
   rigCacheRoot,
@@ -105,11 +107,9 @@ export async function readPlaybackSettings(
     await assertRigScope(scope, signal);
     const cached =
       snapshots.get(key) ??
-      (JSON.parse(
-        await FileSystem.readAsStringAsync(
-          await cachePath(scope, character, revision),
-        ),
-      ) as PlaybackSettingsView);
+      (await readCachedJson<PlaybackSettingsView>(
+        await cachePath(scope, character, revision),
+      ));
     if (
       cached.character_id !== character ||
       cached.build_id !== revision ||
@@ -156,6 +156,8 @@ export function useRigPlaybackSettings(
     key: string;
     data?: PlaybackSettingsView;
     error?: string;
+    /** The server said the model's files are gone; reloading cannot help. */
+    unavailable?: boolean;
   }>({ key, data: snapshots.get(key) });
   const [refresh, setRefresh] = useState(0);
   useEffect(() => {
@@ -177,10 +179,8 @@ export function useRigPlaybackSettings(
           setState((current) => ({
             key,
             data: current.key === key ? current.data : undefined,
-            error:
-              error instanceof Error
-                ? error.message
-                : "再生設定を取得できません",
+            error: describeRigError(error, "再生設定を取得できません"),
+            unavailable: isRigModelUnavailable(error),
           }));
       });
     return () => {

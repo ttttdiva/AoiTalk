@@ -509,6 +509,7 @@ export type ExplorerBookmarkProjectionContext =
 function isSafeRelativeReference(path: string): boolean {
   const parts = path.replace(/\\/g, "/").split("/");
   return Boolean(path && !isAbsolutePathText(path) && !path.toLowerCase().startsWith("remote://") &&
+    parts[0]?.toLowerCase() !== ".aoitalk" &&
     parts.every((part) => part !== "." && part !== ".." && ![".git", ".trash"].includes(part.toLowerCase())));
 }
 

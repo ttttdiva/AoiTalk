@@ -13,7 +13,7 @@ import logging
 import re
 import unicodedata
 from collections.abc import Mapping
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -30,6 +30,7 @@ from ..memory.models import (
     Project,
 )
 from ..memory.project_repository import ProjectRepository
+from ..utils.datetime_utils import resolve_timezone
 from .docs_acl import can_read_node, can_write_node
 from .project_information_docs import update_project_information_doc
 from .privacy_masking_projection import is_privacy_masking_source
@@ -152,8 +153,15 @@ def sanitize_candidate_content(value: Any) -> dict[str, Any]:
     return result
 
 
-def _candidate_dict(candidate: DocsCandidate) -> dict[str, Any]:
-    return candidate.to_dict()
+def _candidate_dict(candidate: DocsCandidate, *, created: bool | None = None) -> dict[str, Any]:
+    result = candidate.to_dict()
+    if created is not None:
+        result["_created"] = created
+    return result
+
+
+def _normalized_candidate_text(value: Any) -> str:
+    return " ".join(unicodedata.normalize("NFKC", str(value or "")).split()).casefold()
 
 
 def _dedupe_key(
@@ -205,6 +213,21 @@ async def _project_for_actor(
     if not allowed:
         raise PermissionError("Docs candidate permission denied")
     return project
+
+
+async def _locked_project(session: Any, project_id: UUID) -> Project | None:
+    """Serialize automatic writes with Project lifecycle and settings changes."""
+    try:
+        return await session.get(Project, project_id, with_for_update=True, populate_existing=True)
+    except TypeError:
+        return await session.get(Project, project_id)
+
+
+def _docs_auto_mode(project: Project) -> str:
+    metadata = getattr(project, "project_metadata", None)
+    mode = str(metadata.get("docs_auto_update", "auto")) if isinstance(metadata, Mapping) else "auto"
+    # ``suggest`` only queued proposals for a person; nothing waits for approval any more.
+    return "auto" if mode == "suggest" else mode
 
 
 async def _rollback(session: Any) -> None:
@@ -291,6 +314,13 @@ async def _validate_source_chat_binding(
     ):
         return False
 
+    if session_id is None:
+        # No chat provenance is claimed (a Project Steward proposal is built from
+        # Task / Docs evidence, not from one conversation).  The Project state
+        # checked above is all there is to verify; the caller still checks the
+        # actor's access to the Project.
+        return True
+
     conversation = await locked(ConversationSession, session_id)
     if conversation is None or getattr(conversation, "deleted_at", None) is not None:
         return False
@@ -352,6 +382,7 @@ async def create_candidate(
     source_session_id: UUID | str | None = None,
     source_message_id: UUID | str | None = None,
     source_user_input: str | None = None,
+    report_created: bool = False,
 ) -> dict[str, Any]:
     """Create one proposed candidate in a Project-scoped review queue."""
 
@@ -403,8 +434,19 @@ async def create_candidate(
         evidence_hash=evidence_hash_value,
         content=payload,
     )
+    if source == "project_steward":
+        identity = json.dumps(
+            [str(project_uuid), _normalized_candidate_text(payload.get("section_hint")),
+             _normalized_candidate_text(payload.get("content"))],
+            ensure_ascii=False, separators=(",", ":"),
+        )
+        dedupe_key = hashlib.sha256(identity.encode("utf-8")).hexdigest()
 
     async with await get_db_session() as session:
+        if source == "project_steward":
+            locked_project = await _locked_project(session, project_uuid)
+            if locked_project is None:
+                raise DocsCandidateNotFound("project not found")
         if not await _validate_source_chat_binding(
             session,
             project_id=project_uuid,
@@ -416,9 +458,26 @@ async def create_candidate(
             raise DocsCandidateValidation("source chat is outside Project scope")
         # A candidate writer must at least be able to read the Project.  This
         # keeps background routing from writing across an unrelated Project.
-        await _project_for_actor(
+        project = await _project_for_actor(
             session, project_uuid, creator_uuid, permission="read"
         )
+        if source == "project_steward" and _docs_auto_mode(project) not in ("suggest", "auto"):
+            raise DocsCandidateConflict("automatic Docs updates are disabled")
+        if source == "project_steward":
+            rows = await session.execute(
+                select(DocsCandidate).where(
+                    DocsCandidate.project_id == project_uuid,
+                    DocsCandidate.status.in_(ACTIVE_DEDUPE_STATUSES),
+                )
+            )
+            for existing in rows.scalars().all():
+                existing_payload = existing.content_json or {}
+                if (existing.project_id == project_uuid
+                    and existing.status in ACTIVE_DEDUPE_STATUSES
+                    and isinstance(existing_payload, Mapping)
+                    and _normalized_candidate_text(existing_payload.get("section_hint")) == _normalized_candidate_text(payload.get("section_hint"))
+                    and _normalized_candidate_text(existing_payload.get("content")) == _normalized_candidate_text(payload.get("content"))):
+                    return _candidate_dict(existing, created=False if report_created else None)
         scalar = getattr(session, "scalar", None)
         if dedupe_key and callable(scalar):
             existing = await scalar(
@@ -430,7 +489,7 @@ async def create_candidate(
                 .limit(1)
             )
             if existing is not None:
-                return _candidate_dict(existing)
+                return _candidate_dict(existing, created=False if report_created else None)
         now = datetime.utcnow()
         candidate = DocsCandidate(
             id=uuid4(),
@@ -465,12 +524,12 @@ async def create_candidate(
                     .limit(1)
                 )
                 if existing is not None:
-                    return _candidate_dict(existing)
+                    return _candidate_dict(existing, created=False if report_created else None)
             raise
         except Exception:
             await _rollback(session)
             raise
-        return _candidate_dict(candidate)
+        return _candidate_dict(candidate, created=True if report_created else None)
 
 
 async def list_candidates(
@@ -524,7 +583,17 @@ async def _load_candidate_for_write(
     actor_user_id: UUID,
     *,
     expected_project_id: UUID | None = None,
+    lock_project_first: bool = False,
 ) -> tuple[DocsCandidate, Project]:
+    if lock_project_first:
+        initial = await session.get(DocsCandidate, candidate_id)
+        if initial is None:
+            raise DocsCandidateNotFound("candidate not found")
+        initial_project_id = _uuid(initial.project_id, field="candidate.project_id")
+        if expected_project_id is not None and initial_project_id != expected_project_id:
+            raise DocsCandidateNotFound("candidate not found")
+        if await _locked_project(session, initial_project_id) is None:
+            raise DocsCandidateNotFound("project not found")
     try:
         candidate = await session.get(
             DocsCandidate, candidate_id, with_for_update=True
@@ -562,6 +631,7 @@ async def approve_candidate(
     version: int | None = None,
     target_node_id: UUID | str | None = None,
     expected_project_id: UUID | str | None = None,
+    steward_auto_update: bool = False,
 ) -> dict[str, Any]:
     """Materialize a proposed candidate into canonical Project Information Docs."""
 
@@ -579,7 +649,10 @@ async def approve_candidate(
             candidate_uuid,
             actor_uuid,
             expected_project_id=expected_project_uuid,
+            lock_project_first=steward_auto_update,
         )
+        if steward_auto_update and _docs_auto_mode(project) != "auto":
+            raise DocsCandidateConflict("automatic Docs updates are not enabled")
         expected = _expected_version(expected_version, version, int(candidate.version or 1))
         if candidate.status != "proposed":
             raise DocsCandidateConflict("candidate is not proposed")
@@ -614,6 +687,18 @@ async def approve_candidate(
         append_text = body or title
         if not append_text:
             raise DocsCandidateValidation("candidate has no canonical Docs content")
+        if steward_auto_update:
+            if candidate.source_type != "project_steward":
+                raise DocsCandidateValidation("automatic approval requires a Project Steward candidate")
+        from .docs_decision_canonical import is_decision_section
+
+        proposed_at = candidate.created_at or datetime.utcnow()
+        proposed_on = proposed_at.replace(tzinfo=timezone.utc).astimezone(resolve_timezone()).date()
+        is_decision = is_decision_section(section_hint)
+        if candidate.source_type == "project_steward" and not is_decision:
+            # Non-decision steward notes remain dated by proposal time; decisions
+            # are merged into one canonical entry with date/revision metadata.
+            append_text = f"{proposed_on.isoformat()}: {append_text}"
         source_refs = [
             {
                 "type": "docs_candidate",
@@ -624,6 +709,22 @@ async def approve_candidate(
                 else None,
             }
         ]
+        update_kwargs: dict[str, Any] = {}
+        if is_decision:
+            update_kwargs["decided_on"] = proposed_on.isoformat()
+            update_kwargs["approval_state"] = (
+                "auto_extracted" if steward_auto_update else "user_approved"
+            )
+            source_meta = payload.get("source_metadata") if isinstance(payload.get("source_metadata"), Mapping) else {}
+            decision_meta = {
+                key: source_meta[key]
+                for key in ("decision_key", "topic", "scope", "status")
+                if source_meta.get(key)
+            }
+            if title and "topic" not in decision_meta:
+                decision_meta["topic"] = title
+            if decision_meta:
+                update_kwargs["decision_metadata"] = decision_meta
         try:
             node = await update_project_information_doc(
                 session,
@@ -632,8 +733,9 @@ async def approve_candidate(
                 append_text=append_text,
                 section_heading=section_hint,
                 operation="append",
-                change_summary="Docs候補を案件情報Docsへ承認適用",
+                change_summary=("定期整理による自動更新" if steward_auto_update else "Docs候補を案件情報Docsへ承認適用"),
                 source_refs=source_refs,
+                **update_kwargs,
             )
             if requested_target is not None and getattr(node, "id", None) != requested_target:
                 raise DocsCandidateConflict("target Docs node is not the canonical Project node")

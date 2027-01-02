@@ -102,8 +102,7 @@ test("ChatGPTの人間確認と接続障害を別の状態として表示する"
     await route.fallback();
   });
 
-  await page.goto("/settings");
-  await page.getByText("言語モデル", { exact: true }).click();
+  await page.goto("/settings/llm-model?tab=base");
   await page.getByRole("button", { name: "接続を確認" }).click();
 
   await expect(page.getByRole("status")).toHaveText("確認が必要");

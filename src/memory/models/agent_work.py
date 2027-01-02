@@ -30,6 +30,7 @@ from sqlalchemy import (
     JSON,
     String,
     UniqueConstraint,
+    and_,
     text,
 )
 from sqlalchemy.dialects.postgresql import UUID
@@ -38,9 +39,28 @@ from sqlalchemy.orm import relationship, synonym, validates
 from .base import Base
 
 
+# AoiDots owns its own journal. Old Job adapters must be excluded as well:
+# a fallback coordinator adapter could otherwise pick up historical steps.
+_JOB_ADAPTERS = ("job_step", "aoidots_v2")
+_JOB_SOURCES = ("job", "agent_job")
+
+
+def is_job_work(item: Any) -> bool:
+    return (getattr(item, "job_id", None) is not None
+            or item.execution_adapter in _JOB_ADAPTERS or item.source_type in _JOB_SOURCES)
+
+
+def coordinator_work():
+    """SQL equivalent of not is_job_work, applied before paging and locking."""
+    return and_(AgentWorkItem.job_id.is_(None),
+                AgentWorkItem.execution_adapter.not_in(_JOB_ADAPTERS),
+                AgentWorkItem.source_type.not_in(_JOB_SOURCES))
+
+
 AGENT_WORK_STATES = frozenset(
     {
         "pending",
+        "waiting",
         "claimed",
         "running",
         "awaiting_approval",
@@ -80,7 +100,10 @@ USAGE_COUNTER_KEYS = frozenset((
     "output_tokens",
     "reasoning_tokens",
     "cached_input_tokens",
+    "cached_tokens",
+    "measured_tokens",
     "total_tokens",
+    "request_count",
     "units",
 ))
 
@@ -221,6 +244,8 @@ def _safe_json(value: Any, *, keep_paths: bool = False) -> Any:
                 lowered in USAGE_COUNTER_KEYS
                 and isinstance(item, (int, float))
                 and not isinstance(item, bool)
+                and (lowered not in ("cached_tokens", "measured_tokens")
+                     or (item >= 0 and (not isinstance(item, float) or math.isfinite(item))))
             )
             if (
                 not numeric_counter
@@ -286,6 +311,20 @@ class AgentWorkItem(Base):
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
 
+    job_id = Column(UUID(as_uuid=True), ForeignKey("agent_jobs.id", ondelete="CASCADE"), nullable=True, index=True)
+    step_kind = Column(String(32))
+    step_key = Column(String(64))
+    step_index = Column(Integer)
+    depends_on_json = Column(JSON, nullable=True)
+    assignee_role = Column(String(32))
+    input_json = Column(JSON, nullable=True)
+    output_json = Column(JSON, nullable=True)
+    waiting_reason = Column(String(64))
+    human_input_json = Column(JSON, nullable=True)
+    route_plan_json = Column(JSON, nullable=True)
+    route_cursor = Column(Integer, nullable=False, default=0, server_default=text("0"))
+    review_round = Column(Integer, nullable=False, default=0, server_default=text("0"))
+
     source_type = Column(String(64), nullable=False, index=True)
     source_id = Column(String(255), nullable=False, index=True)
     source_revision = Column(String(128), nullable=False, index=True)
@@ -302,7 +341,11 @@ class AgentWorkItem(Base):
         UUID(as_uuid=True), ForeignKey("tasks.id", ondelete="SET NULL"), nullable=True, index=True
     )
     persona_id = Column(
-        UUID(as_uuid=True), ForeignKey("media_personas.id", ondelete="SET NULL"), nullable=True, index=True
+        UUID(as_uuid=True),
+        # edition:personal begin sns
+        ForeignKey("media_personas.id", ondelete="SET NULL"),
+        # edition:personal end sns
+        nullable=True, index=True
     )
     app_id = Column(
         UUID(as_uuid=True), ForeignKey("apps.id", ondelete="SET NULL"), nullable=True, index=True
@@ -458,7 +501,7 @@ class AgentWorkItem(Base):
         ),
         CheckConstraint("length(domain) BETWEEN 1 AND 64", name="ck_agent_work_items_domain"),
         CheckConstraint(
-            "state IN ('pending','claimed','running','awaiting_approval','blocked','retry_wait','uncertain','succeeded','failed','cancelled','dead_letter')",
+            "state IN ('pending','waiting','claimed','running','awaiting_approval','blocked','retry_wait','uncertain','succeeded','failed','cancelled','dead_letter')",
             name="ck_agent_work_items_state",
         ),
         CheckConstraint(
@@ -698,15 +741,15 @@ class AgentWorkEvent(Base):
             "actor_kind IN ('human','agent','service')", name="ck_agent_work_events_actor_kind"
         ),
         CheckConstraint(
-            "from_state IS NULL OR from_state IN ('pending','claimed','running','awaiting_approval','blocked','retry_wait','uncertain','succeeded','failed','cancelled','dead_letter')",
+            "from_state IS NULL OR from_state IN ('pending','waiting','claimed','running','awaiting_approval','blocked','retry_wait','uncertain','succeeded','failed','cancelled','dead_letter')",
             name="ck_agent_work_events_from_state",
         ),
         CheckConstraint(
-            "to_state IS NULL OR to_state IN ('pending','claimed','running','awaiting_approval','blocked','retry_wait','uncertain','succeeded','failed','cancelled','dead_letter')",
+            "to_state IS NULL OR to_state IN ('pending','waiting','claimed','running','awaiting_approval','blocked','retry_wait','uncertain','succeeded','failed','cancelled','dead_letter')",
             name="ck_agent_work_events_to_state",
         ),
         CheckConstraint(
-            "status IS NULL OR status IN ('pending','claimed','running','awaiting_approval','blocked','retry_wait','uncertain','succeeded','failed','cancelled','dead_letter','transient','permanent')",
+            "status IS NULL OR status IN ('pending','waiting','claimed','running','awaiting_approval','blocked','retry_wait','uncertain','succeeded','failed','cancelled','dead_letter','transient','permanent')",
             name="ck_agent_work_events_status",
         ),
         CheckConstraint(

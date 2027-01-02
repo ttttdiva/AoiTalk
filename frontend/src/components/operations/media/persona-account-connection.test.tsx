@@ -90,7 +90,8 @@ function credential(overrides: Partial<PlatformCredentialDetail> = {}): Platform
 
 beforeEach(() => {
   vi.clearAllMocks();
-  setupApi.getPlatformCredential.mockRejectedValue({ status: 404 });
+  // A slot without a credential answers 200 with a null body.
+  setupApi.getPlatformCredential.mockResolvedValue(null);
 });
 
 describe("PersonaAccountConnection OAuth blockers", () => {

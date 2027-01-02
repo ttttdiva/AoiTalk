@@ -27,7 +27,8 @@ if sys.platform == "win32":
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
-load_dotenv(REPO_ROOT / ".env")
+from src.runtime_paths import HOME_ROOT
+load_dotenv(HOME_ROOT / ".env")
 
 
 def build_tool_index() -> dict[str, Any]:

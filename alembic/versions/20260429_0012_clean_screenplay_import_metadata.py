@@ -23,6 +23,8 @@ SCENARIO_IDS = (
 
 
 def upgrade() -> None:
+    """持ち主の台本の取込情報を整理する。対象は固定の ID だけで、新規 DB には無い。"""
+    # edition:personal begin character
     ids_sql = "ARRAY[" + ",".join(f"'{item}'::uuid" for item in SCENARIO_IDS) + "]"
 
     op.execute(
@@ -135,6 +137,7 @@ def upgrade() -> None:
           )
         """
     )
+    # edition:personal end character
 
 
 def downgrade() -> None:

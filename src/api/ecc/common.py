@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Callable
 
-from fastapi import Request
+from starlette.requests import Request
 
 logger = logging.getLogger("src.api.ecc")
 

@@ -21,12 +21,14 @@ import json
 import logging
 import re
 from collections.abc import Mapping, Sequence
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request
-from fastapi.responses import JSONResponse
+from src.runtime_paths import SOURCE_ROOT
+from src.api.operations import Depends, Application, Query
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from ..router_helpers import (
@@ -49,7 +51,7 @@ MAX_SELECTOR_ID_LENGTH = 256
 # here would make the admin endpoint a file-read/delete primitive.
 _LEGACY_SELECTOR_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")
 _LEGACY_MANIFEST_ROOT = (
-    Path(__file__).resolve().parents[3] / "scripts" / "verification" / "manifests"
+    SOURCE_ROOT / "scripts" / "verification" / "manifests"
 )
 
 
@@ -927,7 +929,7 @@ def _summarize_cleanup_results(results: Sequence[Mapping[str, Any]]) -> tuple[st
     return "failed", ["cleanup_failed"]
 
 
-def register_verification_data_routes(app: FastAPI, server: "WebChatServer") -> None:
+def register_verification_data_routes(app: Application, server: "WebChatServer") -> None:
     """Register admin-only verification/test-data maintenance endpoints."""
 
     require_auth = cookie_auth_dependency(server._enforce_cookie_auth)

@@ -3,8 +3,12 @@
 from uuid import UUID
 from typing import Literal
 
-from fastapi import APIRouter, Depends, File, HTTPException, Request, Response, UploadFile
-from fastapi.responses import FileResponse
+from src.api.operations import Operations, Depends, File
+from starlette.datastructures import UploadFile
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import Response
+from starlette.responses import FileResponse
 
 from ...aoirig import service, production
 from ...aoirig.playback_settings import PlaybackSettingsReset, PlaybackSettingsUpdate, PlaybackSettingsView
@@ -31,7 +35,7 @@ class RigMutationResult(Record):
 
 
 def build_character_rig_router(app_instance, require_auth):
-    router = APIRouter(prefix="/api/characters/manage/{character_id}/rig", tags=["character-rig"])
+    router = Operations(prefix="/api/characters/manage/{character_id}/rig", tags=["character-rig"])
     worker = getattr(app_instance, "_seethrough_production_worker", None)
     if worker is None:
         worker = ProductionWorker()
@@ -139,7 +143,7 @@ def build_character_rig_router(app_instance, require_auth):
         path = await call(service.asset, character_id, principal, revision, name)
         return FileResponse(path, headers={"Cache-Control": "private, max-age=3600", "X-Content-Type-Options": "nosniff"})
 
-    combined = APIRouter()
+    combined = Operations()
     combined.include_router(router)
     combined.include_router(build_rig_production_router(app_instance, require_auth))
     from ...aoirig.production_editor import register_editor_routes

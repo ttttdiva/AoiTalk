@@ -2,6 +2,7 @@
 
 import { memo, useLayoutEffect, useRef, useMemo, useState, useCallback, useEffect, type FocusEvent } from "react";
 import { defaultRangeExtractor, observeElementRect, useVirtualizer } from "@tanstack/react-virtual";
+import { toast } from "sonner";
 import {
   Pencil,
   Check,
@@ -24,7 +25,15 @@ import {
   Bot,
 } from "lucide-react";
 import { MarkdownContent as SharedMarkdownContent } from "@/components/ui/markdown-content";
+import { CHAT_MESSAGE_COLUMN, CHAT_ASSISTANT_BODY, ChatUserBubble, ChatAssistantBody } from "./chat-surface";
 import { Button } from "@/components/ui/button";
+import {
+  answeredJobQuestionKeys,
+  isAnsweredJobQuestion,
+  isJobQuestionReplyMessage,
+  jobQuestionOf,
+  type JobQuestionReplyTarget,
+} from "@/lib/job-question-reply";
 import { Textarea } from "@/components/ui/textarea";
 import {
   DropdownMenu,
@@ -40,6 +49,8 @@ import {
 } from "@/components/ui/dialog";
 import { AgentRunTimeline } from "@/components/chat/agent-run-timeline";
 import { AgentResourceMutationList } from "@/components/chat/agent-resource-mutation-list";
+import { RouteFallbackNote } from "@/components/chat/route-fallback-note";
+import { routeFallbackOf } from "@/lib/route-fallback";
 import {
   ChatMessageHistoryRail,
   getChatMessageDomId,
@@ -65,6 +76,7 @@ import {
   type ChatCommandCapability,
 } from "@/lib/chat-commands";
 import { withBasePath } from "@/lib/base-path";
+import { isOwnRealtimeMessage } from "@/lib/chat-realtime-events";
 import { appHref, canonicalAppHref } from "@/lib/apps-link";
 import { cn, formatBytes } from "@/lib/utils";
 import { mediaSearchLink } from "@/lib/media-search-api";
@@ -72,9 +84,11 @@ import Link from "next/link";
 
 // 保存確定でサーバーIDが付いても、送信済みの行とスクロール位置を維持する。
 function messageRenderKey(message: ConversationMessage): string {
+  const timelineKey = (message as ConversationMessage & { timelineKey?: string }).timelineKey;
+  if (timelineKey) return timelineKey;
   const clientId = message.client_message_id || message.metadata?.client_message_id;
   return message.role === "user" && typeof clientId === "string" && clientId
-    ? `user:${message.session_id}:${clientId}`
+    ? `user:${clientId}`
     : message.id;
 }
 
@@ -107,11 +121,12 @@ function isMediaReadToolResult(result: ChatToolResultMetadata): boolean {
 
 function generatedImageSrc(imageRef: string): string {
   if (!imageRef) return "";
+  // <img src> is not covered by the base-path fetch patch, so add the base path here.
   if (/^https?:\/\//i.test(imageRef) || imageRef.startsWith("/api/")) {
-    return imageRef;
+    return withBasePath(imageRef);
   }
   if (UUID_RE.test(imageRef)) {
-    return `/api/python-proxy/api/generated-media/${imageRef}`;
+    return withBasePath(`/api/python-proxy/api/generated-media/${imageRef}`);
   }
   return "";
 }
@@ -208,13 +223,13 @@ function MentionText({ text }: { text: string }) {
         }
         if (type === "chat_session") {
           return (
-            <Link
+            <a
               key={i}
-              href={`/chat?s=${encodeURIComponent(id)}`}
+              href={withBasePath(`/chat?s=${encodeURIComponent(id)}`)}
               className="inline-flex items-center gap-0.5 rounded bg-mention-chat/15 px-1 text-xs font-medium text-mention-chat underline"
             >
               @{name}
-            </Link>
+            </a>
           );
         }
         return <span key={i}>{part}</span>;
@@ -225,6 +240,8 @@ function MentionText({ text }: { text: string }) {
 
 type MessageListProps = {
   messages: ConversationMessage[];
+  /** 共有会話で自分の行と他参加者の行を区別するための現ユーザーID。未指定時は従来通り user ロールを行の所有者として扱う。 */
+  currentUserId?: string | null;
   emptyMessage?: string;
   isStreaming: boolean;
   isWaitingResponse?: boolean;
@@ -239,6 +256,12 @@ type MessageListProps = {
   onTaskClick?: (taskId: string) => void;
   onEditMessage?: (messageId: string, newContent: string) => void;
   onForkMessage?: (message: ConversationMessage) => void | Promise<void>;
+  /** 「この質問に回答」: composer を Job の質問への返信モードにする。 */
+  onReplyToJobQuestion?: (target: JobQuestionReplyTarget) => void;
+  /** 返信モード中の質問メッセージ ID（ボタンを選択中表示にする）。 */
+  activeJobQuestionReplyMessageId?: string | null;
+  /** Job の現在状態から見てもう回答できない質問の key（履歴の通知だけでは分からない分）。 */
+  closedJobQuestionKeys?: ReadonlySet<string>;
   onSwitchBranch?: (
     message: ConversationMessage,
     targetBranchIndex: number,
@@ -895,6 +918,7 @@ function getBranchNavigationState(
 
 export function MessageList({
   messages,
+  currentUserId,
   emptyMessage = "メッセージを送信して会話を開始しましょう。",
   isStreaming,
   isWaitingResponse,
@@ -909,6 +933,9 @@ export function MessageList({
   onTaskClick,
   onEditMessage,
   onForkMessage,
+  onReplyToJobQuestion,
+  activeJobQuestionReplyMessageId = null,
+  closedJobQuestionKeys,
   onSwitchBranch,
   onRerunMessage,
   onRetryMessage,
@@ -963,6 +990,12 @@ export function MessageList({
   const [feedbackComment, setFeedbackComment] = useState("");
   const [feedbackSubmitting, setFeedbackSubmitting] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const copiedTimer = useRef<number | undefined>(undefined);
+  const savedTimer = useRef<number | undefined>(undefined);
+  useEffect(() => () => {
+    window.clearTimeout(copiedTimer.current);
+    window.clearTimeout(savedTimer.current);
+  }, []);
   const [savingDocsId, setSavingDocsId] = useState<string | null>(null);
   const [savedDocsId, setSavedDocsId] = useState<string | null>(null);
   const [branchSwitchingMessageId, setBranchSwitchingMessageId] = useState<
@@ -1052,15 +1085,22 @@ export function MessageList({
   }, [feedbackCategory, feedbackComment, feedbackTarget, feedbackUserInput]);
 
   const copyMessage = useCallback(async (msg: ConversationMessage) => {
-    await navigator.clipboard.writeText(msg.content);
-    setCopiedId(msg.id);
-    window.setTimeout(() => {
-      setCopiedId((current) => (current === msg.id ? null : current));
-    }, 1200);
+    window.clearTimeout(copiedTimer.current);
+    setCopiedId(null);
+    try {
+      await navigator.clipboard.writeText(msg.content);
+      window.clearTimeout(copiedTimer.current);
+      setCopiedId(msg.id);
+      copiedTimer.current = window.setTimeout(() => setCopiedId(null), 1200);
+    } catch {
+      toast.error("コピーできませんでした");
+    }
   }, []);
 
   const saveMessageToDocs = useCallback(async (msg: ConversationMessage) => {
     if (!msg.content.trim() || savingDocsId) return;
+    window.clearTimeout(savedTimer.current);
+    setSavedDocsId(null);
     setSavingDocsId(msg.id);
     try {
       const todayResponse = await fetch("/api/docs/today", { credentials: "include" });
@@ -1089,10 +1129,11 @@ export function MessageList({
         }),
       });
       if (!response.ok) throw new Error(await response.text());
+      window.clearTimeout(savedTimer.current);
       setSavedDocsId(msg.id);
-      window.setTimeout(() => {
-        setSavedDocsId((current) => (current === msg.id ? null : current));
-      }, 1600);
+      savedTimer.current = window.setTimeout(() => setSavedDocsId(null), 1600);
+    } catch {
+      toast.error("Docsへの保存に失敗しました");
     } finally {
       setSavingDocsId(null);
     }
@@ -1150,15 +1191,18 @@ export function MessageList({
       const showModelMenu = msg.role === "assistant" && canRerun;
 
       return (
-      <div className="flex items-center gap-0.5 opacity-100 transition-opacity sm:opacity-0 sm:group-hover/msg:opacity-100 sm:group-focus-within/msg:opacity-100">
+      <div role="group" aria-label="メッセージ操作" className="flex flex-wrap items-center gap-0.5 opacity-100 transition-opacity motion-reduce:transition-none sm:opacity-70 sm:group-hover/msg:opacity-100 sm:group-focus-within/msg:opacity-100">
         <Button
           variant="ghost"
           size="icon"
           className={actionButtonClass}
           onClick={() => void copyMessage(msg)}
           title={copiedId === msg.id ? "コピーしました" : "コピー"}
+          aria-label={copiedId === msg.id ? "コピーしました" : "コピー"}
         >
-          <Copy className="size-3.5" />
+          {copiedId === msg.id
+            ? <Check aria-hidden="true" className="size-3.5 motion-safe:animate-in motion-safe:zoom-in-75 duration-150" />
+            : <Copy aria-hidden="true" className="size-3.5" />}
         </Button>
         <Button
           variant="ghost"
@@ -1166,9 +1210,15 @@ export function MessageList({
           className={actionButtonClass}
           disabled={savingDocsId === msg.id}
           onClick={() => void saveMessageToDocs(msg)}
-          title={savedDocsId === msg.id ? "Docsへ保存しました" : "Docsへ保存"}
+          title={savingDocsId === msg.id ? "Docsへ保存中" : savedDocsId === msg.id ? "Docsへ保存しました" : "Docsへ保存"}
+          aria-label={savingDocsId === msg.id ? "Docsへ保存中" : savedDocsId === msg.id ? "Docsへ保存しました" : "Docsへ保存"}
+          aria-busy={savingDocsId === msg.id}
         >
-          {savingDocsId === msg.id ? <Loader2 className="size-3.5 animate-spin" /> : <FileText className="size-3.5" />}
+          {savingDocsId === msg.id
+            ? <Loader2 aria-hidden="true" className="size-3.5 motion-safe:animate-spin" />
+            : savedDocsId === msg.id
+              ? <Check aria-hidden="true" className="size-3.5 motion-safe:animate-in motion-safe:zoom-in-75 duration-150" />
+              : <FileText aria-hidden="true" className="size-3.5" />}
         </Button>
         {msg.role === "user" && onEditMessage && isPersisted && (
           <Button
@@ -1177,6 +1227,7 @@ export function MessageList({
             className={actionButtonClass}
             onClick={() => startEditing(msg)}
             title="メッセージを編集"
+            aria-label="メッセージを編集"
           >
             <Pencil className="size-3.5" />
           </Button>
@@ -1188,6 +1239,7 @@ export function MessageList({
             className={actionButtonClass}
             onClick={() => void onForkMessage(msg)}
             title="ここから別の会話へフォーク"
+            aria-label="ここから別の会話へフォーク"
           >
             <GitFork className="size-3.5" />
           </Button>
@@ -1199,6 +1251,7 @@ export function MessageList({
             className={actionButtonClass}
             onClick={() => onRerunMessage?.(msg)}
             title={msg.role === "assistant" ? "この回答を再生成" : "再実行"}
+            aria-label={msg.role === "assistant" ? "この回答を再生成" : "再実行"}
           >
             <RotateCcw className="size-3.5" />
           </Button>
@@ -1215,6 +1268,7 @@ export function MessageList({
                   size="icon"
                   className={actionButtonClass}
                   title="別モデルでこの回答を再生成"
+            aria-label="別モデルでこの回答を再生成"
                 />
               }
             >
@@ -1251,6 +1305,7 @@ export function MessageList({
             className={actionButtonClass}
             onClick={() => openFeedback(msg, previousUserInput)}
             title="フィードバック"
+            aria-label="フィードバック"
           >
             <Flag className="size-3.5" />
           </Button>
@@ -1290,6 +1345,12 @@ export function MessageList({
     }
     return groups;
   }, [messages]);
+
+  // Job の質問のうち、回答を受け付け済みのもの（「この質問に回答」の対象外）。
+  const answeredJobQuestions = useMemo(
+    () => answeredJobQuestionKeys(messages, closedJobQuestionKeys),
+    [messages, closedJobQuestionKeys],
+  );
 
   // 表示するメッセージをフィルタリング（active branch考慮）
   const visibleMessages = useMemo(() => {
@@ -1879,7 +1940,7 @@ export function MessageList({
         }}
         onScroll={handleScroll}
       >
-        <div className="chat-viewport-center mx-auto w-full max-w-5xl px-6 py-6">
+        <div className={CHAT_MESSAGE_COLUMN}>
         {showEmptyState && (
           <div className="flex justify-center py-20">
             <div className="max-w-md rounded-md border border-border-subtle bg-surface-container-low px-6 py-5 text-center text-sm text-text-secondary">
@@ -1959,7 +2020,11 @@ export function MessageList({
           if (msg.role === "user") {
             const isEditing = editingId === msg.id;
             const attachments = getMessageAttachments(msg);
-            const senderLabel = msg.sender_display_name;
+            const isOwnMessage = isOwnRealtimeMessage(msg, currentUserId);
+            const senderLabel =
+              msg.sender_display_name?.trim()
+                ? msg.sender_display_name
+                : (isOwnMessage ? "You" : "他の参加者");
             const isImmediateInterrupt =
               msg.metadata?.delivery_mode === "immediate_interrupt";
             const interruptStatus = msg.metadata?.delivery_status;
@@ -2000,6 +2065,7 @@ export function MessageList({
                 data-chat-message-delivery-state={
                   typeof deliveryState === "string" ? deliveryState : undefined
                 }
+                data-chat-message-own={isOwnMessage ? "true" : "false"}
                 className="group/msg absolute left-0 top-0 flex w-full min-w-0 box-border flex-col items-end gap-1"
               >
                 {isEditing ? (
@@ -2056,9 +2122,9 @@ export function MessageList({
                     )}
                     <CommandCapabilityChips capabilities={commandCapabilities} />
                     {msg.content.trim() && (
-                      <div className="min-w-0 max-w-full rounded-md rounded-br-sm border border-border-subtle bg-surface-container-low px-4 py-3 text-sm text-on-surface shadow-none whitespace-pre-wrap [overflow-wrap:anywhere]">
+                      <ChatUserBubble>
                         <MentionText text={msg.content} />
-                      </div>
+                      </ChatUserBubble>
                     )}
                     <MessageAttachments attachments={attachments} align="end" />
                     {deliveryState === "pending" && (
@@ -2067,6 +2133,14 @@ export function MessageList({
                         className="text-[11px] text-muted-foreground"
                       >
                         送信を確認中…
+                      </span>
+                    )}
+                    {deliveryState === "accepted" && (
+                      <span
+                        data-testid="chat-message-saved"
+                        className="text-[11px] text-muted-foreground"
+                      >
+                        保存済み
                       </span>
                     )}
                     {deliveryState === "uncertain" && (
@@ -2111,6 +2185,11 @@ export function MessageList({
                     )}
                   </div>
                 )}
+                {!isEditing && isJobQuestionReplyMessage(msg) && (
+                  <span className="text-[11px] text-muted-foreground" data-testid="job-question-reply-label">
+                    質問への回答
+                  </span>
+                )}
                 {!isEditing && renderActions(msg, "")}
                 {branchNavigation && (
                   <BranchNav
@@ -2136,6 +2215,7 @@ export function MessageList({
           const toolResults = getMessageToolResults(msg);
           const generationMetrics = getMessageGenerationMetrics(msg);
           const responseElapsedMs = getMessageResponseElapsedMs(msg);
+          const routeFallback = routeFallbackOf(msg.metadata);
           const generationCancelled =
             msg.metadata?.generation_status === "cancelled";
           const agentRunId =
@@ -2195,11 +2275,12 @@ export function MessageList({
                   />
                 )}
                 {msg.content.trim() && (
-                  <div className="min-w-0 max-w-full overflow-hidden rounded-none border-0 bg-transparent px-0 py-0 text-[14px] leading-6 text-on-surface [overflow-wrap:anywhere] prose-sm">
+                  <ChatAssistantBody>
                     <MessageContent content={msg.content} />
-                  </div>
+                  </ChatAssistantBody>
                 )}
                 <ReadOriginalLinks results={toolResults} />
+                {routeFallback && <RouteFallbackNote fallback={routeFallback} />}
                 {persistenceFailed && (
                   <div
                     data-testid="assistant-persistence-warning"
@@ -2237,6 +2318,25 @@ export function MessageList({
                 {(!agentRunId || generationCancelled) && (
                   <ToolResultDetails results={toolResults} />
                 )}
+                {onReplyToJobQuestion && (() => {
+                  const question = jobQuestionOf(msg);
+                  // A question the Job already received an answer for is no longer a reply target.
+                  if (!question || isAnsweredJobQuestion(question, answeredJobQuestions)) return null;
+                  const active = activeJobQuestionReplyMessageId === msg.id;
+                  return (
+                    <Button
+                      type="button"
+                      variant={active ? "secondary" : "outline"}
+                      size="sm"
+                      className="w-fit"
+                      aria-pressed={active}
+                      data-testid="job-question-reply"
+                      onClick={() => onReplyToJobQuestion(question)}
+                    >
+                      この質問に回答
+                    </Button>
+                  );
+                })()}
                 {renderActions(msg, previousUserInput)}
                 {branchNavigation && (
                   <BranchNav
@@ -2273,7 +2373,7 @@ export function MessageList({
                 onContentChange={scrollToBottom}
               />
               {isStreaming && streamingContent ? (
-                <div className="min-w-0 max-w-full overflow-hidden rounded-none border-0 bg-transparent px-0 py-0 text-[14px] leading-6 text-on-surface [overflow-wrap:anywhere] prose-sm">
+                <div className={CHAT_ASSISTANT_BODY}>
                   <MessageContent content={streamingContent} />
                   {!activeAgentRunId &&
                     !activeTool &&

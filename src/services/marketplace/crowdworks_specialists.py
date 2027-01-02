@@ -12,7 +12,7 @@ from __future__ import annotations
 import os
 import platform
 import shutil
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -123,93 +123,6 @@ def _config_get(config: Any, dotted: str, default: Any = None) -> Any:
     return default if current in (None, "") else current
 
 
-@dataclass(frozen=True)
-class DevelopmentRunnerPlan:
-    runner: str
-    provider: str | None
-    model: str | None
-    effort: str | None
-    source: str
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "runner": self.runner,
-            "provider": self.provider,
-            "model": self.model,
-            "effort": self.effort,
-            "source": self.source,
-        }
-
-
-def development_harness_settings(
-    config: Any,
-    *,
-    route: Mapping[str, str],
-    workspace_root: Path,
-    repo_root: Path | None = None,
-    role: str | None = None,
-    mode: str | None = None,
-):
-    """Build Agent Harness settings for one client workspace.
-
-    The deployment-owned harness settings (binaries, sandbox, stall timeout)
-    are reused.  Only the model selected by the specialist's AgentRevision
-    role route is layered on top, and repository hooks are dropped because they belong to
-    the AoiTalk worktree lifecycle, not to customer projects.
-    """
-
-    from ...agent_harness.config import AgentHarnessSettings, HarnessHookSettings
-
-    base = AgentHarnessSettings.from_config(
-        config or {}, root_dir=repo_root or Path(__file__).resolve().parents[3]
-    )
-    provider = str(route.get("provider") or "").strip().lower()
-    model = str(route.get("model") or "").strip() or None
-    effort = str(route.get("effort") or "").strip() or None
-    codex = base.codex
-    claude = base.claude
-    if provider == "codex-cli":
-        codex = replace(codex, runner="codex_exec", model=model or codex.model, reasoning_effort=effort or codex.reasoning_effort)
-        # Mutating Operations code workers use the host-authenticated Codex
-        # completion client through LocalAgentTaskRunner.  Planner/reviewer
-        # routes keep the existing prompt-only/native read-only contract.
-        if role == "code_worker" and mode == "mutate":
-            plan = DevelopmentRunnerPlan("local_agent_task", provider, codex.model, codex.reasoning_effort, "deployment_codex_native_worker")
-        else:
-            plan = DevelopmentRunnerPlan("codex_exec", provider, codex.model, codex.reasoning_effort, "agent_revision_route")
-    elif provider == "claude-cli":
-        codex = replace(codex, runner="claude_code")
-        claude = replace(claude, model=model or claude.model, reasoning_effort=effort or claude.reasoning_effort)
-        plan = DevelopmentRunnerPlan("claude_code", provider, claude.model, claude.reasoning_effort, "agent_revision_route")
-    elif provider in {"openai_compatible_local", "ollama"}:
-        # Local OSS routes must use the existing LocalAgentTaskRunner.  Never
-        # translate them into the deployment's Codex/Claude CLI runner: that
-        # would silently execute a different provider/model than the pinned
-        # Operations route.
-        plan = DevelopmentRunnerPlan(
-            "local_agent_task",
-            provider,
-            model,
-            effort,
-            "agent_revision_route",
-        )
-    else:
-        from ..agent_model_routing import AgentModelRouteError
-
-        # A chat/API target is not authority to run a different CLI model.
-        # Keep provider selection and the actual execution backend identical.
-        raise AgentModelRouteError("agent_route_development_provider_unsupported")
-    settings = replace(
-        base,
-        enabled=True,
-        workspace_root=Path(workspace_root),
-        hooks=HarnessHookSettings(),
-        codex=codex,
-        claude=claude,
-    )
-    return settings, plan
-
-
 def _playwright_available() -> bool:
     try:
         import playwright.async_api  # noqa: F401
@@ -232,8 +145,8 @@ def probe_development_environment(config: Any = None) -> dict[str, Any]:
     def has(*names: str) -> bool:
         return any(shutil.which(name) for name in names)
 
-    codex_bin = str(_config_get(config, "agent_harness.codex.bin_path", "codex") or "codex")
-    claude_bin = str(_config_get(config, "agent_harness.claude.bin_path", "claude") or "claude")
+    codex_bin = os.getenv("CODEX_BIN", "codex")
+    claude_bin = os.getenv("CLAUDE_BIN", "claude")
     android_sdk = bool(os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT")) or has("sdkmanager")
     tools = {
         "node": has("node"),
@@ -264,7 +177,7 @@ def probe_development_environment(config: Any = None) -> dict[str, Any]:
     if not tools["headless_browser"]:
         notes.append("ヘッドレスブラウザなし: Web表示確認は未検証になる")
     if not (tools["code_agent_codex"] or tools["code_agent_claude"]):
-        notes.append("コードエージェントCLI(codex/claude)が見つからない: CLI providerの受注後実開発は開始できない（local/OSS providerは別のLocalAgentTaskRunnerを使用）")
+        notes.append("コードエージェントCLI(codex/claude)が見つからない: CLI providerの受注後実開発は開始できない（local/OSS providerは別の Executor を使用）")
     notes.append("顧客本番サーバー・WordPress管理画面・ストアアカウントへの接続は行わない")
     return {"platform": system, "tools": tools, "notes": notes}
 
@@ -272,7 +185,6 @@ def probe_development_environment(config: Any = None) -> dict[str, Any]:
 __all__ = [
     "DEVELOPMENT_CAPABILITIES",
     "DEVELOPMENT_WORKER_KINDS",
-    "DevelopmentRunnerPlan",
     "GENERAL_WORKER_KINDS",
     "LEGACY_WORKER_KIND_ALIASES",
     "SPECIALISTS",
@@ -280,7 +192,6 @@ __all__ = [
     "SpecialistSpec",
     "WORKER_KINDS",
     "WORKER_LABELS",
-    "development_harness_settings",
     "is_development_kind",
     "normalize_worker_kind",
     "probe_development_environment",

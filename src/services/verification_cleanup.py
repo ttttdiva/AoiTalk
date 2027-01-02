@@ -33,9 +33,9 @@ from uuid import UUID, uuid4
 from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from src.runtime_paths import SOURCE_ROOT
 from ..memory.models import (
     AgentRun,
-    AgentRunEdge,
     AgentRunEvent,
     AgentRunToolCall,
     AgentWorkItem,
@@ -43,7 +43,6 @@ from ..memory.models import (
     AppGrant,
     AppJob,
     ConversationArchive,
-    ConversationDispatchOutbox,
     ConversationHistory,
     ConversationMessage,
     ConversationParticipant,
@@ -94,9 +93,6 @@ from ..memory.models import (
     RecordTable,
     RecordView,
     ScopedMemoryJob,
-    SkillProposal,
-    SkillProposalHistory,
-    SkillUsageReceipt,
     Space,
     Task,
     TaskActivity,
@@ -941,7 +937,7 @@ def load_cleanup_manifest(
                     status_code=404,
                 )
             path = (
-                Path(__file__).resolve().parents[2]
+                SOURCE_ROOT
                 / "scripts"
                 / "verification"
                 / "manifests"
@@ -1038,8 +1034,6 @@ _PROJECT_AUXILIARY: tuple[tuple[Any, str], ...] = (
     (ScopedMemoryJob, "project_id"),
     (AgentWorkItem, "project_id"),
     (KnowledgeCaptureCandidate, "project_id"),
-    (SkillProposal, "project_id"),
-    (SkillUsageReceipt, "project_id"),
     (HeartbeatRunState, "project_id"),
     (HeartbeatRunHistory, "project_id"),
     # Notifications may be retained independently by the canonical project
@@ -2750,31 +2744,9 @@ class VerificationCleanupCoordinator:
             frontier = discovered
         graph["agent_runs"] = tuple(sorted(run_id_set))
         if graph["agent_runs"]:
-            edge_rows = [
-                *await _select_models(session, AgentRunEdge, "parent_run_id", graph["agent_runs"]),
-                *await _select_models(session, AgentRunEdge, "child_run_id", graph["agent_runs"]),
-            ]
-            if edge_rows:
-                endpoint_ids = {
-                    *(_ids(getattr(edge, "parent_run_id", None) for edge in edge_rows)),
-                    *(_ids(getattr(edge, "child_run_id", None) for edge in edge_rows)),
-                }
-                endpoint_rows = await _select_models(session, AgentRun, "id", endpoint_ids)
-                endpoint_map = {str(getattr(row, "id", "")): row for row in endpoint_rows}
-                if len(endpoint_map) != len(endpoint_ids) or any(
-                    endpoint_id not in run_id_set
-                    and getattr(endpoint_map.get(endpoint_id), "project_id", None) != project_id
-                    for endpoint_id in endpoint_ids
-                ):
-                    raise VerificationCleanupError(
-                        "agent-run edge crosses a protected boundary",
-                        code="shared_agent_run",
-                        status_code=409,
-                        details={"project_id": str(project_id)},
-                    )
             # Other telemetry/provenance tables may reference an AgentRun via
             # nullable SET NULL FKs.  Rows with an explicit project owner, or
-            # the exact run-scoped event/outbox/edge tables that are purged
+            # the exact run-scoped event/outbox tables that are purged
             # below, are part of this A graph; an unowned external row is a
             # protected-boundary violation rather than an implicit detach.
             try:
@@ -2783,8 +2755,6 @@ class VerificationCleanupCoordinator:
                 run_scoped_tables = {
                     AgentRunEvent,
                     AgentRunToolCall,
-                    ConversationDispatchOutbox,
-                    AgentRunEdge,
                 }
                 for mapper in Base.registry.mappers:
                     model = mapper.class_
@@ -3393,11 +3363,8 @@ class VerificationCleanupCoordinator:
                         discovered.append(row_id)
                 frontier = discovered
             all_run_ids = tuple(dict.fromkeys((*run_ids, *sorted(seen_run_ids - {str(value) for value in run_ids}))))
-            counts["conversation_dispatch_outbox"] = await _delete_where(session, ConversationDispatchOutbox, "run_id", all_run_ids)
             counts["agent_run_events"] = await _delete_where(session, AgentRunEvent, "run_id", all_run_ids)
             counts["agent_run_tool_calls"] = await _delete_where(session, AgentRunToolCall, "run_id", all_run_ids)
-            counts["agent_run_edges"] = await _delete_where(session, AgentRunEdge, "parent_run_id", all_run_ids)
-            counts["agent_run_edges"] += await _delete_where(session, AgentRunEdge, "child_run_id", all_run_ids)
             await session.execute(update(AgentRun).where(AgentRun.id.in_(all_run_ids)).values(root_run_id=None, parent_run_id=None))
             counts["agent_runs"] = await _delete_where(session, AgentRun, "id", all_run_ids)
 
@@ -3486,15 +3453,6 @@ class VerificationCleanupCoordinator:
         if audit_ids:
             counts["context_memory_audits"] = counts.get("context_memory_audits", 0) + await _delete_where(
                 session, ContextMemoryAudit, "id", audit_ids
-            )
-
-        proposal_ids = tuple(graph.get("skill_proposals", ()))
-        if proposal_ids:
-            # Keep this explicit even though the FK is currently CASCADE; it
-            # makes rolling-schema cleanup deterministic and avoids retaining
-            # append-only proposal history for a deleted verification project.
-            counts["skill_proposal_history"] = await _delete_where(
-                session, SkillProposalHistory, "proposal_id", proposal_ids
             )
 
         # AgentWorkItem rows are snapshotted for evidence, but their

@@ -3,7 +3,7 @@
 # docker-compose環境での設定
 # ============================================================================
 
-default_character: project_manager
+default_character: ''
 llm_model: gemini-3-flash-preview
 llm_provider: gemini
 
@@ -24,27 +24,35 @@ sglang:
   reasoning_parser: gemma4
   tool_call_parser: gemma4
 
+# edition:personal begin media
 # ComfyUIのユーザーワークフローは永続化された書き込み領域へ保存
 comfyui:
   workflows_dir: workspaces/comfyui_workflows
   default_workflow: workspaces/comfyui_workflows/aoitalk_auto_sdxl.json
+# edition:personal end media
 
+# edition:personal begin voice
 runtime_feature_permissions:
   allowed_discord_user_ids: []
+# edition:personal end voice
 
 runtime_features:
   web_ui: true
   local_mic: false
   local_speaker: false
   tts: false
+  # edition:personal begin voice
   discord_bot: false
   discord_text: false
   discord_vc_input: false
   discord_vc_output: false
+  # edition:personal end voice
   console_input: false
 
+# edition:personal begin voice
 # 音声デバイス (Docker内では使用しない)
 device_index: 0
+# edition:personal end voice
 
 # 外部LLM設定
 external_llm:
@@ -74,6 +82,7 @@ memory:
   save_function_calls: true
   save_user_messages: true
 
+# edition:personal begin voice
 # Discord設定
 discord:
   default_mode: text
@@ -87,7 +96,9 @@ discord:
     image_timeout_seconds: 15
     max_image_bytes: 10485760
   sync_commands: false
+# edition:personal end voice
 
+# edition:personal begin voice
 # 音声認識設定
 speech_recognition:
   auto_calibrate: true
@@ -108,7 +119,9 @@ speech_recognition:
   min_audio_duration: 0.2
   min_confidence: 0.5
   silence_duration: 1.5
+# edition:personal end voice
 
+# edition:personal begin voice
 # TTS設定 (Docker Compose サービス名を使用)
 tts:
   speed_adjustment: 1.0
@@ -138,6 +151,7 @@ tts_settings:
     repetition_penalty: 1.0
     presence_penalty: 0.0
     frequency_penalty: 0.0
+# edition:personal end voice
 
 # MCPは無効化 (Docker内でのプロセス起動は複雑)
 mcp_enabled: false

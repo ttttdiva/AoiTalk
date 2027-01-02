@@ -28,6 +28,16 @@ function generationTransportIds(event: WSMessage): string[] {
   ].filter((value): value is string => Boolean(value));
 }
 
+function generationRunIds(event: WSMessage): string[] {
+  const data = recordOf(event.data);
+  return [
+    normalizedId(event.agent_run_id) ??
+      normalizedId(data.agent_run_id),
+    normalizedId(event.request_id) ??
+      normalizedId(data.request_id),
+  ].filter((value): value is string => Boolean(value));
+}
+
 function sameGeneration(
   left: GenerationIdentity,
   right: GenerationIdentity,
@@ -41,6 +51,10 @@ function sameGeneration(
 
 type ActiveGenerationEvent = {
   transportIds: Set<string>;
+  // Runs (agent_run_id / request_id) bound to this generation. Local
+  // message ids bound via bindTransportId are matching keys only: they must
+  // never keep a generation alive after its runs have all ended.
+  runIds: Set<string>;
   generation: GenerationIdentity;
 };
 
@@ -65,7 +79,11 @@ export class ConversationGenerationEventGate {
   }
 
   bind(event: WSMessage, generation: GenerationIdentity): void {
-    this.bindTransportIds(generationTransportIds(event), generation);
+    this.bindTransportIds(
+      generationTransportIds(event),
+      generation,
+      generationRunIds(event),
+    );
   }
 
   bindTransportId(
@@ -74,6 +92,13 @@ export class ConversationGenerationEventGate {
   ): void {
     const normalized = normalizedId(transportId);
     this.bindTransportIds(normalized ? [normalized] : [], generation);
+  }
+
+  /** Bind the accepted REST run only while its original generation is active. */
+  bindAcceptedRun(runId: string | null | undefined, generation: GenerationIdentity): void {
+    const id = normalizedId(runId);
+    if (!id || !this.active || !sameGeneration(this.active.generation, generation) || this.retiredIds.has(id)) return;
+    this.bindTransportIds([id], generation, [id]);
   }
 
   matchingTerminal(
@@ -107,6 +132,37 @@ export class ConversationGenerationEventGate {
     }
   }
 
+  /**
+   * Retire only the runs named by one terminal event. Returns true when
+   * other runs are still bound to this generation (the identity and the
+   * stream buffer must stay alive); false when no runs remain and the
+   * caller may tear the generation down. A terminal without any transport
+   * identity ends the whole generation.
+   */
+  completeTransport(event: WSMessage, expected: GenerationIdentity): boolean {
+    const active = this.active;
+    if (!active || !sameGeneration(active.generation, expected)) return false;
+    const endedIds = generationTransportIds(event);
+    if (endedIds.length === 0) {
+      for (const id of active.transportIds) this.retiredIds.add(id);
+      this.active = null;
+    } else {
+      for (const id of endedIds) {
+        active.transportIds.delete(id);
+        this.retiredIds.add(id);
+      }
+      for (const id of generationRunIds(event)) active.runIds.delete(id);
+      if (active.runIds.size === 0) {
+        for (const id of active.transportIds) this.retiredIds.add(id);
+        this.active = null;
+      }
+    }
+    while (this.retiredIds.size > 256) {
+      this.retiredIds.delete(this.retiredIds.values().next().value!);
+    }
+    return this.active !== null;
+  }
+
   reset(): void {
     this.retiredIds.clear();
     this.active = null;
@@ -115,13 +171,16 @@ export class ConversationGenerationEventGate {
   private bindTransportIds(
     transportIds: string[],
     generation: GenerationIdentity,
+    runIds: string[] = [],
   ): void {
     if (this.active && sameGeneration(this.active.generation, generation)) {
       for (const id of transportIds) this.active.transportIds.add(id);
+      for (const id of runIds) this.active.runIds.add(id);
       return;
     }
     this.active = {
       transportIds: new Set(transportIds),
+      runIds: new Set(runIds),
       generation: { ...generation },
     };
   }

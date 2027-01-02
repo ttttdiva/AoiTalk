@@ -3,7 +3,7 @@
 
 llm_provider: openai_compatible_local
 llm_model: google/gemma-4-E4B-it
-default_character: project_manager
+default_character: ''
 openai_compatible_local_base_url: http://gemma-vllm:8000/v1
 
 # The launcher treats these values as the persisted/default contract.  The
@@ -103,10 +103,12 @@ runtime_features:
   local_mic: false
   local_speaker: false
   tts: false
+  # edition:personal begin voice
   discord_bot: false
   discord_text: false
   discord_vc_input: false
   discord_vc_output: false
+  # edition:personal end voice
   console_input: false
 
 mcp_enabled: false
@@ -125,10 +127,10 @@ agents:
     enabled: true
   media:
     enabled: false
-  skills:
-    enabled: true
+  # edition:personal begin media
   spotify:
     enabled: false
+  # edition:personal end media
 
 # Ordinary employee Agents may use this capability only from a native Windows
 # AoiTalk process, and only for the mediated filesystem/RepoMap APIs.  The
@@ -146,6 +148,7 @@ native_employee_execution:
   capability_ttl_seconds: 300
   windows_bindings: {}
 
+# edition:personal begin media
 spotify:
   enabled: false
 
@@ -154,3 +157,4 @@ comfyui:
   enabled: false
   workflows_dir: workspaces/comfyui_workflows
   default_workflow: workspaces/comfyui_workflows/aoitalk_auto_sdxl.json
+# edition:personal end media

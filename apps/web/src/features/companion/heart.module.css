@@ -1,0 +1,73 @@
+.plate {
+  position:absolute;z-index:2;top:72px;left:16px;width:196px;pointer-events:none;
+  display:flex;flex-direction:column;gap:8px;
+}
+/* Over the scenery itself, bright or dark: white with a night-blue edge in both themes. */
+[data-plain] .name {color:var(--foreground);text-shadow:none}
+.name {display:flex;align-items:baseline;gap:8px;padding-left:2px;color:#fff;text-shadow:0 0 3px #0b1836,0 0 6px #0b1836cc,0 1px 14px #0b1836b3}
+.name strong {font-size:25px;line-height:1.2;font-weight:700;letter-spacing:.04em;white-space:nowrap}
+.name span {font-size:12px;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.plate button.card {
+  pointer-events:auto;display:grid;grid-template-columns:minmax(0,1fr);justify-items:stretch;gap:11px;padding:13px 14px 11px;
+  text-align:start;font-weight:400;white-space:normal;
+  border:var(--edge);border-radius:16px;background:var(--glass);backdrop-filter:blur(14px);box-shadow:var(--shadow);
+}
+.plate button.card:disabled {opacity:1;color:inherit}
+.plate button.card:enabled:hover {background:var(--glass-strong)}
+.feeling {display:flex;align-items:center;gap:10px}
+.feeling svg {width:26px;height:26px;color:var(--heart);fill:color-mix(in srgb,var(--heart) 30%,transparent)}
+.feeling:not([data-known]) svg {color:var(--muted-foreground);fill:none}
+.feeling span {display:grid;min-width:0}
+.feeling b {font-size:17px;line-height:1.3}
+.plate small {font-size:11.5px;line-height:1.45;color:var(--muted-foreground)}
+.card dl {display:grid;gap:5px;margin:0}
+.level {display:flex;align-items:center;gap:8px;font-size:12px}
+.level dt {flex:none;color:var(--muted-foreground)}
+.level dd {flex:1;display:flex;align-items:center;gap:8px;margin:0}
+.pips {flex:1;display:grid;grid-template-columns:repeat(5,1fr);gap:3px}
+.pips i {height:6px;border-radius:3px;background:linear-gradient(to right,var(--tone) var(--fill),var(--groove) var(--fill))}
+.level[data-kind=heart] {--tone:var(--heart)}
+.level[data-kind=trust] {--tone:var(--primary)}
+.level b {width:1.7em;text-align:end;font-size:12px;font-weight:600;font-variant-numeric:tabular-nums}
+.level[data-empty] b {color:var(--muted-foreground)}
+.memory {display:grid;gap:3px;border-top:var(--edge);padding-top:9px}
+.memory small {display:flex;align-items:center;justify-content:space-between}
+.memory small i {font-style:normal;font-variant-numeric:tabular-nums}
+/* Always the height of two lines: a longer or shorter memory does not move the plate. */
+.memory q {
+  quotes:none;height:calc(2 * 1.6em);font-size:12.5px;line-height:1.6;overflow:hidden;overflow-wrap:anywhere;
+  display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;
+}
+.memory .from {display:block;height:1.45em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+/* Beside an open panel in a small room, or beside the state sheet, she keeps the space: the plate becomes one line. */
+@container companion (width < 900px) {
+  :global([data-side]) > .plate {top:64px;left:12px;width:auto;flex-direction:row;align-items:center;gap:8px}
+  :global([data-side]) > .plate .name strong {font-size:16px}
+  :global([data-side]) > .plate .name span {display:none}
+  :global([data-side]) > .plate button.card {padding:4px 11px 4px 8px;border-radius:99px}
+  :global([data-side]) > .plate :is(dl,.memory,.feeling small) {display:none}
+  :global([data-side]) > .plate .feeling {gap:5px}
+  :global([data-side]) > .plate .feeling svg {width:16px;height:16px}
+  :global([data-side]) > .plate .feeling b {font-size:13px}
+}
+@container companion (width < 1500px) {
+  :global([data-mind]) > .plate {top:64px;left:12px;width:auto;flex-direction:row;align-items:center;gap:8px}
+  :global([data-mind]) > .plate .name strong {font-size:16px}
+  :global([data-mind]) > .plate .name span {display:none}
+  :global([data-mind]) > .plate button.card {padding:4px 11px 4px 8px;border-radius:99px}
+  :global([data-mind]) > .plate :is(dl,.memory,.feeling small) {display:none}
+  :global([data-mind]) > .plate .feeling {gap:5px}
+  :global([data-mind]) > .plate .feeling svg {width:16px;height:16px}
+  :global([data-mind]) > .plate .feeling b {font-size:13px}
+}
+@container companion (width < 620px) or (height < 500px) {
+  .plate {top:52px;left:8px;width:auto;flex-direction:row;align-items:center;gap:8px}
+  .name strong {font-size:16px}
+  .name span {display:none}
+  .plate button.card {padding:4px 11px 4px 8px;border-radius:99px}
+  .plate :is(dl,.memory,.feeling small) {display:none}
+  .feeling {gap:5px}
+  .feeling svg {width:16px;height:16px}
+  .feeling b {font-size:13px}
+}

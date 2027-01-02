@@ -310,7 +310,7 @@ def public_model_message_metadata(value: Any) -> Any:
     return {
         str(key): public_model_message_metadata(item)
         for key, item in value.items()
-        if key != "reasoning_content"
+        if key not in {"reasoning_content", "reactions"}
     }
 
 

@@ -121,12 +121,6 @@ class DiscordMode(BaseAssistant):
         self._session_reset_epochs: Dict[Tuple[int, int], int] = {}
         self._session_identities: Dict[Tuple[int, int], Tuple[Optional[str], Optional[str]]] = {}
         self._prefill_tasks: set[asyncio.Task] = set()
-        # Scoped Memory extraction is durable but must not block a Discord
-        # reply.  Keep an explicit task ledger so shutdown can cancel/await
-        # processors and replayed message IDs cannot launch duplicate work
-        # while the original processor is still active.
-        self._scoped_memory_tasks: set[asyncio.Task] = set()
-        self._scoped_memory_job_tasks: Dict[str, asyncio.Task] = {}
         self._closed = False
         queue_config = config.get('discord.queue', {}) if config else {}
         if not isinstance(queue_config, dict):
@@ -194,6 +188,14 @@ class DiscordMode(BaseAssistant):
         # recorder.  Keep a response-identity ledger so a retry/wrapper cannot
         # create a second TokenUsage row for one provider response.
         self._recorded_usage_responses: List[Any] = []
+
+    def _init_common_components(self):
+        super()._init_common_components()
+        # Routed clients have no provider memory manager until the first
+        # candidate is leased. Resolve the Discord session before that lease.
+        enable_memory = getattr(self.llm_client, "enable_adapter_memory", None)
+        if callable(enable_memory):
+            enable_memory(self.config)
 
     def _stage(self, stage: str, *, user_id: Any = None, guild_id: Any = None,
                channel_id: Any = None, session_id: Any = None, **extra: Any) -> None:
@@ -924,17 +926,6 @@ class DiscordMode(BaseAssistant):
             await asyncio.gather(*pending_prefills, return_exceptions=True)
         if hasattr(self, "_prefill_tasks"):
             self._prefill_tasks.clear()
-        memory_tasks = tuple(getattr(self, "_scoped_memory_tasks", set()))
-        for task in memory_tasks:
-            if task is not current_task and not task.done():
-                task.cancel()
-        pending_memory = [task for task in memory_tasks if task is not current_task]
-        if pending_memory:
-            await asyncio.gather(*pending_memory, return_exceptions=True)
-        if hasattr(self, "_scoped_memory_tasks"):
-            self._scoped_memory_tasks.clear()
-        if hasattr(self, "_scoped_memory_job_tasks"):
-            self._scoped_memory_job_tasks.clear()
         await self.shutdown_queues()
         self.running = False
         self.guild_contexts.clear()
@@ -969,163 +960,6 @@ class DiscordMode(BaseAssistant):
         if not all(part.strip() for part in parts[1:]):
             return None
         return ":".join(part.strip() for part in parts)
-
-    def _schedule_scoped_memory_job(self, job: Optional[Dict[str, Any]]) -> None:
-        """Process an enqueued job in the background without delaying reply."""
-        if not isinstance(job, dict) or getattr(self, "_closed", False):
-            return
-        job_id = str(job.get("id") or "").strip()
-        if not job_id:
-            return
-        tasks = getattr(self, "_scoped_memory_tasks", None)
-        job_tasks = getattr(self, "_scoped_memory_job_tasks", None)
-        if tasks is None:
-            tasks = self._scoped_memory_tasks = set()
-        if job_tasks is None:
-            job_tasks = self._scoped_memory_job_tasks = {}
-        existing = job_tasks.get(job_id)
-        if existing is not None and not existing.done():
-            return
-        principal = str(job.get("principal_key") or job.get("user_id") or "").strip()
-        task = asyncio.create_task(
-            self._process_scoped_memory_job(job_id, principal=principal)
-        )
-        tasks.add(task)
-        job_tasks[job_id] = task
-
-        def _finished(done: asyncio.Task) -> None:
-            tasks.discard(done)
-            if job_tasks.get(job_id) is done:
-                job_tasks.pop(job_id, None)
-            if done.cancelled():
-                return
-            try:
-                error = done.exception()
-            except asyncio.CancelledError:
-                return
-            if error is not None:
-                logger.warning(
-                    "Discord Scoped Memory processor failed job=%s: %s",
-                    job_id,
-                    error,
-                )
-
-        task.add_done_callback(_finished)
-
-    async def _process_scoped_memory_job(
-        self,
-        job_id: str,
-        *,
-        principal: str,
-    ) -> None:
-        """Claim/process one job, then opportunistically recover older jobs."""
-        try:
-            from ...services.scoped_memory_job_service import (
-                process_pending_scoped_memory_jobs,
-                process_scoped_memory_job,
-            )
-
-            client = getattr(self, "llm_client", None)
-            await process_scoped_memory_job(job_id, llm_client=client)
-            if principal:
-                await process_pending_scoped_memory_jobs(
-                    llm_client=client,
-                    user_id=principal,
-                    limit=3,
-                )
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            # Durable jobs remain pending/failed for the next turn's retry;
-            # extraction failures must never alter a successful Discord reply.
-            logger.warning(
-                "Discord Scoped Memory processor failed job=%s: %s",
-                job_id,
-                exc,
-                exc_info=True,
-            )
-
-    async def _enqueue_scoped_memory_job(
-        self,
-        user_input: str,
-        assistant_response: str,
-        *,
-        user_id: Optional[int],
-        guild_id: Optional[int],
-        session_id: Optional[str],
-        message_id: Optional[str] = None,
-        actor_id: Optional[str] = None,
-    ) -> Optional[Dict[str, Any]]:
-        """Enqueue one durable Scoped Memory extraction request.
-
-        Discord's mode does not use :class:`ResponseHandler`, so successful
-        text and direct-vision turns need this small bridge explicitly.  The
-        job service owns the unique ``message_key`` constraint; callers may
-        safely replay a Discord delivery and receive the existing job row.
-        Failures are deliberately isolated from a successful user response.
-        """
-        if not assistant_response or not user_id or not session_id:
-            return None
-
-        try:
-            durable_session_id = str(uuid.UUID(str(session_id)))
-        except (TypeError, ValueError, AttributeError):
-            # Runtime/session placeholders are not durable conversation rows.
-            # Do not hand them to the job service where they could create a
-            # dead extraction attempt or attach memory to the wrong scope.
-            logger.info(
-                "Skipping Discord Scoped Memory job without durable session guild=%s user=%s session=%s",
-                guild_id,
-                user_id,
-                session_id,
-            )
-            return None
-
-        resolved_actor_id = self._normalize_scoped_memory_actor_id(actor_id)
-        if resolved_actor_id is None:
-            resolved_actor_id = self._build_memory_user_id(user_id, guild_id)
-
-        resolved_message_id = message_id
-        if not resolved_message_id:
-            try:
-                from ...services.turn_context import get_turn_context
-
-                turn = get_turn_context()
-                resolved_message_id = turn.message_id or turn.client_message_id
-            except Exception:
-                resolved_message_id = None
-
-        try:
-            from ...services.scoped_memory_job_service import (
-                enqueue_scoped_memory_job,
-            )
-
-            job = await enqueue_scoped_memory_job(
-                user_id=resolved_actor_id,
-                session_id=durable_session_id,
-                project_id=None,
-                user_input=str(user_input or ""),
-                assistant_response=str(assistant_response),
-                message_id=(
-                    str(resolved_message_id).strip()
-                    if resolved_message_id is not None
-                    else None
-                )
-                or None,
-                privacy_config=getattr(self.llm_client, "config", None),
-                session_context=getattr(self.llm_client, "_privacy_session_context", None),
-                project_metadata=getattr(self.llm_client, "_privacy_project_metadata", None),
-            )
-            self._schedule_scoped_memory_job(job)
-            return job
-        except Exception as exc:
-            logger.warning(
-                "Discord Scoped Memory job enqueue failed session=%s message=%s: %s",
-                session_id,
-                resolved_message_id,
-                exc,
-            )
-            return None
 
     async def process_text(
         self,
@@ -1226,17 +1060,6 @@ class DiscordMode(BaseAssistant):
                 channel_id=channel_id,
                 session_id=session_id,
             )
-
-            if response:
-                await self._enqueue_scoped_memory_job(
-                    text,
-                    response,
-                    user_id=user_id,
-                    guild_id=guild_id,
-                    session_id=session_id,
-                    message_id=message_id,
-                    actor_id=actor_id,
-                )
 
             # 応答を履歴に追加
             if response:
@@ -1489,17 +1312,6 @@ class DiscordMode(BaseAssistant):
                             exc,
                             exc_info=True,
                         )
-
-            if response:
-                await self._enqueue_scoped_memory_job(
-                    f"{text} [画像{len(images_data)}枚]",
-                    response,
-                    user_id=user_id,
-                    guild_id=guild_id,
-                    session_id=session_id,
-                    message_id=message_id,
-                    actor_id=actor_id,
-                )
 
             if response:
                 if 'history_manager' not in context:
@@ -1901,42 +1713,34 @@ class DiscordMode(BaseAssistant):
             
             if use_tools and hasattr(self.llm_client, 'generate_response'):
                 # 既存のLLMマネージャーを使用（ツール対応）
-                # 会話履歴を設定
+                # Use the Discord-owned display history for legacy providers.
+                # The current input is appended by the provider itself.
+                history_manager = context.get('history_manager')
+                messages = history_manager.get_context(
+                    self.config.get('discord.max_history_length', 20)
+                ) if history_manager else []
+                if (
+                    messages
+                    and messages[-1].get('role') == 'user'
+                    and messages[-1].get('content') == text
+                ):
+                    messages = messages[:-1]
+                past = [
+                    {'role': msg['role'], 'content': msg['content']}
+                    for msg in messages
+                    if msg.get('role') in {'user', 'assistant'}
+                ]
                 if hasattr(self.llm_client, 'conversation_history'):
-                    # 最近の会話履歴を設定
-                    self.llm_client.conversation_history = []
-                    
-                    history_manager = context.get('history_manager')
-                    messages = history_manager.get_context(10) if history_manager else []
+                    self.llm_client.conversation_history = past
+                elif self.should_prefill_context_from_memory():
+                    # CLI and routing clients use HistoryManager, not the
+                    # Gemini-style conversation_history list. Without this,
+                    # a fresh provider after restart never sees prefilled rows.
+                    provider_history = getattr(self.llm_client, 'history_manager', None)
+                    if isinstance(provider_history, HistoryManager) and provider_history is not history_manager:
+                        provider_history.history = [dict(msg) for msg in past]
+                        provider_history.model_history = None
 
-                    # ``process_text`` records the current user turn in the
-                    # display history before invoking the provider.  Gemini's
-                    # ``generate_response`` appends ``text`` itself when it
-                    # builds the provider request, so forwarding that newest
-                    # history item would send the current user message twice.
-                    # Keep only the persisted/past transcript here; other
-                    # providers that expose ``conversation_history`` receive
-                    # the same canonical past-only list and append their turn
-                    # according to their own request builder.
-                    if (
-                        messages
-                        and messages[-1].get('role') == 'user'
-                        and messages[-1].get('content') == text
-                    ):
-                        messages = messages[:-1]
-
-                    for msg in messages:
-                        if msg['role'] == 'user':
-                            self.llm_client.conversation_history.append({
-                                'role': 'user',
-                                'content': msg['content']
-                            })
-                        elif msg['role'] == 'assistant':
-                            self.llm_client.conversation_history.append({
-                                'role': 'assistant', 
-                                'content': msg['content']
-                            })
-                
                 # ツール付きで応答生成（非同期呼び出しでイベントループをブロックしない）
                 response = await self._call_llm_generate_response(text)
             else:

@@ -1,15 +1,13 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import useSWR from "swr";
-import { ChevronDown, ChevronUp, Music2 } from "lucide-react";
+import { Music2 } from "lucide-react";
 import { toast } from "sonner";
 import { Badge } from "@/components/ui/badge";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { Checkbox } from "@/components/ui/checkbox";
-import { Label } from "@/components/ui/label";
+import { SettingsInlineNotice, describeSettingsReadError, describeSettingsSaveError } from "@/components/settings/settings-connection";
+import { SettingsDisclosure, SettingsToggleField } from "@/components/settings/settings-disclosure";
 import { Skeleton } from "@/components/ui/skeleton";
-import { HelpPopover } from "@/components/ui/help-popover";
 
 interface SettingsPayload {
   settings?: {
@@ -45,11 +43,11 @@ export function SpotifySection() {
   const [expanded, setExpanded] = useState(false);
   // Spotify設定（サーバー状態）は SWR で管理。取得タイミングは従来どおりマウント時に
   // 駆動するため自動 revalidation は無効化する。取得失敗時は従来同様に直前値を保持する。
-  const stateRef = useRef<SpotifyState>(INITIAL_SPOTIFY_STATE);
-  const { data = INITIAL_SPOTIFY_STATE, mutate: mutateSpotify } = useSWR<SpotifyState>(
+  // A failed read throws, so the section shows 「取得できませんでした」 instead of a switch that looks OFF.
+  const { data = INITIAL_SPOTIFY_STATE, error: spotifyError, mutate: mutateSpotify } = useSWR<SpotifyState>(
     "settings/spotify",
     async () => {
-      try {
+      {
         const payload = await pyFetch<SettingsPayload>("/settings");
         return {
           // Read the v3 location first.  Legacy locations are accepted only
@@ -60,9 +58,6 @@ export function SpotifySection() {
             ?? payload.settings?.spotify?.enabled
             ?? false,
         };
-      } catch (error) {
-        toast.error(error instanceof Error ? error.message : "Spotify設定を取得できませんでした");
-        return stateRef.current;
       }
     },
     {
@@ -74,8 +69,8 @@ export function SpotifySection() {
       dedupingInterval: 0,
     },
   );
-  stateRef.current = data;
   const { enabled } = data;
+  const loadFailed = !!spotifyError;
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
 
@@ -83,6 +78,8 @@ export function SpotifySection() {
     setLoading(true);
     try {
       await mutateSpotify();
+    } catch {
+      // Shown from `spotifyError`.
     } finally {
       setLoading(false);
     }
@@ -108,7 +105,7 @@ export function SpotifySection() {
       });
       toast.success("Spotify設定を保存しました");
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "Spotify設定を保存できませんでした");
+      toast.error(describeSettingsSaveError(error, "Spotify設定を保存できませんでした。"));
       void mutateSpotify();
     } finally {
       setSaving(false);
@@ -116,65 +113,37 @@ export function SpotifySection() {
   }, [mutateSpotify]);
 
   return (
-    <Card size="sm" className="rounded-md border-border dark:border-[#333335] bg-card dark:bg-[#1a1a1b] py-0" data-settings-surface="spotify">
-      <CardHeader
-        className="cursor-pointer select-none border-b border-border dark:border-[#333335] px-3 py-3 transition-colors hover:bg-muted dark:bg-[#242426]"
-        role="button"
-        tabIndex={0}
-        aria-expanded={expanded}
-        data-settings-target-activation="spotify"
-        onClick={() => setExpanded((value) => !value)}
-        onKeyDown={(event) => {
-          if (event.key === "Enter" || event.key === " ") {
-            event.preventDefault();
-            setExpanded((value) => !value);
-          }
-        }}
-      >
-        <CardTitle className="flex items-center justify-between gap-3 text-sm">
-          <span className="flex min-w-0 items-center gap-2">
-            <Music2 className="size-4" />
-            <span>Spotify</span>
-            <Badge variant={enabled ? "default" : "secondary"}>
-              {enabled === null ? "読込中" : enabled ? "ON" : "OFF"}
-            </Badge>
-          </span>
-          {expanded ? <ChevronUp className="size-4" /> : <ChevronDown className="size-4" />}
-        </CardTitle>
-      </CardHeader>
-      {expanded && (
-      <CardContent className="space-y-3 px-3 py-3">
+    <SettingsDisclosure
+      id="spotify"
+      targetId="spotify"
+      title="Spotify"
+      icon={<Music2 className="size-4" />}
+      summary={
+        enabled === null || loadFailed ? null : (
+          <Badge variant={enabled ? "default" : "secondary"}>{enabled ? "ON" : "OFF"}</Badge>
+        )
+      }
+      open={expanded}
+      onOpenChange={setExpanded}
+    >
           {loading ? (
             <Skeleton className="h-8 w-64 rounded" />
+          ) : loadFailed ? (
+            <SettingsInlineNotice
+              tone="error"
+              action={{ label: "再読み込み", onClick: () => void loadSettings() }}
+            >
+              {describeSettingsReadError(spotifyError, "Spotify設定")}
+            </SettingsInlineNotice>
           ) : (
-            <div className="space-y-3">
-              <div className="flex items-start justify-between gap-3 rounded border p-3">
-                <div className="space-y-1">
-                  <div className="inline-flex items-center gap-1">
-                    <Label htmlFor="spotify-enabled" className="text-sm font-medium">
-                      Spotify連携を有効にする
-                    </Label>
-                    <HelpPopover label="Spotify連携を有効にする">Spotifyの検索、再生制御、キーワード検出をアプリ全体で利用します。</HelpPopover>
-                  </div>
-                </div>
-                <div className="flex items-center gap-2">
-                  <Badge variant={enabled ? "default" : "secondary"}>
-                    {enabled === null ? "読込中" : enabled ? "ON" : "OFF"}
-                  </Badge>
-                  <Checkbox
-                    id="spotify-enabled"
-                    checked={enabled === true}
-                    disabled={saving || enabled === null}
-                    onCheckedChange={(value) =>
-                      updateSetting(value === true)
-                    }
-                  />
-                </div>
-              </div>
-            </div>
+            <SettingsToggleField
+              label="Spotify連携を有効にする"
+              help="Spotifyの検索、再生制御、キーワード検出をアプリ全体で利用します。"
+              checked={enabled === true}
+              disabled={saving || enabled === null}
+              onCheckedChange={(value) => void updateSetting(value)}
+            />
           )}
-        </CardContent>
-      )}
-    </Card>
+    </SettingsDisclosure>
   );
 }

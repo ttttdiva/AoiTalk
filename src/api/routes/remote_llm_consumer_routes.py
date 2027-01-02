@@ -6,7 +6,9 @@ import re
 from typing import Any, Callable, Literal, Mapping
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, Path, Query, Request
+from src.api.operations import Operations, Path, Query
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
 from pydantic import BaseModel, ConfigDict, Field
 
 from ...services.remote_consumer_auth import RemoteConsumerAuth, RemoteConsumerAuthUnavailable
@@ -79,7 +81,9 @@ def _map_consumer_exception(exc: Exception) -> HTTPException:
         CLIDevelopmentSessionForbidden,
         CLIDevelopmentSessionNotFound,
     )
+    # edition:personal begin personal-ai
     from ...services.grok_bot_chat_service import GrokBotChatError, GrokBotChatUnavailable
+    # edition:personal end personal-ai
     if isinstance(exc, CLIDevelopmentSessionNotFound):
         return HTTPException(status_code=404, detail={'code': 'consumer_operation_not_found'})
     if isinstance(exc, CLIDevelopmentSessionForbidden):
@@ -91,16 +95,18 @@ def _map_consumer_exception(exc: Exception) -> HTTPException:
     if exc.__class__.__name__ == 'GrokBotChatForbidden' or getattr(exc, 'code', None) == 'CHAT_OWNER_MISMATCH':
         code = exc.code if hasattr(exc, 'code') and re.fullmatch(r'[A-Za-z0-9_]{1,80}', str(exc.code)) else 'forbidden'
         return HTTPException(status_code=403, detail={'code': code})
+    # edition:personal begin personal-ai
     if isinstance(exc, (GrokBotChatError, GrokBotChatUnavailable)):
         code = exc.code if re.fullmatch(r'[A-Za-z0-9_]{1,80}', exc.code) else 'provider_error'
         status = 409 if isinstance(exc, GrokBotChatError) else 503
         return HTTPException(status_code=status, detail={'code': code})
+    # edition:personal end personal-ai
     return HTTPException(status_code=503, detail={'code': 'provider_error'})
 
 
 def create_remote_llm_consumer_router(*, get_current_user: Callable[..., Any],
-                                      service: RemoteLLMConsumers, ticket_auth: RemoteConsumerAuth | None = None) -> APIRouter:
-    router = APIRouter(prefix='/api/remote-llm-consumers', tags=['remote-llm-consumers'])
+                                      service: RemoteLLMConsumers, ticket_auth: RemoteConsumerAuth | None = None) -> Operations:
+    router = Operations(prefix='/api/remote-llm-consumers', tags=['remote-llm-consumers'])
 
     @router.post('/turns', response_model=ConsumerTurnResponse)
     async def turn(body: ConsumerTurnRequest, request: Request) -> dict[str, Any]:

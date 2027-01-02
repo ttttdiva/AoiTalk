@@ -103,6 +103,7 @@ const files = new Set(
 for (const file of listFiles(sourceRoot)) {
   const normalized = path.relative(repoRoot, file).replaceAll(path.sep, "/");
   if (
+    ((normalized.startsWith("src/lib/chat-timeline/") || /^src\/hooks\/use-chat[^/]*\.tsx?$/.test(normalized)) && !/\.test\./.test(normalized)) ||
     normalized.startsWith("src/app/api/tasks/") ||
     normalized.startsWith("src/app/api/time-entries/") ||
     normalized.startsWith("src/app/api/task-occurrences/")
@@ -116,6 +117,10 @@ for (const file of [...files].sort()) {
   const rel = path.relative(repoRoot, file).replaceAll(path.sep, "/");
   const lines = fs.readFileSync(file, "utf8").split(/\r?\n/);
   lines.forEach((line, index) => {
+    if ((rel.startsWith("src/lib/chat-timeline/") || /^src\/hooks\/use-chat[^/]*\.tsx?$/.test(rel)) &&
+        (/\bDate\.parse\s*\(/.test(line) || /\bnew Date\(\s*[^\s)]/.test(line))) {
+      failures.push(`${rel}:${index + 1}: server timestamps must use parseServerTimestamp()`);
+    }
     for (const rule of forbidden) {
       if (rule.pattern.test(line)) {
         failures.push(`${rel}:${index + 1}: ${rule.message}`);

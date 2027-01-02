@@ -1,7 +1,7 @@
 """Runtime feature state for AoiTalk.
 
 Runtime behavior is expressed as explicit input/output adapters so WebUI,
-local audio, and Discord can be reasoned about separately.
+local audio, and bot channels can be reasoned about separately.
 """
 
 from __future__ import annotations
@@ -15,15 +15,22 @@ from .features import Features
 
 
 LOCAL_AUDIO_KEYS = {"local_mic", "local_speaker"}
-DISCORD_AUDIO_KEYS = {"discord_vc_input", "discord_vc_output"}
+# edition:personal begin voice
+DISCORD_AUDIO_KEYS = {
+    "discord_vc_input",
+    "discord_vc_output",
+}
+# edition:personal end voice
 ENTERPRISE_DISABLED_RUNTIME_KEYS = {
     "local_mic",
     "local_speaker",
     "tts",
+    # edition:personal begin voice
     "discord_bot",
     "discord_text",
     "discord_vc_input",
     "discord_vc_output",
+    # edition:personal end voice
 }
 
 
@@ -58,6 +65,7 @@ FEATURE_DEFINITIONS: Dict[str, RuntimeFeatureDefinition] = {
         "読み上げ",
         "Enable text-to-speech synthesis for configured output targets.",
     ),
+    # edition:personal begin voice
     "discord_bot": RuntimeFeatureDefinition(
         "discord_bot",
         "Discord Bot",
@@ -78,6 +86,7 @@ FEATURE_DEFINITIONS: Dict[str, RuntimeFeatureDefinition] = {
         "Discord VC音声出力",
         "Send synthesized speech to Discord voice channels.",
     ),
+    # edition:personal end voice
     "console_input": RuntimeFeatureDefinition(
         "console_input",
         "コンソール入力",
@@ -91,10 +100,12 @@ DEFAULT_RUNTIME_FEATURES: Dict[str, bool] = {
     "local_mic": False,
     "local_speaker": False,
     "tts": False,
+    # edition:personal begin voice
     "discord_bot": False,
     "discord_text": False,
     "discord_vc_input": False,
     "discord_vc_output": False,
+    # edition:personal end voice
     "console_input": True,
 }
 
@@ -141,8 +152,10 @@ class RuntimeFeatureManager:
         output_targets = []
         if features.get("local_speaker") and features.get("tts"):
             output_targets.append("local")
+        # edition:personal begin voice
         if features.get("discord_vc_output") and features.get("discord_bot") and features.get("tts"):
             output_targets.append("discord_vc")
+        # edition:personal end voice
         output_targets.append("web_log")
 
         return {
@@ -161,7 +174,9 @@ class RuntimeFeatureManager:
             "output_adapters": self._output_adapters(features),
             "tts_output_targets": output_targets,
             "local_audio_enabled": self.local_audio_enabled,
+            # edition:personal begin voice
             "discord_enabled": self.discord_enabled,
+            # edition:personal end voice
         }
 
     def update_feature(self, key: str, enabled: bool, *, persist: bool = True) -> Dict[str, Any]:
@@ -192,6 +207,7 @@ class RuntimeFeatureManager:
     @staticmethod
     def _validate_grouped_changes(changes: Dict[str, bool]) -> None:
         """Reject explicit dependency conflicts independent of mapping order."""
+        # edition:personal begin voice
         if changes.get("discord_bot") is False and any(
             changes.get(key) is True
             for key in ("discord_text", "discord_vc_input", "discord_vc_output")
@@ -199,6 +215,8 @@ class RuntimeFeatureManager:
             raise ValueError(
                 "discord_bot cannot be disabled while a Discord adapter is enabled"
             )
+        # edition:personal end voice
+        # edition:personal begin voice
         if changes.get("discord_text") is False and any(
             changes.get(key) is True
             for key in ("discord_vc_input", "discord_vc_output")
@@ -206,6 +224,7 @@ class RuntimeFeatureManager:
             raise ValueError(
                 "discord_text cannot be disabled while a Discord VC adapter is enabled"
             )
+        # edition:personal end voice
         if changes.get("tts") is False and any(
             changes.get(key) is True for key in LOCAL_AUDIO_KEYS
         ):
@@ -218,23 +237,26 @@ class RuntimeFeatureManager:
         Dependency checks must run after all requested changes and their
         enable-side cascades have been applied.  This catches conflicts that
         are implicit in the previous state, such as disabling ``tts`` while a
-        local speaker or Discord VC output remains enabled.
+        local speaker remains enabled. Voice-channel output is independently
+        configured and gated by the master TTS switch at playback time.
         """
         if any(features.get(key) for key in LOCAL_AUDIO_KEYS) and not features.get(
             "tts"
         ):
             raise ValueError("tts cannot be disabled while local audio is enabled")
+        # edition:personal begin voice
         if any(
             features.get(key)
             for key in ("discord_text", "discord_vc_input", "discord_vc_output")
         ) and not features.get("discord_bot"):
             raise ValueError("discord_bot cannot be disabled while a Discord adapter is enabled")
+        # edition:personal end voice
+        # edition:personal begin voice
         if any(features.get(key) for key in ("discord_vc_input", "discord_vc_output")) and not features.get(
             "discord_text"
         ):
             raise ValueError("discord_text cannot be disabled while a Discord VC adapter is enabled")
-        if features.get("discord_vc_output") and not features.get("tts"):
-            raise ValueError("tts cannot be disabled while Discord VC output is enabled")
+        # edition:personal end voice
 
     def snapshot_features(self) -> Dict[str, bool]:
         """Return a detached feature snapshot for route-level compensation."""
@@ -272,9 +294,11 @@ class RuntimeFeatureManager:
     @staticmethod
     def _apply_feature_change(features: Dict[str, bool], key: str, enabled: bool) -> None:
         features[key] = bool(enabled)
+        # edition:personal begin voice
         if key.startswith("discord_") and key != "discord_bot" and enabled:
             features["discord_bot"] = True
             features["discord_text"] = True
+        # edition:personal end voice
         if key in LOCAL_AUDIO_KEYS and enabled:
             features["tts"] = True
 
@@ -294,9 +318,11 @@ class RuntimeFeatureManager:
     def local_audio_enabled(self) -> bool:
         return bool(self._features.get("local_mic") or self._features.get("local_speaker"))
 
+    # edition:personal begin voice
     @property
     def discord_enabled(self) -> bool:
         return bool(self._features.get("discord_bot"))
+    # edition:personal end voice
 
     def feature_enabled(self, key: str) -> bool:
         return bool(self._features.get(key))
@@ -332,20 +358,28 @@ class RuntimeFeatureManager:
             adapters.append("console_text")
         if features.get("local_mic"):
             adapters.append("local_mic")
+        # edition:personal begin voice
         if features.get("discord_bot") and features.get("discord_text"):
             adapters.append("discord_text")
+        # edition:personal end voice
+        # edition:personal begin voice
         if features.get("discord_bot") and features.get("discord_vc_input"):
             adapters.append("discord_vc_audio")
+        # edition:personal end voice
         return adapters
 
     def _output_adapters(self, features: Dict[str, bool]) -> list[str]:
         adapters = ["web_log"]
         if features.get("local_speaker") and features.get("tts"):
             adapters.append("local_speaker")
+        # edition:personal begin voice
         if features.get("discord_bot") and features.get("discord_text"):
             adapters.append("discord_text")
+        # edition:personal end voice
+        # edition:personal begin voice
         if features.get("discord_bot") and features.get("discord_vc_output") and features.get("tts"):
             adapters.append("discord_vc_audio")
+        # edition:personal end voice
         return adapters
 
     def _persist_features(self, features: Dict[str, bool]) -> None:
@@ -375,27 +409,45 @@ class RuntimeFeatureCoordinator:
     def __init__(self, manager: RuntimeFeatureManager) -> None:
         self.manager = manager
         self._lock = asyncio.Lock()
+        self._owner_loop: asyncio.AbstractEventLoop | None = None
+
+    def bind_loop(self) -> None:
+        """Serialize Web and bot mutations on the runtime owner loop."""
+        self._owner_loop = asyncio.get_running_loop()
 
     async def update_features(
         self,
         changes: Dict[str, bool],
         *,
         config: Any,
-        discord_service: Any,
+        **services: Any,
     ) -> Dict[str, Any]:
+        owner = self._owner_loop
+        if owner is not None and owner is not asyncio.get_running_loop():
+            if not owner.is_running():
+                raise RuntimeError("Runtime feature owner loop is not running")
+            future = asyncio.run_coroutine_threadsafe(
+                self.update_features(changes, config=config, **services),
+                owner,
+            )
+            return await asyncio.shield(asyncio.wrap_future(future))
         async with self._lock:
             previous = self.manager.snapshot_features()
             state_updated = False
             try:
                 self.manager.update_features(changes, persist=True)
                 state_updated = True
-                await self._sync_discord_service(config, discord_service)
+                # edition:personal begin voice
+                await self._sync_discord_service(config, services["discord_service"])
+                # edition:personal end voice
                 return self.manager.status()
             except BaseException as exc:
                 if state_updated:
                     try:
                         self.manager.restore_features(previous, persist=True)
-                        await self._sync_discord_service(config, discord_service)
+                        # edition:personal begin voice
+                        await self._sync_discord_service(config, services["discord_service"])
+                        # edition:personal end voice
                     except BaseException as rollback_exc:
                         raise RuntimeFeatureRollbackError(
                             "ランタイム機能の変更と復元に失敗しました。"
@@ -409,14 +461,15 @@ class RuntimeFeatureCoordinator:
         enabled: bool,
         *,
         config: Any,
-        discord_service: Any,
+        **services: Any,
     ) -> Dict[str, Any]:
         return await self.update_features(
             {feature: enabled},
             config=config,
-            discord_service=discord_service,
+            **services,
         )
 
+    # edition:personal begin voice
     async def _sync_discord_service(self, config: Any, discord_service: Any) -> None:
         discord_service.configure(config)
         if self.manager.discord_enabled:
@@ -430,6 +483,7 @@ class RuntimeFeatureCoordinator:
                     or "Discord Bot state change failed"
                 )
             )
+    # edition:personal end voice
 
 
 runtime_feature_coordinator = RuntimeFeatureCoordinator(runtime_feature_manager)

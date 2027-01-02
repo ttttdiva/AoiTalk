@@ -26,6 +26,7 @@ export type CredentialTargetErrorCode =
   | "target_credentials_in_url"
   | "target_query_not_allowed"
   | "identity_probe_failed"
+  | "identity_network_failed"
   | "identity_proof_invalid"
   | "identity_mismatch"
   | "primary_pin_missing"
@@ -288,6 +289,8 @@ export async function assertCredentialTargetIdentity(
           ...probeHeaders,
           "X-AoiTalk-SDK-Gateway": "identity-probe-v1",
         },
+      }).catch((error) => {
+        throw targetError("identity_network_failed", "identity probe network request failed", targetNamespace, error, undefined, true);
       });
       if (response.status === 404 && isPrimary && options.allowLegacyPrimary) {
         if (!(await sameRevision(options.revisionSnapshot, beforeRevision))) {

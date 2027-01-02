@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Mapping
 from uuid import UUID, uuid4
 
+from src.runtime_paths import HOME_ROOT
 from ._muse_pytest_basetemp import PytestBasetempError, resolve_pytest_basetemp
 from .muse_authorized_scope import (
     SCOPE_SCHEMA,
@@ -36,7 +37,7 @@ class MuseAuthorizedScopeRequiresReapproval(MuseAuthorizedScopeStoreError):
 
 
 def repository_root() -> Path:
-    return Path(__file__).resolve().parents[2]
+    return HOME_ROOT
 
 
 def owner_key(owner_id: str) -> str:
@@ -104,20 +105,9 @@ def _record_matches_identity(
 ) -> bool:
     if not isinstance(record, Mapping):
         return False
-    if "binding_snapshot_hash" in record:
-        return all(
-            record.get(key) == value
-            for key, value in identity.as_dict().items()
-        )
-    # Historical records used the AgentRevision UUID and immutable binding
-    # hash under names that implied an ExecutionProfile. Accept only the old
-    # exact identity where those values equal the current AgentRevision pin.
-    return (
-        record.get("owner_id") == identity.owner_id
-        and record.get("agent_id") == identity.agent_id
-        and record.get("agent_revision_id") == identity.agent_revision_id
-        and record.get("execution_profile_id") == identity.agent_revision_id
-        and record.get("execution_profile_revision") == identity.binding_snapshot_hash
+    return all(
+        record.get(key) == value
+        for key, value in identity.as_dict().items()
     )
 
 

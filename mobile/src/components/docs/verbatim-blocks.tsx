@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
+import React, { useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Keyboard, Pressable, StyleSheet, TextInput, View } from "react-native";
 import * as Clipboard from "expo-clipboard";
 import Markdown from "react-native-markdown-display";
@@ -6,10 +6,17 @@ import { Button, IconButton, Text } from "react-native-paper";
 import type { DocsNode } from "../../types/api";
 import { DocBlockDraft, readDocBlock } from "./doc-block-drafts";
 import { showOutlineInputKeyboard } from "./outline-native-keyboard";
+import { getCachedToken, getTokenAuthScope } from "../../lib/auth";
+import { DocBodySelectionContext, docsMarkdownParser } from "./doc-body-selection";
 
 export { readDocBlock } from "./doc-block-drafts";
 export type { DocBlock, DocBlockType } from "./doc-block-drafts";
-export function isDocBlockNode(node: DocsNode): boolean { return readDocBlock(node) !== null; }
+export function isDocBlockNode(node: DocsNode): boolean {
+  const block = readDocBlock(node);
+  // A whitespace-only typed block is residue: treat the node as an ordinary
+  // outline row so its title renders instead of an empty placeholder.
+  return block !== null && block.content.trim() !== "";
+}
 
 type Props = {
   node: DocsNode;
@@ -32,6 +39,12 @@ function DocBlockBody({ node, testIdPrefix = "docs-block", onSaved, readOnly = f
   const [editing, setEditing] = useState(false);
   const [notice, setNotice] = useState("");
   const inputRef = useRef<TextInput | null>(null);
+  const displayRef = useRef<View | null>(null);
+  const selection = useContext(DocBodySelectionContext);
+  const [displayAuth] = useState(() => {
+    const token = selection ? getCachedToken() : null;
+    return token ? getTokenAuthScope(token) : null;
+  });
   const focusPending = useRef(false);
   const nativeFocusIssued = useRef(false);
   const lastEditRequest = useRef(0);
@@ -43,6 +56,13 @@ function DocBlockBody({ node, testIdPrefix = "docs-block", onSaved, readOnly = f
   const canEditRef = useRef(canEdit);
   canEditRef.current = canEdit;
   const block = readDocBlock(node);
+  const blockType = block?.type;
+
+  useLayoutEffect(() => {
+    const anchor = displayRef.current;
+    if (!selection || !blockType || (!editing && !anchor)) return;
+    return selection.register({ node, content: draft.draft, editing, auth: displayAuth, anchor });
+  }, [selection, node, draft.draft, editing, displayAuth, blockType]);
 
   useLayoutEffect(() => {
     draft.update(node, readOnly);
@@ -114,6 +134,7 @@ function DocBlockBody({ node, testIdPrefix = "docs-block", onSaved, readOnly = f
   };
 
   if (!block) return null;
+  if (!editing && !draft.error && draft.draft.trim() === "") return null;
   return (
     <View style={styles.container} testID={`${testIdPrefix}-${node.id}`}>
       <View style={styles.bodyRow}>
@@ -158,17 +179,21 @@ function DocBlockBody({ node, testIdPrefix = "docs-block", onSaved, readOnly = f
           />
         ) : (
           <Pressable
+            ref={displayRef}
+            collapsable={false}
             testID={`${testIdPrefix}-display-${node.id}`}
             accessibilityRole={canEdit ? "button" : undefined}
             accessibilityLabel={`${block.label}${canEdit ? "本文を編集" : "本文"}`}
             onPress={canEdit ? beginEditing : undefined}
+            onLongPress={selection ? (event) => selection.begin(node.id, event.nativeEvent) : undefined}
             style={styles.display}
           >
             {draft.draft === "" ? <Text style={styles.placeholder}>本文を入力</Text>
-              : block.type === "markdown" ? <Markdown style={markdownStyles} onLinkPress={canEdit ? () => { beginEditing(); return false; } : undefined}>{draft.draft}</Markdown>
-                : <Text selectable style={styles.code}>{draft.draft}</Text>}
+              : block.type === "markdown" ? <Markdown markdownit={docsMarkdownParser} style={markdownStyles} onLinkPress={canEdit ? () => { beginEditing(); return false; } : undefined}>{draft.draft}</Markdown>
+                : <Text selectable={!selection} style={styles.code}>{draft.draft}</Text>}
           </Pressable>
         )}
+        {editing || draft.error ? (
         <IconButton
           icon="content-copy"
           size={17}
@@ -178,6 +203,7 @@ function DocBlockBody({ node, testIdPrefix = "docs-block", onSaved, readOnly = f
           accessibilityLabel="本文をコピー"
           onPress={() => void copy()}
         />
+        ) : null}
       </View>
       {editing ? (
         <View style={styles.actions}>
@@ -212,7 +238,9 @@ const markdownStyles = {
   table: { borderWidth: StyleSheet.hairlineWidth, borderColor: "#585b70" },
   th: { backgroundColor: "#313244", color: "#cdd6f4", padding: 5 },
   td: { color: "#cdd6f4", padding: 5 },
+  code_inline: { backgroundColor: "#313244", color: "#cdd6f4", fontFamily: "monospace" },
   code_block: { backgroundColor: "#181825", color: "#cdd6f4", fontFamily: "monospace" },
+  fence: { backgroundColor: "#181825", color: "#cdd6f4", fontFamily: "monospace" },
 } as const;
 
 const styles = StyleSheet.create({

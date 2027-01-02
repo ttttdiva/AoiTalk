@@ -12,8 +12,10 @@ import os
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse
+from src.api.operations import Depends, Application
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import JSONResponse
 
 from ..router_helpers import cookie_auth_dependency
 
@@ -33,7 +35,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def register_capabilities_routes(app: FastAPI, server: "WebChatServer") -> None:
+def register_capabilities_routes(app: Application, server: "WebChatServer") -> None:
     """Capabilities ルートを登録する。"""
     require_auth = cookie_auth_dependency(server._enforce_cookie_auth)
 
@@ -73,6 +75,15 @@ def register_capabilities_routes(app: FastAPI, server: "WebChatServer") -> None:
                 }
         except Exception as exc:
             logger.warning(f"Failed to resolve user for capabilities: {exc}")
+
+        if (
+            request.scope.get("aoitalk.gateway_entry") == "source"
+            and os.getenv("AOITALK_WAN_DIRECT_ENABLED") == "1"
+            and user_summary
+            and user_info.get("_authority_source") == "web_session"
+            and server._get_request_cookie(request, server.next_cookie_name)
+        ):
+            features = {**features, "wan_direct_launch": True}
 
         return JSONResponse(
             {

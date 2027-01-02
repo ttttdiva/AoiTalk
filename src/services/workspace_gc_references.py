@@ -20,6 +20,7 @@ from uuid import UUID
 from sqlalchemy import cast, func, select
 from sqlalchemy.dialects.postgresql import JSONB, JSONPATH
 
+from .app_storage import logical_app_storage_path
 from ..memory.models import (
     AppActionRun,
     AppArtifact,
@@ -27,12 +28,14 @@ from ..memory.models import (
     ConversationMessage,
     FileExplorerBookmark,
     FileExplorerLauncher,
+    # edition:personal begin media
     GeneratedMedia,
+    # edition:personal end media
 )
 from .storage_roots import StorageRoot, read_registry
 
 MAX_QA_MANIFEST_BYTES = 1_048_576
-_QA_DATABASE = re.compile(r"aoitalk_test_employee_[0-9a-f]{32}\Z")
+_QA_DATABASE = re.compile(r"aoitalk_test_agent_[0-9a-f]{32}\Z")
 _PATH_KEYS = {
     "archive_dir",
     "artifact_dir",
@@ -54,6 +57,7 @@ _NAMESPACE_PREFIXES = {
     "_app_instances": "workspace_app_instance",
     "_app_artifacts": "workspace_app_artifact",
     "_app_action_files": "workspace_app_action_files",
+    "_app_action_runs": "workspace_app_run",
 }
 
 
@@ -132,11 +136,11 @@ def load_qa_manifest(path: str | os.PathLike[str], *, repository_root: Path) -> 
     run_id = document.get("run_id")
     database = document.get("database")
     if (
-        document.get("harness") != "ai_employee_qa"
+        document.get("harness") != "ai_agent_qa"
         or document.get("schema") != "public"
         or database != relative.parts[2]
         or not isinstance(run_id, str)
-        or database != "aoitalk_test_employee_" + _uuid_hex(run_id)
+        or database != "aoitalk_test_agent_" + _uuid_hex(run_id)
         or Path(os.path.abspath(Path(str(document.get("output_dir") or "")).expanduser()))
         != manifest_path.parent
         or Path(os.path.abspath(Path(str(document.get("repo") or "")).expanduser())) != repo
@@ -291,9 +295,12 @@ async def load_workspace_reference_inventory(
             select(AppActionRun.id, AppActionRun.app_id, AppActionRun.project_id, AppActionRun.log_path)
         )
     ).all()
+    media_paths: list = []
+    # edition:personal begin media
     media_paths = (
         await session.execute(select(GeneratedMedia.relative_path))
     ).scalars().all()
+    # edition:personal end media
     bookmark_paths = (
         await session.execute(select(FileExplorerBookmark.path))
     ).scalars().all()
@@ -373,6 +380,7 @@ def _classify_path(
         parts = parts[1:]
     if parts and parts[0] == "generated_media":
         return "generated_media", None
+    parts = logical_app_storage_path(parts)
     if parts and parts[0] in _NAMESPACE_PREFIXES:
         return _classify_workspace_relative("/".join(parts))
     return "relative_unclassified", None
@@ -380,6 +388,7 @@ def _classify_path(
 
 def _classify_workspace_relative(relative: str) -> tuple[str, str]:
     parts = tuple(part for part in relative.replace("\\", "/").split("/") if part)
+    parts = logical_app_storage_path(parts)
     category = _NAMESPACE_PREFIXES.get(parts[0], "workspace_other") if parts else "workspace_other"
     if len(parts) >= 2 and parts[0] == "_app_action_files" and parts[1] == "runs":
         category = "workspace_app_run"
@@ -395,6 +404,7 @@ def _collect_namespace_owner_ids(
     user_ids: set[str],
 ) -> None:
     parts = tuple(part for part in relative.split("/") if part)
+    parts = logical_app_storage_path(parts)
     candidates: list[tuple[str, str]] = []
     if len(parts) >= 2 and parts[0] in {"_projects", "_app_instances"}:
         candidates.append(("project", parts[1]))
@@ -429,6 +439,7 @@ def _raw_workspace_relative(value: str, workspace_root: Path) -> str | None:
     parts = tuple(part for part in value.replace("\\", "/").strip("/").split("/") if part)
     if parts and parts[0] in {workspace_root.name, "workspaces"}:
         parts = parts[1:]
+    parts = logical_app_storage_path(parts)
     if parts and parts[0] in _NAMESPACE_PREFIXES:
         return "/".join(parts)
     return None

@@ -4,7 +4,9 @@ from __future__ import annotations
 import asyncio
 import atexit
 import base64
-from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+import hashlib
+from concurrent.futures import Future, ThreadPoolExecutor
 import io
 import json
 import logging
@@ -12,6 +14,7 @@ import math
 import os
 from pathlib import Path
 import queue
+import socket
 import subprocess
 import threading
 import tempfile
@@ -19,8 +22,9 @@ import time
 from typing import Any
 import uuid
 
+from src.runtime_paths import HOME_ROOT
 from ..services.embedding_feature import runtime_embedding_enabled_async
-from ..services.gpu_admission import WAIT_SLICE_SECONDS, get_gpu_admission
+from ..services.gpu_admission import get_gpu_admission
 from .config import EmbeddingConfig
 from .embedding_identity import (
     DIMENSION,
@@ -28,15 +32,145 @@ from .embedding_identity import (
     EMBEDDING_IDENTITY,
     document_input,
 )
+from .embedding_memory_limit import COMMIT_LIMIT_ENV
 from .embedding_text import safe_embedding_request_diagnostics
 from .index_io import run_index_io
 
 logger = logging.getLogger(__name__)
 
+_shared_resource_runtime = None
+# An internal executor result: completion is known, but the public API still
+# returns None for a skipped or rejected encoding request.
+_IPC_SETTLED = object()
+
+def configure_embedding_resource_runtime(runtime):
+    global _shared_resource_runtime
+    if runtime is not None and _shared_resource_runtime is not None and _shared_resource_runtime is not runtime:
+        raise RuntimeError("another embedding resource runtime is active")
+    _shared_resource_runtime = runtime
+    if runtime is not None:
+        _register_embedding_resolver(runtime)
+
+
+def clear_embedding_resource_runtime(runtime):
+    global _shared_resource_runtime
+    if _shared_resource_runtime is runtime:
+        _shared_resource_runtime = None
+
+
+def _register_embedding_resolver(runtime):
+    if not hasattr(runtime, "resolvers") or not hasattr(runtime, "probes"):
+        return
+    if not hasattr(runtime, "_embedding_ipc_futures"):
+        runtime._embedding_ipc_futures = {}
+    if not hasattr(runtime, "_embedding_ipc_requests"):
+        runtime._embedding_ipc_requests = {}
+    if not hasattr(runtime, "_embedding_dead_observed"):
+        runtime._embedding_dead_observed = {}
+    runtime.resolvers[("gpu", "embedding")] = lambda entry, need: EmbeddingGemma2Embedding._resolve_ipc(runtime, entry, need)
+    if not hasattr(runtime, "_embedding_cpu_probe"):
+        original = runtime.probes["cpu"]
+        async def cpu_probe(request, need):
+            entry = ((request.get("evidence") or {}).get("operations") or {}).get(need["resource_id"], {})
+            if entry.get("adapter") != "embedding":
+                return await original(request, need)
+            if entry.get("finished") is True:
+                return True
+            return await EmbeddingGemma2Embedding._resolve_ipc(
+                runtime, entry, {**need, '_request_id': request['id']})
+        runtime._embedding_cpu_probe = cpu_probe
+        runtime.probes["cpu"] = cpu_probe
+
+
+def _settled_ipc(runtime, generation):
+    record = runtime._embedding_ipc_futures.get(generation)
+    if record is None:
+        return False
+    future, fingerprint = record
+    if future is None or not future.done() or future.cancelled():
+        return False
+    try:
+        result = future.result()
+    except Exception:
+        return False
+    return result is _IPC_SETTLED or (
+        isinstance(result, dict) and result.get("ok") is True
+        and result.get("request_id") == generation
+        and result.get("identity") == fingerprint
+    )
+
+
+async def _prune_terminal_ipc(runtime):
+    """Forget local probes only after the durable request is terminal."""
+    from ..memory.models.shared_resources import ResourceRequest
+    tracked = dict(runtime._embedding_ipc_requests)
+    if not tracked:
+        return
+    async with runtime._session() as db:
+        for generation, request_id in tracked.items():
+            row = await db.get(ResourceRequest, request_id)
+            if row is not None and row.state in ("released", "cancelled", "failed"):
+                runtime._embedding_ipc_futures.pop(generation, None)
+                runtime._embedding_dead_observed.pop(generation, None)
+                runtime._embedding_ipc_requests.pop(generation, None)
+
+
+async def _record_worker(section, generation, worker, private_key=None, source_request_id=None):
+    from ..memory.models.shared_resources import ResourceRequest, ResourceEvent
+    if private_key is not None:
+        from ..services.shared_resources.process_tree import observe_job
+        if observe_job(worker) is not False:
+            raise RuntimeError('embedding worker could not be verified while active')
+    async with section.runtime._session() as db:
+        await section.runtime.service._lock(db)
+        row = await db.get(ResourceRequest, section.request_id)
+        evidence = dict(row.evidence or {})
+        operations = dict(evidence.get("operations") or {})
+        entry = dict(operations.get(section.resource_id) or {})
+        if (row.owner != section.owner or row.state not in ("held", "confirming")
+                or (entry.get("identity") or {}).get("generation") != generation):
+            raise RuntimeError("embedding operation changed")
+        entry["worker"] = worker
+        operations[section.resource_id] = entry
+        evidence["operations"] = operations
+        row.evidence = evidence
+        if private_key is not None:
+            source_request_id = row.id
+            db.add(ResourceEvent(request_id=row.id, event='owned_tree_started',
+                                 data={'identity': worker, 'resource_id': section.resource_id}))
+            db.add(ResourceEvent(request_id=row.id, event='owned_tree_private',
+                                 data={'identity': worker, 'key': private_key}))
+        if source_request_id is not None:
+            db.add(ResourceEvent(request_id=row.id, event='embedding_worker_bound',
+                                 data={'identity': worker, 'generation': generation,
+                                       'resource_id': section.resource_id,
+                                       'source_request_id': source_request_id}))
+        await db.commit()
+
+
+async def _finish_cpu_ipc(section, generation):
+    from ..memory.models.shared_resources import ResourceRequest
+    async with section.runtime._session() as db:
+        await section.runtime.service._lock(db)
+        row = await db.get(ResourceRequest, section.request_id)
+        evidence = dict(row.evidence or {})
+        operations = dict(evidence.get("operations") or {})
+        entry = dict(operations.get(section.resource_id) or {})
+        if (row.owner != section.owner or row.state not in ("held", "confirming")
+                or entry.get("adapter") != "embedding"
+                or (entry.get("identity") or {}).get("generation") != generation):
+            raise RuntimeError("embedding operation changed")
+        entry["finished"] = True
+        operations[section.resource_id] = entry
+        evidence["operations"] = operations
+        row.evidence = evidence
+        await db.commit()
+
+
 # Repository boundary, fixed from the real module path at import time.
 # Lifecycle tests replace __file__ to locate a fake worker script; they
 # replace this constant explicitly when they need a fake repository.
-_REPO_ROOT = Path(__file__).resolve().parents[2]
+_REPO_ROOT = HOME_ROOT
 
 # A stopped worker cannot use these scratch directories anymore. If Windows
 # briefly refuses a delete (for example, a scanner still holds a file handle),
@@ -78,21 +212,67 @@ atexit.register(_retry_pending_worker_temp_cleanup)
 # it reports the runtime unavailable (the usual None result, last_error set).
 GPU_ADMISSION_WAIT_SECONDS = 30.0
 
+# A timed-out process is torn down, but immediately reloading the same model
+# for every queued request can keep an unhealthy runtime in a restart loop.
+WORKER_TIMEOUT_RETRY_SECONDS = 60.0
+
 _SAFE_WORKER_REQUEST_ERROR_CODES = frozenset(
-    {"textual_multimodal_placeholder_without_image", "embedding_input_rejected"}
+    {
+        "textual_multimodal_placeholder_without_image",
+        "embedding_input_rejected",
+        "embedding_input_too_large",
+    }
 )
+
+# One text longer than this is cut before it is sent; the worker cuts again at its token limit.
+# A request carries at most this many characters in total (one long text per request), so no
+# request holds more attention work than the worker's own batch budget allows.
+MAX_INPUT_CHARS = 65_536
+REQUEST_CHAR_BUDGET = 65_536
+# An input that has killed the worker this many times is refused locally instead of being sent
+# again: a retry loop must never replay a request that takes the worker (or the machine) down.
+CRASH_REPEAT_LIMIT = 2
+_CRASH_MEMORY = 256
+
+
+class EmbeddingWorkerExited(RuntimeError):
+    """The worker process ended (crash, kill, or the commit limit); carries its exit code."""
+
+    def __init__(self, exit_code: int | None):
+        self.exit_code = exit_code
+        super().__init__("embedding_worker_exited")
+
+
+def _safe_summary(value: Any) -> dict[str, Any]:
+    """Counts the worker reports about a request (never its text)."""
+    raw = value if isinstance(value, dict) else {}
+
+    def number(key):
+        item = raw.get(key)
+        return item if isinstance(item, int) and not isinstance(item, bool) and 0 <= item < 10**9 else None
+
+    return {key: number(key) for key in ("texts", "max_chars", "cut", "max_tokens", "max_sequence_tokens")}
 
 
 class EmbeddingRequestRejectedError(RuntimeError):
     """A worker rejected one request while its private process stayed healthy."""
 
-    def __init__(self, error_code: str, diagnostics: dict[str, Any]):
+    def __init__(
+        self,
+        error_code: str,
+        diagnostics: dict[str, Any],
+        *,
+        error_type: str | None = None,
+        input_summary: dict[str, Any] | None = None,
+    ):
         self.error_code = (
             error_code
             if error_code in _SAFE_WORKER_REQUEST_ERROR_CODES
             else "embedding_input_rejected"
         )
         self.diagnostics = safe_embedding_request_diagnostics(diagnostics)
+        self.error_type = error_type if isinstance(error_type, str) and error_type.isidentifier() else None
+        self.input_summary = _safe_summary(input_summary)
         super().__init__(self.error_code)
 
 
@@ -107,8 +287,15 @@ class EmbeddingGemma2Embedding:
     identity = EMBEDDING_IDENTITY
     fingerprint = EMBEDDING_FINGERPRINT
 
-    def __init__(self, config: EmbeddingConfig):
+    def __init__(self, config: EmbeddingConfig, *, shared_resource_runtime=None):
         self.config = config
+        self.shared_resource_runtime = shared_resource_runtime
+        if shared_resource_runtime is not None:
+            _register_embedding_resolver(shared_resource_runtime)
+        self._owned_tree = None
+        self._resource_submissions = {}
+        self._submission_local = threading.local()
+        self._resolved_device = None
         self.model = None
         self._initialized = False
         self._closed = False
@@ -137,31 +324,53 @@ class EmbeddingGemma2Embedding:
         self.configured_device = config.device
         self.effective_device = None
         self.precision = None
+        # request-input fingerprint -> times it ended the worker process (see CRASH_REPEAT_LIMIT)
+        self._crash_suspects: dict[str, int] = {}
         self.last_error = None
+        self._retry_after = 0.0
         self.metrics = {}
         self._temporary = None
         atexit.register(self.close)
 
     def _settings(self):
         return {
-            "device": self.config.device,
+            "device": self._resolved_device or self.config.device,
             "cache_dir": self.config.cache_dir,
             "local_files_only": self.config.local_files_only,
         }
 
-    def _start(self):
-        if self._closed:
-            raise RuntimeError("embedding_runtime_closed")
-        if self._process is not None and self._process.poll() is None:
-            return
-        self._stop()
-        _retry_pending_worker_temp_cleanup()
-        python = (
+    def _worker_python(self):
+        return (
             Path(self.config.worker_python)
             if self.config.worker_python
             else Path("cache/embeddinggemma2/runtime/venv")
             / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
         )
+
+    def _resolve_auto_device(self):
+        # Use the same interpreter and CUDA check as the isolated worker.
+        python = self._worker_python()
+        result = subprocess.run(
+            [str(python.resolve()), "-c", "import torch; print('cuda' if torch.cuda.is_available() else 'cpu')"],
+            capture_output=True, text=True, check=True, timeout=30,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            env={k: v for k, v in os.environ.items() if k not in {"PYTHONPATH", "PYTHONHOME"}},
+        )
+        device = result.stdout.strip()
+        if device not in {"cpu", "cuda"}:
+            raise RuntimeError("embedding_device_observation_unavailable")
+        return device
+
+    def _start(self):
+        if self._closed:
+            raise RuntimeError("embedding_runtime_closed")
+        submission = getattr(self._submission_local, "value", None)
+        if (self._process is not None and self._process.poll() is None
+                and (submission is None or self._owned_tree is not None)):
+            return
+        self._stop()
+        _retry_pending_worker_temp_cleanup()
+        python = self._worker_python()
         if not python.is_file():
             raise RuntimeError(
                 "Embedding worker environment missing; run scripts/setup_embeddinggemma2_worker.py"
@@ -180,18 +389,34 @@ class EmbeddingGemma2Embedding:
             k: v for k, v in os.environ.items() if k not in {"PYTHONPATH", "PYTHONHOME"}
         }
         env["PYTHONIOENCODING"] = "utf-8"
+        # The worker puts itself under a per-process commit limit (Windows Job Object), so an
+        # oversized request fails alone instead of exhausting the machine's virtual memory.
+        if COMMIT_LIMIT_ENV not in env:
+            limit_gb = float(getattr(self.config, "worker_commit_limit_gb", 16.0))
+            env[COMMIT_LIMIT_ENV] = str(int(limit_gb * 1024**3)) if limit_gb > 0 else "0"
         self._temporary = tempfile.TemporaryDirectory(
             prefix="eg2-worker-", dir=system_temp
         )
         env["AOITALK_EMBEDDING_TMP_DIR"] = self._temporary.name
         script = Path(__file__).with_name("embedding_worker.py")
-        process = subprocess.Popen(
-            [str(python.resolve()), "-u", str(script)],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=self._log,
-            env=env,
-        )
+        args = [str(python.resolve()), "-u", str(script)]
+        options = dict(stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self._log,
+                       env=env, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        if submission is not None:
+            from ..services.shared_resources.process_tree import spawn_owned
+            loop, section, generation = submission
+            async def record(identity):
+                await _record_worker(section, generation, identity)
+            async def record_private(identity, key):
+                await _record_worker(section, generation, identity, key)
+            record._record_private = record_private
+            tree = asyncio.run_coroutine_threadsafe(
+                spawn_owned(args, record=record, **options), loop).result()
+            self._owned_tree = tree
+            tree._embedding_source_request_id = section.request_id
+            process = tree.process
+        else:
+            process = subprocess.Popen(args, **options)
         responses = queue.Queue()
         self._responses = responses
         self._process = process
@@ -203,7 +428,11 @@ class EmbeddingGemma2Embedding:
             except Exception as exc:
                 responses.put(exc)
             finally:
-                responses.put(RuntimeError("embedding_worker_exited"))
+                try:
+                    exit_code = process.wait(timeout=2)
+                except Exception:
+                    exit_code = process.poll()
+                responses.put(EmbeddingWorkerExited(exit_code))
 
         threading.Thread(
             target=reader, name="embeddinggemma2-reader", daemon=True
@@ -228,6 +457,9 @@ class EmbeddingGemma2Embedding:
             for handle in (process.stdin, process.stdout):
                 if handle:
                     handle.close()
+        if self._owned_tree is not None:
+            self._owned_tree.close()
+            self._owned_tree = None
         if self._log:
             self._log.close()
             self._log = None
@@ -239,6 +471,12 @@ class EmbeddingGemma2Embedding:
         if cancelled.is_set():
             raise RuntimeError("embedding_request_cancelled")
         self._start()
+        submission = getattr(self._submission_local, "value", None)
+        if submission is not None and self._owned_tree is not None:
+            loop, section, generation = submission
+            asyncio.run_coroutine_threadsafe(
+                _record_worker(section, generation, self._owned_tree.identity,
+                               source_request_id=getattr(self._owned_tree, '_embedding_source_request_id', None)), loop).result()
         request = {
             "request_id": request_id,
             "identity": self.fingerprint,
@@ -248,7 +486,15 @@ class EmbeddingGemma2Embedding:
         encoded = (json.dumps(request, separators=(",", ":")) + "\n").encode()
         if len(encoded) > 128 * 1024 * 1024:
             raise ValueError("embedding_request_too_large")
-        deadline = time.monotonic() + self.config.request_timeout_seconds
+        # The cold model load is the only slow, disk-bound step. Giving it the
+        # inference deadline kills a start that is still making progress, and
+        # the next request then restarts it from zero (a restart loop).
+        starting = op == "initialize"
+        deadline = time.monotonic() + (
+            self.config.startup_timeout_seconds
+            if starting
+            else self.config.request_timeout_seconds
+        )
         writes = queue.Queue()
         process = self._process
 
@@ -260,6 +506,7 @@ class EmbeddingGemma2Embedding:
             except Exception as exc:
                 writes.put(exc)
 
+        self._submission_local.dispatched = True
         threading.Thread(
             target=write_request, name="embeddinggemma2-writer", daemon=True
         ).start()
@@ -284,7 +531,11 @@ class EmbeddingGemma2Embedding:
                 raise RuntimeError("embedding_request_cancelled")
             if time.monotonic() > deadline:
                 self._stop()
-                raise TimeoutError("embedding_worker_request_timeout")
+                raise TimeoutError(
+                    "embedding_worker_startup_timeout"
+                    if starting
+                    else "embedding_worker_request_timeout"
+                )
             try:
                 response = self._responses.get(
                     timeout=min(0.1, max(0.001, deadline - time.monotonic()))
@@ -292,6 +543,14 @@ class EmbeddingGemma2Embedding:
             except queue.Empty:
                 continue
             if isinstance(response, Exception):
+                if isinstance(response, EmbeddingWorkerExited):
+                    logger.warning(
+                        "EmbeddingGemma 2 worker exited mid-request: op=%s exit_code=%s device=%s precision=%s",
+                        op,
+                        "?" if response.exit_code is None else hex(response.exit_code & 0xFFFFFFFF),
+                        self.effective_device,
+                        self.precision,
+                    )
                 self._stop()
                 raise response
             if (
@@ -305,7 +564,18 @@ class EmbeddingGemma2Embedding:
                     raise EmbeddingRequestRejectedError(
                         response.get("error_code", "embedding_input_rejected"),
                         response.get("diagnostics"),
+                        error_type=response.get("error_type"),
+                        input_summary=response.get("input_summary"),
                     )
+                error_type = response.get("error_type")
+                logger.warning(
+                    "EmbeddingGemma 2 worker error: op=%s error_type=%s device=%s precision=%s input=%s",
+                    op,
+                    error_type if isinstance(error_type, str) and error_type.isidentifier() else None,
+                    self.effective_device,
+                    self.precision,
+                    _safe_summary(response.get("input_summary")),
+                )
                 raise RuntimeError("embedding_worker_runtime_error")
             self.metrics = response.get("metrics", {})
             return response
@@ -313,16 +583,38 @@ class EmbeddingGemma2Embedding:
     def _request_sync(self, op, payload, request_id, cancelled):
         # Serialize terminal close with all worker creation/exchange/teardown.
         with self._lifecycle_lock:
+            submission = self._resource_submissions.get(request_id)
             with self._admission_lock:
                 if self._closed or cancelled.is_set():
-                    return None
+                    return _IPC_SETTLED if submission is not None else None
                 self._active_operation = op
             try:
-                return self._request_sync_owned(op, payload, request_id, cancelled)
+                self._submission_local.value = submission
+                self._submission_local.settled = False
+                self._submission_local.dispatched = False
+                result = self._request_sync_owned(op, payload, request_id, cancelled)
+                if submission is not None and self._submission_local.settled:
+                    return _IPC_SETTLED
+                return result
             finally:
+                self._submission_local.value = None
+                self._submission_local.settled = False
+                self._submission_local.dispatched = False
+                self._resource_submissions.pop(request_id, None)
                 with self._admission_lock:
                     self._active_operation = None
                     self._last_used_at = time.monotonic()
+
+    @staticmethod
+    def _crash_key(op, payload):
+        """Identity of an encode input, to recognise one that keeps killing the worker."""
+        if op not in {"encode", "validate_query"}:
+            return None
+        try:
+            encoded = json.dumps(payload.get("inputs"), sort_keys=True, default=str)
+        except (TypeError, ValueError):
+            return None
+        return hashlib.sha256(f"{op}:{payload.get('mode')}:{encoded}".encode()).hexdigest()
 
     def _accept_initialization(self, response):
         if response.get("dimension") != DIMENSION:
@@ -332,10 +624,16 @@ class EmbeddingGemma2Embedding:
         self._initialized = True
 
     def _request_sync_owned(self, op, payload, request_id, cancelled):
+        started = time.monotonic()
         try:
+            if time.monotonic() < self._retry_after:
+                self.last_error = "embedding_worker_retry_cooldown"
+                self._submission_local.settled = True
+                return None
             if (op == "initialize" and self._initialized
                     and self._process is not None and self._process.poll() is None):
                 return {"ok": True, "dimension": DIMENSION,
+                        "request_id": request_id, "identity": self.fingerprint,
                         "device": self.effective_device, "precision": self.precision}
             if op != "initialize" and (
                 not self._initialized
@@ -348,121 +646,296 @@ class EmbeddingGemma2Embedding:
                     uuid.uuid4().hex,
                     cancelled,
                 ))
-            response = self._exchange(op, payload, request_id, cancelled)
+            crash_key = self._crash_key(op, payload)
+            if crash_key is not None and self._crash_suspects.get(crash_key, 0) >= CRASH_REPEAT_LIMIT:
+                raise EmbeddingRequestRejectedError(
+                    "embedding_input_too_large",
+                    {"mode": payload.get("mode")},
+                    error_type="EmbeddingWorkerExited",
+                    input_summary={"texts": len(payload.get("inputs") or [])},
+                )
+            try:
+                response = self._exchange(op, payload, request_id, cancelled)
+            except EmbeddingWorkerExited:
+                if crash_key is not None:
+                    if len(self._crash_suspects) >= _CRASH_MEMORY:
+                        self._crash_suspects.pop(next(iter(self._crash_suspects)))
+                    self._crash_suspects[crash_key] = self._crash_suspects.get(crash_key, 0) + 1
+                raise
             if op == "initialize":
                 self._accept_initialization(response)
             self.last_error = None
+            self._retry_after = 0.0
             return response
         except EmbeddingRequestRejectedError as exc:
             self.last_error = exc.error_code
             diagnostics = exc.diagnostics
             logger.warning(
-                "EmbeddingGemma 2 request rejected: code=%s mode=%s input_types=%s "
-                "image_count=%d special_token_counts=%s",
+                "EmbeddingGemma 2 request rejected: code=%s error_type=%s mode=%s input_types=%s "
+                "image_count=%d special_token_counts=%s device=%s precision=%s input=%s",
                 exc.error_code,
+                exc.error_type,
                 diagnostics["mode"],
                 diagnostics["input_types"],
                 diagnostics["image_count"],
                 diagnostics["special_token_counts"],
+                self.effective_device,
+                self.precision,
+                exc.input_summary,
             )
             # The worker returned a request-scoped rejection and remains alive.
             # Do not unload/reload the model for a malformed or unrepresentable
             # text input; a later independent request can still use this process.
+            self._submission_local.settled = True
             return None
         except Exception as exc:
             self.last_error = f"{type(exc).__name__}: {exc}"
+            if isinstance(exc, TimeoutError):
+                self._retry_after = time.monotonic() + WORKER_TIMEOUT_RETRY_SECONDS
             self._stop()
-            logger.error("EmbeddingGemma 2 worker unavailable: %s", self.last_error)
+            if not getattr(self._submission_local, "dispatched", False):
+                self._submission_local.settled = True
+            logger.warning(
+                "EmbeddingGemma 2 worker unavailable: op=%s elapsed=%.1fs %s",
+                op,
+                time.monotonic() - started,
+                self.last_error,
+            )
             return None
 
-    def _submit_admitted(self, admission, ticket, op, payload, cancelled):
-        """Register the pending IPC and submit it under the admission lock.
-
-        The GPU ticket was taken in the same critical section, so a lease cannot
-        start draining the runtime between the gate decision and the submission.
-        The ticket and pending marker are released by the worker thread's own
-        completion, never by coroutine unwinding: a cancelled caller must not
-        report the GPU idle while the executor is still inside the IPC call.
-        """
+    def _submit_admitted(self, op, payload, cancelled, request_id=None):
+        """Keep the IPC pending until its executor actually settles."""
         self._cancel_idle_timer_locked()
         self._pending_cancellations.add(cancelled)
         try:
+            request_id = request_id or uuid.uuid4().hex
             future = self._executor.submit(
-                self._request_sync, op, payload, uuid.uuid4().hex, cancelled
+                self._request_sync, op, payload, request_id, cancelled
             )
         except BaseException:
             self._pending_cancellations.discard(cancelled)
             self._schedule_idle_timer_locked()
-            admission.finish_request(ticket)
             raise
 
         def settled(_):
+            self._resource_submissions.pop(request_id, None)
             with self._admission_lock:
                 self._pending_cancellations.discard(cancelled)
                 self._schedule_idle_timer_locked()
-            admission.finish_request(ticket)
 
         future.add_done_callback(settled)
         return future
 
     async def _request(self, op, payload):
-        """Run one admitted IPC request, or refuse it while embedding is OFF.
-
-        The master switch is read *outside* the admission lock and re-checked
-        inside it. An explicit OFF override is authoritative, so an observed
-        True can never overwrite it. A disabled runtime refuses before any GPU
-        ticket is taken or any executor task is submitted: it never queues,
-        loads, or touches the device, and it reports the usual ``None`` result
-        with ``last_error='embedding_disabled'``.
-        """
-        cancelled = threading.Event()
-        admission = get_gpu_admission()
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + GPU_ADMISSION_WAIT_SECONDS
-        while True:
-            # Observational read of the DB-backed flag, outside the lock.
-            observed_enabled = await runtime_embedding_enabled_async()
-            with self._admission_lock:
-                if self._closed:
-                    raise RuntimeError("embedding_runtime_closed")
-                if self._master_override is False or not observed_enabled:
-                    self.last_error = "embedding_disabled"
-                    logger.debug(
-                        "EmbeddingGemma 2 request refused while embedding is "
-                        "disabled: op=%s", op,
-                    )
-                    return None
-                ticket, version = admission.try_admit_request()
-                if ticket is not None:
-                    future = asyncio.wrap_future(
-                        self._submit_admitted(admission, ticket, op, payload, cancelled)
-                    )
-                    break
-            # Deferred by a GPU lease: not a pending IPC, holds no lock and no
-            # worker. Cancelling this wait cannot touch the running process.
-            remaining = deadline - loop.time()
-            if remaining <= 0:
-                self.last_error = "gpu_admission_deferred"
-                logger.warning("EmbeddingGemma 2 request deferred by a GPU lease: op=%s", op)
+        with self._admission_lock:
+            if self._closed:
+                raise RuntimeError("embedding_runtime_closed")
+        # Do not create a resource request when the feature is disabled.
+        if not await runtime_embedding_enabled_async():
+            self.last_error = "embedding_disabled"
+            return None
+        with self._admission_lock:
+            if self._master_override is False:
+                self.last_error = "embedding_disabled"
                 return None
-            await admission.wait_changed(version, min(remaining, WAIT_SLICE_SECONDS))
+        from ..services.shared_resources.boundary import _context, bind_resource_context
+        current = _context.get()
+        job_context = current if current and current[0].get("job_id") else None
+        runtime = (job_context[1] if job_context else
+                   getattr(self, "shared_resource_runtime", None) or _shared_resource_runtime)
+        if runtime is not None:
+            _register_embedding_resolver(runtime)
+            await _prune_terminal_ipc(runtime)
+        # The same Job step must adopt its parked request on the next attempt.
+        operation_id = ("embedding:" + hashlib.sha256(json.dumps(
+            [op, payload], sort_keys=True, separators=(",", ":"), default=str
+        ).encode()).hexdigest()) if job_context else None
+        binding = (nullcontext() if job_context else
+                   bind_resource_context(owner_user_id="embedding", runtime=runtime)
+                   if runtime is not None else nullcontext())
+        device = str(self.config.device or "auto").lower()
+        if device == "auto":
+            device = self._resolved_device or await asyncio.to_thread(self._resolve_auto_device)
+        self._resolved_device = device
+        if op == "initialize":
+            payload = {**payload, "settings": self._settings()}
+        if device == "cpu":
+            if runtime is None:
+                return await self._request_without_section(op, payload, cpu_only=True)
+            import psutil
+            from ..services.shared_resources.boundary import bind_resource_context, resource_section
+            generation = uuid.uuid4().hex
+            identity = {"pid": os.getpid(), "create_time": psutil.Process().create_time(),
+                        "generation": generation}
+            with binding:
+                async with resource_section("cpu", "local", operation_id=operation_id or generation) as section:
+                    return await self._request_with_evidence(op, payload, section, identity, cpu=True)
+        if runtime is None:
+            raise RuntimeError("embedding_gpu_resource_unavailable")
+        index = device.split(":", 1)[1] if device.startswith("cuda:") else "0"
+        if not index.isdigit():
+            raise ValueError("invalid embedding GPU index")
+        from ..services.shared_resources.boundary import bind_resource_context, resource_section
+        from ..memory.models.shared_resources import Resource
+        async with runtime._session() as db:
+            resource = await db.get(Resource, f"gpu:{index}")
+            if resource is None or resource.snapshot_at is None:
+                raise RuntimeError("embedding_gpu_resource_unavailable")
+            baseline = (resource.snapshot or {}).get("free_vram_mb")
+            if baseline is None:
+                raise RuntimeError("embedding_gpu_vram_unavailable")
+        generation = uuid.uuid4().hex
+        import psutil
+
+        identity = {"epoch": get_gpu_admission().boot_id, "generation": generation,
+                    "vram_baseline": baseline,
+                    "owner_process": {"host": socket.gethostname(), "pid": os.getpid(),
+                                      "create_time": psutil.Process().create_time()}}
+        with binding:
+            # Embedding is light work: ask for a quarter of the compute slot, so that other
+            # programs' everyday GPU use (desktop, browser) never holds it back.
+            async with resource_section("gpu", index, operation_id=operation_id or generation,
+                                        needs=[{"resource_id": f"gpu:{index}", "slots": 0.25}]) as section:
+                return await self._request_with_evidence(op, payload, section, identity)
+
+    async def _request_with_evidence(self, op, payload, section, identity, *, cpu=False):
+        runtime = section.runtime
+        generation = identity["generation"]
+        begun = False
+        runtime._embedding_ipc_requests[generation] = section.request_id
         try:
-            try:
-                return await asyncio.shield(future)
-            except asyncio.CancelledError:
-                cancelled.set()
-                # The IPC worker drains/stops before another request can run.
-                while not future.done():
-                    try:
-                        await asyncio.shield(future)
-                    except asyncio.CancelledError:
-                        continue
-                future.result()
-                raise
+            await section.begin_operation(adapter="embedding", identity=identity)
+            begun = True
+            self._resource_submissions[generation] = (asyncio.get_running_loop(), section, generation)
+            return await self._request_without_section(op, payload, request_id=generation)
         finally:
-            with self._admission_lock:
-                self._pending_cancellations.discard(cancelled)
-                self._schedule_idle_timer_locked()
+            # Submission and future registration are one synchronous block.
+            # No future means the call failed or was disabled before dispatch.
+            if generation not in runtime._embedding_ipc_futures:
+                self._resource_submissions.pop(generation, None)
+                unsent = Future()
+                unsent.set_result(_IPC_SETTLED)
+                runtime._embedding_ipc_futures[generation] = (unsent, self.fingerprint)
+            if begun and _settled_ipc(runtime, generation):
+                if cpu:
+                    await _finish_cpu_ipc(section, generation)
+                else:
+                    await section.finish_operation(adapter="embedding", identity=identity, confirmed=True)
+                runtime._embedding_ipc_futures.pop(generation, None)
+
+    @staticmethod
+    async def _resolve_ipc(runtime, entry, need):
+        identity = entry.get("identity") or {}
+        generation = identity.get("generation")
+        record = getattr(runtime, "_embedding_ipc_futures", {}).get(generation)
+        if record is not None:
+            future, _ = record
+            if future is not None and not future.done():
+                return False
+            if _settled_ipc(runtime, generation):
+                return True
+        from ..services.shared_resources.process_tree import observe_job
+        worker = entry.get("worker")
+        owner = identity.get("owner_process")
+        if not worker and owner and owner.get("host") == socket.gethostname():
+            # The worker is recorded before it can run a newly spawned process
+            # or receive input on a resident process. A dead owner with no
+            # binding therefore proves this request never reached the GPU.
+            from ..services.shared_resources.proofs import process_status
+            return (await asyncio.to_thread(process_status, {"processes": [owner]}))[0]
+        from sqlalchemy import select
+        from ..memory.models.shared_resources import Resource, ResourceEvent
+
+        if worker and worker.get('version') == 2 and worker.get('kind') == 'linux-subreaper':
+            async with runtime._session() as db:
+                events = (await db.scalars(select(ResourceEvent).where(
+                    ResourceEvent.event == 'embedding_worker_bound',
+                    ResourceEvent.request_id == need.get('_request_id')))).all()
+                bindings = [event for event in events if isinstance(event.data, dict)
+                            and event.data.get('identity') == worker
+                            and event.data.get('generation') == generation
+                            and event.data.get('resource_id') == need.get('resource_id')]
+                sources = {event.data.get('source_request_id') for event in bindings}
+                if len(sources) != 1 or None in sources:
+                    return False
+                source = sources.pop()
+                started = (await db.scalars(select(ResourceEvent).where(
+                    ResourceEvent.request_id == source,
+                    ResourceEvent.event == 'owned_tree_started'))).all()
+                if not any(isinstance(event.data, dict) and event.data.get('identity') == worker
+                           and event.data.get('resource_id') == need.get('resource_id')
+                           for event in started):
+                    return False
+            observed = await runtime._linux_tree_result(worker, source)
+        else:
+            observed = observe_job(worker) if worker else None
+        if observed is not True:
+            return False
+        if entry.get("kind") == "cpu":
+            return True
+        from datetime import datetime
+        from ..services.shared_resources.capacity import availability, number
+        observed = runtime._embedding_dead_observed.setdefault(generation, datetime.utcnow())
+        async with runtime._session() as db:
+            resource = await db.get(Resource, need.get("resource_id"))
+            if resource is None or resource.snapshot_at is None or resource.snapshot_at < observed:
+                return False
+            snapshot = resource.snapshot or {}
+            free = snapshot.get("free_vram_mb")
+            baseline = identity.get("vram_baseline")
+            if snapshot.get("offline") or not number(free):
+                return False
+            if number(baseline) and free >= baseline:
+                return True
+            if (os.name != "nt" or not worker or worker.get("version") != 1
+                    or worker.get("verified") is not True or not need.get("_request_id") or resource.kind != "gpu"):
+                return False
+            _, unavailable = availability(resource, [], datetime.utcnow(), runtime.service.snapshot_max_age)
+            if unavailable:
+                return False
+            # The verified Windows Job Object has no surviving members.
+            # Match the persisted binding before releasing its reservation.
+            # Admission still uses today's actual free capacity, even when
+            # independent GPU occupants changed it since this IPC started.
+            bindings = (await db.scalars(select(ResourceEvent).where(
+                ResourceEvent.request_id == need["_request_id"],
+                ResourceEvent.event == "embedding_worker_bound",
+            ))).all()
+            return any(isinstance(event.data, dict) and event.data.get("identity") == worker
+                       and event.data.get("generation") == generation
+                       and event.data.get("resource_id") == need["resource_id"] for event in bindings)
+
+    async def _request_without_section(self, op, payload, *, request_id=None, cpu_only=False):
+        """Submit CPU IPC or IPC already protected by the shared section."""
+        if request_id is None and not cpu_only:
+            raise RuntimeError("embedding IPC requires a resource section")
+        cancelled = threading.Event()
+        observed_enabled = await runtime_embedding_enabled_async()
+        with self._admission_lock:
+            if self._closed:
+                raise RuntimeError("embedding_runtime_closed")
+            if self._master_override is False or not observed_enabled:
+                self.last_error = "embedding_disabled"
+                return None
+            submitted = self._submit_admitted(op, payload, cancelled, request_id)
+            from ..services.shared_resources.boundary import _context
+            context = _context.get()
+            runtime = context[1] if context else (getattr(self, "shared_resource_runtime", None) or _shared_resource_runtime)
+            if runtime is not None and request_id is not None:
+                runtime._embedding_ipc_futures[request_id] = (submitted, self.fingerprint)
+            future = asyncio.wrap_future(submitted)
+        try:
+            result = await asyncio.shield(future)
+            return None if result is _IPC_SETTLED else result
+        except asyncio.CancelledError:
+            cancelled.set()
+            # The executor callback owns the pending marker; a stuck transport
+            # leaves the ledger confirming rather than blocking cancellation.
+            try:
+                await asyncio.wait_for(asyncio.shield(future), timeout=2.0)
+            except (asyncio.CancelledError, Exception):
+                pass
+            raise
 
     async def initialize(self):
         if self._closed:
@@ -470,12 +943,41 @@ class EmbeddingGemma2Embedding:
         # Even the warm fast path is admitted and serialized with release.
         return bool(await self._request("initialize", {"settings": self._settings()}))
 
+    @staticmethod
+    def _plan_batches(inputs: list[Any], size: int) -> tuple[list[list[Any]], int]:
+        """Cut over-long texts, then group inputs by count and by total characters."""
+        bounded: list[Any] = []
+        cut = 0
+        for item in inputs:
+            if isinstance(item, str) and len(item) > MAX_INPUT_CHARS:
+                item = item[:MAX_INPUT_CHARS]
+                cut += 1
+            bounded.append(item)
+        batches: list[list[Any]] = []
+        current: list[Any] = []
+        chars = 0
+        for item in bounded:
+            length = len(item) if isinstance(item, str) else 0
+            if current and (len(current) >= size or chars + length > REQUEST_CHAR_BUDGET):
+                batches.append(current)
+                current, chars = [], 0
+            current.append(item)
+            chars += length
+        if current:
+            batches.append(current)
+        return batches, cut
+
     async def _encode(self, inputs: list[Any], *, mode: str):
         if not inputs:
             return []
         vectors = []
-        for offset in range(0, len(inputs), min(32, max(1, self.config.batch_size))):
-            batch = inputs[offset : offset + min(32, max(1, self.config.batch_size))]
+        batches, cut = self._plan_batches(inputs, min(32, max(1, self.config.batch_size)))
+        if cut:
+            logger.info(
+                "EmbeddingGemma 2 input cut before sending: mode=%s texts=%d cut=%d limit_chars=%d",
+                mode, len(inputs), cut, MAX_INPUT_CHARS,
+            )
+        for batch in batches:
             response = await self._request(
                 "encode",
                 {"inputs": batch, "mode": mode, "batch_size": self.config.batch_size},
@@ -503,6 +1005,13 @@ class EmbeddingGemma2Embedding:
                 document_input(text, titles[i] if titles else None)
                 for i, text in enumerate(texts)
             ],
+            mode="document",
+        )
+
+    async def embed_similarity(self, texts: list[str]):
+        """文どうしを比べるためのベクトル。索引の document 形式とは混ぜない。"""
+        return await self._encode(
+            [f"task: sentence similarity | query: {text}" for text in texts],
             mode="document",
         )
 
@@ -854,13 +1363,18 @@ def peek_embedding_runtime():
         return _shared_runtime
 
 
-def get_embedding(config):
+def get_embedding(config, *, shared_resource_runtime=None):
     global _shared_runtime
     with _runtime_lock:
         if _shared_runtime is None or _shared_runtime._closed:
-            _shared_runtime = EmbeddingGemma2Embedding(config)
+            _shared_runtime = EmbeddingGemma2Embedding(config, shared_resource_runtime=shared_resource_runtime)
         elif _shared_runtime.config != config:
             raise RuntimeError(
                 "Conflicting embedding runtime placement; use one common RAG config"
             )
+        if shared_resource_runtime is not None:
+            existing = _shared_runtime.shared_resource_runtime
+            if existing is not None and existing is not shared_resource_runtime:
+                raise RuntimeError("Conflicting embedding resource runtime")
+            _shared_runtime.shared_resource_runtime = shared_resource_runtime
         return _shared_runtime

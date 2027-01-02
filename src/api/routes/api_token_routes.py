@@ -9,8 +9,10 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Optional
 from uuid import UUID
 
-from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse
+from src.api.operations import Depends, Application
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from ..router_helpers import cookie_auth_dependency
@@ -31,7 +33,7 @@ class CreateApiTokenPayload(BaseModel):
     expires_in_days: Optional[int] = Field(default=None, ge=1, le=3650)
 
 
-def register_api_token_routes(app: FastAPI, server: "WebChatServer") -> None:
+def register_api_token_routes(app: Application, server: "WebChatServer") -> None:
     """長期APIトークンの CRUD ルートを登録する。"""
     require_auth = cookie_auth_dependency(server._enforce_cookie_auth)
 

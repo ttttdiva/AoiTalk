@@ -7,9 +7,8 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Checkbox } from "@/components/ui/checkbox";
-import { HelpPopover } from "@/components/ui/help-popover";
-import { SettingsDisclosure } from "./settings-disclosure";
+import { SettingsDisclosure, SettingsToggleField } from "./settings-disclosure";
+import { describeSettingsSaveError } from "@/components/settings/settings-connection";
 
 type BrowserSettings = {
   enabled: boolean;
@@ -72,7 +71,7 @@ export function BrowserAgentSettingsSection() {
       setDraft(null);
       setMessage("ブラウザ操作設定を保存しました");
     } catch (error) {
-      setSaveError(error instanceof Error ? error.message : "保存できませんでした");
+      setSaveError(describeSettingsSaveError(error, "保存できませんでした"));
     } finally {
       setSaving(false);
     }
@@ -98,19 +97,19 @@ export function BrowserAgentSettingsSection() {
         <Button size="sm" variant="outline" onClick={() => void mutate()}>再試行</Button>
       </div> : isLoading ? <p className="text-sm text-muted-foreground">読み込み中...</p> : (
         <form className="space-y-3" onSubmit={(event) => { event.preventDefault(); void save(); }}>
-          <div className="flex max-w-xl items-center justify-between gap-3">
-            <Label htmlFor="browser-agent-enabled">ブラウザ操作を有効にする</Label>
-            <Checkbox id="browser-agent-enabled" checked={settings?.enabled ?? false} disabled={busy} onCheckedChange={(enabled) => change({ enabled: enabled === true })} />
-          </div>
-          <div className="flex max-w-xl items-center justify-between gap-3">
-            <span className="inline-flex items-center gap-1">
-              <Label htmlFor="browser-agent-jev">Jevを優先する</Label>
-              <HelpPopover label="Jevを優先する">
-                専用ブラウザではJevを優先し、無効時は現在のLLMで判断します。通常ブラウザのhelperは判断できない場合に停止します。
-              </HelpPopover>
-            </span>
-            <Checkbox id="browser-agent-jev" checked={settings?.jev_enabled ?? true} disabled={busy} onCheckedChange={(jev_enabled) => change({ jev_enabled: jev_enabled === true })} />
-          </div>
+          <SettingsToggleField
+            label="ブラウザ操作を有効にする"
+            checked={settings?.enabled ?? false}
+            disabled={busy}
+            onCheckedChange={(enabled) => change({ enabled })}
+          />
+          <SettingsToggleField
+            label="Jevを優先する"
+            help="専用ブラウザではJevを優先し、無効時は現在のLLMで判断します。通常ブラウザのhelperは判断できない場合に停止します。"
+            checked={settings?.jev_enabled ?? true}
+            disabled={busy}
+            onCheckedChange={(jev_enabled) => change({ jev_enabled })}
+          />
           <p className="text-xs text-muted-foreground" role="status">
             {current?.jev_configured ? "Jevキー設定済み。" : "Jevキー未設定。"}
           </p>
@@ -119,11 +118,12 @@ export function BrowserAgentSettingsSection() {
             <p>操作するPCでポータブルBridgeを起動します。そのPCの既存Edgeタブとログイン状態を利用します。</p>
             <a className="underline" href="#pc-bridge">PC接続を開く</a>
           </div>
-          <div className="flex max-w-xl items-center justify-between gap-3">
-            <Label htmlFor="browser-agent-dedicated">専用ブラウザを利用する</Label>
-            <Checkbox id="browser-agent-dedicated" checked={settings?.dedicated_enabled ?? false}
-              disabled={busy || !settings?.enabled} onCheckedChange={(value) => change({ dedicated_enabled: value === true })} />
-          </div>
+          <SettingsToggleField
+            label="専用ブラウザを利用する"
+            checked={settings?.dedicated_enabled ?? false}
+            disabled={busy || !settings?.enabled}
+            onCheckedChange={(value) => change({ dedicated_enabled: value })}
+          />
           <details className="text-sm">
             <summary className="cursor-pointer text-muted-foreground">実行上限</summary>
             <div className="mt-2 flex flex-wrap gap-3">

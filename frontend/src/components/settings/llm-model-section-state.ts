@@ -2,6 +2,9 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
+import { describeSettingsSaveError } from "./settings-connection";
+import { FREE_CLOUD_KEY_SAVED_EVENT } from "./free-cloud-settings";
+import { isFreeCloudProvider } from "@/lib/free-cloud-providers";
 import { useConfirm } from "@/hooks/use-confirm";
 import {
   filterAvailableProviders,
@@ -10,10 +13,10 @@ import {
   resolveEffectiveProviderId,
 } from "@/lib/llm-provider-visibility";
 import {
-  buildClassDraft, buildProjectAutomationDraft, defaultModeForOptions, modelOptionSettings,
-  providerSelection, pyFetch, reasoningEffortOptionsForModel, MODEL_PAGE_SIZE,
+  buildClassDraft, buildProjectAutomationDraft, defaultModeForOptions,
+  providerSelection, pyFetch, MODEL_PAGE_SIZE,
   CONNECTION_SETTINGS_PROVIDERS, REASONING_EFFORT_PROVIDERS,
-  type LlmEngineResponse, type LlmModelCatalogResponse,
+  type LlmModelCatalogResponse, type LlmProviderSettingsResponse,
   type LlmProviderCatalog, type ModelClassDraft, type ModelRouteSettings,
   type OllamaDeleteResponse, type OllamaPullTask, type ProviderDraft, type ProviderSettingsDraft,
   type SettingsPayload, type SpeechRecognitionSettings, type MageVLSettings,
@@ -28,6 +31,8 @@ import {
   cloudAdvisorProviderOptions,
 } from "./llm-model-section-types";
 
+import { settingsReasoningEffortOptions } from "./llm-engine-request";
+
 const UNSUPPORTED_CLIP_INGEST_PROVIDERS = new Set(["claude", "grok"]);
 const LOCAL_RUNTIME_STARTUP_POLL_MS = 5000;
 
@@ -37,6 +42,7 @@ export type RoutingSaveScope =
   | "audio"
   | "video"
   | "clip_ingest"
+  | "clip_ingest_strong"
   | "project_automation";
 
 export function activeLocalRuntimeTaskFromStatus(
@@ -61,29 +67,6 @@ export function canCancelLocalRuntimeTask(
   );
 }
 
-function settingsReasoningEffortOptions(
-  provider: LlmProviderCatalog | null | undefined,
-  modelId: string,
-): string[] {
-  // The generic local-model endpoint still uses its fast/thinking response
-  // mode.  Only profile metadata (model or provider settings) opts a local
-  // model into the managed Qwen3.8 effort selector and save payload.
-  if (provider?.id === "openai_compatible_local") {
-    const model = provider.models.find((item) => item.id === modelId);
-    const modelHasProfileContract = Boolean(
-      model?.reasoning_effort_default && model?.reasoning_effort_wire,
-    );
-    if (modelHasProfileContract && model?.reasoning_effort_options?.length) {
-      return model.reasoning_effort_options;
-    }
-    const settings = provider.settings;
-    const settingsHaveProfileContract = Boolean(
-      settings?.reasoning_effort_default && settings?.reasoning_effort_wire,
-    );
-    return settingsHaveProfileContract ? settings?.reasoning_effort_options ?? [] : [];
-  }
-  return reasoningEffortOptionsForModel(provider, modelId);
-}
 
 export function buildClipIngestDraft(
   route: (ModelRouteSettings & { base_url?: string; api_key?: string }) | undefined,
@@ -105,13 +88,16 @@ export function useLlmModelSection() {
   const [provider, setProvider] = useState("gemini");
   const [model, setModel] = useState("");
   const [customModel, setCustomModel] = useState("");
-  // 「カスタム」を明示選択したprovider。選択状態の変更・保存成功・provider変更で解除する。
+  // 「カスタム」を明示選択したprovider。選択状態の変更・provider変更で解除する。
   const [customPickedProvider, setCustomPickedProvider] = useState<string | null>(null);
   const [providerDrafts, setProviderDrafts] = useState<Record<string, ProviderDraft>>({});
   const [loading, setLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [engineChangeError, setEngineChangeError] = useState<string | null>(null);
+  const [connectionError, setConnectionError] = useState<string | null>(null);
+  // A failed read of the model list: the first load, or a refresh of one provider's candidates.
+  const [catalogError, setCatalogError] = useState<{ kind: "load" | "refresh"; provider: string | null } | null>(null);
+  const [settingsReadError, setSettingsReadError] = useState(false);
   const [localRuntimeStatus, setLocalRuntimeStatus] = useState<LocalRuntimeStatus | null>(null);
   const [localRuntimeTask, setLocalRuntimeTask] = useState<LocalRuntimeTask | null>(null);
   const [localRuntimeLoading, setLocalRuntimeLoading] = useState(false);
@@ -119,7 +105,6 @@ export function useLlmModelSection() {
   const localRuntimePollSeqRef = useRef(0);
   const localRuntimePrepareRef = useRef<number | null>(null);
   const localRuntimeStartupPollInFlightRef = useRef(false);
-  const localRuntimeActivationRef = useRef<string | null>(null);
   const [pulling, setPulling] = useState(false);
   const [pullInput, setPullInput] = useState("gpt-oss:20b");
   const [task, setTask] = useState<OllamaPullTask | null>(null);
@@ -160,7 +145,7 @@ export function useLlmModelSection() {
   const [imageMode, setImageMode] = useState<"auto" | "always" | "off">("auto");
   const [videoMode, setVideoMode] = useState<"auto" | "off">("auto");
   const [routingDetailsOpen, setRoutingDetailsOpen] = useState(false);
-  const [modelTab, setModelTab] = useState<"language" | "vision" | "audio" | "video" | "clip_ingest" | "project_automation">("language");
+  const [modelTab, setModelTab] = useState<"language" | "vision" | "audio" | "video" | "clip_ingest" | "clip_ingest_strong" | "project_automation">("language");
   const [speechRecognition, setSpeechRecognition] = useState<SpeechRecognitionSettings>({});
   const [mageVl, setMageVl] = useState<MageVLSettings>({
     enabled: true,
@@ -176,11 +161,12 @@ export function useLlmModelSection() {
     max_pixels: 150000,
     max_new_tokens: 256,
   });
-  const [classDrafts, setClassDrafts] = useState<Record<"vision" | "audio" | "video" | "clip_ingest", ModelClassDraft>>({
+  const [classDrafts, setClassDrafts] = useState<Record<"vision" | "audio" | "video" | "clip_ingest" | "clip_ingest_strong", ModelClassDraft>>({
     vision: { ...buildClassDraft(undefined, undefined), inherit: true },
     audio: { ...buildClassDraft(undefined, undefined), engine: "speech_recognition" },
     video: { ...buildClassDraft(undefined, undefined), provider: "mage_vl", model: "microsoft/Mage-VL", inherit: false },
     clip_ingest: { ...buildClassDraft(undefined, undefined), inherit: true },
+    clip_ingest_strong: { ...buildClassDraft(undefined, undefined), inherit: true },
   });
   const [projectAutomationDraft, setProjectAutomationDraft] = useState<ModelClassDraft>(
     () => buildProjectAutomationDraft(undefined, undefined),
@@ -353,8 +339,12 @@ export function useLlmModelSection() {
         setCustomModel(selection.customModel);
         setCustomPickedProvider(null);
       }
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : "モデル一覧を取得できませんでした");
+      setCatalogError(null);
+    } catch {
+      // A failed read is shown where the list is, quietly; the last list (if any) stays on screen.
+      setCatalogError(refresh
+        ? { kind: "refresh", provider: refreshProvider ?? null }
+        : { kind: "load", provider: null });
     } finally {
       setLoading(false);
       setRefreshing(false);
@@ -450,9 +440,7 @@ export function useLlmModelSection() {
           ...current,
           model_root: "",
         }));
-        const message = error instanceof Error
-          ? error.message
-          : "llama.cpp model rootを取得できませんでした";
+        const message = describeSettingsSaveError(error, "llama.cpp model rootを取得できませんでした");
         setLlamaCppModelRootError(message);
       })
       .finally(() => {
@@ -486,7 +474,6 @@ export function useLlmModelSection() {
     const sequence = ++localRuntimePollSeqRef.current;
     const isCurrentSequence = () => localRuntimePollSeqRef.current === sequence;
     localRuntimePrepareRef.current = null;
-    localRuntimeActivationRef.current = null;
     setLocalRuntimeTask(null);
     setLocalRuntimeStatus(null);
     setLocalRuntimePreparing(false);
@@ -540,7 +527,8 @@ export function useLlmModelSection() {
         }
 
         if (nextTask.error || nextTask.status === "failed") {
-          throw new Error(nextTask.reason || nextTask.error || "ローカルruntimeの準備に失敗しました");
+          // A Japanese reason from the server is kept; English runner output is not shown.
+          throw new Error(describeSettingsSaveError(new Error(nextTask.reason || nextTask.error || ""), "ローカルの実行環境を準備できませんでした"));
         }
         const refreshedStatus = await pyFetch<LocalRuntimeStatus>(statusPath);
         if (isCurrentSequence() && matchesSelection(refreshedStatus)) {
@@ -548,10 +536,8 @@ export function useLlmModelSection() {
         }
       } catch (error) {
         if (!isCurrentSequence()) return;
-        const message = error instanceof Error
-          ? error.message
-          : "ローカルruntimeの状態を取得できませんでした";
-        setEngineChangeError(message);
+        const message = describeSettingsSaveError(error, "ローカルruntimeの状態を取得できませんでした");
+        setConnectionError(message);
         toast.error(message);
       } finally {
         if (isCurrentSequence()) {
@@ -658,7 +644,7 @@ export function useLlmModelSection() {
         setTask(next);
         if (next.done) {
           setPulling(false);
-          if (next.error) toast.error(next.error);
+          if (next.error) toast.error(`${next.model} をダウンロードできませんでした`);
           else {
             toast.success(`${next.model} をダウンロードしました`);
             void loadCatalog(false);
@@ -666,13 +652,15 @@ export function useLlmModelSection() {
         }
       } catch (error) {
         setPulling(false);
-        toast.error(error instanceof Error ? error.message : "Ollama pull 状態を取得できませんでした");
+        void error;
+        toast.error("ダウンロードの状況を取得できませんでした");
       }
     }, 1000);
     return () => window.clearInterval(interval);
   }, [loadCatalog, task]);
 
-  const saveModelSelection = useCallback(async (
+  // 選択中providerの接続設定だけを保存する。会話のモデル（主モデル）は変えない。
+  const saveProviderSettings = useCallback(async (
     nextProvider: string,
     nextModel: string,
     settings?: ProviderSettingsDraft,
@@ -682,13 +670,13 @@ export function useLlmModelSection() {
     if (!nextProvider || !trimmedModel) return;
     const activeLocalTask = localRuntimeTask && !localRuntimeTask.done;
     if ((localRuntimePreparing || activeLocalTask) && !refreshRuntime) {
-      const message = "ローカルruntime準備中はモデル設定を保存できません。完了またはキャンセルしてください";
-      setEngineChangeError(message);
+      const message = "ローカルruntime準備中は接続設定を保存できません。完了またはキャンセルしてください";
+      setConnectionError(message);
       toast.error(message);
       return;
     }
     setSaving(true);
-    setEngineChangeError(null);
+    setConnectionError(null);
     try {
       const payload: Record<string, unknown> = {
         provider: nextProvider,
@@ -705,31 +693,25 @@ export function useLlmModelSection() {
         }
       }
       if (refreshRuntime) payload.refresh_runtime = true;
-      const data = await pyFetch<LlmEngineResponse>("/llm/engine", {
+      const data = await pyFetch<LlmProviderSettingsResponse>("/llm/provider-settings", {
         method: "POST",
         body: JSON.stringify(payload),
       });
-      setProvider(data.provider);
-      setModel(data.model);
-      setCustomModel("");
-      setCustomPickedProvider(null);
-      setProviderDrafts((current) => ({
-        ...current,
-        [data.provider]: { model: data.model, customModel: "" },
-      }));
+      if (nextProvider === "hiapi" && settings?.api_key?.trim()) window.dispatchEvent(new Event("hiapi-key-saved"));
+      if (isFreeCloudProvider(nextProvider)) window.dispatchEvent(new Event(FREE_CLOUD_KEY_SAVED_EVENT));
       setCatalog((currentCatalog) => currentCatalog
         ? {
           ...currentCatalog,
-          current: { provider: data.provider, model: data.model },
-          ...(Object.prototype.hasOwnProperty.call(data, "deployment")
-            ? { deployment: data.deployment ?? null }
-            : {}),
-          providers: currentCatalog.providers.map((item) => item.id === data.provider
-            ? {
+          providers: currentCatalog.providers.map((item) => {
+            if (item.id !== nextProvider) return item;
+            // 主モデルのproviderでは<provider>.modelを書き換えないので、候補の既定は動かさない。
+            const remembersModel = currentCatalog.current.provider !== nextProvider;
+            return {
               ...item,
               settings: settings
                 ? {
                   ...item.settings,
+                  ...(settings.api_key?.trim() ? { api_key_configured: true } : {}),
                   ...(settings.reasoning_effort !== undefined
                     ? { reasoning_effort: settings.reasoning_effort }
                     : {}),
@@ -752,88 +734,36 @@ export function useLlmModelSection() {
                     : {}),
                 }
                 : item.settings,
-              configured_model: data.model,
-              models: item.models.some((option) => option.id === data.model)
-                ? item.models
-                : [
-                  {
-                    id: data.model,
-                    label: data.model,
-                    custom_current: true,
-                    source: "provider-configured",
-                    source_label: "現在の設定",
-                  },
-                  ...item.models,
-                ],
-            }
-            : item),
+              ...(remembersModel
+                ? {
+                  configured_model: trimmedModel,
+                  models: item.models.some((option) => option.id === trimmedModel)
+                    ? item.models
+                    : [
+                      {
+                        id: trimmedModel,
+                        label: trimmedModel,
+                        custom_current: true,
+                        source: "provider-configured",
+                        source_label: "現在の設定",
+                      },
+                      ...item.models,
+                    ],
+                }
+                : {}),
+            };
+          }),
         }
         : currentCatalog);
-      toast.success(data.message || "言語モデルを保存しました");
+      toast.success(data.message || "接続設定を保存しました");
     } catch (error) {
-      const message = error instanceof Error ? error.message : "言語モデルを保存できませんでした";
-      setEngineChangeError(message);
+      const message = describeSettingsSaveError(error, "接続設定を保存できませんでした");
+      setConnectionError(message);
       toast.error(message);
     } finally {
       setSaving(false);
     }
   }, [localRuntimePreparing, localRuntimeTask]);
-
-  useEffect(() => {
-    const targetModel = selectedModelId.trim();
-    const statusRuntime = String(localRuntimeStatus?.runtime ?? "").trim().toLowerCase();
-    const targetKey = selectedManagedRuntime && targetModel
-      ? `${selectedManagedRuntime}:${targetModel}`
-      : "";
-    const statusMatchesSelection = Boolean(
-      targetKey
-        && (localRuntimeStatus?.prepared || (statusRuntime === "strata" && localRuntimeStatus?.status === "external" && localRuntimeStatus?.server?.ready))
-        && localRuntimeStatus.model.trim() === targetModel
-        && statusRuntime === selectedManagedRuntime,
-    );
-    if (!statusMatchesSelection) return;
-
-    if (
-      current?.provider === "openai_compatible_local"
-      && current.model === targetModel
-    ) {
-      localRuntimeActivationRef.current = null;
-      return;
-    }
-    if (
-      saving
-      || localRuntimePreparing
-      || localRuntimeActivationRef.current === targetKey
-    ) {
-      return;
-    }
-
-    localRuntimeActivationRef.current = targetKey;
-    const targetOption = selectedProvider?.models.find((item) => item.id === targetModel);
-    const effortOptions = settingsReasoningEffortOptions(selectedProvider, targetModel);
-    const selectedEffort = effortOptions.length
-      ? defaultModeForOptions(
-        effortOptions,
-        targetOption?.reasoning_effort_default
-          ?? selectedProvider?.settings?.reasoning_effort_default
-          ?? reasoningEffort,
-      )
-      : "";
-    void saveModelSelection("openai_compatible_local", targetModel, {
-      ...(modelOptionSettings(targetOption) ?? {}),
-      ...(selectedEffort ? { reasoning_effort: selectedEffort } : {}),
-    });
-  }, [
-    current,
-    localRuntimePreparing,
-    localRuntimeStatus,
-    reasoningEffort,
-    saveModelSelection,
-    saving,
-    selectedManagedRuntime,
-    selectedModelId,
-    selectedProvider,
-  ]);
 
   const startLocalRuntimePrepare = useCallback(async (strataRequest?: StrataSetupRequest) => {
     const targetModel = selectedModelId.trim();
@@ -851,7 +781,6 @@ export function useLlmModelSection() {
       && localRuntimeStatus.model.trim() === targetModel
       && String(localRuntimeStatus.runtime ?? "").trim().toLowerCase() === runtime
     ) {
-      localRuntimeActivationRef.current = null;
       setLocalRuntimeStatus({ ...localRuntimeStatus });
       return;
     }
@@ -860,7 +789,7 @@ export function useLlmModelSection() {
     localRuntimePrepareRef.current = sequence;
     setLocalRuntimePreparing(true);
     setLocalRuntimeLoading(false);
-    setEngineChangeError(null);
+    setConnectionError(null);
 
     const statusPath = `/llm/local-runtime/status?${new URLSearchParams({
       model: targetModel,
@@ -910,7 +839,7 @@ export function useLlmModelSection() {
           // OpenAI client keeps its constructor URL. Re-apply the same model
           // through the transactional engine route so the client, owned
           // process and lease boundary follow the new Strata settings.
-          await saveModelSelection(
+          await saveProviderSettings(
             "openai_compatible_local",
             targetModel,
             undefined,
@@ -962,10 +891,8 @@ export function useLlmModelSection() {
       }
     } catch (error) {
       if (!isCurrentSequence()) return;
-      const message = error instanceof Error
-        ? error.message
-        : "ローカルruntimeの準備に失敗しました";
-      setEngineChangeError(message);
+      const message = describeSettingsSaveError(error, "ローカルruntimeの準備に失敗しました");
+      setConnectionError(message);
       toast.error(message);
     } finally {
       if (localRuntimePrepareRef.current === sequence) {
@@ -978,7 +905,7 @@ export function useLlmModelSection() {
     localRuntimeTask,
     current,
     saving,
-    saveModelSelection,
+    saveProviderSettings,
     selectedManagedRuntime,
     selectedModelId,
   ]);
@@ -1012,50 +939,61 @@ export function useLlmModelSection() {
       }
     } catch (error) {
       if (localRuntimePollSeqRef.current !== sequence) return;
-      const message = error instanceof Error
-        ? error.message
-        : "ローカルruntime準備をキャンセルできませんでした";
-      setEngineChangeError(message);
+      const message = describeSettingsSaveError(error, "ローカルruntime準備をキャンセルできませんでした");
+      setConnectionError(message);
       toast.error(message);
     }
   }, [localRuntimeStatus, localRuntimeTask, selectedModelId]);
 
+  const percent = Math.max(0, Math.min(100, task?.percent ?? 0));
+  const hasProviderSettings = Boolean(selectedProvider?.settings && Object.keys(selectedProvider.settings).length > 0);
+  const showConnectionSettings = CONNECTION_SETTINGS_PROVIDERS.has(provider);
+  const selectedReasoningEffortOptions = settingsReasoningEffortOptions(
+    selectedProvider,
+    selectedModelId,
+  );
+  // Managed Qwen3.8 local profiles opt into the catalog-driven effort
+  // selector.  Generic local-model remains on its existing fast/thinking
+  // response-mode control because it has no catalog effort options.
+  const showReasoningEffort = REASONING_EFFORT_PROVIDERS.has(provider)
+    || (provider === "openai_compatible_local" && selectedReasoningEffortOptions.length > 0);
+
+  const handleProviderSettingsSave = useCallback(() => {
+    void saveProviderSettings(provider, selectedModelId, {
+      // Strata / FreeToken derive their own endpoint; sending the catalog URL
+      // back would only be rejected.
+      ...(selectedManagedRuntime === "strata" || selectedManagedRuntime === "freetoken"
+        ? {}
+        : { base_url: baseUrl.trim() }),
+      api_key: apiKey,
+      // Only a provider that shows an effort selector takes one (Strata and
+      // FreeToken reject a stray value).
+      ...(showReasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
+    });
+  }, [
+    apiKey,
+    baseUrl,
+    provider,
+    reasoningEffort,
+    saveProviderSettings,
+    selectedManagedRuntime,
+    selectedModelId,
+    showReasoningEffort,
+  ]);
+
+  // 接続設定を見るproviderとmodelの選択。ここでは何も保存せず、会話のモデル
+  // （主モデル）はエージェント編成でだけ切り替える。
   const handleProviderChange = useCallback(
     (nextProvider: string) => {
-      setProvider(nextProvider);
       const next = providerOptions.find((item) => item.id === nextProvider);
       const selection = providerDrafts[nextProvider] ?? providerSelection(next);
-      const nextModel = selection.customModel.trim() || selection.model;
-      const nextOption = selection.customModel.trim()
-        ? null
-        : next?.models.find((item) => item.id === selection.model);
-      const nextModelId = selection.customModel.trim() || selection.model;
-      const nextEffortOptions = settingsReasoningEffortOptions(next, nextModelId);
-      const nextEffort = nextEffortOptions.length
-        ? defaultModeForOptions(
-          nextEffortOptions,
-          nextOption?.reasoning_effort_default
-            ?? next?.settings?.reasoning_effort_default
-            ?? next?.settings?.reasoning_effort
-            ?? "medium",
-        )
-        : "";
-      const nextSettings = {
-        ...(modelOptionSettings(nextOption) ?? {}),
-        ...(nextEffort ? { reasoning_effort: nextEffort } : {}),
-      };
-      if (nextSettings?.base_url) setBaseUrl(nextSettings.base_url);
-      if (nextEffort) setReasoningEffort(nextEffort);
+      setProvider(nextProvider);
       setModel(selection.model);
       setCustomModel(selection.customModel);
       setCustomPickedProvider(null);
-      if (managedLocalRuntimeForSelection(next, nextOption, nextModelId)) {
-        setEngineChangeError(null);
-        return;
-      }
-      void saveModelSelection(nextProvider, nextModel, nextSettings);
+      setConnectionError(null);
     },
-    [providerDrafts, providerOptions, saveModelSelection],
+    [providerDrafts, providerOptions],
   );
 
   const handleModelChange = useCallback(
@@ -1067,27 +1005,9 @@ export function useLlmModelSection() {
         ...current,
         [provider]: { model: nextModel, customModel: "" },
       }));
-      const nextOption = selectedProvider?.models.find((item) => item.id === nextModel);
-      const nextEffortOptions = settingsReasoningEffortOptions(selectedProvider, nextModel);
-      const nextOptionDefault = selectedProvider?.models.find((item) => item.id === nextModel)
-        ?.reasoning_effort_default
-        ?? selectedProvider?.settings?.reasoning_effort_default;
-      const nextEffort = nextEffortOptions.length
-        ? defaultModeForOptions(nextEffortOptions, nextOptionDefault ?? reasoningEffort)
-        : "";
-      const nextSettings = {
-        ...(modelOptionSettings(nextOption) ?? {}),
-        ...(nextEffort ? { reasoning_effort: nextEffort } : {}),
-      };
-      if (nextSettings?.base_url) setBaseUrl(nextSettings.base_url);
-      if (nextEffort) setReasoningEffort(nextEffort);
-      if (managedLocalRuntimeForSelection(selectedProvider, nextOption, nextModel)) {
-        setEngineChangeError(null);
-        return;
-      }
-      void saveModelSelection(provider, nextModel, nextSettings);
+      setConnectionError(null);
     },
-    [provider, reasoningEffort, saveModelSelection, selectedProvider],
+    [provider],
   );
 
   const handleCustomModelChange = useCallback(
@@ -1101,32 +1021,6 @@ export function useLlmModelSection() {
     },
     [model, provider],
   );
-
-  const handleCustomModelConfirm = useCallback(() => {
-    const nextModel = customModel.trim();
-    if (!nextModel) return;
-    const nextOption = selectedProvider?.models.find((item) => item.id === nextModel);
-    if (managedLocalRuntimeForSelection(selectedProvider, nextOption, nextModel)) {
-      setEngineChangeError(null);
-      return;
-    }
-    void saveModelSelection(provider, nextModel);
-  }, [customModel, provider, saveModelSelection, selectedProvider]);
-
-  const handleProviderSettingsSave = useCallback(() => {
-    void saveModelSelection(provider, selectedModelId, {
-      base_url: baseUrl.trim(),
-      api_key: apiKey,
-      reasoning_effort: reasoningEffort,
-    });
-  }, [
-    apiKey,
-    baseUrl,
-    provider,
-    reasoningEffort,
-    saveModelSelection,
-    selectedModelId,
-  ]);
 
   const handleLlamaCppSettingsSave = useCallback(() => {
     try {
@@ -1166,15 +1060,15 @@ export function useLlmModelSection() {
           ? llamaCppBaseUrlFromPayload(llamaCpp)
           : baseUrl.trim(),
         api_key: apiKey,
-        reasoning_effort: reasoningEffort,
+        ...(showReasoningEffort ? { reasoning_effort: reasoningEffort } : {}),
       };
       // Do not declare a llama.cpp runtime for an external local-model that
       // has no GGUF path. This keeps its existing custom Base URL and avoids
       // the backend interpreting default runtime settings as a managed launch.
       if (shouldPersistRuntime) settings.llama_cpp = llamaCpp;
-      void saveModelSelection(provider, selectedModelId, settings);
+      void saveProviderSettings(provider, selectedModelId, settings);
     } catch (error) {
-      const message = error instanceof Error ? error.message : "llama.cpp設定を確認してください";
+      const message = describeSettingsSaveError(error, "llama.cpp設定を確認してください");
       setLlamaCppError(message);
       toast.error(message);
     }
@@ -1184,9 +1078,10 @@ export function useLlmModelSection() {
     llamaCppDraft,
     provider,
     reasoningEffort,
-    saveModelSelection,
+    saveProviderSettings,
     selectedModelId,
     selectedRuntimeProfile,
+    showReasoningEffort,
   ]);
 
   const saveLlamaCppModelRoot = useCallback(async (nextRoot?: string) => {
@@ -1203,11 +1098,9 @@ export function useLlmModelSection() {
         ...current,
         model_root: state.model_root_override ?? "",
       }));
-      toast.success(modelRoot ? "llama.cpp model rootを保存しました" : "llama.cpp model rootを既定値へ戻しました");
+      toast.success(modelRoot ? "llama.cpp のモデルの保存先を保存しました" : "llama.cpp のモデルの保存先を既定値へ戻しました");
     } catch (error) {
-      const message = error instanceof Error
-        ? error.message
-        : "llama.cpp model rootを保存できませんでした";
+      const message = describeSettingsSaveError(error, "llama.cpp model rootを保存できませんでした");
       setLlamaCppModelRootError(message);
       toast.error(message);
     } finally {
@@ -1228,27 +1121,18 @@ export function useLlmModelSection() {
       toast.success(`${nextModel} のダウンロードを開始しました`);
     } catch (error) {
       setPulling(false);
-      toast.error(error instanceof Error ? error.message : "Ollama pull を開始できませんでした");
+      toast.error(describeSettingsSaveError(error, "ダウンロードを開始できませんでした"));
     }
   }, [pullInput]);
 
-  const percent = Math.max(0, Math.min(100, task?.percent ?? 0));
-  const hasProviderSettings = Boolean(selectedProvider?.settings && Object.keys(selectedProvider.settings).length > 0);
-  const showConnectionSettings = CONNECTION_SETTINGS_PROVIDERS.has(provider);
-  const selectedReasoningEffortOptions = settingsReasoningEffortOptions(
-    selectedProvider,
-    selectedModelId,
-  );
-  // Managed Qwen3.8 local profiles opt into the catalog-driven effort
-  // selector.  Generic local-model remains on its existing fast/thinking
-  // response-mode control because it has no catalog effort options.
-  const showReasoningEffort = REASONING_EFFORT_PROVIDERS.has(provider)
-    || (provider === "openai_compatible_local" && selectedReasoningEffortOptions.length > 0);
+  // Keep saved values as flat keys so each batch contains only changed settings.
+  const persistedRoutingRef = useRef<Record<string, unknown>>({});
 
   const loadSettings = useCallback(async () => {
     try {
       const data = await pyFetch<SettingsPayload>("/settings");
       const routing = data.settings?.model_routing;
+      persistedRoutingRef.current = flattenSettings({ model_routing: routing ?? {}, cloud_advisor: data.settings?.cloud_advisor ?? {}, mage_vl: data.settings?.mage_vl ?? {} });
       const projectAutomationRoute = routing?.classes?.project_automation;
       const projectAutomationProviderSchema =
         data.schema?.["model_routing.classes.project_automation.provider"];
@@ -1312,6 +1196,7 @@ export function useLlmModelSection() {
           baseUrl: routing?.classes?.video?.base_url || loadedMageVl.base_url || "",
           inherit: false,
         },
+        clip_ingest_strong: buildClipIngestDraft(routing?.classes?.clip_ingest_strong, providerOptions),
         clip_ingest: buildClipIngestDraft(
           routing?.classes?.clip_ingest,
           providerOptions,
@@ -1326,9 +1211,12 @@ export function useLlmModelSection() {
       setProjectAutomationPersistedProvider(
         projectAutomationRoute?.provider || "",
       );
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : "モデル設定を取得できませんでした");
+    } catch {
+      // Read failures stay quiet: the controls keep their current values.
+      setSettingsReadError(true);
+      return;
     }
+    setSettingsReadError(false);
   }, [providerOptions]);
 
   useEffect(() => {
@@ -1349,11 +1237,11 @@ export function useLlmModelSection() {
         method: "DELETE",
         body: JSON.stringify({ model: modelId }),
       });
-      toast.success(`${modelId} deleted`);
+      toast.success(`${modelId} を削除しました`);
       if (model === modelId) setModel("");
       await loadCatalog(false, "ollama");
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "Failed to delete Ollama model");
+      toast.error(describeSettingsSaveError(error, `${modelId} を削除できませんでした`));
     } finally {
       setDeletingModel(null);
     }
@@ -1373,31 +1261,37 @@ export function useLlmModelSection() {
       }
       toast.success("外部送信設定を保存しました");
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "外部送信設定を保存できませんでした");
+      toast.error(describeSettingsSaveError(error, "外部送信設定を保存できませんでした"));
     } finally {
       setSavingRouting(false);
     }
   }, [externalPrivacy]);
 
+  const saveSettingsBatch = async (items: Array<{ key: string; value: unknown }>) => {
+    if (items.length === 0) return;
+    await pyFetch("/settings/batch", {
+      method: "PATCH",
+      body: JSON.stringify({ items, persist: true }),
+    });
+    for (const { key, value } of items) {
+      persistedRoutingRef.current[key] = value;
+      if (key.endsWith(".api_key")) persistedRoutingRef.current[`${key}_configured`] = Boolean(value);
+    }
+  };
+
   const saveCloudAdvisorSettings = useCallback(async () => {
     setSavingRouting(true);
     try {
-      const saveSetting = async (key: string, value: unknown) => {
-        await pyFetch("/settings", {
-          method: "PATCH",
-          body: JSON.stringify({ key, value }),
-        });
-      };
-      await saveSetting("cloud_advisor.mode", cloudAdvisor.mode ?? "disabled");
-      await saveSetting("cloud_advisor.provider", cloudAdvisor.provider ?? "openai");
-      await saveSetting("cloud_advisor.model", cloudAdvisor.model?.trim() ?? "");
-      await saveSetting(
-        "cloud_advisor.reasoning_effort",
-        cloudAdvisor.reasoning_effort ?? "high",
-      );
+      const items = [
+        { key: "cloud_advisor.mode", value: cloudAdvisor.mode ?? "disabled" },
+        { key: "cloud_advisor.provider", value: cloudAdvisor.provider ?? "openai" },
+        { key: "cloud_advisor.model", value: cloudAdvisor.model?.trim() ?? "" },
+        { key: "cloud_advisor.reasoning_effort", value: cloudAdvisor.reasoning_effort ?? "high" },
+      ].filter(({ key, value }) => !(key in persistedRoutingRef.current) || !sameSettingValue(persistedRoutingRef.current[key], value));
+      await saveSettingsBatch(items);
       toast.success("Cloud Advisor設定を保存しました");
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "Cloud Advisor設定を保存できませんでした");
+      toast.error(describeSettingsSaveError(error, "Cloud Advisor設定を保存できませんでした"));
     } finally {
       setSavingRouting(false);
     }
@@ -1406,21 +1300,29 @@ export function useLlmModelSection() {
   const saveRoutingSettings = useCallback(async (scope: RoutingSaveScope = "all") => {
     setSavingRouting(true);
     try {
+      const items: Array<{ key: string; value: unknown }> = [];
+      // Project 自動化 keeps its one-key-at-a-time sequence (inherit first, then the dedicated fields, then inherit off):
+      // the backend checks the route when inherit is switched off.
       const saveSetting = async (key: string, value: unknown) => {
         await pyFetch("/settings", {
           method: "PATCH",
           body: JSON.stringify({ key, value }),
         });
+        persistedRoutingRef.current[key] = value;
       };
-      const saveClass = async (classKey: "vision" | "audio" | "clip_ingest") => {
+      const saveChanged = async (key: string, value: unknown) => {
+        if (key in persistedRoutingRef.current && sameSettingValue(persistedRoutingRef.current[key], value)) return;
+        items.push({ key, value });
+      };
+      const saveClass = async (classKey: "vision" | "audio" | "clip_ingest" | "clip_ingest_strong") => {
         const draft = classDrafts[classKey];
         const targetModel = (draft.customModel.trim() || draft.model).trim();
-        await saveSetting(
+        await saveChanged(
           `model_routing.classes.${classKey}.inherit`,
           draft.inherit ?? false,
         );
         if (classKey === "audio") {
-          await saveSetting(
+          await saveChanged(
             "model_routing.classes.audio.engine",
             draft.engine ?? "speech_recognition",
           );
@@ -1435,10 +1337,10 @@ export function useLlmModelSection() {
           ["base_url", draft.baseUrl.trim()],
           ...effortFields,
         ] as const) {
-          await saveSetting(`model_routing.classes.${classKey}.${field}`, value);
+          await saveChanged(`model_routing.classes.${classKey}.${field}`, value);
         }
         if (draft.apiKey.trim()) {
-          await saveSetting(
+          await saveChanged(
             `model_routing.classes.${classKey}.api_key`,
             draft.apiKey.trim(),
           );
@@ -1489,7 +1391,7 @@ export function useLlmModelSection() {
       };
 
       if (scope === "all" || scope === "vision") {
-        await saveSetting("model_routing.media.image_mode", imageMode);
+        await saveChanged("model_routing.media.image_mode", imageMode);
         await saveClass("vision");
       }
       if (scope === "all" || scope === "audio") {
@@ -1497,6 +1399,9 @@ export function useLlmModelSection() {
       }
       if (scope === "all" || scope === "clip_ingest") {
         await saveClass("clip_ingest");
+      }
+      if (scope === "all" || scope === "clip_ingest_strong") {
+        await saveClass("clip_ingest_strong");
       }
       if (scope === "all" || scope === "project_automation") {
         await saveProjectAutomationRoute();
@@ -1512,10 +1417,10 @@ export function useLlmModelSection() {
           ["base_url", videoDraft.baseUrl.trim() || mageVl.base_url || ""],
           ["mode", videoDraft.mode],
         ] as const) {
-          await saveSetting(`model_routing.classes.video.${field}`, value);
+          await saveChanged(`model_routing.classes.video.${field}`, value);
         }
         if (videoDraft.apiKey.trim()) {
-          await saveSetting(
+          await saveChanged(
             "model_routing.classes.video.api_key",
             videoDraft.apiKey.trim(),
           );
@@ -1536,15 +1441,16 @@ export function useLlmModelSection() {
           ["max_new_tokens", mageVl.max_new_tokens ?? 256],
         ];
         for (const [field, value] of mageFields) {
-          await saveSetting(`mage_vl.${field}`, value);
+          await saveChanged(`mage_vl.${field}`, value);
         }
-        await saveSetting("mage_vl.server_command", mageVl.server_command?.trim() ?? "");
-        await saveSetting("model_routing.media.video_mode", videoMode);
+        await saveChanged("mage_vl.server_command", mageVl.server_command?.trim() ?? "");
+        await saveChanged("model_routing.media.video_mode", videoMode);
       }
 
+      await saveSettingsBatch(items);
       toast.success("モデル・メディア設定を保存しました");
     } catch (error) {
-      toast.error(error instanceof Error ? error.message : "モデル設定を保存できませんでした");
+      toast.error(describeSettingsSaveError(error, "モデル設定を保存できませんでした"));
     } finally {
       setSavingRouting(false);
     }
@@ -1558,10 +1464,11 @@ export function useLlmModelSection() {
   ]);
 
   return {
+    catalogError, settingsReadError,
     expanded, setExpanded, catalog, setCatalog, provider, setProvider, model, setModel,
     customModel, setCustomModel, customPickedProvider, setCustomPickedProvider, providerDrafts, setProviderDrafts, loading, setLoading,
     refreshing, setRefreshing, saving, setSaving, pulling, setPulling, pullInput, setPullInput,
-    engineChangeError,
+    connectionError,
     localRuntimeStatus, localRuntimeTask, localRuntimeLoading, localRuntimePreparing,
     startLocalRuntimePrepare,
     cancelLocalRuntimePrepare,
@@ -1581,10 +1488,26 @@ export function useLlmModelSection() {
     visionProvider, audioProvider, clipIngestProvider, clipIngestProviders,
     speechEngine, speechModel, audioSource, mediaProviders,
     providerModels, filteredModels, totalModelPages, currentModelPage, modelPageStart, visibleModels,
-    loadCatalog, saveModelSelection, handleProviderChange, handleModelChange, handleCustomModelChange,
-    handleCustomModelConfirm, handleProviderSettingsSave, handleLlamaCppSettingsSave, startPull, percent, hasProviderSettings,
+    loadCatalog, saveProviderSettings, handleProviderChange, handleModelChange, handleCustomModelChange,
+    handleProviderSettingsSave, handleLlamaCppSettingsSave, startPull, percent, hasProviderSettings,
     showConnectionSettings, showReasoningEffort,
     deleteOllamaModel, saveRoutingSettings, saveExternalPrivacySettings,
     saveCloudAdvisorSettings,
   };
+}
+
+/** Flat 「a.b.c」 keys of a nested settings object (arrays and scalars are leaves). */
+function flattenSettings(value: unknown, prefix = "", out: Record<string, unknown> = {}): Record<string, unknown> {
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    for (const [key, child] of Object.entries(value as Record<string, unknown>)) flattenSettings(child, prefix ? `${prefix}.${key}` : key, out);
+  } else if (prefix) {
+    out[prefix] = value;
+  }
+  return out;
+}
+
+/** Saved and draft values are equal (an absent/null saved value equals an empty string draft). */
+function sameSettingValue(saved: unknown, draft: unknown): boolean {
+  const norm = (v: unknown) => (v === null || v === undefined ? "" : v);
+  return JSON.stringify(norm(saved)) === JSON.stringify(norm(draft));
 }

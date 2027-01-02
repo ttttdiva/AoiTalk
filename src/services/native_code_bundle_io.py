@@ -45,6 +45,9 @@ def _iter_files(base: Path, *, exclude_build: bool = False):
         dirs[:] = sorted(
             d for d in dirs
             if not _is_excluded_dir_name(d)
+            # Reserved project runtime state is not user source. A nested user
+            # directory with the same name remains part of its source tree.
+            and not (rel_dir == Path(".") and d == "_agent_sessions")
             and not (exclude_build and rel_dir == Path(".") and d in _BUILD_DIRS)
             and not Path(current, d).is_symlink()
             and not os.path.isjunction(Path(current, d))

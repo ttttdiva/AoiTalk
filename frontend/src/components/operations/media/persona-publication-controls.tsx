@@ -14,9 +14,10 @@ import { readSubmissionMarker, writeSubmissionMarker, submissionStorageKey, with
 import { SavedVariantPreview } from "./content-variant-panel";
 import { PersonaAssetPreview } from "./persona-asset-preview";
 import { publicationAssetRefs } from "@/lib/media-assets-api";
+import { describeSettingsSaveError } from "@/components/settings/settings-connection";
 
 const options = { shouldRetryOnError: false, revalidateOnFocus: false };
-const fail = (error: unknown) => error instanceof Error ? error.message : "公開処理の状態を確認できません。保存記録を照合してください。";
+const fail = (error: unknown) => describeSettingsSaveError(error, "公開処理の状態を確認できません。保存記録を照合してください。");
 
 /** This child is keyed by immutable persona/content/account pins by its caller. */
 export function PersonaPublicationControls({ scope, revision, account }: { scope: PersonaWorkspaceScope; revision: ContentVariantRevision; account: PlatformAccount }) {

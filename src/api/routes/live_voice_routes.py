@@ -13,8 +13,10 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING, Any, Mapping
 
-from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse
+from src.api.operations import Depends, Application
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from ...services.live_voice_service import (
@@ -101,7 +103,7 @@ async def _read_bounded_body(request: Request, max_bytes: int) -> bytes:
 
 
 def register_live_voice_routes(
-    app: FastAPI,
+    app: Application,
     server: "WebChatServer",
     *,
     service: LiveVoiceService | None = None,

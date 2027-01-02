@@ -1,6 +1,6 @@
 {
   "$schema": "contracts/product-contract.schema.json",
-  "contract_version": "mobile-product-contract/v1",
+  "contract_version": "mobile-product-contract/v2",
   "product": {
     "name": "AoiTalk",
     "client": "mobile",
@@ -8,21 +8,13 @@
     "version": "p0"
   },
   "navigation": {
-    "tabs": [
-      "chat",
-      "tasks",
-      "calendar",
-      "filer",
-      "docs"
-    ],
-    "tab_routes": [
-      "tabs.chat",
-      "tabs.tasks",
-      "tabs.calendar",
-      "tabs.filer",
-      "tabs.docs"
-    ],
+    "tabs": ["today", "chat", "tasks", "docs", "filer", "apps"],
+    "tab_routes": ["tabs.today", "tabs.chat", "tabs.tasks", "tabs.docs", "tabs.filer", "tabs.apps"],
     "routes": [
+      {"id": "tabs.today", "path": "work/TodayScreen.kt", "kind": "tab", "auth_required": true, "tab": true, "entry_points": ["tab.today"]},
+      {"id": "tabs.work", "path": "work/WorkList.kt", "kind": "workspace", "auth_required": true, "tab": false, "entry_points": ["parent.work"]},
+      {"id": "tabs.work.detail", "path": "work/WorkScreen.kt", "kind": "detail", "auth_required": true, "tab": false, "entry_points": ["parent.work.detail"]},
+      {"id": "tabs.board", "path": "work/WorkBoard.kt", "kind": "workspace", "auth_required": true, "tab": false, "entry_points": ["parent.board"]},
       {
         "id": "root",
         "path": "index",
@@ -96,11 +88,21 @@
       {
         "id": "tabs.calendar",
         "path": "(tabs)/calendar/index",
-        "kind": "tab",
+        "kind": "workspace",
         "auth_required": true,
-        "tab": true,
+        "tab": false,
         "entry_points": [
-          "tab.calendar"
+          "header.calendar"
+        ]
+      },
+      {
+        "id": "tabs.calendar.detail",
+        "path": "(tabs)/calendar/[taskId]",
+        "kind": "detail",
+        "auth_required": true,
+        "tab": false,
+        "entry_points": [
+          "parent.calendar"
         ]
       },
       {
@@ -144,14 +146,24 @@
         ]
       },
       {
-        "id": "tabs.apps",
-        "path": "(tabs)/apps/index",
-        "kind": "workspace",
+        "id": "tabs.docs.roster",
+        "path": "(tabs)/docs/roster",
+        "kind": "detail",
         "auth_required": true,
         "tab": false,
         "entry_points": [
+          "parent.docs"
+        ]
+      },
+      {
+        "id": "tabs.apps",
+        "path": "(tabs)/apps/index",
+        "kind": "tab",
+        "auth_required": true,
+        "tab": true,
+        "entry_points": [
           "settings.apps",
-          "sidebar.apps"
+          "tab.apps"
         ]
       },
       {
@@ -163,6 +175,14 @@
         "entry_points": [
           "parent.apps"
         ]
+      },
+      {
+        "id": "tabs.apps.repository",
+        "path": "(tabs)/apps/repository/[repositoryId]",
+        "kind": "detail",
+        "auth_required": true,
+        "tab": false,
+        "entry_points": ["parent.apps.repository"]
       },
       {
         "id": "tabs.settings",
@@ -215,6 +235,24 @@
         ]
       },
       {
+        "id": "tabs.settings.web_search",
+        "path": "(tabs)/settings/web-search",
+        "kind": "settings",
+        "auth_required": true,
+        "tab": false,
+        "entry_points": [
+          "parent.settings"
+        ]
+      },
+      {
+        "id": "tabs.settings.provider_usage",
+        "path": "(tabs)/settings/provider-usage",
+        "kind": "settings",
+        "auth_required": true,
+        "tab": false,
+        "entry_points": ["parent.settings"]
+      },
+      {
         "id": "tabs.settings.custom_instructions",
         "path": "(tabs)/settings/custom-instructions",
         "kind": "settings",
@@ -232,6 +270,17 @@
         "tab": false,
         "entry_points": [
           "parent.settings"
+        ]
+      },
+      {
+        "id": "tabs.settings.media_storage",
+        "path": "(tabs)/settings/media-storage",
+        "kind": "settings",
+        "auth_required": true,
+        "tab": false,
+        "entry_points": [
+          "parent.settings",
+          "parent.docs"
         ]
       },
       {
@@ -265,6 +314,17 @@
         ]
       },
       {
+        "id": "tabs.settings.server_power",
+        "path": "(tabs)/settings/server-power",
+        "kind": "settings",
+        "auth_required": false,
+        "tab": false,
+        "entry_points": [
+          "parent.settings",
+          "auth"
+        ]
+      },
+      {
         "id": "tabs.settings.notifications",
         "path": "(tabs)/settings/notifications",
         "kind": "settings",
@@ -277,6 +337,16 @@
       {
         "id": "tabs.settings.character",
         "path": "(tabs)/settings/character",
+        "kind": "settings",
+        "auth_required": true,
+        "tab": false,
+        "entry_points": [
+          "parent.settings"
+        ]
+      },
+      {
+        "id": "tabs.settings.shared_character",
+        "path": "(tabs)/settings/shared-character",
         "kind": "settings",
         "auth_required": true,
         "tab": false,
@@ -355,6 +425,17 @@
         ]
       },
       {
+        "id": "personal-finance",
+        "path": "personal-finance",
+        "kind": "workspace",
+        "auth_required": true,
+        "tab": false,
+        "entry_points": [
+          "sidebar.personal_finance"
+        ],
+        "notes": "Personal finance ledger, statement CSV import (MF ME / Moneytree), duplicate review, receipt linking, and owner-confirmed correction."
+      },
+      {
         "id": "report.timeline",
         "path": "report/timeline",
         "kind": "detail",
@@ -363,6 +444,17 @@
         "entry_points": [
           "parent.reports"
         ]
+      },
+      {
+        "id": "aoidots",
+        "path": "aoidots",
+        "kind": "workspace",
+        "auth_required": true,
+        "tab": false,
+        "entry_points": [
+          "header.aoidots"
+        ],
+        "notes": "The shared screen header opens AoiDots. The conversation and execution timeline are tabs in the same screen and preserve the draft when switching."
       },
       {
         "id": "operations",
@@ -375,14 +467,12 @@
         ]
       },
       {
-        "id": "operations.work",
-        "path": "operations/work/[workId]",
-        "kind": "detail",
+        "id": "operations.automations",
+        "path": "operations/automations",
+        "kind": "workspace",
         "auth_required": true,
         "tab": false,
-        "entry_points": [
-          "parent.operations"
-        ]
+        "entry_points": ["parent.operations", "sidebar.automations"]
       },
       {
         "id": "operations.agents",
@@ -405,23 +495,59 @@
         ]
       },
       {
-        "id": "operations.team_graphs",
-        "path": "operations/team-graphs/index",
+        "id": "operations.crowdworks",
+        "path": "operations/crowdworks/index",
         "kind": "workspace",
         "auth_required": true,
         "tab": false,
         "entry_points": [
-          "parent.operations"
+          "parent.apps"
         ]
       },
       {
-        "id": "operations.team_graphs.detail",
-        "path": "operations/team-graphs/[graphId]",
+        "id": "operations.crowdworks.detail",
+        "path": "operations/crowdworks/[opportunityId]",
         "kind": "detail",
         "auth_required": true,
         "tab": false,
         "entry_points": [
-          "parent.operations.team_graphs"
+          "parent.operations.crowdworks"
+        ]
+      },
+      {
+        "id": "operations.resources",
+        "path": "operations/resources/index",
+        "kind": "workspace",
+        "auth_required": true,
+        "tab": false,
+        "entry_points": ["parent.operations"]
+      },
+      {
+        "id": "operations.resources.detail",
+        "path": "operations/resources/[resourceId]",
+        "kind": "detail",
+        "auth_required": true,
+        "tab": false,
+        "entry_points": ["parent.operations.resources"]
+      },
+      {
+        "id": "operations.resources.job",
+        "path": "operations/resources/job/[jobId]",
+        "kind": "detail",
+        "auth_required": true,
+        "tab": false,
+        "entry_points": ["parent.operations.resources"]
+      },
+      {
+        "id": "operations.jobs.conversation",
+        "path": "operations/jobs/[jobId]",
+        "kind": "detail",
+        "auth_required": true,
+        "tab": false,
+        "entry_points": [
+          "parent.operations",
+          "parent.tasks",
+          "parent.chat"
         ]
       },
       {
@@ -437,6 +563,10 @@
       }
     ],
     "entry_points": [
+      {"id": "tab.today", "kind": "tab", "target": "tabs.today"},
+      {"id": "parent.work", "kind": "parent", "target": "tabs.work", "from": "tabs.chat"},
+      {"id": "parent.work.detail", "kind": "parent", "target": "tabs.work.detail", "from": "tabs.work"},
+      {"id": "parent.board", "kind": "parent", "target": "tabs.board", "from": "tabs.chat"},
       {
         "id": "bootstrap",
         "kind": "bootstrap",
@@ -458,8 +588,9 @@
         "target": "tabs.tasks"
       },
       {
-        "id": "tab.calendar",
-        "kind": "tab",
+        "id": "header.calendar",
+        "kind": "header",
+        "from": "tabs.tasks",
         "target": "tabs.calendar"
       },
       {
@@ -484,8 +615,8 @@
         "from": "tabs.settings"
       },
       {
-        "id": "sidebar.apps",
-        "kind": "sidebar",
+        "id": "tab.apps",
+        "kind": "tab",
         "target": "tabs.apps"
       },
       {
@@ -499,6 +630,11 @@
         "target": "reports"
       },
       {
+        "id": "sidebar.personal_finance",
+        "kind": "sidebar",
+        "target": "personal-finance"
+      },
+      {
         "id": "parent.chat",
         "kind": "parent",
         "target": "tabs.chat",
@@ -509,6 +645,12 @@
         "kind": "parent",
         "target": "tabs.tasks",
         "from": "tab.tasks"
+      },
+      {
+        "id": "parent.calendar",
+        "kind": "parent",
+        "target": "tabs.calendar",
+        "from": "header.calendar"
       },
       {
         "id": "parent.filer",
@@ -529,6 +671,12 @@
         "from": "settings.apps"
       },
       {
+        "id": "parent.apps.repository",
+        "kind": "parent",
+        "target": "tabs.apps.repository",
+        "from": "tabs.apps"
+      },
+      {
         "id": "parent.settings",
         "kind": "parent",
         "target": "tabs.settings",
@@ -547,6 +695,12 @@
         "from": "sidebar.reports"
       },
       {
+        "id": "header.aoidots",
+        "kind": "header",
+        "target": "aoidots",
+        "notes": "Shared ScreenHeader action shown next to settings on every screen header."
+      },
+      {
         "id": "sidebar.operations",
         "kind": "sidebar",
         "target": "operations"
@@ -555,7 +709,12 @@
         "id": "parent.operations",
         "kind": "parent",
         "target": "operations",
-        "from": "sidebar.operations"
+        "from": "parent.settings"
+      },
+      {
+        "id": "sidebar.automations",
+        "kind": "sidebar",
+        "target": "operations.automations"
       },
       {
         "id": "parent.operations.agents",
@@ -564,9 +723,15 @@
         "from": "parent.operations"
       },
       {
-        "id": "parent.operations.team_graphs",
+        "id": "parent.operations.crowdworks",
         "kind": "parent",
-        "target": "operations.team_graphs",
+        "target": "operations.crowdworks",
+        "from": "parent.apps"
+      },
+      {
+        "id": "parent.operations.resources",
+        "kind": "parent",
+        "target": "operations.resources",
         "from": "parent.operations"
       },
       {
@@ -582,12 +747,18 @@
       "id": "auth.login",
       "domain": "auth",
       "criticality": "p0",
-      "transport": "fastapi",
+      "transport": "axum",
       "operations": [
         {
           "operation_id": "login_mobile_api_auth_login_mobile_post",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "POST",
+          "role": "command"
+        },
+        {
+          "operation_id": "login_api_auth_login_post",
+          "method": "POST",
+          "transport": "axum",
           "role": "command"
         }
       ],
@@ -630,12 +801,18 @@
       "id": "auth.scope",
       "domain": "auth",
       "criticality": "p0",
-      "transport": "fastapi",
+      "transport": "axum",
       "operations": [
         {
           "operation_id": "auth_status_api_auth_status_get",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "GET",
+          "role": "read"
+        },
+        {
+          "operation_id": "workspace_identity_api_v2_session_get",
+          "method": "GET",
+          "transport": "axum",
           "role": "read"
         }
       ],
@@ -686,6 +863,8 @@
       "mobile": {
         "routes": [
           "root",
+          "tabs.today",
+          "tabs.apps",
           "tabs.chat",
           "tabs.tasks",
           "tabs.calendar",
@@ -694,9 +873,11 @@
         ],
         "entry_points": [
           "bootstrap",
+          "tab.today",
+          "tab.apps",
           "tab.chat",
           "tab.tasks",
-          "tab.calendar",
+          "header.calendar",
           "tab.filer",
           "tab.docs"
         ],
@@ -725,7 +906,7 @@
           "id": "navigation.shell",
           "given": "the authenticated shell is loaded",
           "when": "the user opens the app offline",
-          "then": "the canonical five tabs remain stable and Apps is not a bottom tab"
+          "then": "Today, Chat, Tasks, Docs, Files and Apps remain in order and Calendar opens from Tasks"
         }
       ]
     },
@@ -742,7 +923,7 @@
         ],
         "entry_points": [
           "settings.apps",
-          "sidebar.apps",
+          "tab.apps",
           "parent.apps"
         ],
         "implementation": "mobile/src/app/(tabs)/apps/index.tsx"
@@ -768,81 +949,103 @@
       "acceptance": [
         {
           "id": "navigation.apps",
-          "given": "Apps is hidden from the bottom tab bar",
+          "given": "Apps is the last bottom tab",
           "when": "the user opens Settings or the Apps shortcut",
           "then": "the Apps index and app detail routes are reachable"
         }
       ]
     },
     {
+      "id": "apps.repositories",
+      "domain": "apps",
+      "criticality": "p1",
+      "transport": "axum",
+      "operations": [
+        {"operation_id": "dashboard_api_apps_repositories_dashboard_get", "transport": "axum", "method": "GET", "role": "read"},
+        {"operation_id": "detail_api_apps_repositories__repository_id__work_items_get", "transport": "axum", "method": "GET", "role": "read"},
+        {"operation_id": "list_branches_api_apps_repositories__repository_id__branches_get", "transport": "axum", "method": "GET", "role": "read"},
+        {"operation_id": "list_work_api_apps_repositories__repository_id__external_work_get", "transport": "axum", "method": "GET", "role": "read"},
+        {"operation_id": "document_api_apps_repositories__repository_id__document_get", "transport": "axum", "method": "GET", "role": "read"},
+        {"operation_id": "cleanup_work_api_apps_repositories__repository_id__external_work__work_id__cleanup_post", "transport": "axum", "method": "POST", "role": "command"}
+      ],
+      "mobile": {"routes": ["tabs.apps", "tabs.apps.repository"], "entry_points": ["settings.apps", "parent.apps.repository"], "implementation": "mobile/src/repositories/repository-reads.ts"},
+      "roles": ["user", "admin"],
+      "permissions": ["read", "execute"],
+      "scope": {"kind": "personal", "visibility": "owner_only", "notes": "リポジトリと作業は認証中の所有者に限定する"},
+      "offline": {"read": "cache", "mutation": "forbidden", "reconnect": "refresh"},
+      "persistence": "async_storage_cache",
+      "mutation": "direct_online",
+      "acceptance": [{"id": "apps.repositories.branches", "given": "認証済みの所有者がリポジトリを開く", "when": "ブランチを取得する", "then": "branch、checkout、所有者、差分と統合先からの距離を表示する"}]
+    },
+    {
       "id": "apps.runtime",
       "domain": "apps",
       "criticality": "p0",
-      "transport": "fastapi",
+      "transport": "axum",
       "operations": [
         {
           "operation_id": "get_app_runtime",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "GET",
           "role": "read"
         },
         {
           "operation_id": "activate_app_release",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "POST",
           "role": "update"
         },
         {
           "operation_id": "create_app_action_run",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "POST",
           "role": "command"
         },
         {
           "operation_id": "list_app_action_runs",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "GET",
           "role": "read"
         },
         {
           "operation_id": "get_app_action_run",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "GET",
           "role": "read"
         },
         {
           "operation_id": "stop_app_action_run",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "POST",
           "role": "command"
         },
         {
           "operation_id": "get_app_action_run_logs",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "GET",
           "role": "read"
         },
         {
           "operation_id": "upload_app_action_input_file",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "POST",
           "role": "create"
         },
         {
           "operation_id": "list_app_action_run_files",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "GET",
           "role": "read"
         },
         {
           "operation_id": "get_app_action_run_file",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "GET",
           "role": "read"
         },
         {
           "operation_id": "download_app_action_run_file",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "GET",
           "role": "read"
         }
@@ -854,7 +1057,7 @@
         ],
         "entry_points": [
           "settings.apps",
-          "sidebar.apps",
+          "tab.apps",
           "parent.apps"
         ],
         "implementation": "mobile/src/repositories/apps.ts"
@@ -874,7 +1077,7 @@
         "visibility": "acl_read",
         "project_parameter": "project_id",
         "space_parameter": "space_id",
-        "notes": "Release、Target、commandはサーバーが解決し、Action実行は認証済みのオンラインFastAPIとIdempotency-Keyを必要とする"
+        "notes": "Release、Target、commandはサーバーが解決し、Action実行は認証済みのオンラインAxumとIdempotency-Keyを必要とする"
       },
       "offline": {
         "read": "cache",
@@ -888,7 +1091,7 @@
           "id": "apps.runtime.declaration",
           "given": "認証済みユーザーが読み取り可能なAppとProject bindingを開く",
           "when": "Appsの詳細画面を表示する",
-          "then": "direct FastAPIからRelease固定のUIとopaque Action descriptorを取得し、利用不可のActionは実行できない"
+          "then": "direct AxumからRelease固定のUIとopaque Action descriptorを取得し、利用不可のActionは実行できない"
         },
         {
           "id": "apps.runtime.execution",
@@ -908,11 +1111,11 @@
       "id": "chat.search",
       "domain": "chat",
       "criticality": "p0",
-      "transport": "fastapi",
+      "transport": "axum",
       "operations": [
         {
           "operation_id": "search_conversations",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "GET",
           "role": "read"
         }
@@ -969,23 +1172,23 @@
       "id": "chat.sessions",
       "domain": "chat",
       "criticality": "p0",
-      "transport": "fastapi",
+      "transport": "axum",
       "operations": [
         {
           "operation_id": "list_sessions_api_conversations_get",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "GET",
           "role": "read"
         },
         {
           "operation_id": "get_session_api_conversations__session_id__get",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "GET",
           "role": "read"
         },
         {
           "operation_id": "dispatch_conversation_message_api_conversations__session_id__dispatch_post",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "POST",
           "role": "command"
         }
@@ -1060,29 +1263,29 @@
       "id": "chat.agent_binding",
       "domain": "chat",
       "criticality": "p0",
-      "transport": "fastapi",
+      "transport": "axum",
       "operations": [
         {
           "operation_id": "list_conversation_agents",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "GET",
           "role": "read"
         },
         {
           "operation_id": "create_session_api_conversations_post",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "POST",
           "role": "create"
         },
         {
           "operation_id": "create_client_session_api_conversations_client__client_session_id__put",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "PUT",
           "role": "create"
         },
         {
           "operation_id": "bind_conversation_agent",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "PATCH",
           "role": "update"
         }
@@ -1143,186 +1346,32 @@
       ]
     },
     {
-      "id": "chat.aoidots",
-      "domain": "chat",
-      "criticality": "p0",
-      "transport": "fastapi",
-      "operations": [
-        {
-          "operation_id": "bootstrap_api_aoidots_bootstrap_post",
-          "transport": "fastapi",
-          "method": "POST",
-          "role": "read"
-        },
-        {
-          "operation_id": "list_work_api_aoidots_work_get",
-          "transport": "fastapi",
-          "method": "GET",
-          "role": "read"
-        },
-        {
-          "operation_id": "list_work_api_agent_work_get",
-          "transport": "fastapi",
-          "method": "GET",
-          "role": "read"
-        },
-        {
-          "operation_id": "history_fence_api_agent_work__work_item_id__history_fence_post",
-          "transport": "fastapi",
-          "method": "POST",
-          "role": "command"
-        },
-        {
-          "operation_id": "get_dialogue_api_agent_dialogues__dialogue_id__get",
-          "transport": "fastapi",
-          "method": "GET",
-          "role": "read"
-        },
-        {
-          "operation_id": "answer_input_api_agent_dialogues__dialogue_id__inputs__input_id__answer_post",
-          "transport": "fastapi",
-          "method": "POST",
-          "role": "update"
-        },
-        {
-          "operation_id": "control_api_agent_dialogues__dialogue_id__control_post",
-          "transport": "fastapi",
-          "method": "POST",
-          "role": "command"
-        },
-        {
-          "operation_id": "stop_api_agent_dialogues__dialogue_id__stop_post",
-          "transport": "fastapi",
-          "method": "POST",
-          "role": "command"
-        },
-        {
-          "operation_id": "resume_api_agent_dialogues__dialogue_id__resume_post",
-          "transport": "fastapi",
-          "method": "POST",
-          "role": "command"
-        },
-        {
-          "operation_id": "rework_api_agent_dialogues__dialogue_id__rework_post",
-          "transport": "fastapi",
-          "method": "POST",
-          "role": "command"
-        }
-      ],
-      "mobile": {
-        "routes": [
-          "tabs.chat",
-          "operations",
-          "operations.work"
-        ],
-        "entry_points": [
-          "tab.chat",
-          "sidebar.operations",
-          "parent.operations"
-        ],
-        "implementation": "mobile/src/lib/aoidots-api.ts"
-      },
-      "roles": [
-        "user",
-        "member",
-        "owner",
-        "admin"
-      ],
-      "permissions": [
-        "read",
-        "write",
-        "execute"
-      ],
-      "scope": {
-        "kind": "personal",
-        "visibility": "owner_only",
-        "notes": "The AoiDots root is a projectless owner-scoped Agent. A project hint supplies context only; child Chat sessions, Task links and Agent execution still require their own server ACL checks."
-      },
-      "offline": {
-        "read": "forbidden",
-        "mutation": "direct_online",
-        "reconnect": "refresh"
-      },
-      "persistence": "server",
-      "mutation": "direct_online",
-      "acceptance": [
-        {
-          "id": "chat.aoidots.consultation",
-          "given": "an authenticated user opens the owner-scoped AoiDots surface",
-          "when": "the user asks for a consultation with optional Project context",
-          "then": "the request uses the private root while the Project hint remains context-only and any worker is represented by a linked ordinary Chat child session"
-        },
-        {
-          "id": "chat.aoidots.delegation",
-          "given": "an eligible Agent and optional assigned Task are available",
-          "when": "the user delegates work from AoiDots",
-          "then": "the worker Chat, AgentRun and WorkItem remain bound to the human owner and server ACL, and only bounded safe references cross the mobile boundary"
-        },
-        {
-          "id": "chat.aoidots.pending_input",
-          "given": "a delegated child asks a pending input question",
-          "when": "the user answers it",
-          "then": "the answer carries a stable client message ID plus expected input and control revisions, and stale compare-and-swap attempts are rejected"
-        },
-        {
-          "id": "chat.aoidots.rework_restart",
-          "given": "a dialogue is running, paused, failed or waiting for input",
-          "when": "the user stops, resumes, reworks or restarts it",
-          "then": "the control revision advances through the canonical AgentDialogue boundary and late deliveries cannot mutate a newer generation"
-        },
-        {
-          "id": "chat.aoidots.human_projection",
-          "given": "a readable work item or pending input is returned",
-          "when": "the Chat or Operations surface renders it",
-          "then": "the client uses canonical title, label, human status, allowed actions, question, choices, input type and answer flags, while raw ledger content and provider data remain excluded"
-        },
-        {
-          "id": "chat.aoidots.multi_session",
-          "given": "the user has more than one AoiDots dialogue",
-          "when": "sessions are refreshed or reopened",
-          "then": "each dialogue keeps its own root, child Chat, Agent, pending input and artifact references without replacing another session"
-        },
-        {
-          "id": "chat.aoidots.parallel",
-          "given": "multiple delegated dialogues run in parallel",
-          "when": "their child messages, work items and receipts settle",
-          "then": "delivery and control CAS remain isolated per dialogue so parallel work can coexist with ordinary Chat sessions"
-        },
-        {
-          "id": "chat.aoidots.unknown_history_fence",
-          "given": "a prior interactive Run has an unknown provider outcome and blocks the owner's AoiDots root",
-          "when": "the owner reviews a dry-run summary and explicitly acknowledges the result as unknown",
-          "then": "the client applies the owner-scoped history fence with its expected state digest and stable Work idempotency key, never replays the prior request, and enables sending only after the server confirms the fence or a fresh check proves no blocker remains"
-        }
-      ]
-    },
-    {
       "id": "memory.read_write",
       "domain": "memory",
       "criticality": "p0",
-      "transport": "fastapi",
+      "transport": "axum",
       "operations": [
         {
           "operation_id": "list_memories_api_memories_get",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "GET",
           "role": "read"
         },
         {
           "operation_id": "create_memory_api_memories_post",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "POST",
           "role": "create"
         },
         {
           "operation_id": "update_memory_api_memories__memory_id__patch",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "PATCH",
           "role": "update"
         },
         {
           "operation_id": "forget_memory_api_memories__memory_id__delete",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "DELETE",
           "role": "delete"
         }
@@ -1370,119 +1419,119 @@
       "id": "tasks.detail",
       "domain": "tasks",
       "criticality": "p0",
-      "transport": "fastapi",
+      "transport": "axum",
       "operations": [
         {
           "operation_id": "list_tasks_api_tasks_get",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "GET",
           "role": "read"
         },
         {
           "operation_id": "get_task_api_tasks__task_id__get",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "GET",
           "role": "read"
         },
         {
           "operation_id": "create_task_api_tasks_post",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "POST",
           "role": "create"
         },
         {
           "operation_id": "update_task_api_tasks__task_id__patch",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "PATCH",
           "role": "update"
         },
         {
           "operation_id": "delete_task_api_tasks__task_id__delete",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "DELETE",
           "role": "delete"
         },
         {
           "operation_id": "restore_task_api_tasks__task_id__restore_post",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "POST",
           "role": "command"
         },
         {
           "operation_id": "add_comment_api_tasks__task_id__comments_post",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "POST",
           "role": "create"
         },
         {
           "operation_id": "upload_task_attachment_api_tasks__task_id__attachments_post",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "POST",
           "role": "create"
         },
         {
           "operation_id": "start_timer_api_time_entries_start_post",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "POST",
           "role": "command"
         },
         {
           "operation_id": "stop_timer_api_time_entries_stop_post",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "POST",
           "role": "command"
         },
         {
           "operation_id": "get_task_recurrence_api_tasks__task_id__recurrence_get",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "GET",
           "role": "read"
         },
         {
           "operation_id": "upsert_task_recurrence_api_tasks__task_id__recurrence_put",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "PUT",
           "role": "update"
         },
         {
           "operation_id": "delete_task_recurrence_api_tasks__task_id__recurrence_delete",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "DELETE",
           "role": "delete"
         },
         {
           "operation_id": "list_task_references_api_tasks__task_id__references_get",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "GET",
           "role": "read"
         },
         {
           "operation_id": "create_task_reference_api_tasks__task_id__references_post",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "POST",
           "role": "create"
         },
         {
           "operation_id": "delete_task_reference_api_tasks__task_id__references__reference_id__delete",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "DELETE",
           "role": "delete"
         },
         {
           "operation_id": "update_occurrence_api_task_occurrences__occurrence_id__patch",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "PATCH",
           "role": "update"
         },
         {
           "operation_id": "update_time_entry_api_time_entries__entry_id__patch",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "PATCH",
           "role": "update"
         },
         {
           "operation_id": "delete_time_entry_api_time_entries__entry_id__delete",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "DELETE",
           "role": "delete"
         }
@@ -1491,11 +1540,13 @@
         "routes": [
           "tabs.tasks",
           "tabs.tasks.detail",
-          "tabs.tasks.create"
+          "tabs.tasks.create",
+          "tabs.calendar.detail"
         ],
         "entry_points": [
           "tab.tasks",
-          "parent.tasks"
+          "parent.tasks",
+          "parent.calendar"
         ],
         "implementation": "mobile/src/app/(tabs)/tasks/[taskId].tsx"
       },
@@ -1534,104 +1585,224 @@
       ]
     },
     {
+      "domain": "tasks",
+      "criticality": "p1",
+      "transport": "axum",
+      "mobile": {
+        "routes": [
+          "tabs.tasks.detail"
+        ],
+        "entry_points": [
+          "parent.tasks"
+        ],
+        "implementation": "mobile/src/app/(tabs)/tasks/[taskId].tsx"
+      },
+      "id": "tasks.agent_responsibility.read",
+      "operations": [
+        {
+          "operation_id": "get_task_agent_assignees_api_tasks__task_id__agent_assignees_get",
+          "transport": "axum",
+          "method": "GET",
+          "role": "read"
+        }
+      ],
+      "roles": [
+        "user",
+        "member",
+        "owner",
+        "admin"
+      ],
+      "permissions": [
+        "read"
+      ],
+      "scope": {
+        "kind": "task",
+        "visibility": "acl_read",
+        "notes": "Task project read ACL is checked before projecting existing AgentTaskAssignment rows. Display labels never grant Agent authority."
+      },
+      "offline": {
+        "read": "cache",
+        "mutation": "forbidden",
+        "reconnect": "refresh"
+      },
+      "persistence": "server",
+      "mutation": "none",
+      "acceptance": [
+        {
+          "id": "tasks.agent_responsibility.labels",
+          "given": "a Task has human assignees, canonical Agent roles/windows and external worker references",
+          "when": "the compact Task responsibility control is opened online or offline",
+          "then": "the closed control shows only effective Agent names; expanded details preserve human assignments, canonical roles/windows and full worker identifiers; cache is scoped by server, authenticated human and Task and never restores write authority"
+        }
+      ],
+      "notes": "The canonical relationship persists on the server. AsyncStorage holds only an account/server/Task-scoped display cache. External worker metadata uses tasks.detail local-first persistence and does not duplicate registered Agent assignments."
+    },
+    {
+      "domain": "tasks",
+      "criticality": "p1",
+      "transport": "axum",
+      "mobile": {
+        "routes": [
+          "tabs.tasks.detail"
+        ],
+        "entry_points": [
+          "parent.tasks"
+        ],
+        "implementation": "mobile/src/app/(tabs)/tasks/[taskId].tsx"
+      },
+      "id": "tasks.agent_responsibility.manage",
+      "operations": [
+        {
+          "operation_id": "get_agents_api_agents_get",
+          "transport": "axum",
+          "method": "GET",
+          "role": "read"
+        },
+        {
+          "operation_id": "post_task_assignment_api_agents__agent_id__task_assignments_post",
+          "transport": "axum",
+          "method": "POST",
+          "role": "create"
+        },
+        {
+          "operation_id": "revoke_task_assignment_api_agents__agent_id__task_assignments__assignment_id__revoke_post",
+          "transport": "axum",
+          "method": "POST",
+          "role": "command"
+        }
+      ],
+      "roles": [
+        "admin"
+      ],
+      "permissions": [
+        "manage"
+      ],
+      "scope": {
+        "kind": "task",
+        "visibility": "acl_read",
+        "notes": "A fresh verified Task projection enables the UI only when autonomous_agent_runtime is enabled, the authenticated actor is an administrator, and the projection is not truncated. Existing administrator APIs enforce their own authorization; this display capability does not prohibit those APIs when the runtime feature is disabled. Adding an owner or revoking one exact assignment does not alter other roles, periods or human assignees."
+      },
+      "offline": {
+        "read": "forbidden",
+        "mutation": "direct_online",
+        "reconnect": "refresh"
+      },
+      "persistence": "server",
+      "mutation": "direct_online",
+      "acceptance": [
+        {
+          "id": "tasks.agent_responsibility.writes",
+          "given": "an online administrator has a freshly verified Task assignment projection",
+          "when": "one canonical owner is added or one explicit assignment is revoked",
+          "then": "existing authority checks are retained, Task updated_at advances in the same transaction, the UI re-reads canonical state, and an uncertain POST is not automatically retried or put into the generic Task outbox"
+        }
+      ]
+    },
+    {
       "id": "projects.visibility",
       "domain": "projects",
       "criticality": "p0",
-      "transport": "fastapi",
+      "transport": "axum",
       "operations": [
         {
           "operation_id": "list_projects_api_projects_get",
-          "transport": "fastapi",
+          "transport": "axum",
+          "method": "GET",
+          "role": "read"
+        },
+        {
+          "operation_id": "get_project_board_api_project_board_get",
+          "transport": "axum",
           "method": "GET",
           "role": "read"
         },
         {
           "operation_id": "get_project_api_projects__project_id__get",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "GET",
           "role": "read"
         },
         {
           "operation_id": "list_members_api_projects__project_id__members_get",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "GET",
           "role": "read"
         },
         {
           "operation_id": "create_project_api_projects_post",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "POST",
           "role": "create"
         },
         {
           "operation_id": "update_project_api_projects__project_id__patch",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "PATCH",
           "role": "update"
         },
         {
           "operation_id": "add_member_api_projects__project_id__members_post",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "POST",
           "role": "update"
         },
         {
           "operation_id": "update_member_api_projects__project_id__members__user_id__patch",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "PATCH",
           "role": "update"
         },
         {
           "operation_id": "remove_member_api_projects__project_id__members__user_id__delete",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "DELETE",
           "role": "update"
         },
         {
           "operation_id": "list_join_requests_api_projects__project_id__join_requests_get",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "GET",
           "role": "read"
         },
         {
           "operation_id": "submit_join_request_api_projects__project_id__join_requests_post",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "POST",
           "role": "create"
         },
         {
           "operation_id": "approve_join_request_api_projects__project_id__join_requests__request_id__approve_post",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "POST",
           "role": "update"
         },
         {
           "operation_id": "reject_join_request_api_projects__project_id__join_requests__request_id__reject_post",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "POST",
           "role": "update"
         },
         {
           "operation_id": "list_tags_api_projects__project_id__tags_get",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "GET",
           "role": "read"
         },
         {
           "operation_id": "create_tag_api_projects__project_id__tags_post",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "POST",
           "role": "create"
         },
         {
           "operation_id": "list_project_files_api_projects__project_id__files_get",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "GET",
           "role": "read"
         },
         {
           "operation_id": "upload_project_file_api_projects__project_id__files_upload_post",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "POST",
           "role": "create"
         }
@@ -1693,31 +1864,43 @@
       "id": "files.scope",
       "domain": "files",
       "criticality": "p0",
-      "transport": "fastapi",
+      "transport": "axum",
       "operations": [
         {
           "operation_id": "explorer_list_api_explorer_list_get",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "GET",
           "role": "read"
         },
         {
           "operation_id": "explorer_get_content_api_explorer_content_get",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "GET",
           "role": "read"
         },
         {
           "operation_id": "explorer_save_file_endpoint_api_explorer_save_put",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "PUT",
           "role": "update"
         },
         {
           "operation_id": "explorer_upload_api_explorer_upload_post",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "POST",
           "role": "create"
+        },
+        {
+          "operation_id": "get_project_file_content_api_projects__project_id__files_content_get",
+          "method": "GET",
+          "transport": "axum",
+          "role": "read"
+        },
+        {
+          "operation_id": "save_project_file_content_api_projects__project_id__files_content_put",
+          "method": "PUT",
+          "transport": "axum",
+          "role": "update"
         }
       ],
       "mobile": {
@@ -1767,6 +1950,68 @@
           "given": "a server Files listing returns can_go_up=true and parent_path, even when current_path is an empty root",
           "when": "the user activates Up",
           "then": "navigation uses the API-provided parent path while non-admin project/user roots and the device-local sandbox remain scoped"
+        },
+        {
+          "id": "files.navigation.direct",
+          "given": "Files is open in a device-local, project, or user folder",
+          "when": "the user pastes a copied folder path and confirms the move",
+          "then": "a valid destination opens within the active source and scope, while an invalid or unavailable destination leaves the current folder and Back history intact"
+        },
+        {
+          "id": "files.revision.encoding",
+          "given": "日本語のプロジェクトファイルを編集した",
+          "when": "読取時のバイト列の版を添えて変更を保存する",
+          "then": "サーバーは原本の文字コードと改行を保持する",
+          "android_test": "FileRevisionTest.kt#sendsOriginalByteVersionAndLetsTheServerKeepTheEncoding"
+        },
+        {
+          "id": "files.revision.stale",
+          "given": "表示上の本文は同じでも別端末からファイルが変わった",
+          "when": "オフライン編集を再開して保存する",
+          "then": "版欠落や版不一致なら無条件の上書きを行わず、原稿は端末に残す",
+          "android_test": "FileRevisionTest.kt#neverSavesAfterChangeEvenWhenTheDecodedTextLooksIdentical"
+        },
+        {
+          "id": "files.autosave",
+          "given": "Files で文書を開いて編集した",
+          "when": "閉じる、戻る、別の画面やアプリへ移る",
+          "then": "保存操作なしで端末に残してから一度だけ送る。変更がなければ書き込まない",
+          "android_test": "FileOutboxTest.kt#closingSavesOnceAndAnUntouchedFileIsNeverWritten"
+        },
+        {
+          "id": "files.autosave.offline",
+          "given": "接続がない、または送信前にアプリが終了した",
+          "when": "アプリを開き直して接続が戻る",
+          "then": "端末に残した編集を同じ保存先へ送る",
+          "android_test": "FileOutboxTest.kt#offlineEditSurvivesANewProcessAndIsSentOnReconnect"
+        },
+        {
+          "id": "files.autosave.conflict",
+          "given": "編集中のファイルがほかの場所でも変わった",
+          "when": "自動保存する",
+          "then": "上書きせず編集を端末に残し、両方残すか上書きするかを利用者が選ぶ",
+          "android_test": "FileOutboxTest.kt#changeElsewhereIsNeverOverwrittenSilently"
+        },
+        {
+          "id": "files.media.view",
+          "given": "サーバーの Files 一覧に、読み取れる画像または動画がある",
+          "when": "そのファイルをタップする",
+          "then": "端末へ保存せず、同じ認証済みの download 経路でアプリ内に表示・再生する。端末に保存・名前変更・削除・フォルダ移動・複数選択は従来どおり使える",
+          "android_test": "FileMediaTest.kt#kindFollowsTheExtensionOfTheFileNameOnly"
+        },
+        {
+          "id": "files.media.range",
+          "given": "Files から動画を開いた",
+          "when": "再生を始める、またはシークする",
+          "then": "必要な byte range だけを If-Range 付きで取得し、全体をダウンロードしない。ファイルが差し替わった場合や Range 非対応のサーバーでは古いバイト列と混ぜない",
+          "android_test": "FileMediaTest.kt#replacedFileIsNeverMixedWithTheOldBytes"
+        },
+        {
+          "id": "files.media.access",
+          "given": "表示中に権限が失われた、またはファイルが削除された",
+          "when": "画像・動画の取得が 401 / 403 / 404 になる",
+          "then": "サーバーの拒否をそのまま扱い、取得済みの内容を権限の再確認なしに表示し続けない。権限の世代が変わると取得し直す",
+          "android_test": "FileMediaTest.kt#accessErrorsKeepTheirStatusSoTheSessionCanReact"
         }
       ]
     },
@@ -1774,65 +2019,65 @@
       "id": "docs.nodes",
       "domain": "docs",
       "criticality": "p0",
-      "transport": "fastapi",
+      "transport": "axum",
       "operations": [
         {
           "operation_id": "get_tree_api_docs_tree_get",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "GET",
           "role": "read"
         },
         {
           "operation_id": "get_node_api_docs_nodes__node_id__get",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "GET",
           "role": "read"
         },
         {
           "operation_id": "create_node_api_docs_nodes_post",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "POST",
           "role": "create"
         },
         {
           "operation_id": "patch_node_api_docs_nodes__node_id__patch",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "PATCH",
           "role": "update"
         },
         {
           "operation_id": "move_node_api_docs_nodes__node_id__move_post",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "POST",
           "role": "command"
         },
         {
           "operation_id": "search_api_docs_search_get",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "GET",
           "role": "read"
         },
         {
           "operation_id": "today_api_docs_today_get",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "GET",
           "role": "read"
         },
         {
           "operation_id": "add_supertag_api_docs_nodes__node_id__supertags_post",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "POST",
           "role": "update"
         },
         {
           "operation_id": "remove_supertag_api_docs_nodes__node_id__supertags__supertag_id__delete",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "DELETE",
           "role": "delete"
         },
         {
           "operation_id": "set_field_api_docs_nodes__node_id__fields__field_id__put",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "PUT",
           "role": "update"
         }
@@ -1878,6 +2123,197 @@
           "given": "a scoped document tree is cached",
           "when": "a node is edited or moved",
           "then": "outbox, digest, cursor and ACL scope are retained through reconnect"
+        },
+        {
+          "id": "docs.field.version",
+          "given": "二つの端末で同じ属性を開いた",
+          "when": "片方だけが保存できた",
+          "then": "競合した画面で未保存値を保持し、未設定の初回保存でも比較条件を外さない",
+          "android_test": "docs/DocsTest.kt#conflictingFieldIsNeverRetriedOrDowngradedToAnUnconditionalPut"
+        }
+      ]
+    },
+    {
+      "id": "docs.supertag_apps",
+      "domain": "docs",
+      "criticality": "p1",
+      "transport": "axum",
+      "operations": [
+        {"operation_id": "docs_supertag_apps_list", "transport": "axum", "method": "GET", "role": "read"},
+        {"operation_id": "docs_supertag_contacts_list", "transport": "axum", "method": "GET", "role": "read"},
+        {"operation_id": "docs_supertag_contact_get", "transport": "axum", "method": "GET", "role": "read"},
+        {"operation_id": "docs_supertag_music_library", "transport": "axum", "method": "GET", "role": "read"},
+        {"operation_id": "docs_supertag_music_status", "transport": "axum", "method": "GET", "role": "read"},
+        {"operation_id": "docs_supertag_music_search", "transport": "axum", "method": "GET", "role": "read"}
+      ],
+      "mobile": {
+        "routes": ["tabs.docs", "tabs.docs.detail"],
+        "entry_points": ["tab.docs", "parent.docs"],
+        "implementation": "mobile/src/components/docs/supertag-apps-browser.tsx"
+      },
+      "roles": ["user", "member", "owner", "admin"],
+      "permissions": ["read"],
+      "scope": {"kind": "auth_user", "visibility": "auth_user", "notes": "Contact records and each linked record require the current actor's Docs ACL."},
+      "offline": {"read": "forbidden", "mutation": "forbidden", "reconnect": "refresh"},
+      "persistence": "none",
+      "mutation": "none",
+      "acceptance": [
+        {
+          "id": "docs.supertag_apps.photo_without_sync",
+          "given": "a signed-in actor with a readable server album and no local Docs nodes",
+          "when": "the actor opens Supertag and selects Photo",
+          "then": "the catalogue shows Photo, Music and Contact, and Photo opens the authorized album and all-media views directly"
+        },
+        {
+          "id": "docs.supertag_apps.record_scope",
+          "given": "a shared Contact, an unrelated Person and an unreadable interaction",
+          "when": "the actor searches Contact and opens the shared record",
+          "then": "only permitted Contact records and permitted related accounts and interactions are returned"
+        },
+        {
+          "id": "docs.supertag_apps.music_library",
+          "given": "a readable Docs node containing a Spotify link, a private link, and a song classification with no link",
+          "when": "the actor opens Music",
+          "then": "the library lists the link proven by the readable Docs node and allows opening the same Docs record or Spotify player"
+        },
+        {
+          "id": "docs.supertag_apps.music_search",
+          "given": "the actor opens Music",
+          "when": "Spotify is configured and the actor explicitly searches for a song or playlist",
+          "then": "provider results link to their exact Spotify player entries and unavailable connections show their status"
+        }
+      ]
+    },
+    {
+      "id": "docs.event_monitor_roster",
+      "domain": "docs",
+      "criticality": "p1",
+      "transport": "axum",
+      "operations": [
+        {
+          "operation_id": "roster_api_docs_event_monitor_roster_post",
+          "transport": "axum",
+          "method": "POST",
+          "role": "command"
+        }
+      ],
+      "mobile": {
+        "routes": ["tabs.docs.roster", "tabs.docs.detail"],
+        "entry_points": ["parent.docs"],
+        "implementation": "mobile/src/lib/roster-api.ts"
+      },
+      "roles": ["owner"],
+      "permissions": ["read", "create", "update"],
+      "scope": {"kind": "personal", "visibility": "owner_only"},
+      "offline": {"read": "forbidden", "mutation": "direct_online", "reconnect": "refresh"},
+      "persistence": "server",
+      "mutation": "direct_online",
+      "acceptance": [
+        {
+          "id": "docs.roster.revision",
+          "given": "the configured owner opens an account in the current EventMonitor instance",
+          "when": "the owner saves or corrects a note with evidence",
+          "then": "the same revisioned service is called online and any uncertain outcome can be checked and retried using the same operation ID"
+        }
+      ]
+    },
+    {
+      "id": "docs.contact_media",
+      "domain": "docs",
+      "criticality": "p1",
+      "transport": "axum",
+      "operations": [
+        {
+          "operation_id": "list_media_api_docs_nodes__node_id__contact_media_get",
+          "transport": "axum",
+          "method": "GET",
+          "role": "read"
+        },
+        {
+          "operation_id": "create_media_api_docs_nodes__node_id__contact_media_post",
+          "transport": "axum",
+          "method": "POST",
+          "role": "create"
+        },
+        {
+          "operation_id": "get_media_api_docs_contact_media__share_id__file_get",
+          "transport": "axum",
+          "method": "GET",
+          "role": "read"
+        }
+      ],
+      "mobile": {
+        "routes": ["tabs.docs.detail"],
+        "entry_points": ["parent.docs"],
+        "implementation": "mobile/src/lib/contact-media-api.ts"
+      },
+      "roles": ["user", "owner"],
+      "permissions": ["read", "create"],
+      "scope": {"kind": "personal", "visibility": "acl_read"},
+      "offline": {"read": "forbidden", "mutation": "direct_online", "reconnect": "refresh"},
+      "persistence": "server",
+      "mutation": "direct_online",
+      "acceptance": [
+        {
+          "id": "docs.contact_media.independent_shares",
+          "given": "an authorized user selects the same image on two Contact pages in one library",
+          "when": "both uploads succeed",
+          "then": "each page shows its own share and source metadata while the image bytes can share one stored asset"
+        }
+      ]
+    },
+    {
+      "id": "docs.albums",
+      "domain": "docs",
+      "criticality": "p1",
+      "transport": "axum",
+      "operations": [
+        {"operation_id": "docs_albums_list", "transport": "axum", "method": "GET", "role": "read"},
+        {"operation_id": "docs_album_media_all", "transport": "axum", "method": "GET", "role": "read"},
+        {"operation_id": "docs_album_media_tags", "transport": "axum", "method": "GET", "role": "read"},
+        {"operation_id": "docs_album_media_list", "transport": "axum", "method": "GET", "role": "read"},
+        {"operation_id": "docs_album_media_upload", "transport": "axum", "method": "POST", "role": "create"},
+        {"operation_id": "docs_album_media_edit", "transport": "axum", "method": "PATCH", "role": "update"},
+        {"operation_id": "docs_album_cover_set", "transport": "axum", "method": "PUT", "role": "update"},
+        {"operation_id": "docs_album_media_remove", "transport": "axum", "method": "DELETE", "role": "delete"},
+        {"operation_id": "docs_album_media_file", "transport": "axum", "method": "GET", "role": "read"},
+        {"operation_id": "docs_album_media_suggest_tags", "transport": "axum", "method": "POST", "role": "command"}
+      ],
+      "mobile": {
+        "routes": ["tabs.docs", "tabs.docs.detail", "tabs.settings.media_storage"],
+        "entry_points": ["tab.docs", "parent.docs", "parent.settings"],
+        "implementation": "mobile/src/lib/album-api.ts"
+      },
+      "roles": ["user", "member", "owner", "admin"],
+      "permissions": ["read", "create", "update", "delete"],
+      "scope": {"kind": "space_project", "visibility": "acl_read", "notes": "Each media item inherits the current Docs node and library ACL, including its project context."},
+      "offline": {"read": "cache", "mutation": "direct_online", "reconnect": "refresh"},
+      "persistence": "async_storage_cache",
+      "mutation": "direct_online",
+      "acceptance": [
+        {
+          "id": "docs.albums.retriable_import",
+          "given": "a writable album and several original photos selected on Android",
+          "when": "an upload fails and the user retries or selects a photo already in that album",
+          "then": "completed uploads remain visible and each retried original has at most one association to the same album"
+        },
+        {
+          "id": "docs.albums.authorized_view",
+          "given": "the same original is associated with two readable albums",
+          "when": "the user removes an association or loses access to one album",
+          "then": "that association's file URL is denied and the other authorized association still downloads the original bytes"
+        },
+        {
+          "id": "docs.albums.offline_playback",
+          "given": "an authorized actor downloads a video on Android and then disconnects",
+          "when": "the actor reopens the shared album with the same credentials",
+          "then": "the cached video can play offline and the next online read confirms access before reuse"
+        },
+        {
+          "id": "docs.albums.local_vision",
+          "given": "a photo editor explicitly requests tags with a local Vision route",
+          "when": "the service suggests labels",
+          "then": "the editor can apply them to the draft and only an explicit save changes the searchable tags"
         }
       ]
     },
@@ -1945,103 +2381,453 @@
       ]
     },
     {
-      "id": "operations.execution",
+      "id": "kanban",
       "domain": "operations",
       "criticality": "p1",
-      "transport": "fastapi",
+      "transport": "axum",
+      "operations": [
+        {"operation_id": "get_today_api_aoidots_today_get", "transport": "axum", "method": "GET", "role": "read"},
+        {"operation_id": "list_chats_api_aoidots_chats_get", "transport": "axum", "method": "GET", "role": "read"},
+        {"operation_id": "start_chat_api_aoidots_chats_post", "transport": "axum", "method": "POST", "role": "create"},
+        {"operation_id": "get_chat_api_aoidots_chats__chat_id__get", "transport": "axum", "method": "GET", "role": "read"},
+        {"operation_id": "chat_messages_api_aoidots_chats__chat_id__messages_get", "transport": "axum", "method": "GET", "role": "read"},
+        {"operation_id": "say_api_aoidots_chats__chat_id__messages_post", "transport": "axum", "method": "POST", "role": "command"},
+        {"operation_id": "stop_chat_api_aoidots_chats__chat_id__stop_post", "transport": "axum", "method": "POST", "role": "command"}
+      ],
+      "mobile": {
+        "routes": ["tabs.today", "tabs.work", "tabs.work.detail", "tabs.board", "operations.jobs.conversation", "operations.resources.job"],
+        "entry_points": ["tab.today", "parent.work", "parent.work.detail", "parent.board", "parent.operations", "parent.tasks", "parent.chat"],
+        "implementation": "apps/mobile/app/src/main/java/com/aoitalk/mobile/work/WorkStore.kt"
+      },
+      "roles": ["user", "member", "owner", "admin"],
+      "permissions": ["read", "create", "execute"],
+      "scope": {"kind": "personal", "visibility": "owner_only"},
+      "offline": {"read": "cache", "mutation": "queue", "reconnect": "replay_outbox"},
+      "persistence": "sqlite_and_outbox",
+      "mutation": "outbox_replay",
+      "acceptance": [
+        {
+          "id": "kanban.chats",
+          "given": "the owner follows a work or former card link",
+          "when": "the shell resolves its destination",
+          "then": "the work chat opens separately from ordinary conversations",
+          "android_test": "work/WorkTest.kt#routes"
+        },
+        {
+          "id": "kanban.delivery",
+          "given": "the owner writes a message",
+          "when": "the device reconnects",
+          "then": "queued messages are delivered in order with stable client message IDs",
+          "android_test": "work/WorkTest.kt#reconnect"
+        }
+      ]
+    },
+    {
+      "id": "operations.automations",
+      "domain": "operations",
+      "criticality": "p1",
+      "transport": "axum",
       "operations": [
         {
-          "operation_id": "operations_get_command_center",
-          "transport": "fastapi",
+          "operation_id": "list_automations",
+          "transport": "axum",
           "method": "GET",
           "role": "read"
         },
         {
-          "operation_id": "operations_get_work_execution",
-          "transport": "fastapi",
+          "operation_id": "create_automation",
+          "transport": "axum",
+          "method": "POST",
+          "role": "command"
+        },
+        {
+          "operation_id": "get_automation",
+          "transport": "axum",
           "method": "GET",
           "role": "read"
         },
         {
-          "operation_id": "list_agent_conversations",
-          "transport": "fastapi",
-          "method": "GET",
-          "role": "read"
+          "operation_id": "replace_automation",
+          "transport": "axum",
+          "method": "PUT",
+          "role": "command"
         },
         {
-          "operation_id": "list_agent_run_history",
-          "transport": "fastapi",
+          "operation_id": "set_automation_state",
+          "transport": "axum",
+          "method": "PATCH",
+          "role": "command"
+        },
+        {
+          "operation_id": "delete_automation",
+          "transport": "axum",
+          "method": "DELETE",
+          "role": "command"
+        },
+        {
+          "operation_id": "run_automation_now",
+          "transport": "axum",
+          "method": "POST",
+          "role": "command"
+        },
+        {
+          "operation_id": "list_automation_runs",
+          "transport": "axum",
           "method": "GET",
           "role": "read"
         }
       ],
       "mobile": {
         "routes": [
-          "operations",
-          "operations.work"
+          "operations.automations"
         ],
         "entry_points": [
-          "sidebar.operations",
-          "parent.operations"
+          "parent.operations",
+          "sidebar.automations"
         ],
-        "implementation": "mobile/src/app/operations/index.tsx"
+        "implementation": "mobile/src/lib/automations-api.ts"
       },
       "roles": [
         "user",
-        "member",
-        "owner",
-        "admin"
+        "owner"
       ],
       "permissions": [
-        "read"
+        "read",
+        "update"
       ],
       "scope": {
-        "kind": "space_project",
-        "visibility": "acl_read"
+        "kind": "personal",
+        "visibility": "owner_only"
       },
       "offline": {
         "read": "forbidden",
         "mutation": "forbidden",
         "reconnect": "refresh"
       },
-      "persistence": "none",
-      "mutation": "none",
+      "persistence": "sqlite_cache",
+      "mutation": "direct_online",
       "acceptance": [
         {
-          "id": "operations.execution.sidebar",
-          "given": "an authenticated operator opens the sidebar",
-          "when": "Operations is selected",
-          "then": "attention and running work use vertical cards without a bottom tab or local sync table"
+          "id": "operations.automations.manage",
+          "given": "an authorized user is online",
+          "when": "the user manages an automation",
+          "then": "live server state and execution history are shown, changes are sent directly, and card links open the corresponding work chat"
         },
         {
-          "id": "operations.execution.tree",
-          "given": "a readable work has parent and child runs",
-          "when": "its execution is opened",
-          "then": "bounded read-only main/subagent/phase/tool status is shown; out-of-scope rows and tool arguments/results are absent"
-        },
-        {
-          "id": "operations.execution.failure",
-          "given": "the server is offline or account/server scope changes",
-          "when": "a read fails or a previous request completes",
-          "then": "no healthy zero-count state or stale cross-scope response is displayed"
-        },
-        {
-          "id": "operations.execution.agent_history",
-          "given": "the user can read an Agent-linked conversation or run",
-          "when": "Agent history is opened",
-          "then": "live ACL-filtered bounded projections are shown; offline reads are forbidden and no Agent identity grants access to a private session"
+          "id": "automations.manual.reconcile",
+          "given": "手動実行の応答を受信できなかった",
+          "when": "端末を再起動し同じ実行を再照会する",
+          "then": "本人・接続先・自動化IDに紐付けた同じ受付番号を送り、受領確認後にだけ消去する",
+          "android_test": "operations/AutomationRunTest.kt#lost_response_resumes_after_restart_with_only_the_same_uuid"
         }
+      ],
+      "notes": "自動化本体はサーバーで管理する。未確定の手動実行は暗号化された端末ストアで受付番号だけを保持し、本人の操作で再照合する。"
+    },
+    {
+      "id": "operations.crowdworks_fulfillment",
+      "domain": "operations",
+      "criticality": "p1",
+      "transport": "axum",
+      "operations": [
+        {
+          "operation_id": "list_opportunities_api_operations_opportunities_get",
+          "transport": "axum",
+          "method": "GET",
+          "role": "read"
+        },
+        {
+          "operation_id": "crowdworks_fulfillment_get",
+          "transport": "axum",
+          "method": "GET",
+          "role": "read"
+        },
+        {
+          "operation_id": "crowdworks_fulfillment_confirm",
+          "transport": "axum",
+          "method": "POST",
+          "role": "command"
+        },
+        {
+          "operation_id": "archive_opportunity_api_operations_opportunities__opportunity_id__archive_post",
+          "transport": "axum",
+          "method": "POST",
+          "role": "command"
+        },
+        {
+          "operation_id": "restore_opportunity_api_operations_opportunities__opportunity_id__restore_post",
+          "transport": "axum",
+          "method": "POST",
+          "role": "command"
+        }
+      ],
+      "mobile": {
+        "routes": [
+          "operations.crowdworks",
+          "operations.crowdworks.detail"
+        ],
+        "entry_points": [
+          "parent.apps",
+          "parent.operations.crowdworks"
+        ],
+        "implementation": "mobile/src/lib/crowdworks-fulfillment-api.ts"
+      },
+      "roles": [
+        "user",
+        "owner"
+      ],
+      "permissions": [
+        "read",
+        "update"
+      ],
+      "scope": {
+        "kind": "personal",
+        "visibility": "owner_only",
+        "notes": "The opportunity list is the actor's own accepted engagements; the fulfillment read and confirmation endpoints answer 404 unless the signed-in human owns the opportunity."
+      },
+      "offline": {
+        "read": "forbidden",
+        "mutation": "direct_online",
+        "reconnect": "refresh"
+      },
+      "persistence": "none",
+      "mutation": "direct_online",
+      "acceptance": [
+        {
+          "id": "operations.crowdworks_fulfillment.read",
+          "given": "an authorized user has accepted CrowdWorks engagements",
+          "when": "Operations opens the accepted-engagement list and then one engagement online",
+          "then": "the list and the pre-start check come from live reads: the blocking reasons, the contract deadline with its source and evidence, AI-usage terms, customer materials and personal-information requirements are shown, a failed read shows an error with retry and never a healthy empty list, and nothing is persisted on the device"
+        },
+        {
+          "id": "operations.crowdworks_fulfillment.confirm",
+          "given": "a human must confirm what only a human can know (customer materials received, identity documents prepared, the contractual deadline)",
+          "when": "the user submits the confirmation form online",
+          "then": "one direct POST records the confirmation with resume, the screen reports whether the stopped card resumed and rereads the state, an in-flight submission cannot be duplicated, a rejected or uncertain submission keeps every input and is never replayed automatically, and the POST is not added to the generic sync outbox"
+        },
+        {
+          "id": "operations.crowdworks_fulfillment.archive",
+          "given": "a human can access an engagement",
+          "when": "the human archives it or opens the archived list and restores it",
+          "then": "a direct online command changes local visibility only; active work and unresolved external actions prevent archiving, no external submission occurs, and the prior state is restored on request"
+        }
+      ]
+    },
+    {
+      "id": "operations.aoidots_resident",
+      "domain": "operations",
+      "criticality": "p1",
+      "transport": "axum",
+      "operations": [
+        {
+          "operation_id": "get_thread_api_aoidots_thread_get",
+          "transport": "axum",
+          "method": "GET",
+          "role": "read"
+        },
+        {
+          "operation_id": "post_message_api_aoidots_messages_post",
+          "transport": "axum",
+          "method": "POST",
+          "role": "create"
+        },
+        {
+          "operation_id": "reset_thread_api_aoidots_reset_post",
+          "transport": "axum",
+          "method": "POST",
+          "role": "command"
+        },
+        {
+          "operation_id": "get_desk_model_api_aoidots_desk_model_get",
+          "transport": "axum",
+          "method": "GET",
+          "role": "read"
+        },
+        {
+          "operation_id": "put_desk_model_api_aoidots_desk_model_put",
+          "transport": "axum",
+          "method": "PUT",
+          "role": "command"
+        }
+      ],
+      "mobile": {
+        "routes": [
+          "aoidots"
+        ],
+        "entry_points": [
+          "header.aoidots"
+        ],
+        "implementation": "mobile/src/features/aoidots/use-aoidots-resident.ts"
+      },
+      "roles": [
+        "user",
+        "owner"
+      ],
+      "permissions": [
+        "read",
+        "create"
+      ],
+      "scope": {
+        "kind": "personal",
+        "visibility": "owner_only",
+        "notes": "The resident thread and reset belong to the signed-in user; the device cache and outbox are keyed by user and server fingerprint."
+      },
+      "offline": {
+        "read": "cache",
+        "mutation": "queue",
+        "reconnect": "replay_outbox"
+      },
+      "persistence": "async_storage_cache",
+      "mutation": "outbox_replay",
+      "acceptance": [
+        {
+          "id": "operations.aoidots_resident.conversation",
+          "given": "a signed-in user opens AoiDots from the shared header",
+          "when": "the thread is read online",
+          "then": "messages are shown in order, what the desk says on its own looks like any other reply, each reply shows the model that wrote it and small links to the related cards, Tasks and Docs, an explicit Task dispatch is shown as that Task, and the last thread is cached on the device for offline reading"
+        },
+        {
+          "id": "operations.aoidots_resident.desk_model",
+          "given": "the user is online in an AoiDots conversation",
+          "when": "the user picks a model next to the send button",
+          "then": "the desk models are listed in their current order, the choice applies to this conversation only and a new conversation returns to automatic selection"
+        },
+        {
+          "id": "operations.aoidots_resident.send",
+          "given": "the user sends a message online",
+          "when": "the server answers 202",
+          "then": "the user message is confirmed by client_message_id, the reply arrives through aoidots.stream / aoidots.message on the session WebSocket, and while the WebSocket is disconnected or after it reconnects the thread is re-read so the reply is not lost"
+        },
+        {
+          "id": "operations.aoidots_resident.offline",
+          "given": "the device has no network path",
+          "when": "the user sends a message",
+          "then": "the message stays on the device as unsent with an offline notice, is replayed in order with the same client_message_id when the connection returns, a non-network failure keeps the text with a retry action, and reset is refused offline"
+        },
+        {
+          "id": "operations.aoidots_resident.reset",
+          "given": "the user is online",
+          "when": "the user starts a new conversation",
+          "then": "the thread is reset to a new session, the WebSocket follows the new session and unsent messages are kept and sent to the new thread"
+        }
+      ]
+    },
+    {
+      "id": "operations.aoidots_control_plane",
+      "domain": "operations",
+      "criticality": "p1",
+      "transport": "axum",
+      "operations": [
+        {"operation_id": "get_control_plane_api_aoidots_control_plane_get", "transport": "axum", "method": "GET", "role": "read"},
+        {"operation_id": "patch_control_plane_api_aoidots_control_plane_patch", "transport": "axum", "method": "PATCH", "role": "update"}
+      ],
+      "mobile": {
+        "routes": ["aoidots"],
+        "entry_points": ["header.aoidots"],
+        "implementation": "mobile/src/features/aoidots/aoidots-control-plane.tsx"
+      },
+      "roles": ["user", "admin"],
+      "permissions": ["read", "update"],
+      "scope": {
+        "kind": "auth_user",
+        "visibility": "auth_user",
+        "notes": "Authenticated users can read the server mode and adult routing profile. Server administrators can change them under the existing global model settings permissions."
+      },
+      "offline": {"read": "forbidden", "mutation": "forbidden", "reconnect": "refresh"},
+      "persistence": "server",
+      "mutation": "direct_online",
+      "acceptance": [
+        {
+          "id": "operations.aoidots_control_plane.mode",
+          "given": "an online administrator opens the AoiDots resident screen",
+          "when": "the administrator taps the mode control",
+          "then": "the server saves the selection, both clients read the same mode, and local mode shows the selected Strata model and runtime state"
+        },
+        {
+          "id": "operations.aoidots_control_plane.adult_routing",
+          "given": "an online administrator opens the AoiDots resident screen",
+          "when": "the administrator taps the adult routing switch next to the mode control",
+          "then": "the server saves the adult routing setting independently of the mode, and both clients display the confirmed ON/OFF state"
+        }
+      ]
+    },
+    {
+      "id": "operations.aoidots_context_settings",
+      "domain": "operations",
+      "criticality": "p1",
+      "transport": "axum",
+      "operations": [
+        {"operation_id": "get_context_settings_api_aoidots_context_settings_get", "transport": "axum", "method": "GET", "role": "read"},
+        {"operation_id": "patch_context_settings_api_aoidots_context_settings_patch", "transport": "axum", "method": "PATCH", "role": "update"}
+      ],
+      "mobile": {
+        "routes": ["aoidots"],
+        "entry_points": ["header.aoidots"],
+        "implementation": "mobile/src/features/aoidots/aoidots-context-settings.tsx"
+      },
+      "roles": ["user", "admin"],
+      "permissions": ["read", "update"],
+      "scope": {
+        "kind": "auth_user",
+        "visibility": "auth_user",
+        "notes": "Authenticated users can read the context and cache policy. Server administrators can update it."
+      },
+      "offline": {"read": "forbidden", "mutation": "forbidden", "reconnect": "refresh"},
+      "persistence": "server",
+      "mutation": "direct_online",
+      "acceptance": [
+        {
+          "id": "operations.aoidots_context_settings.inline",
+          "given": "an online administrator has a draft in the AoiDots conversation",
+          "when": "the administrator saves a context setting and switches back to the conversation",
+          "then": "both clients read the persisted value, the draft is preserved, and the next supported inference uses the updated setting"
+        }
+      ]
+    },
+    {
+      "id": "settings.shared_characters",
+      "domain": "settings",
+      "criticality": "p1",
+      "transport": "axum",
+      "operations": [
+        {"operation_id": "get_context_endpoint_api_shared_characters_context_get", "transport": "axum", "method": "GET", "role": "read"},
+        {"operation_id": "list_profiles_endpoint_api_shared_characters_profiles_get", "transport": "axum", "method": "GET", "role": "read"},
+        {"operation_id": "get_head_endpoint_api_shared_characters_profiles__shared_id__get", "transport": "axum", "method": "GET", "role": "read"},
+        {"operation_id": "get_revision_endpoint_api_shared_characters_revisions__revision_id__get", "transport": "axum", "method": "GET", "role": "read"},
+        {"operation_id": "register_profile_endpoint_api_shared_characters_profiles_post", "transport": "axum", "method": "POST", "role": "update"},
+        {"operation_id": "check_update_endpoint_api_shared_characters_check_update_post", "transport": "axum", "method": "POST", "role": "read"},
+        {"operation_id": "withdraw_profile_endpoint_api_shared_characters_profiles__shared_id__withdraw_post", "transport": "axum", "method": "POST", "role": "command"},
+        {"operation_id": "link_character_api_characters_manage__character_id__shared_link_post", "transport": "axum", "method": "POST", "role": "update"},
+        {"operation_id": "unlink_character_api_characters_manage__character_id__shared_link_delete", "transport": "axum", "method": "DELETE", "role": "delete"},
+        {"operation_id": "apply_character_revision_api_characters_manage__character_id__shared_link_apply_post", "transport": "axum", "method": "POST", "role": "update"},
+        {"operation_id": "check_character_update_api_characters_manage__character_id__shared_link_check_update_get", "transport": "axum", "method": "GET", "role": "read"},
+        {"operation_id": "create_character_profile_api_characters_manage__character_id__shared_profile_post", "transport": "axum", "method": "POST", "role": "create"}
+      ],
+      "mobile": {
+        "routes": ["tabs.settings.shared_character", "tabs.settings.character"],
+        "entry_points": ["parent.settings"],
+        "implementation": "mobile/src/components/shared-character-panel.tsx"
+      },
+      "roles": ["user", "member", "owner", "admin"],
+      "permissions": ["read", "create", "update", "delete"],
+      "scope": {"kind": "auth_user", "visibility": "owner_only", "notes": "Shared profiles are scoped to the authenticated owner; conversation character links require the same owner."},
+      "offline": {"read": "forbidden", "mutation": "direct_online", "reconnect": "refresh"},
+      "persistence": "server",
+      "mutation": "direct_online",
+      "acceptance": [
+        {"id": "settings.shared_characters.manage", "given": "an authenticated owner opens shared characters online", "when": "the owner creates, edits, compares revisions or withdraws a profile", "then": "the current server state is shown, updates use revision CAS and operation keys, and owner mismatches or conflicts are shown as errors"},
+        {"id": "settings.shared_characters.link", "given": "a conversation character is linked to a shared profile", "when": "a newer revision is available", "then": "the differences are visible and the revision is applied only by explicit action"},
+        {"id": "settings.shared_characters.offline", "given": "the server cannot be reached", "when": "the owner opens or changes shared characters or their links", "then": "the screen shows the unavailable state and does not treat a failed read as an empty list or queue mutations"}
       ]
     },
     {
       "id": "settings.embedding.read",
       "domain": "settings",
       "criticality": "p1",
-      "transport": "fastapi",
+      "transport": "axum",
       "operations": [
         {
           "operation_id": "get_settings_api_settings_get",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "GET",
           "role": "read"
         }
@@ -2085,26 +2871,73 @@
       ]
     },
     {
+      "id": "settings.model_selection.manage",
+      "domain": "settings",
+      "criticality": "p1",
+      "transport": "axum",
+      "operations": [
+        {"operation_id":"workspace_identity_api_v2_session_get","transport":"axum","method":"GET","role":"read"},
+        {"operation_id":"get_model_selection_api_settings_model_selection_get","transport":"axum","method":"GET","role":"read"},
+        {"operation_id":"put_model_selection_api_settings_model_selection_put","transport":"axum","method":"PUT","role":"update"},
+        {"operation_id":"get_model_roles_api_model_roles_get","transport":"axum","method":"GET","role":"read"},
+        {"operation_id":"put_model_roles_api_model_roles_put","transport":"axum","method":"PUT","role":"update"}
+      ],
+      "mobile": {
+        "routes": ["tabs.settings"],
+        "entry_points": ["parent.settings"],
+        "implementation": "apps/mobile/app/src/main/java/com/aoitalk/mobile/settings/ModelSelection.kt"
+      },
+      "roles": ["admin"],
+      "permissions": ["manage"],
+      "scope": {"kind":"auth_user","visibility":"auth_user"},
+      "offline": {"read":"forbidden","mutation":"forbidden","reconnect":"refresh"},
+      "persistence": "server",
+      "mutation": "direct_online",
+      "acceptance": [
+        {
+          "id": "settings.model_selection.manage.authority",
+          "given": "利用者が接続とツールの設定を開いた",
+          "when": "利用可能なモデルを取得するか変更を確定する",
+          "then": "管理者本人と接続先と認証版を確認し、権限が失効したら取得と保存を中止する",
+          "android_test": "ModelSelectionTest.kt#nonAdminsCannotReadAndRevokedSessionsCannotSave"
+        },
+        {
+          "id": "settings.model_selection.manage.concurrent",
+          "given": "別の端末で他の用途のモデルが更新された",
+          "when": "古い表示からモデル順を保存しようとする",
+          "then": "再取得で競合を検出し、他の用途と従量課金の許可を保持する",
+          "android_test": "ModelSelectionTest.kt#concurrentRoleChangesCannotOverwriteOtherUses"
+        },
+        {
+          "id": "settings.model_selection.manage.uncertain",
+          "given": "保存応答を受信できないままアプリが終了した",
+          "when": "同じ本人が端末をオンラインに戻す",
+          "then": "保存先と結果を再照合し、変更を自動再送しない",
+          "android_test": "ModelSelectionTest.kt#lostResponseIsMatchedAfterRestartWithoutASecondWrite"
+        }
+      ]
+    },
+    {
       "id": "settings.embedding.manage",
       "domain": "settings",
       "criticality": "p1",
-      "transport": "fastapi",
+      "transport": "axum",
       "operations": [
         {
           "operation_id": "update_setting_api_settings_patch",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "PATCH",
           "role": "update"
         },
         {
           "operation_id": "get_embedding_runtime_api_runtime_embedding_get",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "GET",
           "role": "read"
         },
         {
           "operation_id": "release_embedding_runtime_api_runtime_embedding_release_post",
-          "transport": "fastapi",
+          "transport": "axum",
           "method": "POST",
           "role": "command"
         }
@@ -2149,6 +2982,1422 @@
           "then": "draining, unloading and released are shown from fresh post-save observations only, a failed observation is not shown as released, and manual release is preserved; ON lazy-loads the model on the next inference"
         }
       ]
+    },
+    {
+      "id": "auth.initial_password",
+      "domain": "auth",
+      "criticality": "p0",
+      "transport": "axum",
+      "operations": [
+        {
+          "operation_id": "workspace_identity_api_v2_session_get",
+          "method": "GET",
+          "transport": "axum",
+          "role": "read"
+        },
+        {
+          "operation_id": "self_change_password_api_auth_change_password_post",
+          "method": "POST",
+          "transport": "axum",
+          "role": "command"
+        }
+      ],
+      "mobile": {
+        "routes": [
+          "auth.login"
+        ],
+        "entry_points": [
+          "auth"
+        ],
+        "implementation": "apps/mobile/app/src/main/java/com/aoitalk/mobile/InitialPassword.kt"
+      },
+      "roles": [
+        "user",
+        "admin"
+      ],
+      "permissions": [
+        "update"
+      ],
+      "scope": {
+        "kind": "auth_user",
+        "visibility": "auth_user"
+      },
+      "offline": {
+        "read": "forbidden",
+        "mutation": "forbidden",
+        "reconnect": "refresh"
+      },
+      "persistence": "none",
+      "mutation": "direct_online",
+      "acceptance": [
+        {
+          "id": "auth.initial.change",
+          "given": "初期パスワード変更を要求されたローカル利用者",
+          "when": "同一接続先で変更を送信し本人を再照合する",
+          "then": "同一のユーザー名・本人・ロールかつ認証版が一つ進んだ場合にだけ認証情報を保存する",
+          "android_test": "AuthTransitionTest.kt#initialChangeRequiresTheSameLocalSubjectAndExactlyOneNewVersion"
+        },
+        {
+          "id": "auth.initial.credential",
+          "given": "初回変更が必要な認証情報を受け取った",
+          "when": "JWT、Cookie、別経路の応答を受け取る",
+          "then": "異なる経路の資格は流用せず、結果が未確定なら自動再送しない",
+          "android_test": "AuthTransitionTest.kt#bearerAndScopedCookieCredentialsDoNotMixAcrossTheChange"
+        }
+      ]
+    },
+    {
+      "id": "auth.lifecycle",
+      "domain": "auth",
+      "criticality": "p0",
+      "transport": "axum",
+      "operations": [
+        {
+          "operation_id": "workspace_identity_api_v2_session_get",
+          "method": "GET",
+          "transport": "axum",
+          "role": "read"
+        },
+        {
+          "operation_id": "refresh_token_api_auth_refresh_post",
+          "method": "POST",
+          "transport": "axum",
+          "role": "command"
+        },
+        {
+          "operation_id": "logout_api_auth_logout_post",
+          "method": "POST",
+          "transport": "axum",
+          "role": "command"
+        }
+      ],
+      "mobile": {
+        "routes": [
+          "tabs.settings.connection",
+          "tabs.settings"
+        ],
+        "entry_points": [
+          "parent.settings",
+          "settings"
+        ],
+        "implementation": "apps/mobile/app/src/main/java/com/aoitalk/mobile/AppModel.kt"
+      },
+      "roles": [
+        "user",
+        "admin"
+      ],
+      "permissions": [
+        "read",
+        "update"
+      ],
+      "scope": {
+        "kind": "auth_user",
+        "visibility": "auth_user"
+      },
+      "offline": {
+        "read": "cache",
+        "mutation": "forbidden",
+        "reconnect": "refresh"
+      },
+      "persistence": "sqlite_cache",
+      "mutation": "direct_online",
+      "acceptance": [
+        {
+          "id": "auth.refresh.logout",
+          "given": "以前の本人の認証更新が返る前に端末で本人を切り替えた",
+          "when": "更新の応答が遅れて届き、ログアウトの応答も失った",
+          "then": "新しい本人の認証を残し、以前の認証は再起動後も復活させない",
+          "android_test": "AuthTransitionTest.kt#switchingDuringRefreshCannotRecreateOrRemoveTheNewSession"
+        },
+        {
+          "id": "auth.expiry.offline",
+          "given": "休止中に認証の更新期限が来た",
+          "when": "オフラインでアプリを開き直す",
+          "then": "起動時と同じ期限判定で閲覧を止め、未送信のデータを保持する",
+          "android_test": "ExpiryTest.kt#offlineAdmissionUsesTheSameRefreshWindowForResumeAndRestore"
+        }
+      ],
+      "notes": "端末切断で旧資格を無効にする。サーバーの全端末失効はオンラインでだけ要求する。"
+    },
+    {
+      "id": "auth.migration",
+      "domain": "auth",
+      "criticality": "p0",
+      "transport": "axum",
+      "operations": [
+        {
+          "operation_id": "workspace_identity_api_v2_session_get",
+          "method": "GET",
+          "transport": "axum",
+          "role": "read"
+        }
+      ],
+      "mobile": {
+        "routes": [
+          "tabs.settings.sync_status",
+          "tabs.settings"
+        ],
+        "entry_points": [
+          "parent.settings",
+          "settings"
+        ],
+        "implementation": "apps/mobile/app/src/main/java/com/aoitalk/mobile/LegacyData.kt"
+      },
+      "roles": [
+        "user",
+        "admin"
+      ],
+      "permissions": [
+        "read"
+      ],
+      "scope": {
+        "kind": "personal",
+        "visibility": "owner_only"
+      },
+      "offline": {
+        "read": "forbidden",
+        "mutation": "forbidden",
+        "reconnect": "refresh"
+      },
+      "persistence": "sqlite_cache",
+      "mutation": "none",
+      "acceptance": [
+        {
+          "id": "auth.migration.denied",
+          "given": "旧版にアクセス権を失った編集記録がある",
+          "when": "署名更新後に旧記録を開く",
+          "then": "失効・隔離済みの記録は内容も題名も表示せず原本を保持する",
+          "android_test": "docs/LegacyReadTest.kt#quarantinedOrUnknownEditsNeverCreateAnArchiveReference"
+        },
+        {
+          "id": "auth.migration.revalidate",
+          "given": "以前の本人と接続先が一致した",
+          "when": "旧版の編集記録を再び開く",
+          "then": "DocsまたはProjectの最新権限を再確認し、旧所属だけでは原稿を表示しない",
+          "android_test": "docs/LegacyReadTest.kt#permissionCheckDoesNotUseHttpCacheAndRepeatsOnEveryOpen"
+        },
+        {
+          "id": "auth.migration.private_create",
+          "android_test": "docs/LegacyPrivateTest.kt#initialCreateMustHaveAnExactOwnerAndNoSyncEvidence",
+          "given": "初回作成後に一度も送信していないProjectとTaskを旧版に保存した",
+          "when": "旧記録の原稿を確認する",
+          "then": "本人の原本と対応する未送信の作成記録があり、すべての確認対象に同期の証跡がない場合だけ端末内の原稿として表示する"
+        }
+      ],
+      "notes": "旧版の原本を読み取り専用にする。本人が端末内で作った下書きと現在の所属を要する編集記録を区別する。"
+    },
+    {
+      "id": "chat.subjective_state",
+      "domain": "chat",
+      "criticality": "p0",
+      "transport": "axum",
+      "operations": [
+        {
+          "operation_id": "list_conversation_characters",
+          "method": "GET",
+          "transport": "axum",
+          "role": "read"
+        },
+        {
+          "operation_id": "get_character_engine",
+          "method": "GET",
+          "transport": "axum",
+          "role": "read"
+        },
+        {
+          "operation_id": "update_character_engine",
+          "method": "PUT",
+          "transport": "axum",
+          "role": "update"
+        },
+        {
+          "operation_id": "analyze_character_state",
+          "method": "POST",
+          "transport": "axum",
+          "role": "command"
+        }
+      ],
+      "mobile": {
+        "routes": [
+          "tabs.chat.detail",
+          "tabs.settings.character"
+        ],
+        "entry_points": [
+          "parent.chat",
+          "parent.settings"
+        ],
+        "implementation": "apps/mobile/app/src/main/java/com/aoitalk/mobile/character/CharacterMemoryScreen.kt"
+      },
+      "roles": [
+        "user",
+        "admin"
+      ],
+      "permissions": [
+        "read",
+        "update",
+        "execute"
+      ],
+      "scope": {
+        "kind": "conversation",
+        "visibility": "owner_only",
+        "project_parameter": "project_id"
+      },
+      "offline": {
+        "read": "forbidden",
+        "mutation": "forbidden",
+        "reconnect": "refresh"
+      },
+      "persistence": "server",
+      "mutation": "direct_online",
+      "acceptance": [
+        {
+          "id": "chat.subject.owner",
+          "given": "会話と話者を指定した",
+          "when": "主観記憶と感情・関係性等の状態を読み込む",
+          "then": "本人・会話・話者・分岐と可視な出典の版を照合する",
+          "android_test": "character/CharacterMemoryTest.kt#ownerSessionAndCharacterAreBoundOnBothSubjectAndProjection"
+        },
+        {
+          "id": "chat.subject.forget",
+          "given": "在席と可視範囲が異なる",
+          "when": "観察を訂正・固定・忘却または復元する",
+          "then": "未観測の発言は編集できず、明示的に忘却した出典だけを復元できる",
+          "android_test": "character/CharacterMemoryTest.kt#hiddenSourcesCannotBeEditedAndOnlyExplicitlyForgottenSourcesAreRestorable"
+        },
+        {
+          "id": "chat.subject.revision",
+          "given": "設定または出典が変更された",
+          "when": "古い世代の応答を受け取る",
+          "then": "記憶と設定を上書きせず、再読込を促す。分析は自動で再送しない",
+          "android_test": "character/CharacterMemoryTest.kt#staleMutationResponseProducesConflictWithoutReplaying"
+        }
+      ]
+    },
+    {
+      "id": "docs.clip_ingest",
+      "domain": "docs",
+      "criticality": "p0",
+      "transport": "axum",
+      "operations": [
+        {
+          "operation_id": "list_clip_ingest_jobs_api_docs_ingest_jobs_get",
+          "method": "GET",
+          "transport": "axum",
+          "role": "read"
+        },
+        {
+          "operation_id": "get_clip_ingest_job_api_docs_ingest_jobs__job_id__get",
+          "method": "GET",
+          "transport": "axum",
+          "role": "read"
+        },
+        {
+          "operation_id": "get_clip_ingest_job_by_idempotency_key_api_docs_ingest_jobs_by_idempotency_key__idempotency_key__get",
+          "method": "GET",
+          "transport": "axum",
+          "role": "read"
+        },
+        {
+          "operation_id": "enqueue_clip_ingest_job_api_docs_ingest_jobs_post",
+          "method": "POST",
+          "transport": "axum",
+          "role": "command"
+        },
+        {
+          "operation_id": "upload_ingest_files_api_docs_ingest_uploads_post",
+          "method": "POST",
+          "transport": "axum",
+          "role": "command"
+        }
+      ],
+      "mobile": {
+        "routes": [
+          "tabs.docs",
+          "tabs.docs.detail"
+        ],
+        "entry_points": [
+          "tab.docs",
+          "parent.docs"
+        ],
+        "implementation": "apps/mobile/app/src/main/java/com/aoitalk/mobile/docs/ClipScreen.kt"
+      },
+      "roles": [
+        "user",
+        "member",
+        "owner",
+        "admin"
+      ],
+      "permissions": [
+        "read",
+        "create",
+        "write"
+      ],
+      "scope": {
+        "kind": "space_project",
+        "visibility": "acl_write",
+        "project_parameter": "project_id",
+        "space_parameter": "space_id"
+      },
+      "offline": {
+        "read": "forbidden",
+        "mutation": "forbidden",
+        "reconnect": "refresh"
+      },
+      "persistence": "sqlite_cache",
+      "mutation": "direct_online",
+      "acceptance": [
+        {
+          "id": "docs.clip.origin",
+          "given": "旧版に保留中の取込がある",
+          "when": "現在の端末と本人を検証して一覧を開く",
+          "then": "本人・接続先・操作キーのいずれかが欠けた原稿は開かない",
+          "android_test": "docs/ClipJournalTest.kt#archiveNeverClaimsAnonymousServerUnknownOrUnkeyedDrafts"
+        },
+        {
+          "id": "docs.clip.resume",
+          "given": "端末で未送信と送信結果不明の取込を検出した",
+          "when": "利用者が復旧対象を選ぶ",
+          "then": "旧記録の操作キーでサーバー受付を照合する。未送信の記録だけを明示操作で送信し、結果不明の取込を再送しない",
+          "android_test": "docs/ClipJournalTest.kt#onlyExplicitUnattemptedRecordsAreResumable"
+        },
+        {
+          "id": "docs.clip.receipt",
+          "given": "受付応答が未確定だった",
+          "when": "再接続後に照合する",
+          "then": "原稿のハッシュ・所有者・受付を確認するまでは処理済みにしない",
+          "android_test": "docs/ClipJournalTest.kt#mixedAcknowledgmentsAndUnverifiedSuccessCannotResolveADraft"
+        }
+      ],
+      "notes": "端末には未確定の受付照合用のチケットを暗号化して残す。新規取込や旧原稿の送信を自動同期には加えない。"
+    },
+    {
+      "id": "docs.personal_documents",
+      "domain": "docs",
+      "criticality": "p1",
+      "transport": "axum",
+      "operations": [
+        {
+          "operation_id": "document_drive_settings_api_personal_documents_drive_settings_get",
+          "transport": "axum",
+          "method": "GET",
+          "role": "read"
+        },
+        {
+          "operation_id": "document_drive_receipts_api_personal_documents_drive_receipts_get",
+          "transport": "axum",
+          "method": "GET",
+          "role": "read"
+        },
+        {
+          "operation_id": "document_followups_api_personal_documents_followups_get",
+          "transport": "axum",
+          "method": "GET",
+          "role": "read"
+        },
+        {
+          "operation_id": "document_drive_retry_api_personal_documents_drive_receipts__receipt_id__retry_post",
+          "transport": "axum",
+          "method": "POST",
+          "role": "command"
+        },
+        {
+          "operation_id": "document_followup_accept_api_personal_documents_followups__followup_id__accept_post",
+          "transport": "axum",
+          "method": "POST",
+          "role": "command"
+        },
+        {
+          "operation_id": "document_followup_dismiss_api_personal_documents_followups__followup_id__dismiss_post",
+          "transport": "axum",
+          "method": "POST",
+          "role": "command"
+        },
+        {
+          "operation_id": "upload_ingest_files_api_docs_ingest_uploads_post",
+          "transport": "axum",
+          "method": "POST",
+          "role": "command"
+        },
+        {
+          "operation_id": "enqueue_clip_ingest_job_api_docs_ingest_jobs_post",
+          "transport": "axum",
+          "method": "POST",
+          "role": "command"
+        },
+        {
+          "operation_id": "get_clip_ingest_job_by_idempotency_key_api_docs_ingest_jobs_by_idempotency_key__idempotency_key__get",
+          "transport": "axum",
+          "method": "GET",
+          "role": "read"
+        },
+        {
+          "operation_id": "get_clip_ingest_job_api_docs_ingest_jobs__job_id__get",
+          "transport": "axum",
+          "method": "GET",
+          "role": "read"
+        }
+      ],
+      "mobile": {
+        "routes": [
+          "tabs.settings.memory"
+        ],
+        "entry_points": [
+          "parent.settings"
+        ],
+        "implementation": "apps/mobile/app/src/main/java/com/aoitalk/mobile/docs/PersonalDocumentsScreen.kt"
+      },
+      "roles": [
+        "user",
+        "member",
+        "owner",
+        "admin"
+      ],
+      "permissions": [
+        "read",
+        "create",
+        "write",
+        "update"
+      ],
+      "scope": {
+        "kind": "personal",
+        "visibility": "owner_only"
+      },
+      "offline": {
+        "read": "forbidden",
+        "mutation": "forbidden",
+        "reconnect": "refresh"
+      },
+      "persistence": "none",
+      "mutation": "direct_online",
+      "acceptance": [
+        {
+          "id": "docs.documents.kinds",
+          "given": "書類に記載の期限と再確認の提案がある",
+          "when": "設定のユーザー情報で『書類』を開く",
+          "then": "記載の期限と提案を別の表示にし、根拠・頁・記載日を示す",
+          "android_test": "docs/PersonalDocumentsTest.kt#printedDeadlinesAndSuggestedRechecksStayDistinct"
+        },
+        {
+          "id": "docs.documents.explicit",
+          "given": "未決定の提案がある",
+          "when": "一覧を読み込む、登録する、見送る",
+          "then": "読み込みだけではタスクを作らない。利用者が選んだ日付で登録または見送りを送る",
+          "android_test": "docs/PersonalDocumentsTest.kt#readingNeverDecidesAndOnlyAnExplicitAcceptSendsTheChosenDate"
+        },
+        {
+          "id": "docs.documents.scope",
+          "given": "オフラインまたは権限世代が変わった",
+          "when": "読み込みや決定を行う",
+          "then": "何も送信せず、書類情報を端末に保存しない",
+          "android_test": "docs/PersonalDocumentsTest.kt#offlineOrAChangedGrantSendsNothing"
+        },
+        {
+          "id": "docs.documents.order",
+          "given": "写真やPDFを複数選んだ",
+          "when": "順番を変えて保存する",
+          "then": "選んだ順の1通の書類として本人の書類保存先へ送る",
+          "android_test": "docs/PersonalDocumentsTest.kt#oneSelectionIsOneRequestInTheChosenOrder"
+        },
+        {
+          "id": "docs.documents.resend",
+          "given": "追加の送信結果を確認できない",
+          "when": "受付を照合して再送する",
+          "then": "照合だけでは送信せず、再送は同じ操作IDを使う",
+          "android_test": "docs/PersonalDocumentsTest.kt#anUnreceivedUploadIsResentUnderTheSameOperationId"
+        },
+        {
+          "id": "docs.documents.coverage",
+          "given": "Driveから取り込んだ記録がある",
+          "when": "一覧を表示する",
+          "then": "全ページ保全と文字の読取を別々に表示する",
+          "android_test": "docs/PersonalDocumentsTest.kt#preservationAndReadingAreReportedSeparately"
+        }
+      ],
+      "notes": "利用者別ヘッダー X-AoiTalk-Personal-Owner を付ける。書類の情報は画面の表示中だけ保持し、端末に残すのはクリップ取込の受付照合チケットのみ。Googleの接続・フォルダ選択・ゴミ箱設定はWebで行う。"
+    },
+    {
+      "id": "settings.reminders",
+      "domain": "settings",
+      "criticality": "p0",
+      "transport": "axum",
+      "operations": [
+        {
+          "operation_id": "get_user_notification_preferences_api_users_me_notification_preferences_get",
+          "method": "GET",
+          "transport": "axum",
+          "role": "read"
+        },
+        {
+          "operation_id": "update_user_notification_preferences_api_users_me_notification_preferences_patch",
+          "method": "PATCH",
+          "transport": "axum",
+          "role": "update"
+        },
+        {
+          "operation_id": "list_tasks_api_tasks_get",
+          "method": "GET",
+          "transport": "axum",
+          "role": "read"
+        },
+        {
+          "operation_id": "get_task_api_tasks__task_id__get",
+          "method": "GET",
+          "transport": "axum",
+          "role": "read"
+        },
+        {
+          "operation_id": "list_occurrences_api_task_occurrences_get",
+          "method": "GET",
+          "transport": "axum",
+          "role": "read"
+        }
+      ],
+      "mobile": {
+        "routes": [
+          "tabs.settings.notifications",
+          "tabs.tasks"
+        ],
+        "entry_points": [
+          "parent.settings",
+          "tab.tasks"
+        ],
+        "implementation": "apps/mobile/app/src/main/java/com/aoitalk/mobile/notifications/ReminderSettings.kt"
+      },
+      "roles": [
+        "user",
+        "member",
+        "owner",
+        "admin"
+      ],
+      "permissions": [
+        "read",
+        "update"
+      ],
+      "scope": {
+        "kind": "task",
+        "visibility": "acl_read",
+        "project_parameter": "project_id"
+      },
+      "offline": {
+        "read": "cache",
+        "mutation": "forbidden",
+        "reconnect": "refresh"
+      },
+      "persistence": "sqlite_cache",
+      "mutation": "direct_online",
+      "acceptance": [
+        {
+          "id": "settings.reminders.identity",
+          "given": "本人が通知を許可した",
+          "when": "バックグラウンドで時刻を迎え通知を開く",
+          "then": "OSへ本文を渡さず本人・接続先・認証版・権限世代が一致するTaskだけを開く",
+          "android_test": "notifications/ReminderPlanTest.kt#storedAlertDoesNotContainContentOrSurviveAnIdentityChange"
+        },
+        {
+          "id": "settings.reminders.reschedule",
+          "given": "Taskに繰返しと予定変更がある",
+          "when": "同期完了後に次の予定を更新する",
+          "then": "親Taskと発生回を区別し、古い予定や同一通知を重ねて予約しない",
+          "android_test": "notifications/ReminderPlanTest.kt#occurrenceOverridesSuppressOriginalAndHonorParentSetting"
+        }
+      ],
+      "notes": "端末通知は本人とサーバーの組ごとに明示的に有効にする。サーバーの通知設定をオフラインで更新しない。"
+    },
+    {
+      "id": "settings.google_calendar",
+      "domain": "settings",
+      "criticality": "p1",
+      "transport": "axum",
+      "operations": [
+        {
+          "operation_id": "workspace_identity_api_v2_session_get",
+          "method": "GET",
+          "transport": "axum",
+          "role": "read"
+        },
+        {
+          "operation_id": "get_capabilities_api_capabilities_get",
+          "method": "GET",
+          "transport": "axum",
+          "role": "read"
+        },
+        {
+          "operation_id": "get_google_calendar_settings_api_google_calendar_settings_get",
+          "method": "GET",
+          "transport": "axum",
+          "role": "read"
+        },
+        {
+          "operation_id": "update_google_calendar_settings_api_google_calendar_settings_patch",
+          "method": "PATCH",
+          "transport": "axum",
+          "role": "update"
+        },
+        {
+          "operation_id": "start_google_calendar_connect_api_google_calendar_connect_post",
+          "method": "POST",
+          "transport": "axum",
+          "role": "command"
+        },
+        {
+          "operation_id": "disconnect_google_calendar_api_google_calendar_disconnect_post",
+          "method": "POST",
+          "transport": "axum",
+          "role": "command"
+        }
+      ],
+      "mobile": {
+        "routes": [
+          "tabs.settings.notifications",
+          "tabs.settings.connection"
+        ],
+        "entry_points": [
+          "parent.settings"
+        ],
+        "implementation": "apps/mobile/app/src/main/java/com/aoitalk/mobile/notifications/CalendarAccount.kt"
+      },
+      "roles": [
+        "user",
+        "admin"
+      ],
+      "permissions": [
+        "read",
+        "update"
+      ],
+      "scope": {
+        "kind": "personal",
+        "visibility": "owner_only"
+      },
+      "offline": {
+        "read": "forbidden",
+        "mutation": "forbidden",
+        "reconnect": "refresh"
+      },
+      "persistence": "server",
+      "mutation": "direct_online",
+      "acceptance": [
+        {
+          "id": "settings.calendar.consent",
+          "given": "本人がGoogleカレンダー連携を選ぶ",
+          "when": "外部ブラウザを開く前に同意画面を検査する",
+          "then": "許可した認証先・権限・戻り先と一致しないリンクは開かない",
+          "android_test": "notifications/CalendarCallbackTest.kt#googleConsentRejectsChangedOriginScopeAndCallback"
+        },
+        {
+          "id": "settings.calendar.return",
+          "given": "端末へ連携結果のリンクが返る",
+          "when": "設定を開き直す",
+          "then": "リンクは遷移だけに使い、サーバーで現在の接続先と本人を再照合する",
+          "android_test": "notifications/CalendarCallbackTest.kt#scopedOperationsAndCalendarCallbacksSelectOnlyReadScreens"
+        }
+      ]
+    },
+    {
+      "id": "chat.voice",
+      "domain": "chat",
+      "criticality": "p1",
+      "transport": "axum",
+      "operations": [
+        {
+          "operation_id": "get_mobile_voice_capabilities",
+          "method": "GET",
+          "transport": "axum",
+          "role": "read"
+        },
+        {
+          "operation_id": "transcribe_mobile_voice",
+          "method": "POST",
+          "transport": "axum",
+          "role": "command"
+        },
+        {
+          "operation_id": "synthesize_mobile_voice",
+          "method": "POST",
+          "transport": "axum",
+          "role": "command"
+        }
+      ],
+      "mobile": {
+        "routes": [
+          "tabs.chat.detail"
+        ],
+        "entry_points": [
+          "parent.chat"
+        ],
+        "implementation": "apps/mobile/app/src/main/java/com/aoitalk/mobile/chat/ChatVoice.kt"
+      },
+      "roles": [
+        "user",
+        "member",
+        "owner",
+        "admin"
+      ],
+      "permissions": [
+        "read",
+        "execute"
+      ],
+      "scope": {
+        "kind": "conversation",
+        "visibility": "participant",
+        "project_parameter": "project_id"
+      },
+      "offline": {
+        "read": "forbidden",
+        "mutation": "forbidden",
+        "reconnect": "refresh"
+      },
+      "persistence": "none",
+      "mutation": "direct_online",
+      "acceptance": [
+        {
+          "id": "chat.voice.boundary",
+          "given": "本人が会話でマイクを有効にした",
+          "when": "無音やごく短い音を受け取る",
+          "then": "短い雑音は発言にせず、中断または画面離脱時に録音と再生を終了する",
+          "android_test": "chat/ChatWireTest.kt#voiceSilenceAndShortClicksNeverBecomeMessages"
+        }
+      ]
+    },
+    {
+      "id": "chat.avatar",
+      "domain": "chat",
+      "criticality": "p1",
+      "transport": "axum",
+      "operations": [
+        {
+          "operation_id": "get_capabilities_api_capabilities_get",
+          "method": "GET",
+          "transport": "axum",
+          "role": "read"
+        },
+        {
+          "operation_id": "get_rig_api_characters_manage__character_id__rig_get",
+          "method": "GET",
+          "transport": "axum",
+          "role": "read"
+        },
+        {
+          "operation_id": "import_rig_api_characters_manage__character_id__rig_import_post",
+          "method": "POST",
+          "transport": "axum",
+          "role": "command"
+        },
+        {
+          "operation_id": "upload_source_api_characters_manage__character_id__rig_source_post",
+          "method": "POST",
+          "transport": "axum",
+          "role": "command"
+        },
+        {
+          "operation_id": "set_active_api_characters_manage__character_id__rig_active_put",
+          "method": "PUT",
+          "transport": "axum",
+          "role": "update"
+        },
+        {
+          "operation_id": "get_asset_api_characters_manage__character_id__rig_assets__revision___name__get",
+          "method": "GET",
+          "transport": "axum",
+          "role": "read"
+        },
+        {
+          "operation_id": "get_playback_settings_api_characters_manage__character_id__rig_builds__build_id__playback_settings_get",
+          "method": "GET",
+          "transport": "axum",
+          "role": "read"
+        },
+        {
+          "operation_id": "patch_playback_settings_api_characters_manage__character_id__rig_builds__build_id__playback_settings_patch",
+          "method": "PATCH",
+          "transport": "axum",
+          "role": "update"
+        },
+        {
+          "operation_id": "reset_playback_settings_api_characters_manage__character_id__rig_builds__build_id__playback_settings_delete",
+          "method": "DELETE",
+          "transport": "axum",
+          "role": "delete"
+        }
+      ],
+      "mobile": {
+        "routes": [
+          "tabs.settings.appearance",
+          "tabs.settings.character",
+          "tabs.chat.detail"
+        ],
+        "entry_points": [
+          "parent.settings",
+          "parent.chat"
+        ],
+        "implementation": "apps/mobile/app/src/main/java/com/aoitalk/mobile/chat/CharacterRigScreen.kt"
+      },
+      "roles": [
+        "user",
+        "admin"
+      ],
+      "permissions": [
+        "read",
+        "create",
+        "update"
+      ],
+      "scope": {
+        "kind": "personal",
+        "visibility": "owner_only"
+      },
+      "offline": {
+        "read": "cache",
+        "mutation": "forbidden",
+        "reconnect": "refresh"
+      },
+      "persistence": "sqlite_cache",
+      "mutation": "direct_online",
+      "acceptance": [
+        {
+          "id": "chat.avatar.asset",
+          "given": "会話で有効なモデルを表示する",
+          "when": "固定配布された再生系へモデルを渡す",
+          "then": "所有範囲内の検証済みデータだけを渡し、モデルの実行コードは読み込まない",
+          "android_test": "rig/RigTest.kt#signedAtlasRequiresContentHashAndSafeLocalPath"
+        },
+        {
+          "id": "chat.avatar.switch",
+          "given": "モデルを候補として取り込んだ",
+          "when": "使用版を確認して切り替える",
+          "then": "取込時は使用版を変えず、他端末での変更が判明したら切替を停止する",
+          "android_test": "chat/ChatAppearanceTest.kt#activationNeverOverwritesAConcurrentSelection"
+        },
+        {
+          "id": "chat.avatar.playback",
+          "given": "会話用の調整が可能なモデルを使用中",
+          "when": "再生設定を変更またはリセットする",
+          "then": "本人・モデル・マニフェスト・版を確認し、オフラインで変更を再送しない",
+          "android_test": "chat/ChatAppearanceTest.kt#playbackChecksRevisionIdentityAndOfflineOwner"
+        },
+        {
+          "id": "chat.avatar.speech",
+          "given": "音声の再生が切り替わった",
+          "when": "古い音声の再生通知を受け取る",
+          "then": "現在の話者と時間に一致した再生だけを反映する",
+          "android_test": "rig/RigTest.kt#visemesObeyBoundariesAndIgnoreStaleAudioCallbacks"
+        }
+      ]
+    },
+    {
+      "id": "settings.voice",
+      "domain": "settings",
+      "criticality": "p1",
+      "transport": "axum",
+      "operations": [
+        {
+          "operation_id": "get_capabilities_api_capabilities_get",
+          "method": "GET",
+          "transport": "axum",
+          "role": "read"
+        },
+        {
+          "operation_id": "get_character_endpoint_api_characters_manage__character_id__get",
+          "method": "GET",
+          "transport": "axum",
+          "role": "read"
+        },
+        {
+          "operation_id": "update_character_endpoint_api_characters_manage__character_id__put",
+          "method": "PUT",
+          "transport": "axum",
+          "role": "update"
+        },
+        {
+          "operation_id": "list_drama3_assets_api_characters_manage__character_id__voice_assets_drama3_get",
+          "method": "GET",
+          "transport": "axum",
+          "role": "read"
+        },
+        {
+          "operation_id": "upload_drama3_asset_api_characters_manage__character_id__voice_assets_drama3_post",
+          "method": "POST",
+          "transport": "axum",
+          "role": "command"
+        },
+        {
+          "operation_id": "preview_drama3_voice_api_characters_manage__character_id__voice_assets_drama3_preview_post",
+          "method": "POST",
+          "transport": "axum",
+          "role": "command"
+        },
+        {
+          "operation_id": "cancel_drama3_preview_api_characters_manage__character_id__voice_assets_drama3_cancel__request_id__post",
+          "method": "POST",
+          "transport": "axum",
+          "role": "command"
+        },
+        {
+          "operation_id": "reorder_drama3_assets_api_characters_manage__character_id__voice_assets_drama3_order_patch",
+          "method": "PATCH",
+          "transport": "axum",
+          "role": "update"
+        },
+        {
+          "operation_id": "get_drama3_asset_content_api_characters_manage__character_id__voice_assets_drama3__asset_id__content_get",
+          "method": "GET",
+          "transport": "axum",
+          "role": "read"
+        },
+        {
+          "operation_id": "delete_drama3_asset_api_characters_manage__character_id__voice_assets_drama3__asset_id__delete",
+          "method": "DELETE",
+          "transport": "axum",
+          "role": "delete"
+        },
+        {
+          "operation_id": "drama3_health_api_tts_drama3_health_get",
+          "method": "GET",
+          "transport": "axum",
+          "role": "read"
+        },
+        {
+          "operation_id": "drama3_models_api_tts_drama3_models_get",
+          "method": "GET",
+          "transport": "axum",
+          "role": "read"
+        }
+      ],
+      "mobile": {
+        "routes": [
+          "tabs.settings.character"
+        ],
+        "entry_points": [
+          "parent.settings"
+        ],
+        "implementation": "apps/mobile/app/src/main/java/com/aoitalk/mobile/operations/VoiceSettings.kt"
+      },
+      "roles": [
+        "user",
+        "admin"
+      ],
+      "permissions": [
+        "read",
+        "create",
+        "update",
+        "delete"
+      ],
+      "scope": {
+        "kind": "personal",
+        "visibility": "owner_only"
+      },
+      "offline": {
+        "read": "forbidden",
+        "mutation": "forbidden",
+        "reconnect": "refresh"
+      },
+      "persistence": "server",
+      "mutation": "direct_online",
+      "acceptance": [
+        {
+          "id": "settings.voice.capability",
+          "given": "本人のキャラクター設定を開いた",
+          "when": "音声設定へ進む",
+          "then": "個人版・音声出力・本人・所有者を確認し、失効時は変更を停止する",
+          "android_test": "operations/VoiceSettingsTest.kt#personal_voice_requires_confirmed_identity_and_output_feature"
+        },
+        {
+          "id": "settings.voice.upload",
+          "given": "参照音声を登録する",
+          "when": "話者の同意や書き起こしを省略する",
+          "then": "検証を通らない資料はアップロードしない",
+          "android_test": "operations/VoiceSettingsTest.kt#requires_consent_exact_transcript_and_safe_server_paths"
+        },
+        {
+          "id": "settings.voice.preview",
+          "given": "既存の参照音声がある",
+          "when": "設定を試聴して中止する",
+          "then": "サーバー上の参照IDだけを使い、同一本人の試聴要求のみを中止する",
+          "android_test": "operations/VoiceSettingsTest.kt#preview_uses_ids_or_server_voice_and_never_sends_recordings"
+        }
+      ]
     }
-  ]
+  ],
+  "android": {
+    "destinations": {
+      "chat": "chat/ChatComponents.kt#ChatScreen",
+      "dots": "chat/ChatComponents.kt#ChatScreen",
+      "today": "work/TodayScreen.kt#TodayScreen",
+      "work": "work/WorkScreen.kt#WorkScreen",
+      "board": "work/WorkBoard.kt#WorkBoard",
+      "tasks": "Tasks.kt#TaskScreen",
+      "calendar": "Tasks.kt#TaskScreen",
+      "filer": "Files.kt#FilesScreen",
+      "docs": "docs/DocsScreen.kt#DocsScreen",
+      "projects": "Projects.kt#Projects",
+      "sync": "Settings.kt#SyncPanel",
+      "settings": "Settings.kt#Settings",
+      "appearance": "chat/ChatAppearance.kt#ChatAppearanceScreen",
+      "preferences": "operations/Menu.kt#PreferencesScreen",
+      "memory": "MemoryScreen.kt#Workspace",
+      "apps": "operations/Apps.kt#AppsScreen",
+      "reports": "Reports.kt#ReportsScreen",
+      "finance": "Reports.kt#ReportsScreen",
+      "operations": "operations/Menu.kt#OperationsScreen",
+      "automations": "operations/Menu.kt#OperationsScreen",
+      "device": "settings/NativeSettings.kt#NativeSettings"
+    },
+    "routes": {
+      "root": {"destination":"activity","site":"MainActivity.kt#onCreate","requires":["AppShell(","Login("]},
+      "auth.login": {"destination":"activity","site":"MainActivity.kt#Login","requires":["model.login("]},
+      "tabs.today": {"destination":"today","site":"work/TodayScreen.kt#TodayScreen"},
+      "tabs.work": {"destination":"work","site":"work/WorkList.kt#WorkList"},
+      "tabs.work.detail": {"destination":"work","site":"work/WorkScreen.kt#WorkScreen"},
+      "tabs.board": {"destination":"board","site":"work/WorkBoard.kt#WorkBoard"},
+      "tabs.chat": {"destination":"chat","site":"chat/ChatComponents.kt#ChatScreen"},
+      "tabs.chat.detail": {"destination":"chat","site":"chat/RoomScreen.kt#RoomScreen"},
+      "tabs.tasks": {"destination":"tasks","site":"Tasks.kt#TaskScreen"},
+      "tabs.tasks.detail": {"destination":"tasks","site":"Tasks.kt#TaskDetail"},
+      "tabs.tasks.create": {"destination":"tasks","site":"Tasks.kt#EditTask"},
+      "tabs.calendar": {"destination":"calendar","site":"Tasks.kt#Month"},
+      "tabs.calendar.detail": {"destination":"calendar","site":"Tasks.kt#TaskDetail"},
+      "tabs.filer": {"destination":"filer","site":"Files.kt#FilesScreen"},
+      "tabs.filer.text": {"destination":"filer","site":"Files.kt#OpenFile"},
+      "tabs.docs": {"destination":"docs","site":"docs/DocsScreen.kt#DocsScreen"},
+      "tabs.docs.detail": {"destination":"docs","site":"docs/DocsScreen.kt#Document"},
+      "tabs.docs.roster": {"destination":"docs","site":"docs/Roster.kt#Roster"},
+      "tabs.apps": {"destination":"apps","site":"operations/Apps.kt#AppsScreen"},
+      "tabs.apps.detail": {"destination":"apps","site":"operations/Apps.kt#AppDetails"},
+      "tabs.apps.repository": {"destination":"apps","site":"operations/Repositories.kt#Repository"},
+      "tabs.settings": {"destination":"settings","site":"Settings.kt#Settings"},
+      "tabs.settings.appearance": {"destination":"appearance","site":"chat/ChatAppearance.kt#ChatAppearanceScreen","requires":["client !== store.client","store.save(settings.copy(wave","store.save(settings.copy(avatar","!motionAllowed()"]},
+      "tabs.settings.profile": {"destination":"preferences","site":"operations/Preferences.kt#ProfilePreferences"},
+      "tabs.settings.audio": {"destination":"device","site":"settings/NativeSettings.kt#Audio"},
+      "tabs.settings.ai_model": {"destination":"preferences","site":"operations/ModelPolicy.kt#ModelPolicy"},
+      "tabs.settings.web_search": {"destination":"device","site":"settings/NativeSettings.kt#WebSearch"},
+      "tabs.settings.provider_usage": {"destination":"device","site":"settings/NativeSettings.kt#Usage"},
+      "tabs.settings.custom_instructions": {"destination":"device","site":"settings/NativeSettings.kt#CustomInstructions"},
+      "tabs.settings.docs_resync": {"destination":"sync","site":"Settings.kt#SyncPanel","requires":["engine.startPull("]},
+      "tabs.settings.media_storage": {"destination":"device","site":"docs/MediaStorage.kt#MediaStorage"},
+      "tabs.settings.sync_status": {"destination":"sync","site":"Settings.kt#SyncPanel","requires":["state.lastSuccess"]},
+      "tabs.settings.sync_conflicts": {"destination":"sync","site":"Settings.kt#SyncPanel","requires":["state.pending","row.needsReview"]},
+      "tabs.settings.connection": {"destination":"settings","site":"Settings.kt#Settings","requires":["model.switchAccount()"]},
+      "tabs.settings.server_power": {"destination":"device","site":"settings/ServerPower.kt#ServerPower"},
+      "tabs.settings.notifications": {"destination":"preferences","site":"operations/Preferences.kt#NotificationPreferences"},
+      "tabs.settings.character": {"destination":"device","site":"settings/NativeSettings.kt#CharacterPreferences"},
+      "tabs.settings.shared_character": {"destination":"preferences","site":"operations/Characters.kt#SharedCharacters"},
+      "tabs.settings.memory": {"destination":"memory","site":"MemoryScreen.kt#Workspace"},
+      "tabs.settings.mcp": {"destination":"device","site":"settings/NativeSettings.kt#Mcp"},
+      "tabs.settings.remote_servers": {"destination":"device","site":"settings/NativeSettings.kt#RemoteServers"},
+      "tabs.settings.about": {"destination":"settings","site":"Settings.kt#Settings","requires":["model.checkUpdate("]},
+      "projects": {"destination":"projects","site":"Projects.kt#Projects"},
+      "project.detail": {"destination":"projects","site":"Projects.kt#ProjectDetail"},
+      "reports": {"destination":"reports","site":"Reports.kt#ReportsScreen"},
+      "personal-finance": {"destination":"finance","site":"Reports.kt#Finance"},
+      "report.timeline": {"destination":"reports","site":"Reports.kt#ReportsScreen","requires":["\"/api/time-entries\""]},
+      "aoidots": {"destination":"dots","site":"chat/DeskScreen.kt#DeskScreen"},
+      "operations": {"destination":"operations","site":"operations/Menu.kt#OperationsScreen"},
+      "operations.automations": {"destination":"automations","site":"operations/Automations.kt#Automations"},
+      "operations.agents": {"destination":"settings","site":"operations/Operations.kt#Agents"},
+      "operations.agents.detail": {"destination":"settings","site":"operations/Operations.kt#AgentView"},
+      "operations.crowdworks": {"destination":"apps","site":"operations/Engagements.kt#Engagements"},
+      "operations.crowdworks.detail": {"destination":"operations","site":"operations/Engagements.kt#Fulfillment"},
+      "operations.resources": {"destination":"settings","site":"operations/Operations.kt#Resources"},
+      "operations.resources.detail": {"destination":"settings","site":"operations/Operations.kt#Resources","requires":["holders.forEach"]},
+      "operations.resources.job": {"destination":"work","site":"work/WorkScreen.kt#WorkScreen"},
+      "operations.jobs.conversation": {"destination":"work","site":"work/WorkScreen.kt#WorkScreen"},
+      "native-intent": {"destination":"activity","site":"MainActivity.kt#consume","requires":["model.receive(callback)"]}
+    },
+    "entry_points": {
+      "bootstrap": {"site":"MainActivity.kt#onCreate","requires":["setContent"]},
+      "auth": {"site":"MainActivity.kt#Login","requires":["model.login(","model.power(true)","model.power(false)","GatewayLogin(","model::resumeAccount"]},
+      "tab.today": {"site":"WorkspaceHeader.kt#PrimaryBar","requires":["primaryTabs.forEach","Role.Tab","open(target)"]},
+      "parent.work": {"site":"AppShell.kt#AppShell","requires":["open(if (tab == \"chat\" && work != null) \"work\" else tab)","WorkList("]},
+      "parent.work.detail": {"site":"work/WorkList.kt#WorkRow","requires":["open(\"work/"]},
+      "parent.board": {"site":"AppShell.kt#AppShell","requires":["open(if (board) \"work\" else \"board\")","WorkBoard("]},
+      "tab.chat": {"site":"WorkspaceHeader.kt#PrimaryBar","requires":["primaryTabs.forEach","Role.Tab","open(target)"]},
+      "tab.tasks": {"site":"WorkspaceHeader.kt#PrimaryBar","requires":["primaryTabs.forEach","Role.Tab","open(target)"]},
+      "header.calendar": {"site":"AppShell.kt#WorkspaceSwitch","requires":["\"calendar\"","open(target)"]},
+      "tab.filer": {"site":"WorkspaceHeader.kt#PrimaryBar","requires":["primaryTabs.forEach","Role.Tab","open(target)"]},
+      "tab.docs": {"site":"WorkspaceHeader.kt#PrimaryBar","requires":["primaryTabs.forEach","Role.Tab","open(target)"]},
+      "settings": {"site":"AppShell.kt#AppShell","requires":["open(\"settings\")"]},
+      "settings.apps": {"site":"Settings.kt#Settings","requires":["open(\"apps\")"]},
+      "tab.apps": {"site":"WorkspaceHeader.kt#PrimaryBar","requires":["primaryTabs.forEach","Role.Tab","open(target)"]},
+      "sidebar.projects": {"site":"Settings.kt#Settings","requires":["open(\"projects\")"]},
+      "sidebar.reports": {"site":"Settings.kt#Settings","requires":["open(\"reports\")"]},
+      "sidebar.personal_finance": {"site":"Settings.kt#Settings","requires":["open(\"finance\")"]},
+      "parent.chat": {"site":"chat/ChatComponents.kt#ChatScreen","requires":["RoomScreen("]},
+      "parent.tasks": {"site":"Tasks.kt#TaskScreen","requires":["TaskDetail(","EditTask("]},
+      "parent.calendar": {"site":"Tasks.kt#TaskScreen","requires":["Month(","TaskDetail("]},
+      "parent.filer": {"site":"Files.kt#FilesScreen","requires":["OpenFile("]},
+      "parent.docs": {"site":"docs/DocsScreen.kt#DocsWorkspace","requires":["Document("]},
+      "parent.apps": {"site":"operations/Apps.kt#AppsScreen","requires":["AppDetails(","Engagements("]},
+      "parent.apps.repository": {"site":"operations/Apps.kt#AppsScreen","requires":["Repositories("]},
+      "parent.settings": {"site":"Settings.kt#Settings","requires":["open(\"preferences\")","open(\"sync\")","open(\"device\")","open(\"memory\")","model::setTheme","open(\"appearance\")","SettingPage.Models -> com.aoitalk.mobile.operations.WorkSettings("]},
+      "parent.projects": {"site":"Projects.kt#Projects","requires":["ProjectDetail("]},
+      "parent.reports": {"site":"Reports.kt#ReportsScreen","requires":["\"/api/time-entries\""]},
+      "header.aoidots": {"site":"AppShell.kt#AppShell","requires":["open(\"dots\")"]},
+      "sidebar.operations": {"site":"AppShell.kt#WorkspaceSwitch","requires":["\"operations\"","open(target)"]},
+      "sidebar.automations": {"site":"Settings.kt#Settings","requires":["open(\"automations\")"]},
+      "parent.operations": {"site":"operations/Menu.kt#WorkSettings","requires":["Automations(","Agents(","Resources("]},
+      "parent.operations.agents": {"site":"operations/Operations.kt#Agents","requires":["AgentView("]},
+      "parent.operations.crowdworks": {"site":"operations/Engagements.kt#Engagements","requires":["Fulfillment("]},
+      "parent.operations.resources": {"site":"operations/Operations.kt#Resources","requires":["open(\"work/\""]},
+      "system.native_intent": {"site":"MainActivity.kt#onNewIntent","requires":["consume("]}
+    },
+    "capabilities": {
+      "auth.login": [{"site":"Session.kt#login","requires":["verify","loginBody("]},{"site":"Portal.kt#exchange","requires":["callbackCode("]},{"site":"AppModel.kt#power","requires":["portal.ready(force = true)","portal.runtimeStatus()"]},{"site":"Settings.kt#Settings","requires":["model.manageGateway(client)"]},{"site":"AppModel.kt#manageGateway","requires":["detach(client)","resumeAccount = true"]},{"site":"GatewayLogin.kt#GatewayLogin","requires":["gatewayReturnLink()","openLinkSettings()","model.authorize","model::resumeExchange","model::cancelBrowser","model::revoke"]}],
+      "auth.scope": [{"site":"Session.kt#restore"},{"site":"AuthenticatedClient.kt#retire"},{"site":"Session.kt#confirm","requires":["val user = identify()","user.text(\"id\") != actor.userId","currentVersion.toLong() != actor.sessionVersion"]},{"site":"NetworkRoutes.kt#NetworkSettings","requires":["NetworkRules(",".validated()"]},{"site":"Portal.kt#observeRejection","requires":["response.code != 401","X-AZV-Gateway-Error","response.request.header(GATEWAY_HEADER)"]},{"site":"Session.kt#ensureRoute","requires":["selectRoute(actor, policy, canRoute() && !primary)"]},{"site":"Session.kt#selectRoute","requires":["policy.choices(","verify(actor.fingerprint, target, observed)"]},{"site":"Session.kt#request","requires":["ensureRoute(actor,"]}],
+      "navigation.shell": [{"site":"AppShell.kt#AppShell","requires":["NavDisplay(","PrimaryBar(route, ::open","WorkspaceDrawer(","NavEntry(key)"]},{"site":"WorkspaceHeader.kt#PrimaryBar","requires":["primaryTabs.forEach","selectableGroup()","Role.Tab","open(target)"]},{"site":"WorkspaceDrawer.kt#WorkspaceDrawer","requires":["DrawerThread(","open(\"settings\")"]},{"site":"MainActivity.kt#onNewIntent","requires":["consume("]},{"site":"AppModel.kt#receive","requires":["callback.startsWith(CALLBACK + \"#\")","portal.exchange(callback)"]},{"site":"Portal.kt#callbackCode","requires":["uri.rawQuery == null","callback.substringBefore('#') == CALLBACK","requireNotNull(uri.rawFragment)","fields[\"state\"] == state","fields.getValue(\"iss\") in setOf(PORTAL"]}],
+      "navigation.apps_entry": [{"site":"operations/Apps.kt#AppsScreen","requires":["AppDetails("]}],
+      "apps.repositories": [{"site":"operations/Repositories.kt#Repositories"},{"site":"operations/Repositories.kt#Repository"},{"site":"operations/Repositories.kt#repositoryCommand"}],
+      "apps.runtime": [{"site":"operations/Runtime.kt#RuntimeActions"},{"site":"operations/Runtime.kt#verifyRun"},{"site":"operations/Apps.kt#RunDetail"},{"site":"operations/RuntimeContent.kt#RuntimeContent"}],
+      "chat.search": [{"site":"chat/Archive.kt#refresh"},{"site":"chat/Archive.kt#localMatches"}],
+      "chat.sessions": [{"site":"chat/Archive.kt#fork"},{"site":"chat/Conversations.kt#send"},{"site":"chat/ChatOutbox.kt#stage"},{"site":"chat/ChatOutbox.kt#pump"},{"site":"chat/DirectReply.kt#ask"}],
+      "chat.agent_binding": [{"site":"chat/ChatOutbox.kt#binding"},{"site":"chat/ChatOutbox.kt#promoted"},{"site":"chat/Conversations.kt#bind"},{"site":"chat/RoomScreen.kt#RoomScreen","requires":["chat.bind(","loadAgents("]}],
+      "memory.read_write": [{"site":"UserInformation.kt#UserInformation","requires":["api.readPersonalFacts("]},{"site":"PersonalFacts.kt#readPersonalFacts","requires":["personal_facts_only","has_more"]},{"site":"PersonalFacts.kt#savePersonalFact","requires":["structured_data","version","create_only"]},{"site":"WorkspaceModel.kt#save","requires":["store.stage("]},{"site":"WorkspaceModel.kt#sendPending"},{"site":"MemoryStore.kt#stage"},{"site":"WorkspaceModel.kt#resumePending","requires":["store.pending(client.scope)","edit.attempted","send(client,"]},{"site":"AppShell.kt#AppShell","requires":["memory.resumePending()"]},{"site":"WorkspaceModel.kt#send","requires":["store.stage(active.scope, attempted)"]}],
+      "tasks.detail": [{"site":"Tasks.kt#TaskDetail","requires":["commitTags(","commitAssignees(","TaskChildren("]},{"site":"Tasks.kt#EditTask"},{"site":"TaskActions.kt#TaskLinks"},{"site":"TaskActions.kt#TimeLog"},{"site":"TaskActions.kt#saveRecurrenceRule"},{"site":"Sync.kt#pushTask","requires":["taskRequest(write)","\"undo:$scope\"","if (write.action == \"delete\")"]},{"site":"Sync.kt#undoTask"},{"site":"Sync.kt#taskRequest","requires":["\"create\"","\"update\"","\"delete\"","\"restore\"","\"deletion_batch_id\""]},{"site":"Tasks.kt#TaskDetail","requires":["apiPatch = JSONObject().put(\"tag_ids\"","apiPatch = JSONObject().put(\"assignee_ids\""]},{"site":"TaskActions.kt#TaskChildren","requires":[".put(\"parent_task_id\""]}],
+      "tasks.agent_responsibility.read": [{"site":"TaskActions.kt#Assignment"}],
+      "tasks.agent_responsibility.manage": [{"site":"TaskActions.kt#Assignment"}],
+      "projects.visibility": [{"site":"Projects.kt#ProjectDetail"},{"site":"Projects.kt#Members"},{"site":"Projects.kt#JoinRequests"},{"site":"Projects.kt#Tags"},{"site":"AuthenticatedClient.kt#selectProject"},{"site":"Projects.kt#granted","requires":["\"permissions\""]}],
+      "files.scope": [{"site":"Files.kt#FilesScreen","requires":["nav.parent(at, data)","LocalFiles(","history.add(at)","forward.add(at)","listing(requested)","val path = at","confirmed?.takeIf { it.first == path }","?: listing(path)","nav.tiles(path, reply.obj())","nav.owner(requested) != nav.owner(canonical)","client.permissionRevision.value != generation"]},{"site":"FileNavigation.kt#parent","requires":["listing.opt(\"can_go_up\") != true","listing.opt(\"parent_path\")","!accepts(candidate)","if (!admin || path != \"_projects\")"]},{"site":"FileNavigation.kt#apiPath","requires":["require(accepts(path))","owner(path)","removePrefix(home)"]},{"site":"Files.kt#OpenFile","requires":["files.open(project, path)"]},{"site":"FileEditor.kt#AutoSave","requires":["currentKeep()","Lifecycle.Event.ON_PAUSE","currentLeave()"]},{"site":"Files.kt#writeFile","requires":["fileEditPayload(","fileEndpoint(project) + \"/content\"","client.send(\"PUT\", url, body)"]},{"site":"Files.kt#fileEditPayload","requires":["editableVersion(current) != etag",".put(\"etag\", etag)"]},{"site":"FileOutbox.kt#FileOutbox"},{"site":"LocalFiles.kt#LocalFiles","requires":["client.readLocal(CATALOG)","localPath(destination)","history.add(folder)"]},{"site":"Files.kt#fileEndpoint","requires":["\"/api/explorer\"","\"/api/projects/\"","\"/files\""]},{"site":"FileOutbox.kt#stage","requires":["client.writeLocal(document.key, document.record())","store(pending +"]},{"site":"FileOutbox.kt#resume","requires":["client.projectId.value","writeFile(","edit.stringOrNull(\"etag\") ?: throw RequestError(409)","hold(project, path, reason)"]},{"site":"AppShell.kt#AppShell","requires":["client.files.resume()"]},{"site":"Files.kt#editableVersion","requires":["file.optBoolean(\"editable\")","contentVersion.matches(it)"]},{"site":"FileOutbox.kt#settle","requires":["document.rebase(saved)","put(\"etag\", saved.etag"]},{"site":"FileOutbox.kt#record","requires":[".put(\"etag\", base.etag"]},{"site":"Files.kt#OpenFile","requires":["fileMediaKind(name)","FileMediaViewer(client, endpoint, path, name, kind"]},{"site":"FileMediaViewer.kt#PictureStage","requires":["client.viewBytes(url, mapOf(\"path\" to path), IMAGE_VIEW_LIMIT)","revision"]},{"site":"FileMediaViewer.kt#RemoteVideo","requires":["client.viewRange(url, mapOf(\"path\" to path), start, end, version)"]},{"site":"AuthenticatedClient.kt#viewRange","requires":["\"Range\"","\"If-Range\"","readRangeResponse("]},{"site":"FileMedia.kt#RangedBytes"}],
+      "docs.nodes": [{"site":"docs/Docs.kt#commit","requires":["queueEdit("]},{"site":"docs/Edit.kt#EditDialog"},{"site":"docs/Properties.kt#Properties"},{"site":"docs/Docs.kt#nodeUrl","requires":["\"$DOCS/nodes/\""]},{"site":"docs/Properties.kt#FieldDialog","requires":["FieldUpdate(node.id, id, before)","update.save(client, payload)"]},{"site":"AuthenticatedClient.kt#send","requires":["request.header(\"X-AoiTalk-Expected-Updated-At\", expectedUpdatedAt)"]}],
+      "docs.supertag_apps": [{"site":"docs/Apps.kt#SupertagApps","requires":["Photos(","Contacts(","Music("]}],
+      "docs.event_monitor_roster": [{"site":"docs/Roster.kt#Roster"},{"site":"docs/Roster.kt#submitNote"},{"site":"docs/Roster.kt#checkNote"}],
+      "docs.contact_media": [{"site":"docs/Apps.kt#ContactMedia"}],
+      "docs.albums": [{"site":"docs/Photos.kt#Photos","requires":["MediaGate(client)","Gallery(client, show)"]},{"site":"docs/Photos.kt#PhotoDetail","requires":["OriginalActions(client, albumOriginal(item)"]},{"site":"docs/MediaDownloads.kt#mediaPage","requires":["get(path, params, cache = true)","GrantChanged("]},{"site":"docs/MediaVault.kt#albumOriginal","requires":["\"node_id\"","\"asset_id\"","\"$DOCS/album-media/$id/file/original\""]},{"site":"docs/MediaViewer.kt#OriginalActions","requires":["vault.open(record)","SecureVideo("]},{"site":"docs/MediaStorage.kt#AutoMediaDownloads"},{"site":"AppShell.kt#AppShell","requires":["AutoMediaDownloads(client)"]},{"site":"docs/Photos.kt#Uploads"}],
+      "docs.scale_sync": [{"site":"Sync.kt#pullV2","requires":["restartsPull(","cursorSlot"]},{"site":"Sync.kt#pullV2Tables","requires":["docs_scope_revision","cursorSlot","checkDocsScope(","\"authoritative_count\"","docsSlot"]},{"site":"Sync.kt#pullV3","requires":["cursorSlot"]},{"site":"Sync.kt#receiptState"},{"site":"Sync.kt#checkDocsScope","requires":["\"docs_scope_revision\"","\"docs_scope_digest\""]},{"site":"Sync.kt#sync","requires":["store.transaction","pullV2()","markSynced(pullV3())"]},{"site":"Sync.kt#markSynced","requires":["store.accessGeneration(scope)","store.transaction"]},{"site":"AuthenticatedClient.kt#localRows","requires":["session.requireLive()","sync.ready(table)","store.records(scope,"]}],
+      "kanban": [{"site":"work/WorkBoard.kt#WorkBoard","requires":["groupBy"]},{"site":"work/WorkStore.kt#WorkStore","requires":["ChatOutbox(","client.writeLocal("]}],
+      "operations.automations": [{"site":"operations/Automations.kt#Automations"},{"site":"operations/Automations.kt#AutomationDetail"},{"site":"operations/Automations.kt#AutomationEditor"},{"site":"operations/AutomationRun.kt#AutomationRun","requires":["listOf(scope, server, actor, id)","client.readSecret(slot)","client.writeSecret(slot, id)","reply.status != 202","if (read() != request) throw RequestError(409)","client.writeSecret(slot, null)"]},{"site":"operations/Automations.kt#AutomationDetail","requires":["manual.pending()","manual.execute(pending, fresh)",".put(\"request_id\", requestId)"]},{"site":"AuthenticatedClient.kt#writeSecret","requires":["session.requireLive()","store.store(\"secret:\" + recordId(name)"]}],
+      "operations.crowdworks_fulfillment": [{"site":"operations/Engagements.kt#Engagements"},{"site":"operations/Engagements.kt#Fulfillment"}],
+      "operations.aoidots_resident": [{"site":"chat/Desk.kt#listen"},{"site":"chat/Desk.kt#send","requires":["queue.stage("]},{"site":"chat/Desk.kt#applyEvent"},{"site":"chat/ChatOutbox.kt#retireDots"},{"site":"chat/ChatOutbox.kt#start","requires":["client.readLocal(key)","client.online.collect"]},{"site":"chat/ChatOutbox.kt#save","requires":["client.writeLocal(key,"]},{"site":"chat/ChatOutbox.kt#deliver","requires":["\"client_message_id\""]}],
+      "operations.aoidots_control_plane": [{"site":"chat/DeskScreen.kt#DeskSettings","requires":["adult_routing_enabled"]}],
+      "operations.aoidots_context_settings": [{"site":"chat/DeskScreen.kt#DeskSettings","requires":["context-settings"]}],
+      "settings.shared_characters": [{"site":"operations/Characters.kt#SharedCharacters"},{"site":"operations/Characters.kt#ProfileView"},{"site":"operations/Characters.kt#CharacterDetail"},{"site":"operations/Characters.kt#ownerPayload"},{"site":"operations/Characters.kt#ownerGet","requires":["ownerPayload("]},{"site":"operations/Characters.kt#ownerPost","requires":["ownerPayload("]}],
+      "settings.embedding.read": [{"site":"operations/Preferences.kt#EmbeddingSettings","requires":["readEmbedding("]}],
+      "settings.model_selection.manage": [
+        {"site":"settings/NativeSettings.kt#NativeSettings","requires":["client.role == \"admin\"","ModelSelection(client)","key == \"model_roles\""]},
+        {"site":"settings/ModelSelection.kt#ModelSelection","requires":["client.role != \"admin\"","ModelAccess(client, client.account.sessionVersion)","editor.submit()"]},
+        {"site":"settings/ModelAccess.kt#authorize","requires":["client.get(\"/api/v2/session\")","user.opt(\"role\") != \"admin\"","user.modelVersion(\"session_version\") != version"]},
+        {"site":"settings/ModelAccess.kt#save","requires":["current = fetch()","authorize()","client.writeLocal(slot, receipt.json())","receipt.confirmed(saved)"]},
+        {"site":"settings/ModelAssignments.kt#request","requires":["expected_revision","choices(draft)"]},
+        {"site":"settings/ModelAssignments.kt#body","requires":["expected_version","JSONObject(roles)"]}
+      ],
+      "settings.embedding.manage": [{"site":"operations/Preferences.kt#EmbeddingSettings","requires":["isAdmin","savedEmbedding("]},{"site":"operations/Preferences.kt#RuntimeStatus","requires":["runtimePhase("]}],
+      "auth.initial_password": [{"site":"InitialPassword.kt#InitialPassword","requires":["model.changePassword(target, password, repeat)","passwordIssue(password, repeat)"]},{"site":"MainActivity.kt#Login","requires":["InitialPassword(state, state.passwordTarget, model)"]},{"site":"Session.kt#login","requires":["confirmPasswordSubject(actor.first, identify(), pending = true)","throw InitialPasswordRequired("]},{"site":"Session.kt#changeInitialPassword","requires":["verify(actor.fingerprint)","finishLogin(updated)"]},{"site":"AuthTransition.kt#afterPasswordChange","requires":["version != before.sessionVersion + 1"]},{"site":"AuthTransition.kt#confirmPasswordSubject","requires":["user.opt(\"id\") != actor.userId","user.opt(\"auth_source\") != CredentialSource.Local.wireValue"]}],
+      "auth.lifecycle": [{"site":"AppModel.kt#detach","requires":["client.retire()","expiryJob?.cancel()"]},{"site":"AppModel.kt#switchAccount","requires":["detach(client)","client.forgetSession(reconnect = reason != null)","if (removed && logout) client.logout()"]},{"site":"Session.kt#remember","requires":["credentials.replacement(current, saved)","credentials.committed()"]},{"site":"Session.kt#forget","requires":["check(!credentials.live)","val saved = store.load(SERVER_TITLE)","!credentials.owns(saved)"]},{"site":"AuthTransition.kt#replacement","requires":["!live || !owns(current)"]},{"site":"AppModel.kt#resume","requires":["active.requireOffline()","session_version"]},{"site":"Session.kt#restore","requires":["if (!savedTicket.needsRefresh())","renew(actor, savedTicket)","confirm(actor)"]},{"site":"Session.kt#request","requires":["requireLive()","if (current.needsRefresh())","current = renew(actor, current)","remember(actor)"]},{"site":"AppModel.kt#observeExpiry","requires":["client.remainingMillis()","if (remaining <= 0L)","recheckSavedSession(client)"]},{"site":"AppModel.kt#recheckSavedSession","requires":["detach(client)","if (!background) signIn()"]},{"site":"Session.kt#verify","requires":["raw(\"/api/mobile/server-identity/challenge\"","verifyProof(response, nonce, origin.originName(), pin)","expected != fingerprint","existing != fingerprint","network() != observed"]},{"site":"Session.kt#retire","requires":["credentials.retire()"]}],
+      "auth.migration": [{"site":"LegacyData.kt#verifiedSource","requires":["!isSignedUpdate() || !verified(client.account)","context.legacyDatabase()"]},{"site":"AppPrivatePath.kt#appPrivatePath","requires":["trustedRoot.canonicalFile","!Files.isSymbolicLink(child.toPath())","child.canonicalFile == child"]},{"site":"AppPrivatePath.kt#legacyDatabase","requires":["appPrivatePath(dataDir, \"files\", \"SQLite\", \"aoitalk.db\")","filesDir.canonicalFile == source.parentFile?.parentFile"]},{"site":"AppPrivatePath.kt#legacyPreferences","requires":["appPrivatePath(dataDir, \"databases\", \"RKStorage\")","location.parentFile?.canonicalFile == source.parentFile"]},{"site":"AppPrivatePath.kt#openLegacyDatabase","requires":["listOf(\"\", \"-journal\", \"-wal\", \"-shm\")","appPrivatePath(directory, name + suffix)","SQLiteDatabase.OPEN_READONLY","SQLiteDatabase.NO_LOCALIZED_COLLATORS","SQLiteDatabase.openDatabase(path, null, flags)","throw android.database.sqlite.SQLiteDatabaseCorruptException"]},{"site":"LegacyData.kt#isSignedUpdate","requires":["BuildConfig.DEBUG","apkContentsSigners","BuildConfig.SIGNER_SHA256"]},{"site":"LegacyData.kt#upgrade","requires":["!isSignedUpdate()","read(LegacyKey.Mode)","previousOwner()","session.upgrade(owner, rules(owner, session.store))"]},{"site":"LegacyData.kt#previousOwner","requires":["pin(url)","!verified(owner)"]},{"site":"LegacyData.kt#stageGateway","requires":["!isSignedUpdate()","previousOwner()","store.load(LEGACY_CHECKED) == null","portal.importVerifiedGrant(share)"]},{"site":"GatewayMigration.kt#previousGateway","requires":["state.checkBinding()","!restoreSession","refreshRequestId","savedExchange(now)"]},{"site":"AppModel.kt#signIn","requires":["legacy.stageGateway(store, portal)","legacy.upgrade(transport)","legacy.stageAfterLogin(connection)"]},{"site":"Session.kt#upgrade","requires":["require(base == expected.origin)","pin != expected.fingerprint","selectRoute(expected, routes, allowAliases = true)","confirm(actor, upgrade = true)"]},{"site":"Session.kt#selectRoute","requires":["verify(actor.fingerprint, target, observed)"]},{"site":"LegacyData.kt#pointers","requires":["legacyTarget(","ref.membershipMatches("]},{"site":"LegacyData.kt#readArchivedEdit","requires":["val file = verifiedSource(client)","file.openLegacyDatabase()","!db.isReadOnly","client.authorizeEdit(before)","db.resolve() != before","blocked_reason IS NULL"]},{"site":"docs/LegacyRead.kt#legacyTarget","requires":["row.opt(\"auth_scope\") != \"auth:$actor\"","!row.isNull(\"blocked_reason\")","\"docs_scope_key\""]},{"site":"docs/LegacyRead.kt#authorizeEdit","requires":["reference.liveNodeMatches(node)","canEditProject("]},{"site":"Settings.kt#AuthorizedArchive","requires":["old.readArchivedEdit(client, operation)","checkGrant()","client.requireLegacyActor()"]},{"site":"Settings.kt#SyncPanel","requires":["archive = true","MigrationPanel(client)"]},{"site":"LegacyData.kt#originalCreate","requires":["hasRemoteEvidence(table, id)","initialCreate(operation, actor, table, id)","privateProject(original, payload)","privateTask(original, payload, project)"]},{"site":"docs/LegacyPrivate.kt#initialCreate","requires":["operation.opt(\"auth_scope\") == \"auth:$actor\"","operation.zero(\"retry_count\")","\"blocked_reason\"","\"v3_sent_digest\""]},{"site":"docs/LegacyRead.kt#authorizeEdit","requires":["if (reference.privateCreate) return verifyPrivateCreate(reference)"]}],
+      "chat.subjective_state": [{"site":"character/CharacterMemoryScreen.kt#CharacterMemoryScreen","requires":["!online || !foreground || accepted != permission || denied","engine.people(current)","Inspector("]},{"site":"chat/RoomScreen.kt#RoomScreen","requires":["thread.ownerId == client.userId","CharacterMemoryScreen(client, thread.id"]},{"site":"operations/Characters.kt#SharedCharacters","requires":["CharacterTool.Memory -> CharacterMemoryScreen("]},{"site":"character/CharacterMemoryScreen.kt#Inspector","requires":["engine.read(session, person)","engine.apply(current, change)","Change.Forget","save(Change.Analyze)"]},{"site":"character/Engine.kt#peoplePath","requires":["\"/api/conversations/\" + segment(session) + \"/character-engine\""]},{"site":"character/Engine.kt#verify","requires":["owner != client.userId","!client.online.value","permissions != client.permissionRevision.value","server != client.server","project != client.projectId.value"]},{"site":"character/Engine.kt#checked","requires":["verify()","reply.offline","client.mediaGeneration() != generation"]},{"site":"character/Subject.kt#CharacterState","requires":[".put(\"generation\", generation)",".put(\"revision\", source.revision)","observation.put(\"forgotten\", !source.forgotten)","policy.present"]},{"site":"character/Subject.kt#decodeState","requires":["subject.opt(\"owner_id\") != actor","subject.identity(\"session_id\") != session","subject.identity(\"character_id\") != speaker.id","scope.stringOrNull(\"branch_id\")","authorized[src.identity(\"message_id\")] != src.counter(\"revision\", 1)"]}],
+      "docs.clip_ingest": [{"site":"docs/ClipScreen.kt#ClipScreen","requires":["ClipJournal(client, context)","journal.submit(ClipDraft(","journal.history()"]},{"site":"docs/DocsScreen.kt#DocsScreen","requires":["DocsWorkspace("]},{"site":"docs/ClipScreen.kt#Recovery","requires":["journal.reconcile(ticket)","journal.inspect(row)","entry.mayResume","journal.submit(draft, entry)"]},{"site":"docs/ClipJournal.kt#CLIP_JOBS","requires":["\"$DOCS/ingest/jobs\""]},{"site":"docs/ClipJournal.kt#previousClip","requires":["row.opt(\"auth_scope\") != \"auth:$actor\"","row.opt(\"server_fingerprint\") != server","row.isNull(\"remote_job_id\")","row.isNull(\"ack_json\")"]},{"site":"docs/ClipJournal.kt#authorize","requires":["ticket.actor != actor || ticket.server != server","client.requireLegacyActor()","node.offline || node.parent?.add != true"]},{"site":"docs/ClipJournal.kt#submit","requires":["clipLock.withLock","!legacy.mayResume || load(legacy).ticket != ticket","lookup(ticket)","record(before + ticket)","deliver(draft, before)"]},{"site":"docs/ClipJournal.kt#deliver","requires":["idempotencyKey = ticket.key"]},{"site":"AuthenticatedClient.kt#send","requires":["request.header(\"Idempotency-Key\", idempotencyKey)"]},{"site":"docs/DocsScreen.kt#DocsWorkspace","requires":["clip = true","if (clip) ClipScreen("]},{"site":"docs/ClipJournal.kt#parseReceipt","requires":["row.opt(\"actor_user_id\") != actor","ticket.key != row.opt(\"idempotency_key\")","ticket.sourceHash != row.opt(\"source_sha256\")","ticket.project != optionalId(row, \"project_id\")","ticket.uploads != row.strings(\"upload_ids\")"]},{"site":"docs/ClipJournal.kt#record","requires":["client.writeLocal(PENDING_CLIPS","records.map(ClipTicket::json)"]}],
+      "docs.personal_documents": [{"site":"UserInformation.kt#UserInformation","requires":["PersonalDocumentsTab(client, openDocument)"]},{"site":"Settings.kt#Settings","requires":["openDocument = { open(\"docs/$it/personal\") }"]},{"site":"docs/PersonalDocumentsScreen.kt#PersonalDocumentsTab","requires":["api.accept(followup, date)","api.dismiss(followup)","api.retry(receipt)","journal.reconcile(ticket)"]},{"site":"docs/PersonalDocumentsScreen.kt#AddDocument","requires":["api.prepare(files, target, skip)","api.submit(next)","journal.resend(unconfirmed)"]},{"site":"docs/ClipJournal.kt#resend","requires":["ticket !in before","lookup(ticket)","deliver(draft, settled)"]},{"site":"AuthenticatedClient.kt#send","requires":["personalOwner(path, userId)"]},{"site":"AuthenticatedClient.kt#get","requires":["personalOwner(path, userId)"]}],
+      "settings.reminders": [{"site":"notifications/ReminderSettings.kt#DeviceReminderSettings","requires":["permission.launch(Manifest.permission.POST_NOTIFICATIONS)","owner(client.store)?.scope != client.scope","DeviceReminders.cancel("]},{"site":"AppShell.kt#AppShell","requires":["ReminderBinding(client, notificationToken","identity.client === client && !identity.checkAccount"]},{"site":"operations/Preferences.kt#NotificationPreferences","requires":["DeviceReminderSettings(client)"]},{"site":"notifications/ReminderSettings.kt#ReminderBinding","requires":["DeviceReminders.resolve(client.store, actor, token)","client.get(\"/api/tasks/$task\"","access == client.permissionRevision.value","refreshPlan("]},{"site":"notifications/ReminderSettings.kt#refreshPlan","requires":["client.enabled()","DeviceReminders.replace(","reminderPlan("]},{"site":"notifications/DeviceReminders.kt#owner","requires":["account.fingerprint","getLong(\"expires\")","store.accessGeneration(account.scope)","account.sessionVersion"]},{"site":"notifications/DeviceReminders.kt#receive","requires":["!actor.matches(ledger)","!context.remindersAllowed()","cancel(context, store)","store.store(LEDGER, ledger)","context.showReminder("]},{"site":"notifications/DeviceReminders.kt#showReminder","requires":["OPEN_REMINDER + token","PendingIntent.FLAG_IMMUTABLE","Notification.VISIBILITY_PRIVATE"]},{"site":"AppModel.kt#switchAccount","requires":["DeviceReminders.cancel("]},{"site":"notifications/ReminderPlan.kt#reminderPlan","requires":["next.putIfAbsent(","HORIZON_MILLIS","MAX_REMINDERS"]}],
+      "settings.google_calendar": [{"site":"notifications/CalendarAccount.kt#CalendarAccount","requires":["verifyCalendarAccount(client)","CalendarState.read(","client.permissionRevision"]},{"site":"notifications/CalendarAccount.kt#BASE","requires":["\"/api/google-calendar\""]},{"site":"notifications/CalendarAccount.kt#authorizedCalendarUrl","requires":["uri.scheme == \"https\"","uri.rawAuthority == \"accounts.google.com\"","callback in allowed","url.queryParameter(\"scope\")"]},{"site":"notifications/CalendarAccount.kt#verifyCalendarAccount","requires":["verifiedAccount(client)","caps.opt(\"profile\") == \"personal\"","actor.opt(\"id\") != client.userId"]},{"site":"DeepLinks.kt#deepRoute","requires":["parts != listOf(\"settings\", \"connection\")","return \"preferences/calendar\""]},{"site":"AppShell.kt#AppShell","requires":["\"preferences/calendar\" -> com.aoitalk.mobile.notifications.CalendarAccount("]},{"site":"operations/Preferences.kt#NotificationPreferences","requires":["CalendarAccount(client)"]}],
+      "chat.voice": [{"site":"chat/ChatVoice.kt#VoicePanel","requires":["Manifest.permission.RECORD_AUDIO","onPauseOrDispose { paused = true; end() }","Speech.record("]},{"site":"chat/ChatVoice.kt#scope","requires":[".put(\"conversation_session_id\", thread.id)",".ifPresent(\"project_id\", thread.projectId)"]},{"site":"chat/RoomScreen.kt#RoomScreen","requires":["VoicePanel(client, room, allowInput = online && sending && remote && pending.isEmpty()"]}],
+      "chat.avatar": [{"site":"chat/CharacterRigScreen.kt#CharacterRig","requires":["api.activate(old, selected)","RigCandidate.read(value)","RigPreview("]},{"site":"chat/RoomScreen.kt#RoomScreen","requires":["ConversationStage(","CharacterRigScreen("]},{"site":"chat/ChatAppearance.kt#ChatAppearanceStore","requires":["client.writeLocal(ChatAppearance.KEY, value.json())"]},{"site":"operations/Characters.kt#CharacterDetail","requires":["features.personal","open(CharacterTool.Rig, character)"]},{"site":"chat/RigModels.kt#rigPath","requires":["\"/api/characters/manage/\" + segment(character) + \"/rig\""]},{"site":"chat/RigModels.kt#snapshot","requires":["stored?.opt(\"generation\") != mark","generation() != mark","persist(key, null)"]},{"site":"chat/RigModels.kt#activate","requires":["fresh.offline || fresh.active != previous.active","current.active != selected"]},{"site":"chat/RigModels.kt#Playback","requires":[".put(\"manifest_sha256\", manifest)",".put(\"expected_revision\", revision)"]},{"site":"chat/RigModels.kt#save","requires":["result.manifest != base.manifest","result.revision != base.revision + 1","generation() != mark"]},{"site":"rig/RigAssets.kt#loadRig","requires":["mark != client.mediaGeneration()","== sha256(raw)","require(manifest.verified(name, content))","client.sealMedia(key, content)"]},{"site":"rig/RigCanvas.kt#RigCanvas","requires":["loadRig(","onRelease = { it.release() }"]},{"site":"rig/RigEngine.kt#initialize","requires":["bundled(\"rig-modules.json\")","bundled(\"rig-host.js\")","asModule = true"]},{"site":"rig/RigEngine.kt#draw","requires":["RigAudio.sample(controls.character)","GLES30.glGetError()"]}],
+      "settings.voice": [{"site":"operations/VoiceSettings.kt#VoiceSession","requires":["\"/api/characters/manage/\" + segment(id)","character + \"/voice-assets/drama3\"","client.scope != scope","VoiceDraft.read(initial) != VoiceDraft.read(latest)"]},{"site":"operations/VoiceSettings.kt#checkedVoiceCharacter","requires":["row.required(\"id\") != id","owner != null && owner != userId"]},{"site":"operations/VoiceSettings.kt#characterFeatures","requires":["data.opt(\"profile\") == \"personal\"","opt(\"tts_output\") == true"]},{"site":"operations/VoiceSettings.kt#VoiceDraft","requires":["parameters.remove(REFERENCES)",".put(\"reference_asset_ids\", JSONArray(ids))"]},{"site":"operations/VoiceSettings.kt#voiceUploadFields","requires":["require(consent && transcript.isNotBlank())"]},{"site":"operations/Characters.kt#SharedCharacters","requires":["CharacterTool.Voice -> VoicePanel("]},{"site":"operations/VoicePanel.kt#VoiceEditor","requires":["session.verify()","voiceUploadFields(file.name, transcript, consent)","active?.cancel()"]},{"site":"operations/VoicePanel.kt#previewBytes","requires":["client.scope == session.scope && client.userId == session.actor"]}]
+    },
+    "operations": {
+      "login_mobile_api_auth_login_mobile_post": {"site":"Session.kt#login","requires":["raw(if (mobile) \"{api}\"",".post(loginBody("]},
+      "auth_status_api_auth_status_get": {"site":"Session.kt#identify","requires":["requireNotNull(ticket).attach(raw(\"{api}\"))","status.opt(\"authenticated\") != true"],"via":"workspace_identity_api_v2_session_get","reason":"認証済みの本人情報をセッション単位で再取得"},
+      "dashboard_api_apps_repositories_dashboard_get": {"site":"operations/Repositories.kt#Repositories","requires":["client.get(\"{api}\""]},
+      "detail_api_apps_repositories__repository_id__work_items_get": {"site":"operations/Repositories.kt#Repository","requires":["client.get(root + \"/work-items\""]},
+      "list_branches_api_apps_repositories__repository_id__branches_get": {"site":"operations/Repositories.kt#Repository","requires":["\"branches\"","client.get(root + \"/\" + endpoint"]},
+      "list_work_api_apps_repositories__repository_id__external_work_get": {"site":"operations/Repositories.kt#Repository","requires":["\"external-work\"","client.get(root + \"/\" + endpoint"]},
+      "document_api_apps_repositories__repository_id__document_get": {"site":"operations/Repositories.kt#Repository","requires":["\"document\" to","client.get(root + \"/\" + kind"]},
+      "cleanup_work_api_apps_repositories__repository_id__external_work__work_id__cleanup_post": {"site":"operations/Repositories.kt#Repository","requires":["endsWith(\"cleanup\")","client.send(\"POST\", root + command)"]},
+      "get_app_runtime": {"site":"operations/Apps.kt#readRuntime","requires":["client.get(app.path + \"/runtime\""]},
+      "activate_app_release": {"site":"operations/Apps.kt#Releases","requires":["client.send(\"POST\", app.path + \"/releases/\" + segment(id) + \"/activate\")"]},
+      "create_app_action_run": {"site":"operations/Runtime.kt#submit","requires":["client.send(\"POST\", app.path + \"/actions/\" + segment(action) + \"/runs\""]},
+      "list_app_action_runs": {"site":"operations/Apps.kt#readRuntime","requires":["client.get(app.path + \"/runs\""]},
+      "get_app_action_run": {"site":"operations/Apps.kt#RunDetail","requires":["client.get(path, app.query"]},
+      "stop_app_action_run": {"site":"operations/Apps.kt#RunDetail","requires":["client.send(\"POST\", path + \"/stop\""]},
+      "get_app_action_run_logs": {"site":"operations/Apps.kt#RunDetail","requires":["client.get(path + \"/logs\""]},
+      "upload_app_action_input_file": {"site":"operations/RuntimeContent.kt#Form","requires":["client.upload(app.path + \"/actions/\" + segment(id) + \"/files\""]},
+      "list_app_action_run_files": {"site":"operations/Apps.kt#RunDetail","requires":["client.get(path + \"/files\""]},
+      "get_app_action_run_file": {"site":"operations/Apps.kt#DownloadRunFile","requires":["client.get(path, app.query)"]},
+      "download_app_action_run_file": {"site":"operations/Apps.kt#DownloadRunFile","requires":["client.download(path + \"/download\""]},
+      "search_conversations": {"site":"chat/Archive.kt#refresh","requires":["client.get(\"{api}\""]},
+      "list_sessions_api_conversations_get": {"site":"chat/Archive.kt#refresh","requires":["client.get(\"{api}\""]},
+      "get_session_api_conversations__session_id__get": {"site":"chat/ChatOutbox.kt#thread","requires":["client.get(threadPath(session))"]},
+      "dispatch_conversation_message_api_conversations__session_id__dispatch_post": {"site":"chat/ChatOutbox.kt#deliver","requires":["client.send(\"POST\", \"$base/dispatch\""]},
+      "list_conversation_agents": {"site":"chat/Conversations.kt#agents","requires":["client.get(\"{api}\""]},
+      "create_session_api_conversations_post": {"site":"chat/ChatOutbox.kt#deliver","requires":["client.send(\"PUT\", \"{api}\""],"via":"create_client_session_api_conversations_client__client_session_id__put","reason":"端末IDで同一会話の作成を冪等化"},
+      "create_client_session_api_conversations_client__client_session_id__put": {"site":"chat/ChatOutbox.kt#deliver","requires":["client.send(\"PUT\", \"{api}\""]},
+      "bind_conversation_agent": {"site":"chat/ChatOutbox.kt#deliver","requires":["client.send(\"PATCH\", \"$base/agent\""]},
+      "get_today_api_aoidots_today_get": {"site": "work/WorkApi.kt#today", "requires": ["Today(get("]},
+      "list_chats_api_aoidots_chats_get": {"site": "work/WorkApi.kt#chats", "requires": ["ChatList(get("]},
+      "start_chat_api_aoidots_chats_post": {"site": "work/WorkApi.kt#start", "requires": ["ChatDetail(post("]},
+      "get_chat_api_aoidots_chats__chat_id__get": {"site": "work/WorkApi.kt#detail", "requires": ["ChatDetail(get("]},
+      "chat_messages_api_aoidots_chats__chat_id__messages_get": {"site": "work/WorkApi.kt#messages", "requires": ["ChatMessages(get("]},
+      "say_api_aoidots_chats__chat_id__messages_post": {"site": "work/WorkApi.kt#say", "requires": ["say(id, input.json())"]},
+      "stop_chat_api_aoidots_chats__chat_id__stop_post": {"site": "work/WorkApi.kt#stop", "requires": ["/stop"]},
+      "list_memories_api_memories_get": {"site":"WorkspaceModel.kt#fetch","requires":["active.get(\"{api}memories\","],"via":"read_workspace_page","reason":"Axumで権限と出典を反映した記憶一覧を取得"},
+      "create_memory_api_memories_post": {"site":"WorkspaceModel.kt#send","requires":["active.send(\"POST\", \"{api}\""]},
+      "update_memory_api_memories__memory_id__patch": {"site":"WorkspaceModel.kt#send","requires":["active.send(\"PATCH\", \"{api}\" + segment(edit.id)"],"via":"correct_personal_memory","reason":"Axumに観測した版と訂正内容を渡す"},
+      "forget_memory_api_memories__memory_id__delete": {"site":"WorkspaceModel.kt#forget","requires":["client.send(\"DELETE\", \"{api}\""]},
+      "list_tasks_api_tasks_get": {"site":"Tasks.kt#TaskScreen","requires":["client.get(\"{api}\""]},
+      "get_task_api_tasks__task_id__get": {"site":"Tasks.kt#TaskDetail","requires":["client.get(path, cache = true)","\"{api}\""]},
+      "create_task_api_tasks_post": {"site":"Sync.kt#pushTask","requires":["client.send(\"PUT\", path, taskRequest(write))","client.get(path)"],"via":"submit_task_operation_api_tasks_operations__operation_id__put","reason":"作成を同一操作IDと確定結果の照合で処理"},
+      "update_task_api_tasks__task_id__patch": {"site":"Sync.kt#pushTask","requires":["client.send(\"PUT\", path, taskRequest(write))","client.get(path)"],"via":"submit_task_operation_api_tasks_operations__operation_id__put","reason":"更新を同一操作IDと確定結果の照合で処理"},
+      "delete_task_api_tasks__task_id__delete": {"site":"Sync.kt#pushTask","requires":["client.send(\"PUT\", path, taskRequest(write))","client.get(path)"],"via":"submit_task_operation_api_tasks_operations__operation_id__put","reason":"削除を同一操作IDと確定結果の照合で処理"},
+      "restore_task_api_tasks__task_id__restore_post": {"site":"Sync.kt#pushTask","requires":["client.send(\"PUT\", path, taskRequest(write))","client.get(path)"],"via":"submit_task_operation_api_tasks_operations__operation_id__put","reason":"復元を同一操作IDと確定結果の照合で処理"},
+      "add_comment_api_tasks__task_id__comments_post": {"site":"Tasks.kt#TaskDetail","requires":["client.send(\"POST\", \"$path/comments\""]},
+      "upload_task_attachment_api_tasks__task_id__attachments_post": {"site":"TaskActions.kt#TaskLinks","requires":["client.upload(\"$path/attachments\""]},
+      "start_timer_api_time_entries_start_post": {"site":"TaskActions.kt#TimeLog","requires":["client.send(\"POST\", \"{api}\""]},
+      "stop_timer_api_time_entries_stop_post": {"site":"TaskActions.kt#TimeLog","requires":["client.send(\"POST\", \"{api}\""]},
+      "get_task_recurrence_api_tasks__task_id__recurrence_get": {"site":"Tasks.kt#TaskDetail","requires":["client.get(\"$path/recurrence\")"]},
+      "upsert_task_recurrence_api_tasks__task_id__recurrence_put": {"site":"TaskActions.kt#saveRecurrenceRule","requires":["/recurrence\"","client.send(\"PUT\", endpoint"]},
+      "delete_task_recurrence_api_tasks__task_id__recurrence_delete": {"site":"TaskActions.kt#saveRecurrenceRule","requires":["/recurrence\"","client.send(\"DELETE\", endpoint)"]},
+      "list_task_references_api_tasks__task_id__references_get": {"site":"TaskActions.kt#TaskLinks","requires":["client.get(\"$path/references\""]},
+      "create_task_reference_api_tasks__task_id__references_post": {"site":"TaskActions.kt#TaskLinks","requires":["client.send(\"POST\", \"$path/references\""]},
+      "delete_task_reference_api_tasks__task_id__references__reference_id__delete": {"site":"TaskActions.kt#TaskLinks","requires":["client.send(\"DELETE\", \"$path/references/\""]},
+      "update_occurrence_api_task_occurrences__occurrence_id__patch": {"site":"Tasks.kt#TaskDetail","requires":["client.send(\"PATCH\", \"{api}\""]},
+      "update_time_entry_api_time_entries__entry_id__patch": {"site":"TaskActions.kt#TimeLog","requires":["client.send(\"PATCH\", path,","\"{api}\""]},
+      "delete_time_entry_api_time_entries__entry_id__delete": {"site":"TaskActions.kt#TimeLog","requires":["client.send(\"DELETE\", path)","\"{api}\""]},
+      "get_task_agent_assignees_api_tasks__task_id__agent_assignees_get": {"site":"TaskActions.kt#Assignment","requires":["client.get(\"$path/agent-assignees\""]},
+      "get_agents_api_agents_get": {"site":"TaskActions.kt#Assignment","requires":["client.get(\"{api}\""]},
+      "post_task_assignment_api_agents__agent_id__task_assignments_post": {"site":"TaskActions.kt#Assignment","requires":["client.send(\"POST\", \"{api}\" + segment(target) + \"/task-assignments\""]},
+      "revoke_task_assignment_api_agents__agent_id__task_assignments__assignment_id__revoke_post": {"site":"TaskActions.kt#Assignment","requires":["client.send(\"POST\", \"{api}\"","\"/revoke\""]},
+      "list_projects_api_projects_get": {"site":"Projects.kt#Projects","requires":["client.get(\"{api}\""]},
+      "get_project_board_api_project_board_get": {"site":"ProjectBoard.kt#projectBoard","requires":["get(\"{api}\""]},
+      "get_project_api_projects__project_id__get": {"site":"Projects.kt#ProjectDetail","requires":["client.get(path, cache = true)","\"{api}\""]},
+      "list_members_api_projects__project_id__members_get": {"site":"Projects.kt#Members","requires":["/members\"","client.get(endpoint, cache = true)"]},
+      "create_project_api_projects_post": {"site":"Projects.kt#ProjectForm","requires":["client.send(\"POST\", \"{api}\""]},
+      "update_project_api_projects__project_id__patch": {"site":"Projects.kt#ProjectForm","requires":["client.send(\"PATCH\", \"{api}\""]},
+      "add_member_api_projects__project_id__members_post": {"site":"Projects.kt#Members","requires":["/members\"","client.send(\"POST\", endpoint"]},
+      "update_member_api_projects__project_id__members__user_id__patch": {"site":"Projects.kt#Members","requires":["/members\"","client.send(\"PATCH\", \"$endpoint/\""]},
+      "remove_member_api_projects__project_id__members__user_id__delete": {"site":"Projects.kt#Members","requires":["/members\"","client.send(\"DELETE\", userPath)"]},
+      "list_join_requests_api_projects__project_id__join_requests_get": {"site":"Projects.kt#JoinRequests","requires":["/join-requests\"","client.get(endpoint)"]},
+      "submit_join_request_api_projects__project_id__join_requests_post": {"site":"Projects.kt#JoinRequests","requires":["/join-requests\"","client.send(\"POST\", endpoint,"]},
+      "approve_join_request_api_projects__project_id__join_requests__request_id__approve_post": {"site":"Projects.kt#JoinRequests","requires":["\"approve\"","client.send(\"POST\", \"$endpoint/\""]},
+      "reject_join_request_api_projects__project_id__join_requests__request_id__reject_post": {"site":"Projects.kt#JoinRequests","requires":["\"reject\"","client.send(\"POST\", \"$endpoint/\""]},
+      "list_tags_api_projects__project_id__tags_get": {"site":"Projects.kt#Tags","requires":["client.get(\"$path/tags\""]},
+      "create_tag_api_projects__project_id__tags_post": {"site":"Projects.kt#Tags","requires":["client.send(\"POST\", \"$path/tags\""]},
+      "list_project_files_api_projects__project_id__files_get": {"site":"Files.kt#FilesScreen","requires":["nav.accepts(destination)","nav.owner(destination)","fileEndpoint(target) + if (target == null) \"/list\" else \"\"","client.get(url, mapOf(\"path\" to nav.apiPath(destination)), cache = true)"]},
+      "upload_project_file_api_projects__project_id__files_upload_post": {"site":"Files.kt#FilesScreen","requires":["client.upload(\"$endpoint/upload\""]},
+      "explorer_list_api_explorer_list_get": {"site":"Files.kt#FilesScreen","requires":["nav.accepts(destination)","nav.owner(destination)","fileEndpoint(target) + if (target == null) \"/list\" else \"\"","client.get(url, mapOf(\"path\" to nav.apiPath(destination)), cache = true)"]},
+      "explorer_get_content_api_explorer_content_get": {"site":"Files.kt#readFile","requires":["client.get(fileEndpoint(project) + \"/content\""]},
+      "explorer_save_file_endpoint_api_explorer_save_put": {"site":"Files.kt#writeFile","requires":["if (project == null) \"{api}\"","client.send(\"PUT\", url, body)","fileEditPayload("]},
+      "explorer_upload_api_explorer_upload_post": {"site":"Files.kt#FilesScreen","requires":["client.upload(\"$endpoint/upload\""]},
+      "get_tree_api_docs_tree_get": {"site":"docs/Docs.kt#browse","requires":["get(\"$DOCS/browse\"","parsePage("],"via":"browse_docs_api_docs_browse_get","reason":"権限付きの親単位ページ取得へ統合"},
+      "get_node_api_docs_nodes__node_id__get": {"site":"docs/Properties.kt#Properties","requires":["client.get(path, cache = true)"]},
+      "create_node_api_docs_nodes_post": {"site":"docs/Docs.kt#commit","requires":["\"create\" -> \"$DOCS/nodes\"","else \"POST\", path"]},
+      "patch_node_api_docs_nodes__node_id__patch": {"site":"docs/Docs.kt#commit","requires":["\"update\" -> nodeUrl(change.id)","\"PATCH\" else \"POST\""]},
+      "move_node_api_docs_nodes__node_id__move_post": {"site":"docs/Docs.kt#commit","requires":["\"move\" -> nodeUrl(change.id) + \"/move\"","else \"POST\", path"]},
+      "search_api_docs_search_get": {"site":"docs/Docs.kt#findDocs","requires":["get(\"$DOCS/search\""]},
+      "today_api_docs_today_get": {"site":"docs/Docs.kt#openToday","requires":["get(\"$DOCS/today\""]},
+      "add_supertag_api_docs_nodes__node_id__supertags_post": {"site":"docs/Properties.kt#Properties","requires":["client.send(\"POST\", \"$path/supertags\""]},
+      "remove_supertag_api_docs_nodes__node_id__supertags__supertag_id__delete": {"site":"docs/Properties.kt#Properties","requires":["client.send(\"DELETE\", \"$path/supertags/$suffix\""]},
+      "set_field_api_docs_nodes__node_id__fields__field_id__put": {"site":"docs/Properties.kt#FieldUpdate","requires":["client.send(\"PUT\", nodeUrl(nodeId) + \"/fields/\" + segment(fieldId)","expectedUpdatedAt = expected","before == null -> \"absent\"","before.stringOrNull(\"updated_at\")","version ?: throw RequestError(409)"]},
+      "docs_supertag_apps_list": {"site":"docs/Apps.kt#SupertagApps","requires":["client.get(APPS)"]},
+      "docs_supertag_contacts_list": {"site":"docs/Apps.kt#Contacts","requires":["client.get(\"$APPS/contact/records\","]},
+      "docs_supertag_contact_get": {"site":"docs/Apps.kt#Contacts","requires":["client.get(\"$APPS/contact/records/\" + segment(id))"]},
+      "docs_supertag_music_library": {"site":"docs/Apps.kt#Music","requires":["client.get(\"$APPS/music/library\""]},
+      "docs_supertag_music_status": {"site":"docs/Apps.kt#Music","requires":["client.get(\"$APPS/music/status\""]},
+      "docs_supertag_music_search": {"site":"docs/Apps.kt#Music","requires":["client.get(\"$APPS/music/search\""]},
+      "roster_api_docs_event_monitor_roster_post": {"site":"docs/Roster.kt#roster","requires":["send(\"POST\", ROSTER, rosterBody("]},
+      "list_media_api_docs_nodes__node_id__contact_media_get": {"site":"docs/Apps.kt#ContactMedia","requires":["\"/contact-media\"","client.get(path)"]},
+      "create_media_api_docs_nodes__node_id__contact_media_post": {"site":"docs/Apps.kt#ContactMedia","requires":["client.upload(path,"]},
+      "get_media_api_docs_contact_media__share_id__file_get": {"site":"docs/Apps.kt#ContactMedia","requires":["\"$DOCS/contact-media/\"","\"/file\""]},
+      "docs_albums_list": {"site":"docs/Photos.kt#Gallery","requires":["\"$DOCS/albums\"","client.mediaPage(url, params"]},
+      "docs_album_media_all": {"site":"docs/Photos.kt#Gallery","requires":["MEDIA","client.mediaPage(url, params"]},
+      "docs_album_media_tags": {"site":"docs/Photos.kt#Gallery","requires":["client.get(\"$MEDIA/tags\""]},
+      "docs_album_media_list": {"site":"docs/Photos.kt#Gallery","requires":["nodeUrl(parent) + \"/album-media\"","client.mediaPage(url, params"]},
+      "docs_album_media_upload": {"site":"docs/Photos.kt#Uploads","requires":["client.upload(nodeUrl(parent) + \"/album-media\""]},
+      "docs_album_media_edit": {"site":"docs/Photos.kt#PhotoDetail","requires":["client.send(\"PATCH\", url,"]},
+      "docs_album_cover_set": {"site":"docs/Photos.kt#PhotoDetail","requires":["client.send(\"PUT\", nodeUrl(item.text(\"node_id\")) + \"/album-cover\""]},
+      "docs_album_media_remove": {"site":"docs/Photos.kt#PhotoDetail","requires":["client.send(\"DELETE\", url)"]},
+      "docs_album_media_file": {"site":"docs/MediaViewer.kt#OriginalActions","requires":["client.download(record.path, uri)"]},
+      "docs_album_media_suggest_tags": {"site":"docs/Photos.kt#PhotoDetail","requires":["client.send(\"POST\", \"$url/suggest-tags\""]},
+      "pull_api_sync_pull_get": {"site":"Sync.kt#pullV2Tables","requires":["client.get(\"{api}\""]},
+      "push_api_sync_push_post": {"site":"Sync.kt#push","requires":["\"{api}\"","client.send(\"POST\", path, outgoing("]},
+      "list_automations": {"site":"operations/Automations.kt#Automations","requires":["client.get(AUTOMATIONS)"]},
+      "create_automation": {"site":"operations/Automations.kt#AutomationEditor","requires":["client.send(\"POST\", AUTOMATIONS,"]},
+      "get_automation": {"site":"operations/Automations.kt#AutomationDetail","requires":["client.get(path)"]},
+      "replace_automation": {"site":"operations/Automations.kt#AutomationEditor","requires":["client.send(\"PUT\", AUTOMATIONS"]},
+      "set_automation_state": {"site":"operations/Automations.kt#AutomationDetail","requires":["client.send(\"PATCH\", path + \"/state\""]},
+      "delete_automation": {"site":"operations/Automations.kt#AutomationDetail","requires":["client.send(\"DELETE\", path)"]},
+      "run_automation_now": {"site":"operations/Automations.kt#AutomationDetail","requires":["client.send(\"POST\", path + \"/run\""]},
+      "list_automation_runs": {"site":"operations/Automations.kt#AutomationDetail","requires":["client.get(path + \"/history\""]},
+      "list_opportunities_api_operations_opportunities_get": {"site":"operations/Engagements.kt#Engagements","requires":["client.get(OPPORTUNITIES,"]},
+      "crowdworks_fulfillment_get": {"site":"operations/Engagements.kt#Fulfillment","requires":["\"/fulfillment\"","client.get(path)"]},
+      "crowdworks_fulfillment_confirm": {"site":"operations/Engagements.kt#Fulfillment","requires":["client.send(\"POST\", path + \"-confirmation\""]},
+      "archive_opportunity_api_operations_opportunities__opportunity_id__archive_post": {"site":"operations/Engagements.kt#Fulfillment","requires":["client.send(\"POST\", OPPORTUNITIES","\"/archive\""]},
+      "restore_opportunity_api_operations_opportunities__opportunity_id__restore_post": {"site":"operations/Engagements.kt#Fulfillment","requires":["client.send(\"POST\", OPPORTUNITIES","\"/restore\""]},
+      "get_thread_api_aoidots_thread_get": {"site":"chat/Desk.kt#refresh","requires":["client.get(\"{api}\""]},
+      "post_message_api_aoidots_messages_post": {"site":"chat/ChatOutbox.kt#deliver","requires":["client.send(\"POST\", \"{api}\""]},
+      "reset_thread_api_aoidots_reset_post": {"site":"chat/Desk.kt#reset","requires":["client.send(\"POST\", \"{api}\""]},
+      "get_desk_model_api_aoidots_desk_model_get": {"site":"chat/Desk.kt#loadModels","requires":["client.get(\"{api}\""]},
+      "put_desk_model_api_aoidots_desk_model_put": {"site":"chat/Desk.kt#chooseModel","requires":["client.send(\"PUT\", \"{api}\""]},
+      "get_control_plane_api_aoidots_control_plane_get": {"site":"chat/DeskScreen.kt#DeskSettings","requires":["\"control-plane\"","client.get(\"/api/aoidots/$target\")"]},
+      "patch_control_plane_api_aoidots_control_plane_patch": {"site":"chat/DeskScreen.kt#DeskSettings","requires":["\"control-plane\"","client.send(\"PATCH\", \"/api/aoidots/$target\""]},
+      "get_context_settings_api_aoidots_context_settings_get": {"site":"chat/DeskScreen.kt#DeskSettings","requires":["\"context-settings\"","client.get(\"/api/aoidots/$target\")"]},
+      "patch_context_settings_api_aoidots_context_settings_patch": {"site":"chat/DeskScreen.kt#DeskSettings","requires":["\"context-settings\"","client.send(\"PATCH\", \"/api/aoidots/$target\""]},
+      "get_context_endpoint_api_shared_characters_context_get": {"site":"operations/Characters.kt#catalog","requires":["client.get(PROFILES + \"/context\""]},
+      "list_profiles_endpoint_api_shared_characters_profiles_get": {"site":"operations/Characters.kt#catalog","requires":["client.ownerGet(\"/profiles\","]},
+      "get_head_endpoint_api_shared_characters_profiles__shared_id__get": {"site":"operations/Characters.kt#head","requires":["client.ownerGet(\"/profiles/\" + segment(shared))"]},
+      "get_revision_endpoint_api_shared_characters_revisions__revision_id__get": {"site":"operations/Characters.kt#revision","requires":["client.ownerGet(\"/revisions/\""]},
+      "register_profile_endpoint_api_shared_characters_profiles_post": {"site":"operations/Characters.kt#ProfileForm","requires":["client.ownerPost(\"/profiles\", request)"]},
+      "check_update_endpoint_api_shared_characters_check_update_post": {"site":"operations/Characters.kt#head","requires":["client.ownerPost(\"/check-update\""]},
+      "withdraw_profile_endpoint_api_shared_characters_profiles__shared_id__withdraw_post": {"site":"operations/Characters.kt#ProfileView","requires":["client.ownerPost(\"/profiles/\" + segment(id) + \"/withdraw\""]},
+      "link_character_api_characters_manage__character_id__shared_link_post": {"site":"operations/Characters.kt#CharacterDetail","requires":["CharacterCommand(\"POST\", path + \"/shared-link\","]},
+      "unlink_character_api_characters_manage__character_id__shared_link_delete": {"site":"operations/Characters.kt#CharacterDetail","requires":["CharacterCommand(\"DELETE\", path + \"/shared-link\","]},
+      "apply_character_revision_api_characters_manage__character_id__shared_link_apply_post": {"site":"operations/Characters.kt#CharacterDetail","requires":["CharacterCommand(\"POST\", path + \"/shared-link/apply\""]},
+      "check_character_update_api_characters_manage__character_id__shared_link_check_update_get": {"site":"operations/Characters.kt#CharacterDetail","requires":["client.get(path + \"/shared-link/check-update\""]},
+      "create_character_profile_api_characters_manage__character_id__shared_profile_post": {"site":"operations/Characters.kt#CharacterDetail","requires":["CharacterCommand(\"POST\", path + \"/shared-profile\""]},
+      "get_settings_api_settings_get": {"site":"operations/Preferences.kt#EmbeddingSettings","requires":["client.get(\"{api}\""]},
+      "update_setting_api_settings_patch": {"site":"operations/Preferences.kt#EmbeddingSettings","requires":["client.send(\"PATCH\", \"{api}\""]},
+      "get_model_selection_api_settings_model_selection_get": {"site":"settings/ModelAccess.kt#fetch","requires":["authorize()","client.get(SELECTION_ENDPOINT)"]},
+      "put_model_selection_api_settings_model_selection_put": {"site":"settings/ModelAccess.kt#save","requires":["if (draft.use == ModelUse.Automation) SELECTION_ENDPOINT","client.send(\"PUT\", url, body)"]},
+      "get_model_roles_api_model_roles_get": {"site":"settings/ModelAccess.kt#fetch","requires":["authorize()","client.get(ROLES_ENDPOINT)"]},
+      "put_model_roles_api_model_roles_put": {"site":"settings/ModelAccess.kt#save","requires":["else ROLES_ENDPOINT","client.send(\"PUT\", url, body)"]},
+      "get_embedding_runtime_api_runtime_embedding_get": {"site":"operations/Preferences.kt#RuntimeStatus","requires":["client.get(path)","\"{api}\""]},
+      "release_embedding_runtime_api_runtime_embedding_release_post": {"site":"operations/Preferences.kt#RuntimeStatus","requires":["client.send(\"POST\", path + \"/release\""]},
+      "workspace_identity_api_v2_session_get": {"site":"Session.kt#identify","requires":["requireNotNull(ticket).attach(raw(\"{api}\"))","status.opt(\"authenticated\") != true"]},
+      "login_api_auth_login_post": {"site":"Session.kt#login","requires":["else \"{api}\"",".post(loginBody("]},
+      "refresh_token_api_auth_refresh_post": {"site":"Session.kt#renew","requires":["current.attach(raw(\"{api}\")).post(","actor.userId","actor.sessionVersion","it.needsRefresh()"]},
+      "logout_api_auth_logout_post": {"site":"Session.kt#revokeRetired","requires":["retiring.attach(remote.raw(\"{api}\"))","response.opt(\"global_revocation\") == true"]},
+      "self_change_password_api_auth_change_password_post": {"site":"Session.kt#changeInitialPassword","requires":["reset.attach(raw(\"{api}\")).post(","pendingPassword = null","afterPasswordChange(actor, data)","confirmPasswordSubject(updated, identify(), pending = false)"]},
+      "get_project_file_content_api_projects__project_id__files_content_get": {"site":"Files.kt#readFile","requires":["client.get(fileEndpoint(project) + \"/content\"","mapOf(\"path\" to path)"]},
+      "save_project_file_content_api_projects__project_id__files_content_put": {"site":"Files.kt#writeFile","requires":["else fileEndpoint(project) + \"/content\"","client.send(\"PUT\", url, body)","fileEditPayload(path, current, before, draft, etag)"]},
+      "list_conversation_characters": {"site":"character/Engine.kt#people","requires":["client.get(peoplePath(session), cache = false)"]},
+      "get_character_engine": {"site":"character/Engine.kt#read","requires":["client.get(path(session, person), cache = false)","decodeState(it, owner, session, person)"]},
+      "update_character_engine": {"site":"character/Engine.kt#apply","requires":["client.send(\"PUT\", target, data)","result.generation <= before.generation"]},
+      "analyze_character_state": {"site":"character/Engine.kt#apply","requires":["change === Change.Analyze","client.send(\"POST\", \"$target/analysis\", data)"]},
+      "list_clip_ingest_jobs_api_docs_ingest_jobs_get": {"site":"docs/ClipJournal.kt#history","requires":["client.legacyGet(CLIP_JOBS","parseReceipt(it, actor)"]},
+      "get_clip_ingest_job_api_docs_ingest_jobs__job_id__get": {"site":"docs/ClipJournal.kt#progress","requires":["client.legacyGet(\"$CLIP_JOBS/\" + segment(id))","expectedJob = id"]},
+      "get_clip_ingest_job_by_idempotency_key_api_docs_ingest_jobs_by_idempotency_key__idempotency_key__get": {"site":"docs/ClipJournal.kt#lookup","requires":["client.get(\"$CLIP_JOBS/by-idempotency-key/\" + segment(ticket.key))","parseReceipt(result.obj(), actor, ticket)"]},
+      "enqueue_clip_ingest_job_api_docs_ingest_jobs_post": {"site":"docs/ClipJournal.kt#deliver","requires":["client.send(\"POST\", CLIP_JOBS","idempotencyKey = ticket.key","parseReceipt(response.obj(), actor, ticket)"]},
+      "document_drive_settings_api_personal_documents_drive_settings_get": {"site":"docs/PersonalDocuments.kt#drive","requires":["\"$PERSONAL_DOCUMENTS/drive/settings\""]},
+      "document_drive_receipts_api_personal_documents_drive_receipts_get": {"site":"docs/PersonalDocuments.kt#receipts","requires":["\"$PERSONAL_DOCUMENTS/drive/receipts\""]},
+      "document_drive_retry_api_personal_documents_drive_receipts__receipt_id__retry_post": {"site":"docs/PersonalDocuments.kt#retry","requires":["+ \"/retry\""]},
+      "document_followups_api_personal_documents_followups_get": {"site":"docs/PersonalDocuments.kt#followups","requires":["\"$PERSONAL_DOCUMENTS/followups\""]},
+      "document_followup_accept_api_personal_documents_followups__followup_id__accept_post": {"site":"docs/PersonalDocuments.kt#accept","requires":["+ \"/accept\"","\"on_date\""]},
+      "document_followup_dismiss_api_personal_documents_followups__followup_id__dismiss_post": {"site":"docs/PersonalDocuments.kt#dismiss","requires":["+ \"/dismiss\""]},
+      "upload_ingest_files_api_docs_ingest_uploads_post": {"site":"docs/ClipScreen.kt#ClipScreen","requires":["client.upload(\"$DOCS/ingest/uploads\", uri, \"files\")"]},
+      "get_capabilities_api_capabilities_get": {"site":"operations/VoiceSettings.kt#verify","requires":["client.get(\"{api}\")"]},
+      "get_user_notification_preferences_api_users_me_notification_preferences_get": {"site":"operations/Preferences.kt#NotificationPreferences","requires":["val path = \"{api}\"","client.get(path)"]},
+      "update_user_notification_preferences_api_users_me_notification_preferences_patch": {"site":"operations/Preferences.kt#NotificationPreferences","requires":["val path = \"{api}\"","client.send(\"PATCH\", path, body)"]},
+      "list_occurrences_api_task_occurrences_get": {"site":"notifications/ReminderSettings.kt#refreshPlan","requires":["client.get(\"{api}\"","\"start_from\" to","\"end_to\" to"]},
+      "get_google_calendar_settings_api_google_calendar_settings_get": {"site":"notifications/CalendarAccount.kt#CalendarAccount","requires":["client.get(\"$BASE/settings\")"]},
+      "update_google_calendar_settings_api_google_calendar_settings_patch": {"site":"notifications/CalendarAccount.kt#CalendarAccount","requires":["client.send(\"PATCH\", \"$BASE/settings\", payload)"]},
+      "start_google_calendar_connect_api_google_calendar_connect_post": {"site":"notifications/CalendarAccount.kt#CalendarAccount","requires":["client.send(\"POST\", \"$BASE/connect\"","authorizedCalendarUrl("]},
+      "disconnect_google_calendar_api_google_calendar_disconnect_post": {"site":"notifications/CalendarAccount.kt#CalendarAccount","requires":["client.send(\"POST\", \"$BASE/disconnect\")"]},
+      "get_mobile_voice_capabilities": {"site":"chat/ChatVoice.kt#VoicePanel","requires":["client.get(\"{api}\")"]},
+      "transcribe_mobile_voice": {"site":"chat/ChatVoice.kt#VoicePanel","requires":["client.send(\"POST\", \"{api}\"","Speech.record("]},
+      "synthesize_mobile_voice": {"site":"chat/ChatVoice.kt#speak","requires":["client.send(\"POST\", \"{api}\"","scope(thread).put(\"text\", part)"]},
+      "get_rig_api_characters_manage__character_id__rig_get": {"site":"chat/RigModels.kt#catalog","requires":["snapshot(rigPath(character)","RigCatalog.read("]},
+      "import_rig_api_characters_manage__character_id__rig_import_post": {"site":"chat/CharacterRigScreen.kt#CharacterRig","requires":["upload(\"import\", uri)","client.upload(root + \"/\" + kind, uri, \"file\")"]},
+      "upload_source_api_characters_manage__character_id__rig_source_post": {"site":"chat/CharacterRigScreen.kt#CharacterRig","requires":["upload(\"source\", uri)","client.upload(root + \"/\" + kind, uri, \"file\")"]},
+      "set_active_api_characters_manage__character_id__rig_active_put": {"site":"chat/RigModels.kt#activate","requires":["client.send(\"PUT\", rigPath(previous.character) + \"/active\""]},
+      "get_asset_api_characters_manage__character_id__rig_assets__revision___name__get": {"site":"rig/RigAssets.kt#loadRig","requires":["rigPath(character) + \"/assets/\" + segment(revision)","client.mediaBytes(path + \"/\" + segment(name)"]},
+      "get_playback_settings_api_characters_manage__character_id__rig_builds__build_id__playback_settings_get": {"site":"chat/RigModels.kt#playback","requires":["rigPath(character) + \"/builds/\" + segment(build) + \"/playback-settings\"","snapshot(path, mode"]},
+      "patch_playback_settings_api_characters_manage__character_id__rig_builds__build_id__playback_settings_patch": {"site":"chat/RigModels.kt#save","requires":["else \"PATCH\", base.path, base.request(patch), mode"]},
+      "reset_playback_settings_api_characters_manage__character_id__rig_builds__build_id__playback_settings_delete": {"site":"chat/RigModels.kt#save","requires":["if (patch == null) \"DELETE\"","base.request(patch)"]},
+      "get_character_endpoint_api_characters_manage__character_id__get": {"site":"operations/VoiceSettings.kt#verify","requires":["checkedVoiceCharacter(client.get(character), id, actor)"]},
+      "update_character_endpoint_api_characters_manage__character_id__put": {"site":"operations/VoiceSettings.kt#VoiceSession","requires":["client.send(\"PUT\", character, draft.save(latest))"]},
+      "list_drama3_assets_api_characters_manage__character_id__voice_assets_drama3_get": {"site":"operations/VoiceSettings.kt#references","requires":["voiceList(client.get(base).obj())"]},
+      "upload_drama3_asset_api_characters_manage__character_id__voice_assets_drama3_post": {"site":"operations/VoicePanel.kt#VoiceEditor","requires":["client.upload(session.base, file.uri, \"file\", fields)"]},
+      "preview_drama3_voice_api_characters_manage__character_id__voice_assets_drama3_preview_post": {"site":"operations/VoicePanel.kt#previewBytes","requires":["client.postMediaBytes(session.base + \"/preview\", payload"]},
+      "cancel_drama3_preview_api_characters_manage__character_id__voice_assets_drama3_cancel__request_id__post": {"site":"operations/VoicePanel.kt#previewBytes","requires":["client.send(\"POST\", session.base + \"/cancel/\" + segment(payload.getString(\"request_id\")))"]},
+      "reorder_drama3_assets_api_characters_manage__character_id__voice_assets_drama3_order_patch": {"site":"operations/VoicePanel.kt#VoiceEditor","requires":["client.send(\"PATCH\", session.base + \"/order\""]},
+      "get_drama3_asset_content_api_characters_manage__character_id__voice_assets_drama3__asset_id__content_get": {"site":"operations/VoicePanel.kt#VoiceEditor","requires":["client.mediaBytes(session.base + \"/\" + segment(asset.id) + \"/content\""]},
+      "delete_drama3_asset_api_characters_manage__character_id__voice_assets_drama3__asset_id__delete": {"site":"operations/VoicePanel.kt#VoiceEditor","requires":["client.send(\"DELETE\", session.base + \"/\" + segment(asset.id))"]},
+      "drama3_health_api_tts_drama3_health_get": {"site":"operations/VoicePanel.kt#VoiceEditor","requires":["client.get(\"{api}\")"]},
+      "drama3_models_api_tts_drama3_models_get": {"site":"operations/VoicePanel.kt#VoiceEditor","requires":["client.get(\"{api}\")"]}
+    }
+  }
 }

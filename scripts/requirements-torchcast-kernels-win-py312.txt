@@ -1,0 +1,5 @@
+# Native Windows x64, Python 3.12, PyTorch 2.10.0+cu128.
+# Install into the Torchcast-only overlay; never upgrade the shared venv.
+triton-windows==3.6.0.post26 --hash=sha256:189d8c57911aa9d2ff983a715e5c967b325f576307db60924cab22b501a36515
+fla-core==0.4.2 --hash=sha256:cba3db29380002da3cbfc0db94d6efac19aaf528900d19c05c2765e8f3cc485b
+flash-linear-attention==0.4.2 --hash=sha256:c08be006ce4dbe1be81f54938ee8e6fc7968cfba397c8d06c7669e97b8c44c0d
