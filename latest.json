@@ -1,9 +1,9 @@
 {
     "mobile":  {
-                   "version":  "0.1.515",
-                   "url":  "https://github.com/ttttdiva/AoiTalk/releases/download/v0.1.515/aoitalk-mobile.apk",
-                   "notes":  "仕事チャットからKohakuTerrarium Graphを開けるようになりました。作業中の担当の構成を確認し、チャンネルや回答の受け渡し、親子関係を編集できます。対応するAoiTalkサーバーへの更新が必要です。",
-                   "date":  "2027-01-01",
-                   "bytes":  33648465
+                   "version":  "0.1.516",
+                   "url":  "https://github.com/ttttdiva/AoiTalk/releases/download/v0.1.516/aoitalk-mobile.apk",
+                   "notes":  "v0.1.516 リリース",
+                   "date":  "2027-01-02",
+                   "bytes":  33640273
                }
 }
